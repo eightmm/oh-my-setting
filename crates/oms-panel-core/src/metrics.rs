@@ -322,7 +322,7 @@ impl ReceiptTokensCache {
             return None;
         }
         let before = ReceiptGeneration::read(repo)?;
-        let by_attempt = match prior {
+        let mut by_attempt = match prior {
             Some((stamp, by_attempt)) if stamp.reusable(&before) => by_attempt,
             _ => {
                 let mut by_attempt = BTreeMap::<String, ReceiptAttempt>::new();
@@ -377,6 +377,13 @@ impl ReceiptTokensCache {
         // proven only drops reasoning and forces a reparse next time.
         if !before.reusable(&after) {
             before.supplement = Supplement::Unproven;
+            for account in by_attempt
+                .values_mut()
+                .flat_map(|attempt| attempt.providers.values_mut())
+                .flat_map(|provider| provider.launch_accounts.values_mut())
+            {
+                account.reasoning = ReceiptSum::default();
+            }
         }
         Some(&self.entry.insert((before, by_attempt)).1)
     }
@@ -1910,6 +1917,7 @@ mod receipt_token_tests {
             (agy["reasoning"].clone(), agy["total"].clone()),
             (json!(6), json!(20))
         );
+        assert_eq!(agy["reported"]["reasoning"], 2);
         let codex = account(&mut cache, "codex");
         assert_eq!(codex["alias"], "seat");
         assert!(codex["reasoning"].is_null());
@@ -1924,8 +1932,36 @@ mod receipt_token_tests {
         let supplement = repo.0.join(usage::REASONING);
         let good = std::fs::read(&supplement).unwrap();
         assert!(good.ends_with(b"\n"));
+        // Change the supplement after the load while leaving the core generation
+        // intact. The snapshot must already withhold the stale reasoning.
+        let mut racing = ReceiptTokensCache::default();
+        let changed = racing
+            .refresh(&repo.0, &stop, |repo| {
+                let loaded = usage::load(repo)?;
+                std::fs::write(&supplement, b"{torn").unwrap();
+                Ok(loaded)
+            })
+            .unwrap()[attempt]
+            .snapshot();
+        let agy = &changed["providers"]["antigravity"]["launch_accounts"][0];
+        assert_eq!(agy["reasoning"], Value::Null);
+        assert_eq!(agy["reported"]["reasoning"], 0);
+        assert_eq!(agy["total"], 20);
+        assert_eq!(changed["total"], 30);
+        assert!(matches!(
+            racing.entry.as_ref().unwrap().0.supplement,
+            Supplement::Unproven
+        ));
+        let mut reparsed = false;
+        racing
+            .refresh(&repo.0, &stop, |repo| {
+                reparsed = true;
+                usage::load(repo)
+            })
+            .unwrap();
+        assert!(reparsed, "a raced supplement must be reloaded");
+
         // A torn supplement drops reasoning only; core usage remains available.
-        std::fs::write(&supplement, b"{torn").unwrap();
         let agy = account(&mut cache, "antigravity");
         assert!(agy["reasoning"].is_null());
         assert_eq!(agy["total"], 20);
