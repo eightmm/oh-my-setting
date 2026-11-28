@@ -3563,7 +3563,8 @@ fn doctor_hook_evidence(
             fn group_resolver(&self) -> Option<GroupResolver> {
                 let calls = self.calls.get();
                 self.calls.set(calls + 1);
-                if calls == 0 {
+                // The payload check and the trace open both see the initial proof.
+                if calls <= 1 {
                     Some(self.initial)
                 } else {
                     self.renewed
@@ -3614,10 +3615,10 @@ fn doctor_hook_evidence(
         let (allowed, lookups) = group_report(owner_only, Some(owner_only));
         if supports_group_proof {
             assert_eq!(allowed, observed);
-            assert_eq!(lookups, 2);
+            assert_eq!(lookups, 3);
             let (revoked, lookups) = group_report(owner_only, None);
             assert_eq!(revoked["trace"]["status"], "unavailable");
-            assert_eq!(lookups, 2);
+            assert_eq!(lookups, 3);
             fs::set_permissions(&trace, fs::Permissions::from_mode(0o644)).unwrap();
             assert_eq!(
                 group_report(owner_only, Some(owner_only)).0["trace"]["status"],

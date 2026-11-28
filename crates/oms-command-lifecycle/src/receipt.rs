@@ -49,6 +49,14 @@ impl Paths {
             groups: None,
         })
     }
+    /// Look up the host group proof only for a group-writable source root, so a
+    /// private checkout costs no account lookup; a later mode change fails closed.
+    pub fn prove_groups(&mut self, services: &dyn crate::Services) {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(&self.source).is_ok_and(|m| m.mode() & 0o020 != 0) {
+            self.groups = services.group_resolver();
+        }
+    }
     pub fn claude_settings(&self) -> Result<PathBuf> {
         r::leaf(
             &env::var_os("OMS_CLAUDE_SETTINGS")
