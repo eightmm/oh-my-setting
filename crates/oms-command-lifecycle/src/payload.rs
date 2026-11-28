@@ -79,7 +79,7 @@ fn names_allowed<'a>(mut names: impl Iterator<Item = &'a str> + Clone) -> Result
 /// writable by no one else. The source root alone may be group-writable when the host proves
 /// that group has this account as its only member, as a umask 002 clone on a user-private-group
 /// host is; the payload directories below it stay owner-only.
-fn owner_only_ancestors(paths: &Paths, dir: &Path, refusal: &str) -> Result<()> {
+fn owner_only_ancestors(paths: &Paths, dir: &Path, refusal: &str) -> Result<fs::Metadata> {
     let uid = rustix::process::geteuid().as_raw();
     let private_group = |gid: u32| {
         paths
@@ -107,9 +107,19 @@ fn owner_only_ancestors(paths: &Paths, dir: &Path, refusal: &str) -> Result<()> 
             return r::fail(refusal);
         }
         if ancestor == paths.source {
-            break;
+            return Ok(m);
         }
         ancestor = ancestor.parent().unwrap();
+    }
+    r::fail(refusal)
+}
+/// Refuse when the source root was replaced or its owner, group or mode changed
+/// after `owner_only_ancestors` judged it.
+fn root_unchanged(paths: &Paths, before: &fs::Metadata, refusal: &str) -> Result<()> {
+    let now = fs::symlink_metadata(&paths.source)?;
+    let id = |m: &fs::Metadata| (m.dev(), m.ino(), m.uid(), m.gid(), m.mode());
+    if id(&now) != id(before) {
+        return r::fail(refusal);
     }
     Ok(())
 }
@@ -140,7 +150,7 @@ pub(crate) fn verify(paths: &Paths, flag: &AtomicBool) -> Result<Payload> {
         return r::fail("invalid native source revision");
     }
     let dir = paths.source.join("target/oms-native").join(&revision);
-    owner_only_ancestors(paths, &dir, "unsafe native payload directory")?;
+    let root = owner_only_ancestors(paths, &dir, "unsafe native payload directory")?;
     protected(&dir.join("manifest.json"), false)?;
     protected(&dir.join("oms.sha256"), false)?;
     let row = r::parse(&r::read(&dir.join("manifest.json"), 4 * 1024 * 1024)?)?;
@@ -188,6 +198,7 @@ pub(crate) fn verify(paths: &Paths, flag: &AtomicBool) -> Result<Payload> {
                 .ok_or_else(|| r::Error(2, "native companion missing from proof".into()))
         })
         .collect::<Result<Vec<_>>>()?;
+    root_unchanged(paths, &root, "native source changed during validation")?;
     Ok(Payload {
         executable: proof.executable(),
         helper: proof.helper(),
@@ -519,8 +530,10 @@ pub(crate) fn valid_revision(revision: &str) -> Result<()> {
 pub(crate) fn prepared_digest(paths: &Paths, revision: &str) -> Result<String> {
     valid_revision(revision)?;
     let dir = paths.source.join("target/oms-native").join(revision);
-    owner_only_ancestors(paths, &dir, "unsafe prepared native payload directory")?;
+    let refusal = "unsafe prepared native payload directory";
+    let root = owner_only_ancestors(paths, &dir, refusal)?;
     let payload = BuiltPayload::read(&dir, revision)?;
+    root_unchanged(paths, &root, refusal)?;
     Ok(r::hash(&payload.manifest))
 }
 
@@ -872,27 +885,33 @@ mod tests {
         );
         // A group-writable checkout root (a umask 002 clone) passes only with a host proof
         // that this account is the group's only member; the cache below it stays owner-only.
-        fn membership(gid: u32, others: bool) -> oms_command_plan::services::GroupMembership {
-            let uid = rustix::process::geteuid().as_raw();
+        type Proof = oms_command_plan::Result<oms_command_plan::services::GroupMembership>;
+        fn membership(gid: u32) -> oms_command_plan::services::GroupMembership {
             oms_command_plan::services::GroupMembership {
                 gid,
                 explicit_member_uids: vec![],
-                primary_member_uids: if others {
-                    vec![uid, uid + 1]
-                } else {
-                    vec![uid]
-                },
+                primary_member_uids: vec![rustix::process::geteuid().as_raw()],
             }
         }
-        fn private(
-            gid: u32,
-        ) -> oms_command_plan::Result<oms_command_plan::services::GroupMembership> {
-            Ok(membership(gid, false))
+        fn private(gid: u32) -> Proof {
+            Ok(membership(gid))
         }
-        fn shared(
-            gid: u32,
-        ) -> oms_command_plan::Result<oms_command_plan::services::GroupMembership> {
-            Ok(membership(gid, true))
+        fn shared(gid: u32) -> Proof {
+            let mut proof = membership(gid);
+            proof
+                .primary_member_uids
+                .push(proof.primary_member_uids[0] ^ 1);
+            Ok(proof)
+        }
+        fn invited(gid: u32) -> Proof {
+            let mut proof = membership(gid);
+            proof
+                .explicit_member_uids
+                .push(proof.primary_member_uids[0] ^ 1);
+            Ok(proof)
+        }
+        fn misnamed(gid: u32) -> Proof {
+            Ok(membership(gid ^ 1))
         }
         let mode = |path: &Path, mode: u32| {
             fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
@@ -903,7 +922,16 @@ mod tests {
         mode(&paths.source, 0o770);
         assert!(prepared_digest(&paths, &revision).is_err());
         assert!(prepared_digest(&crowded, &revision).is_err());
+        for resolver in [invited, misnamed] {
+            crowded.groups = Some(resolver);
+            assert!(prepared_digest(&crowded, &revision).is_err());
+        }
         assert!(prepared_digest(&proved, &revision).is_ok());
+        let judged = fs::symlink_metadata(&paths.source).unwrap();
+        mode(&paths.source, 0o750);
+        assert!(root_unchanged(&paths, &judged, "changed").is_err());
+        mode(&paths.source, 0o770);
+        assert!(root_unchanged(&paths, &judged, "changed").is_ok());
         mode(&paths.source, 0o777);
         assert!(prepared_digest(&proved, &revision).is_err());
         mode(&paths.source, 0o770);

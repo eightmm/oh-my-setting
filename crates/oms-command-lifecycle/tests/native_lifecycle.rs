@@ -3563,7 +3563,7 @@ fn doctor_hook_evidence(
             fn group_resolver(&self) -> Option<GroupResolver> {
                 let calls = self.calls.get();
                 self.calls.set(calls + 1);
-                // The payload check and the trace open both see the initial proof.
+                // The command's payload proof and the trace open both see the initial proof.
                 if calls <= 1 {
                     Some(self.initial)
                 } else {

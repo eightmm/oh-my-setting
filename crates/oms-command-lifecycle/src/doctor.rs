@@ -2012,6 +2012,7 @@ pub(crate) fn run(
         let mut repair_paths = paths.clone();
         if let Some(row) = row {
             repair_paths.source = receipt::owner(&row)?;
+            repair_paths.prove_groups(services);
             if !repair_paths.source.join("rules/global-AGENTS.md").is_file() {
                 return r::fail(
                     "canonical receipt owner unavailable; refusing automatic replacement",
