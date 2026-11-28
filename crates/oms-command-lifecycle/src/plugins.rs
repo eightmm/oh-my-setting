@@ -728,6 +728,7 @@ mod tests {
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
         fs::create_dir_all(root.join("config")).unwrap();
         let paths = Paths {
+            groups: None,
             home: root.join("home"),
             source: root.join("source"),
             receipt: root.join("receipt"),

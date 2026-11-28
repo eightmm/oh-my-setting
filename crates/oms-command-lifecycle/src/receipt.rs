@@ -15,6 +15,8 @@ pub(crate) struct Paths {
     pub state: PathBuf,
     pub data: PathBuf,
     pub cwd: PathBuf,
+    /// Host account proof that lets a group-writable source root pass the payload checks.
+    pub groups: Option<oms_command_plan::services::GroupResolver>,
 }
 impl Paths {
     pub fn new(cwd: &Path, source: &Path) -> Result<Self> {
@@ -44,6 +46,7 @@ impl Paths {
             state,
             data,
             cwd,
+            groups: None,
         })
     }
     pub fn claude_settings(&self) -> Result<PathBuf> {

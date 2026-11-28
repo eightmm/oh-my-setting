@@ -506,6 +506,7 @@ pub(crate) fn execute(
         return crate::agy_hook::run(cwd, source, &options, flag, services);
     }
     let mut paths = Paths::new(cwd, source)?;
+    paths.groups = services.group_resolver();
     if tool != "tick"
         && let Some(repo) = options.path("--repo", &paths.cwd)?
     {

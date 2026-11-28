@@ -115,7 +115,8 @@ pub fn apply_release_with_services(
     output((|| {
         runtime::check(interrupted)?;
         runtime::native_host()?;
-        let paths = receipt::Paths::new(source, source)?;
+        let mut paths = receipt::Paths::new(source, source)?;
+        paths.groups = services.group_resolver();
         update::release(
             &paths,
             channel,
