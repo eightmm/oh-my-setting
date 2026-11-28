@@ -1240,6 +1240,7 @@ mod tests {
     fn mcp_profiles_survive_reapply_migration_and_owned_removal() {
         let scratch = r::Scratch::new().unwrap();
         let paths = Paths {
+            groups: None,
             home: scratch.0.join("home"),
             source: scratch.0.join("source"),
             receipt: scratch.0.join("config/install.json"),
@@ -1572,6 +1573,7 @@ mod tests {
         fs::create_dir_all(&codex).unwrap();
         fs::create_dir_all(root.join("config")).unwrap();
         let paths = Paths {
+            groups: None,
             home: root.join("home"),
             source: root.join("source"),
             receipt: root.join("receipt"),

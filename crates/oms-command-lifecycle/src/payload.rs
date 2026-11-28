@@ -75,6 +75,54 @@ fn names_allowed<'a>(mut names: impl Iterator<Item = &'a str> + Clone) -> Result
     }
     Ok(())
 }
+/// Every directory from `dir` up to the source root is owned by this account (or root) and
+/// writable by no one else. The source root alone may be group-writable when the host proves
+/// that group has this account as its only member, as a umask 002 clone on a user-private-group
+/// host is; the payload directories below it stay owner-only.
+fn owner_only_ancestors(paths: &Paths, dir: &Path, refusal: &str) -> Result<fs::Metadata> {
+    let uid = rustix::process::geteuid().as_raw();
+    let private_group = |gid: u32| {
+        paths
+            .groups
+            .and_then(|resolve| resolve(gid).ok())
+            .is_some_and(|proof| {
+                proof.gid == gid
+                    && proof
+                        .explicit_member_uids
+                        .iter()
+                        .all(|member| *member == uid)
+                    && proof.primary_member_uids == [uid]
+            })
+    };
+    let mut ancestor = dir;
+    while ancestor.starts_with(&paths.source) {
+        let m = fs::symlink_metadata(ancestor)?;
+        let foreign_write = m.mode() & 0o002 != 0
+            || m.mode() & 0o020 != 0 && (ancestor != paths.source || !private_group(m.gid()));
+        if !m.is_dir()
+            || m.file_type().is_symlink()
+            || foreign_write
+            || m.uid() != 0 && m.uid() != uid
+        {
+            return r::fail(refusal);
+        }
+        if ancestor == paths.source {
+            return Ok(m);
+        }
+        ancestor = ancestor.parent().unwrap();
+    }
+    r::fail(refusal)
+}
+/// Refuse when the source root was replaced or its owner, group or mode changed
+/// after `owner_only_ancestors` judged it.
+fn root_unchanged(paths: &Paths, before: &fs::Metadata, refusal: &str) -> Result<()> {
+    let now = fs::symlink_metadata(&paths.source)?;
+    let id = |m: &fs::Metadata| (m.dev(), m.ino(), m.uid(), m.gid(), m.mode());
+    if id(&now) != id(before) {
+        return r::fail(refusal);
+    }
+    Ok(())
+}
 pub(crate) fn verify(paths: &Paths, flag: &AtomicBool) -> Result<Payload> {
     let discovery = oms_bootstrap::Discovery::from_source_root(&paths.source)
         .map_err(|_| r::Error(2, "cannot establish native source authority".into()))?;
@@ -102,21 +150,7 @@ pub(crate) fn verify(paths: &Paths, flag: &AtomicBool) -> Result<Payload> {
         return r::fail("invalid native source revision");
     }
     let dir = paths.source.join("target/oms-native").join(&revision);
-    let mut ancestor = dir.as_path();
-    while ancestor.starts_with(&paths.source) {
-        let m = fs::symlink_metadata(ancestor)?;
-        if !m.is_dir()
-            || m.file_type().is_symlink()
-            || m.mode() & 0o022 != 0
-            || m.uid() != 0 && m.uid() != rustix::process::geteuid().as_raw()
-        {
-            return r::fail("unsafe native payload directory");
-        }
-        if ancestor == paths.source {
-            break;
-        }
-        ancestor = ancestor.parent().unwrap();
-    }
+    let root = owner_only_ancestors(paths, &dir, "unsafe native payload directory")?;
     protected(&dir.join("manifest.json"), false)?;
     protected(&dir.join("oms.sha256"), false)?;
     let row = r::parse(&r::read(&dir.join("manifest.json"), 4 * 1024 * 1024)?)?;
@@ -164,6 +198,7 @@ pub(crate) fn verify(paths: &Paths, flag: &AtomicBool) -> Result<Payload> {
                 .ok_or_else(|| r::Error(2, "native companion missing from proof".into()))
         })
         .collect::<Result<Vec<_>>>()?;
+    root_unchanged(paths, &root, "native source changed during validation")?;
     Ok(Payload {
         executable: proof.executable(),
         helper: proof.helper(),
@@ -495,22 +530,10 @@ pub(crate) fn valid_revision(revision: &str) -> Result<()> {
 pub(crate) fn prepared_digest(paths: &Paths, revision: &str) -> Result<String> {
     valid_revision(revision)?;
     let dir = paths.source.join("target/oms-native").join(revision);
-    let mut ancestor = dir.as_path();
-    while ancestor.starts_with(&paths.source) {
-        let m = fs::symlink_metadata(ancestor)?;
-        if !m.is_dir()
-            || m.file_type().is_symlink()
-            || m.mode() & 0o022 != 0
-            || m.uid() != 0 && m.uid() != rustix::process::geteuid().as_raw()
-        {
-            return r::fail("unsafe prepared native payload directory");
-        }
-        if ancestor == paths.source {
-            break;
-        }
-        ancestor = ancestor.parent().unwrap();
-    }
+    let refusal = "unsafe prepared native payload directory";
+    let root = owner_only_ancestors(paths, &dir, refusal)?;
     let payload = BuiltPayload::read(&dir, revision)?;
+    root_unchanged(paths, &root, refusal)?;
     Ok(r::hash(&payload.manifest))
 }
 
@@ -738,6 +761,7 @@ mod tests {
     }
     fn paths(root: &Path) -> Paths {
         Paths {
+            groups: None,
             home: root.join("home"),
             source: root.join("source"),
             receipt: root.join("receipt"),
@@ -859,10 +883,62 @@ mod tests {
             prepared_digest(&paths, &revision).unwrap(),
             r::hash(&imported.manifest)
         );
-        // A group-writable checkout root is refused (no group proof here).
-        fs::set_permissions(&paths.source, fs::Permissions::from_mode(0o770)).unwrap();
+        // A group-writable checkout root (a umask 002 clone) passes only with a host proof
+        // that this account is the group's only member; the cache below it stays owner-only.
+        type Proof = oms_command_plan::Result<oms_command_plan::services::GroupMembership>;
+        fn membership(gid: u32) -> oms_command_plan::services::GroupMembership {
+            oms_command_plan::services::GroupMembership {
+                gid,
+                explicit_member_uids: vec![],
+                primary_member_uids: vec![rustix::process::geteuid().as_raw()],
+            }
+        }
+        fn private(gid: u32) -> Proof {
+            Ok(membership(gid))
+        }
+        fn shared(gid: u32) -> Proof {
+            let mut proof = membership(gid);
+            proof
+                .primary_member_uids
+                .push(proof.primary_member_uids[0] ^ 1);
+            Ok(proof)
+        }
+        fn invited(gid: u32) -> Proof {
+            let mut proof = membership(gid);
+            proof
+                .explicit_member_uids
+                .push(proof.primary_member_uids[0] ^ 1);
+            Ok(proof)
+        }
+        fn misnamed(gid: u32) -> Proof {
+            Ok(membership(gid ^ 1))
+        }
+        let mode = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let (mut proved, mut crowded) = (paths.clone(), paths.clone());
+        proved.groups = Some(private);
+        crowded.groups = Some(shared);
+        mode(&paths.source, 0o770);
         assert!(prepared_digest(&paths, &revision).is_err());
-        fs::set_permissions(&paths.source, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(prepared_digest(&crowded, &revision).is_err());
+        for resolver in [invited, misnamed] {
+            crowded.groups = Some(resolver);
+            assert!(prepared_digest(&crowded, &revision).is_err());
+        }
+        assert!(prepared_digest(&proved, &revision).is_ok());
+        let judged = fs::symlink_metadata(&paths.source).unwrap();
+        mode(&paths.source, 0o750);
+        assert!(root_unchanged(&paths, &judged, "changed").is_err());
+        mode(&paths.source, 0o770);
+        assert!(root_unchanged(&paths, &judged, "changed").is_ok());
+        mode(&paths.source, 0o777);
+        assert!(prepared_digest(&proved, &revision).is_err());
+        mode(&paths.source, 0o770);
+        mode(&paths.source.join("target"), 0o775);
+        assert!(prepared_digest(&proved, &revision).is_err());
+        mode(&paths.source.join("target"), 0o755);
+        mode(&paths.source, 0o700);
         write(&cached.join(BUILT[0]), b"post-prepare corruption");
         assert!(prepared_digest(&paths, &revision).is_err());
         assert!(prepared_digest(&paths, "../other").is_err());
