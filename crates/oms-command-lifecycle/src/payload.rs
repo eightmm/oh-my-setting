@@ -552,7 +552,12 @@ fn read_bundle(
     {
         return r::fail("native bundle requires a trusted lowercase SHA-256 digest");
     }
-    protected(archive, false)?;
+    // The trusted digest authenticates the bytes read once below, so a group-writable
+    // download (umask 002) is accepted; a symlink or non-file still is not.
+    let m = fs::symlink_metadata(archive)?;
+    if !m.is_file() {
+        return r::fail("native bundle must be a regular file");
+    }
     let raw = r::read(archive, 1024 * 1024 * 1024)?;
     if r::hash(&raw) != expected {
         return r::fail("native bundle SHA-256 mismatch; no payload executed");
@@ -831,8 +836,8 @@ mod tests {
                     .unwrap()
                     .success()
             );
-            // tar honors a group-writable umask; the importer refuses that mode.
-            fs::set_permissions(&archive, fs::Permissions::from_mode(0o644)).unwrap();
+            // A group-writable download is fine: the digest authenticates the bytes.
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o664)).unwrap();
             r::hash(&fs::read(&archive).unwrap())
         };
         let flag = AtomicBool::new(false);
@@ -841,6 +846,10 @@ mod tests {
         assert_eq!(imported.built.len(), BUILT.len() + 1);
         assert!(read_bundle(&paths, &archive, &"0".repeat(64), &revision, &flag).is_err());
         assert!(read_bundle(&paths, &archive, &digest, &"2".repeat(40), &flag).is_err());
+        let linked = root.0.join("linked.tar.gz");
+        symlink(&archive, &linked).unwrap();
+        assert!(read_bundle(&paths, &linked, &digest, &revision, &flag).is_err());
+        fs::remove_file(&linked).unwrap();
         let mut wrong_platform = metadata.clone();
         wrong_platform["platform"] = "foreign-host".into();
         write(
