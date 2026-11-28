@@ -11,6 +11,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 const FIELDS: [&str; 4] = ["pid", "pid-start", "started", "owner"];
+/// Create missing directories owner-only: `oms_lock` refuses a group-writable lock
+/// parent, which a plain create under umask 002 would make.
+fn private_dirs(path: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
 fn clock() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -143,7 +151,7 @@ pub(crate) fn acquire(paths: &Paths, flag: &AtomicBool) -> Result<Guard> {
     {
         return r::fail("invalid lifecycle lock basename");
     }
-    fs::create_dir_all(path.parent().unwrap())?;
+    private_dirs(path.parent().unwrap())?;
     let pid = std::process::id();
     let generation = crate::update::process(pid, flag, &paths.cwd)
         .ok_or_else(|| {
@@ -208,7 +216,7 @@ pub(crate) fn acquire(paths: &Paths, flag: &AtomicBool) -> Result<Guard> {
     if claims.is_symlink() {
         return r::fail("unsafe lifecycle recovery claims");
     }
-    fs::create_dir_all(&claims)?;
+    private_dirs(&claims)?;
     let claimpath = claims.join(format!("{}.{}", clock(), owner));
     fs::DirBuilder::new().mode(0o700).create(&claimpath)?;
     initialize(&claimpath, &row)?;
@@ -275,5 +283,29 @@ pub(crate) fn acquire(paths: &Paths, flag: &AtomicBool) -> Result<Guard> {
             return Err(r::Error(75, "install lifecycle is busy".into()));
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_lock_parents_are_created_owner_only() {
+        let root = r::Scratch::new().unwrap();
+        let existing = root.0.join("cache");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(
+            &existing,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let locks = existing.join("oh-my-setting/locks");
+        private_dirs(&locks).unwrap();
+        for dir in [locks.parent().unwrap(), &locks] {
+            assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
+        }
+        assert_eq!(fs::metadata(&existing).unwrap().mode() & 0o777, 0o755);
+        private_dirs(&locks).unwrap();
     }
 }
