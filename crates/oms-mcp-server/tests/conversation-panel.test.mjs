@@ -2162,19 +2162,21 @@ test('v34 More sections read on first expand, sort PRs by failure and join resul
 
 test('v43 new-goal board picker reads on open only, shows non-excluded picks and feeds a pick to issue review',async()=>{
   const state={key:'b'.repeat(64)},f=moreFixture(state),git=f.tools.oms_panel_git_status;
-  let cand={status:'available',observed_at:'2026-06-01T09:00:00Z',itemsRead:41,incomplete:false,recommendationsOmitted:0,recommendations:[
+  const board={id:'PVT_1',state:'OPEN'};let cand={status:'available',board,observed_at:'2026-06-01T09:00:00Z',itemsRead:41,incomplete:false,recommendationsOmitted:0,recommendations:[
     {issue:'o/r#5',number:5,state:'recommended',reason:'ready_with_priority'},{issue:'O/R#6',number:6,state:'unverified',reason:'dependencies_unknown'},
-    {issue:'x/y#7',number:7,state:'recommended'},{issue:'o/r#8',number:8,state:'excluded',reason:'closed'}]};
-  const boards=[{id:'PVT_1',number:3,title:'Dev',state:'OPEN',items:[{number:5,title:'Five'}]},{id:null,state:'OPEN'},{id:'PVT_2',state:'CLOSED'}];
+    {issue:'x/y#7',number:7,state:'recommended'},{issue:'o/r#8',number:8,state:'excluded',reason:'closed'},
+    {issue:'o/r#12345678901',number:12345678901,state:'recommended'}],items:[{number:6,title:'Six'}]};
+  const boards=[{id:'PVT_1',number:3,title:'Dev',state:'OPEN',items:[{number:5,title:'Five'}]},{id:null,state:'OPEN'},{id:'PVT_2',state:'CLOSED'},{id:'PVT_3',title:'Ops',state:'OPEN'}];
   const tools={...f.tools,oms_panel_git_status:a=>{if(a.candidates){assert.equal(a.boardId,'PVT_1');return {github:{candidates:cand}};}
     const v=git(a);return {...v,github:{...v.github,work:{projects:{status:'available',items:boards}}}};}};
   const launch=async()=>{const p=await panel(['one'],dashboard,{locale:'en',timers:f.timers,tools});
     await p.open('input',{arguments:{project:'one'}});await settle();assert.equal(count(p,'oms_panel_git_status'),0);
     await p.event('new-goal','click');await settle();return p;};
   let p=await launch();assert.equal(count(p,'oms_panel_git_status'),2);
-  assert.equal(p.get('board-pick').hidden,false);assert.equal(p.get('bp-board').hidden,true);
+  assert.equal(p.get('board-pick').hidden,false);assert.equal(p.get('bp-board').hidden,false);assert.equal(p.get('bp-board').value,'PVT_1');
+  assert.deepEqual(kids(p.get('bp-board')).map(o=>[o.value,o.textContent]),[['PVT_1','Dev'],['PVT_3','Ops']]);
   const cards=kids(p.get('bp-list'));
-  assert.deepEqual(cards.map(c=>c.textContent),['#5 Five','#6 Recommendation unconfirmed']);
+  assert.deepEqual(cards.map(c=>c.textContent),['#5 Five','#6 SixRecommendation unconfirmed']);
   assert.equal(cards[0].type,'button');assert.equal(cards[1].getAttribute('data-tone'),'muted');
   assert.equal(p.get('bp-note').textContent,'41 items checked · '+new Date('2026-06-01T09:00:00Z').getHours().toString().padStart(2,'0')+':00');
   cards[0].dispatchEvent(new Event('click'));
@@ -2182,9 +2184,11 @@ test('v43 new-goal board picker reads on open only, shows non-excluded picks and
   assert.ok(!p.calls.some(c=>c.args?.issuePreview),'a pick does not skip the explicit issue review');
   // Reopening reuses both cached reads; an unavailable or partial board never reads as empty.
   p.get('launcher').close();await p.event('new-goal','click');await settle();assert.equal(count(p,'oms_panel_git_status'),2);
-  cand={status:'unavailable',recommendations:[]};p=await launch();
-  assert.equal(p.get('bp-note').textContent,'Board candidates unconfirmed');assert.equal(kids(p.get('bp-list')).length,0);
-  cand={status:'available',observed_at:'2026-06-01T09:00:00Z',itemsRead:'x',incomplete:true,recommendations:[
+  for(const bad of [{status:'unavailable',recommendations:[]},{status:'available',board,recommendations:null},
+    {status:'available',board:{id:'PVT_1',state:'CLOSED'},recommendations:[]},{status:'available',board:{id:'PVT_9',state:'OPEN'},recommendations:[]}]){
+    cand=bad;p=await launch();
+    assert.equal(p.get('bp-note').textContent,'Board candidates unconfirmed');assert.equal(kids(p.get('bp-list')).length,0);}
+  cand={status:'available',board,observed_at:'2026-06-01T09:00:00Z',itemsRead:'x',incomplete:true,recommendations:[
     {state:'excluded',reason:'status_not_ready'},{state:'excluded',reason:'status_not_ready'},{state:'excluded',reason:'brand_new'},{state:'excluded',reason:'closed'}]};
   p=await launch();
   const [none,...bars]=kids(p.get('bp-list'));assert.equal(none.textContent,'No candidate to pick right now');
