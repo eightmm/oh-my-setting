@@ -592,7 +592,7 @@ test('explicit control opens three managed Leads, preserves member chat and read
   await p.event('open-leads','click');
   assert.equal(p.calls.filter(c=>c.name===managedOpen).length,1);
   const claude=p.get('leads').children[1], opener=claude.children[1].children.find(e=>e.type==='button');
-  assert.equal(opener.textContent,'Ask Claude');assert.ok(!opener.hidden);
+  assert.equal(opener.textContent,'Open Claude');assert.ok(!opener.hidden);
   assert.equal(claude.children[2].tagName,'button');
   opener.dispatchEvent(new Event('click'));await setImmediate();
   assert.deepEqual({...p.calls.at(-1).args},{project:'one',room:main.room,provider:'claude'});
@@ -601,7 +601,7 @@ test('explicit control opens three managed Leads, preserves member chat and read
   await p.event('chat-back','click');assert.ok(opener.focused);
   spoof=true;opener.dispatchEvent(new Event('click'));await setImmediate();
   assert.equal(p.get('chat-messages').textContent,'');assert.match(p.get('chat-status').textContent,/Could not load/);
-  await choose(p,'ko');assert.match(opener.textContent,/Claude에게 질문/);
+  await choose(p,'ko');assert.match(opener.textContent,/Claude 세션 열기/);
   assert.equal(p.host.messages.length,0);
 });
 test('managed Lead composes privately, keeps scoped drafts and reconciles a lost acknowledgement with the same turn',async()=>{
@@ -673,7 +673,7 @@ test('Lead settings are private and lazy, with model-specific effort and explici
   await p.event('settings-toggle','click');
   assert.deepEqual({...p.calls.at(-1).args},{project:'one',provider:'claude',room:main.room,projectKey:'b'.repeat(64),leadRequestId:leadStatus({provider:'claude'},'ready').leads[0].requestId});
   assert.equal(p.get('settings-save').disabled,true);assert.match(p.get('settings-saved').textContent,/OMS routing default/);
-  assert.match(p.get('settings-scope').textContent,/read-only consultation.*next message.*not inherited/);
+  assert.match(p.get('settings-scope').textContent,/defaults to read-only.*next message.*not inherited/);
   assert.match(p.get('settings-catalog').textContent,/120 seconds/);
   p.get('settings-model').value='fixed';await p.event('settings-model','change');assert.ok(p.get('settings-effort').disabled);
   p.get('settings-model').value='select-level';await p.event('settings-model','change');assert.equal(p.get('settings-save').disabled,true);
@@ -786,7 +786,7 @@ test('a Lead reply renders as Markdown nodes, Enter sends, and Stop ends a runni
   assert.deepEqual(kids(md).map(e=>e.tagName.toLowerCase()),['p','p','ul','pre']);
   assert.equal(md.textContent,'PlanUse oms land now.onetwo<b>raw</b>');assert.ok(!kids(md).some(e=>/^b$/i.test(e.tagName)));
   assert.equal(kids(kids(md)[1]).map(e=>e.tagName?.toLowerCase()).filter(Boolean).join(),'code,strong');
-  assert.match(p.get('chat-text').placeholder,/Message AGY · Enter to send/);
+  assert.match(p.get('chat-text').placeholder,/Message AGY session · .*Enter to send/);
   const key=async extra=>{p.get('chat-text').dispatchEvent(Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter',...extra}));await setImmediate();};
   p.get('chat-text').value='Go';await p.event('chat-text','input');
   await key({shiftKey:true});assert.equal(sent,undefined);
@@ -918,7 +918,7 @@ test('starting Leads use bounded sequential status reads until ready, scoped awa
   p.host.delayTool=managedRead;await tick();assert.equal(polls().length,0);
   p.host.release();await setImmediate();assert.equal(polls()[0][1].ms,12000);
   status='ready';await tick();assert.equal(polls().length,0);
-  assert.match(p.get('leads').textContent,/Ask Claude/);
+  assert.match(p.get('leads').textContent,/Open Claude/);
   assert.equal(p.calls.filter(c=>c.name===managedOpen).length,1);
   status='starting';await p.event('refresh','click');const start=now;
   while(polls().length){await tick();assert.ok(now-start<=120000);}
@@ -1256,7 +1256,7 @@ test('v33 tones split decision from failure, rank the presence dot and keep the 
   assert.ok(html.indexOf('id="inspect-open"')>html.indexOf('id="more-results"'));
   assert.equal(p.get('leads-heading').textContent,'Leads 3');
   const ko=await panel(['one'],dashboard,{locale:'ko'});assert.equal(ko.get('leads-heading').textContent,'Lead 3');
-  assert.equal(ko.get('leads-help').textContent,'질문은 읽기 전용 상담 · 작업 배정은 Main에서');
+  assert.equal(ko.get('leads-help').textContent,'각 Lead는 독립 native CLI 세션입니다 · 세션에서 바로 확인·실행');
 });
 test('criteria lead the bar when the whole list is projected, and the plan bar returns when none are recorded',async()=>{
   const criterion=(id,status,stale=false)=>({id,label:'Criterion '+id,status,evidence:[{reference:'artifact:'+id,kind:'verification',status:'passed',stale}],evidenceOmitted:0});
@@ -1492,7 +1492,7 @@ test('individual Lead connection sends only the selected provider and never save
   connect.dispatchEvent(new Event('click'));await setImmediate();
   const sent=p.calls.find(c=>c.name===managedOpen).args;
   assert.equal(sent.project,'one');assert.equal(sent.room,main.room);assert.equal(sent.projectKey,'b'.repeat(64));assert.deepEqual([...sent.providers],['claude']);
-  assert.match(p.get('leads').children[1].textContent,/Ask Claude/);
+  assert.match(p.get('leads').children[1].textContent,/Open Claude/);
   assert.ok(p.get('leads').children[0].textContent.includes('Connect Codex'));
   assert.equal(p.get('lead-auto').checked,false);assert.equal(memory.size,0);
 });
@@ -2240,9 +2240,9 @@ test('pending-turn polling pauses visibly and slot badges change only after a co
     return v;
   }}});
   assert.equal([...jobs.values()].filter(v=>v.ms>=4000 && v.ms<=15000).length,0);
-  assert.match(p.get('leads').children[0].textContent,/Ask Codex/);
+  assert.match(p.get('leads').children[0].textContent,/Open Codex/);
   assert.match(p.get('leads').children[1].textContent,/Reply pending/);
-  assert.match(p.get('leads').children[2].textContent,/Ask AGY.*Answer withheld by the safety scan/);
+  assert.match(p.get('leads').children[2].textContent,/Open AGY.*Answer withheld by the safety scan/);
   await choose(p,'ko');assert.match(p.get('leads').children[2].textContent,/안전 검사로 답변이 보류되었습니다/);
   await choose(p,'en');
   for(const [turnState,enRe,koRe] of [
@@ -2609,7 +2609,7 @@ test('mcp-app hosts open direct Lead chat without a Room or kickoff round and ke
   assert.equal(p.get('lead-settings').hidden,true);
   assert.equal(p.get('open-leads').hidden,true);
   const codexSlot=p.get('leads').children[0];
-  const opener=codexSlot.children[1].children.find(e=>e.type==='button' && e.textContent==='Ask Codex');
+  const opener=codexSlot.children[1].children.find(e=>e.type==='button' && e.textContent==='Open Codex');
   assert.ok(opener && !opener.hidden);
   opener.dispatchEvent(new Event('click'));await setImmediate();
   assert.equal(p.get('conversation').open,true);
@@ -2684,7 +2684,7 @@ test('chatgpt-panel enables project-scoped Lead chat without a Codex Room and fe
   });
   assert.equal(p.get('lead-settings').hidden,true);
   const agySlot=p.get('leads').children[2];
-  const opener=agySlot.children[1].children.find(e=>e.type==='button' && e.textContent==='Ask AGY');
+  const opener=agySlot.children[1].children.find(e=>e.type==='button' && e.textContent==='Open AGY');
   assert.ok(opener && !opener.hidden);
   opener.dispatchEvent(new Event('click'));await setImmediate();
   assert.equal(p.get('conversation').open,true);
@@ -2906,4 +2906,125 @@ test('provider avatars use crisp brand SVG icons without overflow:hidden clippin
   await p.event('refresh','click');
   assert.equal(p.get('avatar').getAttribute('data-provider'),'unknown-prov');
   assert.equal(p.get('avatar').textContent,'–');
+});
+
+test('v46 Lead session workspace renders session bar, copies CLI resume, toggles write mode, streams tools and handles slash commands',async()=>{
+  assert.ok(Buffer.byteLength(html)<256*1024,'conversation-panel.html must stay strictly under 256 KiB');
+  const key='b'.repeat(64),copied=[];
+  const sessions={codex:randomUUID(),claude:randomUUID(),agy:randomUUID()};
+  const turnsBy={codex:[{role:'user',text:'Prior write edit',turnId:randomUUID(),status:'replied',mode:'write'}],claude:[],agy:[]};
+  const turnStates=new Map();
+  let streamPhase=0;
+  const p=await panel(['one'],{project:'one',goal:'Lead CLI session workspace'},{
+    locale:'en',
+    host:'Antigravity',
+    navigator:{clipboard:{writeText:async t=>copied.push(t)}},
+    timers:{setTimeout:()=>0,clearTimeout(){}},
+    tools:{
+      oms_list_projects:()=>({projects:['one'],projectKeys:{one:key},binding:'catalog',readOnly:false,leadChat:true}),
+      [managedRead]:a=>{
+        const all=['codex','claude','agy'].map(prov=>({provider:prov,status:'ready',requestId:'12345678-1234-8234-8234-123456789ab'+['codex','claude','agy'].indexOf(prov)}));
+        const leads=a.provider?all.filter(r=>r.provider===a.provider):all;
+        const out={projectKey:key,room:null,leads};
+        if(a.provider){
+          out._private={
+            room:null,provider:a.provider,requestId:leads[0].requestId,status:'ready',
+            transcript:{turns:turnsBy[a.provider],cursor:null,hasMore:false},
+            session:{
+              selection:{model:a.provider==='codex'?'gpt-5.4':null,effort:a.provider==='codex'?'high':null},
+              lastServed:null,
+              nativeSession:{id:sessions[a.provider],source:'provider-result',scope:'invocation',resumable:true}
+            }
+          };
+          if(a.turnId)out.turn={turnId:a.turnId,status:turnStates.get(a.turnId)||'not_found'};
+        }
+        return out;
+      },
+      oms_send_lead_message:a=>{
+        const cnt=p.calls.filter(c=>c.name==='oms_send_lead_message'&&c.args.turnId===a.turnId).length;
+        if(a.provider==='codex'&&cnt===1){
+          turnStates.set(a.turnId,'not_found');
+          return {projectKey:key,room:null,leads:[{provider:'codex',status:'ready',requestId:a.leadRequestId}],turn:{turnId:a.turnId,status:'not_found'}};
+        }
+        turnStates.set(a.turnId,'running');
+        turnsBy[a.provider].push({role:'user',text:a.text,turnId:a.turnId,status:'running',mode:a.mode==='write'?'write':'read-only'});
+        return {projectKey:key,room:null,leads:[{provider:a.provider,status:'ready',requestId:a.leadRequestId}],turn:{turnId:a.turnId,status:'running'}};
+      },
+      oms_read_lead_stream:a=>{
+        streamPhase++;
+        return {
+          _private:{
+            room:null,provider:a.provider,requestId:a.leadRequestId,status:'ready',
+            stream:{turnId:a.turnId,status:'running',text:'Running checks\n',tool:'Run cargo test',tools:['Read src/panel.rs','Edit src/panel.rs','Run cargo test'],end:null,cursor:42}
+          },
+          projectKey:key,room:null,leads:[{provider:a.provider,status:'ready',requestId:a.leadRequestId}]
+        };
+      },
+      oms_stop_lead_message:a=>{
+        turnStates.set(a.turnId,'stopped');
+        return {projectKey:key,room:null,leads:[{provider:a.provider,status:'ready',requestId:a.leadRequestId}],turn:{turnId:a.turnId,status:'stopped'}};
+      },
+      oms_lead_settings:a=>({
+        structuredContent:{projectKey:key,provider:a.provider,leadRequestId:a.leadRequestId,revision:'1'.repeat(64)},
+        _meta:{leadSettings:{projectKey:key,provider:a.provider,leadRequestId:a.leadRequestId,revision:'1'.repeat(64),
+          selection:{model:null,effort:null},options:[{model:'claude-sonnet-4-6',source:'catalog',efforts:['high'],fixed:false,requiresEffort:false}],
+          lastServed:null,nativeSession:{id:sessions[a.provider],source:'provider-result',scope:'invocation',resumable:true},
+          scope:{target:'lead-conversation',appliesTo:'next-message',inheritsToWorkers:false,mode:'read-only-consultation',continuity:'oms-thread'}}}
+      })
+    }
+  });
+
+  // 1. Open Codex session: session bar shows model pill, read-only default, short ID, write badge on write turn, and CLI copy.
+  const openProv=idx=>p.get('leads').children[idx].children[1].children.find(e=>e.type==='button');
+  openProv(0).dispatchEvent(new Event('click'));await setImmediate();
+  assert.equal(p.get('chat-back').textContent,'← Back');
+  assert.equal(p.get('chat-session-bar').hidden,false);
+  assert.equal(p.get('chat-mode').textContent,'Read-only');
+  assert.equal(p.get('chat-model-pill').textContent,'gpt-5.4 · high');
+  assert.equal(p.get('chat-resume-copy').hidden,false);
+  assert.equal(p.get('chat-resume-copy').textContent,'Copy #'+sessions.codex.slice(0,8));
+  assert.ok(!p.get('chat-settings').textContent.includes(sessions.codex));
+  assert.match(p.get('chat-messages').textContent,/Write/);
+  await p.event('chat-resume-copy','click');
+  assert.equal(copied.at(-1),'codex resume '+sessions.codex);
+
+  // 2. Toggle mode to Write + retry preserves mode: 'write' and live stream renders #chat-tools.
+  await p.event('chat-mode','click');
+  assert.equal(p.get('chat-mode').textContent,'Write');
+  assert.equal(p.get('chat-mode').getAttribute('data-tone'),'warn');
+  p.get('chat-text').value='Patch panel';await p.event('chat-text','input');
+  await p.event('chat-compose','submit');await setImmediate();
+  let sendCalls=p.calls.filter(c=>c.name==='oms_send_lead_message');
+  assert.equal(sendCalls.at(-1).args.mode,'write');
+  await p.event('chat-check','click');await setImmediate();
+  sendCalls=p.calls.filter(c=>c.name==='oms_send_lead_message');
+  assert.equal(sendCalls.length,2);
+  assert.equal(sendCalls.at(-1).args.mode,'write');
+  assert.ok(streamPhase>=1);
+  assert.equal(p.get('chat-tools').hidden,false);
+  assert.deepEqual(p.get('chat-tools').children.map(e=>e.textContent),['Read src/panel.rs','Edit src/panel.rs','Run cargo test']);
+
+  // 3. Slash commands work locally without calling oms_send_lead_message.
+  const sentBefore=p.calls.filter(c=>c.name==='oms_send_lead_message').length;
+  p.get('chat-text').value='/stop';await p.event('chat-text','input');await p.event('chat-compose','submit');await setImmediate();
+  assert.equal(p.calls.filter(c=>c.name==='oms_stop_lead_message').length,1);
+  p.get('chat-text').value='/new';await p.event('chat-text','input');await p.event('chat-compose','submit');await setImmediate();
+  assert.equal(p.get('chat-fresh').checked,true);
+  p.get('chat-text').value='/mode read';await p.event('chat-text','input');await p.event('chat-compose','submit');await setImmediate();
+  assert.equal(p.get('chat-mode').textContent,'Read-only');
+  p.get('chat-text').value='/help';await p.event('chat-text','input');await p.event('chat-compose','submit');await setImmediate();
+  assert.match(p.get('chat-delivery').textContent,/Commands: \/new/);
+  assert.equal(p.calls.filter(c=>c.name==='oms_send_lead_message').length,sentBefore);
+
+  // 4. Claude and AGY resume CLI copy formats + /model opening settings.
+  await p.event('chat-back','click');
+  openProv(1).dispatchEvent(new Event('click'));await setImmediate();
+  await p.event('chat-resume-copy','click');
+  assert.equal(copied.at(-1),'claude --resume '+sessions.claude);
+  p.get('chat-text').value='/model claude-sonnet-4-6';await p.event('chat-text','input');await p.event('chat-compose','submit');await setImmediate();
+  assert.equal(p.get('chat-settings').hidden,false);
+  await p.event('chat-back','click');
+  openProv(2).dispatchEvent(new Event('click'));await setImmediate();
+  await p.event('chat-resume-copy','click');
+  assert.equal(copied.at(-1),'agy --conversation '+sessions.agy);
 });

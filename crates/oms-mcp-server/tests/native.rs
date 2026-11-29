@@ -365,7 +365,7 @@ fn cross_host_project_reads() {
             json!([{"type":"aux_pane","title":"OMS"},{"type":"global","title":"OMS"}])
         );
         let uri = &opener["_meta"]["ui"]["resourceUri"];
-        assert_eq!(uri, "ui://oms/conversation-panel/v45.html");
+        assert_eq!(uri, "ui://oms/conversation-panel/v46.html");
         assert_eq!(opener["_meta"]["openai/outputTemplate"], *uri);
         let view = c.call("resources/read", json!({"uri":uri}));
         let html = view["result"]["contents"][0]["text"].as_str().unwrap();
@@ -3860,6 +3860,7 @@ fn lead_turn_failure_degrades_per_row() {
     let streamed = &res["result"]["_meta"]["leadConversation"]["stream"];
     assert_eq!(streamed["text"], "Partial **reply**\n");
     assert_eq!(streamed["tool"], "Read AGENTS.md");
+    assert_eq!(streamed["tools"], json!(["Read AGENTS.md"]));
     assert_eq!(streamed["status"], "running");
     assert_eq!(streamed["cursor"], lines.len());
     assert!(!res["result"]["content"].to_string().contains("Partial"));
@@ -4125,6 +4126,65 @@ fn project_scoped_lead_conversations() {
     assert_eq!(
         std::fs::read_to_string(source.join("resumed-session")).unwrap(),
         turn3_session
+    );
+
+    // Lead session summary attaches privately on read; write mode records bound write receipts and rejects mismatches.
+    let read_cov = app.tool(
+        read,
+        json!({"project":"approved","projectKey":key,"provider":"codex"}),
+    );
+    good(&read_cov);
+    assert_eq!(
+        read_cov["result"]["_meta"]["leadConversation"]["session"]["nativeSession"]["id"],
+        "a2000000-0000-4000-8000-000000000002"
+    );
+    assert_eq!(
+        read_cov["result"]["_meta"]["leadConversation"]["session"]["selection"],
+        json!({"model":"gpt-6-astra","effort":"high"})
+    );
+    let turn5 = "10000000-0000-4000-8000-0000000000a5";
+    bad(
+        &app.tool(
+            send,
+            json!({"project":"approved","projectKey":key,"provider":"codex","leadRequestId":codex_req,"turnId":turn5,"text":"Edit file","mode":"unsafe"}),
+        ),
+        "Invalid Lead execution mode",
+    );
+    good(&app.tool(
+        send,
+        json!({"project":"approved","projectKey":key,"provider":"codex","leadRequestId":codex_req,"turnId":turn5,"text":"Edit file","mode":"write"}),
+    ));
+    until(|| {
+        runs() == 6
+            && std::fs::read_dir(repo.join(".oms/artifacts/mcp"))
+                .unwrap()
+                .all(|e| e.unwrap().path().join("status").exists())
+    });
+    let write_turn_rec: Value = serde_json::from_slice(
+        &std::fs::read(anchor_dir.join(format!("lead-turn-{turn5}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(write_turn_rec["write"], json!(true));
+    bad(
+        &app.tool(
+            send,
+            json!({"project":"approved","projectKey":key,"provider":"codex","leadRequestId":codex_req,"turnId":turn5,"text":"Edit file","mode":"read-only"}),
+        ),
+        "already belongs",
+    );
+    let write_conv = app.tool(
+        read,
+        json!({"project":"approved","projectKey":key,"provider":"codex"}),
+    );
+    good(&write_conv);
+    assert_eq!(
+        write_conv["result"]["_meta"]["leadConversation"]["transcript"]["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["turnId"] == turn5 && t["role"] == "user")
+            .unwrap()["mode"],
+        "write"
     );
 
     // Security boundaries remain enforced: bad projectKey, unknown alias, room in mcp-app, delegated child.
@@ -4767,7 +4827,7 @@ fn conversation_panel() {
         json!([{"type":"thread"}])
     );
     let uri = &tools[0]["_meta"]["ui"]["resourceUri"];
-    assert_eq!(uri, "ui://oms/conversation-panel/v45.html");
+    assert_eq!(uri, "ui://oms/conversation-panel/v46.html");
     for name in [
         "oms_panel_usage",
         "oms_panel_project_graph",
@@ -4865,6 +4925,7 @@ fn conversation_panel() {
         json!("ui://oms/conversation-panel/v42.html"),
         json!("ui://oms/conversation-panel/v43.html"),
         json!("ui://oms/conversation-panel/v44.html"),
+        json!("ui://oms/conversation-panel/v45.html"),
     ] {
         let historical = read(&mut c, &historical_uri);
         assert_eq!(historical["uri"], historical_uri);
@@ -10988,7 +11049,7 @@ fn main() {
             fixture_config,
         )
         .unwrap()
-        .serve_connection(&mut std::io::stdin().lock(), &mut std::io::stdout())
+        .serve_connection(&mut std::io::stdin().lock(), &mut std::io::stdout(), None)
         .unwrap();
         return;
     }

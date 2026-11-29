@@ -18,8 +18,9 @@ mod lead_plan_context;
 mod lead_turns;
 pub(crate) use lead_turns::LeadTurnCache;
 
-const URI: &str = "ui://oms/conversation-panel/v45.html";
+const URI: &str = "ui://oms/conversation-panel/v46.html";
 const HOME_URI: &str = "ui://oms/home/v1.html";
+const V45: &str = "ui://oms/conversation-panel/v45.html";
 const V44: &str = "ui://oms/conversation-panel/v44.html";
 const V43: &str = "ui://oms/conversation-panel/v43.html";
 const V42: &str = "ui://oms/conversation-panel/v42.html";
@@ -237,7 +238,7 @@ fn checked_peer_directory(
     thread: &str,
     binding: &str,
     recovering: bool,
-    message: Option<(&str, &Value)>,
+    message: Option<(&str, &Value, bool)>,
 ) -> PanelResult<Option<PathBuf>> {
     use crate::storage::Directory;
     let dir = match Directory::run(repo, op, recovering) {
@@ -302,9 +303,14 @@ fn checked_peer_directory(
     if proof["operation"] != op
         || proof["thread"] != thread
         || proof["kind"] != "ask"
-        || message.is_some_and(|(digest, route)| {
+        || message.is_some_and(|(digest, route, write)| {
             proof["lead_followup"] != true
                 || proof["prompt_sha256"] != digest
+                || proof
+                    .get("lead_write")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    != write
                 || if route["model"].is_null() {
                     proof.get("lead_route").is_some()
                 } else {
@@ -539,7 +545,7 @@ pub(super) fn definitions(profile: ToolProfile) -> Value {
     let mut send = make(
         SEND_LEAD,
         "Send a user's explicit message to this Lead's existing OMS conversation. Repeated submissions with the same turn ID never start another call.",
-        json!({"project":project,"projectKey":{"type":"string","pattern":"^[0-9a-f]{64}$"},"room":ident,"provider":{"type":"string","enum":LEAD_PROVIDERS},"leadRequestId":{"type":"string","format":"uuid"},"turnId":turn_id,"text":{"type":"string","minLength":1,"maxLength":4000},"newSession":{"type":"boolean","description":"Start a fresh native provider session for this message instead of resuming the last observed session. Preserves OMS thread history."}}),
+        json!({"project":project,"projectKey":{"type":"string","pattern":"^[0-9a-f]{64}$"},"room":ident,"provider":{"type":"string","enum":LEAD_PROVIDERS},"leadRequestId":{"type":"string","format":"uuid"},"turnId":turn_id,"text":{"type":"string","minLength":1,"maxLength":4000},"newSession":{"type":"boolean","description":"Start a fresh native provider session for this message instead of resuming the last observed session. Preserves OMS thread history."},"mode":{"type":"string","enum":["read-only","write"],"description":"Execution mode for this Lead turn: read-only (default) or workspace write."}}),
         &["projectKey", "provider", "leadRequestId", "turnId", "text"],
         true,
     );
@@ -1656,6 +1662,7 @@ impl Server<'_> {
                             | V42
                             | V43
                             | V44
+                            | V45
                     )
                 ) =>
             {
@@ -1724,6 +1731,7 @@ impl Server<'_> {
                         "turnId",
                         "text",
                         "newSession",
+                        "mode",
                     ],
                     STOP_LEAD => &[
                         "project",
@@ -3404,6 +3412,7 @@ impl Server<'_> {
             } else {
                 Value::Null
             };
+            let mut session = None;
             if status == "ready" && prior["operation"].is_string() {
                 let kickoff = prior["operation"]
                     .as_str()
@@ -3450,6 +3459,7 @@ impl Server<'_> {
                         );
                     } else {
                         turn = conversation.exchange(self, name, args, &mut transcript, current)?;
+                        session = conversation.session_summary(self).ok();
                     }
                     // A stream page carries its own turn status; skip the second lookup.
                     match (!stream).then(|| conversation.latest(self, true, bound)) {
@@ -3475,9 +3485,11 @@ impl Server<'_> {
             }
             row["status"] = json!(status);
             if selected.is_some() && private.is_none() {
-                private = Some(
-                    json!({"room":room,"provider":provider,"requestId":request,"status":status,"transcript":transcript}),
-                );
+                let mut conv = json!({"room":room,"provider":provider,"requestId":request,"status":status,"transcript":transcript});
+                if let Some(session) = session {
+                    conv["session"] = session;
+                }
+                private = Some(conv);
             }
             rows.push(row);
         }
@@ -3766,6 +3778,7 @@ impl Server<'_> {
                             "requestId": request,
                             "status": "ready",
                             "transcript": {"turns": [], "cursor": Value::Null, "hasMore": false},
+                            "session": {"selection": {"model": Value::Null, "effort": Value::Null}, "lastServed": Value::Null, "nativeSession": Value::Null},
                         }));
                     }
                     rows.push(row);
@@ -3836,6 +3849,7 @@ impl Server<'_> {
                     bound()?;
                     return Ok(summary);
                 }
+                let mut session = None;
                 if stream {
                     let stream = conversation.stream_page(self, args, current)?;
                     private = Some(json!({
@@ -3858,6 +3872,7 @@ impl Server<'_> {
                     }));
                 } else {
                     turn = conversation.exchange(self, name, args, &mut transcript, current)?;
+                    session = conversation.session_summary(self).ok();
                 }
                 match (!stream).then(|| conversation.latest(self, true, bound)) {
                     None => {}
@@ -3868,13 +3883,17 @@ impl Server<'_> {
                     }
                 }
                 if private.is_none() {
-                    private = Some(json!({
+                    let mut conv = json!({
                         "room": Value::Null,
                         "provider": provider,
                         "requestId": request,
                         "status": "ready",
                         "transcript": transcript,
-                    }));
+                    });
+                    if let Some(session) = session {
+                        conv["session"] = session;
+                    }
+                    private = Some(conv);
                 }
             } else {
                 match lead_turns::Conversation::open(repo, &anchor_op, &binding, &lead, provider)

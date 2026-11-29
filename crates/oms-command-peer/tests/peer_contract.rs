@@ -10706,3 +10706,126 @@ fn native_lead_answer_fixture(provider: &str) {
         },
     )
 }
+
+#[test]
+fn lead_write_runs_directly_in_repo_only_with_private_receipt_and_streams() {
+    let fixture = provider_repo();
+    fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let hash = |data: &[u8]| oms_command_peer::storage::hash(data);
+    let kickoff_binding = "b".repeat(64);
+    let kickoff_op = format!(
+        "ask-20261125T000000Z-{}",
+        hash(format!("assignment-operation/{kickoff_binding}").as_bytes())
+    );
+    let follow_binding = "c".repeat(64);
+    let follow_op = format!(
+        "ask-20261125T000001Z-{}",
+        hash(format!("assignment-operation/{follow_binding}").as_bytes())
+    );
+    let follow_path = fixture.0.join(".oms/artifacts/mcp").join(&follow_op);
+    provider_isolated_with_env(
+        "lead_write_runs_directly_in_repo_only_with_private_receipt_and_streams",
+        "private",
+        &[
+            ("OMS_PEER_LEAD_OBSERVATION", &follow_op),
+            ("OMS_PEER_LEAD_WRITE", "1"),
+            ("OMS_PEER_CANCEL_DIR", follow_path.to_str().unwrap()),
+        ],
+        || {
+            let dir = PathBuf::from(std::env::var_os("OMS_PEER_CANCEL_DIR").unwrap());
+            let repo = std::mem::ManuallyDrop::new(Repo(dir.ancestors().nth(4).unwrap().into()));
+            let op = dir.file_name().unwrap().to_str().unwrap().to_owned();
+            let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+            success(run(
+                &repo,
+                source,
+                "thread",
+                &["new", "--live", "--no-current", "--id", &kickoff_op],
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let id = "12345678-1234-4234-8234-123456789abc";
+            let stream = [
+                serde_json::json!({"type":"thread.started","thread_id":id}),
+                serde_json::json!({"type":"item.started","item":{"type":"command_execution","command":"cargo check"}}),
+                serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":"edited"}}),
+                serde_json::json!({"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":3}}),
+            ]
+            .map(|r| r.to_string())
+            .join("\n");
+            let fixture_script = format!(
+                "#!/bin/sh\n[ -z \"$OMS_PEER_LEAD_OBSERVATION\" ] || exit 6\n[ -z \"$OMS_PEER_LEAD_WRITE\" ] || exit 7\nprintf '%s|%s\\n' \"$(pwd -P)\" \"$*\" >> \"$HOME/codex-write-log\"\ncat >/dev/null\ncat <<'END'\n{stream}\nEND\n"
+            );
+            fs::write(
+                PathBuf::from(std::env::var_os("HOME").unwrap()).join("bin/codex"),
+                fixture_script,
+            )
+            .unwrap();
+            let answers = dir.join("answers");
+            // Missing lead_write=true in launch.json stays read-only in a disposable worktree.
+            let mut meta = serde_json::json!({"operation":op,"thread":kickoff_op,"kind":"ask","targets":["codex"],"answer_storage":"operation","panel_assignment":follow_binding,"lead_followup":true,"lead_write":true});
+            let mut launch = serde_json::json!({"thread":kickoff_op,"kind":"ask","targets":["codex"],"preserve_current":true,"lead_followup":follow_binding});
+            fs::write(dir.join("meta.json"), meta.to_string()).unwrap();
+            fs::write(dir.join("launch.json"), launch.to_string()).unwrap();
+            success(run(
+                &repo,
+                source,
+                "peer-ask",
+                &[
+                    "--providers",
+                    "codex",
+                    "--thread",
+                    &kickoff_op,
+                    "--no-current",
+                    "--prompt",
+                    "Inspect only",
+                    "--artifact-dir",
+                    answers.to_str().unwrap(),
+                    "--no-task",
+                    "--no-memory",
+                ],
+            ));
+            // Authorized follow-up runs directly in repo with workspace-write and still streams tools.
+            meta["lead_write"] = serde_json::json!(true);
+            launch["lead_write"] = serde_json::json!(true);
+            fs::write(dir.join("meta.json"), meta.to_string()).unwrap();
+            fs::write(dir.join("launch.json"), launch.to_string()).unwrap();
+            success(run(
+                &repo,
+                source,
+                "peer-ask",
+                &[
+                    "--providers",
+                    "codex",
+                    "--thread",
+                    &kickoff_op,
+                    "--no-current",
+                    "--prompt",
+                    "Edit workspace",
+                    "--artifact-dir",
+                    answers.to_str().unwrap(),
+                    "--no-task",
+                    "--no-memory",
+                ],
+            ));
+            let log = fs::read_to_string(
+                PathBuf::from(std::env::var_os("HOME").unwrap()).join("codex-write-log"),
+            )
+            .unwrap();
+            let lines: Vec<_> = log.lines().collect();
+            assert_eq!(lines.len(), 2, "{log}");
+            let repo_canon = repo.0.canonicalize().unwrap();
+            assert!(
+                !lines[0].starts_with(&format!("{}|", repo_canon.display())),
+                "{log}"
+            );
+            assert!(lines[0].contains("--sandbox read-only"), "{log}");
+            assert!(
+                lines[1].starts_with(&format!("{}|", repo_canon.display())),
+                "{log}"
+            );
+            assert!(lines[1].contains("--sandbox workspace-write"), "{log}");
+            let activity = fs::read_to_string(dir.join("lead-stream.jsonl")).unwrap();
+            assert!(activity.contains("Run cargo check"), "{activity}");
+        },
+    );
+}
