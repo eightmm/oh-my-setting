@@ -2793,10 +2793,10 @@ test('provider avatars use crisp brand SVG icons without overflow:hidden clippin
   const avatarRule=style.match(/\.avatar\{([^}]+)\}/)?.[1]||'';
   assert.doesNotMatch(avatarRule,/overflow\s*:\s*hidden/,'avatar must not clip ::after presence dots');
   assert.match(style,/\.avatar:is\(\[data-provider=codex\],\[data-provider=claude\],\[data-provider=agy\]\)::before\{[^}]*background:var\(--mark\) center \/ var\(--mark-size,100%\) no-repeat/);
-  assert.match(style,/--blossom:url\("data:image\/svg\+xml;base64,[^"]+"\)/);
+  assert.match(style,/--blossom:url\("data:image\/svg\+xml,%3Csvg [^"]+"\)/);
   assert.match(style,/\.avatar\[data-provider=codex\]::before\{[^}]*-webkit-mask:var\(--blossom\)/);
   for(const prov of ['claude','agy']){
-    assert.match(style,new RegExp(`\\.avatar\\[data-provider=${prov}\\]\\{[^}]*--mark:url\\("data:image\\/svg\\+xml;base64,[^"]+"\\)`));
+    assert.match(style,new RegExp(`\\.avatar\\[data-provider=${prov}\\]\\{[^}]*--mark:url\\("data:image\\/svg\\+xml,%3Csvg [^"]+"\\)`));
   }
   assert.doesNotMatch(style,/data:image\/webp;base64/);
 
