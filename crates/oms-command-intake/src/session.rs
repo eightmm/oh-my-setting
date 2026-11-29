@@ -58,14 +58,15 @@ fn text_ok(raw: &str, max_chars: usize, allow_newlines: bool) -> bool {
             .all(|c| !c.is_control() || (allow_newlines && matches!(c, '\n' | '\t')))
 }
 
+// The unknown key is withheld: it is unscanned caller text and could be anything.
 fn exact_keys(obj: &Map<String, Value>, allowed: &[&str], what: &str) -> Result<(), String> {
-    match obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        Some(k) => Err(format!(
-            "{what} has unknown field '{}' (expected {})",
-            k.escape_debug(),
+    if obj.keys().all(|k| allowed.contains(&k.as_str())) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} has an unknown field (expected only {})",
             allowed.join(", ")
-        )),
-        None => Ok(()),
+        ))
     }
 }
 
@@ -450,6 +451,8 @@ mod tests {
         for value in refused {
             assert!(parse(value.clone()).is_err(), "accepted {value}");
         }
+        let unknown = parse(json!({ "summary": "s", "unscanned-marker-key": 1 })).unwrap_err();
+        assert!(!unknown.contains("unscanned-marker-key"), "{unknown}");
         let both = parse(json!({
             "summary": "Title",
             "links": [{ "label": "PR", "url": "https://example.com/pr/1?x=1#y" }],
