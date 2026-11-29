@@ -1221,7 +1221,9 @@ pub(crate) fn handoff(
             }
             body.push('\n');
             if !args.has("allow-sensitive") {
-                safety::outbound(body.as_bytes())?;
+                // Transcripts routinely name home paths; withholding the flagged
+                // lines keeps the handoff instead of refusing the whole capture.
+                body = safety::redact_handoff(&body)?;
             }
             let path = if args.has("out") {
                 PathBuf::from(args.get("out"))
@@ -1369,7 +1371,7 @@ fn antigravity_handoff(repo: &Path, args: &Args, context: &Context<'_>) -> Resul
     }
     body.push_str("\n## Last assistant summary\n(antigravity assistant output not available from history.jsonl)\n");
     if !args.has("allow-sensitive") {
-        safety::outbound(body.as_bytes())?;
+        body = safety::redact_handoff(&body)?;
     }
     let output = if args.has("out") {
         PathBuf::from(args.get("out"))

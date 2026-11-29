@@ -774,6 +774,7 @@ fn precompact_handoff_keeps_dissent_until_valid_resolution() {
 #[test]
 fn codex_precompact_captures_exact_transcript_beyond_discovery_limit() {
     use serde_json::json;
+    use std::io::Write;
 
     let tmp = TempDir::new("precompact");
     let home = tmp.path().join("home");
@@ -796,6 +797,26 @@ fn codex_precompact_captures_exact_transcript_beyond_discovery_limit() {
     let sid = "precompact-exact-session";
     let transcript = sessions.join("2026/11/18/rollout-exact.jsonl");
     codex_handoff_rollout(&transcript, &repo, sid);
+    // Real transcripts name home paths and sometimes secrets, so the capture
+    // must keep the turn with paths made home-relative and withhold the rest.
+    // The child re-runs with the parent's HOME, so read it back from the env.
+    let home = std::env::var("HOME").unwrap();
+    let own = format!("open {home}/proj/notes.md");
+    let foreign = ["see /ho", "me/someone/proj/lib.rs"].concat();
+    let flagged = ["api", "_tok", "en", "=", "example", "123"].concat();
+    let extra = [own, foreign, flagged]
+        .iter()
+        .map(|m| {
+            json!({"type":"event_msg","payload":{"type":"user_message","message":m}}).to_string()
+                + "\n"
+        })
+        .collect::<String>();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap()
+        .write_all(extra.as_bytes())
+        .unwrap();
     for i in 0..8192 {
         fs::write(sessions.join(format!("sibling-{i}.txt")), b"").unwrap();
     }
@@ -846,6 +867,14 @@ fn codex_precompact_captures_exact_transcript_beyond_discovery_limit() {
     let capture = fs::read_to_string(&captures[0]).unwrap();
     assert!(capture.contains(&format!("- session: {sid}")));
     assert!(capture.contains("second exact user turn"));
+    assert!(capture.contains("open ~/proj/notes.md"), "{capture}");
+    assert!(capture.contains("see ~/proj/lib.rs"), "{capture}");
+    assert!(!capture.contains(&home), "{capture}");
+    assert!(!capture.contains("example123"), "{capture}");
+    assert!(
+        capture.contains("line(s) withheld by the outbound scan"),
+        "{capture}"
+    );
 }
 
 #[test]

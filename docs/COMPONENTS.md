@@ -1632,7 +1632,10 @@ records one capped line (100/110/60 characters) in the packet's Decisions.
 `oms session-handoff capture` carries the newest 5 (`OMS_HANDOFF_DECISIONS`)
 within 1024 bytes (`OMS_HANDOFF_DECISION_BYTES`, minimum 256) as a
 `## Decisions (recorded ...)` block, oldest dropped first with a dropped count.
-No model call.
+No model call. Capture rewrites home paths to `~` and replaces any line the
+outbound scan still flags with an `[oms-redacted:CLASS]` marker, counting the
+withheld lines at the end, so a transcript that names a home path still yields
+a handoff; `--allow-sensitive` writes it unredacted.
 
 Explicit project `recall` also points at session handoff digests. The head of
 each digest still under `.oms/handoffs/` (newest 200, first 8 KiB, machine
