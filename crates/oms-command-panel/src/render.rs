@@ -993,18 +993,6 @@ pub fn calls(report: &Value) -> Vec<Value> {
                 worker_elapsed(report, call, observed)
             };
             call["board_elapsed"] = json!(elapsed.as_deref().unwrap_or("—"));
-            // Recorded run time only: a long row is not judged alive or stuck.
-            if call["role"] != "main"
-                && elapsed.is_some()
-                && matches!(
-                    text(call, "state"),
-                    "starting" | "running" | "working" | "verifying"
-                )
-                && oms_panel_core::metrics::stamp(&call["started_at"])
-                    .is_some_and(|started| observed - started > LONG_RUN_SECONDS)
-            {
-                call["board_long_run"] = true.into();
-            }
         }
     }
     let direct: BTreeSet<_> = direct_work(report, &output, overall_main(room, &output))
@@ -1674,6 +1662,28 @@ fn panel_main_has_live_children(report: &Value, call: &Value) -> bool {
 }
 
 fn apply_board_projection(report: &Value, all: &mut Vec<Value>) {
+    project_board_rows(report, all);
+    // Marked after projection so peer activity rows count too. Recorded run
+    // time only: a long row is not judged alive or stuck.
+    let Some(observed) = oms_panel_core::metrics::stamp(&report["generated_at"]) else {
+        return;
+    };
+    for call in all.iter_mut() {
+        if call["role"] != "main"
+            && !known_elapsed(call).is_empty()
+            && matches!(
+                text(call, "state"),
+                "starting" | "running" | "working" | "verifying"
+            )
+            && oms_panel_core::metrics::stamp(&call["started_at"])
+                .is_some_and(|started| observed - started > LONG_RUN_SECONDS)
+        {
+            call["board_long_run"] = true.into();
+        }
+    }
+}
+
+fn project_board_rows(report: &Value, all: &mut Vec<Value>) {
     if report["collection"]["ok"] != true || report["capacity_stale"] == true {
         return;
     }
@@ -2966,8 +2976,10 @@ fn fold_repeats(
         let mut first = BTreeMap::new();
         let mut folds = Vec::new();
         for (index, call) in all.iter().enumerate() {
+            // A long run keeps its own row and elapsed time.
             if call["role"] == "main"
                 || call["native_child"] == true
+                || long_run(call)
                 || collapsed_history(nav, call)
                 || fold_inactive(nav, call)
             {
@@ -8918,6 +8930,8 @@ mod tests {
             ("w-3", "Long run", "working", Some(10_000 - 3_660)),
             ("w-4", "Unstarted run", "running", None),
             ("w-5", "Held run", "blocked", Some(10_000 - 7_200)),
+            ("w-6", "Long run", "working", Some(10_000 - 3_000)),
+            ("w-7", "Oldest run", "running", Some(10_000 - 7_200)),
         ] {
             participants.push(
                 json!({"participant": id, "alias": "patch-admit", "role": "worker",
@@ -8930,22 +8944,29 @@ mod tests {
         }
         let report = json!({"generated_at": 10_000, "collection": {"ok": true}, "capacity_stale": false,
             "room": {"id": "room-r", "owner": "main-1", "participants": participants},
-            "room_attempts": attempts});
+            "room_attempts": attempts,
+            "board": {"activity": [{"provider": "codex", "tool": "peer-review", "state": "running",
+                "elapsed": "1h30m", "started_at": 10_000 - 5_400, "worktree": "wt-peer"}]}});
         let read = BTreeMap::new();
         let board = frame(&report, &Default::default(), 120, 30, &read);
         let joined = board.join("\n");
         let at = |needle: &str| board.iter().position(|line| line.contains(needle));
-        let divider = at("> 1h · 2").unwrap_or_else(|| panic!("{joined}"));
-        for kept in ["Recent run", "Unstarted run", "Held run"] {
+        let divider = at("> 1h · 4").unwrap_or_else(|| panic!("{joined}"));
+        for kept in ["Recent run", "Unstarted run", "Held run", "50m"] {
             assert!(at(kept).unwrap() < divider, "{kept}: {joined}");
         }
-        assert!(divider < at("Long run").unwrap(), "{joined}");
+        // Peer activity counts, and identical long runs never fold.
+        let long: Vec<_> = board[divider + 1..]
+            .iter()
+            .filter_map(|line| {
+                ["1h01m", "1h30m", "2h00m"]
+                    .into_iter()
+                    .find(|e| line.contains(e))
+            })
+            .collect();
+        assert_eq!(long, ["1h01m", "1h30m", "2h00m", "2h00m"], "{joined}");
         assert!(
-            at("Long run").unwrap() < at("Oldest run").unwrap(),
-            "{joined}"
-        );
-        assert!(
-            !board[divider].contains('\x1b') && !joined.contains("stuck"),
+            !board[divider].contains('\x1b') && !joined.contains("stuck") && !joined.contains('×'),
             "{joined}"
         );
         // Selection walks the painted order.
@@ -8953,12 +8974,13 @@ mod tests {
             .iter()
             .map(|call| text(call, "title").to_owned())
             .collect();
-        assert_eq!(titles[titles.len() - 2..], ["Long run", "Oldest run"]);
+        assert_eq!(titles[titles.len() - 2..], ["Oldest run", "Oldest run"]);
+        assert_eq!(titles[titles.len() - 4], "Long run");
         // The divider costs a row, so a short page drops the oldest run first.
         let short = (10..30)
             .map(|height| frame(&report, &Default::default(), 120, height, &read).join("\n"))
-            .find(|board| board.contains("Long run") && !board.contains("Oldest run"));
-        assert!(short.is_some_and(|board| board.contains("> 1h · 2")));
+            .find(|board| board.contains("1h01m") && !board.contains("2h00m"));
+        assert!(short.is_some_and(|board| board.contains("> 1h · 4")));
         let colored = frame_styled(&report, &Default::default(), 120, 30, &read, true, false);
         let line = colored.iter().find(|line| line.contains("> 1h")).unwrap();
         assert!(

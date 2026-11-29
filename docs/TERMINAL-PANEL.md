@@ -3076,7 +3076,8 @@ name and keep the state tag's color.
 
 In Overview, a running provider-card row whose recorded start is more than an hour old moves to
 the end of its provider card under a plain `> 1h · N` line, newest first, so a short page drops
-the oldest one first. The line is always expanded and each row keeps its elapsed time. It reads
+the oldest one first. The line is always expanded, and each row, peer activity included, keeps its elapsed time
+and never folds. It reads
 recorded start times only: it is not process liveness and does not mark a run stuck. A row with
 no recorded start, a paused or blocked row, and a direct row under the main stay where they are.
 
