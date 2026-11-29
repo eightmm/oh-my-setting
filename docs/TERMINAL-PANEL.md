@@ -3541,6 +3541,21 @@ Sources: [Desktop shared configuration](https://code.claude.com/docs/en/desktop#
 
 ### Desktop projects and per-project panels
 
+The conversation panel's **Recorded operation** button reads the selected project's
+existing autopilot status only when opened or explicitly refreshed. It shows the
+recorded phase, retained reason, task-cycle reservations and concurrent writer limit.
+These describe the operation record; live Worker activity and goal acceptance keep
+their own evidence. A proposal review waits for Main's plan review. An absent record
+and an unavailable read are shown separately, and a failed read clears the earlier
+operation summary. Ordinary snapshot polling does not query this optional view.
+
+**Prepare a request for the current Main** is available beside the goal's evidence
+controls when the current Main conversation is verified. A viewed operation can
+supply its bounded reason to the editable draft. Preparing or adding that draft does
+not run, resume or decide an operation. Project or Main changes invalidate the old
+observation and draft; project-only Claude and AGY observations do not acquire a
+conversation route through this view.
+
 Host-side desktop project map and per-project panel commands manage
 `oh-my-setting/desktop-projects.json` (or `OMS_PANEL_PROJECTS_FILE`),
 `desktop-project-areas.json`, and `desktop-project-panels.json` (`0600` private

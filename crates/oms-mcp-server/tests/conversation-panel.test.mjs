@@ -1147,7 +1147,7 @@ test('fixed roles keep distinct conversations together and leave unknown or unbo
   assert.equal(slots.length,3);
   const buttons=slots[1].children.filter(e=>e.tagName==='button');
   assert.equal(buttons.length,2);assert.match(buttons[1].textContent,/Documentation.*Write the guide/);
-  assert.match(slots[2].textContent,/OMS Lead · AGY.*In review/);assert.match(p.get('lead-note').textContent,/part of/);
+  assert.match(slots[2].textContent,/OMS Lead · AGY.*Awaiting review/);assert.match(p.get('lead-note').textContent,/part of/);
   for(const [i,button] of buttons.entries()){
     button.dispatchEvent(new Event('click'));await setImmediate();
     assert.equal(p.calls.at(-1).args.participant,[lead,second][i].participant);
@@ -1354,7 +1354,7 @@ test('state badges carry a semantic tone and the progress bar follows the progre
 test('v33 tones split decision from failure, rank the presence dot and keep the header to three groups',async()=>{
   const p=await panel(['one'],dashboard,{locale:'en'});
   const tone=state=>p.run('stateTone('+JSON.stringify(state)+')');
-  for(const state of ['waiting_for_input','waiting_for_review','waiting_approval','blocked'])assert.equal(tone(state),'decision',state);
+  for(const state of ['waiting_input','waiting_for_input','waiting_for_review','waiting_approval','blocked','review'])assert.equal(tone(state),'decision',state);
   for(const state of ['failed','timed_out','guard_stop','rejected','interrupted','orphaned'])assert.equal(tone(state),'failure',state);
   for(const state of ['degraded','unconfirmed','unavailable','queued','',null])assert.equal(tone(state),'muted',String(state));
   assert.equal(tone('running'),'active');assert.equal(tone('verified'),'done');
@@ -1370,6 +1370,31 @@ test('v33 tones split decision from failure, rank the presence dot and keep the 
   assert.equal(p.get('leads-heading').textContent,'Leads 3');
   const ko=await panel(['one'],dashboard,{locale:'ko'});assert.equal(ko.get('leads-heading').textContent,'Lead 3');
   assert.equal(ko.get('leads-help').textContent,'질문은 읽기 전용 상담 · 작업 배정은 Main에서');
+});
+
+test('review waits stay distinct from live work, and native input waits use a readable decision badge',async()=>{
+  const d=mainLeadDashboard(),p=await panel(['one'],d,{locale:'en',tools:{[managedRead]:mainLeadStatus}});
+  const mainRun=d.conversationAttempts.find(r=>r.id==='m'),peer=d.conversationAttempts.find(r=>r.id==='l');
+  assert.ok(peer);
+  const presence=provider=>p.run(`leadSlots.get('${provider}').avatar.getAttribute('data-presence')`);
+  mainRun.state='review';peer.state='review';await p.event('refresh','click');
+  assert.equal(p.get('avatar').getAttribute('data-presence'),'decision');
+  assert.match(p.get('main-status').textContent,/Awaiting review/);
+  assert.equal(presence('codex'),'decision');
+  assert.equal(presence('claude'),'decision');
+  const parallel={room:main.room,id:'parallel-claude',parentAttempt:'m',tool:'panel-native-assignment',provider:'claude'};
+  d.conversationAttempts.push(parallel);
+  for(const state of ['running','in_review','verifying']){
+    parallel.state=state;await p.event('refresh','click');
+    assert.equal(p.run(`stateTone('${state}')`),'active');
+    assert.equal(presence('codex'),'decision','the Main record is still awaiting review');
+    assert.equal(presence('claude'),'working','a second same-provider assignment is still doing work');
+  }
+  mainRun.state='waiting_input';await p.event('refresh','click');
+  assert.equal(p.get('avatar').getAttribute('data-presence'),'decision');
+  assert.match(p.get('main-status').textContent,/Awaiting input/);
+  await choose(p,'ko');assert.match(p.get('main-status').textContent,/입력 대기/);
+  assert.equal(p.run("stateLabel('review')"),'검토 대기');
 });
 test('criteria lead the bar when the whole list is projected, and the plan bar returns when none are recorded',async()=>{
   const criterion=(id,status,stale=false)=>({id,label:'Criterion '+id,status,evidence:[{reference:'artifact:'+id,kind:'verification',status:'passed',stale}],evidenceOmitted:0});
@@ -1593,6 +1618,168 @@ test('goal evidence separates repository criteria, task readiness and a scoped c
   assert.equal(p.get('criteria-summary').textContent,'');assert.equal(p.get('outcome').hidden,true);
   await p.open('input',{arguments:{project:'two'}});
   assert.equal(p.get('followup-panel').hidden,true);assert.equal(p.get('followup-text').value,'');
+});
+
+const runTool='oms_panel_run_status';
+function operationRecord(){return {schema:1,kind:'oms-panel-run-status',scope:'repository',readOnly:true,availability:'available',
+  record:{stage:'parked',updated:'2026-11-29T04:05:06Z',reasonCode:'acceptance-gap'},
+  next:{action:'propose-revision',reason:'Review the retained failure evidence before another attempt.'},
+  limits:{unit:'task-cycles',used:2,remaining:3,maxCycles:5,maxConcurrentWriters:2,replansRemaining:1},
+  evidence:{ownerId:'owner_'+'1'.repeat(32),planId:'plan_'+'2'.repeat(32),head:'a'.repeat(40),decisionSha256:'d'.repeat(64)}};}
+function operationTools(read){return {oms_list_projects:()=>({projects:['one'],projectKeys:{one:'b'.repeat(64)}}),
+  [managedRead]:a=>mainLeadStatus(a),[runTool]:read};}
+
+test('recorded operation is an explicit read, keeps task-cycle limits separate and prepares only a current Main draft',async()=>{
+  let reply=operationRecord();
+  const d={...mainLeadDashboard(),goal:'Coordinate the rollout',
+    planReadiness:{available:true,scope:'repository',tasks:[{id:'unrelated-task',title:'Another task',reason:'parent-review-pending'}]}};
+  const p=await panel(['one'],d,{locale:'en',context:true,tools:operationTools(()=>reply)});
+  assert.equal(count(p,runTool),0);assert.equal(p.get('followup-open').hidden,false);
+  assert.doesNotMatch(html.match(/<section id="goal-evidence"[\s\S]*?<\/section>/)[0],/id="followup-open"/);
+  assert.match(html,/\.journey-actions\{[^}]*flex-wrap:wrap/);
+  assert.match(html,/<button id="run-open"[^>]*aria-controls="run-status"/);
+  await p.event('evidence-toggle','click');await p.event('refresh','click');
+  assert.equal(count(p,runTool),0,'criteria disclosure and ordinary snapshot refresh do not read operation state');
+  await p.event('run-open','click');
+  assert.equal(count(p,runTool),1);assert.deepEqual({...p.calls.find(c=>c.name===runTool).args},{project:'one'});
+  assert.equal(p.get('run-open').getAttribute('aria-expanded'),'true');
+  assert.match(html,/<p id="run-summary" role="status">/);
+  assert.match(p.get('run-summary').textContent,/Recorded operation.*Progress paused.*acceptance-gap.*retained failure evidence/);
+  assert.match(p.get('run-limits').textContent,/Task-cycle reservations: 2 used.*3\/5 remaining.*Concurrent writer limit: 2/);
+  assert.match(p.get('run-checked').textContent,/Record updated.*2026-11-29T04:05:06Z/);
+  assert.equal(p.get('outcome').hidden,true);
+  const mark=p.calls.length;await p.event('followup-open','click');
+  assert.match(p.get('followup-text').value,/Coordinate the rollout.*Recorded operation/s);
+  assert.doesNotMatch(p.get('followup-text').value,/Task:|unrelated-task|owner_|plan_|decisionSha256/);
+  assert.equal(p.calls.length,mark,'preparing a draft performs no OMS action');
+  await p.event('followup-add','click');
+  const context=p.host.contexts.at(-1).structuredContent;
+  assert.equal(context.kind,'oms-followup-draft');assert.equal(Object.hasOwn(context,'task'),false);
+  assert.match(context.summary,/acceptance-gap/);
+  assertPrivateFindingOmitted(p.host.contexts.at(-1),Object.values(reply.evidence));
+  assert.equal(p.host.messages.length,0);
+  await p.event('followup-close','click');
+  reply={...operationRecord(),record:{stage:'driving',updated:'2026-11-29T04:06:00Z',reasonCode:'driving'}};
+  await p.event('refresh','click');assert.equal(count(p,runTool),1);
+  assert.match(p.get('run-summary').textContent,/Progress paused/,'manual observation remains labelled with its own recorded time');
+  await p.event('run-refresh','click');assert.equal(count(p,runTool),2);
+  assert.match(p.get('run-summary').textContent,/Execution phase recorded/);
+  reply={...operationRecord(),record:{stage:'proposal-review',updated:'2026-11-29T04:07:00Z',reasonCode:'proposal-review'}};
+  await p.event('run-refresh','click');assert.match(p.get('run-summary').textContent,/Awaiting Main plan review/);
+  await choose(p,'ko');assert.match(p.get('run-summary').textContent,/Main 계획 검토 대기/);
+  assert.match(p.get('run-limits').textContent,/예약된 작업 실행 2회.*남은 한도 3\/5회.*동시 작성 작업 한도 2개/);
+  assert.equal(p.get('approval-card').hidden,true);
+});
+
+test('operation absence, unavailable reads, legacy limits and completed records do not imply goal completion',async()=>{
+  let reply=operationRecord();
+  const p=await panel(['one'],mainLeadDashboard(),{locale:'en',tools:operationTools(()=>reply)});
+  await p.event('run-open','click');
+  for(const availability of ['absent','unavailable']){
+    reply={schema:1,kind:'oms-panel-run-status',scope:'repository',readOnly:true,availability,record:null,next:null,limits:null,evidence:null};
+    await p.event('run-refresh','click');
+    assert.match(p.get('run-summary').textContent,availability==='absent'?/No operation is recorded/:/Operation status unavailable/);
+    assert.equal(p.get('run-limits').textContent,'');assert.equal(p.get('run-checked').textContent,'');
+    assert.equal(p.get('outcome').hidden,true);
+  }
+  reply=operationRecord();reply.record.stage='done';reply.record.reasonCode='done';reply.limits.used=7;reply.limits.remaining=0;reply.limits.maxConcurrentWriters=null;
+  await p.event('run-refresh','click');
+  assert.match(p.get('run-summary').textContent,/Completion phase recorded/);
+  assert.match(p.get('run-limits').textContent,/7 used.*0\/5 remaining.*Concurrent writer limit: Status unknown/);
+  assert.equal(p.get('outcome').hidden,true,'only independent goal acceptance controls the completion banner');
+  assert.ok(!p.calls.some(c=>/start|decide|resume|stop|open_lead/.test(c.name)));
+});
+
+test('malformed or foreign operation observations never retain a successful summary or its draft source',async()=>{
+  let reply=operationRecord(),fail=false;
+  const p=await panel(['one'],mainLeadDashboard(),{locale:'en',context:true,tools:operationTools(()=>{if(fail)throw Error('optional read failed');return reply;})});
+  await p.event('run-open','click');await p.event('followup-open','click');
+  const contexts=p.host.contexts.length;fail=true;await p.event('run-refresh','click');
+  assert.match(p.get('run-summary').textContent,/Operation status unavailable/);
+  assert.doesNotMatch(p.get('run-summary').textContent,/retained failure evidence/);
+  assert.equal(p.get('followup-add').disabled,true);assert.equal(p.get('followup-copy').disabled,true);
+  assert.match(p.get('followup-status').textContent,/prepare a new draft/);
+  await p.event('followup-add','click');assert.equal(p.host.contexts.length,contexts);
+  assert.equal(p.run('hostToolsUnavailable'),false);assert.equal(p.get('refresh').disabled,false);
+  fail=false;await p.event('followup-close','click');
+  const changes=[
+    r=>r.scope='room',r=>r.readOnly=false,r=>r.record.stage=['driving'],r=>r.record.updated='not a date',
+    r=>r.record.reasonCode=['parked'],r=>r.next.reason='not\ntrusted',r=>r.next.action='launch',
+    r=>r.limits.unit='tokens',r=>r.limits.remaining=4,r=>r.limits.maxConcurrentWriters=0,
+    r=>r.evidence.ownerId=['owner_'+'1'.repeat(32)],r=>r.evidence.head='foreign',
+    r=>{r.availability='absent';r.record=null;},r=>delete r.evidence,
+  ];
+  for(const change of changes){reply=operationRecord();change(reply);await p.event('run-refresh','click');
+    assert.match(p.get('run-summary').textContent,/Operation status unavailable/);assert.equal(p.get('run-limits').textContent,'');}
+  p.host.toolError=params=>params.name===runTool?{code:-32601,message:'Tool not found'}:null;
+  await p.event('run-refresh','click');
+  assert.equal(p.run('hostToolsUnavailable'),false,'an older host can still use the rest of the panel');
+  assert.equal(p.get('refresh').disabled,false);assert.equal(p.get('followup-open').hidden,false);
+});
+
+test('a queued operation draft rechecks its observation and edited text before adding host context',async()=>{
+  for(const change of ['operation-unavailable','edited-text']){
+    let reply=operationRecord();const copied=[];
+    const p=await panel(['one'],mainLeadDashboard(),{locale:'en',context:true,
+      navigator:{clipboard:{writeText:async text=>copied.push(text)}},tools:operationTools(()=>reply)});
+    await p.event('run-open','click');await p.event('followup-open','click');
+    const mark=p.host.contexts.length;
+    p.run('contextQueue=new Promise(resolve=>{window.releaseContext=resolve})');
+    await p.event('followup-add','click');
+    assert.equal(p.host.contexts.length,mark,'the earlier context update still holds the queue');
+    if(change==='operation-unavailable'){
+      reply={schema:1,kind:'oms-panel-run-status',scope:'repository',readOnly:true,availability:'unavailable',record:null,next:null,limits:null,evidence:null};
+      await p.event('run-refresh','click');
+      assert.equal(p.get('followup-add').disabled,true);assert.equal(p.get('followup-copy').disabled,true);
+      await p.event('followup-copy','click');assert.equal(copied.length,0,'the invalid operation draft cannot be copied');
+      assert.match(p.get('followup-status').textContent,/prepare a new draft/);
+    }else{
+      p.get('followup-text').value='Revised request';await p.event('followup-text','input');
+    }
+    p.window.releaseContext(true);await setImmediate();await setImmediate();
+    assert.equal(p.host.contexts.length,mark,change+' must prevent the queued draft delivery');
+    assert.equal(p.run('contextKey'),undefined,'a rejected queued draft must not claim to be delivered');
+    assert.equal(p.host.messages.length,0);
+  }
+});
+
+test('late operation reads cannot cross a Main replacement, project selection, closed section or stale snapshot',async()=>{
+  for(const change of ['main','project','close','stale','teardown']){
+    const d=mainLeadDashboard();let offline=false;
+    const p=await panel(['one','two'],d,{locale:'en',tools:{
+      ...operationTools(operationRecord),oms_list_projects:()=>({projects:['one','two'],projectKeys:{one:'b'.repeat(64),two:'c'.repeat(64)}}),
+      oms_panel_snapshot:()=>{if(offline)throw Error('snapshot unavailable');return {dashboard:d};},
+    }});
+    await p.open('input',{arguments:{project:'one'}});
+    p.host.delayTool=runTool;await p.event('run-open','click');
+    const release=p.host.release;assert.ok(release);assert.equal(p.get('run-status').getAttribute('aria-busy'),'true');
+    if(change==='main'){d.conversationMain.attempt='next-main';d.conversationAttempts[0].id='next-main';await p.event('refresh','click');}
+    if(change==='project')await p.open('input',{arguments:{project:'two'}});
+    if(change==='close')await p.event('run-open','click');
+    if(change==='stale'){offline=true;await p.event('refresh','click');assert.equal(p.run('staleView'),true);}
+    if(change==='teardown'){p.notify({id:99,method:'ui/resource-teardown',params:{}});await setImmediate();}
+    release();await setImmediate();await setImmediate();
+    assert.equal(p.get('run-status').hidden,true,change);assert.equal(p.get('run-summary').textContent,'',change);
+    assert.equal(p.run('runView'),null,change);assert.equal(p.get('followup-panel').hidden,true,change);
+  }
+});
+
+test('an operation read rechecks physical project binding and read-only Main observations gain no conversation authority',async()=>{
+  let key='b'.repeat(64),reply=operationRecord();
+  const p=await panel(['one'],mainLeadDashboard(),{locale:'en',tools:{...operationTools(()=>{key='c'.repeat(64);return reply;}),
+    oms_list_projects:()=>({projects:['one'],projectKeys:{one:key}})}});
+  await p.event('run-open','click');assert.match(p.get('run-summary').textContent,/Operation status unavailable/);
+  assert.equal(p.get('run-limits').textContent,'');assert.equal(p.run('hostToolsUnavailable'),false);
+  for(const provider of ['claude','agy']){
+    const observed={id:'observed-main',tool:'panel-main',role:'main',room:'observed-room',provider,state:'working',coordination:'lead-main',mainLeadProvider:provider==='agy'?'antigravity':provider};
+    const q=await panel(['one'],{conversationBinding:'unconfirmed',currentRoom:observed.room,main:observed},{locale:'en',readOnly:true,tools:{
+      ...operationTools(operationRecord),oms_list_projects:()=>({projects:['one'],projectKeys:{one:'b'.repeat(64)},readOnly:true})}});
+    await q.event('run-open','click');assert.match(q.get('run-summary').textContent,/Recorded operation/);
+    assert.equal(q.get('followup-open').hidden,true);assert.equal(q.get('header-main').hidden,true);
+    await q.event('followup-open','click');assert.equal(q.get('followup-panel').hidden,true);
+    assert.deepEqual([...new Set(q.calls.map(c=>c.name))].sort(),['oms_list_projects','oms_panel_snapshot',runTool].sort());
+    assert.equal(q.host.messages.length,0);assert.equal(q.host.links.length,0);
+  }
 });
 
 test('individual Lead connection sends only the selected provider and never saves auto-open',async()=>{

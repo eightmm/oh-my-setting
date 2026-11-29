@@ -313,7 +313,7 @@ fn cross_host_project_reads() {
         );
         let listed = c.call("tools/list", json!({}));
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 17);
         assert!(tools.iter().any(
             |t| t["name"] == "oms_panel_work_items" && t["annotations"]["readOnlyHint"] == true
         ));
@@ -365,7 +365,7 @@ fn cross_host_project_reads() {
             json!([{"type":"aux_pane","title":"OMS"},{"type":"global","title":"OMS"}])
         );
         let uri = &opener["_meta"]["ui"]["resourceUri"];
-        assert_eq!(uri, "ui://oms/conversation-panel/v46.html");
+        assert_eq!(uri, "ui://oms/conversation-panel/v47.html");
         assert_eq!(opener["_meta"]["openai/outputTemplate"], *uri);
         let view = c.call("resources/read", json!({"uri":uri}));
         let html = view["result"]["contents"][0]["text"].as_str().unwrap();
@@ -2086,6 +2086,307 @@ fn packaged_remote_catalog(source: &Path, repo: &Path, home: &Path) {
     assert_eq!(
         registry_summary(&projects(&mut catalog)),
         json!({"projects":["operator"],"binding":"catalog","readOnly":true,"leadChat":true})
+    );
+}
+
+fn panel_run_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Temp::new();
+    let source = t.source();
+    let repo = t.repo();
+    std::fs::create_dir(repo.join(".oms")).unwrap();
+    let other = source.join("other-checkout");
+    std::fs::create_dir_all(other.join(".oms")).unwrap();
+    let dir = source.join("test-config/oh-my-setting");
+    std::fs::create_dir_all(&dir).unwrap();
+    let map = dir.join("desktop-projects.json");
+    let bind = |value: Value| {
+        std::fs::write(&map, value.to_string()).unwrap();
+        std::fs::set_permissions(&map, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    bind(json!({"fixture":repo}));
+    let name = "oms_panel_run_status";
+    let args = json!({"project":"fixture"});
+    let private = "private-status-material-never-relay";
+    let owner = format!("owner_{}", "a".repeat(32));
+    let plan = format!("plan_{}", "b".repeat(32));
+    let spec = "c".repeat(64);
+    let proposal = json!({"path":repo.join(private),"sha256":"d".repeat(64)});
+    let native = json!({
+        "receipt":{"schema":1,"kind":"autopilot-run","owner_id":owner,"repo":repo,
+            "stage":"parked","updated":"2026-11-29T01:02:03Z","spec_sha256":spec,
+            "proposal":proposal,"contract":{"max_cycles":5,"max_writers":2},
+            "diagnostic":{"reason_code":"tasks-exhausted","message":private}},
+        "plan":{"plan_id":plan,"tasks":[{"task":private}]},
+        // The native producer returns the latest repository terminal, which may
+        // belong to another owner. It must never become completion evidence here.
+        "terminal":{"kind":"terminal","owner_id":"another-owner","status":"success","reason":private},
+        "next_action":{"schema":1,"kind":"autopilot-next-action","owner_id":owner,
+            "receipt_sha256":"e".repeat(64),"plan_sha256":"f".repeat(64),"head":"1".repeat(40),
+            "tree":"2".repeat(40),"spec_sha256":spec,"stage":"parked","action":"inspect",
+            "allowed_actions":["inspect","stop","wait"],"reason_code":"tasks-exhausted",
+            "reason":"Inspect the preserved cause or bind a canonical external wait; unchanged failures are not retried",
+            "budget":{"cycles_spent":2,"cycles_remaining":3,"replans_spent":0,"replans_remaining":1},
+            "proposal":proposal,"plan_id":plan,"decision_sha256":"3".repeat(64),
+            "commands":[{"argv":["oms",private]}],"review":{"text":private},
+            "wait":{"binding":private},"cause":{"message":private}}
+    });
+    let expected = json!({"schema":1,"kind":"oms-panel-run-status","scope":"repository","readOnly":true,
+        "availability":"available","record":{"stage":"parked","updated":"2026-11-29T01:02:03Z","reasonCode":"tasks-exhausted"},
+        "next":{"action":"inspect","reason":native["next_action"]["reason"]},
+        "limits":{"unit":"task-cycles","used":2,"remaining":3,"maxCycles":5,"maxConcurrentWriters":2,"replansRemaining":1},
+        "evidence":{"ownerId":owner,"planId":plan,"head":"1".repeat(40),"decisionSha256":"3".repeat(64)}});
+    let empty = |availability: &str| {
+        json!({"schema":1,"kind":"oms-panel-run-status","scope":"repository","readOnly":true,
+        "availability":availability,"record":null,"next":null,"limits":null,"evidence":null})
+    };
+    let calls = || {
+        std::fs::read_to_string(source.join("call-log.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let observe = |client: &mut Client, status: &Value| {
+        fixture_settings(
+            &source,
+            json!({"recordAll":true,"stdout":status.to_string()}),
+        );
+        let before = calls().len();
+        let response = client.tool(name, args.clone());
+        good(&response);
+        assert_eq!(
+            calls().len(),
+            before + 1,
+            "one observation, without extra commands"
+        );
+        assert_eq!(
+            record(&source)["argv"],
+            json!(["autopilot", "status", "--repo", repo])
+        );
+        assert_eq!(record(&source)["cwd"], json!(repo));
+        assert!(!response.to_string().contains(private));
+        assert!(!response.to_string().contains(repo.to_str().unwrap()));
+        assert_eq!(payload(&response), response["result"]["structuredContent"]);
+        payload(&response)
+    };
+    for profile in ["mcp-app", "chatgpt-panel"] {
+        let mut client = Client::with_depth(&source, &repo, profile, true, false, "0".as_ref());
+        let tools = client.call("tools/list", json!({}));
+        let tool = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
+        assert_eq!(tool["annotations"]["idempotentHint"], true);
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            tool["inputSchema"]["properties"].as_object().unwrap().len(),
+            1
+        );
+        assert!(tool["inputSchema"]["properties"]["project"].is_object());
+        assert_eq!(observe(&mut client, &native), expected);
+    }
+    let mut client = Client::with_depth(&source, &repo, "mcp-app", true, false, "0".as_ref());
+    assert_eq!(
+        observe(
+            &mut client,
+            &json!({"receipt":null,"plan":{},"terminal":native["terminal"],"next_action":null})
+        ),
+        empty("absent")
+    );
+    // Legacy receipts omit the writer cap; over-reserved cycles stay spent and
+    // clamp at zero. Neither value is a count of currently running workers.
+    let mut legacy = native.clone();
+    legacy["receipt"]["contract"]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_writers");
+    legacy["next_action"]["budget"] =
+        json!({"cycles_spent":7,"cycles_remaining":0,"replans_spent":1,"replans_remaining":0});
+    legacy["next_action"]["plan_id"] = Value::Null;
+    legacy["plan"] = json!({});
+    let legacy_view = observe(&mut client, &legacy);
+    assert_eq!(
+        legacy_view["limits"],
+        json!({"unit":"task-cycles","used":7,"remaining":0,"maxCycles":5,"maxConcurrentWriters":null,"replansRemaining":0})
+    );
+    assert!(legacy_view["evidence"]["planId"].is_null());
+    for (stage, action) in [
+        ("proposing", "inspect"),
+        ("proposal-review", "review-proposal"),
+        ("approved", "continue"),
+        ("driving", "continue"),
+        ("reviewing", "continue"),
+        ("publishing", "continue"),
+        ("done", "stop"),
+        ("parked", "resume"),
+        ("parked", "propose-revision"),
+    ] {
+        let mut status = native.clone();
+        status["receipt"]["stage"] = json!(stage);
+        status["receipt"]["diagnostic"]["reason_code"] = json!("");
+        status["next_action"]["stage"] = json!(stage);
+        status["next_action"]["reason_code"] = json!(stage);
+        status["next_action"]["action"] = json!(action);
+        let result = observe(&mut client, &status);
+        assert_eq!(result["record"]["stage"], stage);
+        assert_eq!(result["next"]["action"], action);
+        assert_eq!(
+            result.as_object().unwrap().len(),
+            9,
+            "no inferred liveness, Main authority or completion fields"
+        );
+    }
+    // Exit 0 with an unavailable decision is deliberately different from no
+    // recorded owner. Mixed snapshots and incomplete/invalid values fail closed.
+    for (pointer, value) in [
+        (
+            "/next_action",
+            json!({"status":"unavailable","reason":private}),
+        ),
+        ("/receipt", Value::Null),
+        ("/plan", Value::Null),
+        ("/receipt/kind", json!("other")),
+        ("/receipt/repo", json!(other)),
+        ("/next_action/schema", json!(2)),
+        ("/next_action/kind", json!("other")),
+        (
+            "/next_action/owner_id",
+            json!(format!("owner_{}", "0".repeat(32))),
+        ),
+        ("/next_action/stage", json!("driving")),
+        ("/next_action/spec_sha256", json!("0".repeat(64))),
+        (
+            "/next_action/plan_id",
+            json!(format!("plan_{}", "0".repeat(32))),
+        ),
+        ("/next_action/proposal/sha256", json!("0".repeat(64))),
+        ("/next_action/action", json!("launch")),
+        ("/next_action/head", json!("not-a-commit")),
+        ("/next_action/tree", json!("not-a-tree")),
+        ("/next_action/receipt_sha256", json!("not-a-digest")),
+        ("/next_action/plan_sha256", json!("not-a-digest")),
+        ("/next_action/decision_sha256", json!("not-a-digest")),
+        ("/receipt/updated", json!("not-a-time")),
+        ("/next_action/reason_code", json!("different-reason")),
+        ("/next_action/reason", json!("line\nbreak")),
+        ("/next_action/reason", json!("x".repeat(1201))),
+        ("/receipt/contract/max_cycles", json!(11)),
+        ("/receipt/contract/max_writers", json!(17)),
+        ("/receipt/contract/max_writers", Value::Null),
+        ("/next_action/budget/cycles_spent", json!(-1)),
+        (
+            "/next_action/budget/cycles_spent",
+            json!(9_007_199_254_740_992u64),
+        ),
+        ("/next_action/budget/cycles_remaining", json!(4)),
+        ("/next_action/budget/replans_remaining", json!(0)),
+    ] {
+        let mut status = native.clone();
+        *status.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(
+            observe(&mut client, &status),
+            empty("unavailable"),
+            "{pointer}"
+        );
+    }
+    let mut incomplete = legacy;
+    incomplete["next_action"]
+        .as_object_mut()
+        .unwrap()
+        .remove("plan_id");
+    for status in [
+        incomplete,
+        json!({}),
+        json!({"receipt":null,"next_action":null}),
+        json!({"receipt":null,"plan":{},"terminal":null}),
+    ] {
+        assert_eq!(observe(&mut client, &status), empty("unavailable"));
+    }
+    for config in [
+        json!({"stdout":native.to_string(),"exit":2,"stderr":private}),
+        json!({"stdout":private,"stderr":private}),
+        json!({"leading":300000,"stdout":native.to_string()}),
+    ] {
+        let mut config = config;
+        config["recordAll"] = json!(true);
+        fixture_settings(&source, config);
+        let before = calls().len();
+        let response = client.tool(name, args.clone());
+        good(&response);
+        assert_eq!(payload(&response), empty("unavailable"));
+        assert_eq!(calls().len(), before + 1);
+        assert!(!response.to_string().contains(private));
+    }
+    let before = calls().len();
+    for profile in ["core", "full"] {
+        let mut client = Client::with_depth(&source, &repo, profile, true, false, "0".as_ref());
+        assert_eq!(client.tool(name, args.clone())["error"]["code"], -32602);
+    }
+    for extra in [
+        "repo",
+        "ownerId",
+        "room",
+        "participant",
+        "refresh",
+        "action",
+    ] {
+        let mut request = args.clone();
+        request[extra] = json!("untrusted");
+        assert_eq!(client.tool(name, request)["error"]["code"], -32602);
+    }
+    for request in [
+        json!({}),
+        json!({"project":repo}),
+        json!({"project":"unknown"}),
+    ] {
+        bad(&client.tool(name, request), "OMS_PANEL_REPO");
+    }
+    for (child, depth) in [(true, "0"), (false, "1")] {
+        let mut delegated =
+            Client::with_depth(&source, &repo, "mcp-app", true, child, depth.as_ref());
+        bad(&delegated.tool(name, args.clone()), "parent app");
+    }
+    assert_eq!(
+        calls().len(),
+        before,
+        "invalid and delegated calls never execute"
+    );
+    // The command can block while transport pings remain responsive. Catalog
+    // replacement or revocation before its response must invalidate that read.
+    for binding in [json!({"fixture":other}), json!({"other":other})] {
+        bind(json!({"fixture":repo}));
+        fixture_settings(
+            &source,
+            json!({"recordAll":true,"hold":true,"stdout":native.to_string()}),
+        );
+        let before = calls().len();
+        client.id += 1;
+        let status_id = client.id;
+        client.raw(format!("{}\n", json!({"id":status_id,"method":"tools/call","params":{"name":name,"arguments":args}})).as_bytes());
+        until(|| calls().len() == before + 1);
+        let ping = client.call("ping", json!({}));
+        assert_eq!(ping["result"], json!({}));
+        bind(binding);
+        std::fs::write(source.join("release"), "").unwrap();
+        let response = client.read();
+        assert_eq!(response["id"], status_id);
+        bad(&response, "OMS_PANEL_REPO");
+        assert!(!response.to_string().contains(private));
+        std::fs::remove_file(source.join("release")).unwrap();
+    }
+    for call in calls() {
+        assert_eq!(call["argv"], json!(["autopilot", "status", "--repo", repo]));
+    }
+    assert_eq!(
+        std::fs::read_dir(repo.join(".oms")).unwrap().count(),
+        0,
+        "the read never creates claims, receipts or operation artifacts"
     );
 }
 
@@ -4815,7 +5116,7 @@ fn conversation_panel() {
     let repo = t.repo();
     let mut c = Client::with_depth(&source, &repo, "chatgpt-panel", true, false, "0".as_ref());
     let tools = c.call("tools/list", json!({}))["result"]["tools"].clone();
-    assert_eq!(tools.as_array().unwrap().len(), 28);
+    assert_eq!(tools.as_array().unwrap().len(), 29);
     assert_eq!(tools[0]["name"], "oms_open_panel");
     assert_eq!(tools[1]["name"], "oms_open_home");
     assert_eq!(
@@ -4827,9 +5128,10 @@ fn conversation_panel() {
         json!([{"type":"thread"}])
     );
     let uri = &tools[0]["_meta"]["ui"]["resourceUri"];
-    assert_eq!(uri, "ui://oms/conversation-panel/v46.html");
+    assert_eq!(uri, "ui://oms/conversation-panel/v47.html");
     for name in [
         "oms_panel_usage",
+        "oms_panel_run_status",
         "oms_panel_project_graph",
         "oms_panel_tui_view",
     ] {
@@ -4926,6 +5228,7 @@ fn conversation_panel() {
         json!("ui://oms/conversation-panel/v43.html"),
         json!("ui://oms/conversation-panel/v44.html"),
         json!("ui://oms/conversation-panel/v45.html"),
+        json!("ui://oms/conversation-panel/v46.html"),
     ] {
         let historical = read(&mut c, &historical_uri);
         assert_eq!(historical["uri"], historical_uri);
@@ -11057,13 +11360,14 @@ fn main() {
         .unwrap();
         return;
     }
-    let cases: [(&str, fn()); 41] = [
+    let cases: [(&str, fn()); 42] = [
         ("lossless_values", lossless_values),
         ("raw_peer_paths", raw_peer_paths),
         ("parser_reference", parser_reference),
         ("owner_validation", owner_validation),
         ("environment_profile", environment_profile),
         ("cross_host_project_reads", cross_host_project_reads),
+        ("panel_run_status", panel_run_status),
         ("home_panel_opener", home_panel_opener),
         ("desktop_reviewed_issue", desktop_reviewed_issue),
         ("mcp_app_binding_boundaries", mcp_app_binding_boundaries),

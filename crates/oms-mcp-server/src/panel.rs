@@ -16,10 +16,13 @@ use std::{
 mod lead_plan_context;
 #[path = "lead_turns.rs"]
 mod lead_turns;
+#[path = "run_status.rs"]
+mod run_status;
 pub(crate) use lead_turns::LeadTurnCache;
 
-const URI: &str = "ui://oms/conversation-panel/v46.html";
+const URI: &str = "ui://oms/conversation-panel/v47.html";
 const HOME_URI: &str = "ui://oms/home/v1.html";
+const V46: &str = "ui://oms/conversation-panel/v46.html";
 const V45: &str = "ui://oms/conversation-panel/v45.html";
 const V44: &str = "ui://oms/conversation-panel/v44.html";
 const V43: &str = "ui://oms/conversation-panel/v43.html";
@@ -70,6 +73,7 @@ const OPEN_HOME: &str = "oms_open_home";
 const PROJECTS: &str = "oms_list_projects";
 const SNAPSHOT: &str = "oms_panel_snapshot";
 const WORK_ITEMS: &str = "oms_panel_work_items";
+const RUN_STATUS: &str = "oms_panel_run_status";
 const USAGE: &str = "oms_panel_usage";
 const CHAT: &str = "oms_panel_chat";
 const WORKER_OUTPUT: &str = "oms_worker_output";
@@ -344,6 +348,7 @@ pub(super) fn runtime_request(request: &Value) -> bool {
             Some(
                 SNAPSHOT
                     | WORK_ITEMS
+                    | RUN_STATUS
                     | USAGE
                     | CHAT
                     | WORKER_OUTPUT
@@ -378,6 +383,7 @@ fn project_read(name: &str) -> bool {
             | PROJECTS
             | SNAPSHOT
             | WORK_ITEMS
+            | RUN_STATUS
             | USAGE
             | GIT
             | GRAPH
@@ -708,6 +714,13 @@ pub(super) fn definitions(profile: ToolProfile) -> Value {
         make(
             WORK_ITEMS,
             "Read bounded, strictly read-only task-focused work items for the selected project from the canonical plan and verified result bindings. Ready-state items may include a checked planSelection with taskId/taskSha256/provider for explicit reviewed Lead-context preparation; this is a read reference, not approval or scheduling authority.",
+            scope.clone(),
+            &[],
+            false
+        ),
+        make(
+            RUN_STATUS,
+            "Read the selected project's recorded autopilot stage, next observation and task-cycle limits. This repository-scoped observation does not prove a live process, confer Room Main authority or approve a continuation. It never starts, retries or changes work.",
             scope.clone(),
             &[],
             false
@@ -1658,6 +1671,7 @@ impl Server<'_> {
                             | V43
                             | V45
                             | V44
+                            | V46
                     )
                 ) =>
             {
@@ -1744,7 +1758,7 @@ impl Server<'_> {
                         "turnId",
                         "cursor",
                     ],
-                    APPROVALS | SNAPSHOT | WORK_ITEMS | USAGE => &["project"],
+                    APPROVALS | SNAPSHOT | WORK_ITEMS | RUN_STATUS | USAGE => &["project"],
                     GIT => &[
                         "project",
                         "issuePreview",
@@ -2260,6 +2274,9 @@ impl Server<'_> {
         }
         if name == CAPABILITIES {
             return self.panel_capabilities(&repo, args);
+        }
+        if name == RUN_STATUS {
+            return self.panel_run_status(&repo, args);
         }
         if name == GIT && args.get("issuePreview").is_some() {
             return self.issue_preview(&repo, args);
