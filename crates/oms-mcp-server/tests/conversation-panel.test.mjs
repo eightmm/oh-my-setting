@@ -1419,7 +1419,8 @@ test('the launcher counts and normalizes the brief, and the container width sele
   assert.equal(count.textContent,'0 / 2,000');
   brief.value='x'.repeat(2000);await p.event('brief','input');
   assert.equal(count.textContent,'2,000 / 2,000');assert.equal(count.getAttribute('data-tone'),'muted');
-  p.get('lead-claude').checked=true;await p.event('lead-claude','change');
+  assert.equal(p.get('start').textContent,'Start Codex as the new Main');
+  p.get('lead-claude').checked=true;await p.event('launch','change');
   assert.equal(count.getAttribute('data-tone'),'warn');
   assert.equal(count.textContent,'2,034 / 2,000');
   brief.value='';
@@ -2158,6 +2159,26 @@ test('v34 More sections read on first expand, sort PRs by failure and join resul
   await p.open('input',{arguments:{project:'two'}});await settle();
   for(const k of ['pr','work','results']){assert.equal(p.get('more-'+k).getAttribute('aria-expanded'),'false',k);assert.equal(p.get('more-'+k+'-body').hidden,true,k);
     assert.equal(kids(p.get('more-'+k+'-body')).length,0,k);}
+});
+
+test('new-goal Main cards show recorded weekly left from the shared usage read and never draw unknown as 0',async()=>{
+  const f=moreFixture({key:'b'.repeat(64)});
+  f.tools.oms_panel_usage=()=>({scope:'repository-recent-attempts',attempts:[],providers:[
+    {provider:'codex',windows:[{name:'5 hour',used:95,stale:false,age_seconds:30},{name:'weekly',used:80,stale:false,age_seconds:120}]},
+    {provider:'claude',windows:[{name:'weekly',used:79,stale:true,age_seconds:2700}]},
+    {provider:'agy',windows:[{name:'weekly',used:null,stale:false}]}]});
+  const p=await panel(['one','two'],dashboard,{locale:'ko',timers:f.timers,tools:f.tools});
+  await p.open('input',{arguments:{project:'one'}});await settle();
+  const line=id=>[p.get('mu-'+id).textContent,p.get('mu-'+id).getAttribute('data-tone')],unknown=['한도 미확인','plain'];
+  assert.deepEqual(line('codex'),unknown);
+  await p.event('new-goal','click');await settle();
+  assert.equal(count(p,'oms_panel_usage'),1);
+  // Weekly only, 20% left warns and 21% does not; a missing or null window stays unknown.
+  assert.deepEqual(['codex','claude','antigravity','pi'].map(line),[['주간 20% 남음 · 2분 전','warn'],['주간 21% 남음 · 오래됨 · 45분 전','plain'],unknown,unknown]);
+  await f.fire(1500);assert.equal(count(p,'oms_panel_usage'),1,'the usage strip reuses the launcher read');
+  assert.equal(p.get('start').textContent,'Codex로 새 Main 시작');
+  p.get('launch').elements.main.value='agy';await p.event('launch','change');
+  assert.equal(p.get('start').textContent,'AGY로 새 Main 시작');
 });
 
 test('v43 new-goal board picker reads on open only, shows non-excluded picks and feeds a pick to issue review',async()=>{
