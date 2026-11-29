@@ -30,6 +30,7 @@ class Element extends EventTarget {
   querySelectorAll() { return []; }
   setCustomValidity() {}
   reportValidity() {}
+  requestSubmit() { this.dispatchEvent(new Event('submit', {cancelable:true})); }
   showModal() { this.open=true; }
   close() { this.open=false; this.dispatchEvent(new Event('close')); }
 }
@@ -1428,6 +1429,12 @@ test('the launcher counts and normalizes the brief, and the container width sele
   brief.dispatchEvent(paste);
   assert.equal(paste.defaultPrevented,true);assert.equal(brief.value,'Fix auth and tests');
   assert.equal(count.textContent,'52 / 2,000');
+  // The three-line brief stays one line of goal text: Enter submits, Shift/Alt+Enter never add a newline, IME composition is left alone.
+  let submits=0;p.get('launch').addEventListener('submit',()=>submits++);
+  const key=extra=>{const e=Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter',...extra});brief.dispatchEvent(e);return e.defaultPrevented;};
+  assert.deepEqual([key({isComposing:true}),submits],[false,0]);
+  assert.deepEqual([key({shiftKey:true}),key({altKey:true}),submits],[true,true,0]);
+  assert.deepEqual([key({}),submits],[true,1]);
 });
 
 test('goal evidence separates repository criteria, task readiness and a scoped conversation draft',async()=>{
