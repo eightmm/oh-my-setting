@@ -1662,6 +1662,28 @@ fn panel_main_has_live_children(report: &Value, call: &Value) -> bool {
 }
 
 fn apply_board_projection(report: &Value, all: &mut Vec<Value>) {
+    project_board_rows(report, all);
+    // Marked after projection so peer activity rows count too. Recorded run
+    // time only: a long row is not judged alive or stuck.
+    let Some(observed) = oms_panel_core::metrics::stamp(&report["generated_at"]) else {
+        return;
+    };
+    for call in all.iter_mut() {
+        if call["role"] != "main"
+            && !known_elapsed(call).is_empty()
+            && matches!(
+                text(call, "state"),
+                "starting" | "running" | "working" | "verifying"
+            )
+            && oms_panel_core::metrics::stamp(&call["started_at"])
+                .is_some_and(|started| observed - started > LONG_RUN_SECONDS)
+        {
+            call["board_long_run"] = true.into();
+        }
+    }
+}
+
+fn project_board_rows(report: &Value, all: &mut Vec<Value>) {
     if report["collection"]["ok"] != true || report["capacity_stale"] == true {
         return;
     }
@@ -2291,6 +2313,14 @@ fn provider_groups(
             .is_some_and(|provider| rows(sessions).iter().any(|s| s.as_str() == Some(provider)))
     });
     groups
+}
+
+/// A running row whose recorded start is older than this moves under its
+/// provider's `> 1h · N` line in Overview.
+const LONG_RUN_SECONDS: f64 = 3_600.0;
+
+fn long_run(call: &Value) -> bool {
+    call["board_long_run"] == true
 }
 
 fn default_overview(nav: &navigation::Navigation) -> bool {
@@ -2946,8 +2976,10 @@ fn fold_repeats(
         let mut first = BTreeMap::new();
         let mut folds = Vec::new();
         for (index, call) in all.iter().enumerate() {
+            // A long run keeps its own row and elapsed time.
             if call["role"] == "main"
                 || call["native_child"] == true
+                || long_run(call)
                 || collapsed_history(nav, call)
                 || fold_inactive(nav, call)
             {
@@ -3014,12 +3046,19 @@ fn visible_from<'a>(
         .filter(|v| !nav.attention_only || attention_pass(v, attention_calls))
         .collect();
     if nav.view == View::Auto {
+        // Long runs close their provider group, newest first, so paging drops
+        // the oldest one first.
         filtered.sort_by_key(|call| {
             (
                 !is_direct_work(call, direct),
                 groups
                     .iter()
                     .position(|group| *group == provider_bucket(call)),
+                (long_run(call) && !is_direct_work(call, direct)).then(|| {
+                    std::cmp::Reverse(
+                        oms_panel_core::metrics::stamp(&call["started_at"]).unwrap_or(0.0) as i64,
+                    )
+                }),
             )
         });
     }
@@ -3514,8 +3553,20 @@ fn frame_with_capacity(
             .iter()
             .any(|entry| is_direct_work(entry.call, &direct));
         // Keep page capacity steady when the direct rows scroll offscreen.
-        let provider_chrome =
-            groups.len() + usize::from(!groups.is_empty()) + 2 * usize::from(has_direct);
+        let long_groups = groups
+            .iter()
+            .filter(|&&group| {
+                calls.iter().any(|entry| {
+                    long_run(entry.call)
+                        && provider_bucket(entry.call) == group
+                        && !is_direct_work(entry.call, &direct)
+                })
+            })
+            .count();
+        let provider_chrome = groups.len()
+            + long_groups
+            + usize::from(!groups.is_empty())
+            + 2 * usize::from(has_direct);
         let content_start = lines.len() + main.lines.len();
         // On short boards, wrapped notices take precedence over decorative chrome.
         let chrome_start = content_start + if short_board { notices.len() } else { 0 };
@@ -4862,10 +4913,6 @@ fn render_provider_rows(
                 matches!(text(call, "role"), "lead" | "team_lead" | "orchestrator")
                     && oms_panel_core::state::LIVE_STATES.contains(&text(call, "state"))
             });
-        let history = all
-            .iter()
-            .filter(|call| provider_bucket(call) == group && collapsed_history(nav, call))
-            .count();
         let connected = crate::orchestrator::PROVIDERS
             .get(group)
             .is_some_and(|provider| {
@@ -4931,9 +4978,6 @@ fn render_provider_rows(
         };
         if awaiting > 0 {
             summary.push_str(&format!(" · {awaiting} review"));
-        }
-        if history > 0 {
-            summary.push_str(&format!(" · {history} past"));
         }
         let model = crate::orchestrator::PROVIDERS
             .get(group)
@@ -5050,7 +5094,23 @@ fn render_provider_rows(
                 &card, "", "", false, columns, true, colored, true, quiet,
             ));
         }
+        let long_total = members.iter().filter(|(_, call)| long_run(call)).count();
+        let mut long_shown = false;
         for &(index, call) in on_page {
+            if long_run(call) && !long_shown {
+                long_shown = true;
+                lines.push(card_row_lr(
+                    vec![Span {
+                        plain: format!("> 1h · {long_total}"),
+                        sgr: None,
+                    }],
+                    vec![],
+                    columns,
+                    true,
+                    None,
+                    colored,
+                ));
+            }
             register_call(worker_rows, base + lines.len(), call);
             let projected = (call["native_child"] == true && text(call, "state") != "done")
                 .then(|| agy_matches.get(text(call, "title")).copied())
@@ -8854,6 +8914,78 @@ mod tests {
             !frame(&report, &tab, 120, 30, &read)
                 .join("\n")
                 .contains("task ×")
+        );
+    }
+
+    #[test]
+    fn overview_closes_each_provider_with_runs_recorded_over_an_hour() {
+        let mut participants = vec![json!({"participant": "main-1", "role": "main",
+            "attempt": "a-main", "provider": "codex", "joined": true})];
+        let mut attempts = json!({"a-main": {"attempt_id": "a-main", "tool": "panel-main",
+            "provider": "codex", "state": "working", "terminal": false,
+            "refs": {"panel_room_id": "room-r", "panel_room_participant": "main-1"}}});
+        for (id, title, state, started) in [
+            ("w-1", "Oldest run", "running", Some(10_000 - 7_200)),
+            ("w-2", "Recent run", "running", Some(10_000 - 3_540)),
+            ("w-3", "Long run", "working", Some(10_000 - 3_660)),
+            ("w-4", "Unstarted run", "running", None),
+            ("w-5", "Held run", "blocked", Some(10_000 - 7_200)),
+            ("w-6", "Long run", "working", Some(10_000 - 3_000)),
+            ("w-7", "Oldest run", "running", Some(10_000 - 7_200)),
+        ] {
+            participants.push(
+                json!({"participant": id, "alias": "patch-admit", "role": "worker",
+                "provider": "codex", "state": state, "title": title, "joined": true}),
+            );
+            attempts[format!("a-{id}")] = json!({"attempt_id": format!("a-{id}"),
+                "provider": "codex", "state": state, "terminal": false,
+                "title": title, "created_at": started,
+                "refs": {"panel_room_id": "room-r", "panel_room_participant": id}});
+        }
+        let report = json!({"generated_at": 10_000, "collection": {"ok": true}, "capacity_stale": false,
+            "room": {"id": "room-r", "owner": "main-1", "participants": participants},
+            "room_attempts": attempts,
+            "board": {"activity": [{"provider": "codex", "tool": "peer-review", "state": "running",
+                "elapsed": "1h30m", "started_at": 10_000 - 5_400, "worktree": "wt-peer"}]}});
+        let read = BTreeMap::new();
+        let board = frame(&report, &Default::default(), 120, 30, &read);
+        let joined = board.join("\n");
+        let at = |needle: &str| board.iter().position(|line| line.contains(needle));
+        let divider = at("> 1h · 4").unwrap_or_else(|| panic!("{joined}"));
+        for kept in ["Recent run", "Unstarted run", "Held run", "50m"] {
+            assert!(at(kept).unwrap() < divider, "{kept}: {joined}");
+        }
+        // Peer activity counts, and identical long runs never fold.
+        let long: Vec<_> = board[divider + 1..]
+            .iter()
+            .filter_map(|line| {
+                ["1h01m", "1h30m", "2h00m"]
+                    .into_iter()
+                    .find(|e| line.contains(e))
+            })
+            .collect();
+        assert_eq!(long, ["1h01m", "1h30m", "2h00m", "2h00m"], "{joined}");
+        assert!(
+            !board[divider].contains('\x1b') && !joined.contains("stuck") && !joined.contains('×'),
+            "{joined}"
+        );
+        // Selection walks the painted order.
+        let titles: Vec<_> = visible(&report, &Default::default())
+            .iter()
+            .map(|call| text(call, "title").to_owned())
+            .collect();
+        assert_eq!(titles[titles.len() - 2..], ["Oldest run", "Oldest run"]);
+        assert_eq!(titles[titles.len() - 4], "Long run");
+        // The divider costs a row, so a short page drops the oldest run first.
+        let short = (10..30)
+            .map(|height| frame(&report, &Default::default(), 120, height, &read).join("\n"))
+            .find(|board| board.contains("1h01m") && !board.contains("2h00m"));
+        assert!(short.is_some_and(|board| board.contains("> 1h · 4")));
+        let colored = frame_styled(&report, &Default::default(), 120, 30, &read, true, false);
+        let line = colored.iter().find(|line| line.contains("> 1h")).unwrap();
+        assert!(
+            !line.contains(SGR_CORAL_BOLD) && !line.contains(SGR_AMBER_BOLD),
+            "{line}"
         );
     }
 
@@ -15415,6 +15547,7 @@ mod tests {
             frame(&report, &navigation::Navigation::default(), 140, 30, &read).join("\n");
         assert!(overview.contains("2 review"), "{overview}");
         assert!(overview.contains("2 past (Tab all)"), "{overview}");
+        assert_eq!(overview.matches(" past").count(), 1, "{overview}");
         assert!(overview.contains("Write review pending"), "{overview}");
         assert!(overview.contains("Read review open"), "{overview}");
         assert!(overview.contains("[⚑ review]"), "{overview}");
