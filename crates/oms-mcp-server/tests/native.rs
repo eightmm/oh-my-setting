@@ -365,7 +365,7 @@ fn cross_host_project_reads() {
             json!([{"type":"aux_pane","title":"OMS"},{"type":"global","title":"OMS"}])
         );
         let uri = &opener["_meta"]["ui"]["resourceUri"];
-        assert_eq!(uri, "ui://oms/conversation-panel/v46.html");
+        assert_eq!(uri, "ui://oms/conversation-panel/v47.html");
         assert_eq!(opener["_meta"]["openai/outputTemplate"], *uri);
         let view = c.call("resources/read", json!({"uri":uri}));
         let html = view["result"]["contents"][0]["text"].as_str().unwrap();
@@ -4833,7 +4833,7 @@ fn conversation_panel() {
         json!([{"type":"thread"}])
     );
     let uri = &tools[0]["_meta"]["ui"]["resourceUri"];
-    assert_eq!(uri, "ui://oms/conversation-panel/v46.html");
+    assert_eq!(uri, "ui://oms/conversation-panel/v47.html");
     for name in [
         "oms_panel_usage",
         "oms_panel_project_graph",
@@ -4932,6 +4932,7 @@ fn conversation_panel() {
         json!("ui://oms/conversation-panel/v43.html"),
         json!("ui://oms/conversation-panel/v44.html"),
         json!("ui://oms/conversation-panel/v45.html"),
+        json!("ui://oms/conversation-panel/v46.html"),
     ] {
         let historical = read(&mut c, &historical_uri);
         assert_eq!(historical["uri"], historical_uri);
@@ -7867,6 +7868,124 @@ fn legacy_batches() {
     }
 }
 
+fn request_cancellation() {
+    let send = |client: &mut Client, message: &Value| {
+        client.raw(format!("{message}\n").as_bytes());
+    };
+    for profile in ["core", "full", "chatgpt-panel", "mcp-app"] {
+        for batch in [false, true] {
+            let t = Temp::new();
+            let source = t.source();
+            let repo = t.repo();
+            std::fs::create_dir(repo.join(".oms")).unwrap();
+            let arguments = if profile == "mcp-app" {
+                use std::os::unix::fs::PermissionsExt;
+                let dir = source.join("test-config/oh-my-setting");
+                std::fs::create_dir_all(&dir).unwrap();
+                let map = dir.join("desktop-projects.json");
+                std::fs::write(&map, json!({"fixture":repo}).to_string()).unwrap();
+                std::fs::set_permissions(map, std::fs::Permissions::from_mode(0o600)).unwrap();
+                json!({"project":"fixture"})
+            } else {
+                json!({})
+            };
+            let snapshot = json!({"schema":1,"kind":"oms-panel-snapshot","dashboard":{"scope":"repository","currentRoom":null,"project":"demo","active":null,"activeAttempts":[],"attention":[]}});
+            fixture_settings(
+                &source,
+                json!({"snapshotGate":true,"recordAll":true,"stdout":snapshot.to_string()}),
+            );
+            let mut client =
+                Client::with_depth(&source, &repo, profile, false, false, "0".as_ref());
+            let version = if batch { "2025-03-26" } else { "2025-06-18" };
+            assert_eq!(client.call("initialize", json!({"protocolVersion":version,"capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}))["result"]["protocolVersion"], version);
+            let mut running = json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"oms_panel_snapshot","arguments":arguments}});
+            if !batch {
+                running["params"]["_meta"] = modern();
+            }
+            let queued = json!({"jsonrpc":"2.0","id":"queued","method":"tools/call","params":{"name":match profile {"full" => "oms_state_compact", "core" => "oms_repo_state", _ => "oms_panel_snapshot"},"arguments":if profile == "full" {json!({"apply":true})} else {arguments.clone()}}});
+            let survivor = json!({"jsonrpc":"2.0","id":"17","method":"tools/call","params":{"name":"oms_panel_snapshot","arguments":arguments}});
+            if batch {
+                send(&mut client, &json!([running, queued, survivor]));
+            } else {
+                send(&mut client, &running);
+                until(|| source.join("snapshot-ready").exists());
+                send(&mut client, &queued);
+                send(&mut client, &survivor);
+            }
+            until(|| source.join("snapshot-ready").exists());
+            for notification in [
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"queued"}}),
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"future"}}),
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"17","reason":[]}}),
+                json!({"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":"17"}}),
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":17.0}}),
+            ] {
+                send(&mut client, &notification);
+            }
+            // A request-shaped message must not cancel anything. The cheap
+            // ping also proves input consumed cancellation while work is held.
+            assert!(
+                client.call("notifications/cancelled", json!({"requestId":"17"}))["error"]
+                    .is_object()
+            );
+            assert_eq!(client.call("ping", json!({}))["result"], json!({}));
+            send(&mut client, &survivor);
+            let duplicate = client.read();
+            assert!(duplicate["id"].is_null());
+            assert_eq!(duplicate["error"]["code"], -32600);
+            std::fs::write(source.join("snapshot-release"), "").unwrap();
+            let received = client.read();
+            let surviving = if batch {
+                assert_eq!(received.as_array().unwrap().len(), 1);
+                &received[0]
+            } else {
+                &received
+            };
+            assert_eq!(surviving["id"], "17");
+            good(surviving);
+            assert_eq!(client.call("ping", json!({}))["result"], json!({}));
+            let calls: Vec<Value> = std::fs::read_to_string(source.join("call-log.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                calls.len(),
+                2,
+                "queued work must never invoke its command: {calls:?}"
+            );
+            assert!(calls.iter().all(|call| call["argv"][0] == "dashboard"));
+            // Neither an unknown nor a completed cancellation poisons a later
+            // request using that identifier; no tombstone is retained.
+            send(
+                &mut client,
+                &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"17"}}),
+            );
+            for id in ["future", "17", "queued"] {
+                send(
+                    &mut client,
+                    &json!({"jsonrpc":"2.0","id":id,"method":"tools/list"}),
+                );
+                let reply = client.read();
+                assert_eq!(reply["id"], id);
+                assert!(reply["result"]["tools"].is_array());
+            }
+            // A batch with no surviving responses emits nothing, including no
+            // empty array. The following ping is the first visible response.
+            if batch {
+                send(
+                    &mut client,
+                    &json!([
+                    {"jsonrpc":"2.0","id":"cancel-in-frame","method":"ping"},
+                        {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancel-in-frame"}}
+                    ]),
+                );
+                assert_eq!(client.call("ping", json!({}))["result"], json!({}));
+            }
+        }
+    }
+}
+
 fn handoff_protocols() {
     use std::sync::atomic::Ordering;
     let t = Temp::new();
@@ -7974,7 +8093,9 @@ fn handoff_protocols() {
         {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"oms_list_approvals","arguments":{}}},
         {"jsonrpc":"2.0","id":5,"method":"ping"}
     ]);
-    let bytes = format!("{init}\n{modern}\n{batch}\n");
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}});
+    let bytes = format!("{init}\n{modern}\n{batch}\n{cancel}\n");
     let reached = AtomicBool::new(false);
     let finished = AtomicBool::new(false);
     let handoff = AtomicBool::new(true);
@@ -8015,8 +8136,8 @@ fn handoff_protocols() {
     );
     assert_eq!(responses[1]["result"]["resultType"], "complete");
     assert_eq!(payload(&responses[2][0])["dashboard"]["project"], "demo");
-    assert_eq!(payload(&responses[2][1])["approvals"], json!([]));
-    assert_eq!(responses[2][2], json!({"jsonrpc":"2.0","id":5,"result":{}}));
+    assert_eq!(responses[2].as_array().unwrap().len(), 2);
+    assert_eq!(responses[2][1], json!({"jsonrpc":"2.0","id":5,"result":{}}));
 }
 
 fn raw_peer_paths() {
@@ -11545,7 +11666,7 @@ fn main() {
         .unwrap();
         return;
     }
-    let cases: [(&str, fn()); 43] = [
+    let cases: [(&str, fn()); 44] = [
         ("lossless_values", lossless_values),
         ("raw_peer_paths", raw_peer_paths),
         ("parser_reference", parser_reference),
@@ -11580,6 +11701,7 @@ fn main() {
         ("discovery_protocols", discovery_protocols),
         ("transport_bounds", transport_bounds),
         ("legacy_batches", legacy_batches),
+        ("request_cancellation", request_cancellation),
         ("handoff_protocols", handoff_protocols),
         ("fixed_argv", fixed_argv),
         ("new_command_tools", new_command_tools),

@@ -144,13 +144,14 @@ OMS 실행 수명과 기록은 backend에 두고 재접속 시 같은 run을 조
 
 [MCP server](../crates/oms-mcp-server/src/lib.rs)와
 [panel resource owner](../crates/oms-mcp-server/src/panel.rs)는 다음 resource를 제공한다.
-새 discovery와 tool metadata는 v2를 가리키며, v1 URI는 현재 HTML을 읽는 호환 alias로
-유지한다. 별도의 오래된 renderer나 추가 권한을 뜻하지 않는다.
+새 discovery와 tool metadata는 아래 현재 resource를 가리킨다. 이전 URI는 현재 HTML을
+읽는 호환 alias로 유지하며, 별도의 오래된 renderer나 추가 권한을 뜻하지 않는다.
 
 | UI | 현재 resource | `resources/read` 호환 alias |
 |---|---|---|
 | Home | `ui://oms/home/v2.html` | `ui://oms/home/v1.html` |
 | Project Graph | `ui://oms/project-graph/v2.html` | `ui://oms/project-graph/v1.html` |
+| Conversation | `ui://oms/conversation-panel/v47.html` | v1–v46의 기존 conversation URI |
 
 [Home HTML](../crates/oms-mcp-server/src/home-panel.html)과
 [Graph HTML](../crates/oms-mcp-server/src/project-graph.html)은 이제
@@ -164,6 +165,14 @@ adapter로 다시 보내지 않는다. 화면을 그리는 동작만으로 메�
 handshake를 완료한 뒤에만 host 결과를 받는다. `serverTools` capability가 없으면 host가 전달한
 카드는 표시하되 새로고침을 비활성화하고 polling·warmup 조회를 시작하지 않는다.
 잘못되거나 지원하지 않는 handshake에는 initialized 알림이나 tool 호출을 보내지 않는다.
+
+[Conversation HTML](../crates/oms-mcp-server/src/conversation-panel.html)은 초기화 응답을
+받고 initialized 알림을 보낸 뒤 `<main>`의 실제 크기를 보고한다. `ResizeObserver`의
+연속 변경은 한 번의 측정으로 모으고 같은 크기는 다시 보내지 않는다. Viewport 높이를
+내용 높이로 사용하지 않아 내용 축소도 반영한다. Observer가 없으면 DOM 변경과 window
+resize로 측정하며, 두 observer 모두 없으면 최초 측정과 window resize만 사용한다.
+Host teardown과 `pagehide`는 observer·예약 측정을 해제하고 늦은 초기화 응답도 차단한다.
+이 알림은 focus를 이동하지 않는다. Top-layer dialog의 실제 배치·reflow는 host 검증 대상이다.
 
 DOM 렌더링, 사용자 입력과 `postMessage` bridge는 browser JavaScript의 책임이다.
 프로젝트 데이터 읽기, 실행 상태와 권한 결정은 기존 Rust owner에 남는다.
@@ -210,7 +219,8 @@ stale/gap/오류 표시, view 종료·재접속, 중복 Main 방지와 권한 �
 
 ## 8. 2026-11-29 소스와 fixture 점검
 
-이번 점검은 native stdio MCP server의 요청·응답 경계와 Home/Graph bridge에 한정한다.
+이번 점검은 native stdio MCP server의 요청·응답 경계와 Home/Graph bridge,
+Conversation 크기 알림과 종료 수명주기에 한정한다.
 공식 규격, 구현과 가까운 회귀 fixture를 대조했으며, 전체 MCP 적합성 인증이나
 워크스페이스의 모든 소스에 대한 전수 감사를 뜻하지 않는다. 2절의 실제 host 검증은
 여전히 미실시다.
@@ -229,39 +239,128 @@ modern 요청의 기준으로 사용한다. Batch는 당시 수신 지원을 요
 | Modern 요청 | 각 요청의 `params._meta`에 `io.modelcontextprotocol/protocolVersion`과 `io.modelcontextprotocol/clientCapabilities`가 필요하다. 누락·잘못된 형태는 `-32602`, 미지원 revision은 `-32022`다. `server/discover`는 stateless이며 modern `initialize`와 `ping`은 `-32601`로 거부한다 |
 | Legacy 초기화 | `initialize`는 legacy revision만 협상한다. 초기화가 modern metadata를 생략할 권한을 주지 않으며, modern 요청은 매번 자기 metadata로 처리한다 |
 | Legacy batch | `2025-03-26`으로 초기화한 뒤에만 1–16개 member를 받는다. 빈 배열·초과 batch와 다른 era의 batch는 거부한다. `initialize`나 다른 revision이 섞인 frame은 member 실행 전에 전체 거부한다 |
+| 요청별 취소 | stdio 연결에서 `notifications/cancelled`의 활성 요청 ID를 찾아 대기 중 실행을 생략하고 진행 중 요청의 후속 응답을 억제한다. 취소된 batch member를 제외한 결과는 유지한다. 이미 진입한 native 동작을 강제 종료하거나 반영된 변경을 되돌리지는 않는다 |
 | 내부 artifact parser | 기존 Python 호환 숫자·문자열 처리와 깊이 9997 계약은 유지한다. 이 내부 parser의 허용 범위를 MCP wire로 확장하지 않는다 |
 | 출력 JSON | 내부 artifact에서 온 `NaN`/`Infinity`를 wire에 쓰지 않는다. 해당 응답은 유효한 요청 ID를 보존한 `-32603` 오류로 바꾸며, 같은 batch의 정상 응답은 유지한다 |
 
 구현 근거는 [protocol validator](../crates/oms-mcp-server/src/protocol.rs),
+[요청별 취소 registry](../crates/oms-mcp-server/src/cancellation.rs),
 [wire와 artifact parser](../crates/oms-mcp-server/src/value.rs),
 [stdio framing과 응답 writer](../crates/oms-mcp-server/src/lib.rs)다.
 여기서 modern `ping` 거부는 server 연결의 MCP revision 규칙이며, 별도 Apps iframe
 bridge의 handshake나 메시지 계약을 없애는 뜻이 아니다. 이번 대상은 stdio server다.
 Streamable HTTP와 그 OAuth server 경로의 구현·적합성은 이 점검에 포함하지 않는다.
 
-### 남은 검증과 구현 범위
+### 취소 경계와 남은 범위
 
-**요청별 취소는 아직 구현하지 않았다.** 현재 `notifications/cancelled`는 notification으로
-무시되며 진행 중 요청에 연결해 작업을 중단하거나 후속 응답을 억제하지 않는다.
-[일반 cancellation 규칙][mcp-cancellation-modern]은 optional 기능으로 설명하고,
-처리 중단·응답 억제를 SHOULD로 두며 알 수 없거나 완료됐거나 취소할 수 없는 요청의
-알림을 무시할 수 있게 한다. 반면 [stdio 규칙][mcp-stdio-modern]은 취소 시 client의
-알림 전송을 MUST로, server의 신속한 중단을 SHOULD로 규정하고, 해당 요청의 후속
-메시지를 보내면 안 된다고 명시한다(MUST NOT). 이 차이를 근거 없이 완화하거나 현재 구현의
-완전 준수로 표시하지 않는다. Request ID별 취소는 별도 후속 범위이며, Main 중지·프로젝트 취소·
-MCP Tasks의 `tasks/cancel`과 같은 동작으로 취급하지 않는다.
+[일반 cancellation 규칙][mcp-cancellation-modern]과 [stdio 규칙][mcp-stdio-modern]에
+맞춰 production `Server::serve_connection`은 Core, Full, Panel, MCP App profile 모두에서
+요청 실행과 입력 읽기를 분리한다. 유효한 취소 notification은 응답 writer와 같은 lock
+아래 활성 요청에 적용되므로 취소 처리 후 해당 응답이 새로 쓰이지 않는다. 문자열 ID와
+숫자 ID는 구분하며, 숫자는 부동소수점 반올림 없이 같은 수학적 값을 대응한다.
+잘못된 notification, 알 수 없거나 완료된 ID는 무시하고 `initialize`는 취소하지 않는다.
+이미 전송된 응답은 회수할 수 없으며, 이 경쟁 상황에서 별도 취소 응답을 만들지 않는다.
+기존 panel의 실행 worker 하나와 별도 대기 frame 최대 8개 제한을 모든 profile에 적용한다.
+Queue가 가득 차면 실행하지 않고 기존 `-32000` busy 오류를 반환한다. 활성 ID를 중복 사용한 요청은
+실행 전에 `-32600`으로 거부하며 완료·거절한 요청은 registry에서 제거한다.
 
-[MCP Apps 규격][mcp-apps-stable]은 rendered body 크기 변경 시
-`ui/notifications/size-changed` 전송을 SHOULD로 규정한다. Home/Graph는 이를 처리하지만
-conversation panel에는 아직 구현하지 않았다. 실제 host browser에서의 설치·렌더링,
-보조공학 사용, 시각적 대비와 macOS 동작도 이번 점검에서 재검증하지 않았다.
-로컬 DOM·bridge fixture 결과를 WCAG 인증이나 전체 host 지원 판정으로 전환하지 않는다.
+취소된 대기 요청은 dequeue할 때 실행을 생략하며 즉시 queue에서 물리적으로 제거하지는 않는다.
+이미 실행 중인 native 동작은 안전하게 끝낸다.
+**중간 실행 지점에서 협력적으로 멈추는 기능은 아직 없다.** 취소를 Main·Lead 중지,
+프로젝트 취소나 MCP Tasks의 `tasks/cancel`로 변환하지 않는다. 공개 동기 embedding API인
+`handle`/`serve`/`serve_with_services`에 비동기 취소가 추가된 것도 아니다.
+따라서 후속 응답 억제와 queued 실행 방지는 구현됐지만 모든 작업의 즉시 중단이나
+전체 MCP 적합성 인증을 주장하지 않는다.
+
+[MCP Apps 규격][mcp-apps-stable]의 `ui/notifications/size-changed`는 Home/Graph와
+Conversation에 구현했다. 실제 host browser 설치·렌더링, 보조공학 사용, 시각적 대비와
+macOS 동작은 이번 점검에서 재검증하지 않았다. 로컬 DOM·bridge fixture 결과를 WCAG
+인증이나 전체 host 지원 판정으로 전환하지 않는다. 구체적인 후속 완료 기준은 9절에 둔다.
 
 회귀 근거는 [native MCP suite](../crates/oms-mcp-server/tests/native.rs)의 discovery,
-transport bounds, canonical protocol, parser reference와 legacy batch 사례,
+transport bounds, canonical protocol, parser reference, legacy batch와 request cancellation 사례,
 [Home fixture](../crates/oms-mcp-server/tests/home-panel.test.mjs)의 handshake·passive mode,
+[Conversation fixture](../crates/oms-mcp-server/tests/conversation-panel.test.mjs)의 크기 변화·종료,
 [Graph fixture](../crates/oms-command-graph/tests/offline_graph.cjs)의 `bridgeCases()`다.
 전체 `./verify`와 CI 상태는 해당 변경의 실행 결과로 별도 확인한다.
+
+## 9. 후속 구현과 실증 완료 기준
+
+Host·접근성 실증은 [#438](https://github.com/eightmm/oh-my-setting/issues/438),
+설치·버전·배포와 rollback 증거는 [#445](https://github.com/eightmm/oh-my-setting/issues/445)에
+연결한다. 아래는 실행 계획이며 아직 수행하지 않은 행의 상태는 **NOT_RUN**이다.
+이 표를 채우려고 실제 계정 설정·운영 설치·원격 endpoint를 자동 변경하지 않는다.
+
+### 협력적 취소 구현
+
+| 순서 | 구현 위치와 방법 | 완료 기준 |
+|---|---|---|
+| 1 | Rust MCP 실행 경계의 요청별 cancel token을 native owner에 명시적으로 전달한다. 전역 중단 flag나 process-group kill로 치환하지 않는다 | 한 요청 취소가 다른 요청·Main·Lead 실행을 중단하지 않음; 완료 ID와 재사용된 ID 사이에 token이 섞이지 않음 |
+| 2 | 읽기 전용 장기 작업부터 chunk·외부 조회 경계에서 token을 확인하고 요청이 독점 소유한 자원을 해제한다 | 다음 명시된 checkpoint까지 중단하며 응답·progress가 재개되지 않음; 다른 요청은 계속 처리; checkpoint 없는 blocking 호출은 제한을 명시 |
+| 3 | 변경 작업은 기존 writer의 권한 검사·원자적 commit과 receipt 경계를 기준으로 연결한다. commit 전에는 중단하고 commit 후에는 receipt를 보존한다 | 취소가 권한 검사를 건너뛰지 않음; 부분 기록·중복 실행 없음; 응답이 없어도 기존 status 조회로 최종 결과 확인 가능 |
+| 4 | 동기 embedding API는 별도 opt-in 취소 context가 필요한지 caller와 검토한다 | 기존 동기 caller의 실행·오류 계약 유지; stdio의 취소 지원을 embedding 전체 지원으로 표시하지 않음 |
+
+가까운 회귀 위치는 [stdio native tests](../crates/oms-mcp-server/tests/native.rs)와
+해당 native operation owner의 fixture다. Pause barrier를 둔 실행으로 대기 중·진행 중·
+commit 직전·직후 취소를 각각 재현한다. 실제 외부 서비스나 사용자의 작업을 중단하는
+테스트로 대체하지 않는다. 새 checkpoint마다 자원 해제와 재시도 시 receipt 보존을 확인한다.
+
+### 실제 host 실증
+
+| 대상 | 필수 확인 | 현재 live 상태 |
+|---|---|---|
+| ChatGPT desktop / Codex의 MCP Apps surface | `{}`로 Home 열기, project 전환, Conversation·Graph 열기, 재접속 시 같은 run 확인 | NOT_RUN |
+| Claude Chat/Desktop의 지원 연결 경로 | 실제 제공 mode·capability, inline/fullscreen 전환, 미지원 기능의 fallback | NOT_RUN |
+| Antigravity App의 지원 surface | `aux_pane` 재열기, 기존 run 유지, view 종료 후 요청·알림 중단 | NOT_RUN |
+| HTML renderer 없는 CLI surface | text/structured 결과, resource 미표시와 도구 실패를 구분 | NOT_RUN |
+
+각 surface에서 Home·Conversation·Graph를 따로 확인한다. 도구 호출 capability가 없는
+경우의 Home passive 상태, host message 거절 시 초안 유지·중복 미전송, 내용의 성장과
+축소, dialog 열기·닫기, teardown 직전 진행 중 읽기, 재열기 후 중복 Main 없음이 필수다.
+호스트가 UI 기능을 제공하지 않는 경우 renderer 성공으로 기록하지 않고 확인된 fallback을
+별도 결과로 남긴다. 실제 변경 동작은 격리된 fixture 프로젝트에서 권한이 확인된 경우만 쓴다.
+
+### 접근성과 macOS
+
+[#438](https://github.com/eightmm/oh-my-setting/issues/438)의 실제 host별 확인 항목:
+
+- [Keyboard][wcag-keyboard]와 [Focus Visible][wcag-focus]: Tab·Shift+Tab·Enter·Space·Escape로
+  project 선택, dialog, 새로고침을 조작한다. focus trap이 없고 dialog 종료 후 opener로 복귀하며,
+  resize·background refresh가 입력 focus를 빼앗지 않아야 한다.
+- [Reflow][wcag-reflow]: 320 CSS px 폭 또는 1280 px viewport의 400% 확대에서 control·문장이
+  잘리거나 불필요한 양방향 스크롤이 생기지 않아야 한다. 2차원 Graph canvas의 예외를
+  주변 버튼·설명·목록 전체에 적용하지 않는다. 실제 host fullscreen과 inline에서 확인한다.
+- [Status Messages][wcag-status]와 [Name, Role, Value][wcag-name-role]: host OS의 보조공학으로
+  로딩·실패·완료와 disabled/expanded 상태를 확인한다. focus 이동 없이 필요한 상태가 전달되고,
+  단순 크기 알림이나 polling마다 같은 안내가 반복되지 않아야 한다.
+- [Contrast Minimum][wcag-contrast]: 실제 host의 light/dark/theme token 조합에서 일반 텍스트
+  4.5:1, 큰 텍스트 3:1 기준과 해당 예외를 확인한다. 측정한 색·상태·대비를 증거로 남긴다.
+
+[#445](https://github.com/eightmm/oh-my-setting/issues/445)의 macOS 실증은 기존 Bash 5+와
+고정 Rust toolchain이 있는 격리 checkout에서 **동일 commit SHA**를 사용한다.
+`bash scripts/check.sh --preflight`, `bash ./verify`,
+`bash tests/install-lifecycle-smoke.sh`의 결과와 OS/architecture를 기록한다.
+설치 lifecycle fixture가 만드는 임시 환경의 결과를 사용자의 실제 설치 성공으로 표시하지 않는다.
+macOS host UI 결과도 별도 행으로 기록하며 Linux CI 성공을 그대로 복사하지 않는다.
+
+### 회귀 실행과 증거 형식
+
+변경 영역에 맞는 가까운 검사를 선택한다. 전체 검증은 마지막 통합 tree에서 한 번 수행한다.
+
+```bash
+cargo +1.99.1 test --locked -p oms-mcp-server --lib
+cargo +1.99.1 test --locked -p oms-mcp-server --test native -- --case request_cancellation
+cargo +1.99.1 test --locked -p oms-mcp-server --test native -- --case handoff_protocols
+node --test crates/oms-mcp-server/tests/conversation-panel.test.mjs crates/oms-mcp-server/tests/home-panel.test.mjs
+node crates/oms-command-graph/tests/offline_graph.cjs
+```
+
+각 live 기록에는 `host / surface / host version / OS + architecture / transport /
+MCP revision / advertised capabilities / source commit SHA / installed build digest + source SHA /
+app version / resource URI / observed date + timezone / case / PASS|FAIL|NOT_RUN / evidence`를 넣는다.
+설치 build의 source SHA를 입증할 수 없으면 `UNKNOWN`으로 남긴다. 앱 version만으로 source
+SHA를 추정하지 않는다. 증거는 민감한 내용이 없는 screenshot·재현 단계·fixture/CI 링크다.
+실행하지 못한 경우 이유와 다음 실행 환경을 기록하고, source·fixture·live 결과를 분리한다.
 
 [mcp-apps]: https://apps.extensions.modelcontextprotocol.io/api/documents/overview.html
 [mcp-apps-stable]: https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx
@@ -272,6 +371,12 @@ transport bounds, canonical protocol, parser reference와 legacy batch 사례,
 [mcp-cancellation-modern]: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/cancellation
 [jsonrpc]: https://www.jsonrpc.org/specification
 [json-rfc]: https://www.rfc-editor.org/rfc/rfc8259
+[wcag-keyboard]: https://www.w3.org/WAI/WCAG22/Understanding/keyboard.html
+[wcag-focus]: https://www.w3.org/WAI/WCAG22/Understanding/focus-visible.html
+[wcag-reflow]: https://www.w3.org/WAI/WCAG22/Understanding/reflow.html
+[wcag-status]: https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html
+[wcag-name-role]: https://www.w3.org/WAI/WCAG22/Understanding/name-role-value.html
+[wcag-contrast]: https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html
 [openai-changelog]: https://learn.chatgpt.com/docs/whats-new
 [openai-plugins]: https://learn.chatgpt.com/docs/plugins
 [openai-spec]: https://github.com/openai/mcp-extensions/blob/main/docs/spec.md

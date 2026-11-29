@@ -6,6 +6,7 @@
 
 #[macro_use]
 pub mod value;
+mod cancellation;
 mod command;
 mod extra;
 mod output;
@@ -741,10 +742,13 @@ fn read_records(
 
 impl Server<'_> {
     /// Serve native stdio. Desktop content tabs may fetch their document while
-    /// a project query is running. Serialize all runtime calls on one bounded
-    /// worker, and write complete, ID-correlated responses from either thread.
-    /// A handoff stops reading at a record boundary, answers every accepted
-    /// request, and returns the negotiated protocol; unread input stays on stdin.
+    /// a project query is running. All profiles serialize blocking tool/task
+    /// calls on one bounded worker, leaving input free to receive cancellation.
+    /// Cancellation skips queued work and suppresses its replies. An already
+    /// running domain operation finishes safely; it is not a project/task stop.
+    /// A handoff stops reading at a record boundary, drains accepted work with
+    /// cancelled replies suppressed, and returns the negotiated protocol;
+    /// unread input stays on stdin.
     pub fn serve_connection(
         mut self,
         reader: &mut impl BufRead,
@@ -752,41 +756,43 @@ impl Server<'_> {
         handoff: Option<&AtomicBool>,
     ) -> io::Result<Option<&'static str>> {
         let protocol = |handed: bool, server: &Self| handed.then_some(server.protocol);
-        if !self.config.profile.is_panel() {
-            let stop = self.interrupted;
-            let handed = serve_server(&mut self, stop, handoff, reader, writer)?;
-            return Ok(protocol(handed, &self));
-        }
         let mut runtime = self.clone();
         self.open_snapshot = false;
         let in_flight = AtomicUsize::new(0);
-        let writer = std::sync::Mutex::new(writer);
+        let writer = std::sync::Mutex::new((writer, cancellation::Requests::default()));
         let write = |response| {
             write_response(
-                *writer
+                writer
                     .lock()
-                    .map_err(|_| io::Error::other("MCP writer unavailable"))?,
+                    .map_err(|_| io::Error::other("MCP writer unavailable"))?
+                    .0,
                 response,
             )
         };
+        let finish = |frame: &cancellation::Frame, response, runtime: bool| {
+            let mut out = writer
+                .lock()
+                .map_err(|_| io::Error::other("MCP writer unavailable"))?;
+            // Cancellation, registry retirement and the last decision to send
+            // share the writer lock. No later cancellation can race a flush.
+            let response = out.1.finish(frame, response);
+            if runtime {
+                in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+            write_response(out.0, response)
+        };
         std::thread::scope(|scope| {
-            let (queue, pending) = std::sync::mpsc::sync_channel::<(&'static str, Value)>(8);
+            let (queue, pending) =
+                std::sync::mpsc::sync_channel::<(&'static str, cancellation::Frame)>(8);
             let worker = scope.spawn(|| -> io::Result<()> {
-                for (version, request) in pending {
+                for (version, frame) in pending {
                     if runtime.interrupted.load(Ordering::Relaxed) {
-                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                        finish(&frame, None, true)?;
                         break;
                     }
                     runtime.protocol = version;
-                    let response = runtime.handle_value(&request);
-                    // Decrement under the writer lock before flushing bytes that wake the next client turn.
-                    let mut out = writer
-                        .lock()
-                        .map_err(|_| io::Error::other("MCP writer unavailable"))?;
-                    in_flight.fetch_sub(1, Ordering::AcqRel);
-                    let written = write_response(*out, response);
-                    drop(out);
-                    written?;
+                    let response = frame.run(&mut runtime);
+                    finish(&frame, response, true)?;
                 }
                 Ok(())
             });
@@ -795,35 +801,64 @@ impl Server<'_> {
                     Ok(message) => message,
                     Err(error) => return write(Some(error)),
                 };
+                if cancellation::notification(&request) {
+                    writer
+                        .lock()
+                        .map_err(|_| io::Error::other("MCP writer unavailable"))?
+                        .1
+                        .cancel(&request);
+                    return Ok(());
+                }
                 if let Err(response) =
                     protocol::validate(&request, self.protocol, self.supported_protocols())
                 {
                     return write(Some(response));
                 }
-                let is_runtime = panel::runtime_request(&request)
+                let blocking = |request: &Value| {
+                    if self.config.profile.is_panel() {
+                        panel::runtime_request(request)
+                    } else {
+                        request.get("id").is_some()
+                            && matches!(
+                                request["method"].as_str(),
+                                Some("tools/call" | "tasks/get" | "tasks/update" | "tasks/cancel")
+                            )
+                    }
+                };
+                let is_runtime = blocking(&request)
                     || request.as_array().is_some_and(|items| {
                         items
                             .iter()
-                            .any(|item| panel::runtime_request(item) || panel::open_request(item))
+                            .any(|item| blocking(item) || panel::open_request(item))
                     });
-                let is_open = !is_runtime && panel::open_request(&request);
+                let is_open =
+                    self.config.profile.is_panel() && !is_runtime && panel::open_request(&request);
+                let frame = writer
+                    .lock()
+                    .map_err(|_| io::Error::other("MCP writer unavailable"))?
+                    .1
+                    .register(request, self.protocol, self.supported_protocols());
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(response) => return write(Some(response)),
+                };
                 if !is_runtime && !(is_open && in_flight.load(Ordering::Acquire) == 0) {
-                    return write(self.handle_value(&request));
+                    return finish(&frame, frame.run(&mut self), false);
                 }
                 in_flight.fetch_add(1, Ordering::AcqRel);
-                match queue.try_send((self.protocol, request)) {
+                match queue.try_send((self.protocol, frame)) {
                     Ok(()) => Ok(()),
-                    Err(std::sync::mpsc::TrySendError::Full((_, message))) => {
-                        in_flight.fetch_sub(1, Ordering::AcqRel);
-                        if is_open {
-                            write(self.handle_value(&message))
+                    Err(std::sync::mpsc::TrySendError::Full((_, frame))) => {
+                        let response = if is_open {
+                            frame.run(&mut self)
                         } else {
-                            write(protocol::busy(
-                                &message,
+                            protocol::busy(
+                                &frame.message,
                                 self.protocol,
                                 self.supported_protocols(),
-                            ))
-                        }
+                            )
+                        };
+                        finish(&frame, response, true)
                     }
                     Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                         in_flight.fetch_sub(1, Ordering::AcqRel);

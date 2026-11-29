@@ -224,6 +224,9 @@ pub(crate) fn busy(
     legacy: &'static str,
     supported: &'static [&'static str],
 ) -> Option<Value> {
+    if crate::cancellation::notification(message) {
+        return None;
+    }
     if let Some(items) = message.as_array() {
         let responses: Vec<_> = items
             .iter()
