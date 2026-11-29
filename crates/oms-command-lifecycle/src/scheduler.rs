@@ -593,6 +593,7 @@ mod tests {
 
     fn test_paths(source: &str) -> Paths {
         Paths {
+            groups: None,
             home: PathBuf::from("/tmp/home"),
             source: PathBuf::from(source),
             receipt: PathBuf::from("/tmp/receipt"),

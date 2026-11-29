@@ -2012,6 +2012,7 @@ pub(crate) fn run(
         let mut repair_paths = paths.clone();
         if let Some(row) = row {
             repair_paths.source = receipt::owner(&row)?;
+            repair_paths.prove_groups(services);
             if !repair_paths.source.join("rules/global-AGENTS.md").is_file() {
                 return r::fail(
                     "canonical receipt owner unavailable; refusing automatic replacement",
@@ -2522,6 +2523,7 @@ mod tests {
                 .success()
         );
         let paths = Paths {
+            groups: None,
             home: scratch.0.join("home"),
             source: repo.clone(),
             receipt: scratch.0.join("config/install.json"),
@@ -2653,6 +2655,7 @@ mod tests {
     fn integrations_accept_owned_generated_agy_payload_and_detect_drift() {
         let scratch = r::Scratch::new().unwrap();
         let paths = Paths {
+            groups: None,
             home: scratch.0.join("home"),
             source: scratch.0.join("source"),
             receipt: scratch.0.join("config/install.json"),
@@ -2790,6 +2793,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".claude")).unwrap();
         let paths = Paths {
+            groups: None,
             home: root.join("home"),
             source: root.join("source"),
             receipt: root.join("receipt"),
@@ -2827,6 +2831,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         let scratch = r::Scratch::new().unwrap();
         let paths = Paths {
+            groups: None,
             home: scratch.0.join("home"),
             source: scratch.0.join("source"),
             receipt: scratch.0.join("config/install.json"),
