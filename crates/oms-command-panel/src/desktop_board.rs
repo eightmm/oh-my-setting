@@ -145,7 +145,8 @@ fn columns_for(view: DesktopView) -> Vec<Column> {
         DesktopView::Overview => vec![
             col("section", "영역"),
             col("count", "건수"),
-            col("active", "진행 중"),
+            col("active", "실행 중"),
+            col("awaiting", "결정 대기"),
         ],
         DesktopView::Health => vec![
             col("kind", "구분"),
@@ -725,7 +726,7 @@ fn project_overview(
     };
     let report = &snap.report;
     let tasks = report["plan"]["tasks"].as_object();
-    let active = report["attempts"]["active"].as_array();
+    let load = attempt_load(report, oms_panel_core::timestamp() as i64);
     let recent = report["attempts"]["recent"].as_array();
     let items = vec![
         row_map(vec![
@@ -735,7 +736,8 @@ fn project_overview(
         row_map(vec![
             ("section", json!("최근 실행")),
             ("count", json!(recent.map(Vec::len))),
-            ("active", json!(active.map(Vec::len))),
+            ("active", json!(load.map(|l| l.running))),
+            ("awaiting", json!(load.map(|l| l.awaiting))),
         ]),
     ];
     Ok(paginate(
@@ -781,37 +783,93 @@ fn project_health(
         ]));
     }
 
-    let active_total: Option<u64> = if collection_ok {
-        work["states"].as_object().map(|states| {
-            states
-                .values()
-                .filter_map(Value::as_u64)
-                .fold(0u64, u64::saturating_add)
-        })
-    } else {
-        None
-    };
-    out.push(row_map(vec![
-        ("kind", json!("work")),
-        ("label", json!("활성 작업 시도")),
-        (
-            "status",
-            json!(if collection_ok { "ok" } else { "unknown" }),
-        ),
-        ("used", active_total.map(Value::from).unwrap_or(Value::Null)),
-        ("limit", Value::Null),
-        ("advisory", json!(false)),
-        (
-            "action",
-            json!(if collection_ok {
-                "수집 정상"
-            } else {
-                "수집 상태를 확인하세요."
-            }),
-        ),
-    ]));
+    let load = attempt_load(report, oms_panel_core::timestamp() as i64).filter(|_| collection_ok);
+    out.extend(work_rows(load));
 
     Ok(paginate(DesktopView::Health, page, out, true, incomplete))
+}
+
+/// Live attempt states that wait on an owner's decision rather than run.
+const AWAITING_DECISION: &[&str] = &["waiting_input", "waiting_approval", "review", "blocked"];
+/// An attempt waiting longer than this is likely forgotten, not pending.
+const STALE_DECISION_SECS: i64 = 72 * 3600;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AttemptLoad {
+    running: usize,
+    awaiting: usize,
+    stale: usize,
+}
+
+fn attempt_load(report: &Value, now: i64) -> Option<AttemptLoad> {
+    let active = report["attempts"]["active"].as_array()?;
+    let mut load = AttemptLoad {
+        running: 0,
+        awaiting: 0,
+        stale: 0,
+    };
+    for row in active {
+        if !AWAITING_DECISION.contains(&text(row, "state")) {
+            load.running += 1;
+            continue;
+        }
+        load.awaiting += 1;
+        let since = chrono::DateTime::parse_from_rfc3339(text(row, "updated_at"))
+            .map(|t| t.timestamp())
+            .ok();
+        if since.is_some_and(|t| now.saturating_sub(t) > STALE_DECISION_SECS) {
+            load.stale += 1;
+        }
+    }
+    Some(load)
+}
+
+fn work_rows(load: Option<AttemptLoad>) -> [Map<String, Value>; 2] {
+    let row = |label: &str, status: &str, used: Option<usize>, action: String| {
+        row_map(vec![
+            ("kind", json!("work")),
+            ("label", json!(label)),
+            ("status", json!(status)),
+            ("used", json!(used)),
+            ("limit", Value::Null),
+            ("advisory", json!(false)),
+            ("action", json!(action)),
+        ])
+    };
+    let Some(l) = load else {
+        let check = || "수집 상태를 확인하세요.".to_string();
+        return [
+            row("실행 중 작업 시도", "unknown", None, check()),
+            row("결정 대기 작업 시도", "unknown", None, check()),
+        ];
+    };
+    let awaiting = if l.stale > 0 {
+        (
+            "warning",
+            format!(
+                "{}개가 3일 넘게 대기 중입니다. 결과를 확인하고 finalize하세요.",
+                l.stale
+            ),
+        )
+    } else if l.awaiting > 0 {
+        ("ok", "검토·승인·차단 해제를 기다립니다.".to_string())
+    } else {
+        ("ok", "대기 없음".to_string())
+    };
+    [
+        row(
+            "실행 중 작업 시도",
+            "ok",
+            Some(l.running),
+            "수집 정상".to_string(),
+        ),
+        row(
+            "결정 대기 작업 시도",
+            awaiting.0,
+            Some(l.awaiting),
+            awaiting.1,
+        ),
+    ]
 }
 
 fn account_alias(v: &Value, key: &str) -> Value {
@@ -2203,6 +2261,52 @@ mod tests {
         let report: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(report["rows"].as_array().unwrap().len(), 20);
         assert_eq!(report["incomplete"], true);
+    }
+
+    #[test]
+    fn work_load_separates_running_from_decisions_and_flags_forgotten_ones() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-29T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        let report = json!({"attempts": {"active": [
+            {"state": "working", "updated_at": "2026-10-01T00:00:00Z"},
+            {"state": "verifying"},
+            {"state": "review", "updated_at": "2026-11-28T12:00:00Z"},
+            {"state": "blocked", "updated_at": "2026-11-20T00:00:00Z"},
+            {"state": "waiting_input", "updated_at": "not a time"},
+        ]}});
+        let load = attempt_load(&report, now).unwrap();
+        assert_eq!(
+            load,
+            AttemptLoad {
+                running: 2,
+                awaiting: 3,
+                stale: 1
+            }
+        );
+        let [running, awaiting] = work_rows(Some(load));
+        assert_eq!(
+            (running["used"].clone(), running["status"].clone()),
+            (json!(2), json!("ok"))
+        );
+        assert_eq!(
+            (awaiting["used"].clone(), awaiting["status"].clone()),
+            (json!(3), json!("warning"))
+        );
+        assert!(awaiting["action"].as_str().unwrap().starts_with("1개가"));
+        let fresh = AttemptLoad {
+            running: 0,
+            awaiting: 2,
+            stale: 0,
+        };
+        assert_eq!(work_rows(Some(fresh))[1]["status"], "ok");
+        assert_eq!(attempt_load(&json!({}), now), None);
+        let unknown = work_rows(None);
+        assert!(
+            unknown
+                .iter()
+                .all(|r| r["status"] == "unknown" && r["used"].is_null())
+        );
     }
 
     #[test]
