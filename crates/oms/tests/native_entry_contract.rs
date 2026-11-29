@@ -3219,12 +3219,12 @@ fn native_autopilot_advances_a_verified_milestone_before_global_acceptance() {
         ("second.sh", "test \"$(cat b.txt)\" = good\n"),
         (
             "check.sh",
-            "set -eu\nbash tests/first.sh\nbash tests/second.sh\n",
+            "set -eu\nbash tests/first.sh\nbash tests/second.sh\nif [ -n \"${ACCEPTANCE_CALL_LOG:-}\" ]; then printf 'pass\\n' >> \"$ACCEPTANCE_CALL_LOG\" || true; fi\n",
         ),
     ] {
         std::fs::write(f.repo.join("tests").join(name), body).unwrap();
     }
-    std::fs::write(f.repo.join("PROJECT.md"),"# Project\n## Status\n- State: confirmed\n## Project\n- Goal: complete two independently verified milestones\n## Verification\n- Required checks: `bash tests/check.sh`\n- Required check files: tests/check.sh, tests/first.sh, tests/first-a.sh, tests/first-c.sh, tests/second.sh\n## Scope\n- Scope defaults: a.txt, b.txt, c.txt\n## Acceptance\n- [id:C1] Both first milestone outputs are good\n- [id:C2] The second output is good\n## Roadmap\n- [ ] first: first outputs (C1)\n- [ ] second: second output (C2)\n").unwrap();
+    std::fs::write(f.repo.join("PROJECT.md"),"# Project\n## Status\n- State: confirmed\n## Project\n- Goal: complete two independently verified milestones\n## Verification\n- Required checks: `bash tests/check.sh`\n- Required check files: tests/check.sh, tests/first.sh, tests/first-a.sh, tests/first-c.sh, tests/second.sh\n- Acceptance reuse: same-run\n## Scope\n- Scope defaults: a.txt, b.txt, c.txt\n## Acceptance\n- [id:C1] Both first milestone outputs are good\n- [id:C2] The second output is good\n## Roadmap\n- [ ] first: first outputs (C1)\n- [ ] second: second output (C2)\n").unwrap();
     f.git(&["add", "PROJECT.md", "tests", "b.txt", "c.txt"]);
     f.git(&["commit", "-qm", "two milestone contract"]);
     let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
@@ -3270,7 +3270,22 @@ with pathlib.Path(os.environ['ADAPTIVE_LOG']).open('a') as out: out.write(json.d
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let log = f.f.0.join("milestone-provider-calls.jsonl");
-    let invoke = |args: &[&str]| f.oms_env(args, &[("ADAPTIVE_LOG", log.to_str().unwrap())]);
+    let acceptance_log = f.f.0.join("milestone-acceptance-calls.log");
+    let invoke = |args: &[&str]| {
+        f.oms_env(
+            args,
+            &[
+                ("ADAPTIVE_LOG", log.to_str().unwrap()),
+                ("ACCEPTANCE_CALL_LOG", acceptance_log.to_str().unwrap()),
+            ],
+        )
+    };
+    let successful_acceptance_calls = || {
+        std::fs::read_to_string(&acceptance_log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
     let receipt = || {
         serde_json::from_slice::<serde_json::Value>(
             &std::fs::read(f.repo.join(".oms/plan/autopilot-run.json")).unwrap(),
@@ -3379,6 +3394,7 @@ with pathlib.Path(os.environ['ADAPTIVE_LOG']).open('a') as out: out.write(json.d
         "the previous Parent approval cannot approve the next proposal"
     );
     assert_eq!(calls("worker"), 2);
+    assert_eq!(successful_acceptance_calls(), 0);
     let (code, out, err) = run(&second);
     assert_eq!(code, 0, "{out}{err}");
     assert_eq!(calls("worker"), 3);
@@ -3386,6 +3402,38 @@ with pathlib.Path(os.environ['ADAPTIVE_LOG']).open('a') as out: out.write(json.d
         calls("review"),
         2,
         "final whole-goal review is fresh after the second task"
+    );
+    assert_eq!(
+        successful_acceptance_calls(),
+        3,
+        "only the immediate post-drive check reuses: goal-drive, review verifier and post-review each execute fresh: {out}{err}"
+    );
+    assert_eq!(out.matches("plan-accept: reused pass ").count(), 1);
+    let progress = std::fs::read_to_string(f.repo.join(".oms/plan/progress.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let terminal_index = progress
+        .iter()
+        .rposition(|row| row["kind"] == "terminal" && row["reason"] == "acceptance-pass")
+        .unwrap();
+    let terminal = &progress[terminal_index];
+    let source = progress[..terminal_index]
+        .iter()
+        .rev()
+        .find(|row| row["kind"] == "acceptance")
+        .unwrap();
+    assert_eq!(source["status"], "pass");
+    assert_eq!(source["run_id"], terminal["run_id"]);
+    assert_eq!(source["cycle"], terminal["cycle"]);
+    assert_eq!(
+        progress[terminal_index + 1..]
+            .iter()
+            .filter(|row| row["kind"] == "acceptance")
+            .count(),
+        1,
+        "reuse creates no new acceptance; only the fresh post-review pass appends"
     );
     assert_eq!(receipt()["stage"], "done");
     assert_eq!(
@@ -3395,7 +3443,19 @@ with pathlib.Path(os.environ['ADAPTIVE_LOG']).open('a') as out: out.write(json.d
             .len(),
         2
     );
-    assert_eq!(f.oms(&["agent-plan", "accept"]).0, 0);
+    let (code, out, err) = invoke(&[
+        "agent-plan",
+        "accept",
+        "--reuse-pass",
+        terminal["run_id"].as_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!out.contains("reused pass"), "{out}{err}");
+    assert_eq!(
+        successful_acceptance_calls(),
+        4,
+        "the legacy public selector cannot recreate live post-drive authority"
+    );
     let (code, _, _) = run(&second);
     assert_eq!(code, 0);
     assert_eq!(
@@ -3403,6 +3463,7 @@ with pathlib.Path(os.environ['ADAPTIVE_LOG']).open('a') as out: out.write(json.d
         3,
         "replay cannot dispatch a completed milestone"
     );
+    assert_eq!(successful_acceptance_calls(), 4);
 }
 
 #[test]

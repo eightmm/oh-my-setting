@@ -2329,14 +2329,24 @@ repeating a second time.
 
 Acceptance stays fresh by default. An explicit `- Acceptance reuse: same-run`
 in PROJECT.md's Verification section asserts snapshot-pure checks and stable
-external tools. Only then may the immediate post-drive check reuse the latest
-supervised pass from that same run, for at most ten minutes from acceptance start, with matching
-command, plan/spec, manifest, repository snapshot, runner and environment.
-Missing or stale evidence runs fresh. The review verifier, post-review check
-and publication gates remain fresh; reuse neither creates a new pass nor
-refreshes the original receipt. Network, time, hardware, filesystem metadata other than modes, and mutable
-ignored inputs are ineligible. This reduces four acceptance executions to three in an
-unchanged local campaign; it does not claim a model-token or wall-time saving.
+external tools and effective configuration. Native autopilot may reuse the latest
+supervised pass only at its immediate post-drive boundary, after validating the
+exact successful goal-drive terminal and its run, cycle and owner. The Plan owner
+rechecks the source acceptance and current plan, allowing no pending canonical
+tasks. A CLI `agent-plan accept --reuse-pass RUN` without that live boundary still
+runs fresh.
+
+Reuse lasts at most ten minutes from the original acceptance start and requires
+matching command, plan/spec, manifest, repository snapshot, executing native
+controller, environment and ordered repository-local Git configuration. Missing
+or stale evidence runs fresh. The review verifier, post-review check, retirement
+and publication gates remain fresh.
+Reuse prints the source receipt without creating a new pass or refreshing its
+timestamp. Network, time, hardware, filesystem metadata other than modes, mutable
+ignored inputs and mutable external tool/configuration inputs are ineligible;
+global/system and external-tool configuration still require declared stability.
+This reduces four successful acceptance executions to three in an unchanged
+local campaign; it does not claim a model-token or wall-time saving.
 
 
 ### Autopilot and Draft PR publication
