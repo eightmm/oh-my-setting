@@ -267,15 +267,27 @@ pub fn finalize_snapshot<S: Services + ?Sized>(
         16 * 1024 * 1024,
         true,
     )?;
-    let mut result_rows = vec![];
-    for line in index.split(|&b| b == b'\n').filter(|v| !v.is_empty()) {
-        let row = crate::decode(line, MAX_RESULT)?;
-        if row["task_id"] == request.task_id
-            || related.iter().any(|v| v["attempt_id"] == row["attempt_id"])
-        {
-            result_rows.push(row);
-        }
-    }
+    let rows = index
+        .split(|&b| b == b'\n')
+        .filter(|v| !v.is_empty())
+        .map(|line| crate::decode(line, MAX_RESULT))
+        .collect::<Result<Vec<_>>>()?;
+    let mut result_rows: Vec<Value> = rows
+        .iter()
+        .filter(|row| {
+            row["task_id"] == request.task_id
+                || related.iter().any(|v| v["attempt_id"] == row["attempt_id"])
+        })
+        .cloned()
+        .collect();
+    // A landing's admission row has no task or attempt id of its own.
+    let admits = result_rows
+        .iter()
+        .filter_map(|land| crate::control::landing_admit(&rows, land))
+        .filter(|admit| !result_rows.contains(admit))
+        .cloned()
+        .collect::<Vec<_>>();
+    result_rows.extend(admits);
     let selection = crate::control::select(
         repo,
         related
@@ -803,14 +815,17 @@ fn automatic_evidence(store: &Store, snapshot: &Value) -> Result<Vec<PathBuf>> {
         )?;
         let candidates = rows
             .iter()
-            .filter(|v| {
-                v["kind"] == "patch-admit"
-                    && v["exit"] == 0
-                    && v["patch_sha256"] == admission["patch_sha256"]
-                    && (v["task_id"].is_null()
-                        || v["task_id"] == ""
-                        || v["task_id"] == admission["task_id"])
-                    && (admission["plan_id"].is_null() || v["plan_id"] == admission["plan_id"])
+            .filter(|v| match crate::control::landing_admit(rows, admission) {
+                Some(admit) => admit == *v,
+                None => {
+                    v["kind"] == "patch-admit"
+                        && v["exit"] == 0
+                        && v["patch_sha256"] == admission["patch_sha256"]
+                        && (v["task_id"].is_null()
+                            || v["task_id"] == ""
+                            || v["task_id"] == admission["task_id"])
+                        && (admission["plan_id"].is_null() || v["plan_id"] == admission["plan_id"])
+                }
             })
             .filter(|v| indexed_artifact(store, v).is_ok())
             .map(|v| PathBuf::from(text(v, "artifact")))

@@ -1140,16 +1140,41 @@ fn settle_review_and_recommend_parity() {
                 "panel_room": "room-settle", "panel_role": "worker", "panel_access": "write"}
         }));
     }
+    // Shapes follow `oms patch-land`: the admission names the landing's frozen patch; the
+    // sibling's landing was admitted without command verification, and a verified admission
+    // on another base or for another landing does not vouch for it either.
+    let base = "b".repeat(40);
+    let admit = |id: &str, landing: &str, sha: &str, base: &str, verification: &str| {
+        json!({"schema": 1, "event_id": id, "kind": "patch-admit", "exit": 0,
+            "operation_id": landing, "patch_sha256": sha,
+            "patch_external": {"name": format!("{landing}.patch"), "owned": false, "sha256": sha},
+            "base": base, "verification": verification,
+            "verify_exit": if verification == "command" { json!(0) } else { Value::Null }})
+    };
+    let land = |id: &str, landing: &str, sha: &str| {
+        json!({"schema": 1, "event_id": id, "kind": "patch-land", "exit": 0,
+            "operation_id": landing, "provider": "local", "artifact_id": format!("sha256:{sha}"),
+            "landing_id": landing, "artifact": "",
+            "patch": format!(".oms/landing-patches/{landing}.patch"), "patch_sha256": sha,
+            "task_id": "task-land", "plan_id": "", "base": base})
+    };
     let land_rows = [
         json!({"schema": 1, "event_id": "ev-del-landed", "kind": "delegate", "task_id": "task-land",
             "attempt_id": "att-landed", "exit": 0, "patch": art_rel, "patch_sha256": landed_sha}),
         json!({"schema": 1, "event_id": "ev-del-sibling", "kind": "delegate", "task_id": "task-land",
             "attempt_id": "att-sibling", "exit": 0, "patch": art_rel, "patch_sha256": sibling_sha}),
-        json!({"schema": 1, "event_id": "ev-admit-landed", "kind": "patch-admit", "exit": 0,
-            "patch_sha256": landed_sha, "verification": "command", "verify_exit": 0}),
-        json!({"schema": 1, "event_id": "ev-land-landed", "kind": "patch-land", "exit": 0,
-            "landing_id": "land-1", "patch_sha256": landed_sha, "task_id": "task-land",
-            "plan_id": "", "base": "0".repeat(40)}),
+        admit("ev-admit-landed", "land-1", &landed_sha, &base, "command"),
+        land("ev-land-landed", "land-1", &landed_sha),
+        admit("ev-admit-sibling", "land-2", &sibling_sha, &base, "skipped"),
+        admit(
+            "ev-admit-stale",
+            "land-2",
+            &sibling_sha,
+            &"c".repeat(40),
+            "command",
+        ),
+        admit("ev-admit-other", "land-3", &sibling_sha, &base, "command"),
+        land("ev-land-sibling", "land-2", &sibling_sha),
     ];
     let index = repo.path().join(".oms/artifacts/index.jsonl");
     let mut index_text = std::fs::read_to_string(&index).unwrap_or_default();
