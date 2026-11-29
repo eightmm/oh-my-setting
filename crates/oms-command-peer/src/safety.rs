@@ -58,21 +58,29 @@ pub(crate) fn redact_outbound(bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
         .collect();
     let redacted = oms_scrub::redact(bytes, &refs)
         .map_err(|_| Error::new(2, "output could not be scanned"))?;
-    let hits = oms_scrub::scan(&redacted.bytes, &refs)
-        .map_err(|_| Error::new(2, "output could not be scanned"))?;
-    if hits.is_empty() {
-        return Ok((redacted.bytes, redacted.count));
-    }
+    let (out, withheld) = withhold(&redacted.bytes, &refs, |_| true)?;
+    outbound(&out)?;
+    Ok((out, redacted.count + withheld))
+}
+/// Replaces each line holding a selected scan hit with an `[oms-redacted:CLASS]` marker.
+fn withhold(
+    bytes: &[u8],
+    refs: &[(&[u8], &[u8])],
+    select: impl Fn(&oms_scrub::Hit) -> bool,
+) -> Result<(Vec<u8>, usize)> {
+    let hits =
+        oms_scrub::scan(bytes, refs).map_err(|_| Error::new(2, "output could not be scanned"))?;
     let mut flagged = std::collections::BTreeMap::new();
-    for hit in hits {
+    for hit in hits.iter().filter(|hit| select(hit)) {
         flagged.entry(hit.line).or_insert(hit.class);
     }
-    let mut out = Vec::with_capacity(redacted.bytes.len());
-    let mut extra = 0usize;
-    for (i, part) in redacted.bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+    if flagged.is_empty() {
+        return Ok((bytes.to_vec(), 0));
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    for (i, part) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
         if let Some(class) = flagged.get(&(i + 1)) {
             out.extend_from_slice(format!("[oms-redacted:{class}]\n").as_bytes());
-            extra += 1;
         } else {
             out.extend_from_slice(part);
             if !part.ends_with(b"\n") {
@@ -80,20 +88,51 @@ pub(crate) fn redact_outbound(bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
             }
         }
     }
-    outbound(&out)?;
-    Ok((out, redacted.count + extra))
+    Ok((out, flagged.len()))
 }
-/// Rewrites home directories to `~` so a transcript keeps its paths without
-/// naming the machine's user.
-pub(crate) fn home_relative(text: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let text = if home.len() > 1 {
-        text.replace(home.trim_end_matches('/'), "~")
-    } else {
-        text.to_owned()
-    };
-    regex::Regex::new(r"/(?:hom[e]|User[s])/[A-Za-z0-9._-]+")
-        .map(|re| re.replace_all(&text, "~").into_owned())
+/// A handoff digest keeps its paths without naming the machine's user. Secrets
+/// are judged on the raw text first, so the home rewrite cannot hide one; then
+/// home directories become `~` and any line the scan still flags is withheld.
+pub(crate) fn redact_handoff(body: &str) -> Result<String> {
+    let pairs = environment()?;
+    let refs: Vec<_> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    let redacted = oms_scrub::redact(body.as_bytes(), &refs)
+        .map_err(|_| Error::new(2, "output could not be scanned"))?;
+    let (masked, secret_lines) = withhold(&redacted.bytes, &refs, |hit| {
+        hit.tier != oms_scrub::Tier::Machine
+    })?;
+    let relative = home_relative(
+        &String::from_utf8_lossy(&masked),
+        &std::env::var("HOME").unwrap_or_default(),
+    );
+    let (clean, rest) = redact_outbound(relative.as_bytes())?;
+    let mut out = String::from_utf8(clean)
+        .map_err(|_| Error::new(2, "handoff redaction produced invalid text"))?;
+    let withheld = redacted.count + secret_lines + rest;
+    if withheld > 0 {
+        out.push_str(&format!(
+            "\n_{withheld} line(s) withheld by the outbound scan._\n"
+        ));
+    }
+    Ok(out)
+}
+/// Rewrites a path that starts with `home` or with another user's home
+/// directory to start with `~/`. Only a whole leading path segment followed by
+/// a slash is rewritten; a bare home is left for the scan to withhold.
+fn home_relative(text: &str, home: &str) -> String {
+    const START: &str = r#"(^|[^A-Za-z0-9._~/-])"#;
+    let home = home.trim_end_matches('/');
+    let mut text = text.to_owned();
+    if home.len() > 1 && home.starts_with('/') {
+        if let Ok(re) = regex::Regex::new(&format!("(?m){START}{}/", regex::escape(home))) {
+            text = re.replace_all(&text, "${1}~/").into_owned();
+        }
+    }
+    regex::Regex::new(&format!(r#"(?m){START}/(?:hom[e]|User[s])/[^/\s"'`]+/"#))
+        .map(|re| re.replace_all(&text, "${1}~/").into_owned())
         .unwrap_or(text)
 }
 pub fn child() -> bool {
@@ -165,7 +204,21 @@ pub fn truncate(text: &str, budget: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{outbound, redact_outbound};
+    use super::{home_relative, outbound, redact_outbound};
+
+    #[test]
+    fn home_relative_rewrites_only_whole_leading_segments() {
+        let own = ["/ho", "me/me"].concat();
+        let other = ["/ho", "me/ünï@corp.internal"].concat();
+        let text = format!("a {own}/x\n{other}/y z\n/mnt{own}/w\nbare {own}\nurl:{own}/v");
+        assert_eq!(
+            home_relative(&text, &format!("{own}/")),
+            format!("a ~/x\n~/y z\n/mnt{own}/w\nbare {own}\nurl:~/v")
+        );
+        for odd in ["", "/", "//", "./", "me"] {
+            assert_eq!(home_relative("plain text", odd), "plain text", "{odd:?}");
+        }
+    }
 
     #[test]
     fn redact_outbound_handles_mixed_lines_without_trailing_newline() {
