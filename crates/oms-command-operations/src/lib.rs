@@ -247,6 +247,17 @@ pub fn activity_rank(state: &str) -> u8 {
         1
     }
 }
+/// Lifecycle silence that marks an unattended attempt dead (`OMS_ATTEMPT_STALE_SECONDS`,
+/// default a day). Every sweep shares it: a council seat or a long provider turn goes many
+/// minutes without an event, and blocking it there strands its finish, since blocked
+/// cannot return to review.
+pub fn attempt_stale_seconds() -> std::result::Result<String, String> {
+    let stale = std::env::var("OMS_ATTEMPT_STALE_SECONDS").unwrap_or_else(|_| "86400".into());
+    stale
+        .parse::<u64>()
+        .map(|_| stale.clone())
+        .map_err(|_| "invalid OMS_ATTEMPT_STALE_SECONDS".to_owned())
+}
 pub fn parse_ts(raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
     projection::stamp(&V::from(raw))
         .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
