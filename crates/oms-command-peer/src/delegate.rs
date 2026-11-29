@@ -1675,6 +1675,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     let artifact_sha256 = storage::hash(&body);
     let patch_sha256 = storage::hash(&written_patch);
     storage::write(&repo, &artifact, body, true, context.interrupted)?;
+    let account = providers::panel_account(&route);
     let mut index = obj([
         ("schema", 1usize.into()),
         ("event_id", crate::id("evt_")?.into()),
@@ -1719,6 +1720,18 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         index.set("plan_binding", plan.issued()?);
     }
     peer::index(&repo, &index, context)?;
+    // A read-only result has nothing to admit, so once its index row is written
+    // it is complete, as a peer call is; left in review it waits on a decision
+    // nobody owes and hides it from --from-task findings. The result is already
+    // recorded, so a failed close only leaves the attempt in review.
+    let close_failed = read && code == 0 && {
+        let refs = if account.is_empty() {
+            obj([])
+        } else {
+            obj([("panel_account", account.into())])
+        };
+        transition(&repo, &attempt, "done", refs, context).is_err()
+    };
     let plan_review = if code == 0 {
         plan.as_ref().map_or(Ok(()), |bound| {
             bound.review(
@@ -1737,6 +1750,9 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         Ok(())
     };
     let mut note = String::new();
+    if close_failed {
+        note.push_str("warning: read-only result recorded but its attempt stays in review\n");
+    }
     if repair_skipped {
         note.push_str(
             "error: repair round skipped because the verification output could not be made safe\n",

@@ -1112,7 +1112,9 @@ authority.
 Choose `oms consult` (or the lower-level `agent-call`) for a read and
 `oms peer-delegate` for a patch. The `agent-run` wrapper and keyword mode
 classifier were removed. Task-aware calls/delegates record outcomes directly;
-existing artifact and task history is preserved.
+existing artifact and task history is preserved. A successful write delegate's
+attempt waits in lifecycle `review` for admission; a `--read-only` one has
+nothing to admit and closes as `done` once its result is recorded.
 
 Delegated work already has overlap detection (plan waves, `oms room scope`
 and write-dispatch refusal). `oms lease` covers what those do not: an ad-hoc
