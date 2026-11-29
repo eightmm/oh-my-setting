@@ -2020,6 +2020,7 @@ mod tests {
 
     fn fixture_paths(root: &Path) -> Paths {
         Paths {
+            groups: None,
             home: root.join("home"),
             source: root.to_owned(),
             receipt: root.join("receipt.json"),

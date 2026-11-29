@@ -15,6 +15,8 @@ pub(crate) struct Paths {
     pub state: PathBuf,
     pub data: PathBuf,
     pub cwd: PathBuf,
+    /// Host account proof that lets a group-writable source root pass the payload checks.
+    pub groups: Option<oms_command_plan::services::GroupResolver>,
 }
 impl Paths {
     pub fn new(cwd: &Path, source: &Path) -> Result<Self> {
@@ -44,7 +46,17 @@ impl Paths {
             state,
             data,
             cwd,
+            groups: None,
         })
+    }
+    /// Look up the host group proof only for a group-writable source root, so a
+    /// private checkout costs no account lookup; call again after changing `source`.
+    pub fn prove_groups(&mut self, services: &dyn crate::Services) {
+        use std::os::unix::fs::MetadataExt;
+        self.groups = std::fs::symlink_metadata(&self.source)
+            .is_ok_and(|m| m.mode() & 0o020 != 0)
+            .then(|| services.group_resolver())
+            .flatten();
     }
     pub fn claude_settings(&self) -> Result<PathBuf> {
         r::leaf(
