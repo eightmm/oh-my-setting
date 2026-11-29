@@ -19,7 +19,8 @@ mod lead_turns;
 pub(crate) use lead_turns::LeadTurnCache;
 
 const URI: &str = "ui://oms/conversation-panel/v46.html";
-const HOME_URI: &str = "ui://oms/home/v1.html";
+const HOME_URI: &str = "ui://oms/home/v2.html";
+const HOME_V1: &str = "ui://oms/home/v1.html";
 const V45: &str = "ui://oms/conversation-panel/v45.html";
 const V44: &str = "ui://oms/conversation-panel/v44.html";
 const V43: &str = "ui://oms/conversation-panel/v43.html";
@@ -1608,9 +1609,9 @@ impl Server<'_> {
                     {"uri":HOME_URI,"name":"oms-home-panel","title":"OMS Home","mimeType":MIME}
                 ]})
             }
-            "resources/read" if params["uri"].as_str() == Some(HOME_URI) => {
+            "resources/read" if matches!(params["uri"].as_str(), Some(HOME_URI | HOME_V1)) => {
                 json!({"contents":[{
-                    "uri":HOME_URI,"mimeType":MIME,"text":include_str!("home-panel.html"),
+                    "uri":params["uri"],"mimeType":MIME,"text":include_str!("home-panel.html"),
                     "_meta":{"ui":{"preferredDisplayMode":"fullscreen","csp":{"connectDomains":[],"resourceDomains":["https://fonts.googleapis.com","https://fonts.gstatic.com"]}}}
                 }]})
             }
@@ -1668,7 +1669,7 @@ impl Server<'_> {
             {
                 json!({"contents":[{
                     "uri":params["uri"],"mimeType":MIME,"text":include_str!("conversation-panel.html"),
-                    "_meta":{"ui":{"preferredDisplayMode":"fullscreen","csp":{"connectDomains":[],"resourceDomains":[]}}}
+                    "_meta":{"ui":{"preferredDisplayMode":"fullscreen","csp":{"connectDomains":[],"resourceDomains":[]},"permissions":{"clipboardWrite":{}}}}
                 }]})
             }
             "resources/read" => return error(id, -32602, "unknown panel resource"),

@@ -196,6 +196,13 @@ jobs:
       - name: fetch locked Rust dependencies
         timeout-minutes: 5
         run: cargo +1.99.1 fetch --manifest-path Cargo.toml --locked
+      - name: Panel UI contracts
+        if: matrix.shard == 'commands'
+        timeout-minutes: 5
+        run: |
+          node --version
+          node --test crates/oms-mcp-server/tests/conversation-panel.test.mjs crates/oms-mcp-server/tests/home-panel.test.mjs
+          node crates/oms-command-graph/tests/offline_graph.cjs
       - name: Rust tests
         timeout-minutes: 20
         run: |

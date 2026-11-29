@@ -4,6 +4,8 @@
 사용자의 실제 앱·계정에서 설치하거나 live rendering을 시험한 결과가 아니다.
 상위 결정과 작업 순서는 [공통 제어 화면 로드맵](CONTROL-SURFACE-ROADMAP.md),
 진행 추적은 [#438](https://github.com/eightmm/oh-my-setting/issues/438)을 따른다.
+8절의 **2026-11-29 소스·fixture 점검**은 별도 범위이며, 위 확인일과 host matrix의
+live 검증 상태를 갱신한 기록이 아니다.
 
 ## 1. 공통으로 공유하는 부분
 
@@ -138,13 +140,36 @@ caller·scope를 검사해야 한다. View의 tool 호출은 owning server에 �
 진행 중 호출이 중단된다. Teardown 알림과 persistent browser storage에 의존하지 않는다.
 OMS 실행 수명과 기록은 backend에 두고 재접속 시 같은 run을 조회한다.
 
-## 6. 기존 OMS에서 재사용할 부분과 남은 작업
+## 6. 현재 OMS 구현과 adapter 경계
 
-현재 [MCP server](../crates/oms-mcp-server/src/lib.rs)는 graph UI resource를 제공한다.
-하지만 [graph HTML](../crates/oms-mcp-server/src/project-graph.html)은
-`window.openai.toolOutput`/`sendFollowUpMessage`와 Codex 전용 문구를 사용한다.
-이를 표준 bridge와 capability별 host adapter로 연결해야 한다. Resource metadata만으로
-Claude/AGY live rendering이나 control parity를 주장하지 않는다.
+[MCP server](../crates/oms-mcp-server/src/lib.rs)와
+[panel resource owner](../crates/oms-mcp-server/src/panel.rs)는 다음 resource를 제공한다.
+새 discovery와 tool metadata는 v2를 가리키며, v1 URI는 현재 HTML을 읽는 호환 alias로
+유지한다. 별도의 오래된 renderer나 추가 권한을 뜻하지 않는다.
+
+| UI | 현재 resource | `resources/read` 호환 alias |
+|---|---|---|
+| Home | `ui://oms/home/v2.html` | `ui://oms/home/v1.html` |
+| Project Graph | `ui://oms/project-graph/v2.html` | `ui://oms/project-graph/v1.html` |
+
+[Home HTML](../crates/oms-mcp-server/src/home-panel.html)과
+[Graph HTML](../crates/oms-mcp-server/src/project-graph.html)은 이제
+[MCP Apps 2026-01-26][mcp-apps-stable]의 `ui/initialize`/initialized handshake,
+tool-result와 host-context 알림, 크기 변경 알림, teardown을 처리한다. Graph는 표준
+`ui/message` 전송과 기존 OpenAI adapter를 지원한다. 표준 전송이 실패하면 초안을
+남기고 실패를 표시하며, `isError: true` 결과를 전송 성공으로 표시하거나 legacy
+adapter로 다시 보내지 않는다. 화면을 그리는 동작만으로 메시지를 보내지 않는다.
+
+표준 bridge에서 Home은 지원하는 protocol version과 올바른 `hostCapabilities` object로
+handshake를 완료한 뒤에만 host 결과를 받는다. `serverTools` capability가 없으면 host가 전달한
+카드는 표시하되 새로고침을 비활성화하고 polling·warmup 조회를 시작하지 않는다.
+잘못되거나 지원하지 않는 handshake에는 initialized 알림이나 tool 호출을 보내지 않는다.
+
+DOM 렌더링, 사용자 입력과 `postMessage` bridge는 browser JavaScript의 책임이다.
+프로젝트 데이터 읽기, 실행 상태와 권한 결정은 기존 Rust owner에 남는다.
+[기여 가이드의 언어 경계](../CONTRIBUTING.md#rust-workspace)를 따른다.
+이 구현과 fixture 결과는 Claude/AGY live rendering이나 host 간 control parity의
+증거가 아니다. 실제 host의 화면 배치와 capability는 별도 확인한다.
 
 | 기존 경로 | 재사용 및 변경 경계 |
 |---|---|
@@ -162,7 +187,7 @@ typed MCP 도구 안내로 조정하며 임의 shell proxy를 추가하지 않�
 ## 7. 구현·검증 순서와 canonical Issue
 
 1. **#432/#433:** 기존 runtime의 bounded 읽기 projection과 text 결과를 공통 계약으로 확정한다.
-2. **#438:** 표준 bridge를 먼저 연결하고 OpenAI `thread`, Claude display modes,
+2. **#438:** 표준 bridge를 바탕으로 OpenAI `thread`, Claude display modes,
    AGY `aux_pane`을 각각 capability 확인 뒤 사용한다. Claude Code Mod는 독립 선택 slice다.
 3. **#441:** 설치·인증·연결·UI rendering·관측·제어 상태를 나눠 표시한다.
    Local Claude Desktop/AGY App의 read-only 실증은 #435의 remote ChatGPT pilot과 병행 가능하다.
@@ -183,7 +208,70 @@ stale/gap/오류 표시, view 종료·재접속, 중복 Main 방지와 권한 �
 기존 owner의 가장 가까운 fixture를 확장하고 실제 설치 대상에서의 rendering은 별도 증거로
 남긴다. 이 문서 등록은 plugin 설치·원격 endpoint 개방·유료 실행의 완료 기록이 아니다.
 
+## 8. 2026-11-29 소스와 fixture 점검
+
+이번 점검은 native stdio MCP server의 요청·응답 경계와 Home/Graph bridge에 한정한다.
+공식 규격, 구현과 가까운 회귀 fixture를 대조했으며, 전체 MCP 적합성 인증이나
+워크스페이스의 모든 소스에 대한 전수 감사를 뜻하지 않는다. 2절의 실제 host 검증은
+여전히 미실시다.
+
+### Protocol 경계
+
+[JSON-RPC 2.0][jsonrpc]과 [RFC 8259][json-rfc]를 기본 wire 기준으로,
+[MCP 2026-07-28 기본 규격][mcp-basic-modern]과 [버전 호환 규칙][mcp-versioning]을
+modern 요청의 기준으로 사용한다. Batch는 당시 수신 지원을 요구한
+[MCP 2025-03-26 규격][mcp-batch-2025]에 맞춰 별도 처리한다.
+
+| 경계 | 현재 구현과 제한 |
+|---|---|
+| stdio 입력 | UTF-8 strict JSON을 읽는다. newline으로 구분한 레코드는 최대 256 KiB, JSON container 깊이는 최대 1024다. 이 수치는 OMS의 자원 제한이다 |
+| JSON-RPC envelope와 ID | `jsonrpc: "2.0"`, 문자열 method와 object params를 검사한다. 요청 ID는 문자열 또는 수학적 정수이며 `null`은 거부한다. 숫자의 원래 표기를 보존하고 정수 판정에 부동소수점 반올림을 사용하지 않는다. ID 없는 유효 notification은 응답하지 않고 tool도 실행하지 않는다 |
+| Modern 요청 | 각 요청의 `params._meta`에 `io.modelcontextprotocol/protocolVersion`과 `io.modelcontextprotocol/clientCapabilities`가 필요하다. 누락·잘못된 형태는 `-32602`, 미지원 revision은 `-32022`다. `server/discover`는 stateless이며 modern `initialize`와 `ping`은 `-32601`로 거부한다 |
+| Legacy 초기화 | `initialize`는 legacy revision만 협상한다. 초기화가 modern metadata를 생략할 권한을 주지 않으며, modern 요청은 매번 자기 metadata로 처리한다 |
+| Legacy batch | `2025-03-26`으로 초기화한 뒤에만 1–16개 member를 받는다. 빈 배열·초과 batch와 다른 era의 batch는 거부한다. `initialize`나 다른 revision이 섞인 frame은 member 실행 전에 전체 거부한다 |
+| 내부 artifact parser | 기존 Python 호환 숫자·문자열 처리와 깊이 9997 계약은 유지한다. 이 내부 parser의 허용 범위를 MCP wire로 확장하지 않는다 |
+| 출력 JSON | 내부 artifact에서 온 `NaN`/`Infinity`를 wire에 쓰지 않는다. 해당 응답은 유효한 요청 ID를 보존한 `-32603` 오류로 바꾸며, 같은 batch의 정상 응답은 유지한다 |
+
+구현 근거는 [protocol validator](../crates/oms-mcp-server/src/protocol.rs),
+[wire와 artifact parser](../crates/oms-mcp-server/src/value.rs),
+[stdio framing과 응답 writer](../crates/oms-mcp-server/src/lib.rs)다.
+여기서 modern `ping` 거부는 server 연결의 MCP revision 규칙이며, 별도 Apps iframe
+bridge의 handshake나 메시지 계약을 없애는 뜻이 아니다. 이번 대상은 stdio server다.
+Streamable HTTP와 그 OAuth server 경로의 구현·적합성은 이 점검에 포함하지 않는다.
+
+### 남은 검증과 구현 범위
+
+**요청별 취소는 아직 구현하지 않았다.** 현재 `notifications/cancelled`는 notification으로
+무시되며 진행 중 요청에 연결해 작업을 중단하거나 후속 응답을 억제하지 않는다.
+[일반 cancellation 규칙][mcp-cancellation-modern]은 optional 기능으로 설명하고,
+처리 중단·응답 억제를 SHOULD로 두며 알 수 없거나 완료됐거나 취소할 수 없는 요청의
+알림을 무시할 수 있게 한다. 반면 [stdio 규칙][mcp-stdio-modern]은 취소 시 client의
+알림 전송을 MUST로, server의 신속한 중단을 SHOULD로 규정하고, 해당 요청의 후속
+메시지를 보내면 안 된다고 명시한다(MUST NOT). 이 차이를 근거 없이 완화하거나 현재 구현의
+완전 준수로 표시하지 않는다. Request ID별 취소는 별도 후속 범위이며, Main 중지·프로젝트 취소·
+MCP Tasks의 `tasks/cancel`과 같은 동작으로 취급하지 않는다.
+
+[MCP Apps 규격][mcp-apps-stable]은 rendered body 크기 변경 시
+`ui/notifications/size-changed` 전송을 SHOULD로 규정한다. Home/Graph는 이를 처리하지만
+conversation panel에는 아직 구현하지 않았다. 실제 host browser에서의 설치·렌더링,
+보조공학 사용, 시각적 대비와 macOS 동작도 이번 점검에서 재검증하지 않았다.
+로컬 DOM·bridge fixture 결과를 WCAG 인증이나 전체 host 지원 판정으로 전환하지 않는다.
+
+회귀 근거는 [native MCP suite](../crates/oms-mcp-server/tests/native.rs)의 discovery,
+transport bounds, canonical protocol, parser reference와 legacy batch 사례,
+[Home fixture](../crates/oms-mcp-server/tests/home-panel.test.mjs)의 handshake·passive mode,
+[Graph fixture](../crates/oms-command-graph/tests/offline_graph.cjs)의 `bridgeCases()`다.
+전체 `./verify`와 CI 상태는 해당 변경의 실행 결과로 별도 확인한다.
+
 [mcp-apps]: https://apps.extensions.modelcontextprotocol.io/api/documents/overview.html
+[mcp-apps-stable]: https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx
+[mcp-basic-modern]: https://modelcontextprotocol.io/specification/2026-07-28/basic/index
+[mcp-versioning]: https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning
+[mcp-batch-2025]: https://modelcontextprotocol.io/specification/2025-03-26/basic
+[mcp-stdio-modern]: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio
+[mcp-cancellation-modern]: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/cancellation
+[jsonrpc]: https://www.jsonrpc.org/specification
+[json-rfc]: https://www.rfc-editor.org/rfc/rfc8259
 [openai-changelog]: https://learn.chatgpt.com/docs/whats-new
 [openai-plugins]: https://learn.chatgpt.com/docs/plugins
 [openai-spec]: https://github.com/openai/mcp-extensions/blob/main/docs/spec.md
