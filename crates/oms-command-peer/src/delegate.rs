@@ -1719,6 +1719,12 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         index.set("plan_binding", plan.issued()?);
     }
     peer::index(&repo, &index, context)?;
+    if read && code == 0 {
+        // A read-only result has nothing to admit, so once its index row is
+        // written it is complete, as a peer call is; left in review it waits
+        // on a decision nobody owes and hides it from --from-task findings.
+        transition(&repo, &attempt, "done", obj([]), context)?;
+    }
     let plan_review = if code == 0 {
         plan.as_ref().map_or(Ok(()), |bound| {
             bound.review(

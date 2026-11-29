@@ -1799,6 +1799,11 @@ fn assert_delegate_research_tools(test: &str, no_web: bool) {
                         &probe,
                     );
                     assert_eq!(output.0, 0, "{provider}/{role}: {}", message(&output));
+                    assert_eq!(
+                        last_attempt_states(&repo).rsplit(|s| s == "working").next().unwrap(),
+                        ["review", "done"],
+                        "{provider}/{role}: a read-only result closes once recorded"
+                    );
                     let calls = probe.calls.lock().unwrap();
                     assert_eq!(calls.len(), 1);
                     let argv = &calls[0].request.argv;
@@ -7952,6 +7957,11 @@ fn panel_dispatch_delegate_records_parent_refs_and_index_digests() {
                 String::from_utf8_lossy(&out.1),
                 String::from_utf8_lossy(&out.2)
             );
+            assert_eq!(
+                last_attempt_states(&repo).last().map(String::as_str),
+                Some("review"),
+                "a write result waits for admission"
+            );
             let events_raw =
                 fs::read_to_string(repo.0.join(".oms/lifecycle/events.jsonl")).unwrap();
             let created = events_raw
@@ -8270,6 +8280,26 @@ fn lifecycle_refs(repo: &Repo, kind: &str) -> Vec<Option<String>> {
         .map(|l| V::parse(l.as_bytes()).unwrap())
         .filter(|v| v.get("event_type").text() == Some(kind))
         .map(|v| v.get("refs").get("panel_account").text().map(str::to_owned))
+        .collect()
+}
+fn last_attempt_states(repo: &Repo) -> Vec<String> {
+    let events: Vec<V> = fs::read_to_string(repo.0.join(".oms/lifecycle/events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| V::parse(l.as_bytes()).unwrap())
+        .collect();
+    let attempt = events
+        .iter()
+        .rfind(|v| v.get("event_type").text() == Some("attempt.created"))
+        .and_then(|v| v.get("attempt_id").text())
+        .unwrap();
+    events
+        .iter()
+        .filter(|v| {
+            v.get("event_type").text() == Some("attempt.state_changed")
+                && v.get("attempt_id").text() == Some(attempt)
+        })
+        .map(|v| v.get("to_state").text().unwrap().to_owned())
         .collect()
 }
 fn message(out: &Output) -> String {
