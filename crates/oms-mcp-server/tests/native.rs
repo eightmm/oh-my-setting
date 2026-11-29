@@ -350,7 +350,7 @@ fn cross_host_project_reads() {
         );
         assert_eq!(
             opener["inputSchema"]["properties"]["project"]["description"],
-            "Pass the exact alias from oms_list_projects when the host has a project map; the initial view is included only when project names an exact alias from oms_list_projects on hosts with a project map."
+            "Pass the exact alias from oms_list_projects when the host has a project map; the initial view is included only when project names an exact alias from oms_list_projects on hosts with a project map. Without the view, snapshotOmitted says why: project (pass an alias), binding (no project map or pin on this connection), busy or size."
         );
         assert_eq!(
             graph_tool["inputSchema"]["properties"]["project"]["description"],
@@ -394,7 +394,7 @@ fn cross_host_project_reads() {
         good(&unbound_open);
         assert!(unbound_open["result"]["_meta"].get("dashboard").is_none());
         let expected_unbound_open =
-            json!({"panel":"OMS","project":null,"readOnly":true,"snapshotOmitted":"project"});
+            json!({"panel":"OMS","project":null,"readOnly":true,"snapshotOmitted":"binding"});
         assert_eq!(
             unbound_open["result"]["structuredContent"],
             expected_unbound_open
@@ -4881,11 +4881,11 @@ fn conversation_panel() {
     assert!(unbound_open["result"]["_meta"].get("dashboard").is_none());
     assert_eq!(
         unbound_open["result"]["structuredContent"],
-        json!({"panel":"OMS","project":null,"snapshotOmitted":"project"})
+        json!({"panel":"OMS","project":null,"snapshotOmitted":"binding"})
     );
     assert_eq!(
         payload(&unbound_open),
-        json!({"panel":"OMS","project":null,"snapshotOmitted":"project"})
+        json!({"panel":"OMS","project":null,"snapshotOmitted":"binding"})
     );
     assert!(c.tool("oms_peer_start", json!({}))["error"].is_object());
     assert!(c.tool("oms_panel_snapshot", json!({"repo":source}))["error"].is_object());
