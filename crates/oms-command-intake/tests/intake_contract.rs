@@ -6,10 +6,11 @@ use oms_command_intake::{
     FIRST_THOUGHT_BODY, LINEAR_INTAKE_PATH, LinearSource, OutboundAck, OutboundReply,
     PayloadDecision, REFUSED_CONTENT_ERROR_BODY, ROOM_TEXT_LIMIT, ReplyConfig, RequestHeaders,
     RoomDelivery, Route, SOURCE_LINEAR, SecretStore, SecretValue, ServeConfig, ServerHandle,
-    SignatureInput, Source, TIMESTAMP_WINDOW_MS, TransportError, UNROUTED_ERROR_BODY,
-    UNTRUSTED_HEADER, WorkRequest, WorkRequestKind, created_message_id, derive_delivery_id,
-    hmac_sha256_hex, intake_path, prompted_message_id, receipt_message_id, reply_caller_key,
-    verify_hmac_sha256_hex, verify_linear_signature, within_timestamp_window_ms,
+    SessionConfig, SignatureInput, Source, TIMESTAMP_WINDOW_MS, TransportError,
+    UNROUTED_ERROR_BODY, UNTRUSTED_HEADER, WorkRequest, WorkRequestKind, created_message_id,
+    derive_delivery_id, execute_session, hmac_sha256_hex, intake_path, prompted_message_id,
+    receipt_message_id, reply_caller_key, verify_hmac_sha256_hex, verify_linear_signature,
+    within_timestamp_window_ms,
 };
 use oms_command_room::{Join, LocalServices, Room, Send as RoomSend, Session};
 use serde_json::{Map, Value, json};
@@ -292,6 +293,8 @@ struct FakeGraphqlState {
     existing_ids: BTreeSet<String>,
     create_count: usize,
     query_count: usize,
+    session_update_count: usize,
+    session_update_errors: bool,
 }
 
 struct FakeGraphqlServer {
@@ -345,6 +348,27 @@ impl FakeGraphqlServer {
     fn snapshot(&self) -> (Vec<RecordedGraphqlCall>, usize, usize) {
         let guard = self.state.lock().expect("lock fake state");
         (guard.calls.clone(), guard.query_count, guard.create_count)
+    }
+
+    fn session_updates(&self) -> Vec<Value> {
+        let guard = self.state.lock().expect("lock fake state");
+        guard
+            .calls
+            .iter()
+            .filter(|c| {
+                c.body["query"]
+                    .as_str()
+                    .is_some_and(|q| q.contains("agentSessionUpdate"))
+            })
+            .map(|c| c.body.clone())
+            .collect()
+    }
+
+    fn fail_session_updates(&self) {
+        self.state
+            .lock()
+            .expect("lock fake state")
+            .session_update_errors = true;
     }
 
     fn insert_existing(&self, id: &str) {
@@ -419,7 +443,14 @@ fn handle_fake_graphql_conn(stream: &mut TcpStream, state: &Arc<Mutex<FakeGraphq
             auth_header,
             body: parsed.clone(),
         });
-        if query_str.contains("agentActivityCreate") {
+        if query_str.contains("agentSessionUpdate") {
+            st.session_update_count += 1;
+            if st.session_update_errors {
+                json!({ "errors": [{ "message": "Entity not found: AgentSession" }] })
+            } else {
+                json!({ "data": { "agentSessionUpdate": { "success": true } } })
+            }
+        } else if query_str.contains("agentActivityCreate") {
             st.create_count += 1;
             let input = &parsed["variables"]["input"];
             let id = input
@@ -1439,6 +1470,172 @@ fn reply_contract_inner(ws: &TempWorkspace) {
             .iter()
             .any(|m| m.text("id") == created_message_id(SOURCE_LINEAR, "sess-cli-serve"))
     );
+}
+
+#[test]
+fn session_update_scans_decoded_text_replaces_plan_and_records_content_free_receipt() {
+    let acc_val = runtime_acc_val();
+    isolated_with(
+        "session_update_scans_decoded_text_replaces_plan_and_records_content_free_receipt",
+        true,
+        &[(ENV_ACCESS_CRED, &acc_val)],
+        session_update_inner,
+    );
+}
+
+fn session_update_inner(ws: &TempWorkspace) {
+    ws.setup_room("r1", "main", "linear");
+    let api = FakeGraphqlServer::start();
+    let acc_val = std::env::var(ENV_ACCESS_CRED).expect("access cred in child env");
+    let plan_secret_text = "Plan step text that must stay out of the Room";
+    let update = json!({
+        "plan": [
+            { "content": plan_secret_text, "status": "completed" },
+            { "content": "Run the gate\nthen land", "status": "inProgress" },
+            { "content": "Reinstall", "status": "pending" },
+        ],
+        "summary": "Panel brief textarea",
+        "links": [{ "label": "PR", "url": "https://github.com/example/repo/pull/1" }],
+    });
+    let update_file = ws.root.join("update.json");
+    fs::write(&update_file, update.to_string()).unwrap();
+    let run = |api_url: &str, file: &Path| {
+        let mut secrets = SecretStore::new();
+        secrets.insert(
+            ENV_ACCESS_CRED,
+            SecretValue::from_env(ENV_ACCESS_CRED).unwrap(),
+        );
+        let cfg = SessionConfig {
+            source: Arc::new(LinearSource::with_endpoint(
+                EndpointUrl::parse(api_url).unwrap(),
+            )),
+            repo: ws.repo.clone(),
+            room: "r1".into(),
+            participant: "main".into(),
+            session: "sess-plan-1".into(),
+            update_file: file.to_path_buf(),
+            json: true,
+            secrets,
+        };
+        execute_session(&cfg, &LocalServices, &AtomicBool::new(false))
+    };
+
+    // 1. A secret is refused before egress, also when JSON escapes spell it.
+    let leaked_pat = ["sk_li", "ve_0123456789abcdefghij"].concat();
+    let escaped = format!("\\u0073{}", &leaked_pat[1..]);
+    for raw in [
+        json!({ "summary": format!("leak {leaked_pat}") }).to_string(),
+        format!("{{\"plan\":[{{\"content\":\"{escaped}\",\"status\":\"pending\"}}]}}"),
+    ] {
+        let leak_file = ws.root.join("leak.json");
+        fs::write(&leak_file, raw).unwrap();
+        let (code, out, err) = run(&api.url(), &leak_file);
+        assert_eq!(code, 3, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty());
+    }
+    assert!(api.snapshot().0.is_empty());
+    assert!(ws.room_messages("r1").is_empty());
+
+    // 2. A closed port is an unknown outcome with its own receipt; identical inputs retry.
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_url = format!(
+        "http://127.0.0.1:{}/graphql",
+        closed.local_addr().unwrap().port()
+    );
+    drop(closed);
+    let (code, out, _) = run(&closed_url, &update_file);
+    assert_eq!(code, 75);
+    let unknown: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(unknown["state"], "outcome_unknown");
+    let update_id = unknown["update_id"].as_str().unwrap().to_owned();
+
+    // 3. Success sends one replacement plan, the summary and added (not replaced) links.
+    let (code, out, err) = run(&api.url(), &update_file);
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let done: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(done["state"], "confirmed");
+    assert_eq!(done["update_id"], update_id.as_str());
+    assert_eq!(done["fields"], "plan:3,summary,links:1");
+    let sent = api.session_updates();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["variables"]["id"], "sess-plan-1");
+    let input = &sent[0]["variables"]["input"];
+    assert_eq!(input["plan"], update["plan"]);
+    assert_eq!(input["summary"], "Panel brief textarea");
+    assert_eq!(input["addedExternalUrls"], update["links"]);
+    assert!(input.get("externalUrls").is_none());
+    let expected_auth = format!("{}{acc_val}", concat!("Bear", "er "));
+    assert_eq!(
+        api.snapshot().0[0].auth_header.as_deref(),
+        Some(expected_auth.as_str())
+    );
+
+    // 4. Receipts carry field counts and the update id, never plan or summary text.
+    let msgs = ws.room_messages("r1");
+    assert_eq!(msgs.len(), 2);
+    for m in &msgs {
+        assert_eq!(m.text("message_kind"), "status");
+        let text = m.text("text");
+        assert!(text.contains("session=sess-plan-1") && text.contains(&update_id));
+        assert!(!text.contains(plan_secret_text) && !text.contains("Panel brief"));
+    }
+    assert!(
+        msgs.iter()
+            .any(|m| m.text("id") == done["receipt_message_id"].as_str().unwrap())
+    );
+
+    // 5. An identical rerun replaces the plan again and adds no Room message.
+    let (code, _, _) = run(&api.url(), &update_file);
+    assert_eq!(code, 0);
+    assert_eq!(api.session_updates().len(), 2);
+    assert_eq!(ws.room_messages("r1").len(), 2);
+
+    // 6. A GraphQL error is a rejection: exit 1 and no receipt.
+    api.fail_session_updates();
+    let other_file = ws.root.join("other.json");
+    fs::write(
+        &other_file,
+        json!({ "summary": "Another title" }).to_string(),
+    )
+    .unwrap();
+    let (code, out, err) = run(&api.url(), &other_file);
+    assert_eq!(code, 1, "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty());
+    assert_eq!(ws.room_messages("r1").len(), 2);
+
+    assert_curl_spy_clean(&[&acc_val]);
+
+    // 7. CLI: invalid files fail before egress; the sources listing names the capability.
+    let bad_file = ws.root.join("bad.json");
+    fs::write(
+        &bad_file,
+        json!({ "plan": [{ "content": "x", "status": "blocked" }] }).to_string(),
+    )
+    .unwrap();
+    let mut args =
+        split_args("session --source linear --room r1 --participant main --session sess-cli");
+    args.extend(os_args(&[
+        "--repo",
+        ws.repo.to_str().unwrap(),
+        "--update-file",
+        bad_file.to_str().unwrap(),
+    ]));
+    let calls_before = api.snapshot().0.len();
+    let (code, _, stderr) = run_intake_subproc(
+        &ws.home,
+        &args,
+        &[
+            (ENV_ACCESS_CRED, &acc_val),
+            (ENV_LINEAR_API_URL, &api.url()),
+        ],
+    );
+    assert_eq!(code, 2);
+    assert!(stderr.contains("status must be one of pending, inProgress, completed, canceled"));
+    assert_eq!(api.snapshot().0.len(), calls_before);
+    let (code, stdout, _) = run_intake_subproc(&ws.home, &split_args("sources --json"), &[]);
+    assert_eq!(code, 0);
+    let listed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(listed["sources"][0]["session_update"], true);
 }
 
 #[test]

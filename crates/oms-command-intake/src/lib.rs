@@ -2,7 +2,8 @@
 //!
 //! No task ledger or execution engine lives here: inbound signed requests land as untrusted
 //! `question` messages in an existing OMS Room for Main, and outbound replies pass `oms-scrub`
-//! before leaving the machine and record idempotent Room `status` receipts.
+//! before leaving the machine and record idempotent Room `status` receipts. Session updates
+//! replace an external session's progress plan from caller-chosen entries.
 
 #![forbid(unsafe_code)]
 #[cfg(not(unix))]
@@ -15,6 +16,7 @@ pub mod model;
 pub mod reply;
 pub mod routes;
 pub mod serve;
+pub mod session;
 pub mod source;
 pub mod status;
 pub mod transport;
@@ -40,6 +42,10 @@ pub use routes::{ANY_TEAM, ENV_ROUTES_FILE, Route};
 pub use serve::{
     DEFAULT_LISTEN_ADDR, MAX_BODY_BYTES, MAX_HEADER_BYTES, PreparedServer, ServeConfig,
     ServerHandle, parse_loopback_listen,
+};
+pub use session::{
+    PLAN_STATUSES, PlanEntry, SessionConfig, SessionLink, SessionUpdate, execute_session,
+    session_update_id,
 };
 pub use source::{
     BindingDecision, BindingFlagSpec, CreateDeliveryOutcome, EnvVarSpec, OutboundAck,

@@ -7,6 +7,7 @@ use crate::routes::{self, Route};
 use crate::serve::{
     DEFAULT_LISTEN_ADDR, PreparedServer, ServeConfig, parse_loopback_listen, validate_route_room,
 };
+use crate::session::{SessionConfig, execute_session};
 use crate::source::{Source, compiled_sources, find_source_arc};
 use crate::status::{render_status, status_report};
 use oms_command_room::Services as RoomServices;
@@ -32,6 +33,8 @@ Usage:
   oms intake route list [--json]
   oms intake reply --source SOURCE [--repo PATH] --room ROOM --participant PART --session ID \\
     --kind KIND --text-file FILE [--reply-to MSG] [--json]
+  oms intake session --source SOURCE [--repo PATH] --room ROOM --participant PART --session ID \\
+    --update-file FILE [--json]
   oms intake sources [--json]
   oms intake status [--json]
 
@@ -40,6 +43,9 @@ Subcommands:
                           verified WorkRequest questions into an existing OMS Room
   reply                   Scan a reply file with oms-scrub, reconcile or create the external
                           delivery with a deterministic ID, and record the Room status receipt
+  session                 Replace an external session's progress plan, set its summary or add
+                          links from a JSON update file, after the outbound scan, and record a
+                          content-free Room status receipt
   route                   Add, remove or list route-table entries sending one external team's
                           sessions to an existing OMS Room (TEAM is a team key or id, or '*'
                           for the fallback route)
@@ -70,6 +76,14 @@ Options (reply):
   --text-file FILE        UTF-8 body file scanned by oms-scrub before network egress
   --reply-to MSG          Optional Room message id included in the deterministic caller key
   --json                  Emit structured JSON receipt output
+
+Options (session):
+  --session ID            External session identifier
+  --update-file FILE      JSON object with any of: plan (1-100 entries of content and status
+                          pending|inProgress|completed|canceled; replaces the whole plan),
+                          summary (one line, at most 255 characters), links (1-20 https links
+                          with label and url, added to the existing ones)
+  (--source, --repo, --room, --participant and --json as for reply)
   -h, --help              Show this help message and exit
 
 Notes:
@@ -110,6 +124,14 @@ const CORE_REPLY_VALUES: &[&str] = &[
     "--kind",
     "--text-file",
     "--reply-to",
+];
+const CORE_SESSION_VALUES: &[&str] = &[
+    "--source",
+    "--repo",
+    "--room",
+    "--participant",
+    "--session",
+    "--update-file",
 ];
 const JSON_FLAGS: &[&str] = &["--json"];
 const SERVE_FLAGS: &[&str] = &["--routes"];
@@ -155,6 +177,15 @@ enum ParsedCommand {
         kind: String,
         text_file: PathBuf,
         reply_to: Option<String>,
+        json: bool,
+    },
+    Session {
+        source: Arc<dyn Source>,
+        repo: PathBuf,
+        room: String,
+        participant: String,
+        session: String,
+        update_file: PathBuf,
         json: bool,
     },
 }
@@ -267,19 +298,26 @@ fn parse(args: &[OsString], cwd: &Path) -> Result<ParsedCommand, String> {
         return Ok(ParsedCommand::Help);
     }
     let Some(first) = args.first() else {
-        return Err("missing subcommand (choose serve, reply, route, sources, or status)".into());
+        return Err(
+            "missing subcommand (choose serve, reply, session, route, sources, or status)".into(),
+        );
     };
     let action = first
         .to_str()
         .ok_or_else(|| "invalid intake subcommand".to_owned())?;
-    if !matches!(action, "serve" | "reply" | "sources" | "status" | "route") {
+    if !matches!(
+        action,
+        "serve" | "reply" | "session" | "sources" | "status" | "route"
+    ) {
         if action.starts_with('-') {
             return Err(format!(
                 "unrecognized option before subcommand: {}",
                 sanitize_option_name(first.as_bytes())
             ));
         }
-        return Err("invalid subcommand (choose serve, reply, route, sources, or status)".into());
+        return Err(
+            "invalid subcommand (choose serve, reply, session, route, sources, or status)".into(),
+        );
     }
     if action == "route" {
         return parse_route(&args[1..], cwd);
@@ -314,6 +352,38 @@ fn parse(args: &[OsString], cwd: &Path) -> Result<ParsedCommand, String> {
             "unknown --source '{source_name}' (run `oms intake sources` to list compiled adapters)"
         ));
     };
+
+    if action == "session" {
+        if let Some(key) = values
+            .keys()
+            .find(|k| !CORE_SESSION_VALUES.contains(&k.as_str()))
+        {
+            return Err(format!(
+                "unrecognized option for session: {}",
+                sanitize_option_name(key.as_bytes())
+            ));
+        }
+        if !source.supports_session_update() {
+            return Err(format!(
+                "source '{}' does not support session updates",
+                source.name()
+            ));
+        }
+        let repo = if values.contains_key("--repo") {
+            require_path(&values, "--repo", cwd)?
+        } else {
+            cwd.to_path_buf()
+        };
+        return Ok(ParsedCommand::Session {
+            source,
+            repo,
+            room: require_utf8(&values, "--room")?,
+            participant: require_utf8(&values, "--participant")?,
+            session: require_utf8(&values, "--session")?,
+            update_file: require_path(&values, "--update-file", cwd)?,
+            json: flags.contains("--json"),
+        });
+    }
 
     if action == "serve" {
         let adapter_flags = source.binding_flags();
@@ -534,6 +604,7 @@ fn render_sources(json_mode: bool) -> Vec<u8> {
                         "description": f.description,
                     })).collect::<Vec<_>>(),
                     "reply_kinds": s.reply_kinds(),
+                    "session_update": s.supports_session_update(),
                 })
             })
             .collect();
@@ -582,6 +653,12 @@ fn render_sources(json_mode: bool) -> Vec<u8> {
         let _ = writeln!(out, "  reply env: {reply_env}");
         let _ = writeln!(out, "  binding flags: {flags}");
         let _ = writeln!(out, "  reply kinds: {kinds}");
+        let session = if s.supports_session_update() {
+            "plan, summary, links"
+        } else {
+            "unsupported"
+        };
+        let _ = writeln!(out, "  session update: {session}");
     }
     out.into_bytes()
 }
@@ -803,6 +880,39 @@ pub fn run_streaming_with_services(
                 secrets,
             };
             let (code, out, err) = execute_reply(&cfg, room_services, interrupted);
+            let _ = stdout.write_all(&out);
+            let _ = stderr.write_all(&err);
+            let _ = stdout.flush();
+            let _ = stderr.flush();
+            code
+        }
+        ParsedCommand::Session {
+            source,
+            repo,
+            room,
+            participant,
+            session,
+            update_file,
+            json,
+        } => {
+            let secrets = match SecretStore::from_env_specs(source.reply_env()) {
+                Ok(s) => s,
+                Err(msg) => {
+                    let _ = writeln!(stderr, "error: intake: {msg}");
+                    return 2;
+                }
+            };
+            let cfg = SessionConfig {
+                source,
+                repo,
+                room,
+                participant,
+                session,
+                update_file,
+                json,
+                secrets,
+            };
+            let (code, out, err) = execute_session(&cfg, room_services, interrupted);
             let _ = stdout.write_all(&out);
             let _ = stderr.write_all(&err);
             let _ = stdout.flush();

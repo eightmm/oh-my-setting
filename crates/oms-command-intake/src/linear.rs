@@ -5,6 +5,7 @@ use crate::model::{
     WorkRequest, WorkRequestKind, created_message_id, derive_delivery_id, prompted_message_id,
     sanitize_header_field, validate_external_id,
 };
+use crate::session::SessionUpdate;
 use crate::source::{
     BindingDecision, BindingFlagSpec, CreateDeliveryOutcome, EnvVarSpec, OutboundAck,
     OutboundReply, PayloadDecision, RequestHeaders, RoomDelivery, SignatureInput, Source,
@@ -31,6 +32,7 @@ pub const UNROUTED_ERROR_BODY: &str = "This Linear team is not connected to an O
 
 const QUERY_AGENT_ACTIVITY: &str =
     "query OmsAgentActivity($id: String!) { agentActivity(id: $id) { id } }";
+const MUTATION_AGENT_SESSION_UPDATE: &str = "mutation OmsAgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) { agentSessionUpdate(id: $id, input: $input) { success } }";
 const MUTATION_AGENT_ACTIVITY_CREATE: &str = "mutation OmsAgentActivityCreate($input: AgentActivityCreateInput!) { agentActivityCreate(input: $input) { success agentActivity { id } } }";
 
 static SERVE_ENV_SPECS: &[EnvVarSpec] = &[
@@ -59,7 +61,7 @@ static REPLY_ENV_SPECS: &[EnvVarSpec] = &[
         name: ENV_ACCESS_CRED,
         required: true,
         sensitive: true,
-        description: "OAuth access value for agentActivity query and create mutations",
+        description: "OAuth access value for agentActivity query and create and agentSessionUpdate mutations",
     },
     EnvVarSpec {
         name: ENV_LINEAR_API_URL,
@@ -578,5 +580,72 @@ impl Source for LinearSource {
             body: reply.body.clone(),
         };
         self.create_activity_call(secrets, &req, timeout, interrupted)
+    }
+
+    fn supports_session_update(&self) -> bool {
+        true
+    }
+
+    fn update_session(
+        &self,
+        secrets: &SecretStore,
+        session_ref: &str,
+        update: &SessionUpdate,
+        timeout: Duration,
+        interrupted: &AtomicBool,
+    ) -> Result<(), TransportError> {
+        let mut input = Map::new();
+        if let Some(plan) = &update.plan {
+            input.insert(
+                "plan".into(),
+                plan.iter()
+                    .map(|e| json!({ "content": e.content, "status": e.status }))
+                    .collect(),
+            );
+        }
+        if let Some(summary) = &update.summary {
+            input.insert("summary".into(), json!(summary));
+        }
+        if !update.links.is_empty() {
+            // `addedExternalUrls` keeps links set elsewhere; `externalUrls` would replace them.
+            input.insert(
+                "addedExternalUrls".into(),
+                update
+                    .links
+                    .iter()
+                    .map(|l| json!({ "url": l.url, "label": l.label }))
+                    .collect(),
+            );
+        }
+        let payload = json!({
+            "query": MUTATION_AGENT_SESSION_UPDATE,
+            "variables": { "id": session_ref, "input": input },
+        });
+        let resp = self.graphql_post(secrets, &payload, timeout, interrupted)?;
+        let success = resp
+            .get("data")
+            .and_then(|d| d.get("agentSessionUpdate"))
+            .and_then(|u| u.get("success"))
+            .and_then(Value::as_bool);
+        if success == Some(true) {
+            return Ok(());
+        }
+        if resp
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|e| !e.is_empty())
+        {
+            return Err(TransportError::Rejected(
+                "Linear agentSessionUpdate mutation returned errors".into(),
+            ));
+        }
+        if success == Some(false) {
+            return Err(TransportError::Rejected(
+                "Linear agentSessionUpdate reported no success".into(),
+            ));
+        }
+        Err(TransportError::OutcomeUnknown(
+            "Linear agentSessionUpdate returned unexpected shape".into(),
+        ))
     }
 }

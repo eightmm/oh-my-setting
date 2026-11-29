@@ -3,6 +3,7 @@
 use crate::crypto::SecretStore;
 use crate::linear::LinearSource;
 use crate::model::WorkRequest;
+use crate::session::SessionUpdate;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -199,6 +200,27 @@ pub trait Source: Send + Sync {
         timeout: Duration,
         interrupted: &AtomicBool,
     ) -> Result<CreateDeliveryOutcome, TransportError>;
+
+    /// Whether `update_session` is implemented; `oms intake session` refuses other sources.
+    fn supports_session_update(&self) -> bool {
+        false
+    }
+
+    /// Applies an already scanned update with the `reply_env` credentials. Replacing the plan
+    /// must be idempotent so a retry after an unknown outcome is safe.
+    fn update_session(
+        &self,
+        _secrets: &SecretStore,
+        _session_ref: &str,
+        _update: &SessionUpdate,
+        _timeout: Duration,
+        _interrupted: &AtomicBool,
+    ) -> Result<(), TransportError> {
+        Err(TransportError::Rejected(format!(
+            "source '{}' does not support session updates",
+            self.name()
+        )))
+    }
 }
 
 type SourceFactory = fn() -> Arc<dyn Source>;
