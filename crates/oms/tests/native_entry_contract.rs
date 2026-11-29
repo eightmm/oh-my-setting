@@ -6243,15 +6243,7 @@ fn mcp_stdio_shutdown_wakes_without_stdin_eof() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(60);
-    for (profile, signal, partial) in [
-        (None, Some(Signal::SIGTERM), false),
-        (None, Some(Signal::SIGINT), true),
-        (Some("mcp-app"), Some(Signal::SIGTERM), false),
-        (Some("mcp-app"), Some(Signal::SIGTERM), true),
-        (None, None, true),
-        (Some("mcp-app"), None, true),
-    ] {
-        let case = format!("{profile:?} {signal:?} partial={partial}");
+    let server_command = |profile: Option<&str>| {
         let mut command = Command::new(&bin);
         command
             .arg("--oms-dispatch")
@@ -6277,7 +6269,19 @@ fn mcp_stdio_shutdown_wakes_without_stdin_eof() {
             Some(name) => command.env("OMS_MCP_TOOL_PROFILE", name),
             None => command.env_remove("OMS_MCP_TOOL_PROFILE"),
         };
-        let mut server = OwnedServer(command.spawn().unwrap());
+        command.env_remove("OMS_MCP_HANDOFF");
+        command
+    };
+    for (profile, signal, partial) in [
+        (None, Some(Signal::SIGTERM), false),
+        (None, Some(Signal::SIGINT), true),
+        (Some("mcp-app"), Some(Signal::SIGTERM), false),
+        (Some("mcp-app"), Some(Signal::SIGTERM), true),
+        (None, None, true),
+        (Some("mcp-app"), None, true),
+    ] {
+        let case = format!("{profile:?} {signal:?} partial={partial}");
+        let mut server = OwnedServer(server_command(profile).spawn().unwrap());
         let child = &mut server.0;
         let stdin = child.stdin.as_mut().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -6335,6 +6339,121 @@ fn mcp_stdio_shutdown_wakes_without_stdin_eof() {
             let reply: Value = serde_json::from_slice(&rest).unwrap();
             assert_eq!(reply, json!({"jsonrpc":"2.0","id":2,"result":{}}), "{case}");
         }
+    }
+
+    // SIGUSR1 hands the session to the installed build on the same pid and
+    // stdio, after finishing a partly read record.
+    let installed = "2222222222222222222222222222222222222222";
+    let staged = fixture.0.join("target/oms-native").join(installed);
+    assert!(
+        Command::new("cp")
+            .arg("-R")
+            .arg(bin.parent().unwrap())
+            .arg(&staged)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let manifest = staged.join("manifest.json");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        text.replace(revision.to_str().unwrap(), installed),
+    )
+    .unwrap();
+    let receipt = |native: &str| {
+        let dir = fixture.0.join("xdg/oh-my-setting");
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = json!({"schema":1,"source_root":&fixture.0,"commit":native,"channel":"main","version":"0","installed_at":"0","plugin":{"name":"oh-my-setting","version":"0","sha256":"0"},"native":{"revision":native}});
+        std::fs::write(dir.join("install.json"), row.to_string()).unwrap();
+    };
+    let ping = |id: u32| json!({"jsonrpc":"2.0","id":id,"method":"ping"});
+    let pong = |id: u32| json!({"jsonrpc":"2.0","id":id,"result":{}});
+    let cmdline = |pid: u32| std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    for (profile, partial, native) in [
+        (None, false, installed),
+        (Some("mcp-app"), true, installed),
+        (None, true, revision.to_str().unwrap()),
+    ] {
+        let case = format!("handoff {profile:?} partial={partial} to {}", &native[..4]);
+        receipt(native);
+        let mut server = OwnedServer(server_command(profile).spawn().unwrap());
+        let child = &mut server.0;
+        let pid = child.id();
+        let stdin = child.stdin.as_mut().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let deadline = || Instant::now() + Duration::from_secs(timeout);
+        writeln!(stdin, "{initialize}").unwrap();
+        stdin.flush().unwrap();
+        assert_eq!(startup_reply(&mut stdout, deadline(), &case)["id"], 1);
+        // The install sweep sends SIGUSR1 only to a server whose caught mask has it.
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let caught = status
+            .lines()
+            .find_map(|l| l.strip_prefix("SigCgt:"))
+            .map(|m| u64::from_str_radix(m.trim(), 16).unwrap())
+            .unwrap();
+        assert_ne!(caught & (1 << 9), 0, "{case}: SIGUSR1 is not caught");
+        if partial {
+            write!(stdin, "{}", ping(2)).unwrap();
+            stdin.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        kill(nix::unistd::Pid::from_raw(pid as i32), Signal::SIGUSR1).unwrap();
+        let handed = native == installed;
+        let mut expected = Vec::new();
+        if partial {
+            std::thread::sleep(Duration::from_millis(200));
+            writeln!(stdin).unwrap();
+            stdin.flush().unwrap();
+            expected.push(pong(2));
+        }
+        if handed {
+            let end = deadline();
+            while !cmdline(pid)
+                .windows(installed.len())
+                .any(|w| w == installed.as_bytes())
+            {
+                assert!(
+                    Instant::now() < end,
+                    "{case}: no exec into the installed build"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            for method in ["tools", "resources"] {
+                expected.push(json!({"jsonrpc":"2.0","method":format!("notifications/{method}/list_changed")}));
+            }
+        }
+        // A server that had not read the partial record yet answers it after the handoff.
+        let mut seen = (0..expected.len())
+            .map(|_| startup_reply(&mut stdout, deadline(), &case).to_string())
+            .collect::<Vec<_>>();
+        let mut expected = expected.iter().map(Value::to_string).collect::<Vec<_>>();
+        seen.sort();
+        expected.sort();
+        assert_eq!(seen, expected, "{case}");
+        writeln!(stdin, "{}", ping(3)).unwrap();
+        stdin.flush().unwrap();
+        assert_eq!(
+            startup_reply(&mut stdout, deadline(), &case),
+            pong(3),
+            "{case}"
+        );
+        drop(child.stdin.take());
+        let status = child.wait().unwrap();
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "{case}: {stderr}");
+        assert_eq!(
+            stderr.contains("handoff skipped: already the installed build"),
+            !handed,
+            "{case}: {stderr}"
+        );
     }
     assert!(!fixture.0.join(".oms").exists());
 }

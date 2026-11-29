@@ -196,11 +196,11 @@
         ],
         "capabilities": {
           "tools": {
-            "listChanged": false
+            "listChanged": true
           },
           "resources": {
             "subscribe": false,
-            "listChanged": false
+            "listChanged": true
           },
           "extensions": {
             "io.modelcontextprotocol/tasks": {}
@@ -295,11 +295,11 @@
         ],
         "capabilities": {
           "tools": {
-            "listChanged": false
+            "listChanged": true
           },
           "resources": {
             "subscribe": false,
-            "listChanged": false
+            "listChanged": true
           },
           "extensions": {
             "io.modelcontextprotocol/tasks": {}
@@ -329,11 +329,11 @@
         "protocolVersion": "2025-06-18",
         "capabilities": {
           "tools": {
-            "listChanged": false
+            "listChanged": true
           },
           "resources": {
             "subscribe": false,
-            "listChanged": false
+            "listChanged": true
           }
         },
         "serverInfo": {
@@ -416,11 +416,11 @@
         "protocolVersion": "2025-06-18",
         "capabilities": {
           "tools": {
-            "listChanged": false
+            "listChanged": true
           },
           "resources": {
             "subscribe": false,
-            "listChanged": false
+            "listChanged": true
           }
         },
         "serverInfo": {
@@ -1578,11 +1578,11 @@
         "protocolVersion": "2025-06-18",
         "capabilities": {
           "tools": {
-            "listChanged": false
+            "listChanged": true
           },
           "resources": {
             "subscribe": false,
-            "listChanged": false
+            "listChanged": true
           }
         },
         "serverInfo": {
@@ -1697,11 +1697,11 @@
         "protocolVersion": "2026-07-28",
         "capabilities": {
           "tools": {
-            "listChanged": false
+            "listChanged": true
           },
           "resources": {
             "subscribe": false,
-            "listChanged": false
+            "listChanged": true
           },
           "extensions": {
             "io.modelcontextprotocol/tasks": {}
@@ -1824,11 +1824,11 @@
         "protocolVersion": "2025-03-26",
         "capabilities": {
           "tools": {
-            "listChanged": false
+            "listChanged": true
           },
           "resources": {
             "subscribe": false,
-            "listChanged": false
+            "listChanged": true
           }
         },
         "serverInfo": {
@@ -1942,11 +1942,11 @@
         "protocolVersion": "2025-06-18",
         "capabilities": {
           "tools": {
-            "listChanged": false
+            "listChanged": true
           },
           "resources": {
             "subscribe": false,
-            "listChanged": false
+            "listChanged": true
           }
         },
         "serverInfo": {

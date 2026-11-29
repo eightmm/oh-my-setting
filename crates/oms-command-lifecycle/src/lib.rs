@@ -137,3 +137,13 @@ fn output(result: runtime::Result<Output>) -> Output {
         }
     }
 }
+
+/// The native revision this checkout's install receipt names, when the
+/// checkout owns that install. An MCP server hands off only to this build.
+pub fn installed_native_revision(source: &Path) -> Option<String> {
+    let paths = receipt::Paths::new(source, source).ok()?;
+    let row = paths.load().ok().flatten()?;
+    (receipt::owner(&row).ok()? == paths.source)
+        .then(|| receipt::native_revision(&row).map(str::to_owned))
+        .flatten()
+}

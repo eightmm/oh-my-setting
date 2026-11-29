@@ -11049,7 +11049,7 @@ fn main() {
             fixture_config,
         )
         .unwrap()
-        .serve_connection(&mut std::io::stdin().lock(), &mut std::io::stdout())
+        .serve_connection(&mut std::io::stdin().lock(), &mut std::io::stdout(), None)
         .unwrap();
         return;
     }

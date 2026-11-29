@@ -85,7 +85,7 @@ delegated child의 repo 범위, 전체 저장본의 outbound withhold, 응답 ca
    기본 core에는 일부만 보인다. Native search가 core 밖 도구까지 찾을 것이라고 가정하지 않는다.
    Claude Code의 지원 경로에서 실제 discovery→search→call fixture를 확보한 뒤 provider별
    노출 정책을 정한다. 전체 provider의 설치 기본값을 이번 PR에서 바꾸지 않는다.
-2. **목록 변경의 실제 producer.** 현재 catalog는 binary에 compile되고 `listChanged=false`다.
+2. **목록 변경의 실제 producer.** 현재 catalog는 binary에 compile된다. `listChanged=true`는 설치 후 같은 연결이 새 빌드로 넘어가는 in-place handoff에서만 쓰인다.
    Runtime plugin이 schema를 바꾸는 producer가 생기면 해당 owner에서 protocol에 맞는
    invalidation과 client refresh를 연결한다. 검색 요청의 부작용으로 connection별 도구를 해금하지 않는다.
 3. **구조화 결과와 비용 관측.** Peer 결과의 `structuredContent`는 실제 consumer 필요가 확인될 때
