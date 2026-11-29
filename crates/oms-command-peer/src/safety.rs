@@ -119,21 +119,25 @@ pub(crate) fn redact_handoff(body: &str) -> Result<String> {
     }
     Ok(out)
 }
-/// Rewrites a path that starts with `home` or with another user's home
-/// directory to start with `~/`. Only a whole leading path segment followed by
-/// a slash is rewritten; a bare home is left for the scan to withhold.
+/// Rewrites a path that starts with another user's home directory or with
+/// `home` to start with `~/`. Only a whole leading path segment followed by a
+/// slash is rewritten, a username never spans a delimiter, and a `home` that is
+/// a shared parent such as `/home` is ignored; a bare home is left for the scan
+/// to withhold.
 fn home_relative(text: &str, home: &str) -> String {
     const START: &str = r#"(^|[^A-Za-z0-9._~/-])"#;
+    let rewrite =
+        |text: String, prefix: &str| match regex::Regex::new(&format!("(?m){START}{prefix}/")) {
+            Ok(re) => re.replace_all(&text, "${1}~/").into_owned(),
+            Err(_) => text,
+        };
+    let text = rewrite(text.to_owned(), r"/(?:hom[e]|User[s])/[\p{L}\p{N}._@+-]+");
     let home = home.trim_end_matches('/');
-    let mut text = text.to_owned();
-    if home.len() > 1 && home.starts_with('/') {
-        if let Ok(re) = regex::Regex::new(&format!("(?m){START}{}/", regex::escape(home))) {
-            text = re.replace_all(&text, "${1}~/").into_owned();
-        }
+    if home.starts_with('/') && home[1..].contains('/') {
+        rewrite(text, &regex::escape(home))
+    } else {
+        text
     }
-    regex::Regex::new(&format!(r#"(?m){START}/(?:hom[e]|User[s])/[^/\s"'`]+/"#))
-        .map(|re| re.replace_all(&text, "${1}~/").into_owned())
-        .unwrap_or(text)
 }
 pub fn child() -> bool {
     std::env::var_os("OMS_HARNESS_CHILD").is_some_and(|s| s == "1")
@@ -215,7 +219,18 @@ mod tests {
             home_relative(&text, &format!("{own}/")),
             format!("a ~/x\n~/y z\n/mnt{own}/w\nbare {own}\nurl:~/v")
         );
-        for odd in ["", "/", "//", "./", "me"] {
+        let joined = format!("PATH={own}:/opt/p,{other}/q");
+        assert_eq!(
+            home_relative(&joined, "/x"),
+            format!("PATH={own}:/opt/p,~/q")
+        );
+        let shared = ["/ho", "me"].concat();
+        assert_eq!(
+            home_relative("/srv/a/b", &shared),
+            "/srv/a/b",
+            "a shared parent HOME rewrites nothing on its own"
+        );
+        for odd in ["", "/", "//", "./", "me", "/top"] {
             assert_eq!(home_relative("plain text", odd), "plain text", "{odd:?}");
         }
     }
