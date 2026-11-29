@@ -919,11 +919,7 @@ pub(crate) fn run(args: &[OsString], ctx: &Context<'_>, host: &dyn HostServices)
                 args.extend(["--days".into(), days.to_string().into()]);
             } else {
                 let stale =
-                    std::env::var("OMS_ATTEMPT_STALE_SECONDS").unwrap_or_else(|_| "86400".into());
-                require(
-                    stale.parse::<u64>().is_ok(),
-                    "invalid OMS_ATTEMPT_STALE_SECONDS",
-                )?;
+                    oms_command_operations::attempt_stale_seconds().map_err(|e| error(2, e))?;
                 args.extend(["--stale-seconds".into(), stale.into()]);
             }
             if apply {

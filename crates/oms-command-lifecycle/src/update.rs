@@ -1547,6 +1547,7 @@ fn apply_update_locked(
             format!("error: {message}\n").into_bytes(),
         ));
     }
+    let mcp_servers = crate::doctor::retire_stale_mcp_servers(paths);
     if options.tool == "auto-update" {
         publish_mode(
             paths,
@@ -1569,14 +1570,18 @@ fn apply_update_locked(
             "ref": reference, "core": "updated",
             "tools": post.tools, "integrations": post.integrations,
             "integrations_skip_reason": post.skip_reason, "diagnostics": post.diagnostics,
+            "mcp_servers": mcp_servers,
         }))
     } else {
         let integration = post.skip_reason.map_or_else(
             || post.integrations.to_owned(),
             |reason| format!("skipped ({reason})"),
         );
+        let servers = mcp_servers
+            .map(|line| format!("{line}\n"))
+            .unwrap_or_default();
         Ok(r::text(format!(
-            "updated: {current} -> {target}\nintegrations: {integration}\nupdate: ok"
+            "updated: {current} -> {target}\nintegrations: {integration}\n{servers}update: ok"
         )))
     }
 }

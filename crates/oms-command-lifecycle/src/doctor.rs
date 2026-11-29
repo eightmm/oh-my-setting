@@ -1328,6 +1328,13 @@ struct RunningMcpServer {
     age: Option<String>,
     profile: Option<String>,
     panel_version: Option<String>,
+    cmdline: Vec<u8>,
+    /// No thread has a child process, so no tool call is running a command.
+    idle: bool,
+    /// The parent executable lives under a `claude` or `.claude` directory.
+    /// Claude Code redials a closed stdio server on the next call; no redial
+    /// was observed for Codex or Antigravity hosts, so those are never ended.
+    claude_host: bool,
 }
 
 fn proc_file_bytes(
@@ -1450,6 +1457,34 @@ fn parse_mcp_environ(raw: &[u8]) -> (Option<String>, Option<String>) {
     (profile, panel_version)
 }
 
+fn parent_ppid(pid_fd: rustix::fd::BorrowedFd<'_>, uid: u32) -> Option<u32> {
+    let raw = proc_file_bytes(pid_fd, "stat", Some(uid), 4096)?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    text.rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+fn process_idle(pid_path: &Path) -> bool {
+    let Ok(tasks) = fs::read_dir(pid_path.join("task")) else {
+        return false;
+    };
+    let mut seen = false;
+    for task in tasks {
+        let Ok(children) = task.and_then(|t| fs::read(t.path().join("children"))) else {
+            return false;
+        };
+        if children.iter().any(|b| !b.is_ascii_whitespace()) {
+            return false;
+        }
+        seen = true;
+    }
+    seen
+}
+
 fn scan_mcp_servers(proc_root: &Path) -> Option<Vec<RunningMcpServer>> {
     use std::os::unix::fs::MetadataExt;
     let proc_fd = rustix::fs::open(
@@ -1511,6 +1546,7 @@ fn scan_mcp_servers(proc_root: &Path) -> Option<Vec<RunningMcpServer>> {
             .map(|raw| parse_mcp_environ(&raw))
             .unwrap_or((None, None));
         let age = parse_process_age(borrowed, uid, uptime);
+        let pid_path = proc_root.join(pid_str);
         servers.push(RunningMcpServer {
             pid,
             home,
@@ -1518,10 +1554,107 @@ fn scan_mcp_servers(proc_root: &Path) -> Option<Vec<RunningMcpServer>> {
             age,
             profile,
             panel_version,
+            idle: process_idle(&pid_path),
+            claude_host: parent_ppid(borrowed, uid)
+                .and_then(|ppid| fs::read_link(proc_root.join(ppid.to_string()).join("exe")).ok())
+                .is_some_and(|exe| {
+                    exe.components()
+                        .any(|c| matches!(c.as_os_str().to_str(), Some("claude" | ".claude")))
+                }),
+            cmdline,
         });
     }
     servers.sort_by_key(|s| s.pid);
     Some(servers)
+}
+
+/// This install's running MCP servers (current user, same install owner) and
+/// the installed native revision, or why they could not be compared.
+fn owned_mcp_servers(
+    paths: &Paths,
+    proc_root: &Path,
+) -> std::result::Result<(String, Vec<RunningMcpServer>), &'static str> {
+    let servers =
+        scan_mcp_servers(proc_root).ok_or("running OMS MCP servers could not be inspected")?;
+    let row = paths.load().ok().flatten();
+    let installed = row
+        .as_ref()
+        .and_then(|row| receipt::native_revision(row).map(str::to_owned));
+    // Servers dispatched from another install root belong to that install, not this one;
+    // without an owner and revision there is nothing host-independent to compare.
+    let (Some(owner), Some(installed)) = (
+        row.as_ref().and_then(|row| receipt::owner(row).ok()),
+        installed,
+    ) else {
+        return Err("running OMS MCP servers not compared; install receipt unavailable");
+    };
+    let servers = servers
+        .into_iter()
+        .filter(|server| r::physical(&server.home).is_ok_and(|home| home == owner))
+        .collect();
+    Ok((installed, servers))
+}
+
+/// End this install's stale MCP servers that are idle and hosted by Claude
+/// Code, so the host's next call starts the installed build. Best effort: it
+/// never fails the caller and sends only TERM, once, to a pidfd-pinned process
+/// whose command line still matches the scan. Returns one summary line.
+pub(crate) fn retire_stale_mcp_servers(paths: &Paths) -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    retire_stale_at(paths, Path::new("/proc"), signal_unchanged)
+}
+
+fn retire_stale_at(
+    paths: &Paths,
+    proc_root: &Path,
+    signal: impl Fn(u32, &[u8]) -> bool,
+) -> Option<String> {
+    let (installed, servers) = owned_mcp_servers(paths, proc_root).ok()?;
+    let stale = servers
+        .iter()
+        .filter(|server| server.revision != installed)
+        .collect::<Vec<_>>();
+    if stale.is_empty() {
+        return None;
+    }
+    let me = std::process::id();
+    let ended = stale
+        .iter()
+        .filter(|s| s.idle && s.claude_host && s.pid != me && signal(s.pid, &s.cmdline))
+        .count();
+    let left = stale.len() - ended;
+    let mut line = format!(
+        "mcp servers: ended {ended} stale idle Claude Code OMS MCP server(s); their hosts start the installed build on the next call"
+    );
+    if left > 0 {
+        line.push_str(&format!(
+            "; {left} busy or Codex/Antigravity-hosted stale server(s) left running (oms doctor lists them)"
+        ));
+    }
+    Some(line)
+}
+
+#[cfg(target_os = "linux")]
+fn signal_unchanged(pid: u32, cmdline: &[u8]) -> bool {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+    let Some(id) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    let Ok(fd) = pidfd_open(id, PidfdFlags::empty()) else {
+        return false;
+    };
+    // The pidfd pins one process; a reused pid shows a different command line.
+    if fs::read(format!("/proc/{pid}/cmdline")).ok().as_deref() != Some(cmdline) {
+        return false;
+    }
+    pidfd_send_signal(fd, Signal::TERM).is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal_unchanged(_: u32, _: &[u8]) -> bool {
+    false
 }
 
 /// Read-only inspection of running OMS MCP servers for the current user.
@@ -1536,33 +1669,10 @@ fn mcp_servers_at(paths: &Paths, proc_root: Option<&Path>) -> Vec<Value> {
             "running OMS MCP servers were not inspected on this platform",
         )];
     };
-    let Some(servers) = scan_mcp_servers(proc_root) else {
-        return vec![finding(
-            SECTION,
-            "info",
-            "running OMS MCP servers could not be inspected",
-        )];
+    let (installed, servers) = match owned_mcp_servers(paths, proc_root) {
+        Ok(found) => found,
+        Err(message) => return vec![finding(SECTION, "info", message)],
     };
-    let row = paths.load().ok().flatten();
-    let installed = row
-        .as_ref()
-        .and_then(|row| receipt::native_revision(row).map(str::to_owned));
-    // Servers dispatched from another install root belong to that install, not this one;
-    // without an owner and revision there is nothing host-independent to compare.
-    let (Some(owner), Some(installed)) = (
-        row.as_ref().and_then(|row| receipt::owner(row).ok()),
-        installed,
-    ) else {
-        return vec![finding(
-            SECTION,
-            "info",
-            "running OMS MCP servers not compared; install receipt unavailable",
-        )];
-    };
-    let servers = servers
-        .into_iter()
-        .filter(|server| r::physical(&server.home).is_ok_and(|home| home == owner))
-        .collect::<Vec<_>>();
     let stale = servers
         .iter()
         .filter(|server| server.revision != installed)
@@ -3053,6 +3163,42 @@ mod tests {
             "{capped}"
         );
 
+        // The install sweep ends only idle stale servers whose parent is Claude Code.
+        let stale_argv = [
+            stale_bin.to_str().unwrap(),
+            "--oms-dispatch",
+            source_str,
+            &stale_rev,
+            "--",
+            "mcp-server",
+        ];
+        for (pid, parent, host, children) in [
+            (400, 900, ".claude/remote/ccd-cli/2.1.330", ""),
+            (401, 901, ".codex/packages/standalone/bin/codex", ""),
+            (402, 900, ".claude/remote/ccd-cli/2.1.330", "555 "),
+        ] {
+            write_proc(pid, &stale_argv, &[], None);
+            let dir = proc_dir.join(pid.to_string());
+            fs::write(dir.join("stat"), format!("{pid} (oms) S {parent} 0 0\n")).unwrap();
+            fs::create_dir_all(dir.join("task/1")).unwrap();
+            fs::write(dir.join("task/1/children"), children).unwrap();
+            fs::create_dir_all(proc_dir.join(parent.to_string())).unwrap();
+            let _ = symlink(scratch.0.join(host), proc_dir.join(format!("{parent}/exe")));
+        }
+        let signalled = std::cell::RefCell::new(Vec::new());
+        let line = retire_stale_at(&paths, &proc_dir, |pid, cmdline| {
+            assert!(cmdline.ends_with(b"--\0mcp-server\0"));
+            signalled.borrow_mut().push(pid);
+            true
+        })
+        .unwrap();
+        assert_eq!(*signalled.borrow(), [400]);
+        assert!(line.contains("ended 1 stale"), "{line}");
+        assert!(
+            line.contains("24 busy or Codex/Antigravity-hosted"),
+            "{line}"
+        );
+
         // Non-Linux callers pass None and emit a single info row.
         let uninspected = mcp_servers_at(&paths, None);
         assert_eq!(uninspected.len(), 1);
@@ -3064,6 +3210,29 @@ mod tests {
                 .unwrap()
                 .contains("not inspected")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_server_signal_requires_unchanged_command_line() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        // spawn can return before the child's exec replaces its command line.
+        let mut cmdline = Vec::new();
+        for _ in 0..200 {
+            cmdline = fs::read(format!("/proc/{}/cmdline", child.id())).unwrap();
+            if cmdline.starts_with(b"sleep") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!signal_unchanged(child.id(), b"sleep\x0031\0"));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(signal_unchanged(child.id(), &cmdline));
+        assert_eq!(child.wait().unwrap().signal(), Some(15));
     }
 
     #[cfg(target_os = "linux")]
