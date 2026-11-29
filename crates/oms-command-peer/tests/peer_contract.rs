@@ -1800,7 +1800,10 @@ fn assert_delegate_research_tools(test: &str, no_web: bool) {
                     );
                     assert_eq!(output.0, 0, "{provider}/{role}: {}", message(&output));
                     assert_eq!(
-                        last_attempt_states(&repo).rsplit(|s| s == "working").next().unwrap(),
+                        last_attempt_states(&repo)
+                            .rsplit(|s| s == "working")
+                            .next()
+                            .unwrap(),
                         ["review", "done"],
                         "{provider}/{role}: a read-only result closes once recorded"
                     );
