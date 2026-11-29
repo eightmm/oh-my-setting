@@ -1978,11 +1978,24 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
         } else {
             row.get("provider")
         };
+        let main_lead = main_lead_provider(row);
         object([
             ("id", label(row.get("attempt_id"), 128)),
             ("provider", label(provider, 64)),
             ("tool", label(row.get("tool"), 96)),
             ("role", label(refs.get("panel_role"), 64)),
+            (
+                "coordination",
+                if main_lead.is_some() {
+                    string("lead-main")
+                } else {
+                    Value::Null
+                },
+            ),
+            (
+                "mainLeadProvider",
+                main_lead.map(string).unwrap_or(Value::Null),
+            ),
             (
                 "participant",
                 label(refs.get("panel_room_participant"), 160),
@@ -3399,6 +3412,38 @@ mod panel_snapshot_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn main_lead_snapshot_preserves_canonical_authority_and_native_harness() {
+        for (harness, provider) in [
+            ("codex", "codex"),
+            ("claude", "claude"),
+            ("agy", "antigravity"),
+        ] {
+            let raw = format!(
+                r#"{{"attempts":{{"available":true,"active":1,"active_recent":[{{"tool":"panel-main","attempt_id":"owner","provider":"{provider}","state":"working","terminal":false,"refs":{{"panel_harness":"{harness}","panel_owner":"{provider}","panel_role":"main","panel_coordination":"lead-main","panel_main_lead_provider":"{provider}","panel_room_id":"here"}}}}]}}}}"#
+            );
+            let report = json::parse(raw.as_bytes()).unwrap();
+            let snapshot = panel_snapshot(&report, &Value::Null);
+            let main = snapshot.get("dashboard").get("main");
+            assert_eq!(main.text("role"), "main");
+            assert_eq!(main.text("provider"), harness);
+            assert_eq!(main.text("coordination"), "lead-main");
+            assert_eq!(main.text("mainLeadProvider"), provider);
+            for (from, to) in [
+                ("lead-main", "dedicated"),
+                ("lead-main", ""),
+                ("\"terminal\":false", "\"terminal\":true"),
+            ] {
+                let altered = json::parse(raw.replace(from, to).as_bytes()).unwrap();
+                let snapshot = panel_snapshot(&altered, &Value::Null);
+                assert_eq!(
+                    snapshot.get("dashboard").get("main").get("coordination"),
+                    &Value::Null
+                );
+            }
+        }
     }
 
     #[test]

@@ -49,6 +49,9 @@ function createdElement(tag, registry) {
 async function panel(projects, dashboard = {}, options = {}) {
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, new Element()]));
   const get = id => elements.get(id);
+  // The movable Main card keeps its real controls when it joins the Lead roster.
+  get('main-card').append(...['avatar','main-name','main-lead-badge','main-status','header-main'].map(get));
+  get('main-anchor').append(get('main-card'));
   get('launch').elements = {main:{value:'codex'}};
   get('launch').reset = () => { get('brief').value = ''; };
   const window = new EventTarget();
@@ -234,7 +237,7 @@ test('Main launch uses all selected Lead preferences only when the user submits'
   await p.event('launch','submit');
   const request=p.calls.find(c=>c.name==='oms_start_main').args;
   assert.equal(request.main,'claude');
-  assert.equal(request.goal,'Requested provider Leads: Codex, Claude, AGY. Check the release.');
+  assert.equal(request.goal,'Requested provider Leads: Codex, AGY. Check the release.');
 });
 
 for (const edit of ['none','whitespace','brief','leads','main']) {
@@ -501,6 +504,116 @@ function leadStatus(args,status='not_started',projectKey='b'.repeat(64)){
   const leads=['codex','claude','agy'].map((provider,i)=>({provider,status,requestId:'12345678-1234-8234-9234-123456789ab'+i}));
   return {projectKey,room:args.room,leads:leads.filter(r=>(!args.provider || r.provider===args.provider) && (!args.providers || args.providers.includes(r.provider)))};
 }
+function mainLeadDashboard() {
+  const direct={room:main.room,participant:'direct-child',parent:main.participant,role:'worker',provider:'claude',joined:true,label:'Direct checks'};
+  return {...dashboard,conversationMain:{...main,coordination:'lead-main',mainLeadProvider:'codex',attempt:'m',participants:[lead,direct]},
+    conversationAttempts:[...dashboard.conversationAttempts.map(r=>r.id==='m'?{...r,tool:'panel-main',coordination:'lead-main',mainLeadProvider:'codex'}:{...r}),
+      {id:'direct-run',room:main.room,participant:direct.participant,parentAttempt:'m',role:'worker',provider:'claude',state:'working',taskTitle:'Direct checks'}]};
+}
+function mainLeadStatus(args,status='not_started') {
+  const value=leadStatus(args,status);
+  value.leads=value.leads.map(row=>row.provider==='codex'?{provider:'codex',status:'main',requestId:null,latestTurn:null,
+    participant:main.participant,attempt:'m',harness:'codex',coordination:'lead-main',role:'main'}:row);
+  return value;
+}
+function descendants(node) { return [node,...(node.children||[]).filter(c=>c&&typeof c==='object').flatMap(descendants)]; }
+
+test('a marked Main is one Lead in the roster, keeps its own conversation and exposes exact direct workers',async()=>{
+  const d=mainLeadDashboard(),uri='codex://threads/01234567-89ab-cdef-0123-456789abcdef';
+  const p=await panel(['one'],d,{locale:'en',openLinks:true,tools:{
+    [managedRead]:a=>mainLeadStatus(a),
+    [managedOpen]:a=>mainLeadStatus(a,'ready'),
+    oms_panel_chat:a=>({...a,source:'room',provider:'codex',self:true,nativeUri:uri,messages:[]}),
+    oms_worker_output:a=>({structuredContent:{projectKey:a.projectKey,room:a.room,leadAttempt:a.leadAttempt,
+      workerAttempt:a.workerAttempt,status:'running',source:null,text:null,truncated:false}}),
+  }});
+  assert.equal(p.get('main-name').textContent,'OMS Lead · Codex');
+  assert.equal(p.get('main-lead-badge').hidden,false);
+  const first=p.get('leads').children[0];
+  assert.equal(descendants(p.get('leads')).filter(n=>n===p.get('main-card')).length,1);
+  assert.ok(descendants(first).includes(p.get('header-main')));
+  assert.match(first.textContent,/Direct checks/);
+  assert.match(first.textContent,/Codex assignment.*Verifying/,'existing same-provider work stays visible');
+  assert.equal(p.run("lSl.get('codex').connect.hidden"),true);
+  assert.equal(p.run("lSl.get('codex').open.hidden"),true);
+  assert.equal(p.calls.filter(c=>c.name===managedOpen).length,0);
+  await p.event('header-main','click');
+  assert.deepEqual(p.host.links,[uri]);
+  assert.deepEqual({...p.calls.find(c=>c.name==='oms_panel_chat').args},{project:'one',room:main.room,participant:main.participant});
+  await p.event('open-leads','click');
+  const opened=p.calls.find(c=>c.name===managedOpen);
+  assert.deepEqual([...opened.args.providers],['claude','agy']);
+  assert.ok(!p.calls.some(c=>c.name===managedRead&&c.args.provider==='codex'));
+  const output=descendants(first).find(n=>n.className==='subtle worker-output-link');
+  assert.ok(output);output.dispatchEvent(new Event('click'));await setImmediate();
+  const read=p.calls.find(c=>c.name==='oms_worker_output');
+  assert.equal(read.args.leadAttempt,'m');assert.equal(read.args.workerAttempt,'direct-run');
+  assert.equal(read.args.room,main.room);
+});
+
+test('Main Lead identity is never inferred from provider, Pi, a stale snapshot or a foreign receipt',async()=>{
+  for(const alter of [
+    d=>delete d.conversationMain.coordination,
+    d=>d.conversationMain.harness='pi',
+    d=>d.conversationMain.attempt='foreign',
+    d=>d.conversationAttempts[0].participant='foreign',
+    d=>d.conversationBinding='ambiguous',
+  ]){
+    const d=mainLeadDashboard();alter(d);
+    const p=await panel(['one'],d,{locale:'en',tools:{[managedRead]:a=>mainLeadStatus(a)}});
+    assert.equal(p.get('main-lead-badge').hidden,true);
+    assert.ok(!descendants(p.get('leads')).includes(p.get('main-card')));
+    assert.equal(p.calls.filter(c=>c.name===managedOpen).length,0);
+  }
+  for(const changed of [{participant:'foreign'},{attempt:'foreign'},{harness:'pi'},{requestId:randomUUID()},{role:'worker'}]){
+    const p=await panel(['one'],mainLeadDashboard(),{tools:{[managedRead]:a=>{const v=mainLeadStatus(a);Object.assign(v.leads[0],changed);return v;}}});
+    assert.equal(p.get('open-leads').disabled,true);
+    await p.event('open-leads','click');assert.equal(p.calls.filter(c=>c.name===managedOpen).length,0);
+  }
+});
+
+test('saved peer opening excludes Main and a new Main attempt invalidates old controls',async()=>{
+  const d=mainLeadDashboard(),storage={getItem:k=>k.startsWith('oms.lead-conversations.')?'on':null};
+  const p=await panel(['one'],d,{storage,tools:{[managedRead]:a=>mainLeadStatus(a),[managedOpen]:a=>mainLeadStatus(a,'ready')}});
+  const opened=p.calls.filter(c=>c.name===managedOpen);
+  assert.equal(opened.length,1);assert.deepEqual([...opened[0].args.providers],['claude','agy']);
+  const old=p.run('lCtl');
+  d.conversationMain.attempt='next';d.conversationAttempts[0].id='next';
+  await p.event('refresh','click');
+  assert.notEqual(p.run('lCtl'),old);
+  assert.equal(p.get('open-leads').disabled,true,'old Main receipt is no longer usable');
+});
+
+test('read-only native Main observations join the Lead roster without conversation or action authority',async()=>{
+  for(const [provider,canonical,label]of[['codex','codex','Codex'],['claude','claude','Claude'],['agy','antigravity','AGY']]){
+    const observed={id:'observed-main',tool:'panel-main',role:'main',room:'observed-room',provider,state:'working',coordination:'lead-main',mainLeadProvider:canonical};
+    const d={conversationBinding:'unconfirmed',currentRoom:observed.room,main:observed};
+    const p=await panel(['one'],d,{readOnly:true,locale:'en'});
+    assert.equal(p.get('main-name').textContent,'OMS Lead · '+label);
+    assert.equal(p.get('main-lead-badge').hidden,false);
+    const index=['codex','claude','agy'].indexOf(provider);
+    assert.ok(descendants(p.get('leads').children[index]).includes(p.get('main-card')));
+    assert.equal(p.get('header-main').hidden,true);
+    assert.equal(p.get('new-goal').hidden,true);
+    await p.event('header-main','click');await p.event('open-leads','click');
+    assert.deepEqual(p.calls.map(c=>c.name),['oms_list_projects','oms_panel_snapshot']);
+    assert.equal(p.run('jMn()'),null);
+    for(const altered of [
+      {...d,conversationBinding:'ambiguous'},
+      {...d,currentRoom:'foreign'},
+      {...d,main:{...observed,state:'done'}},
+      {...d,main:{...observed,tool:'peer-ask'}},
+      {...d,main:{...observed,role:'worker'}},
+      {...d,main:{...observed,mainLeadProvider:'pi'}},
+    ]){
+      const q=await panel(['one'],altered,{readOnly:true,locale:'en'});
+      assert.equal(q.get('main-lead-badge').hidden,true);
+      assert.ok(!descendants(q.get('leads')).includes(q.get('main-card')));
+      assert.deepEqual(q.calls.map(c=>c.name),['oms_list_projects','oms_panel_snapshot']);
+    }
+  }
+});
+
 const startup=['oms_list_projects','oms_panel_snapshot','oms_list_approvals',managedRead];
 test('host appearance follows initialization and partial updates without reloading the project',async()=>{
   const primary='--color-background-primary', ink='--color-text-primary';
@@ -1420,7 +1533,7 @@ test('the launcher counts and normalizes the brief, and the container width sele
   assert.equal(count.textContent,'0 / 2,000');
   brief.value='x'.repeat(2000);await p.event('brief','input');
   assert.equal(count.textContent,'2,000 / 2,000');assert.equal(count.getAttribute('data-tone'),'muted');
-  assert.equal(p.get('start').textContent,'Start Codex as the new Main');
+  assert.equal(p.get('start').textContent,'Start Codex in the Main role');
   p.get('lead-claude').checked=true;await p.event('launch','change');
   assert.equal(count.getAttribute('data-tone'),'warn');
   assert.equal(count.textContent,'2,034 / 2,000');
@@ -2183,9 +2296,9 @@ test('new-goal Main cards show recorded weekly left from the shared usage read a
   // Weekly only, 20% left warns and 21% does not; a missing or null window stays unknown.
   assert.deepEqual(['codex','claude','antigravity','pi'].map(line),[['주간 20% 남음 · 2분 전','warn'],['주간 21% 남음 · 오래됨 · 45분 전','plain'],unknown,unknown]);
   await f.fire(1500);assert.equal(count(p,'oms_panel_usage'),1,'the usage strip reuses the launcher read');
-  assert.equal(p.get('start').textContent,'Codex로 새 Main 시작');
+  assert.equal(p.get('start').textContent,'Main 역할로 Codex 시작');
   p.get('launch').elements.main.value='agy';await p.event('launch','change');
-  assert.equal(p.get('start').textContent,'AGY로 새 Main 시작');
+  assert.equal(p.get('start').textContent,'Main 역할로 AGY 시작');
 });
 
 test('v43 new-goal board picker reads on open only, shows non-excluded picks and feeds a pick to issue review',async()=>{

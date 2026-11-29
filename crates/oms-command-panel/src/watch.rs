@@ -3849,7 +3849,7 @@ fn row_dock(
         return worker_dock(repo, call, services, stop);
     }
     Ok(ChatDock {
-        title: "Overall Main".into(),
+        title: render::main_title(call).into(),
         history: render::main_summary_lines(call).join("\n"),
         back: 0,
         chat: None,

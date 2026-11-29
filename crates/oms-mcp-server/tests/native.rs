@@ -365,7 +365,7 @@ fn cross_host_project_reads() {
             json!([{"type":"aux_pane","title":"OMS"},{"type":"global","title":"OMS"}])
         );
         let uri = &opener["_meta"]["ui"]["resourceUri"];
-        assert_eq!(uri, "ui://oms/conversation-panel/v46.html");
+        assert_eq!(uri, "ui://oms/conversation-panel/v47.html");
         assert_eq!(opener["_meta"]["openai/outputTemplate"], *uri);
         let view = c.call("resources/read", json!({"uri":uri}));
         let html = view["result"]["contents"][0]["text"].as_str().unwrap();
@@ -2793,6 +2793,80 @@ fn desktop_lead_conversations() {
     );
     let key = initial["projectKey"].as_str().unwrap();
     assert_eq!(key.len(), 64);
+    // A Main Lead reuses the current owner; neither status nor opening starts a peer.
+    let main_receipt = json!({"status":"main","request":null,"room":"lead-room","participant":"owner",
+        "attempt":"main-attempt","provider":"codex","harness":"codex","coordination":"lead-main","role":"main"});
+    fixture_settings(
+        &source,
+        json!({"leadRoom":true,"mainLeadReceipt":main_receipt}),
+    );
+    let main_only = json!({"room":"lead-room","projectKey":key,"providers":["codex"]});
+    for name in [read, open] {
+        let selection = if name == read {
+            json!({"room":"lead-room","projectKey":key,"provider":"codex"})
+        } else {
+            main_only.clone()
+        };
+        let response = payload(&call(&mut c, name, &selection, owner));
+        let row = &response["leads"][0];
+        assert_eq!(row["status"], "main");
+        assert_eq!(row["requestId"], Value::Null);
+        assert_eq!(row["participant"], "owner");
+        assert_eq!(row["attempt"], "main-attempt");
+        assert_eq!(runs(), 0);
+        assert!(!source.join("lead-fixture-codex").exists());
+    }
+    let selected_main = json!({"room":"lead-room","projectKey":key,"provider":"codex",
+        "leadRequestId":initial["leads"][0]["requestId"]});
+    // The panel's write toggle and session controls reach Main's provider only through
+    // the existing Main conversation.
+    for (name, mode) in [
+        ("oms_lead_settings", None),
+        ("oms_update_lead_settings", None),
+        ("oms_send_lead_message", None),
+        ("oms_send_lead_message", Some("write")),
+        ("oms_stop_lead_message", None),
+        ("oms_read_lead_stream", None),
+    ] {
+        let mut selected = selected_main.clone();
+        if !name.contains("settings") {
+            selected["turnId"] = json!("12345678-1234-4234-9234-123456789abc");
+        }
+        if name == "oms_send_lead_message" {
+            selected["text"] = json!("Explicit question");
+        }
+        if let Some(mode) = mode {
+            selected["mode"] = json!(mode);
+        }
+        if name == "oms_update_lead_settings" {
+            selected["revision"] = json!(0);
+        }
+        if name == "oms_read_lead_stream" {
+            selected["cursor"] = json!(0);
+        }
+        bad(
+            &call(&mut c, name, &selected, owner),
+            "existing Main conversation",
+        );
+        assert_eq!(runs(), 0);
+    }
+    for (field, value) in [
+        ("room", json!("foreign")),
+        ("participant", json!("../owner")),
+        ("attempt", Value::Null),
+        ("provider", json!("claude")),
+        ("harness", json!("pi")),
+        ("coordination", json!("dedicated")),
+        ("role", json!("worker")),
+        ("request", initial["leads"][0]["requestId"].clone()),
+    ] {
+        let mut receipt = main_receipt.clone();
+        receipt[field] = value;
+        fixture_settings(&source, json!({"leadRoom":true,"mainLeadReceipt":receipt}));
+        bad(&call(&mut c, open, &main_only, owner), "Main Lead identity");
+        assert_eq!(runs(), 0);
+    }
+    setup(true);
     // The worker reader and Lead chat must agree on the current physical checkout.
     worker_output_reader(&mut c, &source, key, owner);
     setup(true);
@@ -4827,7 +4901,7 @@ fn conversation_panel() {
         json!([{"type":"thread"}])
     );
     let uri = &tools[0]["_meta"]["ui"]["resourceUri"];
-    assert_eq!(uri, "ui://oms/conversation-panel/v46.html");
+    assert_eq!(uri, "ui://oms/conversation-panel/v47.html");
     for name in [
         "oms_panel_usage",
         "oms_panel_project_graph",
@@ -4926,6 +5000,7 @@ fn conversation_panel() {
         json!("ui://oms/conversation-panel/v43.html"),
         json!("ui://oms/conversation-panel/v44.html"),
         json!("ui://oms/conversation-panel/v45.html"),
+        json!("ui://oms/conversation-panel/v46.html"),
     ] {
         let historical = read(&mut c, &historical_uri);
         assert_eq!(historical["uri"], historical_uri);
@@ -10425,6 +10500,10 @@ fn fake_oms() {
         assert!(arg("--request").is_none_or(|id| id == request));
         let path = source.join(format!("lead-fixture-{provider}"));
         let absent = !path.exists();
+        if absent && *provider == "codex" && cfg["mainLeadReceipt"].is_object() {
+            println!("{}", cfg["mainLeadReceipt"]);
+            return;
+        }
         let mut row = if absent {
             json!({"request":request,"status":"not_found"})
         } else {

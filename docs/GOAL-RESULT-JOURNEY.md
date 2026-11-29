@@ -139,6 +139,7 @@ v44는 새 목표 창의 새 Main 선택을 2×2 라디오 카드(Codex, Claude,
 Lead 체크박스는 44px 칩으로 보이고, 주 버튼은 "{선택한 Main}로 새 Main 시작"이며 그 아래에 현재 Main을 그대로 두고 이슈를 다시 확인한다는 줄을 둔다.
 v45는 작업 목표 입력을 3줄 textarea로 넓힌다. 목표는 여전히 한 줄 문장이라 Enter는 제출하고, Shift·Alt+Enter도 줄을 바꾸지 않으며, 한글 조합 중 Enter는 건드리지 않는다.
 v46은 Lead 카드를 전체 패널 세션 뷰로 열어 native CLI처럼 다룬다. 상단 세션 바(읽기 전용/실행·편집 모드 전환, 모델·추론 배지, native 세션 resume CLI 복사), 실시간 도구 로그(`tools` 배열), `/new`·`/mode`·`/model`·`/stop`·`/clear`·`/help` 슬래시 명령을 제공한다.
+v47은 Main을 맡은 Lead를 Lead 목록의 한 카드로 보여 준다. 그 카드에는 Main 배지와 Main 대화·직접 워커가 있고, 같은 provider의 Lead 연결·열기 버튼은 숨긴다. Main 행에서는 메시지 보내기(쓰기 모드 포함)·중지·스트림·설정을 서버가 거부하고 기존 Main 대화를 쓰게 한다.
 
 ## 검증과 남은 확인
 
