@@ -3067,12 +3067,18 @@ card opens its proven original conversation. Calls with no known main are counte
 warning row (`t` lists them in the tree). Within advisors and within workers, calls waiting on the
 person (needs approval, needs input, awaiting decision) sort first, then running, then failed. The
 Activity heading (the provider name alone, or `Provider · Lead chat [N] · model` when its
-Lead chat is connected) counts the calls the board draws and adds `N past` for the settled ones in the Past
-tab; with none drawn, a dim row says `No active calls` or `No calls yet`. In the default Overview, a
+Lead chat is connected) counts the calls the board draws; settled ones are counted once, in the
+`N past (Tab all)` line. With none drawn, a dim row says `No active calls` or `No calls yet`. In the default Overview, a
 call whose printed row repeats an earlier one (same provider, role, label, title, state and
 model) folds into it: the kept row ends with `×N` and the rest count toward `N folded (Tab
 all)`. Identical rows that need attention fold too, keeping the oldest attempt in view; the Attention list (`b`) still lists each one. Native children never fold, since identical ones mark an ambiguous roster match. Selection walks the same folded rows; Tab All and filters list every attempt. Past rows dim the call
 name and keep the state tag's color.
+
+In Overview, a running provider-card row whose recorded start is more than an hour old moves to
+the end of its provider card under a plain `> 1h · N` line, newest first, so a short page drops
+the oldest one first. The line is always expanded and each row keeps its elapsed time. It reads
+recorded start times only: it is not process liveness and does not mark a run stuck. A row with
+no recorded start, a paused or blocked row, and a direct row under the main stay where they are.
 
 ### Single-main and recovery guards
 
