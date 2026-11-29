@@ -889,7 +889,13 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         .as_str()
         .unwrap();
     assert!(prompt.contains(&format!("Repository: {}", repo.path().display())));
-    assert!(prompt.contains("As Overall Main"));
+    assert!(prompt.contains("codex Lead holding the sole Main responsibility"));
+    assert!(prompt.contains("While holding Main responsibility"));
+    assert!(prompt.contains("Use OMS-managed Plan or role workers for your own provider's work"));
+    assert!(prompt.contains("never submit a Lead assignment to your own composer"));
+    assert!(prompt.contains(
+        "The current Main native launch path does not establish that proof; use managed workers"
+    ));
     assert!(prompt.contains("oms list"));
     assert!(prompt.contains("oms panel --routes --room ROOM --json"));
     assert!(prompt.contains("oms panel --results --room ROOM --task-id ID --json"));
