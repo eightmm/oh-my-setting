@@ -1107,28 +1107,71 @@ pub(crate) fn check_python_syntax_with_companion(path: &Path, source: &[u8]) -> 
     .ok()
 }
 
+const MCP_HANDOFF_ENV: &str = "OMS_MCP_HANDOFF";
+
+/// Replace this MCP server with the installed build on the same pid and
+/// stdio, carrying the negotiated protocol. Returns only when it did not: no
+/// installed build owned by this checkout, the same build, an invalid payload
+/// or a failed exec; the caller then keeps serving.
+fn mcp_handoff(source: &Path, protocol: &str) -> String {
+    use std::os::unix::process::CommandExt;
+    let Some(revision) = oms_command_lifecycle::installed_native_revision(source) else {
+        return "no installed native build for this checkout".into();
+    };
+    let target = match validate_staged_payload(source, OsStr::new(&revision), false) {
+        Ok((dir, _)) => dir.join("oms"),
+        Err(err) => return err,
+    };
+    let current = std::env::current_exe().and_then(std::fs::canonicalize);
+    if current.is_ok_and(|exe| exe == target) {
+        return "already the installed build".into();
+    }
+    // Same argv as the front door, so doctor and later sweeps recognize it.
+    let err = std::process::Command::new(&target)
+        .arg("--oms-dispatch")
+        .arg(source)
+        .arg(&revision)
+        .args(["--", "mcp-server"])
+        .env(
+            MCP_HANDOFF_ENV,
+            format!("{}:{protocol}", std::process::id()),
+        )
+        .exec();
+    format!("cannot start the installed build: {err}")
+}
+
 /// MCP stdio input that SIGINT or SIGTERM wakes while idle. It reads fd 0
 /// directly, so no std buffer hides data from `poll`, and reports EOF once the
 /// shared interrupt flag is set; the server then discards any partial record.
+/// SIGUSR1 requests a handoff to the installed build: the next read reports
+/// `Interrupted` once, and again on the first read after more input, so the
+/// server stops only between records. Catching SIGUSR1 is the capability the
+/// install sweep checks before it sends one; older builds die on it.
 struct WakeStdin {
     stdin: std::io::Stdin,
     wake: std::os::unix::net::UnixStream,
     interrupted: Arc<AtomicBool>,
+    handoff: Arc<AtomicBool>,
+    armed: bool,
 }
 impl WakeStdin {
     /// Both write ends move into signal actions that stay registered for the
     /// process lifetime; the read end lives here until the process exits.
     /// Arm after the flag handlers so a wake implies the flag is already set.
-    fn new(interrupted: Arc<AtomicBool>) -> std::io::Result<Self> {
+    fn new(interrupted: Arc<AtomicBool>, handoff: Arc<AtomicBool>) -> std::io::Result<Self> {
         use signal_hook::{consts, low_level::pipe};
+        signal_hook::flag::register(consts::SIGUSR1, Arc::clone(&handoff))?;
         let (wake, notify) = std::os::unix::net::UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         pipe::register(consts::SIGINT, notify.try_clone()?)?;
+        pipe::register(consts::SIGUSR1, notify.try_clone()?)?;
         pipe::register(consts::SIGTERM, notify)?;
         Ok(Self {
             stdin: std::io::stdin(),
             wake,
             interrupted,
+            handoff,
+            armed: true,
         })
     }
 }
@@ -1139,6 +1182,10 @@ impl std::io::Read for WakeStdin {
         loop {
             if self.interrupted.load(Ordering::SeqCst) {
                 return Ok(0);
+            }
+            if self.armed && self.handoff.load(Ordering::SeqCst) {
+                self.armed = false;
+                return Err(std::io::ErrorKind::Interrupted.into());
             }
             let (input, wake) = {
                 let mut fds = [
@@ -1165,7 +1212,10 @@ impl std::io::Read for WakeStdin {
             // AGAIN is returned as std's stdin did, so a non-blocking fd that
             // poll reports ready without data cannot spin here.
             match rustix::io::read(&self.stdin, &mut *buf) {
-                Ok(n) => return Ok(n),
+                Ok(n) => {
+                    self.armed = true;
+                    return Ok(n);
+                }
                 Err(Errno::INTR) => continue,
                 Err(Errno::BADF) => return Ok(0),
                 Err(e) => return Err(e.into()),
@@ -1566,7 +1616,8 @@ fn dispatch_owned(
             interrupted: Arc::clone(interrupted),
             source: source.to_path_buf(),
         });
-        let mut reader = match WakeStdin::new(Arc::clone(interrupted)) {
+        let handoff = Arc::new(AtomicBool::new(false));
+        let mut reader = match WakeStdin::new(Arc::clone(interrupted), Arc::clone(&handoff)) {
             Ok(input) => std::io::BufReader::new(input),
             Err(err) => {
                 eprintln!("error: cannot arm MCP shutdown wake: {err}");
@@ -1574,13 +1625,42 @@ fn dispatch_owned(
             }
         };
         let mut writer = std::io::stdout();
-        match oms_mcp_server::Server::with_executor(source, &cwd, interrupted, config, executor)
-            .and_then(|server| server.serve_connection(&mut reader, &mut writer))
-        {
-            Ok(()) => std::process::exit(0),
-            Err(err) => {
-                eprintln!("error: {err}");
-                std::process::exit(1);
+        // A handoff exec keeps this pid, so a value naming another pid was
+        // inherited by a nested server and is ignored.
+        let mut resumed = std::env::var(MCP_HANDOFF_ENV).ok().and_then(|value| {
+            let (pid, protocol) = value.split_once(':')?;
+            (pid.parse() == Ok(std::process::id())).then(|| protocol.to_owned())
+        });
+        let mut announce = resumed.is_some();
+        loop {
+            let served = oms_mcp_server::Server::with_executor(
+                source,
+                &cwd,
+                interrupted,
+                config.clone(),
+                Arc::clone(&executor),
+            )
+            .and_then(|mut server| {
+                if let Some(protocol) = resumed.take() {
+                    server.resume(&protocol);
+                }
+                if std::mem::take(&mut announce) {
+                    oms_mcp_server::announce_list_changes(&mut writer)?;
+                }
+                server.serve_connection(&mut reader, &mut writer, Some(&handoff))
+            });
+            match served {
+                Ok(None) => std::process::exit(0),
+                Ok(Some(protocol)) => {
+                    handoff.store(false, Ordering::SeqCst);
+                    let skipped = mcp_handoff(source, protocol);
+                    eprintln!("oms mcp-server: handoff skipped: {skipped}");
+                    resumed = Some(protocol.to_owned());
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
             }
         }
     }
