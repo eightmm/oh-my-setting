@@ -374,6 +374,19 @@ pub(crate) fn select<S: Services + ?Sized>(
     })
 }
 
+/// `oms patch-land` records its verification on the `patch-admit` row it lands, not on the
+/// landing row itself.
+fn verified_admit(rows: &[Value], land: &Value) -> bool {
+    land["kind"] == "patch-land"
+        && rows.iter().any(|v| {
+            v["kind"] == "patch-admit"
+                && v["exit"] == 0
+                && v["verification"] == "command"
+                && (v["verify_exit"] == 0 || v["verify_exit"] == "0")
+                && v["patch_sha256"] == land["patch_sha256"]
+        })
+}
+
 pub(crate) fn admission<'a>(rows: &'a [Value], worker: &Value) -> Option<&'a Value> {
     let patch = rows.iter().rev().find(|v| {
         v["kind"] == "delegate"
@@ -387,7 +400,7 @@ pub(crate) fn admission<'a>(rows: &'a [Value], worker: &Value) -> Option<&'a Val
     rows.iter().rev().find(|v| {
         ["patch-land", "panel-accept"].contains(&text(v, "kind").as_str())
             && v["exit"] == 0
-            && (v["kind"] == "panel-accept" || v["verify_exit"] == 0)
+            && (v["kind"] == "panel-accept" || v["verify_exit"] == 0 || verified_admit(rows, v))
             && (v["task_id"].is_null() || v["task_id"] == "" || v["task_id"] == worker["task_id"])
             && v["patch_sha256"] == patch["patch_sha256"]
             && (patch["plan_id"].is_null() || v["plan_id"] == patch["plan_id"])

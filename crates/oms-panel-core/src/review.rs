@@ -1200,10 +1200,7 @@ pub fn settle_review(
             continue;
         }
         let task = text(row, "task_id");
-        let landed = artifacts.iter().any(|art| {
-            art["kind"] == "land-patch"
-                && (art["attempt_id"] == ident || (!task.is_empty() && art["task_id"] == task))
-        });
+        let landed = crate::control::admission(&artifacts, row).is_some();
 
         let mut target: Option<(&str, &str)> = None;
         let mut selection_reason: Option<String> = None;
