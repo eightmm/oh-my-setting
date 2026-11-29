@@ -2404,14 +2404,18 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
     let mut write_partials = false;
     let stream = if route.provider == "claude" {
         match output_mode {
-            OutputMode::Observed(_, Some(tap)) if !write => {
+            OutputMode::Observed(_, Some(tap)) => {
                 // Partial events precede `-p`; completion still comes from `result`.
-                transport.argv.iter().rposition(|a| a == "-p").map(|at| {
+                let inserted = transport.argv.iter().rposition(|a| a == "-p").map(|at| {
                     transport
                         .argv
                         .insert(at, "--include-partial-messages".into());
                     tap.clone()
-                })
+                });
+                if inserted.is_some() && write {
+                    write_partials = true;
+                }
+                inserted
             }
             _ => {
                 if write
@@ -2430,7 +2434,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         }
     } else if route.provider == "codex" {
         match output_mode {
-            OutputMode::Observed(_, Some(tap)) if !write => Some(tap.clone()),
+            OutputMode::Observed(_, Some(tap)) => Some(tap.clone()),
             _ => None,
         }
     } else {
@@ -2469,6 +2473,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
                     || s.starts_with("OMS_LANDING_")
                     || s.starts_with("OMS_LEASE_")
                     || s == "OMS_PEER_LEAD_OBSERVATION"
+                    || s == "OMS_PEER_LEAD_WRITE"
                     || s == "SSH_AUTH_SOCK"
             })
         })

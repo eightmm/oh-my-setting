@@ -573,6 +573,12 @@ pub(crate) fn prompt(
         "You are an independent reviewer. Review the diff and report concrete bugs with source evidence. Do not modify files.\n"
     } else if tool == "advise" {
         "You are an adversarial decision advisor. Examine the decision, evidence, alternatives, risks and next action. Do not modify files.\n"
+    } else if tool == "peer-ask" && args.has("_lead-write") {
+        if args.has("_lead-resumed") {
+            ""
+        } else {
+            "You are the project's OMS Lead working directly in this repository with workspace write access. Follow the user's instructions, run relevant verification when editing code, and report concise results with file paths.\n"
+        }
     } else {
         discussion::COUNCIL_INITIAL_ROLE
     });
@@ -587,7 +593,9 @@ pub(crate) fn prompt(
     if tool == "peer-review" && args.has("adaptive") {
         body.push_str("Use one concise review pass. Focus on concrete correctness, regressions, unsafe behavior and unmet acceptance criteria; inspect relevant security boundaries when touched. Ignore style preferences, speculative redesign and requests for another general review. Report only actionable findings with source evidence; say when evidence is missing.\n");
     }
-    body.push_str(discussion::COUNCIL_INITIAL_PRECEDENCE);
+    if !(tool == "peer-ask" && args.has("_lead-write")) {
+        body.push_str(discussion::COUNCIL_INITIAL_PRECEDENCE);
+    }
     if args.has("hypothesis") {
         body.push_str("Attack this experiment design before compute is spent: falsifiability, cheapest test, confounds, tuned baseline fairness, split/leakage, metric fit, variance and preregistered effect size.\n");
     }
@@ -677,6 +685,9 @@ pub(crate) fn prompt(
                 digest.as_bytes(),
             )?;
         }
+    } else if tool == "peer-ask" && args.has("_lead-write") && args.has("_lead-resumed") {
+        body.push_layer("task", question);
+        return Ok(body);
     } else {
         body.push_layer("framing", "Question:\n");
         body.push_layer("task", question);
@@ -1133,19 +1144,52 @@ fn call_routed(
             diff_bytes,
         });
     }
-    let before = process::git(
-        context,
-        repo,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--binary",
-            "HEAD",
-            "--",
-        ],
-    );
-    let private = if before.is_ok() {
+    let scope = (tool == "peer-ask"
+        && round == 0
+        && args.has("no-current")
+        && args.get("providers") == target.provider
+        && !args.has("debate")
+        && matches!(target.provider.as_str(), "codex" | "claude" | "antigravity"))
+    .then(|| {
+        crate::lead_observation::Scope::from_owner(
+            repo,
+            dir,
+            args.get("thread"),
+            &target.provider,
+            context,
+        )
+    })
+    .flatten();
+    let lead_write = tool == "peer-ask"
+        && round == 0
+        && args.has("_lead-write")
+        && scope.is_some()
+        && crate::lead_observation::write_authorized(
+            repo,
+            dir,
+            args.get("thread"),
+            &target.provider,
+            context,
+        );
+    let before = if lead_write {
+        Err(Error::new(1, "skipped for lead write"))
+    } else {
+        process::git(
+            context,
+            repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--binary",
+                "HEAD",
+                "--",
+            ],
+        )
+    };
+    let private = if lead_write {
+        None
+    } else if before.is_ok() {
         Some(crate::delegate::Worktree::create(repo, "HEAD", context)?)
     } else if target.provider == "antigravity" {
         return fail("Antigravity read access requires a disposable repository worktree");
@@ -1234,22 +1278,6 @@ fn call_routed(
     let timeouts = route_timeouts(args, tool, &route)?;
     let timeout_secs = timeouts.wall;
     let call_started = std::time::Instant::now();
-    let scope = (tool == "peer-ask"
-        && round == 0
-        && args.has("no-current")
-        && args.get("providers") == target.provider
-        && !args.has("debate")
-        && matches!(target.provider.as_str(), "codex" | "claude" | "antigravity"))
-    .then(|| {
-        crate::lead_observation::Scope::from_owner(
-            repo,
-            dir,
-            args.get("thread"),
-            &target.provider,
-            context,
-        )
-    })
-    .flatten();
     let observed = std::cell::Cell::new(None);
     let stream = scope
         .as_ref()
@@ -1272,7 +1300,7 @@ fn call_routed(
         args.get("fallback-model"),
         body,
         workdir,
-        false,
+        lead_write,
         timeouts,
         repo,
         &usage_env,
@@ -1886,15 +1914,25 @@ pub(crate) fn council(tool: &str, args: &Args, context: &Context<'_>) -> Result<
         && resolved.has("no-current")
         && !resolved.has("debate")
         && let [target] = targets.as_slice()
-        && crate::lead_observation::resumed(
+    {
+        if crate::lead_observation::resumed(
             &repo,
             &dir,
             resolved.get("thread"),
             &target.provider,
             context,
-        )
-    {
-        resolved.set_flag("_lead-resumed");
+        ) {
+            resolved.set_flag("_lead-resumed");
+        }
+        if crate::lead_observation::write_authorized(
+            &repo,
+            &dir,
+            resolved.get("thread"),
+            &target.provider,
+            context,
+        ) {
+            resolved.set_flag("_lead-write");
+        }
     }
     let args = &resolved;
     let body = prompt(
