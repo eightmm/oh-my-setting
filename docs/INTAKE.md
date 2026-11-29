@@ -96,6 +96,7 @@ under `POST /intake/<source>` without adding new top-level verbs or aliases.
 | Inbound (refused) | Room content validation (`oms-scrub` or message bounds) refuses inbound text | No Room message appended | — | Returns HTTP `200` and queues an `error` activity (`OMS could not accept the request content.`). |
 | Inbound (Room unavailable) | Room open, read, or lock/I/O failure | No Room message appended | — | Returns HTTP `503` with no acknowledgement activity so Linear retries. |
 | Outbound | `oms intake reply --source linear --kind thought\|response\|elicitation\|error` | `status` message from `--participant` to `all` | `linear-delivery-<delivery uuid>` (`linear-delivery-<delivery uuid>-unknown` on exit `75`) | Scans `--text-file` with `oms-scrub` first (exit `3` on hit or oversized environment). Queries `agentActivity(id)` before `agentActivityCreate` using deterministic UUID v4 `delivery_id` derived from `(source, session, room, caller_key)` with `--kind`, optional `--reply-to`, and SHA-256 of the scanned reply text. |
+| Outbound | `oms intake session --source linear` | `status` message from `--participant` to `all` | `linear-session-<update id>` (`linear-session-<update id>-unknown` on exit `75`) | Scans every decoded string of `--update-file` with `oms-scrub` first (exit `3`). One `agentSessionUpdate(id, input)` with `plan`, `summary` and `addedExternalUrls`; no query step because a plan update replaces the whole plan. |
 
 ### One connection, many projects (`--routes`)
 
@@ -142,6 +143,31 @@ oms intake serve --source linear --routes --organization "$LINEAR_ORG_ID" \
   retries. Replies need no route: `oms intake reply --repo PATH --room ROOM` already names the
   target. The single-target `--repo` form is one `*` route and behaves as before.
 
+### Session progress (`oms intake session`)
+
+`oms intake session --source linear [--repo PATH] --room ROOM --participant PART --session ID
+--update-file FILE [--json]` updates the external session's progress from a JSON object with any of:
+
+- `plan`: 1 to 100 entries, each exactly `{"content", "status"}`; content is 1 to 10,000
+  characters with visible text, status is `pending`, `inProgress`, `completed` or `canceled`. It
+  replaces the session's whole plan.
+- `summary`: the session title, 1 to 255 characters on one line.
+- `links`: 1 to 20 `{"label", "url"}` entries with distinct `https` URLs (a host, no user part, no
+  spaces). They are added to the session's links, never replacing links set elsewhere.
+
+Unknown fields, an empty object and a file over 256 KiB are refused (exit `2`) before any network
+call. Every decoded string is scanned with `oms-scrub` (exit `3` on a hit, so a JSON escape cannot
+hide text). The caller chooses the entries: this command reads no OMS Plan state, and nothing maps
+Plan tasks to a session yet. Success records a `status` receipt naming the session, the field
+counts (`plan:3,summary,links:1`) and a 32-hex update id derived from the source, session, Room and
+content; the receipt never repeats plan or summary text. An unknown transport outcome exits `75`
+with a `-unknown` receipt and is safe to retry with identical inputs; a GraphQL error exits `1`
+with no receipt. It uses the reply environment. `oms intake sources --json` reports
+`session_update` per adapter.
+
+The `plan` field is typed `JSONObject` in Linear's schema while its description asks for an array;
+OMS sends the array. That shape is checked against a local fixture only until the live smoke.
+
 ### Status (`oms intake status`)
 
 `oms intake status [--json]` is read-only and exits `0` unless the route table cannot be read
@@ -164,7 +190,8 @@ oms intake serve --source linear --routes --organization "$LINEAR_ORG_ID" \
 ### Non-goals
 
 - No automatic worker delegation, plan mutation, or process cancellation from webhook events.
-- No Linear session `plan`, `externalUrls`, or status mutation helpers.
+- No automatic mirroring of OMS Plan tasks into a session (`oms intake session` sends only the
+  entries it is given) and no session status mutation; `externalUrls` replacement is never sent.
 - No OAuth installation flow, token refresh daemon, or built-in public tunnel manager.
 
 ### Live smoke steps

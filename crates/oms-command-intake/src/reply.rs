@@ -43,49 +43,52 @@ pub struct ReplyOutcome {
     pub state: DeliveryState,
 }
 
-fn read_text_file_bounded(path: &Path) -> Result<String, String> {
+pub(crate) fn read_text_file_bounded(
+    path: &Path,
+    flag: &str,
+    max: usize,
+) -> Result<String, String> {
     if path.as_os_str().is_empty() {
-        return Err("--text-file must not be empty".into());
+        return Err(format!("{flag} must not be empty"));
     }
     let fd = rfs::open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|_| "reply --text-file is missing, unreadable, or a symbolic link".to_owned())?;
-    let st = rfs::fstat(&fd).map_err(|_| "failed inspecting reply --text-file".to_owned())?;
+    .map_err(|_| format!("{flag} is missing, unreadable, or a symbolic link"))?;
+    let st = rfs::fstat(&fd).map_err(|_| format!("failed inspecting {flag}"))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-        return Err("reply --text-file must be a regular file".into());
+        return Err(format!("{flag} must be a regular file"));
     }
-    if st.st_size < 0 || (st.st_size as usize) > MAX_REPLY_TEXT_BYTES {
-        return Err(format!(
-            "reply --text-file must be at most {MAX_REPLY_TEXT_BYTES} bytes"
-        ));
+    if st.st_size < 0 || (st.st_size as usize) > max {
+        return Err(format!("{flag} must be at most {max} bytes"));
     }
     let mut raw = Vec::with_capacity(st.st_size as usize);
     File::from(fd)
-        .take((MAX_REPLY_TEXT_BYTES + 1) as u64)
+        .take((max + 1) as u64)
         .read_to_end(&mut raw)
-        .map_err(|_| "failed reading reply --text-file".to_owned())?;
-    if raw.len() > MAX_REPLY_TEXT_BYTES {
-        return Err(format!(
-            "reply --text-file must be at most {MAX_REPLY_TEXT_BYTES} bytes"
-        ));
+        .map_err(|_| format!("failed reading {flag}"))?;
+    if raw.len() > max {
+        return Err(format!("{flag} must be at most {max} bytes"));
     }
-    let text = String::from_utf8(raw).map_err(|_| "reply --text-file must be valid UTF-8")?;
+    let text = String::from_utf8(raw).map_err(|_| format!("{flag} must be valid UTF-8"))?;
     if text.trim().is_empty() {
-        return Err("reply --text-file must not be empty".into());
+        return Err(format!("{flag} must not be empty"));
     }
     Ok(text)
 }
 
-enum OutboundScanError {
+pub(crate) enum OutboundScanError {
     BodyRefused,
     EnvironmentTooLarge,
     ScanFailed,
 }
 
-fn check_outbound_reply(body: &[u8], secrets: &SecretStore) -> Result<(), OutboundScanError> {
+pub(crate) fn check_outbound_reply(
+    body: &[u8],
+    secrets: &SecretStore,
+) -> Result<(), OutboundScanError> {
     for (_, secret) in secrets.entries() {
         let raw = secret.as_bytes();
         if !raw.is_empty() && body.windows(raw.len()).any(|w| w == raw) {
@@ -126,6 +129,51 @@ fn check_outbound_reply(body: &[u8], secrets: &SecretStore) -> Result<(), Outbou
         Err(oms_scrub::Error::EnvironmentTooLarge) => Err(OutboundScanError::EnvironmentTooLarge),
         Err(_) => Err(OutboundScanError::ScanFailed),
     }
+}
+
+/// Opens `repo`'s Room store and checks that `room_id` is open and enrolls `participant`.
+pub(crate) fn open_target_room<'a>(
+    repo: &Path,
+    room_id: &str,
+    participant: &str,
+    room_services: &'a dyn RoomServices,
+    interrupted: &'a AtomicBool,
+) -> Result<Room<'a>, String> {
+    let room = Room::open(
+        repo,
+        RoomSession::from_env(),
+        room_services,
+        interrupted,
+        false,
+        false,
+    )
+    .map_err(|e| format!("room unavailable: {}", e.message))?;
+    let state = room
+        .status(room_id, false)
+        .map_err(|e| format!("room '{room_id}' unavailable: {}", e.message))?;
+    if state.flag("closed") {
+        return Err(format!("room '{room_id}' is closed"));
+    }
+    oms_command_room::participant(&state, participant)
+        .map_err(|e| format!("--participant '{participant}': {}", e.message))?;
+    Ok(room)
+}
+
+/// Maps an outbound scan failure to the fixed "nothing sent" message for `what`.
+pub(crate) fn scan_refusal(err: OutboundScanError, what: &str) -> Vec<u8> {
+    match err {
+        OutboundScanError::BodyRefused => {
+            format!("error: intake: {what} refused by outbound scan; nothing sent\n")
+        }
+        OutboundScanError::EnvironmentTooLarge => {
+            "error: intake: process environment exceeds outbound scan limits; nothing sent\n"
+                .to_owned()
+        }
+        OutboundScanError::ScanFailed => {
+            format!("error: intake: outbound scan failed to verify {what}; nothing sent\n")
+        }
+    }
+    .into_bytes()
 }
 
 fn record_status_receipt(
@@ -282,75 +330,26 @@ pub fn execute_reply(
         return (2, vec![], format!("error: intake: {msg}\n").into_bytes());
     }
 
-    let body = match read_text_file_bounded(&cfg.text_file) {
-        Ok(t) => t,
-        Err(msg) => return (2, vec![], format!("error: intake: {msg}\n").into_bytes()),
-    };
+    let body =
+        match read_text_file_bounded(&cfg.text_file, "reply --text-file", MAX_REPLY_TEXT_BYTES) {
+            Ok(t) => t,
+            Err(msg) => return (2, vec![], format!("error: intake: {msg}\n").into_bytes()),
+        };
 
     if let Err(scan_err) = check_outbound_reply(body.as_bytes(), &cfg.secrets) {
-        let msg: &[u8] = match scan_err {
-            OutboundScanError::BodyRefused => {
-                b"error: intake: reply body refused by outbound scan; nothing sent\n"
-            }
-            OutboundScanError::EnvironmentTooLarge => {
-                b"error: intake: process environment exceeds outbound scan limits; nothing sent\n"
-            }
-            OutboundScanError::ScanFailed => {
-                b"error: intake: outbound scan failed to verify reply; nothing sent\n"
-            }
-        };
-        return (3, vec![], msg.to_vec());
+        return (3, vec![], scan_refusal(scan_err, "reply body"));
     }
 
-    let room = match Room::open(
+    let room = match open_target_room(
         &cfg.repo,
-        RoomSession::from_env(),
+        &cfg.room,
+        &cfg.participant,
         room_services,
         interrupted,
-        false,
-        false,
     ) {
         Ok(r) => r,
-        Err(e) => {
-            return (
-                2,
-                vec![],
-                format!("error: intake: room unavailable: {}\n", e.message).into_bytes(),
-            );
-        }
+        Err(msg) => return (2, vec![], format!("error: intake: {msg}\n").into_bytes()),
     };
-    let state_proj = match room.status(&cfg.room, false) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                2,
-                vec![],
-                format!(
-                    "error: intake: room '{}' unavailable: {}\n",
-                    cfg.room, e.message
-                )
-                .into_bytes(),
-            );
-        }
-    };
-    if state_proj.flag("closed") {
-        return (
-            2,
-            vec![],
-            format!("error: intake: room '{}' is closed\n", cfg.room).into_bytes(),
-        );
-    }
-    if let Err(e) = oms_command_room::participant(&state_proj, &cfg.participant) {
-        return (
-            2,
-            vec![],
-            format!(
-                "error: intake: --participant '{}': {}\n",
-                cfg.participant, e.message
-            )
-            .into_bytes(),
-        );
-    }
 
     let caller_key = reply_caller_key(&cfg.kind, cfg.reply_to.as_deref(), body.as_bytes());
     let delivery_id = derive_delivery_id(source_name, &cfg.session, &cfg.room, &caller_key);
