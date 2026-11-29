@@ -451,7 +451,7 @@ pub(super) fn definitions(profile: ToolProfile) -> Value {
     let scope = json!({"project":project});
     let mut open_scope = scope.clone();
     open_scope["project"]["description"] = json!(
-        "Pass the exact alias from oms_list_projects when the host has a project map; the initial view is included only when project names an exact alias from oms_list_projects on hosts with a project map."
+        "Pass the exact alias from oms_list_projects when the host has a project map; the initial view is included only when project names an exact alias from oms_list_projects on hosts with a project map. Without the view, snapshotOmitted says why: project (pass an alias), binding (no project map or pin on this connection), busy or size."
     );
     open_scope["leadConversations"] = json!({"type":"boolean","description":"Explicit intent to open provider Lead conversations. Opening the panel itself only displays it."});
     let openai_ui = if profile == ToolProfile::McpApp {
@@ -2220,7 +2220,12 @@ impl Server<'_> {
                         }
                     }
                 } else {
-                    result["snapshotOmitted"] = json!("project");
+                    // An alias helps only on a host with a project map; without
+                    // one the remedy is a pin or a map.
+                    let mapped = self
+                        .configured_projects_for_cards()
+                        .is_ok_and(|projects| !projects.is_empty());
+                    result["snapshotOmitted"] = json!(if mapped { "project" } else { "binding" });
                 }
                 return Ok(result);
             }
