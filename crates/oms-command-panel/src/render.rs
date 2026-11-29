@@ -4096,11 +4096,10 @@ fn render_card_row(
     if !name.is_empty() || !task.is_empty() {
         let field = if align_roles
             || child && columns >= 56
-            || columns >= 72
-                && matches!(
-                    role.as_str(),
-                    "Builder" | "Researcher" | "Reviewer" | "Verifier" | "Worker"
-                ) {
+            // Every role up to Researcher's width shares one name column, so a
+            // Delegate or Advisor row lines up with the Workers in its card.
+            || columns >= 72 && width(&shown_role) <= width("Researcher")
+        {
             width("Researcher")
         } else if matches!(role.as_str(), "Builder" | "Worker") {
             width("Builder")
@@ -11172,6 +11171,7 @@ mod tests {
             json!({"participant":"A1", "role":"worker", "provider":"antigravity", "state":"working", "title":"Port fixtures", "parent":"W1"}),
             json!({"participant":"A2", "role":"advisor", "provider":"antigravity", "state":"working", "title":"Weigh options"}),
             json!({"participant":"A3", "role":"researcher", "provider":"antigravity", "state":"working", "title":"Survey docs", "parent":"M"}),
+            json!({"participant":"C2", "role":"advisor", "provider":"codex", "state":"working", "title":"Codex advice"}),
         ]);
         for columns in [140, 80, 60] {
             let frame = paint_nav(&mixed, &Default::default(), columns);
@@ -11223,6 +11223,19 @@ mod tests {
                 .find(|line| line.contains("W1 · Top bar"))
                 .unwrap();
             assert!(codex.starts_with("│   ● Worker"), "{codex}");
+            // Other cards align short roles too once the row has room.
+            if columns >= 72 {
+                let advisor = frame
+                    .lines
+                    .iter()
+                    .find(|line| line.contains("Codex advice"))
+                    .unwrap();
+                assert_eq!(
+                    width(&advisor[..advisor.find("C2 ·").unwrap()]),
+                    width(&codex[..codex.find("W1").unwrap()]),
+                    "{advisor}\n{codex}"
+                );
+            }
         }
     }
 
@@ -12268,7 +12281,11 @@ mod tests {
                 ),
                 (
                     "lead",
-                    "Lead Lee",
+                    if columns >= 72 {
+                        "Lead       Lee"
+                    } else {
+                        "Lead Lee"
+                    },
                     "Coo",
                     if wide { "      0" } else { "0 " },
                 ),
