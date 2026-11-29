@@ -698,11 +698,20 @@ fn install(
             return Err(r::Error(out.0,"core install succeeded; native extra producer failed and retains its recovery state".into()));
         }
     }
-    let mut output = r::text(format!(
+    let mut message = format!(
         "installed native OMS {}; receipt: {}",
         payload.revision,
         paths.receipt.display()
-    ));
+    );
+    // A borrowed install runs inside an owning update, which sweeps after
+    // its own commit; sweeping here would race that update's remaining phases.
+    if !crate::update::borrowed(paths).unwrap_or(true)
+        && let Some(line) = crate::doctor::retire_stale_mcp_servers(paths)
+    {
+        message.push('\n');
+        message.push_str(&line);
+    }
+    let mut output = r::text(message);
     output.2 = diagnostics;
     Ok(output)
 }
