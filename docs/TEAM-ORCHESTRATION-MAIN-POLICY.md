@@ -22,8 +22,18 @@ native session binding이 필요하다. 지원되는 옵션과 재접속 조건�
 Main이 Codex라고 하위 팀을 Codex로 제한하지 않으며, Claude Main도 같은 bounded
 OMS runtime으로 Codex·Claude·AGY 팀을 배정할 수 있어야 한다.
 모델이나 CLI 이름이 task ownership/approval/admission 권한을 부여하지 않는다.
-같은 provider의 Overall Main과 Provider Lead도 별도 세션이다. Codex Main은 같은
-Room에서 Codex Lead를 열 수 있다.
+새 native Codex·Claude·AGY 패널은 Lead 중 하나가 Main 책임을 맡는다. Main과 같은
+provider의 Lead를 추가로 시작하지 않고, Main Lead가 자신의 작업을 OMS-managed
+Plan/role worker에 직접 배정한다. Main에서 native child를 직접 만들려면 host가 Main
+소유자·Room participant·approval·lease·publication 권한을 제거하고 OMS child 표식과
+할당 범위를 강제하는 leaf 격리를 증명해야 한다. 역할 프롬프트만으로는 이 경계가 성립하지
+않으며, 현재 Main native launch는 이를 보장하지 않으므로 managed worker를 사용한다.
+다른 Provider Lead는 OMS 실행 시 설정된 기존 child 경계를 유지한다.
+`panel_role=main`과 Room·attempt·소유권 검사는
+유지하며 `panel_coordination=lead-main`, `panel_main_lead_provider`가 이 실행 형태를
+기록한다. 기존 별도 Lead의 기록과 실행은 보존하고, 표식 없는 이전 세션과 gateway-backed
+Pi Main은 기존 구조를 유지한다. 자세한 실행 조건은
+[provider launch](TERMINAL-PANEL.md#provider-orchestrator-launch-selection)를 따른다.
 
 Main은 사용자의 목표 해석, scope/acceptance 확정, task 분해, 자원 배분 방침,
 충돌 해결, 예외 판단과 최종 설명에 집중한다. 기존
@@ -31,12 +41,13 @@ Main은 사용자의 목표 해석, scope/acceptance 확정, task 분해, 자원
 
 2026-11-22 정책: 팀을 운영하는 Main은 **관리 전용**이다. Main은 결정하고 Worker가 만든다.
 Main은 저장소 파일을 수정하지 않으며 코드·테스트·문서·설정 변경은 크기와 무관하게
-Worker나 Lead에게 배정한다. 실패한 검사와 리뷰 지적은 원래 작성자에게 `--continue`로,
+자신의 Worker나 다른 Lead에게 배정한다. 실패한 검사와 리뷰 지적은 원래 작성자에게 `--continue`로,
 충돌과 slice 사이 연결 수정은 `integrator`에게, 넓은 소스 조사는 `researcher`에게 보낸다.
 Main이 직접 하는 일은 OMS 명령 실행, 반환된 증거와 결정적 diff 확인, 결정적 검증 명령 실행,
 admission·acceptance·publication 판단과 사용자 보고다. 예외는 사용자가 해당 변경을 Main이
 직접 하라고 지시한 경우뿐이며 Room에 기록한다. Worker를 시작할 수 없으면 직접 처리하지 않고
-사용자에게 blocker를 보고한다. Provider Lead는 한 배정의 팀리더로서 native child에게 실질
+사용자에게 blocker를 보고한다. Main 책임은 자기 작업의 독립 리뷰를 대신하지 않는다.
+다른 Provider Lead는 한 배정의 팀리더로서 native child에게 실질
 작업을 맡기고 자기 범위의 통합·작은 unblocking 수정만 직접 한다. 계층별 책임표는
 [coordination layers](../custom-skills/oms-agent-harness/references/coordination-layers.md)에 있다.
 Claude Code Main에서는 [Main write guard](COMPONENTS.md#main-write-guard)가 관리 대상 저장소와
@@ -129,6 +140,8 @@ served model family가 같거나 불명확하면 독립 reviewer라고 간주하
 room, attempt/process generation을 검증하고 이전 Main의 종료와 새로운 ownership을
 확인한다. Native history를 provider 간 복사해 resume했다고 주장하지 않는다.
 새 Main은 bounded handoff와 canonical plan/evidence/receipts로 이어 간다.
+Lead가 Main 책임을 함께 맡아도 이 명시적인 교체 절차를 따른다. timeout이나 quota 조회로
+다른 Lead를 자동 승격하거나 현재 Main 권한을 회수하지 않는다.
 
 Worker는 새로 생성하지 않으며 pending approval, dirty worktree, unresolved launch,
 cleanup obligation, budget reservation과 publication intent를 보존한다. Active landing이

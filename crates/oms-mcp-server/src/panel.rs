@@ -18,8 +18,9 @@ mod lead_plan_context;
 mod lead_turns;
 pub(crate) use lead_turns::LeadTurnCache;
 
-const URI: &str = "ui://oms/conversation-panel/v45.html";
+const URI: &str = "ui://oms/conversation-panel/v46.html";
 const HOME_URI: &str = "ui://oms/home/v1.html";
+const V45: &str = "ui://oms/conversation-panel/v45.html";
 const V44: &str = "ui://oms/conversation-panel/v44.html";
 const V43: &str = "ui://oms/conversation-panel/v43.html";
 const V42: &str = "ui://oms/conversation-panel/v42.html";
@@ -529,7 +530,7 @@ pub(super) fn definitions(profile: ToolProfile) -> Value {
     record_issue["_meta"]["ui"]["visibility"] = json!(["app"]);
     let mut open_leads = make(
         OPEN_LEADS,
-        "Open bounded OMS readiness conversations for the selected Leads in this chat's verified Room. Omitted providers selects all three. Reopening reuses the same requests.",
+        "Open bounded OMS readiness conversations for the selected Leads in this chat's verified Room. The Main Lead is reused without starting a separate conversation; omitted providers selects the roster. Reopening reuses the same requests.",
         json!({"project":project,"room":ident,"projectKey":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Optional previously observed physical project key; refuses if the binding changed."},"providers":{"type":"array","items":{"type":"string","enum":LEAD_PROVIDERS},"minItems":1,"maxItems":3,"uniqueItems":true}}),
         &["room"],
         true,
@@ -1655,6 +1656,7 @@ impl Server<'_> {
                             | V41
                             | V42
                             | V43
+                            | V45
                             | V44
                     )
                 ) =>
@@ -3216,6 +3218,49 @@ impl Server<'_> {
                 rows.push(row);
                 continue;
             };
+            let canonical = if provider == "agy" {
+                "antigravity"
+            } else {
+                provider
+            };
+            if prior["status"] == "main" {
+                let identity = |key: &str| {
+                    prior[key].as_str().is_some_and(|value| {
+                        crate::matches("[a-zA-Z0-9][a-zA-Z0-9._-]{0,159}", value)
+                    })
+                };
+                let harness = if canonical == "antigravity" {
+                    "agy"
+                } else {
+                    canonical
+                };
+                if prior["room"] != room
+                    || prior["provider"] != canonical
+                    || !(prior["harness"] == harness || prior["harness"] == canonical)
+                    || prior["coordination"] != "lead-main"
+                    || prior["role"] != "main"
+                    || prior.get("request") != Some(&Value::Null)
+                    || !identity("participant")
+                    || !identity("attempt")
+                {
+                    return Err("The Main Lead identity could not be verified.".into());
+                }
+                if !matches!(name, OPEN_LEADS | LEAD_STATUS)
+                    || args.get("leadRequestId").is_some()
+                    || args.get("turnId").is_some()
+                    || args.get("before").is_some()
+                    || args.get("answerPage").is_some()
+                {
+                    return Err("Use the existing Main conversation for this Lead.".into());
+                }
+                has_authority = true;
+                row["status"] = json!("main");
+                for field in ["participant", "attempt", "harness", "coordination", "role"] {
+                    row[field] = prior[field].clone();
+                }
+                rows.push(row);
+                continue;
+            }
             let Some(request) = prior["request"].as_str().filter(|id| {
                 uuid(id)
                     && id.as_bytes()[14] == b'8'
@@ -3223,11 +3268,6 @@ impl Server<'_> {
             }) else {
                 rows.push(row);
                 continue;
-            };
-            let canonical = if provider == "agy" {
-                "antigravity"
-            } else {
-                provider
             };
             let valid = |data: &Value| {
                 data["request"] == request

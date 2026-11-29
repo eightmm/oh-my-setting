@@ -165,6 +165,25 @@ fn main_capability(harness: &str) -> Option<&'static MainCapability> {
         .find(|entry| entry.harness == harness)
 }
 
+pub(crate) fn native_main_lead_provider(harness: &str) -> Option<&'static str> {
+    main_capability(harness)
+        .filter(|cap| matches!(cap.transport, MainTransport::Native(_)))
+        .map(|cap| cap.owner)
+}
+
+/// A launch marker describes coordination; Room and lifecycle proofs still own authority.
+pub(crate) fn main_lead_provider(attempt: &Value) -> Option<&'static str> {
+    let refs = &attempt["refs"];
+    let provider = native_main_lead_provider(text(refs, "panel_harness"))?;
+    (attempt["tool"] == "panel-main"
+        && attempt["provider"] == provider
+        && refs["panel_role"] == "main"
+        && refs["panel_owner"] == provider
+        && refs["panel_coordination"] == "lead-main"
+        && refs["panel_main_lead_provider"] == provider)
+        .then_some(provider)
+}
+
 /// Observe registry and host policy without opening a provider session.
 pub(super) fn desktop_connections() -> Vec<Value> {
     connection_rows(
@@ -3927,6 +3946,24 @@ fn run_native(
         "--then".into(),
         "working".into(),
     ];
+    let main_lead = native_main_lead_provider(harness);
+    start_args.extend([
+        "--ref".into(),
+        format!(
+            "panel_coordination={}",
+            if main_lead.is_some() {
+                "lead-main"
+            } else {
+                "dedicated"
+            }
+        ),
+    ]);
+    if let Some(provider) = main_lead {
+        start_args.extend([
+            "--ref".into(),
+            format!("panel_main_lead_provider={provider}"),
+        ]);
+    }
     if let Some(model) = &resolution.model {
         start_args.extend(["--ref".into(), format!("panel_model={model}")]);
     }
@@ -4356,7 +4393,7 @@ fn run_native(
                 ("antigravity", "agy"),
             ]
             .into_iter()
-            .filter(|(_, binary)| which_exists(binary))
+            .filter(|(provider, binary)| Some(*provider) != main_lead && which_exists(binary))
             .collect();
             while !pending.is_empty() && !done.load(Ordering::Acquire) && Instant::now() < deadline
             {
@@ -5263,8 +5300,15 @@ fn native_command(
     } else {
         ""
     };
+    let coordination_inst = if let Some(provider) = native_main_lead_provider(capability.harness) {
+        format!(
+            "You are the {provider} Lead holding the sole Main responsibility in this Room. Your native session is already this provider's Lead; use OMS-managed Plan or role workers directly for its work. Do not spawn native children from Main without host-proven leaf isolation that removes Main authority and enforces child markers and scope. Do not open another same-provider Lead or submit a Lead assignment to yourself. Main responsibility is not a second session."
+        )
+    } else {
+        "You are a dedicated Main coordinator using the Pi harness. Codex inference does not make this a native Codex Lead; keep the separate native Codex Lead or authorized managed-worker path.".to_owned()
+    };
     let base_inst = format!(
-        "OMS terminal panel sole main. Repository: {}. Use --owner {} for owner commands.{room_inst}{desktop_inst}\n{MAIN_STARTUP_PROMPT}",
+        "OMS terminal panel sole main. {coordination_inst} Repository: {}. Use --owner {} for owner commands.{room_inst}{desktop_inst}\n{MAIN_STARTUP_PROMPT}",
         repo.display(),
         resolution.owner
     );
@@ -5355,7 +5399,7 @@ fn native_command(
                     "--session-id".into(),
                     session_id.map(str::to_owned).unwrap_or_else(new_uuid),
                     "--name".into(),
-                    "OMS Main · Claude".into(),
+                    "OMS Main Lead · Claude".into(),
                 ]);
             }
             if let Some(m) = &resolution.model {
@@ -6056,7 +6100,12 @@ fn main_member_label(harness: &str, sanitized_task: Option<&str>) -> String {
     } else {
         capitalize(harness)
     };
-    format!("OMS Main · {name}")
+    let role = if native_main_lead_provider(harness).is_some() {
+        "Main Lead"
+    } else {
+        "Main"
+    };
+    format!("OMS {role} · {name}")
 }
 
 fn safe_label(raw: Option<&str>) -> String {
@@ -8245,7 +8294,7 @@ exit 98
                 assert!(argv.windows(2).any(|p| p == ["--session-id", sid]));
                 assert!(
                     argv.windows(2)
-                        .any(|p| p == ["--name", "OMS Main · Claude"])
+                        .any(|p| p == ["--name", "OMS Main Lead · Claude"])
                 );
             }
         }
@@ -8253,6 +8302,14 @@ exit 98
 
     #[test]
     fn automatic_orchestrators_require_an_exact_unique_joined_main() {
+        for (harness, provider) in [
+            ("codex", "codex"),
+            ("claude", "claude"),
+            ("agy", "antigravity"),
+        ] {
+            assert_eq!(super::native_main_lead_provider(harness), Some(provider));
+        }
+        assert_eq!(super::native_main_lead_provider("pi"), None);
         let joined = serde_json::json!({
             "participant": "attempt-auto", "provider": "codex", "role": "main", "joined": true
         });
@@ -9042,6 +9099,15 @@ exec /bin/sleep 30
                 pending["attempt_id"],
                 std::env::var("OMS_PANEL_MAIN_ATTEMPT").unwrap()
             );
+            let launched = last_main(&repo, &RealCliParsers);
+            let harness = std::env::var("OMS_PANEL_HARNESS").unwrap();
+            if let Some(provider) = super::native_main_lead_provider(&harness) {
+                assert_eq!(launched["refs"]["panel_coordination"], "lead-main");
+                assert_eq!(super::main_lead_provider(&launched), Some(provider));
+            } else {
+                assert_eq!(launched["refs"]["panel_coordination"], "dedicated");
+                assert!(launched["refs"]["panel_main_lead_provider"].is_null());
+            }
             assert!(std::env::var_os("OMS_ATTEMPT_ID").is_none());
             assert!(std::env::var_os("OMS_RESUME_SESSION").is_none());
             if std::env::var(CASE).is_ok_and(|case| case.starts_with("resume-")) {
@@ -9691,9 +9757,9 @@ exec /bin/sleep 30
         let repo = TempRepo::new();
         let stop = AtomicBool::new(false);
         for (harness, expected) in [
-            ("codex", "OMS Main · Codex"),
-            ("claude", "OMS Main · Claude"),
-            ("agy", "OMS Main · AGY"),
+            ("codex", "OMS Main Lead · Codex"),
+            ("claude", "OMS Main Lead · Claude"),
+            ("agy", "OMS Main Lead · AGY"),
             ("pi", "OMS Main · Pi"),
         ] {
             assert_eq!(super::main_member_label(harness, None), expected);

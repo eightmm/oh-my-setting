@@ -1010,6 +1010,49 @@ impl<'a> Panel<'a> {
         json!(self.leads.keys().collect::<Vec<_>>())
     }
 
+    fn main_lead_attempt(&self, provider: &str) -> Result<Option<Value>> {
+        // Retained native assignments and legacy peers keep their original
+        // transport and evidence. Never turn a child pane into the Main pane.
+        if provider != self.owner
+            || self.leads.contains_key(provider)
+            || (provider == "codex" && self.retained_codex.is_some())
+        {
+            return Ok(None);
+        }
+        let main = commands::query(
+            self.services,
+            NativeCommand::Events,
+            self.repo,
+            &["show", "--attempt", &self.attempt, "--json"],
+            self.stop,
+        )?;
+        match main["refs"].get("panel_coordination") {
+            None => {
+                require(
+                    main["refs"].get("panel_main_lead_provider").is_none(),
+                    "Main Lead coordination marker is incomplete",
+                )?;
+                Ok(None)
+            }
+            Some(Value::String(mode)) if mode == "dedicated" => {
+                require(
+                    main["refs"].get("panel_main_lead_provider").is_none(),
+                    "dedicated Main has a conflicting Lead marker",
+                )?;
+                Ok(None)
+            }
+            Some(Value::String(mode)) if mode == "lead-main" => {
+                require(
+                    self.is_live_main(&main)
+                        && crate::native_panel::main_lead_provider(&main) == Some(provider),
+                    "Main Lead identity is stale or does not match its native harness",
+                )?;
+                Ok(Some(main))
+            }
+            _ => Err(Error::new("Main coordination mode is unrecognized")),
+        }
+    }
+
     fn binding_with_birth(
         &self,
         role: &str,
@@ -1254,6 +1297,25 @@ impl<'a> Panel<'a> {
             commands::take_codex_quota_receipt(self.repo, self.room, &self.attempt, report);
         let now = oms_panel_core::timestamp() as f64;
         report["provider_sessions"] = self.connected();
+        report["coordination"] = if self.has_live_report_scope(report) {
+            let main = &report["room_attempts"][&self.attempt];
+            let main_lead = crate::native_panel::main_lead_provider(main);
+            let refs = &main["refs"];
+            let dedicated = refs.get("panel_main_lead_provider").is_none()
+                && (refs.get("panel_coordination").is_none()
+                    || refs["panel_coordination"] == "dedicated");
+            json!({
+                "mode": if main_lead.is_some() { "lead-main" } else if dedicated { "dedicated" } else { "unknown" },
+                "main_lead": main_lead.map(|provider| json!({
+                    "provider": provider, "harness": main["refs"]["panel_harness"],
+                    "attempt": self.attempt, "participant": self.participant,
+                })),
+                "legacy_same_provider_lead": main_lead.is_some()
+                    && self.leads.contains_key(&self.owner),
+            })
+        } else {
+            json!({"mode": "unknown", "main_lead": null})
+        };
         report["provider_models"] = json!({});
         report["provider_activity"] = json!({});
         report["provider_accounts"] = json!({});
@@ -2768,6 +2830,89 @@ impl<'a> Panel<'a> {
         ])?;
         self.tmux(&["select-pane", "-t", &lead.id])?;
         Ok(())
+    }
+
+    fn reuse_main_lead(
+        &self,
+        provider: &str,
+        options: &Options,
+        host: &dyn AccountHost,
+        tx: &Transaction<'_>,
+    ) -> Result<Value> {
+        require(
+            ![
+                "task",
+                "task-id",
+                "native-result",
+                "native-reconcile",
+                "native-adopt",
+                "account",
+                "model",
+                "reasoning-effort",
+                "spread-accounts",
+                "unbound",
+            ]
+            .iter()
+            .any(|flag| options.has(flag)),
+            "this provider is the Main Lead; use OMS-managed Plan/role dispatch for its work, and the existing Main controls for account or model changes",
+        )?;
+        let focus = options.has("focus-orchestrator");
+        if self.caller == self.main.id {
+            self.require_main_with_cache(options.get("owner"), &AttemptCache::default())?;
+        } else {
+            require(
+                focus,
+                "only the owning Main Lead may manage provider sessions",
+            )?;
+            self.require_board(options.get("owner"))?;
+        }
+        let pane = PaneIdentity::sample_with_host(&self.main, host, true)?;
+        let fresh = self.reload()?;
+        require(
+            self.session_proof == fresh.session_proof
+                && self.attempt == fresh.attempt
+                && self.participant == fresh.participant
+                && self.owner == fresh.owner
+                && self.main == fresh.main
+                && PaneIdentity::sample_with_host(&fresh.main, host, true)? == pane,
+            "Main Lead generation changed; refresh before selecting it again",
+        )?;
+        fresh.require_membership()?;
+        let main = fresh.main_lead_attempt(provider)?.ok_or_else(|| {
+            Error::new("Main Lead identity changed; refresh before selecting it again")
+        })?;
+        let refs = &main["refs"];
+        let wrapper_pid = pane.pid.to_string();
+        let server_pid = fresh.session_proof.server_pid.to_string();
+        require(
+            refs["panel_wrapper_pid"].as_str() == Some(wrapper_pid.as_str())
+                && refs["panel_wrapper_identity"] == pane.birth
+                && refs["panel_pane_id"] == pane.id
+                && refs["panel_tmux_server_pid"].as_str() == Some(server_pid.as_str())
+                && refs["panel_tmux_server_identity"] == fresh.session_proof.server_birth
+                && refs["panel_socket_digest"] == fresh.session_proof.socket_digest,
+            "Main Lead process does not match its recorded launch custody",
+        )?;
+        tx.check()?;
+        if focus {
+            fresh.tmux(&[
+                "select-window",
+                "-t",
+                &format!("{}:{}", fresh.session, fresh.main.window),
+            ])?;
+            fresh.tmux(&["select-pane", "-t", &fresh.main.id])?;
+        }
+        let binding = (fresh.main_account_ready == Some(true))
+            .then(|| fresh.binding_with_birth("main", provider, &fresh.main, &pane.birth, host))
+            .flatten();
+        let (account, account_pinned, account_verification) = binding_summary(binding.as_ref());
+        Ok(json!({
+            "status": if focus { "focused" } else { "connected" },
+            "provider": provider, "role": "main", "coordination": "lead-main",
+            "room": self.room, "main_attempt": self.attempt, "participant": self.participant,
+            "reused": true, "account": account, "account_pinned": account_pinned,
+            "account_verification": account_verification,
+        }))
     }
 
     pub(crate) fn docked(&self) -> Option<&'static str> {
@@ -6317,6 +6462,10 @@ fn run_with_host(
     let tx = store.transaction("panel-provider-sessions", Duration::from_secs(3))?;
     let panel = Panel::load(repo, &room, services, stop)?;
     tx.check()?;
+    if !options.has("lead") && panel.main_lead_attempt(provider)?.is_some() {
+        let value = panel.reuse_main_lead(provider, options, host, &tx)?;
+        return Ok((0, json(&value)?, vec![]));
+    }
     let mut launch = LeadLaunch {
         model: options.get("model"),
         effort: options.get("reasoning-effort"),
@@ -10175,6 +10324,18 @@ pub(crate) mod tests {
                                 .ok_or_else(|| Error::new("fixture Events unavailable"));
                         }
                         assert_eq!(args, &["show", "--attempt", &self.main_attempt, "--json"]);
+                        if let Some(main) = self
+                            .event_projection
+                            .borrow()
+                            .as_ref()
+                            .and_then(Value::as_array)
+                            .and_then(|rows| {
+                                rows.iter()
+                                    .find(|row| row["attempt_id"] == self.main_attempt)
+                            })
+                        {
+                            return Ok(out(serde_json::to_vec(main).unwrap()));
+                        }
                         if self.real_events.get() {
                             self.assignment_events.set(self.assignment_events.get() + 1);
                             let (code, stdout, stderr) = oms_command_operations::run(
@@ -10314,6 +10475,183 @@ pub(crate) mod tests {
                     spy.calls_named("show-options"),
                     [["tmux", "show-options", "-v", "-t", "$1", "@oms_panel_repo",]]
                 );
+            }
+        }
+
+        #[test]
+        fn main_lead_reuse_preserves_owner_and_never_submits_to_itself() {
+            const CASE: &str = "OMS_TEST_MAIN_LEAD_REUSE";
+            const TEST: &str = "orchestrator::tests::account_tests::main_lead_reuse_preserves_owner_and_never_submits_to_itself";
+            let tmp = TempDir::new("main-lead-reuse");
+            let Ok(caller) = std::env::var(CASE) else {
+                for pane in ["%1", "%2"] {
+                    let output = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", TEST, "--nocapture"])
+                        .env_clear()
+                        .env("HOME", &tmp.0)
+                        .env(CASE, pane)
+                        .env("TMUX_PANE", pane)
+                        .env("OMS_PANEL_MAIN_ATTEMPT", MAIN)
+                        .env("OMS_ROOM_PARTICIPANT", MAIN)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                return;
+            };
+            let spy = SpyPanel::new(private_dir(&tmp.0.join("repo")));
+            spy.allow_board_queries.set(true);
+            let mut host = FakeHost::new(private_dir(&tmp.0.join("state")));
+            host.owners.insert(
+                spy.main_pid,
+                owner_entry(
+                    spy.main_pid,
+                    "main-lead",
+                    rustix::process::getuid().as_raw(),
+                ),
+            );
+            for (provider, harness) in [
+                ("codex", "codex"),
+                ("claude", "claude"),
+                ("antigravity", "agy"),
+            ] {
+                spy.main_owner.set(provider);
+                let session = spy.load().session_proof;
+                let main = json!({"attempt_id":MAIN,"tool":"panel-main","provider":provider,
+                "terminal":false,"state":"working","refs":{
+                    "panel_role":"main","panel_room_id":ROOM,"panel_harness":harness,"panel_owner":provider,
+                    "panel_native_scheduling":"unmanaged","panel_coordination":"lead-main",
+                    "panel_main_lead_provider":provider,"panel_pane_id":"%1",
+                    "panel_wrapper_pid":spy.main_pid.to_string(),"panel_wrapper_identity":"main-lead",
+                    "panel_tmux_server_pid":session.server_pid.to_string(),
+                    "panel_tmux_server_identity":session.server_birth,"panel_socket_digest":session.socket_digest
+                }});
+                spy.event_projection.replace(Some(json!([main])));
+                let action = if caller == "%1" {
+                    "--orchestrator"
+                } else {
+                    "--focus-orchestrator"
+                };
+                let options =
+                    Options::parse(&commands::strings(&["--room", ROOM, action, provider]))
+                        .unwrap();
+                let output =
+                    run_with_host(&spy.repo, provider, &options, &spy, &spy.stop, &host).unwrap();
+                let value: Value = serde_json::from_slice(&output.1).unwrap();
+                assert_eq!(
+                    value["status"],
+                    if caller == "%1" {
+                        "connected"
+                    } else {
+                        "focused"
+                    }
+                );
+                assert_eq!(value["role"], "main");
+                assert_eq!(value["main_attempt"], MAIN);
+                assert_eq!(value["provider"], provider);
+                assert_eq!(value["reused"], true);
+                assert!(spy.mutating_calls().is_empty());
+                if caller == "%2" {
+                    assert_eq!(
+                        spy.calls_named("select-pane").last().unwrap(),
+                        &["tmux", "select-pane", "-t", "%1"]
+                    );
+                }
+                spy.calls.borrow_mut().clear();
+                if caller == "%1" {
+                    for extra in [
+                        vec!["--unbound", "--task", "inspect"],
+                        vec!["--model", "fixture-model"],
+                        vec!["--reasoning-effort", "high"],
+                    ] {
+                        let mut args = vec!["--room", ROOM, "--orchestrator", provider];
+                        args.extend(extra);
+                        let opts = Options::parse(&commands::strings(&args)).unwrap();
+                        let err = run_with_host(&spy.repo, provider, &opts, &spy, &spy.stop, &host)
+                            .unwrap_err();
+                        assert!(
+                            err.message.contains("this provider is the Main Lead"),
+                            "{}",
+                            err.message
+                        );
+                    }
+                    if provider != "antigravity" {
+                        let opts = Options::parse(&commands::strings(&[
+                            "--room",
+                            ROOM,
+                            "--orchestrator",
+                            provider,
+                            "--account",
+                            "other",
+                        ]))
+                        .unwrap();
+                        assert!(
+                            run_with_host(&spy.repo, provider, &opts, &spy, &spy.stop, &host)
+                                .is_err()
+                        );
+                    }
+                }
+                for (field, bad) in [
+                    ("panel_harness", "pi"),
+                    ("panel_main_lead_provider", "other"),
+                ] {
+                    let mut invalid = main.clone();
+                    invalid["refs"][field] = bad.into();
+                    spy.event_projection.replace(Some(json!([invalid])));
+                    assert!(
+                        run_with_host(&spy.repo, provider, &options, &spy, &spy.stop, &host)
+                            .is_err()
+                    );
+                }
+                spy.event_projection.replace(Some(json!([main])));
+                spy.room_closed.set(true);
+                assert!(
+                    run_with_host(&spy.repo, provider, &options, &spy, &spy.stop, &host).is_err()
+                );
+                spy.room_closed.set(false);
+                spy.room_successor.set(Some("successor"));
+                assert!(
+                    run_with_host(&spy.repo, provider, &options, &spy, &spy.stop, &host).is_err()
+                );
+                spy.room_successor.set(None);
+                host.reused_pid.set(Some(spy.main_pid));
+                assert!(
+                    run_with_host(&spy.repo, provider, &options, &spy, &spy.stop, &host).is_err()
+                );
+                host.reused_pid.set(None);
+                assert!(spy.mutating_calls().is_empty());
+                assert!(spy.calls_named("select-pane").is_empty());
+                assert!(spy.calls_named("select-window").is_empty());
+
+                // An existing peer keeps its own evidence/transport even if it
+                // shares the provider. Old unmarked sessions keep their mode.
+                spy.leads.borrow_mut().push(FakeLead {
+                    window: "@4".into(),
+                    pane_id: "%4".into(),
+                    pid: 2001,
+                    active: false,
+                    provider: provider.into(),
+                });
+                assert!(spy.load().main_lead_attempt(provider).unwrap().is_none());
+                spy.leads.borrow_mut().clear();
+                let mut legacy = main.clone();
+                legacy["refs"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("panel_coordination");
+                spy.event_projection.replace(Some(json!([legacy])));
+                assert!(spy.load().main_lead_attempt(provider).is_err());
+                legacy["refs"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("panel_main_lead_provider");
+                spy.event_projection.replace(Some(json!([legacy])));
+                assert!(spy.load().main_lead_attempt(provider).unwrap().is_none());
             }
         }
 

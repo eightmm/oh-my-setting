@@ -88,13 +88,32 @@ fn attempt_room(row: &Value) -> AttemptRoom<'_> {
     AttemptRoom::from_tags(tag("panel_room_id"), tag("panel_room"))
 }
 
+fn main_lead_provider(row: &Value) -> Option<&'static str> {
+    let refs = row.get("refs");
+    let provider = match refs.text("panel_harness") {
+        "codex" => "codex",
+        "claude" => "claude",
+        "agy" | "antigravity" => "antigravity",
+        _ => return None,
+    };
+    (row.text("tool") == "panel-main"
+        && refs.text("panel_role") == "main"
+        && refs.text("panel_coordination") == "lead-main"
+        && refs.text("panel_main_lead_provider") == provider
+        && refs.text("panel_owner") == provider
+        && row.text("provider") == provider
+        && matches!(attempt_room(row), AttemptRoom::Named(room) if refs.text("panel_room_id") == room)
+        && row.opt("terminal") == Some(&Value::Bool(false)))
+    .then_some(provider)
+}
+
 /// A native Main's owner is also the Pi gateway's inference provider. Only
 /// the exact attempt's producer metadata distinguishes the two harnesses.
-fn conversation_harness(
+fn conversation_main_attempt<'a>(
     consumer: &str,
     binding: &oms_command_room::value::Value,
-    rows: &[Value],
-) -> Option<&'static str> {
+    rows: &'a [Value],
+) -> Option<&'a Value> {
     let main = &binding["conversationMain"];
     let participant = main.text("participant");
     let room = main.text("room");
@@ -137,10 +156,23 @@ fn conversation_harness(
     {
         return None;
     }
-    match refs.text("panel_harness") {
-        "codex" => Some("codex"),
-        "pi" => Some("pi"),
-        _ => None,
+    matches!(refs.text("panel_harness"), "codex" | "pi").then_some(row)
+}
+
+fn annotate_conversation_main(
+    consumer: &str,
+    binding: &mut oms_command_room::value::Value,
+    rows: &[Value],
+) {
+    let Some(attempt) = conversation_main_attempt(consumer, binding, rows) else {
+        return;
+    };
+    let refs = attempt.get("refs");
+    binding["conversationMain"].set("harness", refs.text("panel_harness"));
+    if main_lead_provider(attempt) == Some("codex") {
+        binding["conversationMain"].set("coordination", "lead-main");
+        binding["conversationMain"].set("mainLeadProvider", "codex");
+        binding["conversationMain"].set("attempt", attempt.text("attempt_id"));
     }
 }
 
@@ -150,6 +182,7 @@ fn panel_room_attempts(rows: &[Value], room: &str) -> (Vec<Value>, usize) {
     let lead = |row: &Value| {
         row.get("refs").text("panel_role") == "lead"
             || row.text("tool") == "panel-native-assignment"
+            || main_lead_provider(row).is_some()
     };
     let leads: std::collections::BTreeSet<_> = rows
         .iter()
@@ -255,9 +288,7 @@ fn collect_snapshot(
             false,
         ) {
             if let Ok(mut binding) = room.conversation_main(consumer, panel_mains) {
-                if let Some(harness) = conversation_harness(consumer, &binding, event_rows) {
-                    binding["conversationMain"].set("harness", harness);
-                }
+                annotate_conversation_main(consumer, &mut binding, event_rows);
                 if let Ok(encoded) = oms_command_room::value::encode(&binding, false, true)
                     && let Ok(mut binding) = json::parse(&encoded)
                 {
@@ -848,11 +879,13 @@ mod panel_room_tests {
         older.set("refs", refs).unwrap();
         older.set("attempt_id", string("earlier")).unwrap();
         assert_eq!(
-            conversation_harness("test", &binding, std::slice::from_ref(&older)),
+            conversation_main_attempt("test", &binding, std::slice::from_ref(&older))
+                .map(|row| row.get("refs").text("panel_harness")),
             None
         );
         assert_eq!(
-            conversation_harness("test", &binding, &[row.clone(), older]),
+            conversation_main_attempt("test", &binding, &[row.clone(), older])
+                .map(|row| row.get("refs").text("panel_harness")),
             None
         );
         for (legacy, expected) in [
@@ -864,10 +897,60 @@ mod panel_room_tests {
             refs.set("panel_room", legacy).unwrap();
             row.set("refs", refs).unwrap();
             assert_eq!(
-                conversation_harness("test", &binding, std::slice::from_ref(&row)),
+                conversation_main_attempt("test", &binding, std::slice::from_ref(&row))
+                    .map(|row| row.get("refs").text("panel_harness")),
                 expected
             );
         }
+    }
+
+    #[test]
+    fn main_lead_projection_requires_exact_marked_native_owner() {
+        let original = oms_command_room::value::parse(
+            br#"{"conversationBinding":"matched","conversationMain":{"provider":"codex","source":"room-session","state":"joined","room":"work","participant":"owner"}}"#,
+            1024,
+        ).unwrap();
+        let marked = json::parse(br#"{"tool":"panel-main","attempt_id":"owner","terminal":false,"provider":"codex","refs":{"panel_owner":"codex","panel_harness":"codex","panel_role":"main","panel_room_id":"work","panel_coordination":"lead-main","panel_main_lead_provider":"codex"}}"#).unwrap();
+        let mut binding = original.clone();
+        annotate_conversation_main("test", &mut binding, std::slice::from_ref(&marked));
+        assert_eq!(
+            binding["conversationMain"].text("coordination"),
+            "lead-main"
+        );
+        assert_eq!(
+            binding["conversationMain"].text("mainLeadProvider"),
+            "codex"
+        );
+        assert_eq!(binding["conversationMain"].text("attempt"), "owner");
+        for (field, value) in [
+            ("panel_coordination", "dedicated"),
+            ("panel_coordination", ""),
+            ("panel_harness", "pi"),
+            ("panel_main_lead_provider", "claude"),
+            ("panel_room_participant", "other"),
+            ("panel_session_digest", "other"),
+        ] {
+            let mut row = marked.clone();
+            let mut refs = row.get("refs").clone();
+            refs.set(field, string(value)).unwrap();
+            row.set("refs", refs).unwrap();
+            let mut binding = original.clone();
+            annotate_conversation_main("test", &mut binding, &[row]);
+            assert!(
+                binding["conversationMain"]["coordination"].is_null(),
+                "{field}"
+            );
+        }
+        for rows in [vec![], vec![marked.clone(), marked.clone()]] {
+            let mut binding = original.clone();
+            annotate_conversation_main("test", &mut binding, &rows);
+            assert!(binding["conversationMain"]["coordination"].is_null());
+        }
+        let mut terminal = marked;
+        terminal.set("terminal", Value::Bool(true)).unwrap();
+        let mut binding = original;
+        annotate_conversation_main("test", &mut binding, &[terminal]);
+        assert!(binding["conversationMain"]["coordination"].is_null());
     }
 
     #[test]
@@ -898,6 +981,24 @@ mod panel_room_tests {
             ["legacy", "lead", "main", "child", "legacy-child", "both"]
         );
         assert_eq!(omitted, 0);
+        let mut direct = events.array().unwrap().to_vec();
+        direct.push(
+            json::parse(br#"{"attempt_id":"direct","parent_attempt_id":"main-lead"}"#).unwrap(),
+        );
+        let marked = json::parse(br#"{"tool":"panel-main","attempt_id":"main-lead","terminal":false,"provider":"codex","refs":{"panel_room_id":"work","panel_harness":"codex","panel_owner":"codex","panel_role":"main","panel_coordination":"lead-main","panel_main_lead_provider":"codex"}}"#).unwrap();
+        assert!(
+            !panel_room_attempts(&direct, "work")
+                .0
+                .iter()
+                .any(|r| r.text("attempt_id") == "direct")
+        );
+        direct.push(marked);
+        assert!(
+            panel_room_attempts(&direct, "work")
+                .0
+                .iter()
+                .any(|r| r.text("attempt_id") == "direct")
+        );
 
         let mut crowded: Vec<Value> = (0..24)
             .map(|i| {
