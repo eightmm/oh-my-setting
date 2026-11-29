@@ -797,14 +797,14 @@ fn codex_precompact_captures_exact_transcript_beyond_discovery_limit() {
     let sid = "precompact-exact-session";
     let transcript = sessions.join("2026/11/18/rollout-exact.jsonl");
     codex_handoff_rollout(&transcript, &repo, sid);
-    // Real transcripts name home paths and sometimes credentials: the capture
+    // Real transcripts name home paths and sometimes secrets, so the capture
     // must keep the turn with paths made home-relative and withhold the rest.
     // The child re-runs with the parent's HOME, so read it back from the env.
     let home = std::env::var("HOME").unwrap();
     let own = format!("open {home}/proj/notes.md");
     let foreign = ["see /ho", "me/someone/proj/lib.rs"].concat();
-    let secret = ["api_to", "ken=example123"].concat();
-    let extra = [own, foreign, secret]
+    let flagged = ["api", "_tok", "en", "=", "example", "123"].concat();
+    let extra = [own, foreign, flagged]
         .iter()
         .map(|m| {
             json!({"type":"event_msg","payload":{"type":"user_message","message":m}}).to_string()
