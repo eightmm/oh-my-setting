@@ -1221,7 +1221,17 @@ pub(crate) fn handoff(
             }
             body.push('\n');
             if !args.has("allow-sensitive") {
-                safety::outbound(body.as_bytes())?;
+                // Transcripts routinely name home paths; withholding the flagged
+                // lines keeps the handoff instead of refusing the whole capture.
+                let (clean, withheld) =
+                    safety::redact_outbound(safety::home_relative(&body).as_bytes())?;
+                body = String::from_utf8(clean)
+                    .map_err(|_| Error::new(2, "handoff redaction produced invalid text"))?;
+                if withheld > 0 {
+                    body.push_str(&format!(
+                        "\n_{withheld} line(s) withheld by the outbound scan._\n"
+                    ));
+                }
             }
             let path = if args.has("out") {
                 PathBuf::from(args.get("out"))

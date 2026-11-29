@@ -47,9 +47,12 @@ capture options:
                    passes skip: worker-style session ids fire hooks without
                    ever writing a transcript, so the capture becomes a quiet
                    no-op instead of a daily ledger row. Real capture
-                   failures (sensitive refusal, parse errors) always fail.
-  --allow-sensitive  Write the digest even if it looks sensitive (default:
-                   refuse, since the digest is meant for another agent).
+                   failures (scan errors, parse errors) always fail.
+  --allow-sensitive  Write the digest unredacted. By default home paths
+                   become ~ and any line the outbound scan still flags is
+                   replaced by an [oms-redacted:CLASS] marker, with the
+                   withheld count at the end, since the digest is meant for
+                   another agent.
 
 Notes:
   - Extraction is mechanical; no model is called.

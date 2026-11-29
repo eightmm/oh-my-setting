@@ -83,6 +83,19 @@ pub(crate) fn redact_outbound(bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
     outbound(&out)?;
     Ok((out, redacted.count + extra))
 }
+/// Rewrites home directories to `~` so a transcript keeps its paths without
+/// naming the machine's user.
+pub(crate) fn home_relative(text: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let text = if home.len() > 1 {
+        text.replace(home.trim_end_matches('/'), "~")
+    } else {
+        text.to_owned()
+    };
+    regex::Regex::new(r"/(?:hom[e]|User[s])/[A-Za-z0-9._-]+")
+        .map(|re| re.replace_all(&text, "~").into_owned())
+        .unwrap_or(text)
+}
 pub fn child() -> bool {
     std::env::var_os("OMS_HARNESS_CHILD").is_some_and(|s| s == "1")
         || std::env::var_os("OMS_HARNESS_DELEGATE_DEPTH").is_some_and(|s| !s.is_empty() && s != "0")
