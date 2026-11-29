@@ -1156,7 +1156,7 @@ fn settle_review_and_recommend_parity() {
             "operation_id": landing, "provider": "local", "artifact_id": format!("sha256:{sha}"),
             "landing_id": landing, "artifact": "",
             "patch": format!(".oms/landing-patches/{landing}.patch"), "patch_sha256": sha,
-            "task_id": "task-land", "plan_id": "", "base": base})
+            "task_id": "", "plan_id": "", "base": base})
     };
     let land_rows = [
         json!({"schema": 1, "event_id": "ev-del-landed", "kind": "delegate", "task_id": "task-land",
@@ -1215,6 +1215,40 @@ fn settle_review_and_recommend_parity() {
         !candidates.iter().any(|c| c["attempt_id"] == "att-sibling"),
         "{land_dry}"
     );
+    // Standalone and explicit sweeps keep their own selection.
+    for extra in [
+        &["--standalone", "--older-than", "100000"][..],
+        &[
+            "--owner",
+            "claude",
+            "--attempt",
+            "att-rev",
+            "--reason",
+            "superseded attempt",
+        ],
+    ] {
+        let repo_arg = repo.path().to_string_lossy();
+        let mut argv = vec!["--repo", &repo_arg, "--settle-review"];
+        argv.extend_from_slice(extra);
+        let (code, out, err) = run_with_services(
+            "panel",
+            &os(&argv),
+            repo.path(),
+            repo.path(),
+            &STOP,
+            &services,
+        );
+        assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+        let dry: Value = serde_json::from_slice(&out).unwrap();
+        assert!(
+            !dry["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["reason_code"] == "landed_patch"),
+            "{dry}"
+        );
+    }
 
     // Apply standalone settlement with fractional aged-days.
     let (acode, aout, aerr) = run_with_services(

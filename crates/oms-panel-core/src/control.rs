@@ -945,8 +945,8 @@ pub(crate) mod tests {
         assert_eq!(launch_bindings(), [json!(MAIN)]);
         assert_eq!(snapshot["admission_event_ids"], json!([]));
 
-        // `oms patch-land` rows: the admission carries neither task nor attempt id and the
-        // landing no verify exit, yet together they prove the worker's patch landed.
+        // A plain `oms patch-land`: the admission carries neither task nor attempt id and the
+        // landing neither a task id nor a verify exit, yet together they prove the worker's patch landed.
         let (sha, base) = ("a".repeat(64), "b".repeat(40));
         let rows = [
             json!({"kind": "delegate", "task_id": TASK, "attempt_id": "worker", "exit": 0,
@@ -956,7 +956,7 @@ pub(crate) mod tests {
                    "base": base, "verification": "command", "verify_exit": 0}),
             json!({"kind": "patch-land", "event_id": "ev-land", "exit": 0, "landing_id": "land-1",
                    "patch": ".oms/landing-patches/land-1.patch", "patch_sha256": sha,
-                   "task_id": TASK, "plan_id": "", "base": base}),
+                   "task_id": "", "plan_id": "", "base": base}),
         ];
         let index = repo.0.join(".oms/artifacts/index.jsonl");
         std::fs::create_dir_all(index.parent().unwrap()).unwrap();

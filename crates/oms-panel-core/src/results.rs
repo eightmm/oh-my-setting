@@ -280,7 +280,23 @@ pub fn finalize_snapshot<S: Services + ?Sized>(
         })
         .cloned()
         .collect();
-    // A landing's admission row has no task or attempt id of its own.
+    // A plain `oms patch-land` has no task id and its admission neither task nor attempt id;
+    // keep those that land one of this task's worker patches.
+    let patches = result_rows
+        .iter()
+        .filter(|v| v["kind"] == "delegate" && v["patch_sha256"].is_string())
+        .map(|v| v["patch_sha256"].clone())
+        .collect::<Vec<_>>();
+    let lands = rows
+        .iter()
+        .filter(|v| {
+            v["kind"] == "patch-land"
+                && (v["task_id"].is_null() || v["task_id"] == "")
+                && patches.contains(&v["patch_sha256"])
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    result_rows.extend(lands);
     let admits = result_rows
         .iter()
         .filter_map(|land| crate::control::landing_admit(&rows, land))
