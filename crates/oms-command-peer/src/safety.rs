@@ -117,6 +117,7 @@ pub(crate) fn redact_handoff(body: &str) -> Result<String> {
             "\n_{withheld} line(s) withheld by the outbound scan._\n"
         ));
     }
+    outbound(out.as_bytes())?;
     Ok(out)
 }
 /// Rewrites a path that starts with another user's home directory or with
@@ -131,13 +132,14 @@ fn home_relative(text: &str, home: &str) -> String {
             Ok(re) => re.replace_all(&text, "${1}~/").into_owned(),
             Err(_) => text,
         };
-    let text = rewrite(text.to_owned(), r"/(?:hom[e]|User[s])/[\p{L}\p{N}._@+-]+");
     let home = home.trim_end_matches('/');
-    if home.starts_with('/') && home[1..].contains('/') {
-        rewrite(text, &regex::escape(home))
+    let segments = home.strip_prefix('/').map(|rest| rest.split('/'));
+    let text = if segments.is_some_and(|mut s| s.clone().count() >= 2 && s.all(|v| !v.is_empty())) {
+        rewrite(text.to_owned(), &regex::escape(home))
     } else {
-        text
-    }
+        text.to_owned()
+    };
+    rewrite(text, r"/(?:hom[e]|User[s])/[\p{L}\p{N}._@+-]+")
 }
 pub fn child() -> bool {
     std::env::var_os("OMS_HARNESS_CHILD").is_some_and(|s| s == "1")
@@ -230,7 +232,13 @@ mod tests {
             "/srv/a/b",
             "a shared parent HOME rewrites nothing on its own"
         );
-        for odd in ["", "/", "//", "./", "me", "/top"] {
+        let nested = ["/ho", "me/corp/alice"].concat();
+        assert_eq!(
+            home_relative(&format!("open {nested}/proj/x"), &nested),
+            "open ~/proj/x",
+            "a deep HOME is rewritten whole before the generic rule"
+        );
+        for odd in ["", "/", "//", "./", "me", "/top", "//top"] {
             assert_eq!(home_relative("plain text", odd), "plain text", "{odd:?}");
         }
     }
