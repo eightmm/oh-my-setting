@@ -4,6 +4,7 @@
 use crate::{Result, git, validate_path};
 use oms_toml::{Table, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::{env, fs, io::ErrorKind, path::Path};
 
@@ -75,6 +76,77 @@ const MODULE_ALLOW_PATHS: &[&str] = &[
     "crates/oms-command-panel/src/agy_lead_custody.rs",
 ];
 const MODULE_ALLOW: &str = "#![cfg_attr(not(test),allow(dead_code))]";
+// These hooks preserve a successful no-op when the host or native payload is unavailable.
+const HOOK_LAUNCHERS: &[&str] = &[
+    "command-guard-hook",
+    "fail-ledger-hook",
+    "git-move-guard-hook",
+    "pre-push-check",
+    "precompact-handoff",
+    "resume-hook",
+    "skill-router",
+    "syntax-guard-hook",
+    "telemetry-hook",
+    "turn-guard",
+];
+// The frontdoor must authenticate an executable before running it. The checker
+// builds/tests that executable, and release packaging stages its native payload.
+const BUILD_ENTRYPOINTS: &[&str] = &["oms", "check.sh", "package-native-release.sh"];
+const NATIVE_LAUNCHER: &str = r#"#!/usr/bin/env bash
+[ "${BASH_VERSINFO[0]:-0}" -ge 5 ] || { echo "error: oh-my-setting needs Bash 5 or newer (running ${BASH_VERSION:-unknown}); on macOS run: brew install bash, then rerun" >&2; exit 1; }
+set -euo pipefail
+
+# Native OMS entrypoint for @VERB@.
+
+case "${OMS_PLATFORM_OVERRIDE:-$(uname -s)}:$(uname -s):${OSTYPE:-}" in
+  windows:*|Windows:*|WINDOWS:*|MINGW*|MSYS*|CYGWIN*|*:MINGW*|*:MSYS*|*:CYGWIN*|*:msys*|*:cygwin*|*:win32)
+    echo 'native Windows (Git Bash/MSYS2/Cygwin) is not supported; install inside WSL2 with the repository and home on the Linux filesystem (not /mnt/c).' >&2
+    exit 1
+    ;;
+esac
+
+script_dir="${BASH_SOURCE[0]%/*}"
+[ "$script_dir" != "${BASH_SOURCE[0]}" ] || script_dir=.
+ROOT="$(cd "$script_dir/.." && pwd -P)"
+if [ "${OMS_NATIVE_DISPATCHED:-}" = 1 ] ||
+   [ "${OMS_NATIVE_OUTCOME:-}" = absent ] ||
+   [ "${OMS_NATIVE_OUTCOME:-}" = unverified ]; then
+  echo "error: native payload unavailable for @VERB@; stage with cargo or run oms doctor --repair" >&2
+  exit 2
+fi
+# shellcheck source=scripts/lib/platform.sh
+. "$ROOT/scripts/lib/platform.sh"
+oms_bash_enter
+oms_native_route "@POLICY@" "$ROOT" "@VERB@" "$@" || exit $?
+echo "error: native payload unavailable for @VERB@ (${OMS_NATIVE_OUTCOME:-unknown}); stage with cargo or run oms doctor --repair" >&2
+exit 2
+"#;
+const HOOK_LAUNCHER: &str = r#"#!/usr/bin/env bash
+[ "${BASH_VERSINFO[0]:-0}" -ge 5 ] || exit 0
+set -euo pipefail
+
+# Native OMS entrypoint for @VERB@.
+
+case "${OMS_PLATFORM_OVERRIDE:-$(uname -s)}:$(uname -s):${OSTYPE:-}" in
+  windows:*|Windows:*|WINDOWS:*|MINGW*|MSYS*|CYGWIN*|*:MINGW*|*:MSYS*|*:CYGWIN*|*:msys*|*:cygwin*|*:win32)
+    exit 0
+    ;;
+esac
+
+script_dir="${BASH_SOURCE[0]%/*}"
+[ "$script_dir" != "${BASH_SOURCE[0]}" ] || script_dir=.
+ROOT="$(cd "$script_dir/.." && pwd -P)"
+if [ "${OMS_NATIVE_DISPATCHED:-}" = 1 ] ||
+   [ "${OMS_NATIVE_OUTCOME:-}" = absent ] ||
+   [ "${OMS_NATIVE_OUTCOME:-}" = unverified ]; then
+  exit 0
+fi
+# shellcheck source=scripts/lib/platform.sh
+. "$ROOT/scripts/lib/platform.sh"
+oms_bash_enter
+oms_native_route hook "$ROOT" "@VERB@" "$@" || exit 0
+exit 0
+"#;
 const MARKERS: &[&str] = &["FIXME", "XXX", "HACK"];
 #[rustfmt::skip]
 const PHRASES: &[&str] = &[
@@ -234,7 +306,73 @@ pub fn dependency_violations(tree: &str, members: &[&str]) -> Result<Vec<String>
     Ok(failures)
 }
 
-/// Check tracked and untracked, non-ignored Rust and owned Bash sources.
+fn native_launcher_name(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("scripts/")?;
+    (!name.contains('/') && !BUILD_ENTRYPOINTS.contains(&name)).then_some(name)
+}
+
+fn native_launcher_source(path: &str, source: &[u8], executable: bool) -> bool {
+    native_launcher_name(path).is_some_and(|name| {
+        let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+        executable
+            || source.starts_with(b"#!")
+            || matches!(
+                extension.map(str::to_ascii_lowercase).as_deref(),
+                Some(
+                    "sh" | "bash"
+                        | "zsh"
+                        | "fish"
+                        | "js"
+                        | "mjs"
+                        | "cjs"
+                        | "ts"
+                        | "mts"
+                        | "cts"
+                        | "jsx"
+                        | "tsx"
+                        | "py"
+                        | "pyw"
+                )
+            )
+    })
+}
+
+fn native_launcher_violation(path: &str, text: &str, executable: bool) -> Option<String> {
+    let name = native_launcher_name(path)?;
+    // Bash can execute a shebangless file after ENOEXEC, regardless of extension.
+    if !native_launcher_source(path, text.as_bytes(), executable) {
+        return None;
+    }
+    let verb = name.strip_suffix(".sh").filter(|name| {
+        name.as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    });
+    let expected = verb.map(|verb| {
+        if HOOK_LAUNCHERS.contains(&verb) {
+            HOOK_LAUNCHER.replace("@VERB@", verb)
+        } else {
+            let policy = if matches!(verb, "doctor" | "uninstall") {
+                "recover"
+            } else {
+                "strict"
+            };
+            NATIVE_LAUNCHER
+                .replace("@VERB@", verb)
+                .replace("@POLICY@", policy)
+        }
+    });
+    (expected.as_deref() != Some(text)).then(|| {
+        format!(
+            "{path}:1: native command launcher must match its reviewed body and filename verb; keep runtime logic in Rust and preserve strict/recover/hook behavior"
+        )
+    })
+}
+
+/// Check tracked and untracked Rust, owned Bash and top-level runtime launchers.
 pub fn source_check(repo: &Path) -> Result<Vec<String>> {
     let listing = [
         "ls-files",
@@ -258,11 +396,31 @@ pub fn source_check(repo: &Path) -> Result<Vec<String>> {
     }
     for path in paths {
         validate_path(path)?;
-        if language(path).is_none() {
+        if language(path).is_none() && native_launcher_name(path).is_none() {
             continue;
         }
-        match fs::read_to_string(repo.join(path)) {
-            Ok(text) => failures.extend(source_violations(path, &text)),
+        let metadata = match fs::symlink_metadata(repo.join(path)) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("cannot inspect source {path:?}: {error}")),
+        };
+        if native_launcher_name(path).is_some() && metadata.file_type().is_symlink() {
+            failures.push(format!(
+                "{path}:1: native command launcher must not be a symlink"
+            ));
+            continue;
+        }
+        match fs::read(repo.join(path)) {
+            Ok(source) => {
+                let executable = native_launcher_name(path).is_some()
+                    && metadata.permissions().mode() & 0o111 != 0;
+                if language(path).is_none() && !native_launcher_source(path, &source, executable) {
+                    continue;
+                }
+                let text = std::str::from_utf8(&source)
+                    .map_err(|error| format!("cannot read UTF-8 source {path:?}: {error}"))?;
+                failures.extend(source_violations_with_mode(path, text, executable));
+            }
             // A deletion not yet staged leaves no source to check.
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(format!("cannot read UTF-8 source {path:?}: {error}")),
@@ -281,9 +439,17 @@ fn language(path: &str) -> Option<bool> {
     (name.ends_with(".rs") || bash).then_some(!bash)
 }
 
-/// Check one source; fixture, unscanned and extensionless non-shell paths give no findings.
+/// Check source without filesystem mode; unknown script suffixes need a shebang.
+/// The repository check also recognizes executable top-level entries.
 pub fn source_violations(path: &str, text: &str) -> Vec<String> {
+    source_violations_with_mode(path, text, false)
+}
+
+fn source_violations_with_mode(path: &str, text: &str, executable: bool) -> Vec<String> {
     let mut failures = Vec::new();
+    if let Some(failure) = native_launcher_violation(path, text, executable) {
+        failures.push(failure);
+    }
     let comments = match language(path) {
         None => return failures,
         Some(true) => rust_violations(path, text, &mut failures),

@@ -41,12 +41,33 @@ other native fixtures.
 
 ### Rust workspace
 
-OMS runs as a pure-Rust CLI (`Cargo.toml` + `crates/*`) with thin Bash entry
-and lifecycle wrappers on the host contract:
+Runtime command parsing, state transitions, permission checks and operations
+belong to the Rust workspace (`Cargo.toml` + `crates/*`). Keep new runtime logic
+there, with thin native launchers on the supported host contract:
 
 ```bash
 cargo +1.99.1 test --manifest-path Cargo.toml --workspace --all-targets --locked --offline
 ```
+
+JavaScript remains appropriate for browser rendering and host extension APIs.
+Bash bootstrapping, build/release entrypoints and installation support run before
+or around the native executable. Python in the user-facing ML verification
+templates is not the OMS runtime controller. Keep these boundaries explicit;
+source-file counts alone do not measure runtime ownership.
+
+The Rust `oms-migrate policy` gate checks top-level `scripts/` command launchers
+against the complete reviewed strict, recovery or hook body, including the
+filename's verb and argument forwarding. A marker comment alone is insufficient.
+The repository check includes tracked and untracked, non-ignored files and
+recognizes script suffixes, shebangs and Unix executable permissions. Non-executable
+documents, configuration and other assets remain outside this launcher check.
+
+The explicit exceptions are `scripts/oms`, which authenticates the native payload
+before invoking it; `scripts/check.sh`, which builds and verifies it; and
+`scripts/package-native-release.sh`, which stages release payloads. This narrow
+gate does not ban `scripts/lib/`, tests, templates or host glue. Their existing
+checks and nearest behavior fixtures still apply. The gate runs through the
+existing `scripts/check.sh` policy path and CI; it adds no runtime interpreter.
 
 The `oms-migrate` inventory check rejects new or increased recorded Python
 footprint; removals and reductions are allowed. An intentional baseline increase
