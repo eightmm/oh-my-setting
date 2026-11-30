@@ -899,21 +899,28 @@ impl<'a> Plan<'a> {
             .timeout
             .min(deadline.saturating_duration_since(std::time::Instant::now()));
         Context::before(self.interrupted, Some(deadline))?;
+        let lock_deadline = std::time::Instant::now() + settings.timeout;
         let authority = oms_lock::Lock::for_file(&self.context.state_repo.join(ACTIVE), settings)
             .map_err(delegate_lock_error)?;
-        // Another Plan writer may hold ACTIVE briefly: poll until the start
-        // deadline, so contention delays a start and interruption stays prompt.
-        let guard = loop {
-            Context::before(self.interrupted, Some(deadline))?;
-            match authority.try_acquire() {
-                Ok(guard) => break guard,
-                Err(oms_lock::Error::Busy) => std::thread::sleep(
-                    crate::team::BOUNDED_LOCK_POLL
-                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                ),
-                Err(error) => return Err(delegate_lock_error(error)),
-            }
-        };
+        // Another Plan writer may hold ACTIVE briefly: poll within the lock
+        // timeout and start deadline, so contention delays a start and
+        // interruption stays prompt.
+        let guard =
+            loop {
+                Context::before(self.interrupted, Some(deadline))?;
+                match authority.try_acquire() {
+                    Ok(guard) => break guard,
+                    Err(oms_lock::Error::Busy) if std::time::Instant::now() < lock_deadline => {
+                        std::thread::sleep(crate::team::BOUNDED_LOCK_POLL.min(
+                            lock_deadline.saturating_duration_since(std::time::Instant::now()),
+                        ));
+                    }
+                    Err(error) => {
+                        Context::before(self.interrupted, Some(deadline))?;
+                        return Err(delegate_lock_error(error));
+                    }
+                }
+            };
 
         self.proof_deadline = Some(deadline);
         let groups = std::sync::Arc::new(crate::storage::GroupProofSnapshot::new());
@@ -4571,9 +4578,27 @@ mod tests {
                                 || Ok(expiry.clone()),
                             )
                     });
-                    drop(held);
                     assert_eq!(interrupted.err().map(|e| e.code), Some(130));
                     assert!(waited.elapsed() < Duration::from_secs(5));
+                    let expired = Plan::open(context.clone(), &host, &stop)
+                        .unwrap()
+                        .with_running_delegate_before_clock(
+                            &running,
+                            "codex",
+                            Instant::now() + Duration::from_millis(300),
+                            || Ok::<(), crate::Error>(()),
+                            || Ok(()),
+                            || Ok(expiry.clone()),
+                        )
+                        .err()
+                        .unwrap();
+                    assert_eq!(expired.code, 75);
+                    assert!(
+                        expired.message.contains("deadline expired"),
+                        "{}",
+                        expired.message
+                    );
+                    drop(held);
                     assert!(spawned.get());
                     assert_eq!(host.group_reads.get(), 2);
                     assert_eq!(checkouts.get(), 2);
