@@ -185,6 +185,7 @@ impl<'a> Git<'a> {
                 "--no-ext-diff",
                 "--no-textconv",
                 "--binary",
+                "--full-index",
                 "HEAD",
                 "--",
             ])?
