@@ -872,6 +872,14 @@ fn worktree_rewrite_roots(worktree: &Path, requested_repo: &Path, repo: &Path) -
     roots
 }
 
+/// A gate review artifact links the reviewer's temporary tree by absolute
+/// path. Those anchors become repo-relative and any other private line is
+/// withheld, so the claims can be handed to a worker past the outbound scan.
+fn review_claims(raw: &[u8]) -> Result<Vec<u8>> {
+    let tree = regex::bytes::Regex::new(r#"/[^\s`'"()\[\]<>]*?/\.oms/tmp/peer-[0-9a-f]+/tree/"#)
+        .map_err(|_| Error::new(2, "review tree pattern"))?;
+    Ok(safety::redact_outbound(&tree.replace_all(raw, &b"./"[..]))?.0)
+}
 fn rewrite_worktree_paths(bytes: &[u8], roots: &[PathBuf]) -> Vec<u8> {
     let mut prefixes: Vec<Vec<u8>> = Vec::new();
     let mut push_path = |path: &Path| {
@@ -1102,7 +1110,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             "history",
             "reviewer",
             "review claims",
-            &storage::file(&args.path("review-artifact", context.cwd))?,
+            &review_claims(&storage::file(&args.path("review-artifact", context.cwd))?)?,
         )?;
     }
     safety::outbound_prompt(prompt.as_bytes())?;
@@ -2632,6 +2640,18 @@ mod tests {
                 "help mentions unknown option --{name}"
             );
         }
+    }
+
+    #[test]
+    fn review_claims_relativize_tree_anchors_and_pass_the_outbound_scan() {
+        let home = ["/", "ho", "me/person"].concat();
+        let raw = format!(
+            "1. **Bug** [routing.rs]({home}/.cache/wt/wt-1/.oms/tmp/peer-4c72/tree/crates/x/src/routing.rs#L12)\nsee {home}/notes.txt\n"
+        );
+        let clean = String::from_utf8(review_claims(raw.as_bytes()).unwrap()).unwrap();
+        assert!(clean.contains("(./crates/x/src/routing.rs#L12)"), "{clean}");
+        assert!(clean.contains("[oms-redacted:home-path]"), "{clean}");
+        safety::outbound_prompt(clean.as_bytes()).unwrap();
     }
 
     #[test]
