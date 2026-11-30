@@ -2285,13 +2285,27 @@ mod tests {
     /// captured now and recomputed later must both carry full ids.
     #[test]
     fn binary_diffs_carry_full_object_ids() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Every workspace crate's sources: a diff that is compared or replayed
+        // must not change shape when git lengthens abbreviated object ids.
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut missing = Vec::new();
-        for entry in std::fs::read_dir(&src).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|ext| ext != "rs") {
-                continue;
+        let mut sources = Vec::new();
+        let mut dirs: Vec<_> = std::fs::read_dir(&crates)
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("src"))
+            .filter(|src| src.is_dir())
+            .collect();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    sources.push(path);
+                }
             }
+        }
+        for path in sources {
             let text = std::fs::read_to_string(&path).unwrap();
             let lines: Vec<_> = text.lines().collect();
             for (index, line) in lines.iter().enumerate() {
