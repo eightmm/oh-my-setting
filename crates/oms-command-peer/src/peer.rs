@@ -1182,6 +1182,7 @@ fn call_routed(
                 "--no-ext-diff",
                 "--no-textconv",
                 "--binary",
+                "--full-index",
                 "HEAD",
                 "--",
             ],
@@ -1360,6 +1361,7 @@ fn call_routed(
                         "--no-ext-diff",
                         "--no-textconv",
                         "--binary",
+                        "--full-index",
                         "HEAD",
                         "--",
                     ],
@@ -2279,6 +2281,38 @@ fn agree(seats: &[Seat]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Abbreviated blob ids lengthen as the object store grows, so a patch
+    /// captured now and recomputed later must both carry full ids.
+    #[test]
+    fn binary_diffs_carry_full_object_ids() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut missing = Vec::new();
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<_> = text.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                if !line.contains("\"--binary\"") || line.contains("\"apply\"") {
+                    continue;
+                }
+                let near = &lines[index.saturating_sub(3)..(index + 4).min(lines.len())];
+                if near.iter().any(|l| l.contains("\"apply\"")) {
+                    continue;
+                }
+                if !near.iter().any(|l| l.contains("\"--full-index\"")) {
+                    missing.push(format!("{}:{}", path.display(), index + 1));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "binary diff without --full-index: {missing:?}"
+        );
+    }
+
     #[test]
     fn gate_diff_budget_defaults_to_192_kib_and_the_override_wins() {
         assert_eq!(super::budget_from(None, true), 196608);
