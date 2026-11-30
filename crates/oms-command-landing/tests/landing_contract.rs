@@ -228,7 +228,17 @@ fn child_entry() {
             cancelled.store(true, Ordering::Release);
         });
     }
-    let (code, out, err) = if tool == "exact-ci-observation" {
+    let (code, out, err) = if tool == "retry-install" {
+        match oms_command_landing::delivery::retry_pending_install(
+            &cwd,
+            &cwd,
+            &flag,
+            &RetryServices,
+        ) {
+            Ok(()) => (0, vec![], vec![]),
+            Err(e) => (e.code, vec![], e.message.into_bytes()),
+        }
+    } else if tool == "exact-ci-observation" {
         let identity = V::parse(args[0].to_str().unwrap().as_bytes()).unwrap();
         match oms_command_landing::ci::observe_attempt(&cwd, &cwd, &identity, &flag)
             .and_then(|v| v.json(false).map_err(oms_command_landing::Error::from))
@@ -285,6 +295,21 @@ fn child_entry() {
 
 /// Local stand-ins for the parent CLI's authorities: the gate really runs.
 struct TestServices;
+struct RetryServices;
+impl Services for RetryServices {
+    fn plan(&self) -> Option<&dyn oms_command_plan::Services> {
+        Some(&TestPlanServices)
+    }
+    fn after_land(&self, _: &Path, row: &V, _: &AtomicBool) -> oms_command_landing::Result<V> {
+        RecordingServices(PathBuf::from(std::env::var_os("OMS_CT_RETRY_LOG").unwrap()))
+            .log(row.get("merge").get("commit").text().unwrap().to_owned());
+        let rc = std::env::var("OMS_CT_RETRY_RC")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        Ok(obj([("rc", rc.into())]))
+    }
+}
 struct TestPlanServices;
 struct NoGuard;
 impl PublicationGuard for NoGuard {}
@@ -4697,6 +4722,188 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
             );
         }
     }
+}
+
+struct RetryFixture {
+    iso: Isolated,
+    repo: PathBuf,
+    gh: PathBuf,
+    receipt: PathBuf,
+    sha: String,
+    log: PathBuf,
+}
+
+impl RetryFixture {
+    fn new(disabled: bool) -> Self {
+        let iso = Isolated::new();
+        let (repo, bare) = iso.with_github_remote("retry");
+        let head = iso.commit_as(
+            &repo,
+            "scripts/check.sh",
+            "exit 0\n",
+            &["fix: add gate", "Fixture gate."],
+        );
+        let (gh, _) = iso.fake_gh(&bare, "success");
+        fs::write(iso.home.path().join("gh.pr.squash"), "").unwrap();
+        fs::write(iso.home.path().join("gh.pr.moved"), "").unwrap();
+        let mut args = vec![
+            "--merge",
+            "--ci-wait",
+            "1",
+            "--gate",
+            "bash scripts/check.sh --parallel",
+            "--ignore-siblings",
+        ];
+        if disabled {
+            args.push("--no-update");
+        }
+        let result = iso.run_with_services(
+            "land",
+            &repo,
+            &args,
+            &[("OMS_GH_BIN", gh.to_str().unwrap())],
+        );
+        assert_eq!(result.0, 0, "{result:?}");
+        let state = iso.home.path().join(".local/state/oh-my-setting/land");
+        let directory = fs::read_dir(state).unwrap().next().unwrap().unwrap().path();
+        let receipt = fs::read_dir(directory)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name().unwrap().to_string_lossy().starts_with(&head)
+                    && p.extension().is_some_and(|e| e == "json")
+            })
+            .unwrap();
+        let row = V::parse(&fs::read(&receipt).unwrap()).unwrap();
+        let sha = row.get("merge").get("commit").text().unwrap().to_owned();
+        let log = iso.home.path().join("retry.log");
+        Self {
+            iso,
+            repo,
+            gh,
+            receipt,
+            sha,
+            log,
+        }
+    }
+    fn row(&self) -> V {
+        V::parse(&fs::read(&self.receipt).unwrap()).unwrap()
+    }
+    fn ci(&self, jobs: &[(&str, &str)]) {
+        fs::write(self.iso.home.path().join("gh.pr.pushci"), "").unwrap();
+        let jobs = jobs
+            .iter()
+            .map(|(name, conclusion)| {
+                format!(r#"{{"name":"{name}","status":"completed","conclusion":"{conclusion}"}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        fs::write(
+            self.iso.home.path().join("gh.pr.jobs98"),
+            format!(
+                r#"{{"status":"completed","conclusion":"success","headSha":"{}","jobs":[{jobs}]}}"#,
+                self.sha
+            ),
+        )
+        .unwrap();
+    }
+    fn full(&self) {
+        self.ci(&[
+            ("lint", "success"),
+            ("focused", "success"),
+            ("gate", "success"),
+            ("native (ubuntu-latest, copy)", "success"),
+        ]);
+    }
+    fn retry(&self, rc: &str) {
+        let result = self.iso.run_env(
+            "retry-install",
+            &self.repo,
+            &[],
+            &[
+                ("OMS_GH_BIN", self.gh.to_str().unwrap()),
+                ("OMS_CT_RETRY_LOG", self.log.to_str().unwrap()),
+                ("OMS_CT_RETRY_RC", rc),
+            ],
+        );
+        assert_eq!(result.0, 0, "{result:?}");
+    }
+    fn calls(&self) -> Vec<String> {
+        fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+#[test]
+fn retry_install_waits_for_full_ci_and_installs_once() {
+    let f = RetryFixture::new(false);
+    assert_eq!(
+        f.row().get("update").get("reason").text(),
+        Some("merge-commit-pending-ci")
+    );
+    let before = fs::read(&f.receipt).unwrap();
+    f.retry("0");
+    assert_eq!(fs::read(&f.receipt).unwrap(), before);
+    f.ci(&[
+        ("lint", "skipped"),
+        ("affected_plan", "success"),
+        ("gate", "success"),
+    ]);
+    f.retry("0");
+    assert_eq!(fs::read(&f.receipt).unwrap(), before);
+    assert!(f.calls().is_empty());
+    f.full();
+    f.retry("0");
+    assert_eq!(f.calls(), vec![f.sha.clone()]);
+    assert_eq!(f.row().get("update").get("rc"), &0usize.into());
+    f.retry("0");
+    assert_eq!(f.calls().len(), 1);
+}
+
+#[test]
+fn retry_install_defers_and_limits_failures() {
+    let f = RetryFixture::new(false);
+    f.full();
+    f.retry("76");
+    assert_eq!(f.row().get("update").get("rc").text(), Some("skipped"));
+    assert_eq!(f.row().get("update").get("attempts"), &V::Null);
+    for attempt in 1usize..=3 {
+        f.retry("1");
+        assert_eq!(f.row().get("update").get("attempts"), &attempt.into());
+    }
+    f.retry("1");
+    assert_eq!(f.calls().len(), 4);
+}
+
+#[test]
+fn retry_install_ignores_disabled_and_non_ancestor_receipts() {
+    let disabled = RetryFixture::new(true);
+    assert_eq!(
+        disabled.row().get("update").get("reason").text(),
+        Some("disabled")
+    );
+    disabled.full();
+    let before = fs::read(&disabled.receipt).unwrap();
+    disabled.retry("0");
+    assert_eq!(fs::read(&disabled.receipt).unwrap(), before);
+    assert!(disabled.calls().is_empty());
+
+    let f = RetryFixture::new(false);
+    f.full();
+    let parent = f
+        .iso
+        .git_out(&f.repo, &["rev-parse", &format!("{}^", f.sha)]);
+    f.iso.git(
+        &f.repo,
+        &["update-ref", "refs/remotes/origin/main", &parent],
+    );
+    let before = fs::read(&f.receipt).unwrap();
+    f.retry("0");
+    assert_eq!(fs::read(&f.receipt).unwrap(), before);
+    assert!(f.calls().is_empty());
 }
 
 #[test]
