@@ -873,12 +873,29 @@ fn worktree_rewrite_roots(worktree: &Path, requested_repo: &Path, repo: &Path) -
 }
 
 /// A gate review artifact links the reviewer's temporary tree by absolute
-/// path. Those anchors become repo-relative and any other private line is
-/// withheld, so the claims can be handed to a worker past the outbound scan.
-fn review_claims(raw: &[u8]) -> Result<Vec<u8>> {
-    let tree = regex::bytes::Regex::new(r#"/[^\s`'"()\[\]<>]*?/\.oms/tmp/peer-[0-9a-f]+/tree/"#)
-        .map_err(|_| Error::new(2, "review tree pattern"))?;
-    Ok(safety::redact_outbound(&tree.replace_all(raw, &b"./"[..]))?.0)
+/// path. Those anchors become repo-relative (exact `roots` first, so a root
+/// with spaces keeps its anchors) and any other private line is withheld, so
+/// the claims can be handed to a worker past the outbound scan.
+fn review_claims(raw: &[u8], roots: &[PathBuf]) -> Result<Vec<u8>> {
+    let tree = r"/\.oms/tmp/peer-[0-9a-f]+/tree/";
+    let mut prefixes = vec![r#"/[^\s`'"()\[\]<>]*?"#.to_owned()];
+    for root in roots {
+        for root in [
+            root.clone(),
+            root.canonicalize().unwrap_or_else(|_| root.clone()),
+        ] {
+            if let Some(root) = root.to_str().filter(|r| r.len() > 1) {
+                prefixes.insert(0, regex::escape(root.trim_end_matches('/')));
+            }
+        }
+    }
+    let mut text = raw.to_vec();
+    for prefix in prefixes {
+        let pattern = regex::bytes::Regex::new(&format!("{prefix}{tree}"))
+            .map_err(|_| Error::new(2, "review tree pattern"))?;
+        text = pattern.replace_all(&text, &b"./"[..]).into_owned();
+    }
+    Ok(safety::redact_outbound(&text)?.0)
 }
 fn rewrite_worktree_paths(bytes: &[u8], roots: &[PathBuf]) -> Vec<u8> {
     let mut prefixes: Vec<Vec<u8>> = Vec::new();
@@ -1106,11 +1123,25 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         prompt.push_layer("contract", &String::from_utf8_lossy(&bytes));
     }
     if args.has("review-artifact") {
+        let review = args.path("review-artifact", context.cwd);
+        // The reviewed tree sits under the repository holding .oms/artifacts/review.
+        let review_roots: Vec<PathBuf> = std::iter::once(repo.clone())
+            .chain(
+                review
+                    .ancestors()
+                    .nth(4)
+                    .filter(|_| {
+                        review.ancestors().nth(3).and_then(Path::file_name)
+                            == Some(OsStr::new(".oms"))
+                    })
+                    .map(Path::to_path_buf),
+            )
+            .collect();
         prompt.untrusted(
             "history",
             "reviewer",
             "review claims",
-            &review_claims(&storage::file(&args.path("review-artifact", context.cwd))?)?,
+            &review_claims(&storage::file(&review)?, &review_roots)?,
         )?;
     }
     safety::outbound_prompt(prompt.as_bytes())?;
@@ -2648,10 +2679,17 @@ mod tests {
         let raw = format!(
             "1. **Bug** [routing.rs]({home}/.cache/wt/wt-1/.oms/tmp/peer-4c72/tree/crates/x/src/routing.rs#L12)\nsee {home}/notes.txt\n"
         );
-        let clean = String::from_utf8(review_claims(raw.as_bytes()).unwrap()).unwrap();
+        let clean = String::from_utf8(review_claims(raw.as_bytes(), &[]).unwrap()).unwrap();
         assert!(clean.contains("(./crates/x/src/routing.rs#L12)"), "{clean}");
         assert!(clean.contains("[oms-redacted:home-path]"), "{clean}");
         safety::outbound_prompt(clean.as_bytes()).unwrap();
+        // A root with spaces keeps its anchor when the root is known.
+        let spaced = format!("{home}/my project");
+        let raw = format!("- [lib.rs]({spaced}/.oms/tmp/peer-4c72/tree/src/lib.rs#L3) leaks\n");
+        let clean =
+            String::from_utf8(review_claims(raw.as_bytes(), &[PathBuf::from(&spaced)]).unwrap())
+                .unwrap();
+        assert_eq!(clean, "- [lib.rs](./src/lib.rs#L3) leaks\n");
     }
 
     #[test]
