@@ -2227,7 +2227,14 @@ fn repo_state(context: &Context<'_>, cwd: &Path) -> Option<[u8; 32]> {
     let staged = crate::process::git(
         context,
         cwd,
-        &["diff", "--binary", "--no-ext-diff", "--cached"],
+        &[
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--cached",
+        ],
     )
     .ok()?;
     let status = crate::process::git(
