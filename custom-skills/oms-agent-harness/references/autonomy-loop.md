@@ -181,14 +181,21 @@ or treat its `done` receipt as coverage of another checkout.
 For demonstrably snapshot-pure acceptance, a project may explicitly put
 `- Acceptance reuse: same-run` in PROJECT.md's Verification section. This asserts
 all result-affecting inputs are tracked or manifest-bound bytes/modes, with external tools
-stable for the run; network, clock, hardware, other filesystem metadata and mutable ignored inputs do not
-qualify. Autopilot may reuse only the latest supervised pass immediately after
-the same goal-drive run, for at most ten minutes from acceptance start, matching command, plan, spec,
-manifest, repository state, runner and environment. Missing/stale/mismatched
-proof runs fresh; default contracts always run fresh. Peer-review's verifier
-and post-review acceptance remain fresh, as do release/publication gates.
-Raw tracked bytes are bound independently of Git's text normalization; trees
-over the 64 MiB reuse budget or containing submodules stay fresh.
+and effective configuration stable for the run; an environment digest does not
+prove that stability. Network, clock, hardware, other filesystem metadata and
+mutable ignored inputs do not qualify. Native autopilot may reuse only the latest
+supervised pass immediately after validating its exact successful goal-drive
+terminal, with the same run, cycle and owner and no pending canonical tasks.
+The bound command, plan, spec, manifest, repository state, executing controller
+and environment must still match, within ten minutes of the original acceptance
+start. Missing/stale/mismatched proof runs fresh; default contracts always run
+fresh. A separate `agent-plan accept --reuse-pass RUN` cannot recreate that live
+post-drive boundary. Peer-review's verifier and post-review acceptance remain
+fresh, as do retirement and release/publication gates.
+Raw tracked bytes and ordered repository-local Git configuration are bound
+independently of Git's text normalization. Trees over the 64 MiB reuse budget,
+or containing tracked symlinks or submodules, stay fresh; link bytes cannot bind
+external or ignored targets.
 Reuse prints its source receipt and never refreshes that receipt's timestamp.
 
 Serialize repository-local peer calls and a full `check.sh` gate: even read-only

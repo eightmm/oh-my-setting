@@ -102,6 +102,20 @@ tasks. Draining an existing review does not spend another worker attempt.
 See the [project acceptance matrix](../../docs/AUTONOMOUS-PROJECT-ENGINE.md) for
 fixture evidence and live-provider boundaries.
 
+An explicit PROJECT.md `Acceptance reuse: same-run` declaration enables only the
+immediate post-drive optimization. After validating the successful canonical
+terminal, `receipt` passes that exact value to `Plan::accept_after_drive` in the
+same process. Plan rechecks the latest acceptance and terminal, run/cycle/owner
+and unchanged inputs against its fresh clock, and requires no pending canonical
+tasks. The native host
+supplies the actual executing controller identity; a CLI run label or retained
+receipt alone cannot recreate the boundary. Review verifiers, post-review
+acceptance, retirement and publication stay fresh. Reuse preserves and prints
+the original source receipt, while unavailable context or stale proof falls back
+to normal supervised acceptance. The project declaration requires stable external
+tools/configuration as well as snapshot-pure inputs; environment hashing does
+not prove the stability of external state.
+
 ## Discussion before decomposition
 
 `plan-from-spec --collaboration auto` defaults to the existing

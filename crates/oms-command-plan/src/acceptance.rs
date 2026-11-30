@@ -2,9 +2,56 @@
 use crate::json::{self, Value, number, object, string};
 use crate::retirement::PreparedRetirement;
 use crate::services::SupervisedCommand;
-use crate::storage::{ACTIVE, MAX_JSON};
-use crate::{Plan, Request, Response, Result, error, require};
+use crate::storage::{ACTIVE, MAX_JSON, MAX_STREAM};
+use crate::{Action, Plan, Request, Response, Result, error, require};
 use std::ffi::OsString;
+
+const PROGRESS: &str = ".oms/plan/progress.jsonl";
+
+/// A same-process native call site supplies the completed drive, never a CLI
+/// flag, environment variable, or a completion bundle's claimed controller.
+struct PostDriveReuse<'a> {
+    terminal: &'a Value,
+}
+
+pub(crate) fn after_drive(plan: &Plan<'_>, terminal: &Value) -> Result<Response> {
+    plan.context.parent()?;
+    execute_inner(
+        plan,
+        &Request::new(Action::Accept),
+        None,
+        Some(&PostDriveReuse { terminal }),
+    )
+}
+
+fn progress_lock(plan: &Plan<'_>) -> Result<oms_lock::Guard> {
+    plan.checkpoint()?;
+    oms_lock::Lock::for_file(
+        &plan.context.state_repo.join(PROGRESS),
+        plan.context.lock_settings.clone(),
+    )
+    .and_then(|lock| {
+        lock.acquire_with_cancel(|| plan.interrupted.load(std::sync::atomic::Ordering::Acquire))
+    })
+    .map_err(|e| crate::Error {
+        code: e.exit_code(),
+        message: e.to_string(),
+    })
+}
+
+fn fresh_at(row: &Value, now: i128) -> bool {
+    crate::engine::parse_ts(row.text("ts")).is_some_and(|then| (0..=600).contains(&(now - then)))
+}
+
+fn now() -> Result<chrono::DateTime<chrono::Utc>> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| error("invalid acceptance clock"))?
+        .as_secs()
+        .try_into()
+        .map_err(|_| error("invalid acceptance clock"))?;
+    chrono::DateTime::from_timestamp(seconds, 0).ok_or_else(|| error("invalid acceptance clock"))
+}
 
 fn manifest(plan: &Plan<'_>, state: &Value) -> Result<String> {
     let contract = state.get("project_contract");
@@ -48,19 +95,59 @@ fn manifest(plan: &Plan<'_>, state: &Value) -> Result<String> {
 #[allow(clippy::too_many_arguments)]
 fn reuse(
     plan: &Plan<'_>,
-    req: &Request,
-    rows: &[Value],
+    proof: &PostDriveReuse<'_>,
     context: &str,
     plan_sha: &str,
     repo_sha: &str,
     manifest: &str,
     command: &str,
 ) -> Result<Option<Response>> {
-    let run = req.text("reuse-pass")?;
-    if run.is_empty() || context.is_empty() || !crate::engine::valid_id(run) || run.len() > 64 {
+    let terminal = proof.terminal;
+    let run = terminal.text("run_id");
+    if context.is_empty()
+        || !json::hex(context, 64)
+        || run.is_empty()
+        || !crate::engine::valid_id(run)
+        || run.len() > 64
+        || !terminal.get("schema").is_int(1)
+        || terminal.text("kind") != "terminal"
+        || terminal.text("status") != "done"
+        || terminal.text("reason") != "acceptance-pass"
+        || terminal.get("worktree_clean") != &Value::Bool(true)
+        || !json::hex(terminal.text("receipt"), 64)
+        || plan.context.owner_id.is_empty()
+        || terminal.text("owner_id") != plan.context.owner_id
+        || (!plan.context.run_id.is_empty() && plan.context.run_id != run)
+        || !terminal.get("cycle").int().is_ok_and(|n| n > 0)
+    {
         return Ok(None);
     }
-    let Some(row) = rows.iter().rev().find(|r| r.text("kind") == "acceptance") else {
+    let _writer = progress_lock(plan)?;
+    let Some(progress) = plan.store.snapshot(PROGRESS, MAX_STREAM, true)? else {
+        return Ok(None);
+    };
+    let rows = crate::storage::rows(&progress.raw)?;
+    let terminal_positions = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.text("kind") == "terminal" && row == &terminal)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if terminal_positions.len() != 1 {
+        return Ok(None);
+    }
+    let terminal_index = terminal_positions[0];
+    if rows[terminal_index + 1..]
+        .iter()
+        .any(|row| matches!(row.text("kind"), "acceptance" | "terminal"))
+    {
+        return Ok(None);
+    }
+    let Some(row) = rows[..terminal_index]
+        .iter()
+        .rev()
+        .find(|row| row.text("kind") == "acceptance")
+    else {
         return Ok(None);
     };
     let expected = object([
@@ -71,6 +158,7 @@ fn reuse(
         ("timed_out", Value::Bool(false)),
         ("output_limited", Value::Bool(false)),
         ("run_id", string(run)),
+        ("cycle", terminal.get("cycle").clone()),
         ("reuse_context_sha256", string(context)),
         ("plan_sha256", string(plan_sha)),
         ("repo_snapshot_sha256", string(repo_sha)),
@@ -82,15 +170,16 @@ fn reuse(
             return Ok(None);
         }
     }
-    let now = crate::engine::parse_ts(&plan.context.ts)
-        .ok_or_else(|| error("invalid acceptance time"))?;
-    let Some(then) = crate::engine::parse_ts(row.text("ts")) else {
-        return Ok(None);
-    };
-    if !(0..=600).contains(&(now - then)) {
+    if !fresh_at(row, i128::from(now()?.timestamp())) {
         return Ok(None);
     }
-    if plan.git().acceptance_snapshot()? != repo_sha
+    let git = plan.git();
+    if git.text(&["rev-parse", "HEAD"])? != terminal.text("base_sha")
+        || git.text(&["rev-parse", "HEAD^{tree}"])? != terminal.text("tree")
+        || !git
+            .text(&["status", "--porcelain", "--untracked-files=normal"])?
+            .is_empty()
+        || git.acceptance_snapshot()? != repo_sha
         || json::sha(plan.store.read(ACTIVE, MAX_JSON)?) != plan_sha
         || self::manifest(plan, &json::parse(&plan.store.read(ACTIVE, MAX_JSON)?)?)? != manifest
         || plan
@@ -98,6 +187,17 @@ fn reuse(
             .acceptance_reuse_context(&plan.context.execution_repo)?
             .as_deref()
             != Some(context)
+    {
+        return Ok(None);
+    }
+    plan.checkpoint()?;
+    let Some(current) = plan.store.snapshot(PROGRESS, MAX_STREAM, false)? else {
+        return Ok(None);
+    };
+    if current.raw != progress.raw
+        || current.generation != progress.generation
+        || json::sha(plan.store.read(ACTIVE, MAX_JSON)?) != plan_sha
+        || !fresh_at(row, i128::from(now()?.timestamp()))
     {
         return Ok(None);
     }
@@ -110,6 +210,15 @@ pub fn execute(
     plan: &Plan<'_>,
     req: &Request,
     retirement: Option<&PreparedRetirement>,
+) -> Result<Response> {
+    execute_inner(plan, req, retirement, None)
+}
+
+fn execute_inner(
+    plan: &Plan<'_>,
+    _req: &Request,
+    retirement: Option<&PreparedRetirement>,
+    reuse_proof: Option<&PostDriveReuse<'_>>,
 ) -> Result<Response> {
     require(
         plan.context.canonical(),
@@ -130,7 +239,8 @@ pub fn execute(
         !command.is_empty(),
         "plan has no acceptance command; set one with agent-plan init --goal ... --accept CMD",
     )?;
-    let rows = plan.store.rows(".oms/plan/progress.jsonl", true)?;
+    // Corrupt authority state must not become an optional cache miss.
+    plan.store.rows(PROGRESS, true)?;
     let git = plan.git();
     git.guard()?;
     let manifest_before = manifest(plan, &state.plan)?;
@@ -143,7 +253,7 @@ pub fn execute(
     if let Some(retire) = retirement {
         crate::retirement::accept_context(plan, retire)?;
     }
-    let reuse_context = if !plan.context.run_id.is_empty() || req.has("reuse-pass") {
+    let reuse_context = if !plan.context.run_id.is_empty() || reuse_proof.is_some() {
         plan.services
             .acceptance_reuse_context(&plan.context.execution_repo)?
             .unwrap_or_default()
@@ -151,11 +261,16 @@ pub fn execute(
         String::new()
     };
     if retirement.is_none()
-        && req.has("reuse-pass")
+        && state
+            .plan
+            .get("tasks")
+            .object()?
+            .iter()
+            .all(|(_, task)| matches!(task.text("state"), "done" | "cancelled"))
+        && let Some(proof) = reuse_proof
         && let Some(response) = reuse(
             plan,
-            req,
-            &rows,
+            proof,
             &reuse_context,
             &plan_before,
             &repo_before,
@@ -169,6 +284,7 @@ pub fn execute(
         &std::env::var("OMS_PLAN_ACCEPT_TIMEOUT").unwrap_or_else(|_| "10m".into()),
         false,
     )?;
+    let started = now()?.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let execution = plan.services.supervise(&SupervisedCommand {
         argv: vec![
             OsString::from("bash"),
@@ -260,7 +376,7 @@ pub fn execute(
     let mut row = object([
         ("schema", number(1)),
         ("kind", string("acceptance")),
-        ("ts", string(&plan.context.ts)),
+        ("ts", string(started)),
         ("base_sha", string(&base)),
         ("status", string(verdict)),
         ("exit", number(execution.exit)),
@@ -289,7 +405,10 @@ pub fn execute(
         row.set("plan_generation", p.snapshot.get("plan_generation").clone())?;
         row.set("git_clean", Value::Bool(true))?;
     }
-    plan.store.append(".oms/plan/progress.jsonl", &row)?;
+    {
+        let _writer = progress_lock(plan)?;
+        plan.store.append(PROGRESS, &row)?;
+    }
     let mut log = None;
     let mut stderr = Vec::new();
     if verdict != "pass" {
@@ -363,4 +482,20 @@ fn prune_logs(plan: &Plan<'_>) -> Result<()> {
         plan.store.remove(path, &raw, None)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuse_age_is_bounded_from_original_start_without_refresh() {
+        let row = object([("ts", string("2026-01-01T00:00:00Z"))]);
+        let start = crate::engine::parse_ts(row.text("ts")).unwrap();
+        assert!(fresh_at(&row, start));
+        assert!(fresh_at(&row, start + 600));
+        assert!(!fresh_at(&row, start + 601));
+        assert!(!fresh_at(&row, start - 1));
+        assert!(!fresh_at(&object([("ts", string("invalid"))]), start));
+    }
 }

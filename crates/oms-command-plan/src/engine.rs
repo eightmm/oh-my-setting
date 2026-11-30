@@ -1172,6 +1172,14 @@ impl<'a> Plan<'a> {
         self.execute_inner(req, None, None)
     }
 
+    /// Only the native autopilot caller may offer its just-validated goal-drive
+    /// terminal. Public flags and environment run IDs cannot enter this path.
+    /// Plan independently checks the canonical terminal and latest acceptance;
+    /// an unavailable or stale reuse opportunity still runs acceptance fresh.
+    pub fn accept_after_drive(&self, terminal: &Value) -> Result<Response> {
+        crate::acceptance::after_drive(self, terminal)
+    }
+
     fn capture_delegate_result(
         &self,
         req: &Request,
