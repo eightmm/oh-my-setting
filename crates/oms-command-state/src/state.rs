@@ -361,6 +361,17 @@ fn collect_snapshot(
                 "active_latest",
                 Value::Array(active_latest.into_iter().take(8).cloned().collect()),
             ),
+            // Main authority needs every live Main, not the bounded display window.
+            (
+                "active_mains",
+                Value::Array(
+                    event_rows
+                        .iter()
+                        .filter(|r| !r.get("terminal").truth() && r.text("tool") == "panel-main")
+                        .cloned()
+                        .collect(),
+                ),
+            ),
         ]),
     )?;
     let approvals = decoded(oms_command_operations::run(

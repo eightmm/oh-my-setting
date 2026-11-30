@@ -2031,7 +2031,12 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
     } else {
         None
     };
-    let window = active.array().unwrap_or(&[]);
+    // The full live-Main census is authoritative; the display window only
+    // counts when it holds every active attempt.
+    let census = (attempts.get("available").truth())
+        .then(|| attempts.get("active_mains").array().ok())
+        .flatten();
+    let window = census.or(active.array().ok()).unwrap_or(&[]);
     let mut candidates = window.iter().filter(|r| {
         r.text("tool") == "panel-main"
             && (!bound_room
@@ -2040,8 +2045,8 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
     });
     let first = candidates.next();
     let complete =
-        current_room.is_some() || attempts.get("active").int().ok() == Some(window.len() as i128);
-    // A partial repository-wide window cannot establish uniqueness.
+        census.is_some() || attempts.get("active").int().ok() == Some(window.len() as i128);
+    // A partial window cannot establish uniqueness, even within a bound Room.
     let main = first.filter(|row| {
         attempt_room(row) != AttemptRoom::Invalid && candidates.next().is_none() && complete
     });
@@ -3544,6 +3549,36 @@ mod panel_snapshot_tests {
         assert_eq!(
             partial.get("dashboard").get("mainUnresolved"),
             &Value::Bool(true)
+        );
+        // A Room binding does not make the truncated window authoritative.
+        let mut bound = report.clone();
+        let mut window = attempts.clone();
+        window.set("active", number(9)).unwrap();
+        bound.set("attempts", window.clone()).unwrap();
+        bound
+            .set(
+                "attention",
+                json::parse(br#"{"room_mail":{"bound":true,"healthy":true,"room_id":"room-a"}}"#)
+                    .unwrap(),
+            )
+            .unwrap();
+        let hidden = panel_snapshot(&bound, &Value::Null);
+        assert_eq!(hidden.get("dashboard").get("main"), &Value::Null);
+        assert_eq!(
+            hidden.get("dashboard").get("mainUnresolved"),
+            &Value::Bool(true)
+        );
+        // The full live-Main census resolves a Main the display window dropped.
+        window.set("active_recent", Value::Array(vec![])).unwrap();
+        window
+            .set("active_mains", Value::Array(vec![first.clone()]))
+            .unwrap();
+        bound.set("attempts", window).unwrap();
+        let census = panel_snapshot(&bound, &Value::Null);
+        assert_eq!(census.get("dashboard").get("main").text("id"), "main-1");
+        assert_eq!(
+            census.get("dashboard").get("mainUnresolved"),
+            &Value::Bool(false)
         );
         let mut second = first.clone();
         second.set("attempt_id", string("other-main")).unwrap();
