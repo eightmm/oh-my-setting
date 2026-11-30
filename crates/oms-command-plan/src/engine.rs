@@ -846,7 +846,7 @@ impl<'a> Plan<'a> {
         now: impl Fn() -> Result<String>,
     ) -> Result<std::result::Result<T, E>> {
         let (plan, guard, groups) =
-            self.delegate_writer_before(deadline, oms_lock::Lock::try_acquire)?;
+            self.delegate_writer_before(deadline, |lock| lock.acquire(None))?;
         loop {
             plan.recheck_delegate_groups(&groups, deadline)?;
             let checked = plan.load().and_then(|mut snapshot| {
@@ -4493,6 +4493,18 @@ mod tests {
             };
             let checkouts = Cell::new(0);
             let spawned = Cell::new(false);
+            // A sibling writer holding the Plan briefly delays, never fails, the start.
+            let sibling = (mode == "qualified").then(|| {
+                let held =
+                    oms_lock::Lock::for_file(&repo.0.join(ACTIVE), context.lock_settings.clone())
+                        .unwrap()
+                        .try_acquire()
+                        .unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    drop(held);
+                })
+            });
             let result = Plan::open(context.clone(), &host, &stop)
                 .unwrap()
                 .with_running_delegate_before_clock(
@@ -4519,6 +4531,9 @@ mod tests {
                         Ok(expiry.clone())
                     },
                 );
+            if let Some(sibling) = sibling {
+                sibling.join().unwrap();
+            }
             match mode {
                 "qualified" => {
                     result.unwrap().unwrap();
