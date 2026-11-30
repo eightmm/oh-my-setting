@@ -148,10 +148,23 @@ pub fn reuse_context(
     controller: &str,
     interrupted: &AtomicBool,
 ) -> Result<Option<String>> {
-    if !value::digest(controller) {
-        return Ok(None);
-    }
-    let store = oms_command_plan::storage::Store::open(repo)?;
+    reuse_context_with_groups(repo, controller, interrupted, None)
+}
+
+/// The host checks the opt-in before hashing its executing image. Account
+/// evidence is the same native resolver used when opening the Plan/source.
+pub fn reuse_enabled(
+    repo: &Path,
+    groups: Option<oms_command_plan::services::GroupResolver>,
+) -> Result<bool> {
+    Ok(reuse_spec(repo, groups)?.is_some())
+}
+
+fn reuse_spec(
+    repo: &Path,
+    groups: Option<oms_command_plan::services::GroupResolver>,
+) -> Result<Option<Vec<u8>>> {
+    let store = oms_command_plan::storage::Store::open(repo)?.with_group_resolver(groups);
     let spec = match store.read("PROJECT.md", 1024 * 1024) {
         Ok(raw) => raw,
         Err(_) => return Ok(None),
@@ -163,15 +176,28 @@ pub fn reuse_context(
         .into_iter()
         .filter_map(|line| line.strip_prefix("- Acceptance reuse: "))
         .collect::<Vec<_>>();
-    if declarations != ["same-run"] {
+    Ok((declarations == ["same-run"]).then_some(spec))
+}
+
+pub fn reuse_context_with_groups(
+    repo: &Path,
+    controller: &str,
+    interrupted: &AtomicBool,
+    groups: Option<oms_command_plan::services::GroupResolver>,
+) -> Result<Option<String>> {
+    crate::checkpoint(interrupted)?;
+    if !value::digest(controller) {
         return Ok(None);
     }
+    let Some(spec) = reuse_spec(repo, groups)? else {
+        return Ok(None);
+    };
     let git = oms_command_plan::repository::Git {
         group_snapshot: None,
         deadline: None,
         repo,
         interrupted,
-        group_resolver: None,
+        group_resolver: groups,
     };
     let raw = git.run(&["ls-files", "-z"])?;
     let names = raw
@@ -184,6 +210,7 @@ pub fn reuse_context(
         .map_err(|_| Error::new(2, "cannot open tracked source root"))?;
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     for name in names {
+        crate::checkpoint(interrupted)?;
         let path = Path::new(std::ffi::OsStr::from_bytes(name));
         let info = match std::fs::symlink_metadata(repo.join(path)) {
             Ok(info) => info,
@@ -194,12 +221,9 @@ pub fn reuse_context(
                 Ok(raw) => raw,
                 Err(_) => return Ok(None),
             }
-        } else if info.file_type().is_symlink() {
-            match std::fs::read_link(repo.join(path)) {
-                Ok(p) => p.as_os_str().as_bytes().to_vec(),
-                Err(_) => return Ok(None),
-            }
         } else {
+            // A link's own bytes do not bind an ignored/external target; a
+            // submodule directory likewise is not this tree's tracked bytes.
             return Ok(None);
         };
         if body.len() > budget {
@@ -248,10 +272,18 @@ pub fn reuse_context(
         }
         config.push((key, val));
     }
+    // This fixed query includes local/worktree config and include files while
+    // preserving effective order. Global/system config and external tool installs
+    // remain covered by the project's explicit stability declaration.
+    let local_config = git.run(&["config", "--null", "--list", "--includes"])?;
+    crate::checkpoint(interrupted)?;
     Ok(Some(value::hash(value::canonical(
-        &json!({"spec": value::hash(spec), "files": entries, "environment": environment, "git_config": config, "runner": controller, "repo": repo}),
+        &json!({"spec": value::hash(spec), "files": entries, "environment": environment, "git_config": config, "local_config":value::hash(local_config), "runner": controller, "repo": repo}),
     )?)))
 }
+/// Compatibility-only receipt comparison. This does not grant permission to
+/// skip acceptance; only Plan's native post-drive entry point does that.
+#[deprecated(note = "advisory only; use Plan::accept_after_drive for native acceptance reuse")]
 pub fn reusable(rows: &[Value], expected: &Value, now_seconds: i64) -> Result<Option<String>> {
     if expected["schema"].as_u64() != Some(1)
         || !value::id(value::text(expected, "run_id"), 64)

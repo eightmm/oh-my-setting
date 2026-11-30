@@ -2936,9 +2936,19 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
     let final_head = ctx.git(&["rev-parse", "HEAD"])?;
     let final_tree = ctx.git(&["rev-parse", "HEAD^{tree}"])?;
     let final_plan = ctx.store.read(ACTIVE, 8 * MAX_FILE)?;
-    let acceptance = ctx.action(&Request::new(Action::Accept))?;
-    if acceptance.code != 0 {
-        output.append(acceptance);
+    let acceptance = {
+        crate::checkpoint(ctx.interrupted)?;
+        let _gate = ctx.gates.map(crate::storage::Gates::plan);
+        let accepted = ctx.plan()?.accept_after_drive(&value::plan(&terminal)?)?;
+        Output {
+            code: accepted.code,
+            stdout: accepted.stdout,
+            stderr: accepted.stderr,
+        }
+    };
+    let acceptance_failed = acceptance.code != 0;
+    output.append(acceptance);
+    if acceptance_failed {
         return park(ctx, &mut row, &raw, "final-acceptance-failed", output);
     }
     row["stage"] = "reviewing".into();
