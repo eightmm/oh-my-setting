@@ -45,11 +45,12 @@ function render(data, options = {}) {
   const ids = new Map();
   let document;
   let currentWidth = options.width || 736;
-  let resizeCallback = null;
+  const observers = [];
   class Element {
     constructor(tag = 'div') {
       this.tagName = tag.toUpperCase(); this.children = []; this.attributes = {}; this.events = {};
       this.value = ''; this._text = ''; this.hidden = false; this.disabled = false;
+      this.style = {setProperty(name, value) { this[name] = value; }, removeProperty(name) { delete this[name]; }};
       const classes = new Set();
       this.classList = {
         toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); },
@@ -77,6 +78,7 @@ function render(data, options = {}) {
       return false;
     }
     matches(selector) {
+      if (selector.includes(',')) return selector.split(',').some(part => this.matches(part.trim()));
       const attr = selector.match(/^\[([\w-]+)\]$/);
       if (attr) return Object.prototype.hasOwnProperty.call(this.attributes, attr[1]);
       if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
@@ -92,12 +94,15 @@ function render(data, options = {}) {
             : /-(zoom-in|zoom-out|reset|clear|copy|ask)$/.test(selector) ? 'button'
             : 'div';
           const el = new Element(tag);
+          el.id = selector.slice(1);
           el.parent = root;
           ids.set(selector, el);
         }
         return ids.get(selector);
       }
       if (selector === '.oms-graph-stage') return stage;
+      const byId = selector.match(/^\[id="([^"]+)"\]$/);
+      if (byId) return ids.get('#' + byId[1]) || null;
       for (const child of this.children) {
         if (child.matches && child.matches(selector)) return child;
         const found = child.querySelector ? child.querySelector(selector) : null;
@@ -114,9 +119,11 @@ function render(data, options = {}) {
         }
       };
       walk(this);
+      if (this === root) for (const item of ids.values()) if (item.matches(selector) && !out.includes(item)) out.push(item);
       return out;
     }
     addEventListener(name, handler) { (this.events[name] ||= []).push(handler); }
+    removeEventListener(name, handler) { this.events[name] = (this.events[name] || []).filter(fn => fn !== handler); }
     fire(name, event = {}) {
       let prevented = false;
       const payload = {target: this, preventDefault() { prevented = true; }, get defaultPrevented() { return prevented; }, ...event};
@@ -135,9 +142,12 @@ function render(data, options = {}) {
     closest(selector) { return this.matches(selector) ? this : this.parent?.closest(selector); }
   }
   const root = new Element('section');
-  const stage = new Element('div');
+  let stage, svg;
+  function resetMarkup() {
+  ids.clear(); root.children = [];
+  stage = new Element('div');
   stage.parent = root;
-  const svg = root.querySelector('#@@ROOT@@-svg');
+  svg = root.querySelector('#@@ROOT@@-svg');
   svg.append(new Element('title'));
   const legend = root.querySelector('#@@ROOT@@-legend');
   for (const match of legendBlock(template).matchAll(/<span\b([^>]*)>([\s\S]*?)<\/span>/g)) {
@@ -162,41 +172,57 @@ function render(data, options = {}) {
   }
   root.append(legend, stage);
   root.querySelector('#@@ROOT@@-data').textContent = JSON.stringify(data);
+  }
+  resetMarkup();
+  Object.defineProperty(root, 'innerHTML', {get: () => 'local graph template', set: () => resetMarkup()});
   document = new Element('document');
   document.activeElement = null;
-  document.getElementById = () => root;
+  document.getElementById = id => id === '@@ROOT@@' ? root : ids.get('#' + id) || null;
   document.createElementNS = (_namespace, tag) => new Element(tag);
   document.createElement = tag => new Element(tag);
   document.createTextNode = text => ({textContent: text});
-  const frames = [];
+  const frames = new Map(); let frameId = 0;
+  const queueFrame = callback => { frames.set(++frameId, callback); return frameId; };
   const timers = new Map(); let timerId = 0;
   let rafCalls = 0;
+  const messages = [], hostEvents = new Map();
+  const parent = {postMessage: (message, origin) => messages.push({...JSON.parse(JSON.stringify(message)), origin})};
   const context = {document, window: {innerWidth: options.innerWidth, innerHeight: options.innerHeight, matchMedia: () => ({matches: !options.motion}), openai: options.openai}, navigator: {languages: options.languages || ['en-US']},
+    CSS: {supports: () => true},
     localStorage: options.stored ? {getItem: key => key === 'oms.panel.language' ? options.stored : null} : undefined,
     Option: function(text, value) { const option = new Element('option'); option.textContent = text; option.value = value; return option; },
     ResizeObserver: class {
-      constructor(callback) { this.callback = callback; resizeCallback = callback; }
-      observe() { if (!options.noObserverFire) frames.push(() => this.callback([{contentRect: {width: currentWidth}}])); }
+      constructor(callback) { this.callback = callback; this.disconnected = false; observers.push(this); }
+      observe(target) { this.target = target; if (!options.noObserverFire) queueFrame(() => { if (!this.disconnected) this.callback([{contentRect: {width: currentWidth}}]); }); }
+      disconnect() { this.disconnected = true; }
     },
-    requestAnimationFrame: callback => { rafCalls += 1; return options.noRaf ? rafCalls : frames.push(callback); },
+    requestAnimationFrame: callback => { rafCalls += 1; return options.noRaf ? ++frameId : queueFrame(callback); },
+    cancelAnimationFrame: id => frames.delete(id),
     setTimeout: callback => { timers.set(++timerId, callback); return timerId; },
     clearTimeout: id => { timers.delete(id); }};
+  if (options.hosted) {
+    context.window.parent = parent;
+    context.window.addEventListener = (name, handler) => hostEvents.set(name, handler);
+  }
   let clock = 0;
-  const drain = () => { let guard = 0; while (frames.length && guard++ < 5000) { clock += 16.7; frames.shift()(clock); } };
+  const drain = () => { let guard = 0; while (frames.size && guard++ < 5000) { clock += 16.7; const [id, fn] = frames.entries().next().value; frames.delete(id); fn(clock); } };
   if (options.initWidth) stage.getBoundingClientRect = () => ({width: options.initWidth, height: 0});
   context.console = console; vm.runInNewContext(script(template), context);
   const rafBeforeFirstFrames = rafCalls;
   drain();
-  const viewport = svg.children.find(child => child.tagName === 'G');
-  const nodes = viewport?.children.filter(child => child.tagName === 'G').flatMap(group => group.children).filter(child => child.tagName === 'G') || [];
+  const viewport = () => svg.children.find(child => child.tagName === 'G');
+  const nodes = () => viewport()?.children.filter(child => child.tagName === 'G').flatMap(group => group.children).filter(child => child.tagName === 'G') || [];
   const resize = nextWidth => {
     currentWidth = nextWidth;
-    if (resizeCallback) resizeCallback([{contentRect: {width: nextWidth}}]);
+    for (const observer of observers) if (!observer.disconnected) observer.callback([{contentRect: {width: nextWidth}}]);
     drain();
   };
-  return {root, svg, stage, get: suffix => root.querySelector(`#@@ROOT@@-${suffix}`), nodes, viewport, document, resize, drain,
+  return {root, get svg() { return svg; }, get stage() { return stage; }, get: suffix => root.querySelector(`#@@ROOT@@-${suffix}`),
+    get nodes() { return nodes(); }, get viewport() { return viewport(); }, document, resize, drain, messages, observers,
+    deliver: (message, extra = {}) => hostEvents.get('message')({source: parent, origin: 'https://host.example', data: {jsonrpc: '2.0', ...message}, ...extra}),
+    pendingTimers: () => timers.size,
     flushTimers: () => { for (let n = 0; n < 50 && timers.size; n += 1) { const [id, fn] = timers.entries().next().value; timers.delete(id); fn(); } },
-    rafCalls: () => rafCalls, pendingFrames: () => frames.length, rafBeforeFirstFrames};
+    rafCalls: () => rafCalls, pendingFrames: () => frames.size, rafBeforeFirstFrames};
 }
 
 function camera(view) {
@@ -992,4 +1018,105 @@ const labelOf = el => el.querySelector('.oms-graph-label');
   }
 }
 
-console.log('offline renderer: layouts (320/768/1024), non-color kind/status, keyboard/focus, selection persistence, empty/partial/truncated states and template parity passed');
+async function bridgeCases() {
+  const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+  const empty = {nodes: [], edges: [], display: {resource_template: true}};
+  const standardFallbacks = [];
+  const view = render(empty, {hosted: true, openai: {sendFollowUpMessage: message => { standardFallbacks.push(message); return Promise.resolve(); }}});
+  const init = view.messages[0];
+  assert.equal(init.method, 'ui/initialize');
+  assert.equal(init.params.protocolVersion, '2026-01-26');
+  assert.deepEqual(init.params.appCapabilities.availableDisplayModes, ['inline', 'fullscreen']);
+  assert.equal(view.nodes.length, 0);
+  for (const fields of [{}, {result: {}, error: {code: -32000, message: 'ambiguous'}}, {error: null}, {error: {message: 'no code'}}]) {
+    view.deliver({id: init.id, ...fields}); await flush();
+    assert.equal(view.messages.length, 1, 'malformed replies cannot finish initialization');
+    assert.equal(view.pendingTimers(), 1);
+  }
+  const initialized = {protocolVersion: '2026-01-26', hostCapabilities: {message: {text: {}}}, hostContext: {locale: 'ko', theme: 'dark'}};
+  view.deliver({id: init.id, result: initialized}, {source: {}}); await flush();
+  view.deliver({method: 'ui/notifications/tool-result', params: {structuredContent: {graph: model('project', 3)}}});
+  assert.equal(view.nodes.length, 0, 'tool results are not accepted before initialization');
+  view.deliver({id: init.id, result: initialized}); await flush(); view.drain();
+  assert.equal(view.messages[1].method, 'ui/notifications/initialized');
+  assert.equal(view.root.style.colorScheme, 'dark');
+  assert.equal(view.messages.filter(m => m.method === 'ui/notifications/size-changed').length, 1);
+  view.deliver({method: 'ui/notifications/tool-result', params: {structuredContent: {graph: model('project', 3)}}}, {origin: 'https://other.example'});
+  assert.equal(view.nodes.length, 0, 'a different origin cannot replace the graph');
+  view.deliver({method: 'ui/notifications/tool-result', params: {structuredContent: {graph: model('project', 3)}}}); view.drain();
+  assert.equal(view.nodes.length, 3, 'standard tool results populate the static resource');
+  assert.equal(view.get('search-label').textContent, '노드 검색');
+  assert.equal(view.get('ask').hidden, false);
+  assert.equal(view.messages.some(m => m.method === 'tools/call' || m.method === 'ui/message'), false, 'rendering requests no action');
+  view.get('draft').value = 'Review this selected node'; view.get('draft').fire('input');
+  view.get('ask').fire('click');
+  const sent = view.messages.at(-1);
+  assert.equal(sent.method, 'ui/message');
+  assert.deepEqual(sent.params, {role: 'user', content: [{type: 'text', text: 'Review this selected node'}]});
+  view.deliver({id: sent.id, result: {}}); await flush();
+  assert.equal(view.get('action-status').textContent, '보냈습니다.');
+  for (const result of [{isError: true}, null, {isError: 'true'}]) {
+    view.get('ask').fire('click');
+    view.deliver({id: view.messages.at(-1).id, result}); await flush();
+    assert.equal(view.get('action-status').textContent, '보내지 못했습니다. 초안을 복사하세요.', 'rejected or malformed delivery results cannot report sent');
+    assert.equal(view.get('ask').disabled, false);
+    assert.equal(view.get('draft').value, 'Review this selected node');
+  }
+  assert.equal(standardFallbacks.length, 0, 'a rejected standard send never retries through legacy chat');
+  view.get('ask').fire('click'); const lateSend = view.messages.at(-1);
+  const oldAsk = view.get('ask'), previousObservers = [...view.observers];
+  view.get('search').focus();
+  view.deliver({method: 'ui/notifications/tool-result', params: {structuredContent: {graph: model('project', 2)}}}); view.drain();
+  assert.equal(view.nodes.length, 2, 'a replacement result clears previous SVG nodes and controls');
+  assert.equal(view.document.activeElement, view.get('search'), 'replacement keeps focus on the corresponding control');
+  assert.equal(oldAsk.events.click.length, 0, 'the old graph no longer owns click handlers');
+  assert.ok(previousObservers.filter(o => o.target !== view.root).every(o => o.disconnected));
+  view.deliver({id: lateSend.id, result: {}}); await flush();
+  assert.equal(view.get('action-status').textContent, '', 'late send completion cannot mark the replacement graph sent');
+  view.deliver({method: 'ui/notifications/host-context-changed', params: {styles: {variables: {'--color-text-primary': '#123456'}}}});
+  assert.equal(view.root.style['--foreground'], '#123456');
+  view.deliver({method: 'ui/notifications/host-context-changed', params: {styles: {variables: {'--color-text-primary': 'url(unsafe)'}}}});
+  assert.equal(view.root.style['--foreground'], undefined, 'host style values cannot inject CSS');
+  assert.equal(view.root.style.colorScheme, 'dark', 'partial host context keeps the prior theme');
+  view.deliver({id: 'ping', method: 'ping', params: {}});
+  assert.deepEqual(view.messages.at(-1).result, {});
+  view.deliver({id: 'unsupported', method: 'not-supported', params: {}});
+  assert.equal(view.messages.at(-1).error.code, -32601);
+  view.deliver({id: 'close', method: 'ui/resource-teardown', params: {}}); await flush();
+  const count = view.messages.length;
+  assert.equal(view.pendingTimers(), 0);
+  assert.ok(view.observers.every(o => o.disconnected));
+  assert.equal(view.get('ask').disabled, true);
+  view.deliver({method: 'ui/notifications/tool-result', params: {structuredContent: {graph: model('project', 4)}}});
+  view.deliver({method: 'ui/notifications/host-context-changed', params: {theme: 'light'}});
+  view.get('ask').fire('click'); view.resize(320); view.flushTimers(); view.drain(); await flush();
+  assert.equal(view.nodes.length, 2);
+  assert.equal(view.root.style.colorScheme, 'dark');
+  assert.equal(view.messages.length, count, 'closed apps emit no requests or size updates');
+
+  const legacyMessages = [];
+  const legacy = {toolOutput: {structuredContent: {graph: model('project', 2)}}, sendFollowUpMessage: message => { legacyMessages.push(message); return Promise.resolve(); }};
+  const offline = render(empty, {openai: legacy});
+  assert.equal(offline.nodes.length, 2, 'legacy toolOutput remains supported');
+  offline.get('ask').fire('click'); await flush();
+  assert.equal(legacyMessages.length, 1);
+  assert.match(legacyMessages[0].prompt, /Selected:/);
+  const readOnly = render(empty, {hosted: true, openai: legacy});
+  readOnly.deliver({id: readOnly.messages[0].id, result: {protocolVersion: '2026-01-26', hostCapabilities: {}, hostContext: {}}}); await flush();
+  readOnly.deliver({method: 'ui/notifications/tool-result', params: {structuredContent: {graph: model('project', 1)}}}); readOnly.drain();
+  assert.equal(readOnly.get('ask').hidden, true, 'standard hosts must advertise text messaging');
+  readOnly.get('ask').fire('click'); await flush();
+  assert.equal(legacyMessages.length, 1, 'a missing standard capability never falls through to legacy chat');
+  for (const node of [null, {id: 'missing-label'}, {id: 1, label: 'invalid id'}]) {
+    readOnly.deliver({method: 'ui/notifications/tool-result', params: {structuredContent: {graph: {nodes: [node], edges: []}}}});
+    assert.equal(readOnly.nodes.length, 0);
+    assert.equal(readOnly.get('error').hidden, false, 'malformed nested payloads become an error state');
+  }
+  readOnly.deliver({method: 'ui/notifications/tool-cancelled', params: {}});
+  assert.equal(readOnly.get('error').hidden, true, 'cancellation is an empty status rather than graph success');
+  readOnly.deliver({id: 'close', method: 'ui/resource-teardown', params: {}}); await flush();
+}
+
+bridgeCases().then(() => {
+  console.log('offline renderer: layouts (320/768/1024), non-color kind/status, keyboard/focus, selection persistence, empty/partial/truncated states, standard Apps bridge/lifecycle and template parity passed');
+}).catch(error => { console.error(error); process.exitCode = 1; });

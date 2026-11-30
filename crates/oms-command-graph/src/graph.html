@@ -114,7 +114,7 @@
   overflow-wrap: anywhere;
 }
 @media (prefers-color-scheme: dark) {
-  #@@ROOT@@ {
+  #@@ROOT@@:not([data-theme="light"]) {
     --oms-bg: var(--background, #0f131a);
     --oms-surface: var(--card, var(--muted, #171d26));
     --oms-fg: var(--foreground, #edf1f7);
@@ -129,6 +129,21 @@
     --oms-s4: var(--viz-series-4, #2dd4bf);
     --oms-s5: var(--viz-series-5, #4ade80);
   }
+}
+#@@ROOT@@[data-theme="dark"] {
+    --oms-bg: var(--background, #0f131a);
+    --oms-surface: var(--card, var(--muted, #171d26));
+    --oms-fg: var(--foreground, #edf1f7);
+    --oms-muted-fg: var(--muted-foreground, #a5b0c0);
+    --oms-border: var(--border, #343e4d);
+    --oms-primary: var(--primary, #6fd3bd);
+    --oms-primary-fg: var(--primary-foreground, #0a1f1a);
+    --oms-destructive: var(--destructive, #f97066);
+    --oms-s1: var(--viz-series-1, #60a5fa);
+    --oms-s2: var(--viz-series-2, #c084fc);
+    --oms-s3: var(--viz-series-3, #fbbf24);
+    --oms-s4: var(--viz-series-4, #2dd4bf);
+    --oms-s5: var(--viz-series-5, #4ade80);
 }
 #@@ROOT@@, #@@ROOT@@ *, #@@ROOT@@ *::before, #@@ROOT@@ *::after { box-sizing: border-box; }
 #@@ROOT@@ [hidden] { display: none !important; }
@@ -297,6 +312,125 @@
 (() => {
   const root = document.getElementById('@@ROOT@@');
   if (!root) return;
+  const markup = root.innerHTML;
+  const pending = new Map();
+  let seq = 0, hostOrigin = '*', ready = false, disposed = false, rendered = false, view = null;
+  let hostContext = {}, hostCapabilities = {}, sizeObserver = null, lastSize = '';
+  const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const send = (message, origin = hostOrigin) => window.parent.postMessage({jsonrpc: '2.0', ...message}, origin);
+  function request(method, params) {
+    if (disposed) return Promise.reject(new Error('closed'));
+    const id = ++seq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { pending.delete(id); reject(new Error('timeout')); }, 30000);
+      pending.set(id, {resolve, reject, timer});
+      send({id, method, params});
+    });
+  }
+  const legacyChat = () => window.openai && typeof window.openai.sendFollowUpMessage === 'function';
+  const canSend = () => !disposed && (ready ? object(hostCapabilities.message?.text) : legacyChat());
+  function sendDraft(prompt, title) {
+    if (!canSend()) return Promise.reject(new Error('chat unavailable'));
+    return ready ? request('ui/message', {role: 'user', content: [{type: 'text', text: prompt}]})
+      .then(result => {
+        if (!object(result) || result.isError === true || ('isError' in result && typeof result.isError !== 'boolean')) throw new Error('message rejected');
+        return result;
+      })
+      : window.openai.sendFollowUpMessage({title, prompt});
+  }
+  function reportSize() {
+    if (!ready || disposed) return;
+    const rect = root.getBoundingClientRect(), width = Math.ceil(rect.width), height = Math.ceil(rect.height);
+    const key = width + ':' + height;
+    if (width > 0 && height > 0 && key !== lastSize) {
+      lastSize = key; send({method: 'ui/notifications/size-changed', params: {width, height}});
+    }
+  }
+  function appearance(context) {
+    if (!object(context)) return;
+    hostContext = {...hostContext, ...context};
+    if (context.theme === 'light' || context.theme === 'dark') { root.style.colorScheme = context.theme; root.setAttribute('data-theme', context.theme); }
+    const variables = context.styles?.variables;
+    if (!object(variables)) return;
+    const colors = {'--color-background-primary': '--background', '--color-background-secondary': '--card',
+      '--color-text-primary': '--foreground', '--color-text-secondary': '--muted-foreground',
+      '--color-border-primary': '--border', '--color-text-danger': '--destructive', '--color-ring-info': '--primary'};
+    for (const [name, target] of Object.entries(colors)) {
+      if (!(name in variables)) continue;
+      const value = variables[name];
+      const safe = typeof value === 'string' && value.length <= 200 && !/[\\;{}]|\b(?:url|expression|var|env|attr)\s*\(/i.test(value);
+      if (safe && globalThis.CSS?.supports('color', value)) root.style.setProperty(target, value.trim());
+      else root.style.removeProperty(target);
+    }
+  }
+  function showGraph(data) {
+    if (disposed) return;
+    const focusId = root.contains(document.activeElement) ? document.activeElement?.id : null;
+    view?.dispose();
+    if (rendered) root.innerHTML = markup;
+    rendered = true;
+    view = renderGraph(data);
+    const focus = focusId && document.getElementById(focusId);
+    if (focus && root.contains(focus)) focus.focus({preventScroll: true});
+    reportSize();
+  }
+  function teardown() {
+    if (disposed) return;
+    disposed = true; ready = false; view?.dispose(); sizeObserver?.disconnect(); sizeObserver = null;
+    for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new Error('closed')); }
+    pending.clear();
+    for (const control of root.querySelectorAll('button, input, select, textarea')) control.disabled = true;
+  }
+  function onMessage(event) {
+    const message = event.data;
+    if (event.source !== window.parent || (hostOrigin !== '*' && event.origin !== hostOrigin)
+      || !object(message) || message.jsonrpc !== '2.0') return;
+    if (typeof message.method === 'string' && (typeof message.id === 'string' || Number.isFinite(message.id))) {
+      if (message.method === 'ui/resource-teardown') teardown();
+      const result = message.method === 'ping' || message.method === 'ui/resource-teardown'
+        ? {result: {}} : {error: {code: -32601, message: 'Method not found'}};
+      send({id: message.id, ...result}, event.origin && event.origin !== 'null' ? event.origin : '*');
+      return;
+    }
+    if (disposed) return;
+    if ('method' in message) {
+      if (!ready || 'id' in message) return;
+      if (message.method === 'ui/notifications/host-context-changed') appearance(message.params);
+      if (message.method === 'ui/notifications/tool-result') showGraph(message.params?.isError ? null : message.params?.structuredContent?.graph);
+      if (message.method === 'ui/notifications/tool-cancelled') showGraph({nodes: [], edges: [], display: {resource_template: true}});
+      return;
+    }
+    if (!pending.has(message.id) || ('result' in message) === ('error' in message)) return;
+    if ('error' in message && (!object(message.error) || !Number.isInteger(message.error.code) || typeof message.error.message !== 'string')) return;
+    if (event.origin && event.origin !== 'null') hostOrigin = event.origin;
+    const item = pending.get(message.id); clearTimeout(item.timer); pending.delete(message.id);
+    if ('error' in message) item.reject(new Error(message.error.message)); else item.resolve(message.result);
+  }
+  function renderGraph(data) {
+  // Each delivered graph owns its listeners, observers and animation callbacks.
+  const listeners = [], timers = new Set(), frames = new Set();
+  let active = true, observer = null;
+  function listen(target, name, handler, options) {
+    const guarded = event => { if (active) return handler(event); };
+    target.addEventListener(name, guarded, options);
+    listeners.push(() => target.removeEventListener(name, guarded, options));
+  }
+  function later(callback, delay) {
+    const id = setTimeout(() => { timers.delete(id); if (active) callback(); }, delay);
+    timers.add(id); return id;
+  }
+  function clearLater(id) { timers.delete(id); clearTimeout(id); }
+  function nextFrame(callback) {
+    const id = requestAnimationFrame(time => { frames.delete(id); if (active) callback(time); });
+    frames.add(id); return id;
+  }
+  function dispose() {
+    active = false; observer?.disconnect();
+    for (const remove of listeners) remove();
+    for (const id of timers) clearTimeout(id);
+    for (const id of frames) if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id);
+    timers.clear(); frames.clear();
+  }
   const error = root.querySelector('#@@ROOT@@-error');
   const notice = root.querySelector('#@@ROOT@@-notice');
   const titleElement = root.querySelector('#@@ROOT@@-title');
@@ -429,7 +563,7 @@
   function negotiateLang() {
     let stored = null;
     try { const saved = globalThis.localStorage?.getItem('oms.panel.language'); if (LANGS.includes(saved)) stored = saved; } catch (_error) { /* storage is optional */ }
-    const host = window.openai && typeof window.openai.locale === 'string' ? window.openai.locale : '';
+    const host = typeof hostContext.locale === 'string' ? hostContext.locale : window.openai && typeof window.openai.locale === 'string' ? window.openai.locale : '';
     const nav = globalThis.navigator;
     return stored || primaryLang([host]) || primaryLang(nav && nav.languages && nav.languages.length ? nav.languages : [nav && nav.language]) || 'ko';
   }
@@ -485,11 +619,9 @@
     }
   }
 
-  const embeddedData = JSON.parse(root.querySelector('#@@ROOT@@-data').textContent);
-  const toolOutput = window.openai && window.openai.toolOutput;
-  const delivered = toolOutput && toolOutput.structuredContent ? toolOutput.structuredContent : toolOutput;
-  const data = delivered && delivered.graph ? delivered.graph : (delivered || embeddedData);
-  const missing = !data || !Array.isArray(data.nodes) || !Array.isArray(data.edges);
+  const missing = !object(data) || !Array.isArray(data.nodes) || !Array.isArray(data.edges)
+    || !data.nodes.every(row => object(row) && typeof row.id === 'string' && typeof row.label === 'string')
+    || !data.edges.every(row => object(row) && typeof row.source === 'string' && typeof row.target === 'string');
   const templateOnly = !missing && Boolean(data.display && data.display.resource_template);
   if (missing || templateOnly) {
     // An unpopulated resource template is a calm status; a malformed payload is a real error.
@@ -500,7 +632,7 @@
     visible.textContent = t('noDataShort');
     detail.textContent = t('noGraphDetail');
     showEmptyState(t('noData'), missing ? 'error' : 'status');
-    return;
+    return {dispose, updateHostActions() {}};
   }
 
   function kindGroup(kind) {
@@ -668,7 +800,7 @@
         return selection;
       },
       on(name, handler) {
-        elements.forEach(element => element.addEventListener(name, event => handler(event, element.__data__)));
+        elements.forEach(element => listen(element, name, event => handler(event, element.__data__)));
         return selection;
       }
     };
@@ -1195,18 +1327,18 @@
     const perFrame = nodes.length > 150 ? 1 : 2;
     for (let index = 0; index < perFrame && remaining > 0 && alpha > MIN_ALPHA; index += 1) tick();
     paint();
-    clearTimeout(simTimer); simTimer = 0;
+    clearLater(simTimer); simTimer = 0;
     if (remaining > 0 && alpha > MIN_ALPHA) { scheduleSim(); return; }
     relax(); alpha = 0; remaining = 0; paint();
     if (!userMoved) fitAll();
   }
   // Animation frames may never arrive (hidden or throttled pages): a stalled simulation finishes synchronously.
   let simTimer = 0;
-  function cancelFrame(id) { if (id && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id); }
+  function cancelFrame(id) { frames.delete(id); if (id && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id); }
   function scheduleSim() {
-    if (!simRaf) simRaf = requestAnimationFrame(frame);
-    clearTimeout(simTimer);
-    simTimer = setTimeout(() => {
+    if (!simRaf) simRaf = nextFrame(frame);
+    clearLater(simTimer);
+    simTimer = later(() => {
       simTimer = 0; cancelFrame(simRaf); simRaf = 0;
       runSync(alpha, remaining);
       if (!userMoved) fitAll();
@@ -1248,7 +1380,7 @@
   function stepCam(ts) {
     camRaf = 0;
     if (!camAnim) return;
-    clearTimeout(camTimer); camTimer = 0;
+    clearLater(camTimer); camTimer = 0;
     const now = stamp(ts);
     if (camAnim.start === null) camAnim.start = now;
     const t = Math.min(1, (now - camAnim.start) / camAnim.ms);
@@ -1257,23 +1389,23 @@
     const to = camAnim.to;
     setCam(from.x + (to.x - from.x) * e, from.y + (to.y - from.y) * e, from.k + (to.k - from.k) * e);
     if (t >= 1) camAnim = null;
-    else { camRaf = requestAnimationFrame(stepCam); armCamFallback(); }
+    else { camRaf = nextFrame(stepCam); armCamFallback(); }
   }
   function animateCam(to, ms) {
     const target = {x: to.x, y: to.y, k: clampK(to.k)};
     if (reducedMotion() || !(ms > 0) || !camPlaced) {
-      camAnim = null; clearTimeout(camTimer); camTimer = 0;
+      camAnim = null; clearLater(camTimer); camTimer = 0;
       setCam(target.x, target.y, target.k);
       return;
     }
     camAnim = {from: {x: cam.x, y: cam.y, k: cam.k}, to: target, ms, start: null};
-    if (!camRaf) camRaf = requestAnimationFrame(stepCam);
+    if (!camRaf) camRaf = nextFrame(stepCam);
     armCamFallback();
   }
   // If no frame arrives within the fallback, commit the end transform instead of waiting.
   function armCamFallback() {
-    clearTimeout(camTimer);
-    camTimer = setTimeout(() => {
+    clearLater(camTimer);
+    camTimer = later(() => {
       camTimer = 0; cancelFrame(camRaf); camRaf = 0;
       if (camAnim) { const to = camAnim.to; camAnim = null; setCam(to.x, to.y, to.k); }
     }, FRAME_FALLBACK_MS);
@@ -1502,7 +1634,10 @@
       draftsByNode.set(selectedId, draft.value);
     }
     actionStatus.textContent = '';
-    ask.hidden = !(selectedId && window.openai && typeof window.openai.sendFollowUpMessage === 'function');
+    updateHostActions();
+  }
+  function updateHostActions() {
+    ask.hidden = !(selectedId && canSend());
     ask.disabled = !draft.value.trim();
     copy.disabled = !draft.value.trim();
   }
@@ -1659,15 +1794,15 @@
       else if (event.key === 'p' || event.key === 'P') { event.preventDefault(); togglePin(row); }
     }
   });
-  root.addEventListener('keydown', () => { keyboardMode = true; }, true);
-  root.addEventListener('pointerdown', () => { keyboardMode = false; }, true);
-  nodeSelect.addEventListener('change', () => { selectNode(nodeSelect.value); applyFilters(); focusOn(nodeSelect.value); });
-  search.addEventListener('input', applyFilters);
-  search.addEventListener('focus', event => {
+  listen(root, 'keydown', () => { keyboardMode = true; }, true);
+  listen(root, 'pointerdown', () => { keyboardMode = false; }, true);
+  listen(nodeSelect, 'change', () => { selectNode(nodeSelect.value); applyFilters(); focusOn(nodeSelect.value); });
+  listen(search, 'input', applyFilters);
+  listen(search, 'focus', event => {
     const prev = event.relatedTarget;
     if (prev && prev !== search && isFocusableInRoot(prev)) lastFocusBeforeSearch = prev;
   });
-  document.addEventListener('keydown', event => {
+  listen(document, 'keydown', event => {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     const target = event.target;
@@ -1699,15 +1834,15 @@
       }
     }
   });
-  relation.addEventListener('change', applyFilters);
-  confidence.addEventListener('change', applyFilters);
-  state.addEventListener('change', applyFilters);
-  scope.addEventListener('change', () => {
+  listen(relation, 'change', applyFilters);
+  listen(confidence, 'change', applyFilters);
+  listen(state, 'change', applyFilters);
+  listen(scope, 'change', () => {
     applyFilters();
     fitAll();
   });
-  change.addEventListener('change', applyFilters);
-  clear.addEventListener('click', () => {
+  listen(change, 'change', applyFilters);
+  listen(clear, 'click', () => {
     const scopeBefore = scope.value;
     resetFilterValues();
     applyFilters();
@@ -1715,7 +1850,7 @@
     actionStatus.textContent = t('cleared');
     if (isFocusableInRoot(search)) search.focus();
   });
-  reset.addEventListener('click', () => {
+  listen(reset, 'click', () => {
     const keepScope = scope.value;
     resetFilterValues();
     scope.value = keepScope;
@@ -1728,8 +1863,8 @@
     fitAll();
     if (pinned.length) settle(.3, 90);
   });
-  zoomIn.addEventListener('click', () => zoomBy(1.35));
-  zoomOut.addEventListener('click', () => zoomBy(1 / 1.35));
+  listen(zoomIn, 'click', () => zoomBy(1.35));
+  listen(zoomOut, 'click', () => zoomBy(1 / 1.35));
 
   // ---- Pointer gestures: wheel/pinch zoom, background pan, node drag-and-pin ----
   function toView(event) {
@@ -1743,14 +1878,14 @@
     return el ? el.__data__ : null;
   };
   const capture = id => { try { svgElement.setPointerCapture(id); } catch (_error) { /* capture is optional */ } };
-  svgElement.addEventListener('wheel', event => {
+  listen(svgElement, 'wheel', event => {
     event.preventDefault();
     markMoved();
     const unit = event.deltaMode === 1 ? 16 : 1;
     const p = toView(event);
     zoomAt(p.x, p.y, Math.exp(-event.deltaY * unit * (event.ctrlKey ? .012 : .0016)), 0);
   }, {passive: false});
-  svgElement.addEventListener('pointerdown', event => {
+  listen(svgElement, 'pointerdown', event => {
     if (event.button > 0) return;
     keyboardMode = false;
     suppressClick = false;
@@ -1773,7 +1908,7 @@
     }
     capture(event.pointerId);
   });
-  svgElement.addEventListener('pointermove', event => {
+  listen(svgElement, 'pointermove', event => {
     if (!pointers.has(event.pointerId) || !gesture) return;
     // A buttonless mouse move means the release was missed: end the gesture instead of dragging on hover.
     if (event.buttons === 0 && event.pointerType === 'mouse') { endPointer(event); return; }
@@ -1822,7 +1957,7 @@
     if (ended && ended.type === 'node') {
       if (ended.moved) {
         suppressClick = true;
-        setTimeout(() => { suppressClick = false; }, 0);
+        later(() => { suppressClick = false; }, 0);
         if (reducedMotion()) settle(.3, 90);
       } else if (event.type === 'pointerup') {
         // Capture retargets the native click to the svg, so a plain tap selects here.
@@ -1830,8 +1965,8 @@
       }
     }
   }
-  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) svgElement.addEventListener(name, endPointer);
-  svgElement.addEventListener('dblclick', event => {
+  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) listen(svgElement, name, endPointer);
+  listen(svgElement, 'dblclick', event => {
     event.preventDefault();
     // Pointer capture can retarget the native dblclick to the svg, so fall back to hit-testing the point.
     let row = nodeOf(event);
@@ -1843,7 +1978,7 @@
     if (!row) { fitAll(); return; }
     if (row._pinned) { setPinned(row, false); settle(.3, 90); }
   });
-  draft.addEventListener('input', () => {
+  listen(draft, 'input', () => {
     if (selectedId) {
       draftsByNode.set(selectedId, draft.value);
       customDraftNodes.add(selectedId);
@@ -1852,7 +1987,7 @@
     ask.disabled = !draft.value.trim();
     copy.disabled = !draft.value.trim();
   });
-  copy.addEventListener('click', async () => {
+  listen(copy, 'click', async () => {
     const text = draft.value.trim();
     if (!text) return;
     try {
@@ -1862,43 +1997,42 @@
         draft.select();
         if (!document.execCommand('copy')) throw new Error('copy unavailable');
       }
-      actionStatus.textContent = t('copied');
+      if (active) actionStatus.textContent = t('copied');
     } catch (_error) {
+      if (!active) return;
       draft.focus();
       draft.select();
       actionStatus.textContent = t('copyManual');
     }
   });
-  ask.addEventListener('click', async () => {
+  listen(ask, 'click', async () => {
     const row = byId.get(selectedId);
-    if (!row || !window.openai || typeof window.openai.sendFollowUpMessage !== 'function') return;
+    if (!row || !canSend()) return;
     const prompt = draft.value.trim();
     if (!prompt) return;
     ask.disabled = true;
     actionStatus.textContent = t('sending');
     try {
-      await window.openai.sendFollowUpMessage({
-        title: data.kind === 'project' ? 'Continue from selected graph node' : 'Continue from graph node',
-        prompt
-      });
-      actionStatus.textContent = t('sent');
+      await sendDraft(prompt, data.kind === 'project' ? 'Continue from selected graph node' : 'Continue from graph node');
+      if (active) actionStatus.textContent = t('sent');
     } catch (_error) {
-      actionStatus.textContent = t('sendFail');
+      if (active) actionStatus.textContent = t('sendFail');
     } finally {
-      ask.disabled = !draft.value.trim();
+      if (active) ask.disabled = !draft.value.trim();
     }
   });
   let lastWidth = measuredWidth;
   let lastStageHeight = 0;
   let refitTimer = 0;
-  const observer = new ResizeObserver(entries => {
+  observer = new ResizeObserver(entries => {
+    if (!active) return;
     const nextWidth = Math.max(280, Math.floor(entries[0].contentRect.width || 736));
     const stageHeight = Math.floor(entries[0].contentRect.height || 0);
     // A height-only change (stage settled after first paint) refits once, debounced; it never re-lays out.
     if (Math.abs(nextWidth - lastWidth) < 5 && lastWidth && Math.abs(stageHeight - lastStageHeight) >= 5 && !userMoved) {
       lastStageHeight = stageHeight;
-      clearTimeout(refitTimer);
-      refitTimer = setTimeout(() => { if (!userMoved) fitAll(); }, 120);
+      clearLater(refitTimer);
+      refitTimer = later(() => { if (!userMoved) fitAll(); }, 120);
     }
     lastStageHeight = stageHeight || lastStageHeight;
     if (Math.abs(nextWidth - lastWidth) < 5) return;
@@ -1933,5 +2067,24 @@
   paint();
   fitAll(0);
   settle(1, TICK_CAP);
+  return {dispose, updateHostActions};
+  }
+  let embeddedData = null;
+  try { embeddedData = JSON.parse(root.querySelector('#@@ROOT@@-data').textContent); } catch (_error) { /* render the missing-data state */ }
+  const toolOutput = window.openai && window.openai.toolOutput;
+  const delivered = toolOutput?.structuredContent || toolOutput;
+  showGraph(delivered?.graph || delivered || embeddedData);
+  if (window.parent && window.parent !== window && typeof window.addEventListener === 'function') {
+    window.addEventListener('message', onMessage);
+    request('ui/initialize', {appInfo: {name: 'oms-project-graph', version: '2'},
+      appCapabilities: {availableDisplayModes: ['inline', 'fullscreen']}, protocolVersion: '2026-01-26'})
+      .then(info => {
+        if (disposed || !object(info) || info.protocolVersion !== '2026-01-26' || !object(info.hostCapabilities)) return;
+        hostCapabilities = info.hostCapabilities; appearance(info.hostContext); ready = true;
+        send({method: 'ui/notifications/initialized', params: {}});
+        view?.updateHostActions();
+        sizeObserver = new ResizeObserver(reportSize); sizeObserver.observe(root); reportSize();
+      }).catch(() => { /* Offline and legacy hosts retain their initial view and copy controls. */ });
+  }
 })();
 </script>

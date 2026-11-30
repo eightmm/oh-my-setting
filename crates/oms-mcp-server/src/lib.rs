@@ -6,10 +6,12 @@
 
 #[macro_use]
 pub mod value;
+mod cancellation;
 mod command;
 mod extra;
 mod output;
 mod panel;
+mod protocol;
 pub use command::{Captured, CommandExecutor, CommandRequest, SubprocessExecutor};
 mod peer;
 mod storage;
@@ -32,7 +34,8 @@ const PANEL_PROTOCOLS: &[&str] = &[MODERN, "2025-11-25", FALLBACK, "2025-03-26"]
 const META_PROTOCOL: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const EXTENSION: &str = "io.modelcontextprotocol/tasks";
-const GRAPH_URI: &str = "ui://oms/project-graph/v1.html";
+const GRAPH_URI: &str = "ui://oms/project-graph/v2.html";
+const GRAPH_V1_URI: &str = "ui://oms/project-graph/v1.html";
 const MIME: &str = "text/html;profile=mcp-app";
 const CORE: [&str; 14] = [
     "oms_inbox",
@@ -323,10 +326,15 @@ impl<'a> Server<'a> {
             .canonicalize()
             .map_err(|e| format!("error: invalid repository path: {e}"))?)
     }
-    /// Continue a session another build of this server negotiated on the
-    /// same stdio. An unsupported protocol keeps the default.
+    /// Continue legacy context negotiated by another build on the same stdio.
+    /// Modern metadata remains per request; a modern or unsupported hint does
+    /// not replace legacy context (the default on a newly created server).
     pub fn resume(&mut self, protocol: &str) {
-        if let Some(p) = self.supported_protocols().iter().find(|p| **p == protocol) {
+        if let Some(p) = self
+            .supported_protocols()
+            .iter()
+            .find(|p| **p != MODERN && **p == protocol)
+        {
             self.protocol = p;
         }
     }
@@ -338,11 +346,7 @@ impl<'a> Server<'a> {
         }
     }
     fn protocol(&self, params: &Value) -> &'static str {
-        self.supported_protocols()
-            .iter()
-            .copied()
-            .find(|p| Some(*p) == meta(params)[META_PROTOCOL].as_str())
-            .unwrap_or(self.protocol)
+        protocol::version(params, self.protocol, self.supported_protocols())
     }
     fn capabilities(&self, protocol: &str) -> Value {
         // Lists change only when an in-place handoff serves a newer build.
@@ -357,7 +361,7 @@ impl<'a> Server<'a> {
             && self.protocol(params) == MODERN
             && meta(params)[META_CAPABILITIES]["extensions"]
                 .as_object()
-                .is_some_and(|e| e.contains_key(EXTENSION))
+                .is_some_and(|e| e.get(EXTENSION).is_some_and(Value::is_object))
     }
     fn complete(&self, mut value: Value, params: &Value, cacheable: bool) -> Value {
         if self.protocol(params) == MODERN {
@@ -371,53 +375,38 @@ impl<'a> Server<'a> {
         }
         value
     }
-    /// Handle a parsed record. A null or absent id is a notification, matching
-    /// the canonical handler even when the method could otherwise mutate state.
+    /// Handle a parsed MCP record. Only an absent ID denotes a notification.
+    /// The same envelope validation applies to embedded and stdio callers.
     pub fn handle(&mut self, message: &impl value::ToValue) -> Option<Value> {
         self.handle_value(&message.to_value())
     }
     fn handle_value(&mut self, message: &Value) -> Option<Value> {
-        let null = Value::Null;
-        if !message.is_object() {
-            return Some(error(&null, -32600, "invalid request: expected object"));
-        }
-        let id = &message["id"];
-        if id.is_boolean() || id.is_object() || id.is_array() {
-            return Some(error(&null, -32600, "invalid request: invalid id"));
-        }
-        if id.is_string() && id.as_str().is_none() {
-            return Some(error(&null, -32600, "invalid request: invalid id"));
-        }
-        if id.as_str().is_some_and(|s| s.len() > 1024) {
-            return Some(error(&null, -32600, "invalid request: id is too long"));
-        }
-        if message["method"].is_string() && message["method"].as_str().is_none() {
-            return Some(error(id, -32600, "invalid request: invalid method"));
-        }
-        let Some(method) = message["method"].as_str() else {
-            return Some(error(
-                id,
-                -32600,
-                "invalid request: method must be a string",
-            ));
-        };
-        if method.len() > 128 {
-            return Some(error(id, -32600, "invalid request: method is too long"));
-        }
-        if id.is_null() {
-            return None;
-        }
-        let params = &message["params"];
-        if let Some(p) = meta(params)[META_PROTOCOL].as_text()
-            && !p
-                .as_str()
-                .is_some_and(|p| self.supported_protocols().contains(&p))
+        if let Err(response) =
+            protocol::validate(message, self.protocol, self.supported_protocols())
         {
-            let mut v = error(id, -32022, "Unsupported protocol version");
-            v["error"]["data"] =
-                json!({"supported":self.supported_protocols(),"requested":p.prefix(64)});
-            return Some(v);
+            return Some(response);
         }
+        if let Some(items) = message.as_array() {
+            let responses: Vec<_> = items
+                .iter()
+                .filter_map(|item| {
+                    if item.is_array() {
+                        Some(error(
+                            &Value::Null,
+                            -32600,
+                            "invalid request: expected object",
+                        ))
+                    } else {
+                        self.handle_value(item)
+                    }
+                })
+                .collect();
+            return (!responses.is_empty()).then(|| Value::Array(responses));
+        }
+        message.get("id")?;
+        let id = &message["id"];
+        let method = message["method"].as_str().expect("validated method");
+        let params = &message["params"];
         let invalid_params = || error(id, -32602, "invalid params: expected object");
         let result = match method {
             "server/discover" => {
@@ -430,12 +419,7 @@ impl<'a> Server<'a> {
                 if !params.is_null() && !params.is_object() {
                     return Some(invalid_params());
                 }
-                self.protocol = self
-                    .supported_protocols()
-                    .iter()
-                    .copied()
-                    .find(|p| Some(*p) == params["protocolVersion"].as_str())
-                    .unwrap_or(FALLBACK);
+                self.protocol = protocol::legacy_version(params, self.supported_protocols());
                 let mut result = json!({"protocolVersion":self.protocol,"capabilities":self.capabilities(self.protocol),"serverInfo":self.info});
                 if self.config.profile == ToolProfile::McpApp {
                     result["instructions"] = json!(
@@ -459,14 +443,14 @@ impl<'a> Server<'a> {
                 if !params.is_object() {
                     return Some(invalid_params());
                 }
-                if params["uri"].as_str() != Some(GRAPH_URI) {
+                if !matches!(params["uri"].as_str(), Some(GRAPH_URI | GRAPH_V1_URI)) {
                     return Some(error(
                         id,
                         -32602,
                         format!("unknown resource: {}", storage::repr(&params["uri"])),
                     ));
                 }
-                self.complete(json!({"contents":[{"uri":GRAPH_URI,"mimeType":MIME,"text":include_str!("project-graph.html"),"_meta":{"ui":{"prefersBorder":true}}}]}),params,true)
+                self.complete(json!({"contents":[{"uri":params["uri"],"mimeType":MIME,"text":include_str!("project-graph.html"),"_meta":{"ui":{"prefersBorder":true,"csp":{"connectDomains":[],"resourceDomains":[]},"permissions":{"clipboardWrite":{}}}}}]}),params,true)
             }
             "tasks/get" | "tasks/update" | "tasks/cancel" => {
                 if !self.config.tasks_extension || self.protocol(params) != MODERN {
@@ -652,7 +636,29 @@ pub fn announce_list_changes(writer: &mut impl Write) -> io::Result<()> {
 }
 
 fn write_response(writer: &mut impl Write, response: Option<Value>) -> io::Result<()> {
-    if let Some(value) = response {
+    if let Some(mut value) = response {
+        let sanitize = |value: &mut Value| {
+            if value::wire_compatible(value) {
+                return;
+            }
+            // Preserve correlation when an internal artifact contained a
+            // Python-only number; never serialize NaN/Infinity onto MCP.
+            *value = error(
+                value
+                    .get("id")
+                    .filter(|id| protocol::valid_id(id))
+                    .unwrap_or(&Value::Null),
+                -32603,
+                "response contains a non-JSON number",
+            );
+        };
+        if let Value::Array(items) = &mut value {
+            for item in items {
+                sanitize(item);
+            }
+        } else {
+            sanitize(&mut value);
+        }
         writer.write_all(value::encode(&value, true, false, false, false).as_bytes())?;
         writer.write_all(b"\n")?;
         writer.flush()?;
@@ -720,11 +726,11 @@ fn read_records(
                 format!("request exceeds {MAX_REQUEST_BYTES}-byte limit"),
             ))
         } else if let Ok(line) = std::str::from_utf8(&record) {
-            let line = line.trim_matches(crate::whitespace);
+            let line = line.trim_matches([' ', '\t', '\r', '\n']);
             if line.is_empty() {
                 continue;
             }
-            value::parse(line.as_bytes(), MAX_REQUEST_BYTES)
+            value::parse_wire(line.as_bytes(), MAX_REQUEST_BYTES)
                 .map_err(|_| error(&Value::Null, -32700, "parse error"))
         } else {
             Err(error(&Value::Null, -32700, "parse error"))
@@ -736,10 +742,13 @@ fn read_records(
 
 impl Server<'_> {
     /// Serve native stdio. Desktop content tabs may fetch their document while
-    /// a project query is running. Serialize all runtime calls on one bounded
-    /// worker, and write complete, ID-correlated responses from either thread.
-    /// A handoff stops reading at a record boundary, answers every accepted
-    /// request, and returns the negotiated protocol; unread input stays on stdin.
+    /// a project query is running. All profiles serialize blocking tool/task
+    /// calls on one bounded worker, leaving input free to receive cancellation.
+    /// Cancellation skips queued work and suppresses its replies. An already
+    /// running domain operation finishes safely; it is not a project/task stop.
+    /// A handoff stops reading at a record boundary, drains accepted work with
+    /// cancelled replies suppressed, and returns the negotiated protocol;
+    /// unread input stays on stdin.
     pub fn serve_connection(
         mut self,
         reader: &mut impl BufRead,
@@ -747,41 +756,43 @@ impl Server<'_> {
         handoff: Option<&AtomicBool>,
     ) -> io::Result<Option<&'static str>> {
         let protocol = |handed: bool, server: &Self| handed.then_some(server.protocol);
-        if !self.config.profile.is_panel() {
-            let stop = self.interrupted;
-            let handed = serve_server(&mut self, stop, handoff, reader, writer)?;
-            return Ok(protocol(handed, &self));
-        }
         let mut runtime = self.clone();
         self.open_snapshot = false;
         let in_flight = AtomicUsize::new(0);
-        let writer = std::sync::Mutex::new(writer);
+        let writer = std::sync::Mutex::new((writer, cancellation::Requests::default()));
         let write = |response| {
             write_response(
-                *writer
+                writer
                     .lock()
-                    .map_err(|_| io::Error::other("MCP writer unavailable"))?,
+                    .map_err(|_| io::Error::other("MCP writer unavailable"))?
+                    .0,
                 response,
             )
         };
+        let finish = |frame: &cancellation::Frame, response, runtime: bool| {
+            let mut out = writer
+                .lock()
+                .map_err(|_| io::Error::other("MCP writer unavailable"))?;
+            // Cancellation, registry retirement and the last decision to send
+            // share the writer lock. No later cancellation can race a flush.
+            let response = out.1.finish(frame, response);
+            if runtime {
+                in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+            write_response(out.0, response)
+        };
         std::thread::scope(|scope| {
-            let (queue, pending) = std::sync::mpsc::sync_channel::<(&'static str, Value)>(8);
+            let (queue, pending) =
+                std::sync::mpsc::sync_channel::<(&'static str, cancellation::Frame)>(8);
             let worker = scope.spawn(|| -> io::Result<()> {
-                for (version, request) in pending {
+                for (version, frame) in pending {
                     if runtime.interrupted.load(Ordering::Relaxed) {
-                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                        finish(&frame, None, true)?;
                         break;
                     }
                     runtime.protocol = version;
-                    let response = runtime.handle_value(&request);
-                    // Decrement under the writer lock before flushing bytes that wake the next client turn.
-                    let mut out = writer
-                        .lock()
-                        .map_err(|_| io::Error::other("MCP writer unavailable"))?;
-                    in_flight.fetch_sub(1, Ordering::AcqRel);
-                    let written = write_response(*out, response);
-                    drop(out);
-                    written?;
+                    let response = frame.run(&mut runtime);
+                    finish(&frame, response, true)?;
                 }
                 Ok(())
             });
@@ -790,25 +801,61 @@ impl Server<'_> {
                     Ok(message) => message,
                     Err(error) => return write(Some(error)),
                 };
-                let is_runtime = panel::runtime_request(&request);
-                let is_open = !is_runtime && panel::open_request(&request);
+                if cancellation::notification(&request) {
+                    writer
+                        .lock()
+                        .map_err(|_| io::Error::other("MCP writer unavailable"))?
+                        .1
+                        .cancel(&request);
+                    return Ok(());
+                }
+                if request.is_array()
+                    && let Err(response) =
+                        protocol::validate(&request, self.protocol, self.supported_protocols())
+                {
+                    return write(Some(response));
+                }
+                let blocking = |request: &Value| {
+                    if self.config.profile.is_panel() {
+                        panel::runtime_request(request)
+                    } else {
+                        request.get("id").is_some()
+                            && matches!(
+                                request["method"].as_str(),
+                                Some("tools/call" | "tasks/get" | "tasks/update" | "tasks/cancel")
+                            )
+                    }
+                };
+                let is_runtime = blocking(&request)
+                    || request.as_array().is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| blocking(item) || panel::open_request(item))
+                    });
+                let is_open =
+                    self.config.profile.is_panel() && !is_runtime && panel::open_request(&request);
+                let frame = writer
+                    .lock()
+                    .map_err(|_| io::Error::other("MCP writer unavailable"))?
+                    .1
+                    .register(request);
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(response) => return write(Some(response)),
+                };
                 if !is_runtime && !(is_open && in_flight.load(Ordering::Acquire) == 0) {
-                    return write(self.handle_value(&request));
+                    return finish(&frame, frame.run(&mut self), false);
                 }
                 in_flight.fetch_add(1, Ordering::AcqRel);
-                match queue.try_send((self.protocol, request)) {
+                match queue.try_send((self.protocol, frame)) {
                     Ok(()) => Ok(()),
-                    Err(std::sync::mpsc::TrySendError::Full((_, message))) => {
-                        in_flight.fetch_sub(1, Ordering::AcqRel);
-                        if is_open {
-                            write(self.handle_value(&message))
+                    Err(std::sync::mpsc::TrySendError::Full((_, frame))) => {
+                        let response = if is_open {
+                            frame.run(&mut self)
                         } else {
-                            write(Some(error(
-                                &message["id"],
-                                -32000,
-                                "OMS panel is busy. The request was not executed.",
-                            )))
-                        }
+                            frame.busy(self.protocol, self.supported_protocols())
+                        };
+                        finish(&frame, response, true)
                     }
                     Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                         in_flight.fetch_sub(1, Ordering::AcqRel);
