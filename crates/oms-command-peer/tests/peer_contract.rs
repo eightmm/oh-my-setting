@@ -4688,6 +4688,7 @@ fn review_gate_timeout_and_pinned_base() {
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-renames",
+                "--full-index",
                 "HEAD",
                 "--",
             ])
@@ -4869,6 +4870,7 @@ fn review_gate_timeout_and_pinned_base() {
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-renames",
+                "--full-index",
                 &base_v1,
                 "--",
             ])
@@ -4880,6 +4882,7 @@ fn review_gate_timeout_and_pinned_base() {
 
         enum Mode {
             MoveBaseRef,
+            ReabbreviateIds,
             AdvanceHead,
             InterruptedSeat,
             LargeDiffTimeout,
@@ -4924,6 +4927,40 @@ fn review_gate_timeout_and_pinned_base() {
                             cleanup_complete: Some(true),
                             owned_cleanup: None,
                             elapsed: Duration::from_secs(4),
+                        })
+                    }
+                    Mode::ReabbreviateIds => {
+                        // 16,384 objects lengthen Git's automatic abbreviation;
+                        // an identical candidate must keep its scope identity.
+                        let mut import = Command::new("git")
+                            .arg("-C")
+                            .arg(&self.repo.0)
+                            .args(["fast-import", "--quiet"])
+                            .stdin(std::process::Stdio::piped())
+                            .spawn()
+                            .unwrap();
+                        let stream = (0..16_400)
+                            .map(|n| {
+                                let body = n.to_string();
+                                format!("blob\ndata {}\n{body}\n", body.len())
+                            })
+                            .collect::<String>();
+                        std::io::Write::write_all(
+                            import.stdin.as_mut().unwrap(),
+                            stream.as_bytes(),
+                        )
+                        .unwrap();
+                        drop(import.stdin.take());
+                        assert!(import.wait().unwrap().success());
+                        Ok(Completed {
+                            code: 0,
+                            stdout: b"CONFIDENCE: 0.9\nGATE: pass\n".to_vec(),
+                            stderr: Vec::new(),
+                            complete: true,
+                            stalled: None,
+                            cleanup_complete: Some(true),
+                            owned_cleanup: None,
+                            elapsed: Duration::from_secs(2),
                         })
                     }
                     Mode::AdvanceHead => {
@@ -5032,6 +5069,14 @@ fn review_gate_timeout_and_pinned_base() {
             moved_out.contains(&format!("elapsed 4s, diff {feature_diff_bytes} bytes")),
             "{moved_out}"
         );
+        let reabbreviated = run_case(Mode::ReabbreviateIds, ".oms/review-reabbreviated", &STOP);
+        let reabbreviated_out = String::from_utf8_lossy(&reabbreviated.1);
+        assert_eq!(reabbreviated.0, 0, "{reabbreviated:?}");
+        assert!(
+            !reabbreviated_out.contains("review scope changed"),
+            "{reabbreviated_out}"
+        );
+
         let verdicts_name = storage::names(&repo.0, Path::new(".oms/review-pinned-base"), ".json")
             .unwrap()
             .into_iter()
@@ -5128,6 +5173,7 @@ fn review_gate_timeout_and_pinned_base() {
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-renames",
+                "--full-index",
                 &base_v1,
                 "--",
             ])
