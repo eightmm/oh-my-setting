@@ -3134,7 +3134,7 @@ impl Server<'_> {
             if name == OPEN_LEADS {
                 return Err("Invalid Room.".into());
             }
-            return self.project_lead_conversations(repo, name, args);
+            return self.project_lead_conversations(repo, name, args, meta);
         }
         if self.config.profile == ToolProfile::McpApp {
             return Err("Room-bound Lead controls are not available in this profile.".into());
@@ -3298,6 +3298,9 @@ impl Server<'_> {
                 continue;
             }
             has_authority = true;
+            if prior["mainLead"] == true && name == SEND_LEAD && args["mode"] == "write" {
+                return Err("This provider holds Main; its earlier Lead stays read-only.".into());
+            }
             row["requestId"] = json!(request);
             let resolve = || -> PanelResult<(&'static str, Option<String>)> {
                 let write = name == OPEN_LEADS;
@@ -3701,6 +3704,7 @@ impl Server<'_> {
         repo: &Path,
         name: &str,
         args: &Value,
+        meta: &Value,
     ) -> PanelResult<Value> {
         const PROJECT_LEAD_STAMP: &str = "2026-01-01T00:00:00Z";
         let selected = args
@@ -3740,6 +3744,34 @@ impl Server<'_> {
                 Err(BINDING.to_owned())
             }
         };
+        // A live Main Lead keeps its provider's conversation; only status reads may
+        // name that provider here, and an unreadable Main refuses the rest.
+        let main_lead = if name == LEAD_STATUS {
+            None
+        } else {
+            let d = self
+                .panel_snapshot_projection(repo, meta)
+                .map_err(|_| "The current Main could not be verified.")?;
+            ["main", "conversationMain"].iter().find_map(|k| {
+                let m = &d[*k];
+                (m["coordination"] == "lead-main"
+                    && m["state"].as_str().is_none_or(|s| {
+                        matches!(
+                            s,
+                            "starting"
+                                | "working"
+                                | "running"
+                                | "verifying"
+                                | "waiting_input"
+                                | "waiting_approval"
+                                | "blocked"
+                                | "review"
+                        )
+                    }))
+                .then(|| m["mainLeadProvider"].as_str().map(str::to_owned))
+                .flatten()
+            })
+        };
         let mut rows = Vec::new();
         let mut private = None;
         let mut turn = None;
@@ -3753,6 +3785,9 @@ impl Server<'_> {
             } else {
                 provider
             };
+            if main_lead.as_deref() == Some(canonical) {
+                return Err("Use the existing Main conversation for this Lead.".into());
+            }
             let request = Self::project_lead_request(&key, canonical);
             if (settings || matches!(name, SEND_LEAD | STOP_LEAD) || full_answer)
                 && args["leadRequestId"] != request

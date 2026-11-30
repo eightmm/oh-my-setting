@@ -3766,6 +3766,12 @@ fn desktop_lead_conversations() {
     good(&call(&mut c, send, &uncertain, owner));
     bad(&call(&mut c, send, &message(1, 14), owner), "unresolved");
     assert_eq!(runs(), 9);
+    // A pre-upgrade child of the provider that now holds Main stays read-only.
+    fixture_settings(&source, json!({"leadRoom":true,"mainLeadHeld":true}));
+    let mut held = message(0, 15);
+    held["mode"] = json!("write");
+    bad(&call(&mut c, send, &held, owner), "stays read-only");
+    assert_eq!(runs(), 9);
 }
 
 fn lead_turn_failure_degrades_per_row() {
@@ -4260,6 +4266,56 @@ fn project_scoped_lead_conversations() {
             .unwrap()["mode"],
         "write"
     );
+
+    // A live Main Lead keeps its provider's conversation: status still lists it, every
+    // other action on it is refused before any run, and the other Leads stay usable.
+    let claude_req = status["leads"][1]["requestId"].as_str().unwrap().to_owned();
+    let main_lead = json!({"tool":"panel-main","role":"main","state":"working",
+        "coordination":"lead-main","mainLeadProvider":"codex"});
+    fixture_settings(&source, json!({"projectLead":true,"projectMain":main_lead}));
+    let before = runs();
+    good(&app.tool(read, json!({"project":"approved"})));
+    let turn6 = "10000000-0000-4000-8000-0000000000a6";
+    for (name, extra) in [
+        (
+            send,
+            json!({"turnId":turn6,"text":"Edit file","mode":"write"}),
+        ),
+        (send, json!({"turnId":turn6,"text":"Question"})),
+        (prefs, json!({})),
+        (update_prefs, json!({"revision":rev,"model":"gpt-6-astra"})),
+        ("oms_stop_lead_message", json!({"turnId":turn5})),
+        ("oms_read_lead_stream", json!({"turnId":turn5,"cursor":0})),
+    ] {
+        let mut a = json!({"project":"approved","projectKey":key,"provider":"codex","leadRequestId":codex_req});
+        a.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        bad(&app.tool(name, a), "existing Main conversation");
+    }
+    assert_eq!(runs(), before);
+    good(&app.tool(
+        prefs,
+        json!({"project":"approved","projectKey":key,"provider":"claude","leadRequestId":claude_req}),
+    ));
+    fixture_settings(
+        &source,
+        json!({"projectLead":true,"projectMain":{"state":"done",
+        "coordination":"lead-main","mainLeadProvider":"codex"}}),
+    );
+    good(&app.tool(
+        prefs,
+        json!({"project":"approved","projectKey":key,"provider":"codex","leadRequestId":codex_req}),
+    ));
+    fixture_settings(&source, json!({"projectLead":true,"dashboardExit":3}));
+    bad(
+        &app.tool(
+            prefs,
+            json!({"project":"approved","projectKey":key,"provider":"claude","leadRequestId":claude_req}),
+        ),
+        "could not be verified",
+    );
+    fixture_settings(&source, json!({"projectLead":true}));
 
     // Security boundaries remain enforced: bad projectKey, unknown alias, room in mcp-app, delegated child.
     bad(
@@ -10251,6 +10307,20 @@ fn fake_oms() {
             return;
         }
     }
+    if cfg["projectLead"] == true
+        && args.first().is_some_and(|v| v == "dashboard")
+        && !args.iter().any(|v| v == "--conversation-digest")
+    {
+        if let Some(code) = cfg["dashboardExit"].as_i64() {
+            std::process::exit(code as i32);
+        }
+        let main = cfg.get("projectMain").cloned().unwrap_or(Value::Null);
+        println!(
+            "{}",
+            json!({"schema":1,"kind":"oms-panel-snapshot","dashboard":{"scope":"repository","main":main}})
+        );
+        return;
+    }
     if args.first().is_some_and(|v| v == "dashboard")
         && args.iter().any(|v| v == "--conversation-digest")
     {
@@ -10535,7 +10605,11 @@ fn fake_oms() {
                 row["status"] = json!("started");
                 std::fs::write(&path, row.to_string()).unwrap();
             }
-            "desktop-lead-status" => (),
+            "desktop-lead-status" => {
+                if cfg["mainLeadHeld"] == true && *provider == "codex" && !absent {
+                    row["mainLead"] = json!(true);
+                }
+            }
             other => panic!("unexpected lead command {other}"),
         }
         println!("{row}");

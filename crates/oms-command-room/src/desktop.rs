@@ -679,8 +679,17 @@ impl Room<'_> {
             }
             return Ok(main);
         }
+        // A pre-upgrade child of the provider that now holds Main stays read-only.
+        let held = retained.text("status") != "not_found"
+            && self
+                .main_lead_receipt(&room, consumer, &provider, operations.as_ref())
+                .is_ok_and(|main| main.is_some());
         drop(operations);
         if !open {
+            let mut retained = retained;
+            if held {
+                retained.set("mainLead", true);
+            }
             return Ok(retained);
         }
         // Replay the exact recorded join, including its original display name.

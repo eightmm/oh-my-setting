@@ -551,6 +551,25 @@ test('a marked Main is one Lead in the roster, keeps its own conversation and ex
   assert.equal(read.args.room,main.room);
 });
 
+test('clearing the project returns a rostered Main card to its anchor',async()=>{
+  const p=await panel(['one'],mainLeadDashboard(),{locale:'en',tools:{[managedRead]:a=>mainLeadStatus(a)}});
+  assert.ok(descendants(p.get('leads')).includes(p.get('main-card')));
+  p.get('main-anchor').replaceChildren(); // a real DOM append moved the card out
+  p.run('clearProject()');
+  assert.deepEqual(p.get('main-anchor').children,[p.get('main-card')]);
+  assert.ok(!descendants(p.get('leads')).includes(p.get('main-card')));
+});
+
+test('an app-host Main Lead card offers no project consultation',async()=>{
+  const observed={id:'observed-main',tool:'panel-main',role:'main',room:'observed-room',provider:'codex',state:'working',coordination:'lead-main',mainLeadProvider:'codex'};
+  const p=await panel(['one'],{conversationBinding:'unconfirmed',currentRoom:observed.room,main:observed},{readOnly:true,locale:'en',tools:{
+    oms_list_projects:()=>({projects:['one'],projectKeys:{one:'b'.repeat(64)},binding:'catalog',readOnly:true,leadChat:true}),
+    [managedRead]:a=>({...leadStatus(a,'ready'),room:null})}});
+  assert.ok(descendants(p.get('leads').children[0]).includes(p.get('main-card')));
+  assert.equal(p.run("lSl.get('codex').open.hidden"),true);
+  assert.equal(p.run("lSl.get('claude').open.hidden"),false);
+});
+
 test('Main Lead identity is never inferred from provider, Pi, a stale snapshot or a foreign receipt',async()=>{
   for(const alter of [
     d=>delete d.conversationMain.coordination,

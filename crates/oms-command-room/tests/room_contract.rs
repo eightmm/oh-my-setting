@@ -1612,11 +1612,14 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
                 let recovered = success(lead("desktop-lead-status", &digest, canonical, &[]));
                 assert_eq!(recovered, linked);
                 if provider == "codex" {
+                    let mut held = linked.clone();
+                    held.set("mainLead", true);
                     assert_eq!(
                         success(native_lead("desktop-lead-status", provider, &[], current)),
-                        linked,
-                        "an existing child receipt remains observable after the Main changes role"
+                        held,
+                        "an existing child receipt stays observable, marked read-only, after the Main changes role"
                     );
+                    assert!(linked.get("mainLead").is_none());
                     assert!(
                         !success(native_lead(
                             "desktop-lead-open",

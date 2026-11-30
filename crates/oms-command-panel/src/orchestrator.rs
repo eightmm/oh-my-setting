@@ -2844,8 +2844,6 @@ impl<'a> Panel<'a> {
                 "task",
                 "task-id",
                 "native-result",
-                "native-reconcile",
-                "native-adopt",
                 "account",
                 "model",
                 "reasoning-effort",
@@ -6462,7 +6460,10 @@ fn run_with_host(
     let tx = store.transaction("panel-provider-sessions", Duration::from_secs(3))?;
     let panel = Panel::load(repo, &room, services, stop)?;
     tx.check()?;
-    if !options.has("lead") && panel.main_lead_attempt(provider)?.is_some() {
+    // Top-level native reconcile/adopt reach here as "codex" without --orchestrator;
+    // they settle retained assignments and must not be read as a Main Lead request.
+    let native = options.has("native-reconcile") || options.has("native-adopt");
+    if !options.has("lead") && !native && panel.main_lead_attempt(provider)?.is_some() {
         let value = panel.reuse_main_lead(provider, options, host, &tx)?;
         return Ok((0, json(&value)?, vec![]));
     }
@@ -10579,6 +10580,39 @@ pub(crate) mod tests {
                             "{}",
                             err.message
                         );
+                    }
+                    if provider == "codex" {
+                        // Settling retained assignments never needs a live Codex child,
+                        // so these modes are never answered by Main Lead reuse.
+                        let sha = "0".repeat(64);
+                        for mode in [
+                            vec![
+                                "--native-reconcile",
+                                MAIN,
+                                "--result-sha256",
+                                &sha,
+                                "--decision",
+                                "blocked",
+                            ],
+                            vec!["--native-adopt", MAIN, "--assignment-sha256", &sha],
+                        ] {
+                            let mut args = vec!["--room", ROOM];
+                            args.extend(mode);
+                            let opts = Options::parse(&commands::strings(&args)).unwrap();
+                            match run_with_host(&spy.repo, provider, &opts, &spy, &spy.stop, &host)
+                            {
+                                Ok(out) => assert_ne!(
+                                    serde_json::from_slice::<Value>(&out.1).unwrap()["reused"],
+                                    true
+                                ),
+                                Err(err) => assert!(
+                                    !err.message.contains("this provider is the Main Lead"),
+                                    "{}",
+                                    err.message
+                                ),
+                            }
+                        }
+                        spy.calls.borrow_mut().clear();
                     }
                     if provider != "antigravity" {
                         let opts = Options::parse(&commands::strings(&[
