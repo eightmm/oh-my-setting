@@ -1328,6 +1328,16 @@ struct RunningMcpServer {
     age: Option<String>,
     profile: Option<String>,
     panel_version: Option<String>,
+    cmdline: Vec<u8>,
+    /// No thread has a child process, so no tool call is running a command.
+    idle: bool,
+    /// The parent executable lives under a `claude` or `.claude` directory,
+    /// or is named exactly `agy`. Claude Code and the agy CLI redial a closed
+    /// stdio server on the next call; Codex 0.172 does not, and replaced agy
+    /// binaries and Antigravity's `language_server` were not probed (#505).
+    redial_host: bool,
+    /// The server catches SIGUSR1, so it re-execs the installed build in place.
+    handoff: bool,
 }
 
 fn proc_file_bytes(
@@ -1450,6 +1460,43 @@ fn parse_mcp_environ(raw: &[u8]) -> (Option<String>, Option<String>) {
     (profile, panel_version)
 }
 
+fn parent_ppid(pid_fd: rustix::fd::BorrowedFd<'_>, uid: u32) -> Option<u32> {
+    let raw = proc_file_bytes(pid_fd, "stat", Some(uid), 4096)?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    text.rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// SIGUSR1 is in the process's caught-signal mask.
+fn catches_usr1(status: &[u8]) -> bool {
+    std::str::from_utf8(status)
+        .ok()
+        .and_then(|text| text.lines().find_map(|l| l.strip_prefix("SigCgt:")))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & (1 << (10 - 1)) != 0)
+}
+
+fn process_idle(pid_path: &Path) -> bool {
+    let Ok(tasks) = fs::read_dir(pid_path.join("task")) else {
+        return false;
+    };
+    let mut seen = false;
+    for task in tasks {
+        let Ok(children) = task.and_then(|t| fs::read(t.path().join("children"))) else {
+            return false;
+        };
+        if children.iter().any(|b| !b.is_ascii_whitespace()) {
+            return false;
+        }
+        seen = true;
+    }
+    seen
+}
+
 fn scan_mcp_servers(proc_root: &Path) -> Option<Vec<RunningMcpServer>> {
     use std::os::unix::fs::MetadataExt;
     let proc_fd = rustix::fs::open(
@@ -1511,6 +1558,7 @@ fn scan_mcp_servers(proc_root: &Path) -> Option<Vec<RunningMcpServer>> {
             .map(|raw| parse_mcp_environ(&raw))
             .unwrap_or((None, None));
         let age = parse_process_age(borrowed, uid, uptime);
+        let pid_path = proc_root.join(pid_str);
         servers.push(RunningMcpServer {
             pid,
             home,
@@ -1518,10 +1566,127 @@ fn scan_mcp_servers(proc_root: &Path) -> Option<Vec<RunningMcpServer>> {
             age,
             profile,
             panel_version,
+            idle: process_idle(&pid_path),
+            redial_host: parent_ppid(borrowed, uid)
+                .and_then(|ppid| fs::read_link(proc_root.join(ppid.to_string()).join("exe")).ok())
+                .is_some_and(|exe| {
+                    exe.file_name().is_some_and(|name| name == "agy")
+                        || exe
+                            .components()
+                            .any(|c| matches!(c.as_os_str().to_str(), Some("claude" | ".claude")))
+                }),
+            handoff: proc_file_bytes(borrowed, "status", Some(uid), 64 * 1024)
+                .is_some_and(|raw| catches_usr1(&raw)),
+            cmdline,
         });
     }
     servers.sort_by_key(|s| s.pid);
     Some(servers)
+}
+
+/// This install's running MCP servers (current user, same install owner) and
+/// the installed native revision, or why they could not be compared.
+fn owned_mcp_servers(
+    paths: &Paths,
+    proc_root: &Path,
+) -> std::result::Result<(String, Vec<RunningMcpServer>), &'static str> {
+    let servers =
+        scan_mcp_servers(proc_root).ok_or("running OMS MCP servers could not be inspected")?;
+    let row = paths.load().ok().flatten();
+    let installed = row
+        .as_ref()
+        .and_then(|row| receipt::native_revision(row).map(str::to_owned));
+    // Servers dispatched from another install root belong to that install, not this one;
+    // without an owner and revision there is nothing host-independent to compare.
+    let (Some(owner), Some(installed)) = (
+        row.as_ref().and_then(|row| receipt::owner(row).ok()),
+        installed,
+    ) else {
+        return Err("running OMS MCP servers not compared; install receipt unavailable");
+    };
+    let servers = servers
+        .into_iter()
+        .filter(|server| r::physical(&server.home).is_ok_and(|home| home == owner))
+        .collect();
+    Ok((installed, servers))
+}
+
+/// Replace this install's idle stale MCP servers with the installed build.
+/// A server that catches SIGUSR1 gets it and re-execs in place, so any host
+/// keeps its connection; an older one gets TERM only when its host redials
+/// (Claude Code, agy CLI). Best effort: it never fails the caller and sends
+/// one signal to a pidfd-pinned process whose command line and caught-signal
+/// mask still match the scan. Returns one summary line.
+pub(crate) fn retire_stale_mcp_servers(paths: &Paths) -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    retire_stale_at(paths, Path::new("/proc"), signal_unchanged)
+}
+
+fn retire_stale_at(
+    paths: &Paths,
+    proc_root: &Path,
+    signal: impl Fn(u32, &[u8], bool) -> bool,
+) -> Option<String> {
+    let (installed, servers) = owned_mcp_servers(paths, proc_root).ok()?;
+    let stale = servers
+        .iter()
+        .filter(|server| server.revision != installed)
+        .collect::<Vec<_>>();
+    if stale.is_empty() {
+        return None;
+    }
+    let me = std::process::id();
+    let (mut handed, mut ended) = (0, 0);
+    for s in stale.iter().filter(|s| s.idle && s.pid != me) {
+        if s.handoff && signal(s.pid, &s.cmdline, true) {
+            handed += 1;
+        } else if !s.handoff && s.redial_host && signal(s.pid, &s.cmdline, false) {
+            ended += 1;
+        }
+    }
+    let left = stale.len() - handed - ended;
+    let mut line = format!(
+        "mcp servers: signalled {handed} stale OMS MCP server(s) to hand off to the installed build in place; ended {ended} older idle one(s) whose Claude Code or agy host starts the installed build on the next call"
+    );
+    if left > 0 {
+        line.push_str(&format!(
+            "; {left} busy or older stale server(s) on a host that does not redial left running (oms doctor lists them)"
+        ));
+    }
+    Some(line)
+}
+
+/// Send USR1 (`handoff`) or TERM. USR1 kills a process that does not catch
+/// it, so the mask is read again after the pidfd pins the process.
+#[cfg(target_os = "linux")]
+fn signal_unchanged(pid: u32, cmdline: &[u8], handoff: bool) -> bool {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+    let Some(id) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    let Ok(fd) = pidfd_open(id, PidfdFlags::empty()) else {
+        return false;
+    };
+    // The pidfd pins one process; a reused pid shows a different command line.
+    if fs::read(format!("/proc/{pid}/cmdline")).ok().as_deref() != Some(cmdline) {
+        return false;
+    }
+    let signal = if handoff {
+        if !fs::read(format!("/proc/{pid}/status")).is_ok_and(|raw| catches_usr1(&raw)) {
+            return false;
+        }
+        Signal::USR1
+    } else {
+        Signal::TERM
+    };
+    pidfd_send_signal(fd, signal).is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal_unchanged(_: u32, _: &[u8], _: bool) -> bool {
+    false
 }
 
 /// Read-only inspection of running OMS MCP servers for the current user.
@@ -1536,33 +1701,10 @@ fn mcp_servers_at(paths: &Paths, proc_root: Option<&Path>) -> Vec<Value> {
             "running OMS MCP servers were not inspected on this platform",
         )];
     };
-    let Some(servers) = scan_mcp_servers(proc_root) else {
-        return vec![finding(
-            SECTION,
-            "info",
-            "running OMS MCP servers could not be inspected",
-        )];
+    let (installed, servers) = match owned_mcp_servers(paths, proc_root) {
+        Ok(found) => found,
+        Err(message) => return vec![finding(SECTION, "info", message)],
     };
-    let row = paths.load().ok().flatten();
-    let installed = row
-        .as_ref()
-        .and_then(|row| receipt::native_revision(row).map(str::to_owned));
-    // Servers dispatched from another install root belong to that install, not this one;
-    // without an owner and revision there is nothing host-independent to compare.
-    let (Some(owner), Some(installed)) = (
-        row.as_ref().and_then(|row| receipt::owner(row).ok()),
-        installed,
-    ) else {
-        return vec![finding(
-            SECTION,
-            "info",
-            "running OMS MCP servers not compared; install receipt unavailable",
-        )];
-    };
-    let servers = servers
-        .into_iter()
-        .filter(|server| r::physical(&server.home).is_ok_and(|home| home == owner))
-        .collect::<Vec<_>>();
     let stale = servers
         .iter()
         .filter(|server| server.revision != installed)
@@ -1592,15 +1734,23 @@ fn mcp_servers_at(paths: &Paths, proc_root: Option<&Path>) -> Vec<Value> {
         if let Some(panel) = &server.panel_version {
             details.push(format!("OMS_MCP_PANEL_RESOURCE_VERSION={panel}"));
         }
+        let pid = server.pid;
+        let recycle = if server.handoff {
+            format!("`kill -USR1 {pid}` hands it to the installed build in place")
+        } else if server.redial_host {
+            format!(
+                "ending only pid {pid} makes its Claude Code or agy host start a fresh server on its next call"
+            )
+        } else {
+            "its host is not known to redial, so reconnect or restart that conversation's OMS MCP server".to_owned()
+        };
         rows.push(finding(
             SECTION,
             "warn",
             format!(
-                "pid {} serves older build {} ({}); reconnect or restart the host's OMS MCP server for that conversation; ending only pid {} makes the host start a fresh server on its next call",
-                server.pid,
+                "pid {pid} serves older build {} ({}); {recycle}",
                 &server.revision[..12],
                 details.join(", "),
-                server.pid,
             ),
         ));
     }
@@ -2987,7 +3137,7 @@ mod tests {
         assert!(msg.contains("OMS_MCP_TOOL_PROFILE=full"), "{msg}");
         assert!(msg.contains("OMS_MCP_PANEL_RESOURCE_VERSION=v34"), "{msg}");
         assert!(msg.contains("reconnect or restart"), "{msg}");
-        assert!(msg.contains("ending only pid 202"), "{msg}");
+        assert!(msg.contains("not known to redial"), "{msg}");
         let rendered = doc.to_string();
         for forbidden in [
             "pid 201",
@@ -3053,6 +3203,61 @@ mod tests {
             "{capped}"
         );
 
+        // The install sweep hands off idle stale servers that catch USR1 and
+        // ends older idle ones only under a host that redials.
+        let stale_argv = [
+            stale_bin.to_str().unwrap(),
+            "--oms-dispatch",
+            source_str,
+            &stale_rev,
+            "--",
+            "mcp-server",
+        ];
+        let codex = ".codex/packages/standalone/bin/codex";
+        for (pid, parent, host, children, mask) in [
+            (400, 900, ".claude/remote/ccd-cli/2.1.330", "", "4002"),
+            (401, 901, codex, "", "4002"),
+            (402, 900, ".claude/remote/ccd-cli/2.1.330", "555 ", "4002"),
+            (403, 902, ".local/bin/agy", "", "4002"),
+            (404, 903, ".local/bin/agy.1795.old (deleted)", "", "4002"),
+            (
+                405,
+                904,
+                ".antigravity-hub-server/bin/2.35.2-x64/language_server",
+                "",
+                "4002",
+            ),
+            (406, 901, codex, "", "4202"),
+            (407, 901, codex, "555 ", "4202"),
+        ] {
+            write_proc(pid, &stale_argv, &[], None);
+            let dir = proc_dir.join(pid.to_string());
+            fs::write(dir.join("stat"), format!("{pid} (oms) S {parent} 0 0\n")).unwrap();
+            fs::write(
+                dir.join("status"),
+                format!("Name:\toms\nSigCgt:\t000000000000{mask}\n"),
+            )
+            .unwrap();
+            fs::create_dir_all(dir.join("task/1")).unwrap();
+            fs::write(dir.join("task/1/children"), children).unwrap();
+            fs::create_dir_all(proc_dir.join(parent.to_string())).unwrap();
+            let _ = symlink(scratch.0.join(host), proc_dir.join(format!("{parent}/exe")));
+        }
+        let signalled = std::cell::RefCell::new(Vec::new());
+        let line = retire_stale_at(&paths, &proc_dir, |pid, cmdline, handoff| {
+            assert!(cmdline.ends_with(b"--\0mcp-server\0"));
+            signalled.borrow_mut().push((pid, handoff));
+            true
+        })
+        .unwrap();
+        assert_eq!(
+            *signalled.borrow(),
+            [(400, false), (403, false), (406, true)]
+        );
+        assert!(line.contains("signalled 1 stale"), "{line}");
+        assert!(line.contains("ended 2 older"), "{line}");
+        assert!(line.contains("27 busy or older"), "{line}");
+
         // Non-Linux callers pass None and emit a single info row.
         let uninspected = mcp_servers_at(&paths, None);
         assert_eq!(uninspected.len(), 1);
@@ -3064,6 +3269,31 @@ mod tests {
                 .unwrap()
                 .contains("not inspected")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_server_signal_requires_unchanged_command_line() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        // spawn can return before the child's exec replaces its command line.
+        let mut cmdline = Vec::new();
+        for _ in 0..200 {
+            cmdline = fs::read(format!("/proc/{}/cmdline", child.id())).unwrap();
+            if cmdline.starts_with(b"sleep") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!signal_unchanged(child.id(), b"sleep\x0031\0", false));
+        // sleep does not catch USR1, which would kill it.
+        assert!(!signal_unchanged(child.id(), &cmdline, true));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(signal_unchanged(child.id(), &cmdline, false));
+        assert_eq!(child.wait().unwrap().signal(), Some(15));
     }
 
     #[cfg(target_os = "linux")]

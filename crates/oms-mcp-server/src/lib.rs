@@ -323,6 +323,13 @@ impl<'a> Server<'a> {
             .canonicalize()
             .map_err(|e| format!("error: invalid repository path: {e}"))?)
     }
+    /// Continue a session another build of this server negotiated on the
+    /// same stdio. An unsupported protocol keeps the default.
+    pub fn resume(&mut self, protocol: &str) {
+        if let Some(p) = self.supported_protocols().iter().find(|p| **p == protocol) {
+            self.protocol = p;
+        }
+    }
     fn supported_protocols(&self) -> &'static [&'static str] {
         if self.config.profile.is_panel() {
             PANEL_PROTOCOLS
@@ -338,7 +345,8 @@ impl<'a> Server<'a> {
             .unwrap_or(self.protocol)
     }
     fn capabilities(&self, protocol: &str) -> Value {
-        let mut c = json!({"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false}});
+        // Lists change only when an in-place handoff serves a newer build.
+        let mut c = json!({"tools":{"listChanged":true},"resources":{"subscribe":false,"listChanged":true}});
         if !self.config.profile.is_panel() && self.config.tasks_extension && protocol == MODERN {
             c["extensions"] = json!({EXTENSION:{}});
         }
@@ -600,7 +608,7 @@ pub fn serve<R: BufRead, W: Write>(
     config: Config,
 ) -> io::Result<()> {
     let mut server = Server::new(source_root, caller_cwd, interrupted, config)?;
-    serve_server(&mut server, interrupted, reader, writer)
+    serve_server(&mut server, interrupted, None, reader, writer).map(drop)
 }
 /// [`serve`] with a host-supplied [`CommandExecutor`] (for example an
 /// in-process router that never spawns a child).
@@ -614,21 +622,33 @@ pub fn serve_with_services<R: BufRead, W: Write>(
     executor: Arc<dyn CommandExecutor>,
 ) -> io::Result<()> {
     let mut server = Server::with_executor(source_root, caller_cwd, interrupted, config, executor)?;
-    serve_server(&mut server, interrupted, reader, writer)
+    serve_server(&mut server, interrupted, None, reader, writer).map(drop)
 }
 fn serve_server<R: BufRead, W: Write>(
     server: &mut Server<'_>,
     interrupted: &AtomicBool,
+    handoff: Option<&AtomicBool>,
     reader: &mut R,
     writer: &mut W,
-) -> io::Result<()> {
-    read_records(interrupted, reader, |record| {
+) -> io::Result<bool> {
+    read_records(interrupted, handoff, reader, |record| {
         let response = match record {
             Ok(message) => server.handle_value(&message),
             Err(error) => Some(error),
         };
         write_response(writer, response)
     })
+}
+
+/// After a handoff to a newer build, tell the client both lists may differ.
+pub fn announce_list_changes(writer: &mut impl Write) -> io::Result<()> {
+    for method in [
+        "notifications/tools/list_changed",
+        "notifications/resources/list_changed",
+    ] {
+        write_response(writer, Some(json!({"jsonrpc":"2.0","method":method})))?;
+    }
+    Ok(())
 }
 
 fn write_response(writer: &mut impl Write, response: Option<Value>) -> io::Result<()> {
@@ -640,11 +660,15 @@ fn write_response(writer: &mut impl Write, response: Option<Value>) -> io::Resul
     Ok(())
 }
 
+/// Returns true when it stopped for a handoff: `handoff` was set and the
+/// reader reported `Interrupted` with no record partly read, so nothing it
+/// consumed is left unanswered.
 fn read_records(
     interrupted: &AtomicBool,
+    handoff: Option<&AtomicBool>,
     reader: &mut impl BufRead,
     mut handle: impl FnMut(Result<Value, Value>) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     loop {
         if interrupted.load(Ordering::Relaxed) {
             break;
@@ -654,7 +678,15 @@ fn read_records(
         let mut seen = false;
         let mut ended = false;
         loop {
-            let buffer = reader.fill_buf()?;
+            let buffer = match reader.fill_buf() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    if !seen && handoff.is_some_and(|h| h.load(Ordering::SeqCst)) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                result => result?,
+            };
             if buffer.is_empty() {
                 break;
             }
@@ -699,21 +731,26 @@ fn read_records(
         };
         handle(parsed)?;
     }
-    Ok(())
+    Ok(false)
 }
 
 impl Server<'_> {
     /// Serve native stdio. Desktop content tabs may fetch their document while
     /// a project query is running. Serialize all runtime calls on one bounded
     /// worker, and write complete, ID-correlated responses from either thread.
+    /// A handoff stops reading at a record boundary, answers every accepted
+    /// request, and returns the negotiated protocol; unread input stays on stdin.
     pub fn serve_connection(
         mut self,
         reader: &mut impl BufRead,
         writer: &mut (impl Write + Send),
-    ) -> io::Result<()> {
+        handoff: Option<&AtomicBool>,
+    ) -> io::Result<Option<&'static str>> {
+        let protocol = |handed: bool, server: &Self| handed.then_some(server.protocol);
         if !self.config.profile.is_panel() {
             let stop = self.interrupted;
-            return serve_server(&mut self, stop, reader, writer);
+            let handed = serve_server(&mut self, stop, handoff, reader, writer)?;
+            return Ok(protocol(handed, &self));
         }
         let mut runtime = self.clone();
         self.open_snapshot = false;
@@ -748,7 +785,7 @@ impl Server<'_> {
                 }
                 Ok(())
             });
-            let input = read_records(self.interrupted, reader, |record| {
+            let input = read_records(self.interrupted, handoff, reader, |record| {
                 let request = match record {
                     Ok(message) => message,
                     Err(error) => return write(Some(error)),
@@ -783,7 +820,7 @@ impl Server<'_> {
             worker
                 .join()
                 .map_err(|_| io::Error::other("OMS panel worker stopped"))??;
-            input
+            Ok(protocol(input?, &self))
         })
     }
 }
@@ -800,10 +837,11 @@ pub fn peer_owner(arguments: &[std::ffi::OsString]) -> io::Result<()> {
 mod read_records_tests {
     use super::*;
 
-    /// Serves `bytes`, then reports EOF; with `signal`, the flag is set at that
-    /// EOF as the stdio wake reader does when a signal arrives.
+    /// Serves `chunks` in order, where `None` is one `Interrupted` read as the
+    /// stdio wake reader reports a handoff signal; then reports EOF. With
+    /// `signal`, the shutdown flag is set at that EOF.
     struct Input<'a> {
-        bytes: &'a [u8],
+        chunks: Vec<Option<&'a [u8]>>,
         flag: &'a AtomicBool,
         signal: bool,
     }
@@ -814,40 +852,80 @@ mod read_records_tests {
     }
     impl BufRead for Input<'_> {
         fn fill_buf(&mut self) -> io::Result<&[u8]> {
-            if self.bytes.is_empty() && self.signal {
-                self.flag.store(true, Ordering::SeqCst);
+            while self.chunks.first() == Some(&Some(&[][..])) {
+                self.chunks.remove(0);
             }
-            Ok(self.bytes)
+            match self.chunks.first() {
+                Some(None) => {
+                    self.chunks.remove(0);
+                    Err(io::ErrorKind::Interrupted.into())
+                }
+                Some(Some(bytes)) => Ok(bytes),
+                None => {
+                    if self.signal {
+                        self.flag.store(true, Ordering::SeqCst);
+                    }
+                    Ok(&[])
+                }
+            }
         }
         fn consume(&mut self, n: usize) {
-            self.bytes = &self.bytes[n..];
+            if let Some(Some(bytes)) = self.chunks.first_mut() {
+                *bytes = &bytes[n..];
+            }
         }
     }
 
-    fn dispatched(bytes: &[u8], signal: bool) -> usize {
+    fn dispatched(chunks: Vec<Option<&[u8]>>, signal: bool, handoff: bool) -> (usize, bool) {
         let flag = AtomicBool::new(false);
+        let handoff = AtomicBool::new(handoff);
         let mut input = Input {
-            bytes,
+            chunks,
             flag: &flag,
             signal,
         };
         let mut count = 0;
-        read_records(&flag, &mut input, |record| {
+        let handed = read_records(&flag, Some(&handoff), &mut input, |record| {
             assert!(record.is_ok());
             count += 1;
             Ok(())
         })
         .unwrap();
-        count
+        (count, handed)
     }
 
     #[test]
     fn shutdown_discards_only_an_unterminated_record() {
-        let partial = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-        assert_eq!(dispatched(partial, true), 0);
-        assert_eq!(dispatched(partial, false), 1);
-        let complete = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}
-"#;
-        assert_eq!(dispatched(complete, true), 1);
+        let partial = &br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#[..];
+        assert_eq!(dispatched(vec![Some(partial)], true, false), (0, false));
+        assert_eq!(dispatched(vec![Some(partial)], false, false), (1, false));
+        let complete = &b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"[..];
+        assert_eq!(dispatched(vec![Some(complete)], true, false), (1, false));
+    }
+
+    #[test]
+    fn handoff_stops_only_between_records() {
+        let (head, tail) = (&br#"{"id":1,"method":"ping""#[..], &b"}\n"[..]);
+        let next = &b"{\"id\":2,\"method\":\"ping\"}\n"[..];
+        // Idle: stop before reading anything.
+        assert_eq!(dispatched(vec![None, Some(next)], false, true), (0, true));
+        // Mid-record: finish the record, then stop at the next boundary.
+        assert_eq!(
+            dispatched(
+                vec![Some(head), None, Some(tail), None, Some(next)],
+                false,
+                true
+            ),
+            (1, true)
+        );
+        // Without a requested handoff an interrupted read is retried.
+        assert_eq!(
+            dispatched(
+                vec![None, Some(head), None, Some(tail), Some(next)],
+                false,
+                false
+            ),
+            (2, false)
+        );
     }
 }

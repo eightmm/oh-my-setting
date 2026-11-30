@@ -184,6 +184,11 @@ pub(super) fn validate(name: &str, args: &Value, provider: Option<&str>) -> Pane
         crate::output::outbound(args["text"].as_str().unwrap().as_bytes(), &Value::Null)
             .map_err(|_| "OMS withheld this message during its outbound scan.")?;
     }
+    if let Some(mode) = args.get("mode")
+        && (name != SEND_LEAD || !matches!(mode.as_str(), Some("read-only" | "write")))
+    {
+        return Err("Invalid Lead execution mode.".into());
+    }
     if name == READ_STREAM && args["cursor"].as_u64().is_none_or(|c| c > 131_072) {
         return Err("Invalid stream cursor.".into());
     }
@@ -285,7 +290,22 @@ impl<'a> Conversation<'a> {
             })
             .transpose()
     }
-    fn binding(&self, id: &str, digest: &str, route: &Value, fresh: bool) -> String {
+    fn binding(&self, id: &str, digest: &str, route: &Value, fresh: bool, write: bool) -> String {
+        if write {
+            return hash(
+                json!([
+                    "lead-message-write-v1",
+                    self.scope,
+                    self.lead["request"],
+                    id,
+                    digest,
+                    route["model"],
+                    route["effort"],
+                    fresh
+                ])
+                .to_string(),
+            );
+        }
         if fresh {
             return hash(
                 json!([
@@ -334,16 +354,19 @@ impl<'a> Conversation<'a> {
         };
         let text = v["text"].as_str().filter(|s| text_ok(s)).ok_or(INVALID)?;
         let digest = hash(text);
-        if v.get("fresh").is_some_and(|f| !f.is_boolean()) {
+        if v.get("fresh").is_some_and(|f| !f.is_boolean())
+            || v.get("write").is_some_and(|w| !w.is_boolean())
+        {
             return Err(INVALID.into());
         }
         let fresh = v.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+        let write = v.get("write").and_then(Value::as_bool).unwrap_or(false);
         if v["id"] != id
             || v["scope"] != self.scope
             || v["digest"] != digest
             || v.get("route")
                 .is_some_and(|r| settings::selection(self.provider, r).is_err())
-            || v["binding"] != self.binding(id, &digest, &v["route"], fresh)
+            || v["binding"] != self.binding(id, &digest, &v["route"], fresh, write)
             || !v["at"].is_string()
             || !(v["previous"].is_null()
                 || v["previous"]
@@ -447,6 +470,10 @@ impl<'a> Conversation<'a> {
             Some((
                 record["digest"].as_str().ok_or_else(invalid)?,
                 &record["route"],
+                record
+                    .get("write")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             )),
         )
         .map_err(|_| invalid())?
@@ -542,6 +569,7 @@ impl<'a> Conversation<'a> {
             .get("newSession")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let write = args.get("mode").and_then(Value::as_str) == Some("write");
         // The kickoff has already exited. Its same private inode lock serializes
         // all panel writers across app processes; reads don't create/take a lock.
         let _guard = self.dir.lock().map_err(
@@ -550,7 +578,8 @@ impl<'a> Conversation<'a> {
         check()?;
         if let Some(prior) = self.record(id)? {
             let prior_fresh = prior.get("fresh").and_then(Value::as_bool).unwrap_or(false);
-            if prior["text"] != text || prior_fresh != fresh {
+            let prior_write = prior.get("write").and_then(Value::as_bool).unwrap_or(false);
+            if prior["text"] != text || prior_fresh != fresh || prior_write != write {
                 return Err("That message ID already belongs to different text.".into());
             }
             return Ok(());
@@ -579,11 +608,14 @@ impl<'a> Conversation<'a> {
         if settings.is_some() {
             self.check_selection(server, &route)?;
         }
-        let binding = self.binding(id, &digest, &route, fresh);
+        let binding = self.binding(id, &digest, &route, fresh, write);
         let op = assignment_address(self.lead, &binding).ok_or(INVALID)?;
         let mut record = json!({"id":id,"route":route,"scope":self.scope,"binding":binding,"digest":digest,"text":text,"previous":previous,"at":crate::storage::now()});
         if fresh {
             record["fresh"] = json!(true);
+        }
+        if write {
+            record["write"] = json!(true);
         }
         self.bound()?;
         self.dir
@@ -617,6 +649,7 @@ impl<'a> Conversation<'a> {
             &binding,
             settings,
             resume.as_deref(),
+            write,
         );
         // A physical launch requires mkdir of this operation before spawn; that
         // helper never removes it. Only the original writer may attest a synchronous
@@ -842,6 +875,10 @@ impl<'a> Conversation<'a> {
         })?;
         self.bound()?;
         check()?;
+        let write = record
+            .get("write")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let checked = checked_peer_directory(
             self.repo,
             self.lead,
@@ -849,7 +886,11 @@ impl<'a> Conversation<'a> {
             self.thread,
             binding,
             true,
-            Some((record["digest"].as_str().ok_or(INVALID)?, &record["route"])),
+            Some((
+                record["digest"].as_str().ok_or(INVALID)?,
+                &record["route"],
+                write,
+            )),
         )?
         .ok_or(INVALID)?;
         if self.record(id)?.as_ref() != Some(&record)
@@ -896,6 +937,10 @@ impl<'a> Conversation<'a> {
         let binding = record["binding"].as_str().ok_or(INVALID)?;
         let op = assignment_address(self.lead, binding).ok_or(INVALID)?;
         let digest = record["digest"].as_str().ok_or(INVALID)?;
+        let write = record
+            .get("write")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let checked = checked_peer_directory(
             self.repo,
             self.lead,
@@ -903,7 +948,7 @@ impl<'a> Conversation<'a> {
             self.thread,
             binding,
             true,
-            Some((digest, &record["route"])),
+            Some((digest, &record["route"], write)),
         )?;
         let log = match checked {
             None => Vec::new(),
@@ -923,8 +968,8 @@ impl<'a> Conversation<'a> {
         if start > log.len() || (start > 0 && log[start - 1] != b'\n') {
             return Err("Invalid stream cursor.".into());
         }
-        let (mut text, mut tool, mut end, mut at) =
-            (String::new(), Value::Null, Value::Null, start);
+        let (mut text, mut tool, mut tools, mut end, mut at) =
+            (String::new(), Value::Null, Vec::new(), Value::Null, start);
         for line in log[start..].split_inclusive(|b| *b == b'\n') {
             if !line.ends_with(b"\n") {
                 break;
@@ -933,7 +978,11 @@ impl<'a> Conversation<'a> {
             let chunk = || row["text"].as_str().ok_or(INVALID);
             match row["kind"].as_str() {
                 Some("text") => text.push_str(chunk()?),
-                Some("tool") => tool = json!(chunk()?),
+                Some("tool") => {
+                    let line = chunk()?;
+                    tool = json!(line);
+                    tools.push(json!(line));
+                }
                 Some(kind @ ("withheld" | "truncated")) => end = json!(kind),
                 _ => return Err(INVALID.into()),
             }
@@ -944,7 +993,16 @@ impl<'a> Conversation<'a> {
         if self.record(id)?.as_ref() != Some(&record) {
             return Err(INVALID.into());
         }
-        Ok(json!({"turnId":id,"status":status,"text":text,"tool":tool,"end":end,"cursor":at}))
+        Ok(
+            json!({"turnId":id,"status":status,"text":text,"tool":tool,"tools":tools,"end":end,"cursor":at}),
+        )
+    }
+    pub fn session_summary(&self, server: &Server<'_>) -> PanelResult<Value> {
+        let saved = self.current_settings()?;
+        let (native, served) = self
+            .native_invocation(server)
+            .unwrap_or((Value::Null, Value::Null));
+        Ok(json!({"selection":saved["selection"],"lastServed":served,"nativeSession":native}))
     }
     pub fn exchange(
         &self,
@@ -985,8 +1043,12 @@ impl<'a> Conversation<'a> {
             let Some(id) = &cursor else { break };
             let r = self.record(id)?.ok_or(INVALID)?;
             let (status, answer) = self.observe(server, &r)?;
-            let user =
-                json!({"role":"user","text":r["text"],"turnId":id,"at":r["at"],"status":status});
+            let mode = if r.get("write").and_then(Value::as_bool).unwrap_or(false) {
+                "write"
+            } else {
+                "read-only"
+            };
+            let user = json!({"role":"user","text":r["text"],"turnId":id,"at":r["at"],"status":status,"mode":mode});
             let size = user.to_string().len() + answer.as_ref().map_or(0, |v| v.to_string().len());
             if bytes + size > 28_000 && !page.is_empty() {
                 break;

@@ -1126,6 +1126,130 @@ fn settle_review_and_recommend_parity() {
             })
     }));
 
+    // A worker whose own patch landed through `oms patch-land` settles as landed; the landing
+    // row carries no attempt id or verify exit (its admission does), and a same-task sibling
+    // with another patch stays undecided.
+    let landed_sha = sha_hex(b"landed");
+    let sibling_sha = sha_hex(b"sibling");
+    for (attempt, sequence) in [("att-landed", 3), ("att-sibling", 4)] {
+        services.attempts.borrow_mut().push(json!({
+            "attempt_id": attempt, "task_id": "task-land", "parent_attempt_id": "att-main",
+            "provider": "codex", "state": "review", "terminal": false, "sequence": sequence,
+            "created_at": "2020-01-01T00:00:00Z", "updated_at": "2020-01-01T00:01:00Z",
+            "refs": {"panel_owner": "claude", "panel_main": "att-main",
+                "panel_room": "room-settle", "panel_role": "worker", "panel_access": "write"}
+        }));
+    }
+    // Shapes follow `oms patch-land`: the admission names the landing's frozen patch; the
+    // sibling's landing was admitted without command verification, and a verified admission
+    // on another base or for another landing does not vouch for it either.
+    let base = "b".repeat(40);
+    let admit = |id: &str, landing: &str, sha: &str, base: &str, verification: &str| {
+        json!({"schema": 1, "event_id": id, "kind": "patch-admit", "exit": 0,
+            "operation_id": landing, "patch_sha256": sha,
+            "patch_external": {"name": format!("{landing}.patch"), "owned": false, "sha256": sha},
+            "base": base, "verification": verification,
+            "verify_exit": if verification == "command" { json!(0) } else { Value::Null }})
+    };
+    let land = |id: &str, landing: &str, sha: &str| {
+        json!({"schema": 1, "event_id": id, "kind": "patch-land", "exit": 0,
+            "operation_id": landing, "provider": "local", "artifact_id": format!("sha256:{sha}"),
+            "landing_id": landing, "artifact": "",
+            "patch": format!(".oms/landing-patches/{landing}.patch"), "patch_sha256": sha,
+            "task_id": "", "plan_id": "", "base": base})
+    };
+    let land_rows = [
+        json!({"schema": 1, "event_id": "ev-del-landed", "kind": "delegate", "task_id": "task-land",
+            "attempt_id": "att-landed", "exit": 0, "patch": art_rel, "patch_sha256": landed_sha}),
+        json!({"schema": 1, "event_id": "ev-del-sibling", "kind": "delegate", "task_id": "task-land",
+            "attempt_id": "att-sibling", "exit": 0, "patch": art_rel, "patch_sha256": sibling_sha}),
+        admit("ev-admit-landed", "land-1", &landed_sha, &base, "command"),
+        land("ev-land-landed", "land-1", &landed_sha),
+        admit("ev-admit-sibling", "land-2", &sibling_sha, &base, "skipped"),
+        admit(
+            "ev-admit-stale",
+            "land-2",
+            &sibling_sha,
+            &"c".repeat(40),
+            "command",
+        ),
+        admit("ev-admit-other", "land-3", &sibling_sha, &base, "command"),
+        land("ev-land-sibling", "land-2", &sibling_sha),
+    ];
+    let index = repo.path().join(".oms/artifacts/index.jsonl");
+    let mut index_text = std::fs::read_to_string(&index).unwrap_or_default();
+    for row in &land_rows {
+        index_text.push_str(&format!("{row}\n"));
+        services.telemetry.borrow_mut().push(row.clone());
+    }
+    std::fs::write(&index, index_text).unwrap();
+    let (land_code, land_out, land_err) = run_with_services(
+        "panel",
+        &os(&[
+            "--repo",
+            &repo.path().to_string_lossy(),
+            "--owner",
+            "claude",
+            "--settle-review",
+        ]),
+        repo.path(),
+        repo.path(),
+        &STOP,
+        &services,
+    );
+    assert_eq!(
+        land_code,
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&land_err)
+    );
+    let land_dry: Value = serde_json::from_slice(&land_out).unwrap();
+    let candidates = land_dry["candidates"].as_array().unwrap();
+    assert!(
+        candidates.iter().any(|c| c["attempt_id"] == "att-landed"
+            && c["to_state"] == "done"
+            && c["reason_code"] == "landed_patch"),
+        "{land_dry}"
+    );
+    assert!(
+        !candidates.iter().any(|c| c["attempt_id"] == "att-sibling"),
+        "{land_dry}"
+    );
+    // Standalone and explicit sweeps keep their own selection.
+    for extra in [
+        &["--standalone", "--older-than", "100000"][..],
+        &[
+            "--owner",
+            "claude",
+            "--attempt",
+            "att-rev",
+            "--reason",
+            "superseded attempt",
+        ],
+    ] {
+        let repo_arg = repo.path().to_string_lossy();
+        let mut argv = vec!["--repo", &repo_arg, "--settle-review"];
+        argv.extend_from_slice(extra);
+        let (code, out, err) = run_with_services(
+            "panel",
+            &os(&argv),
+            repo.path(),
+            repo.path(),
+            &STOP,
+            &services,
+        );
+        assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+        let dry: Value = serde_json::from_slice(&out).unwrap();
+        assert!(
+            !dry["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["reason_code"] == "landed_patch"),
+            "{dry}"
+        );
+    }
+
     // Apply standalone settlement with fractional aged-days.
     let (acode, aout, aerr) = run_with_services(
         "panel",

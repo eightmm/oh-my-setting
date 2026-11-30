@@ -23,7 +23,11 @@ impl Conversation<'_> {
         let (binding, message) = match &record {
             Some(r) => (
                 r["binding"].as_str()?,
-                Some((r["digest"].as_str()?, &r["route"])),
+                Some((
+                    r["digest"].as_str()?,
+                    &r["route"],
+                    r.get("write").and_then(Value::as_bool).unwrap_or(false),
+                )),
             ),
             None => (self.scope, None),
         };

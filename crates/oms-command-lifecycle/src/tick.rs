@@ -182,14 +182,20 @@ pub(crate) fn run(
             continue;
         }
         let kept = kept_receipt(&target)?;
-        let args = [
-            "--repo".into(),
-            repo.as_os_str().to_owned(),
-            "reconcile".into(),
-            "--apply".into(),
-        ];
-        let reconcile =
-            oms_command_operations::run(oms_command_operations::App::Events, &args, &repo, flag);
+        let reconcile = match oms_command_operations::attempt_stale_seconds() {
+            Ok(stale) => {
+                let args = [
+                    "--repo".into(),
+                    repo.as_os_str().to_owned(),
+                    "reconcile".into(),
+                    "--stale-seconds".into(),
+                    stale.into(),
+                    "--apply".into(),
+                ];
+                oms_command_operations::run(oms_command_operations::App::Events, &args, &repo, flag)
+            }
+            Err(e) => (2, Vec::new(), e.into_bytes()),
+        };
         let telemetry = oms_command_telemetry::run(
             &[
                 "telemetry".into(),

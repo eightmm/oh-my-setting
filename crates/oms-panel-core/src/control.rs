@@ -374,6 +374,25 @@ pub(crate) fn select<S: Services + ?Sized>(
     })
 }
 
+/// The verified `patch-admit` row `oms patch-land` recorded for this landing: it names the
+/// landing's frozen patch file and shares its base and patch hash. The landing row itself
+/// carries no verify exit.
+pub(crate) fn landing_admit<'a>(rows: &'a [Value], land: &Value) -> Option<&'a Value> {
+    let landing = land["landing_id"].as_str().filter(|v| !v.is_empty())?;
+    let name = format!("{landing}.patch");
+    rows.iter().find(|v| {
+        land["kind"] == "patch-land"
+            && v["kind"] == "patch-admit"
+            && v["exit"] == 0
+            && v["verification"] == "command"
+            && (v["verify_exit"] == 0 || v["verify_exit"] == "0")
+            && v["patch_external"]["name"] == name.as_str()
+            && v["patch_sha256"] == land["patch_sha256"]
+            && v["base"].is_string()
+            && v["base"] == land["base"]
+    })
+}
+
 pub(crate) fn admission<'a>(rows: &'a [Value], worker: &Value) -> Option<&'a Value> {
     let patch = rows.iter().rev().find(|v| {
         v["kind"] == "delegate"
@@ -387,7 +406,9 @@ pub(crate) fn admission<'a>(rows: &'a [Value], worker: &Value) -> Option<&'a Val
     rows.iter().rev().find(|v| {
         ["patch-land", "panel-accept"].contains(&text(v, "kind").as_str())
             && v["exit"] == 0
-            && (v["kind"] == "panel-accept" || v["verify_exit"] == 0)
+            && (v["kind"] == "panel-accept"
+                || v["verify_exit"] == 0
+                || landing_admit(rows, v).is_some())
             && (v["task_id"].is_null() || v["task_id"] == "" || v["task_id"] == worker["task_id"])
             && v["patch_sha256"] == patch["patch_sha256"]
             && (patch["plan_id"].is_null() || v["plan_id"] == patch["plan_id"])
@@ -922,6 +943,47 @@ pub(crate) mod tests {
         assert_eq!(snapshot["main"]["attempt_id"], MAIN);
         assert_eq!(snapshot["related_attempts"], json!([service.attempts[1]]));
         assert_eq!(launch_bindings(), [json!(MAIN)]);
+        assert_eq!(snapshot["admission_event_ids"], json!([]));
+
+        // A plain `oms patch-land`: the admission carries neither task nor attempt id and the
+        // landing neither a task id nor a verify exit, yet together they prove the worker's patch landed.
+        let (sha, base) = ("a".repeat(64), "b".repeat(40));
+        let rows = [
+            json!({"kind": "delegate", "task_id": TASK, "attempt_id": "worker", "exit": 0,
+                   "patch": "worker.patch", "patch_sha256": sha}),
+            json!({"kind": "patch-admit", "event_id": "ev-admit", "exit": 0, "patch_sha256": sha,
+                   "patch_external": {"name": "land-1.patch", "owned": false, "sha256": sha},
+                   "base": base, "verification": "command", "verify_exit": 0}),
+            json!({"kind": "patch-land", "event_id": "ev-land", "exit": 0, "landing_id": "land-1",
+                   "patch": ".oms/landing-patches/land-1.patch", "patch_sha256": sha,
+                   "task_id": "", "plan_id": "", "base": base}),
+        ];
+        let snapshot_of = |rows: &[Value]| {
+            let index = repo.0.join(".oms/artifacts/index.jsonl");
+            std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+            let lines = rows.iter().map(|v| format!("{v}\n")).collect::<String>();
+            std::fs::write(&index, lines).unwrap();
+            let snapshot = finalize_snapshot(&repo.0, &request, &service, &AtomicBool::new(false));
+            std::fs::remove_dir_all(repo.0.join(".oms")).unwrap();
+            snapshot.unwrap()
+        };
+        let snapshot = snapshot_of(&rows);
+        assert_eq!(snapshot["admission_event_ids"], json!(["ev-land"]));
+        assert!(array(&snapshot["related_rows"]).contains(&rows[1]));
+        // A later task-bound landing of the same patch stays the latest proof.
+        let mut later = rows.to_vec();
+        later.push(json!({"kind": "patch-admit", "event_id": "ev-admit-2", "exit": 0,
+            "patch_sha256": sha, "patch_external": {"name": "land-2.patch", "owned": false, "sha256": sha},
+            "base": base, "verification": "command", "verify_exit": 0}));
+        later.push(
+            json!({"kind": "patch-land", "event_id": "ev-land-2", "exit": 0,
+            "landing_id": "land-2", "patch": ".oms/landing-patches/land-2.patch",
+            "patch_sha256": sha, "task_id": TASK, "plan_id": "", "base": base}),
+        );
+        assert_eq!(
+            snapshot_of(&later)["admission_event_ids"],
+            json!(["ev-land-2"])
+        );
     }
 
     #[test]

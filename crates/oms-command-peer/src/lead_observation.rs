@@ -193,6 +193,22 @@ pub(crate) fn resumed(
     })
 }
 
+/// True only when this protected Lead follow-up owner explicitly opted into
+/// workspace write execution via `OMS_PEER_LEAD_WRITE=1` and private receipts.
+pub(crate) fn write_authorized(
+    repo: &Path,
+    answers: &Path,
+    thread: &str,
+    provider: &str,
+    context: &Context<'_>,
+) -> bool {
+    if std::env::var("OMS_PEER_LEAD_WRITE").as_deref() != Ok("1") {
+        return false;
+    }
+    Scope::from_owner(repo, answers, thread, provider, context)
+        .is_some_and(|scope| scope.allows_write(thread))
+}
+
 pub(crate) struct Scope {
     run: Root,
     operation: String,
@@ -284,6 +300,10 @@ impl Scope {
         })
     }
 
+    fn allows_write(&self, thread: &str) -> bool {
+        allows_write_receipts(&self.operation, thread, &self.meta, &self.launch)
+    }
+
     pub(crate) fn publish(self, observation: &Observation, artifact: &Path, hash: &str) {
         if Self::private(&self.run, "meta.json") != Some(self.meta)
             || Self::private(&self.run, "launch.json") != Some(self.launch)
@@ -314,6 +334,17 @@ impl Scope {
             );
         }
     }
+}
+
+fn allows_write_receipts(operation: &str, thread: &str, meta: &[u8], launch: &[u8]) -> bool {
+    if operation == thread {
+        return false;
+    }
+    [meta, launch].into_iter().all(|raw| {
+        oms_json::parse_strict(raw)
+            .ok()
+            .is_some_and(|row| matches!(row.get("lead_write"), Some(Value::Bool(true))))
+    })
 }
 
 /// Display-only partial reply of one protected Claude Lead call: an append-only
@@ -505,6 +536,11 @@ impl Tail {
             ("item.started", "command_execution") => {
                 self.format_activity("Run", string(item, "command").as_deref())
             }
+            ("item.completed", "command_execution") => item
+                .get("exit_code")
+                .and_then(Value::as_number_f64)
+                .filter(|n| n.is_finite() && n.fract() == 0.0 && *n != 0.0)
+                .and_then(|n| self.format_activity("Exit", Some(&(n as i64).to_string()))),
             ("item.started" | "item.completed", "file_change") => {
                 let path = item
                     .get("changes")
@@ -841,6 +877,8 @@ mod tests {
         let rows = vec![
             json!({"type":"thread.started","thread_id":"12345678-1234-7234-8234-123456789abc"}),
             json!({"type":"item.started","item":{"type":"command_execution","command":"cargo test"}}),
+            json!({"type":"item.completed","item":{"type":"command_execution","exit_code":0}}),
+            json!({"type":"item.completed","item":{"type":"command_execution","exit_code":101}}),
             json!({"type":"item.completed","item":{"type":"file_change","changes":[{"path":"/work/tree/src/lib.rs","kind":"update","diff":"secret-diff"}]}}),
             json!({"type":"item.started","item":{"type":"mcp_tool_call","tool":"oms_repo_state"}}),
             json!({"type":"item.started","item":{"type":"web_search","query":"rust rustix fstat"}}),
@@ -869,6 +907,7 @@ mod tests {
             published,
             vec![
                 ("tool".into(), "Run cargo test".into()),
+                ("tool".into(), "Exit 101".into()),
                 ("tool".into(), "Edit src/lib.rs".into()),
                 ("tool".into(), "MCP oms_repo_state".into()),
                 ("tool".into(), "Search rust rustix fstat".into()),
@@ -876,5 +915,22 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_receipts_require_followup_and_both_bool_flags() {
+        let op = "ask-20261125T000001Z-op";
+        let thread = "ask-20261125T000000Z-kickoff";
+        let yes = br#"{"lead_write":true}"#;
+        let no = br#"{"lead_write":false}"#;
+        let str_yes = br#"{"lead_write":"true"}"#;
+        let empty = br#"{}"#;
+        assert!(allows_write_receipts(op, thread, yes, yes));
+        assert!(!allows_write_receipts(thread, thread, yes, yes));
+        assert!(!allows_write_receipts(op, thread, no, yes));
+        assert!(!allows_write_receipts(op, thread, yes, no));
+        assert!(!allows_write_receipts(op, thread, str_yes, yes));
+        assert!(!allows_write_receipts(op, thread, empty, yes));
+        assert!(!allows_write_receipts(op, thread, b"not-json", yes));
     }
 }

@@ -19,8 +19,8 @@ Options:
                        one worktree, pin the right one with --session-id.
   --session-id ID      Digest exactly this session (implies --session).
   --allow-sensitive    Attach the session digest even when it looks
-                       sensitive. session-handoff refuses by default because
-                       the digest crosses to another provider; agent-call
+                       sensitive. The digest refuses by default because it
+                       crosses to another provider; agent-call
                        runs its own outbound scrub after this and may still
                        block the call. Requires --session.
   --to PROVIDER        Registered advisor transport; inspect `oms models`.

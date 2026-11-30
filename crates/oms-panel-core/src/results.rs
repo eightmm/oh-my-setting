@@ -267,15 +267,39 @@ pub fn finalize_snapshot<S: Services + ?Sized>(
         16 * 1024 * 1024,
         true,
     )?;
-    let mut result_rows = vec![];
-    for line in index.split(|&b| b == b'\n').filter(|v| !v.is_empty()) {
-        let row = crate::decode(line, MAX_RESULT)?;
-        if row["task_id"] == request.task_id
+    let rows = index
+        .split(|&b| b == b'\n')
+        .filter(|v| !v.is_empty())
+        .map(|line| crate::decode(line, MAX_RESULT))
+        .collect::<Result<Vec<_>>>()?;
+    let owned = |row: &Value| {
+        row["task_id"] == request.task_id
             || related.iter().any(|v| v["attempt_id"] == row["attempt_id"])
-        {
-            result_rows.push(row);
-        }
-    }
+    };
+    // A plain `oms patch-land` has no task id and its admission neither task nor attempt id;
+    // keep those that land one of this task's worker patches, in index order so the latest
+    // landing stays last.
+    let patches = rows
+        .iter()
+        .filter(|v| owned(v) && v["kind"] == "delegate" && v["patch_sha256"].is_string())
+        .map(|v| &v["patch_sha256"])
+        .collect::<Vec<_>>();
+    let kept = |row: &Value| {
+        owned(row)
+            || (row["kind"] == "patch-land"
+                && (row["task_id"].is_null() || row["task_id"] == "")
+                && patches.contains(&&row["patch_sha256"]))
+    };
+    let admits = rows
+        .iter()
+        .filter(|v| kept(v))
+        .filter_map(|land| crate::control::landing_admit(&rows, land))
+        .collect::<Vec<_>>();
+    let result_rows = rows
+        .iter()
+        .filter(|v| kept(v) || admits.iter().any(|admit| std::ptr::eq(*admit, *v)))
+        .cloned()
+        .collect::<Vec<_>>();
     let selection = crate::control::select(
         repo,
         related
@@ -803,14 +827,17 @@ fn automatic_evidence(store: &Store, snapshot: &Value) -> Result<Vec<PathBuf>> {
         )?;
         let candidates = rows
             .iter()
-            .filter(|v| {
-                v["kind"] == "patch-admit"
-                    && v["exit"] == 0
-                    && v["patch_sha256"] == admission["patch_sha256"]
-                    && (v["task_id"].is_null()
-                        || v["task_id"] == ""
-                        || v["task_id"] == admission["task_id"])
-                    && (admission["plan_id"].is_null() || v["plan_id"] == admission["plan_id"])
+            .filter(|v| match crate::control::landing_admit(rows, admission) {
+                Some(admit) => admit == *v,
+                None => {
+                    v["kind"] == "patch-admit"
+                        && v["exit"] == 0
+                        && v["patch_sha256"] == admission["patch_sha256"]
+                        && (v["task_id"].is_null()
+                            || v["task_id"] == ""
+                            || v["task_id"] == admission["task_id"])
+                        && (admission["plan_id"].is_null() || v["plan_id"] == admission["plan_id"])
+                }
             })
             .filter(|v| indexed_artifact(store, v).is_ok())
             .map(|v| PathBuf::from(text(v, "artifact")))

@@ -148,9 +148,9 @@ fn verify_lead_thread(
     operation: &str,
     binding: &str,
     provider: &str,
-    prompt: &str,
-    route: Option<&Value>,
+    turn: (&str, Option<&Value>, bool),
 ) -> Result<(), String> {
+    let (prompt, route, write) = turn;
     const INVALID: &str = "invalid Lead conversation binding";
     if !matches!(provider, "codex" | "claude" | "antigravity")
         || !assignment_op(operation, binding)
@@ -205,6 +205,7 @@ fn verify_lead_thread(
         || note["text"] != prompt
         || note["digest"] != storage::hash(prompt)
         || note.get("route").unwrap_or(&default_route) != route.unwrap_or(&default_route)
+        || note.get("write").and_then(Value::as_bool).unwrap_or(false) != write
     {
         return Err(INVALID.into());
     }
@@ -669,6 +670,7 @@ impl Server<'_> {
         binding: &str,
         settings: Option<(&str, Option<&str>)>,
         resume: Option<&str>,
+        write: bool,
     ) -> ToolResult {
         let target = match provider {
             "agy" | "antigravity" => "antigravity",
@@ -687,7 +689,14 @@ impl Server<'_> {
         if resume.is_some_and(|id| !lead_session(id)) {
             return Err("error: invalid Lead session".into());
         }
-        self.start_routed_peer(&args, Some((operation, binding)), true, settings, resume)
+        self.start_routed_peer(
+            &args,
+            Some((operation, binding)),
+            true,
+            settings,
+            resume,
+            write,
+        )
     }
 
     pub(crate) fn start_bound_peer(
@@ -696,7 +705,7 @@ impl Server<'_> {
         assignment: Option<(&str, &str)>,
         preserve_current: bool,
     ) -> ToolResult {
-        self.start_routed_peer(args, assignment, preserve_current, None, None)
+        self.start_routed_peer(args, assignment, preserve_current, None, None, false)
     }
 
     fn start_routed_peer(
@@ -706,6 +715,7 @@ impl Server<'_> {
         preserve_current: bool,
         settings: Option<(&str, Option<&str>)>,
         resume: Option<&str>,
+        write: bool,
     ) -> ToolResult {
         if delegated()
             && !(matches!(args["kind"].as_str(), Some("message" | "ack"))
@@ -849,6 +859,13 @@ impl Server<'_> {
             launch["lead_resume"] = json!(id);
             meta["lead_resume"] = json!(id);
         }
+        if write {
+            if !followup {
+                return Err("error: write mode requires a bound Lead follow-up".into());
+            }
+            launch["lead_write"] = json!(true);
+            meta["lead_write"] = json!(true);
+        }
         if preserve_current {
             if followup {
                 let (operation, binding) = assignment.ok_or("error: missing Lead binding")?;
@@ -866,8 +883,7 @@ impl Server<'_> {
                     operation,
                     binding,
                     &targets[0],
-                    prompt,
-                    launch.get("lead_route"),
+                    (prompt, launch.get("lead_route"), write),
                 )?;
                 launch["lead_followup"] = json!(binding);
             } else if assignment.is_none() || kind != "ask" || thread != op {
@@ -1749,6 +1765,13 @@ fn owner_run(
     {
         return Err(fail("a native session requires its original Lead receipt"));
     }
+    let write_flag = launch.get("lead_write");
+    if write_flag != meta.as_ref().and_then(|m| m.get("lead_write"))
+        || write_flag.is_some_and(|v| followup.is_none() || !v.is_boolean())
+    {
+        return Err(fail("Lead write mode requires its original Lead receipt"));
+    }
+    let write_mode = write_flag.and_then(Value::as_bool).unwrap_or(false);
     if meta
         .as_ref()
         .is_some_and(|m| m.get("lead_followup").is_some())
@@ -1868,7 +1891,15 @@ fn owner_run(
         {
             return Err(fail("Lead follow-up receipt changed"));
         }
-        verify_lead_thread(repo, thread, op, binding, &selected[0], prompt, route).map_err(fail)?;
+        verify_lead_thread(
+            repo,
+            thread,
+            op,
+            binding,
+            &selected[0],
+            (prompt, route, write_mode),
+        )
+        .map_err(fail)?;
         if let Some(route) = route {
             let (model, effort) = stored_lead_route(route, &selected[0])
                 .ok_or_else(|| fail("invalid stored Lead route"))?;
@@ -1967,8 +1998,12 @@ fn owner_run(
         .map_err(fail)?;
     let mut cmd = Command::new(&program);
     cmd.env_remove("OMS_PEER_LEAD_OBSERVATION");
+    cmd.env_remove("OMS_PEER_LEAD_WRITE");
     if observe_lead {
         cmd.env("OMS_PEER_LEAD_OBSERVATION", op);
+    }
+    if protected && write_mode {
+        cmd.env("OMS_PEER_LEAD_WRITE", "1");
     }
     if protected && launch["preserve_current"] == true {
         // This dialog continues the original OMS thread. A supervisor's ambient
@@ -2060,6 +2095,7 @@ if [ "$1" = thread ]; then
     test "$6" = context && test "$7" = --require-open && cat .oms/threads/"$5".jsonl
 else
     printf '%s' "${OMS_RESUME_SESSION-unset}" > resumed
+    printf '%s' "${OMS_PEER_LEAD_WRITE-unset}" > write_env
     printf '%s\0' "$@" > received
 fi
 "#,
@@ -2132,6 +2168,7 @@ echo "$$" > "$2/.oms/artifacts/mcp/$3/pid"
                 &child_binding,
                 Some(("gemini-4-carbon", Some("high"))),
                 None,
+                false,
             )
         };
         let no_effect = || {
@@ -2160,7 +2197,8 @@ echo "$$" > "$2/.oms/artifacts/mcp/$3/pid"
                     &thread,
                     &root_binding,
                     None,
-                    None
+                    None,
+                    false
                 )
                 .is_err()
         );
@@ -2257,7 +2295,8 @@ echo "$$" > "$2/.oms/artifacts/mcp/$3/pid"
                     &thread,
                     &old_binding,
                     None,
-                    None
+                    None,
+                    false
                 )
                 .is_ok()
         );
@@ -2302,6 +2341,7 @@ echo "$$" > "$2/.oms/artifacts/mcp/$3/pid"
                 &next_binding,
                 None,
                 Some(id),
+                false,
             )
         };
         assert!(resume("unknown", session).is_err());
@@ -2331,6 +2371,7 @@ echo "$$" > "$2/.oms/artifacts/mcp/$3/pid"
                 &codex_binding,
                 None,
                 Some(session),
+                false,
             )
             .unwrap();
         let codex_dir = Directory::run(path, &codex_op, true).unwrap();
@@ -2368,6 +2409,53 @@ echo "$$" > "$2/.oms/artifacts/mcp/$3/pid"
         assert_eq!(
             std::fs::read_to_string(path.join("resumed")).unwrap(),
             session
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("write_env")).unwrap(),
+            "unset"
+        );
+        // Write-mode follow-up binds lead_write=true in note, meta and launch receipts, and exports OMS_PEER_LEAD_WRITE=1.
+        let write_binding = storage::hash("write turn");
+        let write_op = op(&write_binding);
+        legacy["binding"] = json!(write_binding);
+        legacy["write"] = json!(true);
+        root.atomic(&note_name, legacy.to_string().as_bytes())
+            .unwrap();
+        server
+            .start_lead_followup(
+                path,
+                "agy",
+                prompt,
+                &write_op,
+                &thread,
+                &write_binding,
+                None,
+                Some(session),
+                true,
+            )
+            .unwrap();
+        let write_dir = Directory::run(path, &write_op, true).unwrap();
+        let write_launch = private_json(&write_dir, "launch.json").unwrap();
+        assert_eq!(write_launch["lead_write"], true);
+        assert_eq!(
+            private_json(&write_dir, "meta.json").unwrap()["lead_write"],
+            true
+        );
+        let mut forged_write = write_launch.clone();
+        forged_write["lead_write"] = json!(false);
+        write_dir
+            .atomic("launch.json", forged_write.to_string().as_bytes())
+            .unwrap();
+        std::fs::remove_file(path.join("write_env")).unwrap();
+        assert!(owner_run(Some(&program), path, path, &write_op, &write_dir).is_err());
+        assert!(!path.join("write_env").exists());
+        write_dir
+            .atomic("launch.json", write_launch.to_string().as_bytes())
+            .unwrap();
+        owner_run(Some(&program), path, path, &write_op, &write_dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path.join("write_env")).unwrap(),
+            "1"
         );
     }
 

@@ -4816,6 +4816,48 @@ esac
         let before_tick: Value = serde_json::from_slice(&mem(&["health", "--json"]).1).unwrap();
         assert_eq!(before_tick["status"], "stale", "{before_tick}");
         assert_eq!(before_tick["index"]["current"], false);
+        // A worker ten minutes into a silent provider turn is alive: the hourly sweep
+        // judges on the same day of silence as gc, not the 300 s reconcile default.
+        let events = |args: &[&str]| {
+            let argv: Vec<_> = ["--repo", source.to_str().unwrap()]
+                .iter()
+                .chain(args)
+                .map(OsString::from)
+                .collect();
+            let out = oms_command_operations::run(
+                oms_command_operations::App::Events,
+                &argv,
+                &source,
+                &stop,
+            );
+            assert_eq!(out.0, 0, "{}", String::from_utf8_lossy(&out.2));
+            String::from_utf8(out.1).unwrap().trim().to_owned()
+        };
+        let quiet = events(&["start", "--tool", "peer-delegate"]);
+        for state in ["starting", "working"] {
+            events(&["transition", "--attempt", &quiet, "--state", state]);
+        }
+        let log = source.join(".oms/lifecycle/events.jsonl");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let earlier = chrono::DateTime::from_timestamp(now - 600, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let backdated = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                if row["attempt_id"] == quiet.as_str() {
+                    row["ts"] = earlier.clone().into();
+                }
+                row.to_string() + "\n"
+            })
+            .collect::<String>();
+        fs::write(&log, backdated).unwrap();
 
         let sweep = call(
             "tick",
@@ -4827,6 +4869,14 @@ esac
         let sweep_body: Value = serde_json::from_slice(&sweep.1).unwrap();
         assert_eq!(sweep_body["sweeps"][0]["status"], "ok", "{sweep_body}");
         assert_eq!(sweep_body["sweeps"][0]["memory_rc"], 0, "{sweep_body}");
+        let listed: Value = serde_json::from_str(&events(&["list", "--json"])).unwrap();
+        let quiet_row = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["attempt_id"] == quiet.as_str())
+            .unwrap();
+        assert_eq!(quiet_row["state"], "working", "{quiet_row}");
         let after_tick = mem(&["health", "--json"]);
         assert_eq!(after_tick.0, 0);
         let after_tick_json: Value = serde_json::from_slice(&after_tick.1).unwrap();
