@@ -130,6 +130,241 @@ fn owns_only_agent_plan() {
 }
 
 #[test]
+fn acceptance_reuse_requires_native_terminal_and_latest_fresh_pass() {
+    if isolated("acceptance_reuse_requires_native_terminal_and_latest_fresh_pass") {
+        return;
+    }
+    use oms_command_plan::{Action, Context, Plan, Request, json};
+    use std::sync::{Mutex, atomic::AtomicUsize};
+    struct AcceptanceHost {
+        executions: AtomicUsize,
+        context_reads: AtomicUsize,
+        context: Mutex<Option<String>>,
+        changed_context_after_first_read: Mutex<Option<String>>,
+        append_on_second_read: Mutex<Option<(PathBuf, json::Value)>>,
+    }
+    impl Services for AcceptanceHost {
+        fn group_membership_resolver(&self) -> Option<GroupResolver> {
+            Host.group_membership_resolver()
+        }
+        fn acceptance_reuse_context(&self, _: &Path) -> oms_command_plan::Result<Option<String>> {
+            let read = self.context_reads.fetch_add(1, Ordering::SeqCst);
+            if read == 1
+                && let Some((repo, row)) = self.append_on_second_read.lock().unwrap().take()
+            {
+                oms_command_plan::storage::Store::open(&repo)?
+                    .with_group_resolver(self.group_membership_resolver())
+                    .append(".oms/plan/progress.jsonl", &row)?;
+            }
+            if read > 0
+                && let Some(changed) = self
+                    .changed_context_after_first_read
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+            {
+                return Ok(Some(changed.clone()));
+            }
+            Ok(self.context.lock().unwrap().clone())
+        }
+        fn supervise(
+            &self,
+            _: &oms_command_plan::services::SupervisedCommand,
+        ) -> oms_command_plan::Result<oms_command_plan::services::Execution> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Ok(oms_command_plan::services::Execution {
+                exit: 0,
+                runner_exit: 0,
+                timed_out: false,
+                output_limited: false,
+                launch_error: false,
+                supervision_error: false,
+                output: b"checked\n".to_vec(),
+                duration_s: 0,
+            })
+        }
+    }
+    let tmp = Tmp::new();
+    let r = repo(&tmp);
+    fs::write(r.join(".git/info/exclude"), ".oms/\n").unwrap();
+    let host = AcceptanceHost {
+        executions: AtomicUsize::new(0),
+        context_reads: AtomicUsize::new(0),
+        context: Mutex::new(Some(json::sha("reuse-context"))),
+        changed_context_after_first_read: Mutex::new(None),
+        append_on_second_read: Mutex::new(None),
+    };
+    let stop = AtomicBool::new(false);
+    let request = Request::new(Action::Accept);
+    let mut context = Context::from_environment_at(&request, &r, &r, None).unwrap();
+    context.owner_id = "owner-reuse".into();
+    context.run_id = "goal-reuse".into();
+    context.cycle = Some(2);
+    let plan = Plan::open(context, &host, &stop).unwrap();
+    plan.execute(
+        &Request::new(Action::Init)
+            .with("goal", "check the same snapshot")
+            .with("accept", "true"),
+    )
+    .unwrap();
+    assert_eq!(plan.execute(&request).unwrap().code, 0);
+    assert_eq!(host.executions.load(Ordering::SeqCst), 1);
+    let progress = r.join(".oms/plan/progress.jsonl");
+    let acceptance = plan.store.rows(&progress, false).unwrap().pop().unwrap();
+    let terminal = json::object([
+        ("schema", json::number(1)),
+        ("kind", json::string("terminal")),
+        ("ts", json::string(&plan.context.ts)),
+        ("run_id", json::string(&plan.context.run_id)),
+        ("cycle", json::number(2)),
+        ("status", json::string("done")),
+        ("reason", json::string("acceptance-pass")),
+        (
+            "base_sha",
+            json::string(plan.git().text(&["rev-parse", "HEAD"]).unwrap()),
+        ),
+        (
+            "tree",
+            json::string(plan.git().text(&["rev-parse", "HEAD^{tree}"]).unwrap()),
+        ),
+        ("worktree_clean", json::Value::Bool(true)),
+        ("owner_id", json::string(&plan.context.owner_id)),
+        ("receipt", json::string(json::sha("native-terminal"))),
+    ]);
+    plan.store.append(&progress, &terminal).unwrap();
+    let baseline = fs::read(&progress).unwrap();
+    let reused = plan.accept_after_drive(&terminal).unwrap();
+    assert!(String::from_utf8_lossy(&reused.stdout).contains("reused pass"));
+    assert_eq!(host.executions.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read(&progress).unwrap(), baseline);
+    // Autopilot's outer context has an owner but no goal cycle/run; the native
+    // terminal supplies that binding without granting it to ambient CLI values.
+    let mut outer = plan.context.clone();
+    outer.run_id.clear();
+    outer.cycle = None;
+    let outer_plan = Plan::open(outer, &host, &stop).unwrap();
+    assert!(
+        String::from_utf8_lossy(&outer_plan.accept_after_drive(&terminal).unwrap().stdout)
+            .contains("reused pass")
+    );
+    assert_eq!(host.executions.load(Ordering::SeqCst), 1);
+
+    let reset = || {
+        fs::write(&progress, &baseline).unwrap();
+        *host.context.lock().unwrap() = Some(json::sha("reuse-context"));
+        host.context_reads.store(0, Ordering::SeqCst);
+    };
+    let fresh = |candidate: &json::Value| {
+        let before = host.executions.load(Ordering::SeqCst);
+        let response = plan.accept_after_drive(candidate).unwrap();
+        assert_eq!(response.code, 0);
+        assert!(!String::from_utf8_lossy(&response.stdout).contains("reused pass"));
+        assert_eq!(host.executions.load(Ordering::SeqCst), before + 1);
+    };
+    // Even matching environment/context run IDs do not give a public flag the
+    // native post-drive authority.
+    reset();
+    let before = host.executions.load(Ordering::SeqCst);
+    let public = plan
+        .execute(&Request::new(Action::Accept).with("reuse-pass", "goal-reuse"))
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&public.stdout).contains("reused pass"));
+    assert_eq!(host.executions.load(Ordering::SeqCst), before + 1);
+    for (key, changed) in [
+        ("owner_id", json::string("other-owner")),
+        ("run_id", json::string("other-run")),
+        ("cycle", json::number(3)),
+        ("receipt", json::string(json::sha("other-terminal"))),
+        ("worktree_clean", json::Value::Bool(false)),
+    ] {
+        reset();
+        let mut changed_terminal = terminal.clone();
+        changed_terminal.set(key, changed).unwrap();
+        fresh(&changed_terminal);
+    }
+    for (key, changed) in [
+        ("status", json::string("fail")),
+        ("exit", json::number(1)),
+        ("reason", json::string("acceptance-supervision-failed")),
+        ("timed_out", json::Value::Bool(true)),
+        ("output_limited", json::Value::Bool(true)),
+        ("run_id", json::string("other-run")),
+        ("cycle", json::number(1)),
+        ("ts", json::string("2000-01-01T00:00:00Z")),
+        ("ts", json::string("2999-01-01T00:00:00Z")),
+        ("plan_sha256", json::string(json::sha("other-plan"))),
+        (
+            "repo_snapshot_sha256",
+            json::string(json::sha("other-snapshot")),
+        ),
+        ("manifest_sha256", json::string(json::sha("other-manifest"))),
+        (
+            "accept_sha256_full",
+            json::string(json::sha("other-command")),
+        ),
+        ("reuse_context_sha256", json::string("")),
+    ] {
+        reset();
+        let mut changed_acceptance = acceptance.clone();
+        changed_acceptance.set(key, changed).unwrap();
+        fs::write(&progress, json::encoded(&changed_acceptance).unwrap()).unwrap();
+        plan.store.append(&progress, &terminal).unwrap();
+        fresh(&terminal);
+    }
+    reset();
+    *host.context.lock().unwrap() = None;
+    fresh(&terminal);
+    reset();
+    let mut failure = acceptance.clone();
+    failure.set("status", json::string("fail")).unwrap();
+    plan.store.append(&progress, &failure).unwrap();
+    fresh(&terminal);
+    reset();
+    let mut newer_terminal = terminal.clone();
+    newer_terminal
+        .set("receipt", json::string(json::sha("newer-terminal")))
+        .unwrap();
+    plan.store.append(&progress, &newer_terminal).unwrap();
+    fresh(&terminal);
+    reset();
+    // A non-cooperating writer during the second context read must be caught
+    // by the final exact progress generation check, even while we hold its lock.
+    *host.append_on_second_read.lock().unwrap() = Some((r.clone(), failure));
+    fresh(&terminal);
+    reset();
+    *host.changed_context_after_first_read.lock().unwrap() =
+        Some(json::sha("changed-during-check"));
+    assert_eq!(plan.execute(&request).unwrap().code, 0);
+    let changed = plan.store.rows(&progress, false).unwrap().pop().unwrap();
+    assert_eq!(changed.text("reuse_context_sha256"), "");
+    *host.changed_context_after_first_read.lock().unwrap() = None;
+    fs::write(&progress, json::encoded(&changed).unwrap()).unwrap();
+    plan.store.append(&progress, &terminal).unwrap();
+    fresh(&terminal);
+    reset();
+    plan.execute(
+        &Request::new(Action::Add)
+            .with("id", "pending")
+            .with("title", "unfinished work"),
+    )
+    .unwrap();
+    let mut pending_acceptance = acceptance.clone();
+    pending_acceptance
+        .set(
+            "plan_sha256",
+            json::string(json::sha(fs::read(r.join(".oms/plan/tasks.json")).unwrap())),
+        )
+        .unwrap();
+    fs::write(&progress, json::encoded(&pending_acceptance).unwrap()).unwrap();
+    plan.store.append(&progress, &terminal).unwrap();
+    fresh(&terminal);
+    fs::write(&progress, b"not-json\n").unwrap();
+    let before = host.executions.load(Ordering::SeqCst);
+    assert!(plan.accept_after_drive(&terminal).is_err());
+    assert_eq!(host.executions.load(Ordering::SeqCst), before);
+}
+
+#[test]
 fn status_checks_completion_refs_in_stable_creation_order() {
     if isolated("status_checks_completion_refs_in_stable_creation_order") {
         return;

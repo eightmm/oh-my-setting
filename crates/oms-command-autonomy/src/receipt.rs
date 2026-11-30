@@ -416,6 +416,45 @@ fn require_briefs(proposal: &Value) -> Result<()> {
     }
     Ok(())
 }
+fn milestone_proposal_base(ctx: &Context<'_>, row: &Value, proposal: &Value) -> Result<bool> {
+    let state = &row["adaptive"];
+    let Some(index) = state["milestone_index"].as_u64().filter(|&i| i > 0) else {
+        return Ok(false);
+    };
+    let Some(milestones) = row["contract"]["milestones"].as_array() else {
+        return Ok(false);
+    };
+    if index >= milestones.len() as u64
+        || proposal["id_prefix"] != format!("m{}-", index + 1)
+        || state["recovery"].is_null()
+    {
+        return Ok(false);
+    }
+
+    let previous = &milestones[(index - 1) as usize];
+    let reference = &state["recovery"];
+    let packet = adaptive::evidence(ctx, reference)?;
+    if packet["schema"] != 1
+        || packet["kind"] != "autopilot-milestone-context"
+        || packet["owner_id"] != row["owner_id"]
+        || packet["spec_sha256"] != row["spec_sha256"]
+        || packet["head"] != proposal["base_sha"]
+        || packet["plan_sha256"] != proposal["plan_sha256"]
+        || packet["completed_milestone"] != *previous
+    {
+        return Ok(false);
+    }
+
+    let rows = ctx.rows(PROGRESS)?;
+    let mut reservations = rows.iter().filter(|entry| {
+        entry["kind"] == "autopilot-milestone-reserved"
+            && entry["owner_id"] == row["owner_id"]
+            && entry["index"] == index - 1
+    });
+    Ok(reservations.next().is_some_and(|entry| {
+        entry["schema"] == 1 && entry["next_index"] == index && entry["evidence"] == *reference
+    }) && reservations.next().is_none())
+}
 fn validate_bound_proposal(ctx: &Context<'_>, row: &Value, proposal: &Value) -> Result<()> {
     require(
         row["contract"].get("issue_requirements").is_some()
@@ -461,15 +500,16 @@ fn validate_bound_proposal(ctx: &Context<'_>, row: &Value, proposal: &Value) -> 
     let base = value::text(contract, "base_sha");
     let plan = ctx.plan()?;
     if proposal_head != base {
+        let reserved_revision = value::text(proposal, "id_prefix") == "r1-"
+            && ctx
+                .rows(".oms/plan/autopilot-replans.jsonl")?
+                .iter()
+                .any(|reservation| {
+                    reservation["kind"] == "autopilot-replan-reserved"
+                        && reservation["owner_id"] == row["owner_id"]
+                });
         require(
-            value::text(proposal, "id_prefix") == "r1-"
-                && ctx
-                    .rows(".oms/plan/autopilot-replans.jsonl")?
-                    .iter()
-                    .any(|reservation| {
-                        reservation["kind"] == "autopilot-replan-reserved"
-                            && reservation["owner_id"] == row["owner_id"]
-                    }),
+            reserved_revision || milestone_proposal_base(ctx, row, proposal)?,
             "reviewed proposal differs from frozen base",
         )?;
         plan.git().ancestor(base, proposal_head)?;
@@ -2936,9 +2976,19 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
     let final_head = ctx.git(&["rev-parse", "HEAD"])?;
     let final_tree = ctx.git(&["rev-parse", "HEAD^{tree}"])?;
     let final_plan = ctx.store.read(ACTIVE, 8 * MAX_FILE)?;
-    let acceptance = ctx.action(&Request::new(Action::Accept))?;
-    if acceptance.code != 0 {
-        output.append(acceptance);
+    let acceptance = {
+        crate::checkpoint(ctx.interrupted)?;
+        let _gate = ctx.gates.map(crate::storage::Gates::plan);
+        let accepted = ctx.plan()?.accept_after_drive(&value::plan(&terminal)?)?;
+        Output {
+            code: accepted.code,
+            stdout: accepted.stdout,
+            stderr: accepted.stderr,
+        }
+    };
+    let acceptance_failed = acceptance.code != 0;
+    output.append(acceptance);
+    if acceptance_failed {
         return park(ctx, &mut row, &raw, "final-acceptance-failed", output);
     }
     row["stage"] = "reviewing".into();
@@ -4154,6 +4204,95 @@ mod tests {
         assert_eq!(row["adaptive"]["milestone_index"], 0);
         assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(adaptive::budget(&ctx, &row).unwrap()["cycles_spent"], 0);
+    }
+
+    fn milestone_base_fixture<'a>(
+        host: &'a AdaptiveHost,
+        stop: &'a AtomicBool,
+    ) -> (Dir, Context<'a>, Value, Value, Value, String) {
+        let (dir, mut row) = adaptive_fixture(host, stop);
+        let mut ctx = Context::new(dir.0.clone(), dir.0.clone(), host, stop).unwrap();
+        ctx.owner_id = value::text(&row, "owner_id").into();
+        let contract = planning::contract(&ctx).unwrap();
+        let criteria = contract.criteria.keys().cloned().collect::<Vec<_>>();
+        row["contract"]["milestones"] = json!([
+            {"id": "first", "criteria": [criteria[0]]},
+            {"id": "second", "criteria": [criteria[1]]}
+        ]);
+        let head = git(&dir.0, &["rev-parse", "HEAD"]);
+        git(
+            &dir.0,
+            &["commit", "--allow-empty", "-m", "first milestone landed"],
+        );
+        let next_head = git(&dir.0, &["rev-parse", "HEAD"]);
+        assert_ne!(head, next_head);
+        let plan_sha = value::hash(ctx.store.read(ACTIVE, 8 * MAX_FILE).unwrap());
+        let receipt_sha = value::hash(std::fs::read(dir.plan("autopilot-run.json")).unwrap());
+        let previous = &row["contract"]["milestones"][0];
+        let packet = json!({
+            "schema": 1,
+            "kind": "autopilot-milestone-context",
+            "owner_id": row["owner_id"],
+            "spec_sha256": row["spec_sha256"],
+            "head": next_head,
+            "plan_sha256": plan_sha,
+            "completed_milestone": previous,
+            "progress": {}
+        });
+        let reference = adaptive::retain(&ctx, &packet).unwrap();
+        row["adaptive"]["milestone_index"] = 1.into();
+        row["adaptive"]["recovery"] = reference.clone();
+        let next = json!({"id_prefix": "m2-", "base_sha": next_head, "plan_sha256": plan_sha});
+        let reservation = json!({
+            "schema": 1,
+            "kind": "autopilot-milestone-reserved",
+            "owner_id": row["owner_id"],
+            "receipt_sha256": receipt_sha,
+            "index": 0,
+            "next_index": 1,
+            "evidence": reference
+        });
+        (dir, ctx, row, next, reservation, head)
+    }
+
+    #[test]
+    fn adaptive_milestone_proposal_base_accepts_m2_on_recorded_head() {
+        let host = AdaptiveHost::default();
+        let stop = AtomicBool::new(false);
+        let (_dir, ctx, row, next, reservation, _head) = milestone_base_fixture(&host, &stop);
+        ctx.append(PROGRESS, &reservation).unwrap();
+        assert!(milestone_proposal_base(&ctx, &row, &next).unwrap());
+    }
+
+    #[test]
+    fn adaptive_milestone_proposal_base_rejects_wrong_prefix_head_and_reservations() {
+        let host = AdaptiveHost::default();
+        let stop = AtomicBool::new(false);
+        let (_dir, ctx, row, next, reservation, head) = milestone_base_fixture(&host, &stop);
+        assert!(
+            !milestone_proposal_base(&ctx, &row, &next).unwrap(),
+            "missing reservation"
+        );
+        ctx.append(PROGRESS, &reservation).unwrap();
+        assert!(milestone_proposal_base(&ctx, &row, &next).unwrap());
+        for (key, wrong) in [
+            ("id_prefix", json!("m3-")),
+            ("id_prefix", json!("m1-")),
+            ("base_sha", json!(head)),
+            ("plan_sha256", json!("absent")),
+        ] {
+            let mut stale = next.clone();
+            stale[key] = wrong.clone();
+            assert!(
+                !milestone_proposal_base(&ctx, &row, &stale).unwrap(),
+                "{key}={wrong}"
+            );
+        }
+        ctx.append(PROGRESS, &reservation).unwrap();
+        assert!(
+            !milestone_proposal_base(&ctx, &row, &next).unwrap(),
+            "duplicated reservation"
+        );
     }
 
     #[test]

@@ -147,6 +147,7 @@ ko:{title:'OMS 홈',sub:n=>`프로젝트 ${n}개 · 읽기 전용`,mains:n=>` ·
  hint:{need:'확인할 것이 많은 순',busy:'활성 워커가 있는 프로젝트',calm:'최신이고 할 일 없음'},noMatch:'맞는 프로젝트가 없습니다.',
  st:{fresh:'최신',stale:'오래됨',missing:'기록 없음',unavailable:'경로 접근 불가',withheld:'비공개'},degraded:'일부만',
  readOnly:'여기서는 보기만 합니다. 작업 시작과 승인은 이 프로젝트 대화에서 OMS 패널을 열어 하세요.',withheld:'이 프로젝트의 내용은 공개되지 않습니다.',
+ hostPassive:'호스트가 전달한 프로젝트만 표시합니다. 이 호스트에서는 새로고침을 지원하지 않습니다.',hostUnsupported:'이 호스트의 연결 방식은 지원하지 않습니다. 새로고침을 사용할 수 없습니다.',
  main:'Main',area:'영역',goal:'목표',branch:'브랜치',dirty:'변경 있음',clean:'깨끗함',plan:'계획',next:'다음 할 일',seen:'갱신',crew:'활성 워커',noCrew:'실행 중인 워커가 없습니다.',
  attn:n=>`확인 ${n}`,more:n=>`외 ${n}명`,other:'기타',unknown:'모름',noGoal:'목표 없음',
  now:'방금',m:'분 전',h:'시간 전',d:'일 전',loading:'불러오는 중…',bound:'이 연결은 프로젝트 하나에 묶여 있어 전체 목록을 볼 수 없습니다. 전체 프로젝트 연결에서 여세요.',fail:'불러오지 못했습니다. 잠시 뒤 다시 시도합니다.',failShort:'갱신 실패',openApp:'OMS 앱 안에서 열면 프로젝트가 보입니다.',empty:'등록된 프로젝트가 없습니다.',updated:'갱신'},
@@ -155,6 +156,7 @@ en:{title:'OMS Home',sub:n=>`${n} project${n===1?'':'s'} · read only`,mains:n=>
  hint:{need:'most items first',busy:'active workers running',calm:'fresh, nothing waiting'},noMatch:'No project matches.',
  st:{fresh:'fresh',stale:'stale',missing:'no record',unavailable:'unavailable',withheld:'withheld'},degraded:'partial',
  readOnly:'This page only reads. Start or approve work from the OMS panel in that project\'s own conversation.',withheld:'This project\'s details are withheld.',
+ hostPassive:'Showing projects delivered by the host. This host does not support refresh.',hostUnsupported:'This host connection is unsupported. Refresh is unavailable.',
  main:'Main',area:'Area',goal:'Goal',branch:'Branch',dirty:'uncommitted changes',clean:'clean',plan:'Plan',next:'Next',seen:'Updated',crew:'Workers',noCrew:'No worker is busy right now.',
  attn:n=>`${n} to check`,more:n=>`+${n} more`,other:'Other',unknown:'unknown',noGoal:'no goal',
  now:'just now',m:' min ago',h:' h ago',d:' d ago',loading:'Loading…',bound:'This connection is bound to one project, so the full list is not available. Open it from an all-projects connection.',fail:'Could not load. Retrying shortly.',failShort:'Refresh failed',openApp:'Open this inside the OMS app to see your projects.',empty:'No project is registered.',updated:'Updated'}};
@@ -270,7 +272,7 @@ function detail(c){
 function show(list){
   failed=false;lastLoad=lastTry=Date.now();
   const next=JSON.stringify(list);
-  if(next===sig&&cards){hud();return}
+  if(next===sig&&cards){status(cards.length?shown.length?'':L.noMatch:L.empty);hud();return}
   sig=next;cards=list;
   if(picked&&!cards.some(c=>c.alias===picked))picked=null;
   render();
@@ -312,7 +314,7 @@ function render(){
     parts.push(sec);
   }
   box.replaceChildren(el('status'),...parts);
-  status(cards.length?vis.length?'':L.noMatch:L.empty);
+  status(failed?L.fail:cards.length?vis.length?'':L.noMatch:L.empty);
   if(focus)for(const b of box.querySelectorAll('[data-alias]'))if(b.dataset.alias===focus){b.focus({preventScroll:true});break}
   hud();
 }
@@ -338,14 +340,25 @@ function select(alias,back){
   const prev=picked;picked=alias;render();
   if(!alias&&back&&prev)for(const b of el('list').querySelectorAll('[data-alias]'))if(b.dataset.alias===prev){b.focus();break}
 }
-function status(t){const s=el('status');s.textContent=t;s.hidden=!t}
+function status(t){const note=hostMode==='passive'?L.hostPassive:hostMode==='unsupported'?L.hostUnsupported:'';if(note)t=note+(t?' '+t:'');const s=el('status');s.textContent=t;s.hidden=!t}
 
 /* ---------- host bridge (MCP Apps) ---------- */
-const pending=new Map();let seq=0,hostOrigin='*',disposed=false,initP,hostModes=[];
+const pending=new Map();let seq=0,hostOrigin='*',disposed=false,initP,hostModes=[],hostMode='pending',pollTimer=null,sizeObserver=null,lastSize='';
+const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+const refreshBlocked=()=>hostMode==='passive'||hostMode==='unsupported';
 function send(m,o=hostOrigin){window.parent.postMessage({jsonrpc:'2.0',...m},o)}
 function request(method,params,timeout=30000){
-  if(disposed)return Promise.reject(new Error('closed'));const id=++seq;
+  if(disposed)return Promise.reject(new Error('closed'));
+  if(method==='tools/call'&&hostMode!=='tools')return Promise.reject(new Error('tools unavailable'));const id=++seq;
   return new Promise((res,rej)=>{const t=setTimeout(()=>{pending.delete(id);rej(new Error('timeout'))},timeout);pending.set(id,{res,rej,t});send({id,method,params})});
+}
+function watchSize(){
+  if(disposed||sizeObserver||typeof ResizeObserver!=='function')return;
+  sizeObserver=new ResizeObserver(()=>{
+    if(disposed)return;const r=document.querySelector('.app').getBoundingClientRect(),width=Math.ceil(r.width),height=Math.ceil(r.height),key=width+':'+height;
+    if(width>0&&height>0&&key!==lastSize){lastSize=key;send({method:'ui/notifications/size-changed',params:{width,height}})}
+  });
+  sizeObserver.observe(document.querySelector('.app'));
 }
 const hostColors=['background-primary','background-secondary','text-primary','text-secondary','border-primary','border-secondary','text-warning','background-warning','ring-info','text-danger','background-danger','text-success','background-success','text-info','background-info'];
 const safe=v=>typeof v==='string'&&v.length<=200&&!/[\\;{}]|\b(?:url|expression|var|env|attr)\s*\(/i.test(v);
@@ -363,42 +376,56 @@ function appearance(ctx){
 }
 addEventListener('message',e=>{
   const m=e.data;
-  if(e.source!==window.parent||(hostOrigin!=='*'&&e.origin!==hostOrigin)||!m||typeof m!=='object'||m.jsonrpc!=='2.0')return;
+  if(e.source!==window.parent||(hostOrigin!=='*'&&e.origin!==hostOrigin)||!m||typeof m!=='object'||Array.isArray(m)||m.jsonrpc!=='2.0')return;
   if(typeof m.method==='string'&&(typeof m.id==='string'||typeof m.id==='number')){
     const o=e.origin&&e.origin!=='null'?e.origin:'*';
-    if(m.method==='ui/resource-teardown'){disposed=true;clearTimeout(warmupTimer);warmupTimer=null;for(const p of pending.values()){clearTimeout(p.t);p.rej(new Error('closed'))}pending.clear()}
+    if(m.method==='ui/resource-teardown'){disposed=true;clearTimeout(warmupTimer);warmupTimer=null;clearInterval(pollTimer);pollTimer=null;sizeObserver?.disconnect();sizeObserver=null;el('refresh').disabled=true;el('expand').disabled=true;for(const p of pending.values()){clearTimeout(p.t);p.rej(new Error('closed'))}pending.clear()}
     send({id:m.id,...(m.method==='ping'||m.method==='ui/resource-teardown'?{result:{}}:{error:{code:-32601,message:'Method not found'}})},o);return;
   }
-  if(m.method==='ui/notifications/host-context-changed'){appearance(m.params);return}
-  if(m.method==='ui/notifications/tool-result'){const list=cardsFrom(m.params);if(list)show(list);return}
-  if('method' in m||!pending.has(m.id))return;
+  if(disposed)return;
+  if('method' in m){
+    if(hostMode==='tools'||hostMode==='passive'){
+      if(m.method==='ui/notifications/host-context-changed')appearance(m.params);
+      if(m.method==='ui/notifications/tool-result'){const list=cardsFrom(m.params);if(list)show(list)}
+    }
+    return;
+  }
+  if(!pending.has(m.id)||('result' in m)===('error' in m))return;
+  if('error' in m&&(!m.error||typeof m.error!=='object'||Array.isArray(m.error)||!Number.isInteger(m.error.code)||typeof m.error.message!=='string'))return;
   if(e.origin&&e.origin!=='null')hostOrigin=e.origin;
   const p=pending.get(m.id);clearTimeout(p.t);pending.delete(m.id);
-  m.error?p.rej(new Error(m.error.message||'host error')):p.res(m.result);
+  'error' in m?p.rej(new Error(m.error.message||'host error')):p.res(m.result);
 });
 function initialize(){
+  if(hostMode==='unsupported')return Promise.reject(new Error('unsupported host'));
   if(!initP)initP=(async()=>{
     const info=await request('ui/initialize',{appInfo:{name:'oms-home',version:'1'},appCapabilities:{availableDisplayModes:['inline','fullscreen']},protocolVersion:'2026-01-26'});
-    appearance(info?.hostContext);send({method:'ui/notifications/initialized',params:{}});
+    if(disposed)throw new Error('closed');
+    if(!object(info)||info.protocolVersion!=='2026-01-26'||!object(info.hostCapabilities)){hostMode='unsupported';throw new Error('unsupported host')}
+    hostMode=object(info.hostCapabilities.serverTools)?'tools':'passive';
+    appearance(info?.hostContext);send({method:'ui/notifications/initialized',params:{}});watchSize();
   })().catch(e=>{initP=undefined;throw e});
   return initP;
 }
 async function refresh(){
-  if(loading||disposed)return;loading=true;el('refresh').disabled=true;el('refresh').textContent=L.refreshing;
+  if(loading||disposed||refreshBlocked())return;loading=true;el('refresh').disabled=true;el('refresh').textContent=L.refreshing;
   if(!cards)status(L.loading);
   try{
     await initialize();
+    if(disposed)return;
+    if(hostMode!=='tools'){status('');return}
     const r=await request('tools/call',{name:'oms_list_projects',arguments:{cards:true}});
+    if(disposed)return;
     if(!r||r.isError)throw new Error(r?.content?.[0]?.text||'tool error');
     const list=cardsFrom(r);show(list||[]);if(!list)status(L.bound);scheduleWarmup();
-  }catch{failed=true;lastTry=Date.now();if(!cards)status(L.fail);hud()}
-  finally{loading=false;el('refresh').disabled=false;el('refresh').textContent=L.refresh}
+  }catch{if(!disposed){failed=hostMode!=='unsupported';lastTry=Date.now();status(failed?L.fail:'');hud()}}
+  finally{loading=false;if(!disposed){el('refresh').disabled=refreshBlocked();el('refresh').textContent=L.refresh}}
 }
 const POLL=60000,WARMUP=[3000,6000];
 let warmupStep=0,warmupTimer=null;
 function scheduleWarmup(){
   clearTimeout(warmupTimer);warmupTimer=null;
-  if(disposed||window.parent===window||document.visibilityState!=='visible')return;
+  if(disposed||hostMode!=='tools'||window.parent===window||document.visibilityState!=='visible')return;
   const needs=Array.isArray(cards)&&cards.some(c=>c.state==='missing'||c.state==='stale');
   if(!needs){warmupStep=0;return}
   if(warmupStep>=WARMUP.length)return;
@@ -406,7 +433,7 @@ function scheduleWarmup(){
   warmupTimer=setTimeout(()=>{warmupTimer=null;if(!disposed&&document.visibilityState==='visible')refresh()},delay);
   warmupTimer?.unref?.();
 }
-function due(){if(document.visibilityState==='visible'&&Date.now()-Math.max(lastLoad,lastTry)>=POLL)refresh()}
+function due(){if(!refreshBlocked()&&document.visibilityState==='visible'&&Date.now()-Math.max(lastLoad,lastTry)>=POLL)refresh()}
 
 /* ---------- language + controls ---------- */
 function setLang(loc,explicit=false){
@@ -416,7 +443,7 @@ function setLang(loc,explicit=false){
   lang=next;L=T[lang];document.documentElement.lang=lang;el('lang').value=lang;
   el('title').textContent=L.title;document.title=L.title;
   el('refresh').textContent=L.refresh;el('expand').textContent=L.expand;el('find').placeholder=L.find;el('find').setAttribute('aria-label',L.find);
-  if(cards)render();else hud();
+  if(cards)render();else{hud();if(refreshBlocked())status('')}
 }
 function wire(){
   el('list').addEventListener('click',e=>{const b=e.target.closest?.('[data-alias]');if(!b)return;b.focus({preventScroll:true});select(b.dataset.alias===picked?null:b.dataset.alias,false)});
@@ -424,12 +451,12 @@ function wire(){
   document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;if(document.activeElement===el('find')&&query){e.preventDefault();query='';el('find').value='';render();return}if(picked){e.preventDefault();select(null,true)}});
   el('lang').addEventListener('change',e=>{if(e.target.value==='ko'||e.target.value==='en')setLang(e.target.value,true)});
   el('refresh').onclick=()=>refresh();
-  el('expand').onclick=async()=>{try{const r=await request('ui/request-display-mode',{mode:'fullscreen'},5000);if(r?.mode==='fullscreen')el('expand').hidden=true}catch{}};
+  el('expand').onclick=async()=>{try{const r=await request('ui/request-display-mode',{mode:'fullscreen'},5000);if(!disposed&&r?.mode==='fullscreen')el('expand').hidden=true}catch{}};
   el('find').addEventListener('input',e=>{query=e.target.value.trim();render()});
   el('find').addEventListener('keydown',e=>{if(e.key!=='Enter')return;const b=el('list').querySelector('[data-alias]');if(b){e.preventDefault();select(b.dataset.alias,false);el('list').querySelector('[data-alias][aria-expanded="true"]')?.focus()}});
   document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){due();scheduleWarmup()}else{clearTimeout(warmupTimer);warmupTimer=null}});
   // Row ages tick in place so an unchanged payload never leaves them frozen.
-  setInterval(()=>{due();age();tick()},15000);
+  pollTimer=setInterval(()=>{if(!disposed){due();age();tick()}},15000);
 }
 setLang(storedLang||navigator.language);wire();
 if(window.parent===window)status(L.openApp);else refresh();

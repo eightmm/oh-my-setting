@@ -102,7 +102,7 @@ legacy behavior ported; they are reading evidence, not runtime test results.
 | `show`, `evidence-snapshot`, `list`, `ready`, `discovered`, `brief`, `next`, `status` | `query.rs` | `agent_plan_core.py:894–915,1931–1949,2047–2284`; `plan_waves.py` |
 | `retro` | `query.rs` | `plan_retro.py:23–176`; tolerant bounded progress tail, advisory counts |
 | `lint-verify` | `floor.rs` | `verify-floor-lint.py:24–172`; wrapper/redirect/compound/recursive shell handling |
-| `accept` and `--reuse-pass` | `acceptance.rs` | `agent-plan.sh:980–1501`, `acceptance-reuse.py:19–124` |
+| `accept` and native `Plan::accept_after_drive` | `acceptance.rs` | `agent-plan.sh:980–1501`, `acceptance-reuse.py:19–124`; standalone legacy `--reuse-pass` stays fresh |
 | `accept-research`, `approve-main-research`, `accept-main-research`, `satisfy` | `completion.rs`, `provenance.rs`, `approval.rs`, `product.rs` | `plan-completion.py:49–2405`, `main_reviewer.py:577–744`, native lifecycle/room producers |
 | `retire` check/apply, `completed-external`, `superseded`, interrupted recovery | `retirement.rs` | `plan-retire.py:148–977`, `agent-plan.sh:922–977` |
 
@@ -125,7 +125,7 @@ returns a generic success boolean as completion authority.
 | `controller_manifest` | Fresh manifest for the actual executing native controller. Path/hash/mode entries must match the source worktree; a bundle cannot supply its own executing controller identity |
 | `publication_product` | Native panel publication producer's commit, accepted tree/base, patch digest and raw product proof. Domain checks review/lease/plan/evidence bindings and independently reconstructs the accepted patch tree in a private index |
 | `normalize_provider`, `verify_selector_warnings` | Native registry and selector services. Three known canonical transports have defaults; other transports require the registry adapter. Selector diagnostics do not establish verification |
-| `acceptance_reuse_context` | Optional fresh native context of raw tracked bytes, environment/config and executing controller. Missing context disables reuse and runs acceptance fresh |
+| `acceptance_reuse_context` | Optional fresh native context of raw tracked bytes, environment, ordered repository-local Git configuration and executing controller. Missing context disables reuse and runs acceptance fresh |
 | `group_membership_resolver` | Fresh native account-database lookup for an observed gid. Domain checks every explicit member uid and the complete primary-member uid list; a primary gid or group membership boolean cannot prove private ownership |
 | `group_membership_before` | The same complete ownership evidence through bounded, cancellable native account probes, sharing the admission deadline |
 
@@ -183,6 +183,21 @@ symbolic/detached ref, index, diff, tracked modes and untracked leaves. Retireme
 adds exact active-file generation, clean committed HEAD, per-call acceptance
 proof and independent archive/ledger validation. User commands are supervised
 features; fixed Git queries use argv directly and disable fetching.
+
+`Plan::accept_after_drive` is a trusted in-process boundary for the exact terminal
+just returned by native goal-drive. With the explicit PROJECT.md `same-run`
+declaration, it checks the latest global acceptance before that terminal, matching
+run/cycle/owner, ledger identity and current source inputs, and requires no pending
+canonical tasks.
+The executing native controller contributes its image identity through
+`acceptance_reuse_context`; it does not borrow the source `controller_manifest`
+used by completion approval. Fresh clock reads bound reuse to ten minutes from
+the source execution start. The returned source receipt is not a new pass and
+does not refresh that start time. Missing or stale optimization evidence falls
+back to fresh supervised acceptance; invalid canonical state still refuses.
+Ordinary `accept`, including the parsed legacy `--reuse-pass` option, cannot
+acquire this boundary. Review, post-review, retirement and publication paths keep
+their existing fresh checks.
 
 ## Concurrent calls and interruption residues
 

@@ -57,7 +57,7 @@ async function panel(projects, dashboard = {}, options = {}) {
   const window = new EventTarget();
   window.scrollTo = (_x,y) => { window.scrollY = y; };
   const calls = [];
-  const host = {modes:[],contexts:[],status:null, failStart:true, replies:[], links:[], messages:[], notices:[], tools:options.tools, toolError:options.toolError};
+  const host = {modes:[],contexts:[],status:null, failStart:true, replies:[], links:[], messages:[], notices:[], notifications:[], tools:options.tools, toolError:options.toolError};
   function notify(payload) {
     window.dispatchEvent(Object.assign(new Event('message'), {
       source:window.parent, origin:'https://oms.example', data:{jsonrpc:'2.0', ...payload}
@@ -90,6 +90,7 @@ async function panel(projects, dashboard = {}, options = {}) {
     if (!method) { host.replies.push(JSON.parse(JSON.stringify(message))); return; }
     if (id == null) {
       host.notices.push(method);
+      host.notifications.push(JSON.parse(JSON.stringify(message)));
       if (method === 'ui/notifications/initialized' && options.initialOpen) {
         for (const [kind, openParams] of options.initialOpen) queueMicrotask(() => notify({method:'ui/notifications/tool-' + kind, params:openParams}));
       }
@@ -99,6 +100,7 @@ async function panel(projects, dashboard = {}, options = {}) {
     if (method === 'ui/initialize') {
       host.initialize = params;
       result = {hostInfo:{name:options.host || 'Codex',version:options.version},hostContext:options.hostContext??{displayMode:options.mode,availableDisplayModes:options.modes,locale:options.locale},hostCapabilities:{openLinks:options.openLinks ? {} : undefined,message:options.message ? {text:{}} : undefined,experimental:options.compose ? {"openai/message":{}} : {},updateModelContext:options.context ? {text:{},structuredContent:{}} : undefined}};
+      if (options.holdInitialize) { host.releaseInitialize = () => notify({id,result}); return; }
     }
     if (method === 'ui/request-display-mode') {
       host.modes.push(params.mode);
@@ -146,6 +148,7 @@ async function panel(projects, dashboard = {}, options = {}) {
   const root=new Element(), colors=new Map();
   root.style={setProperty:(k,v)=>colors.set(k,v),removeProperty:k=>colors.delete(k),getPropertyValue:k=>colors.get(k)??''};
   const document = {documentElement:root,getElementById:get, createElement:tag => createdElement(tag, elements), title:'',
+    querySelector: selector => selector === 'main' ? options.contentRoot : null,
     querySelectorAll: selector => staticNodes.filter(node => node.attributes.has(selector.slice(1, -1)))};
   class Option extends Element { tagName = 'option'; constructor(text = '', value = text) { super(); this.textContent = text; this.value = value; } }
   // Opt-in only: the default document stays plain so the panel's optional calls stay exercised.
@@ -158,6 +161,7 @@ async function panel(projects, dashboard = {}, options = {}) {
     k==='border-radius'?v.trim().split(/\s+/).every((p,i)=>i<4 && /^(?:0|(?:\d+|\d*\.\d+)(?:px|r?em|%))$/i.test(p)):
     k==='font-family' && v.split(',').every(f=>/^(?:"[^"]+"|'[^']+'|[a-z_-][a-z0-9_-]*(?:\s+[a-z_-][a-z0-9_-]*)*)$/i.test(f.trim())));
   const context = createContext({window, document, Option, TextEncoder, CSS:{supports:cssSupports}, setTimeout, clearTimeout,
+    ResizeObserver:options.ResizeObserver, MutationObserver:options.MutationObserver,
     crypto:{randomUUID,subtle:{async digest(algorithm,bytes){assert.equal(algorithm,'SHA-256');return createHash('sha256').update(bytes).digest();}}},
     ...options.timers, ...(options.navigator && {navigator:options.navigator}), ...(options.storage && {localStorage:options.storage})});
   runInContext(script, context);
@@ -346,6 +350,88 @@ test('teardown acknowledges the host and discards late reads without sending mor
   assert.equal(p.get('view').hidden, true);
   assert.equal(p.calls.length, mark);
 });
+
+function panelSizeFixture(observer = 'resize') {
+  const jobs = new Map(), observers = [], dimensions = {width:640.2,height:420.1};
+  const contentRoot = new Element();
+  contentRoot.getBoundingClientRect = () => dimensions;
+  class Observer {
+    constructor(callback) { this.callback = callback; observers.push(this); }
+    observe(target) { this.target = target; }
+    disconnect() { this.disconnected = true; }
+  }
+  const frames = () => [...jobs].filter(([, job]) => job.ms < 100);
+  return {dimensions, observers, frames, options:{contentRoot,
+    ...(observer === 'resize' ? {ResizeObserver:Observer} : observer === 'mutation' ? {MutationObserver:Observer} : {}),
+    timers:{setTimeout(fn,ms) { const id=Symbol(); jobs.set(id,{fn,ms}); return id; },clearTimeout(id) { jobs.delete(id); }}},
+    flush() { for (const [id,job] of frames()) { jobs.delete(id); job.fn(); } }
+  };
+}
+const sizeNotices = p => p.host.notifications.filter(n => n.method === 'ui/notifications/size-changed');
+
+test('conversation size reports start after initialization and coalesce content growth and shrink without moving focus', async () => {
+  const f = panelSizeFixture(), p = await panel(['one'],{}, {...f.options,holdInitialize:true});
+  assert.equal(sizeNotices(p).length,0);
+  assert.equal(f.observers.length,0);
+  p.host.releaseInitialize();await setImmediate();
+  assert.equal(p.host.notices[0],'ui/notifications/initialized');
+  assert.equal(f.observers[0].target,f.options.contentRoot);
+  p.document.activeElement=p.get('brief');
+  // A host viewport larger than the content must not pin the next content height.
+  p.document.documentElement.clientHeight=1200;
+  f.observers[0].callback();f.observers[0].callback();
+  assert.equal(f.frames().length,1);f.flush();
+  assert.deepEqual(sizeNotices(p).map(n=>n.params),[{width:641,height:421}]);
+  Object.assign(f.dimensions,{width:640.2,height:800.8});f.observers[0].callback();f.flush();
+  Object.assign(f.dimensions,{width:320,height:220});f.observers[0].callback();f.observers[0].callback();f.flush();
+  f.observers[0].callback();f.flush();
+  assert.deepEqual(sizeNotices(p).map(n=>n.params),[{width:641,height:421},{width:641,height:801},{width:320,height:220}]);
+  assert.ok(sizeNotices(p).every(n=>n.jsonrpc==='2.0'&&!('id' in n)));
+  for (const dimensions of [{width:0,height:220},{width:320,height:NaN},{width:Infinity,height:220}]) {
+    Object.assign(f.dimensions,dimensions);f.observers[0].callback();f.flush();
+  }
+  assert.equal(sizeNotices(p).length,3);
+  assert.equal(p.document.activeElement,p.get('brief'));
+  assert.equal(p.get('brief').focused,undefined);
+});
+
+for (const observer of ['mutation','none']) {
+  test('conversation size uses initial measurement and window resize with ' + observer + ' fallback',async()=>{
+    const f=panelSizeFixture(observer),p=await panel(['one'],{},f.options);
+    f.flush();assert.equal(sizeNotices(p).length,1);
+    Object.assign(f.dimensions,{width:350,height:290});
+    if (observer==='mutation') {
+      assert.equal(f.observers[0].target,f.options.contentRoot);
+      f.observers[0].callback();
+    }
+    p.window.dispatchEvent(new Event('resize'));
+    p.window.dispatchEvent(new Event('resize'));
+    assert.equal(f.frames().length,1);f.flush();
+    assert.deepEqual(sizeNotices(p).at(-1).params,{width:350,height:290});
+    p.window.dispatchEvent(new Event('pagehide'));
+    if (observer==='mutation') assert.equal(f.observers[0].disconnected,true);
+  });
+}
+
+for (const close of ['teardown','pagehide']) {
+  const closePanel=p=>close==='teardown' ? p.notify({method:'ui/resource-teardown',id:'size-close',params:{}}) : p.window.dispatchEvent(new Event('pagehide'));
+  test(close + ' disconnects conversation size reporting and discards an already queued callback',async()=>{
+    const f=panelSizeFixture(),p=await panel(['one'],{},f.options);
+    const late=f.frames()[0][1].fn, observer=f.observers[0];
+    closePanel(p);
+    assert.equal(observer.disconnected,true);assert.equal(f.frames().length,0);
+    late();observer.callback();p.window.dispatchEvent(new Event('resize'));f.flush();
+    assert.equal(sizeNotices(p).length,0);
+    assert.equal(f.frames().length,0);
+    if(close==='teardown')assert.deepEqual(p.host.replies,[{jsonrpc:'2.0',id:'size-close',result:{}}]);
+  });
+  test(close + ' while initialization is pending cannot restart conversation notifications',async()=>{
+    const f=panelSizeFixture(),p=await panel(['one'],{}, {...f.options,holdInitialize:true});
+    closePanel(p);p.host.releaseInitialize();await setImmediate();f.flush();
+    assert.equal(p.host.notices.length,0);assert.equal(f.observers.length,0);
+    assert.equal(p.calls.length,0);
+  });
+}
 
 for (const failure of ['unavailable', 'different request']) {
   test('manual retry stays read-only when lookup returns ' + failure, async () => {
@@ -2472,13 +2558,13 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
       tools:{oms_list_projects:()=>({projects:['one'],projectKeys:{one:key}})},
       toolError:rpcError
     });
-    assert.equal(s.run('hostToolsUnavailable'),false);
+    assert.equal(s.run('noHostTools'),false);
     assert.equal(s.get('host-retry').hidden,true);
     assert.equal(s.get('refresh').disabled,false);
     assert.equal(s.get('auto-refresh').disabled,false);
     s.host.toolError=null;
     await s.event('refresh','click');
-    assert.equal(s.run('hostToolsUnavailable'),false);
+    assert.equal(s.run('noHostTools'),false);
     assert.equal(s.get('goal').textContent,'Live after transient server error');
   }
 
@@ -2487,7 +2573,7 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
     locale:'en',
     tools:{oms_list_projects:()=>{if(initialToolError)throw new Error('server tool error');return {projects:['one'],projectKeys:{one:key}};}},
   });
-  assert.equal(toolIsErrorPanel.run('hostToolsUnavailable'),false);
+  assert.equal(toolIsErrorPanel.run('noHostTools'),false);
   assert.equal(toolIsErrorPanel.get('host-retry').hidden,true);
   assert.equal(toolIsErrorPanel.get('refresh').disabled,false);
   initialToolError=false;
@@ -2505,7 +2591,7 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
     tools:{oms_list_projects:()=>({projects:['one','two'],projectKeys:{one:key,two:'c'.repeat(64)}})},
     toolError:params=>{attempts.push(params.name);return activeError;}
   });
-  assert.equal(p.run('hostToolsUnavailable'),true);
+  assert.equal(p.run('noHostTools'),true);
   assert.equal(p.get('host-retry').hidden,false);
   assert.equal(p.get('host-retry').disabled,false);
   assert.equal(p.get('host-retry').textContent,'Retry');
@@ -2526,7 +2612,7 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
   assert.equal(p.get('project').textContent,'one');
   assert.equal(p.get('goal').textContent,'Rendered from initial open');
   assert.equal(p.get('main-name').textContent,'OMS Main · Codex');
-  assert.equal(p.run('hostToolsUnavailable'),true);
+  assert.equal(p.run('noHostTools'),true);
   assert.equal(p.get('host-retry').hidden,false);
   assert.equal(p.get('host-retry').disabled,false);
   assert.equal(p.get('refresh').disabled,true);
@@ -2565,7 +2651,7 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
   p.document.activeElement=p.get('host-retry');
   await p.event('host-retry','click');
   assert.deepEqual(attempts.slice(mark),['oms_list_projects']);
-  assert.equal(p.run('hostToolsUnavailable'),true);
+  assert.equal(p.run('noHostTools'),true);
   assert.equal(p.get('view').hidden,false);
   assert.equal(p.get('goal').textContent,'Rendered from initial open');
   assert.equal(p.get('host-retry').hidden,false);
@@ -2585,7 +2671,7 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
   activeError=null;
   p.document.activeElement=p.get('host-retry');
   await p.event('host-retry','click');
-  assert.equal(p.run('hostToolsUnavailable'),false);
+  assert.equal(p.run('noHostTools'),false);
   assert.equal(p.get('host-retry').hidden,true);
   assert.equal(p.get('host-retry').disabled,true);
   assert.equal(p.get('refresh').focused,1);
@@ -2618,14 +2704,14 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
   assert.equal(q.get('followup-main').disabled,false);
   q.host.tools.oms_panel_snapshot=()=>{throw new Error('server tool error');};
   await q.event('refresh','click');
-  assert.equal(q.run('hostToolsUnavailable'),false);
+  assert.equal(q.run('noHostTools'),false);
   q.host.tools.oms_panel_snapshot=args=>({dashboard:{...dashboard,project:args.project,goal:'Recovered live'}});
   await q.event('refresh','click');
   assert.equal(q.get('goal').textContent,'Recovered live');
   for(const laterError of [serverBusy,invalidParams,methodNotFound,ipcUnavailable]){
     q.host.toolError=laterError;
     await q.event('refresh','click');
-    assert.equal(q.run('hostToolsUnavailable'),false);
+    assert.equal(q.run('noHostTools'),false);
     assert.equal(q.get('host-retry').hidden,true);
     assert.equal(q.get('refresh').disabled,false);
     assert.equal(q.get('auto-refresh').disabled,false);

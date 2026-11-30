@@ -845,8 +845,7 @@ impl<'a> Plan<'a> {
         spawn: impl FnOnce() -> std::result::Result<T, E>,
         now: impl Fn() -> Result<String>,
     ) -> Result<std::result::Result<T, E>> {
-        let (plan, guard, groups) =
-            self.delegate_writer_before(deadline, oms_lock::Lock::try_acquire)?;
+        let (plan, guard, groups) = self.delegate_writer_before(deadline)?;
         loop {
             plan.recheck_delegate_groups(&groups, deadline)?;
             let checked = plan.load().and_then(|mut snapshot| {
@@ -884,7 +883,6 @@ impl<'a> Plan<'a> {
     fn delegate_writer_before(
         mut self,
         deadline: std::time::Instant,
-        acquire: impl FnOnce(&oms_lock::Lock) -> std::result::Result<oms_lock::Guard, oms_lock::Error>,
     ) -> Result<(
         Self,
         oms_lock::Guard,
@@ -901,9 +899,28 @@ impl<'a> Plan<'a> {
             .timeout
             .min(deadline.saturating_duration_since(std::time::Instant::now()));
         Context::before(self.interrupted, Some(deadline))?;
+        let lock_deadline = std::time::Instant::now() + settings.timeout;
         let authority = oms_lock::Lock::for_file(&self.context.state_repo.join(ACTIVE), settings)
             .map_err(delegate_lock_error)?;
-        let guard = acquire(&authority).map_err(delegate_lock_error)?;
+        // Another Plan writer may hold ACTIVE briefly: poll within the lock
+        // timeout and start deadline, so contention delays a start and
+        // interruption stays prompt.
+        let guard =
+            loop {
+                Context::before(self.interrupted, Some(deadline))?;
+                match authority.try_acquire() {
+                    Ok(guard) => break guard,
+                    Err(oms_lock::Error::Busy) if std::time::Instant::now() < lock_deadline => {
+                        std::thread::sleep(crate::team::BOUNDED_LOCK_POLL.min(
+                            lock_deadline.saturating_duration_since(std::time::Instant::now()),
+                        ));
+                    }
+                    Err(error) => {
+                        Context::before(self.interrupted, Some(deadline))?;
+                        return Err(delegate_lock_error(error));
+                    }
+                }
+            };
 
         self.proof_deadline = Some(deadline);
         let groups = std::sync::Arc::new(crate::storage::GroupProofSnapshot::new());
@@ -989,8 +1006,7 @@ impl<'a> Plan<'a> {
         checkout: impl Fn(std::time::Instant) -> Result<T>,
         recheck_checkout: impl Fn(&T) -> Result<()>,
     ) -> Result<DelegateBinding> {
-        let (plan, guard, groups) =
-            self.delegate_writer_before(deadline, |lock| lock.acquire(None))?;
+        let (plan, guard, groups) = self.delegate_writer_before(deadline)?;
         let req = Request::new(Action::Start)
             .with("id", binding.task_id())
             .with("lease-id", binding.lease_id());
@@ -1170,6 +1186,14 @@ impl<'a> Plan<'a> {
 
     pub fn execute(&self, req: &Request) -> Result<Response> {
         self.execute_inner(req, None, None)
+    }
+
+    /// Only the native autopilot caller may offer its just-validated goal-drive
+    /// terminal. Public flags and environment run IDs cannot enter this path.
+    /// Plan independently checks the canonical terminal and latest acceptance;
+    /// an unavailable or stale reuse opportunity still runs acceptance fresh.
+    pub fn accept_after_drive(&self, terminal: &Value) -> Result<Response> {
+        crate::acceptance::after_drive(self, terminal)
     }
 
     fn capture_delegate_result(
@@ -4485,6 +4509,18 @@ mod tests {
             };
             let checkouts = Cell::new(0);
             let spawned = Cell::new(false);
+            // A sibling writer holding the Plan briefly delays, never fails, the start.
+            let sibling = (mode == "qualified").then(|| {
+                let held =
+                    oms_lock::Lock::for_file(&repo.0.join(ACTIVE), context.lock_settings.clone())
+                        .unwrap()
+                        .try_acquire()
+                        .unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    drop(held);
+                })
+            });
             let result = Plan::open(context.clone(), &host, &stop)
                 .unwrap()
                 .with_running_delegate_before_clock(
@@ -4511,9 +4547,58 @@ mod tests {
                         Ok(expiry.clone())
                     },
                 );
+            if let Some(sibling) = sibling {
+                sibling.join().unwrap();
+            }
             match mode {
                 "qualified" => {
                     result.unwrap().unwrap();
+                    let held = oms_lock::Lock::for_file(
+                        &repo.0.join(ACTIVE),
+                        context.lock_settings.clone(),
+                    )
+                    .unwrap()
+                    .try_acquire()
+                    .unwrap();
+                    let interrupt = AtomicBool::new(false);
+                    let waited = Instant::now();
+                    let interrupted = std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            std::thread::sleep(Duration::from_millis(200));
+                            interrupt.store(true, std::sync::atomic::Ordering::Release);
+                        });
+                        Plan::open(context.clone(), &host, &interrupt)
+                            .unwrap()
+                            .with_running_delegate_before_clock(
+                                &running,
+                                "codex",
+                                Instant::now() + Duration::from_secs(30),
+                                || Ok::<(), crate::Error>(()),
+                                || Ok(()),
+                                || Ok(expiry.clone()),
+                            )
+                    });
+                    assert_eq!(interrupted.err().map(|e| e.code), Some(130));
+                    assert!(waited.elapsed() < Duration::from_secs(5));
+                    let expired = Plan::open(context.clone(), &host, &stop)
+                        .unwrap()
+                        .with_running_delegate_before_clock(
+                            &running,
+                            "codex",
+                            Instant::now() + Duration::from_millis(300),
+                            || Ok::<(), crate::Error>(()),
+                            || Ok(()),
+                            || Ok(expiry.clone()),
+                        )
+                        .err()
+                        .unwrap();
+                    assert_eq!(expired.code, 75);
+                    assert!(
+                        expired.message.contains("deadline expired"),
+                        "{}",
+                        expired.message
+                    );
+                    drop(held);
                     assert!(spawned.get());
                     assert_eq!(host.group_reads.get(), 2);
                     assert_eq!(checkouts.get(), 2);

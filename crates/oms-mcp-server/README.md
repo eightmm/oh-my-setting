@@ -159,8 +159,10 @@ exists in the reference handler. Task results are in `tasks/get.result`.
 2026-07-28 needs no handshake and per-request metadata wins over the session;
 2025-06-18 and 2025-03-26 retain their result shapes. Unknown named revisions
 return -32022. Discovery and tool annotations grant no model or messaging rights.
-Notifications, including explicit null ids, have no effects or responses after
-request-type validation. Batches are invalid requests. A record includes its
+Notifications (requests without an id) have no effects or responses after
+request-type validation. Explicit null ids are invalid requests. Batches of up
+to 16 members are accepted for the 2025-03-26 protocol; later versions reject
+batches. A record includes its
 newline in the 256 KiB bound; oversized records are drained before recovery.
 
 ## Tool and fixed subprocess matrix
@@ -395,7 +397,7 @@ canonical metadata, graph Unicode fields and the raw-path result error.
 | Wire bytes / BOM | Strict UTF-8 decoding, Python whitespace stripping and 256 KiB newline-inclusive framing; no UTF-16/32/BOM byte-encoding detection. Invalid UTF-8 is a parse error. |
 | Internal strings / filesystem JSON | `value::parse` retains valid WTF-8 Python string data; `from_slice` first applies strict UTF-8 filesystem decoding. Escaped surrogates survive JSON parsing; invalid literal file bytes do not masquerade as strings. |
 | Depth | Frozen 9997 total containers, checked before the decoder; boundary, over-bound and >1024 accepted records cover all three nesting shapes. Shared default 1024 remains unchanged. |
-| Id / method | Lone surrogates produce the source's invalid-id/invalid-method errors before notification handling; valid absent/null ids cause no method effects or response. Numeric NaN/Infinity ids remain numbers. |
+| Id / method | Invalid ids, including null, non-integral or non-finite numbers and lone surrogates, are rejected; absent ids identify notifications. Invalid methods are rejected before notification handling. |
 | Ignored fields / keys | Surrogates and non-finite values remain data and do not cause unrelated parse failures. Duplicate keys retain first position and last value; no private serde marker can impersonate a scalar. |
 | Consumed text / protocol / resources | UTF-8 validation occurs at each source field boundary. Resource Python representations and unsupported-protocol diagnostics retain surrogate identity; protocol prefixes count code points. |
 | Numbers | Python integer normalization, binary64 float conversion/formatting, NaN/Infinity and the 4300-digit integer bound; 4301 digits refuse at parse time. The shared raw representation remains unchanged. |

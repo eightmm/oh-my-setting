@@ -1085,7 +1085,7 @@ contracts and viewer resources. Invalid profiles fail at startup.
 | Tool | Equivalent OMS command or response |
 |---|---|
 | `oms_project_graph_map` | `oms graph project map --json` |
-| `oms_project_graph_render` | bounded `project map|context --ui-model`; returns `structuredContent.graph` and links `ui://oms/project-graph/v1.html` |
+| `oms_project_graph_render` | bounded `project map\|context --ui-model`; returns `structuredContent.graph` and links `ui://oms/project-graph/v2.html` |
 | `oms_project_graph_query` | `oms graph project find --json --limit 40` + positional `query` |
 | `oms_project_graph_trace` | `oms graph project trace --json --depth 2 --direction out` + positional `node` |
 | `oms_project_graph_blast` | `oms graph project blast --json --limit 120` |
@@ -1098,7 +1098,8 @@ graph refreshes the regenerable cache first (summary on stderr, JSON on
 stdout); no tool mutates plan, receipt, or run state.
 
 The server advertises `resources/list`/`resources/read` and serves the viewer
-as `text/html;profile=mcp-app`. Only the render tool carries
+as `text/html;profile=mcp-app`; the v1 URI remains a read alias for the current
+viewer. Only the render tool carries
 `_meta.ui.resourceUri` (plus the OpenAI compatibility alias), keeping data
 queries decoupled from presentation. The resource consumes the render tool's
 bounded structured graph; it never reads source bytes in the browser.

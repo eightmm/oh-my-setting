@@ -253,9 +253,10 @@ Commands:
                                      Counts of recorded rows; not evidence.
                                      Run it before retire.
   status [--json]                    Typed plan snapshot or human summary.
-  accept [--reuse-pass RUN_ID]        Reuse a matching pass only when PROJECT.md
-                                     declares Acceptance reuse: same-run; otherwise
-                                     run fresh. Reuse expires after ten minutes.
+  accept [--reuse-pass RUN_ID]        Public calls run fresh; --reuse-pass remains
+                                     accepted for compatibility. Only native
+                                     autopilot may reuse its immediate post-drive
+                                     pass under PROJECT.md's same-run opt-in.
                                      Run the stored acceptance command from the
                                      repo root (outside the plan lock), append
                                      one row to .oms/plan/progress.jsonl, and
