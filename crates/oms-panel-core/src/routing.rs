@@ -1342,6 +1342,7 @@ fn allocate_ranked(
                 &readings,
                 &inputs.running_accounts,
                 inputs.explicit_target,
+                inputs.requested_model.is_some(),
                 inputs.requested_account.as_deref(),
                 now,
                 |id| effort_allowed(Some(id)),
@@ -1585,27 +1586,45 @@ fn account_readings(status: &Value, provider: &str, accounts: &Accounts, now: u6
             && accounts
                 .provider(provider)
                 .is_some_and(|c| c.accounts.iter().any(|e| e.id == *label))
-            && account_weekly_used(&readings[*label], now).is_none()
-            && row.get("observed_at").is_some_and(|v| !v.is_null())
-            && weekly_used_at(status, provider, now).is_some()
             && (readings.is_null() || readings.is_object())
     }) else {
         return readings;
     };
-    let mut lent = serde_json::json!({
-        "weekly_used": row["weekly_used"],
-        "observed_at": row["observed_at"],
-    });
-    if let Some(reset) = weekly_reset(row) {
-        lent["resets_at"] = reset.clone();
+    if readings.is_null() {
+        readings = serde_json::json!({});
     }
-    for key in ["five_hour_used", "five_hour_resets_at"] {
-        if !row[key].is_null() {
-            lent[key] = row[key].clone();
+    if !readings[label].is_object() {
+        readings[label] = serde_json::json!({});
+    }
+    let account = &mut readings[label];
+    if account_weekly_used(account, now).is_none()
+        && weekly_used_at(status, provider, now).is_some()
+        && row.get("observed_at").is_some_and(|v| !v.is_null())
+    {
+        // Preserve the provenance of an existing short window before updating weekly data.
+        if !account["five_hour_used"].is_null() && account["five_hour_observed_at"].is_null() {
+            account["five_hour_observed_at"] = account
+                .get("observed_at")
+                .or_else(|| account.get("timestamp"))
+                .cloned()
+                .unwrap_or(Value::Null);
+        }
+        account["weekly_used"] = row["weekly_used"].clone();
+        account["observed_at"] = row["observed_at"].clone();
+        if let Some(reset) = weekly_reset(row) {
+            account["resets_at"] = reset.clone();
         }
     }
-    if account_weekly_used(&lent, now).is_some() {
-        readings[label] = lent;
+    if crate::metrics::full_five_hour(row, now as f64) && account["five_hour_used"].is_null() {
+        for key in ["five_hour_used", "five_hour_resets_at"] {
+            account[key] = row[key].clone();
+        }
+        account["five_hour_source"] = row["source"].clone();
+        account["five_hour_observed_at"] = row
+            .get("five_hour_observed_at")
+            .or_else(|| row.get("observed_at"))
+            .cloned()
+            .unwrap_or(Value::Null);
     }
     readings
 }
@@ -1903,6 +1922,7 @@ impl Accounts {
             readings,
             running,
             explicit,
+            false,
             requested,
             crate::timestamp(),
             |_| true,
@@ -1918,6 +1938,7 @@ impl Accounts {
         readings: &Value,
         running: &BTreeMap<String, usize>,
         explicit: bool,
+        explicit_model: bool,
         requested: Option<&str>,
         now: u64,
         effort_allowed: impl Fn(&str) -> bool,
@@ -1939,9 +1960,9 @@ impl Accounts {
             // Hold automatic Codex selections only when the 5-hour window is 100% used.
             if provider == "codex"
                 && !explicit
+                && !explicit_model
                 && requested.is_none()
-                && crate::metrics::five_hour(&readings[&entry.id], now as f64)
-                    .is_some_and(|(left, _)| left == 0)
+                && crate::metrics::full_five_hour(&readings[&entry.id], now as f64)
             {
                 continue;
             }
@@ -2243,7 +2264,7 @@ mod tests {
         };
         let now = 1_700_000_000;
         let mut readings = json!({
-            "first": {"weekly_used": 10, "five_hour_used": 100, "five_hour_resets_at": now + 1},
+            "first": {"weekly_used": 10, "five_hour_used": 100, "five_hour_resets_at": now + 1, "observed_at": now},
             "second": {"weekly_used": 20}
         });
         let pick = |readings: &Value, explicit, requested| {
@@ -2254,6 +2275,7 @@ mod tests {
                     readings,
                     &BTreeMap::new(),
                     explicit,
+                    false,
                     requested,
                     now,
                     |_| true,
@@ -2265,6 +2287,21 @@ mod tests {
         assert_eq!(pick(&readings, false, None), "second");
         assert_eq!(pick(&readings, true, None), "first");
         assert_eq!(pick(&readings, false, Some("first")), "first");
+        for used in [99.0, 99.5] {
+            readings["first"]["five_hour_used"] = json!(used);
+            assert_eq!(pick(&readings, false, None), "first");
+        }
+        readings["first"]["five_hour_used"] = json!(100);
+        for observed in [now - 604801, now + 1] {
+            readings["first"]["five_hour_observed_at"] = json!(observed);
+            assert_eq!(pick(&readings, false, None), "first");
+        }
+        readings["first"]["five_hour_observed_at"] = json!(now);
+        readings["first"]["five_hour_source"] = json!("cache stale");
+        assert_eq!(pick(&readings, false, None), "first");
+        readings["first"]["five_hour_source"] = Value::Null;
+        readings["first"]["five_hour_resets_at"] = json!(now + 18001);
+        assert_eq!(pick(&readings, false, None), "first");
         readings["first"]["five_hour_resets_at"] = json!(now);
         assert_eq!(pick(&readings, false, None), "first");
         readings["first"]["five_hour_resets_at"] = Value::Null;

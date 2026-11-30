@@ -2305,7 +2305,32 @@ fn multi_provider_accounts() {
     short_full["five_hour_used"] = 100.into();
     short_full["five_hour_resets_at"] = (now + 60).into();
     assert_eq!(route_of("codex", short_full.clone(), &lend_inputs), claude);
-    assert_eq!(route_of("claude", short_full, &pinned), codex_snu);
+    assert_eq!(route_of("claude", short_full.clone(), &pinned), codex_snu);
+    let mut no_weekly = short_full.clone();
+    no_weekly["weekly_used"] = Value::Null;
+    assert_eq!(route_of("claude", no_weekly, &lend_inputs), claude);
+    for (key, value) in [
+        ("account_label", json!(null)),
+        ("account_label", json!("other")),
+        ("observed_at", json!(now - 8 * day)),
+        ("five_hour_resets_at", json!(now - 60)),
+        ("five_hour_resets_at", json!(now + 36_000)),
+    ] {
+        let mut row = short_full.clone();
+        row[key] = value;
+        assert_eq!(route_of("claude", row, &lend_inputs), codex_snu, "{key}");
+    }
+    let mut own = codex_row(10, Some("snu"), Some(now));
+    own["accounts"]["snu"] =
+        json!({"five_hour_used": 100, "five_hour_resets_at": now + 60, "observed_at": now});
+    assert_eq!(route_of("codex", own, &lend_inputs), claude);
+    let mut model = lend_inputs.clone();
+    model.requested_model = Some("gpt-6.1-sol".into());
+    assert_eq!(route_of("claude", short_full.clone(), &model), codex_snu);
+    let mut explicit = lend_inputs.clone();
+    explicit.explicit_target = true;
+    explicit.preferred = Some("codex".into());
+    assert_eq!(route_of("claude", short_full, &explicit), codex_snu);
     // Claude's provider row is never lent to a labelled Claude account.
     let kw = home("kw");
     let mut claude_lend = lend_inputs.clone();

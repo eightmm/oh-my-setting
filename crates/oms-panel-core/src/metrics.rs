@@ -429,12 +429,25 @@ pub fn duration(raw: &str) -> Result<f64> {
 }
 pub fn five_hour(row: &Value, now: f64) -> Option<(u8, f64)> {
     let used = percent(&row["five_hour_used"])?;
-    let reset = number(&row["five_hour_resets_at"])?;
+    let reset = stamp(&row["five_hour_resets_at"])?;
     if reset <= now {
         None
     } else {
         Some((100 - used, reset - now))
     }
+}
+pub fn full_five_hour(row: &Value, now: f64) -> bool {
+    let observed = row
+        .get("five_hour_observed_at")
+        .or_else(|| row.get("observed_at"))
+        .or_else(|| row.get("timestamp"));
+    row.get("five_hour_source").unwrap_or(&row["source"]) != "cache stale"
+        && number(&row["five_hour_used"]).is_some_and(|used| (100.0..=100.0).contains(&used))
+        && stamp(&row["five_hour_resets_at"])
+            .is_some_and(|reset| reset > now && reset <= now + 18000.0)
+        && observed
+            .and_then(stamp)
+            .is_some_and(|t| t <= now && t >= 0.0 && now - t <= 604800.0)
 }
 pub fn quota_bar(left: u8, width: usize) -> String {
     let count = ((left.min(100) as usize * width + 50) / 100).min(width);
@@ -658,19 +671,12 @@ pub fn collect_local_with_sources(
                 if row.get("weekly_used").is_none() {
                     row.insert("source".into(), "session log".into());
                 }
-                if let Some(first) = shorts.first() {
-                    if let Some(obs) = first.get("observed_at").cloned() {
-                        row.entry("observed_at").or_insert(obs);
-                    }
-                    if first["minutes"].as_u64() == Some(300) {
-                        if let Some(u) = first["used"].as_u64() {
-                            row.insert("five_hour_used".into(), u.into());
-                        }
-                        if let Some(r) = first.get("resets_at").cloned() {
-                            row.insert("five_hour_resets_at".into(), r);
-                        }
-                    }
+                if let Some(first) = shorts.first()
+                    && let Some(obs) = first.get("observed_at").cloned()
+                {
+                    row.entry("observed_at").or_insert(obs);
                 }
+                insert_five_hour(&mut row, &shorts);
                 row.insert("short_windows".into(), Value::Array(shorts));
             }
             if let Some(r) = resets_at {
@@ -961,6 +967,10 @@ fn insert_five_hour(row: &mut serde_json::Map<String, Value>, shorts: &[Value]) 
     if let Some(window) = shorts.iter().find(|window| window["minutes"] == 300) {
         row.insert("five_hour_used".into(), window["used"].clone());
         row.insert("five_hour_resets_at".into(), window["resets_at"].clone());
+        row.insert(
+            "five_hour_observed_at".into(),
+            window["observed_at"].clone(),
+        );
     }
 }
 
@@ -1047,8 +1057,10 @@ fn codex_readings(
                 if minutes <= 0.0 || minutes == 10080.0 || minutes.fract() != 0.0 {
                     continue;
                 }
-                if let (Some(u), Some(r)) = (percent(&w["used_percent"]), number(&w["resets_at"]))
-                    && r > now
+                if let (Some(u), Some(r)) = (
+                    number(&w["used_percent"]).filter(|u| *u <= 100.0),
+                    stamp(&w["resets_at"]),
+                ) && r > now
                 {
                     let m = minutes as u64;
                     by_min.entry(m).or_insert_with(|| {
@@ -1456,11 +1468,38 @@ mod receipt_token_tests {
             let readings = codex_readings(Some(&repo.0), now, fallback);
             assert_eq!(readings.weekly_used, Some(41), "fallback={fallback}");
             assert_eq!(readings.shorts.len(), 1, "fallback={fallback}");
-            assert_eq!(readings.shorts[0]["used"], 12);
+            assert_eq!(readings.shorts[0]["used"].as_f64(), Some(12.0));
             let mut account = serde_json::Map::new();
             insert_five_hour(&mut account, &readings.shorts);
             assert_eq!(five_hour(&Value::Object(account), now), Some((88, 1800.0)));
         }
+
+        write_at(
+            &older_day,
+            "active-long",
+            5,
+            json!({
+                "timestamp": now - 5.0,
+                "rate_limits": {"primary": {"window_minutes": 300, "used_percent": 99.5, "resets_at": now + 1800.0}}
+            }),
+        );
+        let readings = codex_readings(Some(&repo.0), now, false);
+        let mut account = serde_json::Map::new();
+        insert_five_hour(&mut account, &readings.shorts);
+        assert!(!full_five_hour(&Value::Object(account), now));
+
+        write_at(
+            &older_day,
+            "active-long",
+            5,
+            json!({
+                "timestamp": now - 5.0,
+                "rate_limits": {
+                    "primary": {"window_minutes": 300, "used_percent": 12, "resets_at": now + 1800.0},
+                    "secondary": {"window_minutes": 10080, "used_percent": 41, "resets_at": now + 7200.0}
+                }
+            }),
+        );
 
         // A freshly touched session_meta-only rollout does not hide short windows in the next rate_limits file.
         write_at(
@@ -1472,7 +1511,7 @@ mod receipt_token_tests {
         let readings = codex_readings(Some(&repo.0), now, false);
         assert_eq!(readings.weekly_used, Some(41));
         assert_eq!(readings.shorts.len(), 1);
-        assert_eq!(readings.shorts[0]["used"], 12);
+        assert_eq!(readings.shorts[0]["used"].as_f64(), Some(12.0));
     }
 
     #[test]

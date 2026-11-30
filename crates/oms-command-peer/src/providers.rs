@@ -417,6 +417,7 @@ pub struct Account {
     pub id: String,
     pub home: PathBuf,
     pub used: Option<f64>,
+    pub short_full: bool,
     pub running: usize,
     pub usable: bool,
     pub models: Option<BTreeSet<String>>,
@@ -445,6 +446,7 @@ pub fn select_account_adaptive(
         .filter(|a| {
             a.usable
                 && (explicit || a.used.is_none_or(|v| v < 90.0))
+                && (explicit || !a.short_full || panel_explicit_model())
                 && (model == "provider-default"
                     || a.models.as_ref().is_none_or(|m| m.contains(model)))
         })
@@ -568,9 +570,9 @@ fn unique_keys(value: &oms_context::Json) -> bool {
 fn keys_are(value: &V, allowed: &[&str]) -> bool {
     matches!(value,V::Obj(fields) if fields.keys().all(|k|allowed.iter().any(|s|k==s.as_bytes())))
 }
-fn quota(home: &Path) -> Option<f64> {
+fn quota(home: &Path) -> Option<(Option<f64>, bool)> {
     let mut pending = vec![(home.join("sessions"), 0)];
-    let mut newest = None;
+    let mut files = Vec::new();
     let mut seen = 0;
     while let Some((dir, depth)) = pending.pop() {
         if depth > 3 {
@@ -588,55 +590,68 @@ fn quota(home: &Path) -> Option<f64> {
                 pending.push((entry.path(), depth + 1));
             } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(".jsonl") {
                 let modified = entry.metadata().ok()?.modified().ok()?;
-                if newest.as_ref().is_none_or(|(stamp, _)| modified > *stamp) {
-                    newest = Some((modified, entry.path()));
-                }
+                files.push((modified, entry.path()));
             }
         }
     }
-    let (_, path) = newest?;
-    let bytes = storage::file(&path).ok()?;
-    for line in bytes.split(|b| *b == b'\n').rev() {
-        let Ok(row) = V::parse(line) else { continue };
-        let limits = if row.has("rate_limits") {
-            row.get("rate_limits")
-        } else {
-            row.get("payload").get("rate_limits")
-        };
-        if matches!(limits, V::Null) {
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, path) in files.into_iter().take(16) {
+        let Ok(bytes) = storage::file(&path) else {
             continue;
-        }
-        if let Ok(observed) = chrono::DateTime::parse_from_rfc3339(text(&row, "timestamp")) {
-            let age = crate::seconds() as i64 - observed.timestamp();
-            if !(0..=604800).contains(&age) {
-                return None;
-            }
-        } else {
-            return None;
-        }
-        for key in ["primary", "secondary"] {
-            let window = limits.get(key);
-            if number(window.get("window_minutes")) != Some(10080.0) {
+        };
+        for line in bytes.split(|b| *b == b'\n').rev() {
+            let Ok(row) = V::parse(line) else { continue };
+            let limits = if row.has("rate_limits") {
+                row.get("rate_limits")
+            } else {
+                row.get("payload").get("rate_limits")
+            };
+            if matches!(limits, V::Null) {
                 continue;
             }
-            let used = number(window.get("used_percent"))?;
-            let reset = number(window.get("resets_at"))?;
-            if !(0.0..=100.0).contains(&used) || reset <= crate::seconds() as f64 {
+            let observed = number(row.get("timestamp")).or_else(|| {
+                chrono::DateTime::parse_from_rfc3339(text(&row, "timestamp"))
+                    .ok()
+                    .map(|v| v.timestamp_millis() as f64 / 1000.0)
+            });
+            let now = crate::seconds() as f64;
+            if !observed.is_some_and(|t| t <= now && now - t <= 604800.0) {
                 return None;
             }
-            return Some(used);
+            let mut weekly = None;
+            let mut short_full = false;
+            for key in ["primary", "secondary"] {
+                let window = limits.get(key);
+                let used = number(window.get("used_percent"));
+                let reset = number(window.get("resets_at")).or_else(|| {
+                    chrono::DateTime::parse_from_rfc3339(text(window, "resets_at"))
+                        .ok()
+                        .map(|v| v.timestamp_millis() as f64 / 1000.0)
+                });
+                if number(window.get("window_minutes")) == Some(10080.0) {
+                    weekly = used
+                        .filter(|u| (0.0..=100.0).contains(u))
+                        .filter(|_| reset.is_some_and(|r| r > now));
+                }
+                // Matches oms-panel-core metrics::full_five_hour for session-log readings.
+                if number(window.get("window_minutes")) == Some(300.0) {
+                    short_full =
+                        used == Some(100.0) && reset.is_some_and(|r| r > now && r <= now + 18000.0);
+                }
+            }
+            return Some((weekly, short_full));
         }
-        return None;
     }
     None
 }
 /// A provider whose per-account home is selected by one environment variable and
 /// whose state stays inside that home. Anything else is refused as unproved.
+type QuotaReader = fn(&Path) -> Option<(Option<f64>, bool)>;
 struct Isolated {
     name: &'static str,
     env: &'static str,
     home_sub: &'static str,
-    quota: Option<fn(&Path) -> Option<f64>>,
+    quota: Option<QuotaReader>,
 }
 const ISOLATED: [Isolated; 3] = [
     Isolated {
@@ -1125,10 +1140,12 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
             let models = (spec.name == "codex")
                 .then(|| codex_models(&entry.home))
                 .flatten();
+            let quota = spec.quota.and_then(|read| read(&entry.home));
             Account {
                 provider: spec.name.into(),
                 id: entry.id.clone(),
-                used: spec.quota.and_then(|read| read(&entry.home)),
+                used: quota.and_then(|q| q.0),
+                short_full: quota.is_some_and(|q| q.1),
                 running: running
                     .get(&seat_key(spec.name, &entry.id))
                     .copied()
@@ -1186,6 +1203,10 @@ pub(crate) fn panel_account(route: &Route) -> String {
 pub(crate) fn panel_implicit_target() -> bool {
     std::env::var_os("OMS_PANEL_DISPATCH").as_deref() == Some(OsStr::new("1"))
         && std::env::var_os("OMS_PANEL_EXPLICIT_TARGET").as_deref() == Some(OsStr::new("0"))
+}
+fn panel_explicit_model() -> bool {
+    std::env::var_os("OMS_PANEL_DISPATCH").as_deref() == Some(OsStr::new("1"))
+        && std::env::var_os("OMS_PANEL_EXPLICIT_MODEL").as_deref() == Some(OsStr::new("1"))
 }
 pub fn answer_quality(raw: &str) -> &'static str {
     let mut from = 0;
@@ -5121,6 +5142,7 @@ mod bridge_route_tests {
             id: id.into(),
             home: PathBuf::from("$HOME/seat").join(id),
             used,
+            short_full: false,
             running,
             usable: true,
             models: None,
@@ -5140,6 +5162,16 @@ mod bridge_route_tests {
     fn adaptive_ranking_orders_cooldown_penalty_quota_spread_then_registry() {
         let mut health = std::collections::BTreeMap::new();
         let accounts = [seat("a", Some(20.0), 0), seat("b", Some(20.0), 0)];
+        let scratch = ProviderScratch::new("quota-test", None).unwrap();
+        let sessions = scratch.0.join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let now = crate::seconds();
+        std::fs::write(sessions.join("rollout.jsonl"), format!(r#"{{"timestamp":{now},"rate_limits":{{"primary":{{"window_minutes":300,"used_percent":100,"resets_at":{}}}}}}}"#, now + 60)).unwrap();
+        assert_eq!(quota(&scratch.0), Some((None, true)));
+        let mut full = accounts.clone();
+        full[0].short_full = true;
+        assert_eq!(pick(&full, false, false, &health, 1000).unwrap(), "b");
+        assert_eq!(pick(&full, false, true, &health, 1000).unwrap(), "a");
         // Equal everything: registry order decides, latency is not a tie-break.
         health.insert(
             "codex:a".into(),

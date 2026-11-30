@@ -1103,6 +1103,20 @@ pub fn dispatch(
         ("OMS_PANEL_REPO".into(), store.repo().into()),
         ("OMS_ROOM_REPO".into(), store.repo().into()),
         (
+            "OMS_PANEL_EXPLICIT_MODEL".into(),
+            if request
+                .route
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.requested_model.is_some())
+            {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+        ),
+        (
             "OMS_PANEL_EXPLICIT_TARGET".into(),
             if request.route.explicit_target {
                 "1"
