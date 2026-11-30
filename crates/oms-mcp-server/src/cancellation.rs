@@ -291,5 +291,15 @@ mod tests {
         let frame = requests.register(initialize.clone()).unwrap();
         requests.cancel(&cancel);
         assert!(!frame.cancelled(&initialize));
+        requests.finish(&frame, None);
+
+        // A registered request rejected for its jsonrpc version keeps its id,
+        // so cancelling that id suppresses the error response too.
+        let wrong_version = wire(r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#);
+        let rejected = protocol::validate(&wrong_version, crate::FALLBACK, PROTOCOLS).unwrap_err();
+        assert_eq!(rejected["id"], 1);
+        let frame = requests.register(wrong_version).unwrap();
+        requests.cancel(&cancel);
+        assert!(requests.finish(&frame, Some(rejected)).is_none());
     }
 }

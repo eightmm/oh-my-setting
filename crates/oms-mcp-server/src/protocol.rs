@@ -125,13 +125,6 @@ pub(crate) fn validate(
             "invalid request: expected object",
         ));
     }
-    if message["jsonrpc"] != "2.0" {
-        return Err(error(
-            &Value::Null,
-            -32600,
-            "invalid request: jsonrpc must be 2.0",
-        ));
-    }
     if let Some(id) = message.get("id") {
         if id.as_str().is_some_and(|s| s.len() > 1024) {
             return Err(error(
@@ -144,7 +137,12 @@ pub(crate) fn validate(
             return Err(error(&Value::Null, -32600, "invalid request: invalid id"));
         }
     }
+    // A valid id survives every later rejection, so the client can correlate
+    // the error and a cancellation of that id suppresses it.
     let id = &message["id"];
+    if message["jsonrpc"] != "2.0" {
+        return Err(error(id, -32600, "invalid request: jsonrpc must be 2.0"));
+    }
     if message["method"].is_string() && message["method"].as_str().is_none() {
         return Err(error(id, -32600, "invalid request: invalid method"));
     }
