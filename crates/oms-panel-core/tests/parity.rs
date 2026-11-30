@@ -2300,6 +2300,12 @@ fn multi_provider_accounts() {
         route_of("claude", codex_row(95, Some("snu"), Some(now)), &pinned),
         codex_snu
     );
+    // A lent reading keeps its full 5-hour window, so automatic routing skips it.
+    let mut short_full = codex_row(10, Some("snu"), Some(now));
+    short_full["five_hour_used"] = 100.into();
+    short_full["five_hour_resets_at"] = (now + 60).into();
+    assert_eq!(route_of("codex", short_full.clone(), &lend_inputs), claude);
+    assert_eq!(route_of("claude", short_full, &pinned), codex_snu);
     // Claude's provider row is never lent to a labelled Claude account.
     let kw = home("kw");
     let mut claude_lend = lend_inputs.clone();

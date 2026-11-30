@@ -1599,6 +1599,11 @@ fn account_readings(status: &Value, provider: &str, accounts: &Accounts, now: u6
     if let Some(reset) = weekly_reset(row) {
         lent["resets_at"] = reset.clone();
     }
+    for key in ["five_hour_used", "five_hour_resets_at"] {
+        if !row[key].is_null() {
+            lent[key] = row[key].clone();
+        }
+    }
     if account_weekly_used(&lent, now).is_some() {
         readings[label] = lent;
     }
@@ -1931,6 +1936,15 @@ impl Accounts {
             if used.is_some_and(|v| v >= 90) && !explicit && requested.is_none() {
                 continue;
             }
+            // Hold automatic Codex selections only when the 5-hour window is 100% used.
+            if provider == "codex"
+                && !explicit
+                && requested.is_none()
+                && crate::metrics::five_hour(&readings[&entry.id], now as f64)
+                    .is_some_and(|(left, _)| left == 0)
+            {
+                continue;
+            }
             if provider == "codex" && !Self::codex_serves_model(&entry.home, model)? {
                 continue;
             }
@@ -2197,6 +2211,66 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn automatic_codex_ranking_skips_full_fresh_short_windows() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let homes = crate::git::Scratch::new().unwrap();
+        let accounts = ["first", "second"]
+            .into_iter()
+            .map(|id| {
+                let home = homes.0.join(id);
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&home)
+                    .unwrap();
+                Account {
+                    id: id.into(),
+                    home,
+                }
+            })
+            .collect();
+        let accounts = Accounts {
+            providers: BTreeMap::from([(
+                "codex".into(),
+                ProviderAccounts {
+                    policy: "ordered".into(),
+                    accounts,
+                },
+            )]),
+        };
+        let now = 1_700_000_000;
+        let mut readings = json!({
+            "first": {"weekly_used": 10, "five_hour_used": 100, "five_hour_resets_at": now + 1},
+            "second": {"weekly_used": 20}
+        });
+        let pick = |readings: &Value, explicit, requested| {
+            accounts
+                .select_ranked(
+                    "codex",
+                    "provider-default",
+                    readings,
+                    &BTreeMap::new(),
+                    explicit,
+                    requested,
+                    now,
+                    |_| true,
+                )
+                .unwrap()
+                .0
+                .id
+        };
+        assert_eq!(pick(&readings, false, None), "second");
+        assert_eq!(pick(&readings, true, None), "first");
+        assert_eq!(pick(&readings, false, Some("first")), "first");
+        readings["first"]["five_hour_resets_at"] = json!(now);
+        assert_eq!(pick(&readings, false, None), "first");
+        readings["first"]["five_hour_resets_at"] = Value::Null;
+        assert_eq!(pick(&readings, false, None), "first");
+        readings["first"]["weekly_used"] = json!(90);
+        assert_eq!(pick(&readings, false, None), "second");
     }
 
     fn claude_inputs() -> RoutingInputs {

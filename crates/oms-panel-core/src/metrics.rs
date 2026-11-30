@@ -823,7 +823,7 @@ fn account_status(
                     resets_at,
                     observed_at,
                     home,
-                    ..
+                    shorts,
                 } = if provider == "codex" {
                     codex_readings(Some(&home_path), now, false)
                 } else {
@@ -841,6 +841,7 @@ fn account_status(
                         sources.accounts.insert(entry.id.clone(), home);
                     }
                 }
+                insert_five_hour(&mut info, &shorts);
                 if let Some(r) = resets_at {
                     info.insert("resets_at".into(), r.into());
                 }
@@ -954,6 +955,13 @@ fn hud_cache_reading(consumer: &str, now: f64) -> Value {
         }
     }
     Value::Object(out)
+}
+
+fn insert_five_hour(row: &mut serde_json::Map<String, Value>, shorts: &[Value]) {
+    if let Some(window) = shorts.iter().find(|window| window["minutes"] == 300) {
+        row.insert("five_hour_used".into(), window["used"].clone());
+        row.insert("five_hour_resets_at".into(), window["resets_at"].clone());
+    }
 }
 
 #[derive(Default)]
@@ -1449,6 +1457,9 @@ mod receipt_token_tests {
             assert_eq!(readings.weekly_used, Some(41), "fallback={fallback}");
             assert_eq!(readings.shorts.len(), 1, "fallback={fallback}");
             assert_eq!(readings.shorts[0]["used"], 12);
+            let mut account = serde_json::Map::new();
+            insert_five_hour(&mut account, &readings.shorts);
+            assert_eq!(five_hour(&Value::Object(account), now), Some((88, 1800.0)));
         }
 
         // A freshly touched session_meta-only rollout does not hide short windows in the next rate_limits file.
