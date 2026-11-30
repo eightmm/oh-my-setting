@@ -476,6 +476,52 @@ impl<'a> ControlServices<'a> {
 }
 
 impl oms_command_plan::Services for ControlServices<'_> {
+    fn acceptance_reuse_context(&self, repo: &Path) -> oms_command_plan::Result<Option<String>> {
+        let produce = || -> oms_command_autonomy::Result<Option<String>> {
+            if self.interrupted.load(Ordering::Acquire) {
+                return Err(autonomy_error(130, "acceptance reuse context interrupted"));
+            }
+            let groups = self.group_membership_resolver();
+            if !oms_command_autonomy::verify::reuse_enabled(repo, groups)? {
+                return Ok(None);
+            }
+            let controller = match oms_reference::controller::Controller::capture_current() {
+                Ok(controller) => controller,
+                Err(_) => return Ok(None),
+            };
+            let digest = match controller.digest() {
+                Ok(digest) => digest,
+                Err(_) => return Ok(None),
+            };
+            let context = oms_command_autonomy::verify::reuse_context_with_groups(
+                repo,
+                digest,
+                self.interrupted,
+                groups,
+            )?;
+            if controller.check().is_err() {
+                return Ok(None);
+            }
+            Ok(context)
+        };
+        let result = produce();
+        if self.interrupted.load(Ordering::Acquire) {
+            return Err(oms_command_plan::Error {
+                code: 130,
+                message: "acceptance reuse context interrupted".into(),
+            });
+        }
+        // Optional fingerprint uncertainty is never a pass. Plan's mandatory
+        // repository/state checks and fresh supervised execution still apply.
+        match result {
+            Ok(context) => Ok(context),
+            Err(e) if e.code == 130 => Err(oms_command_plan::Error {
+                code: 130,
+                message: e.message,
+            }),
+            Err(_) => Ok(None),
+        }
+    }
     fn team_withdrawn(
         &self,
         context: &oms_command_plan::Context,
@@ -7655,6 +7701,64 @@ done
         assert!(shown["failure"].get("resolution_verification").is_none());
         assert!(candidates().is_empty());
         assert!(status(&mut task).contains("verification: fresh"));
+    }
+
+    #[test]
+    fn acceptance_reuse_context_binds_native_image_bytes_modes_and_local_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Tmp::repo(&[("a", "one\n"), (".gitattributes", "a text\n")]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let control = services(&stop, repo.path(), Vec::new());
+        let context = || control.acceptance_reuse_context(repo.path()).unwrap();
+        assert_eq!(context(), None, "default contracts stay fresh");
+        std::fs::write(
+            repo.path().join("PROJECT.md"),
+            "# Project\n## Verification\n- Acceptance reuse: same-run\n",
+        )
+        .unwrap();
+        commit(repo.path(), "explicit reuse contract");
+        let initial = context().expect("the actual native host must supply the optional context");
+        assert_eq!(context().as_deref(), Some(initial.as_str()));
+        std::fs::write(repo.path().join("a"), "one\r\n").unwrap();
+        assert!(git(repo.path(), &["diff", "--exit-code"]).is_empty());
+        assert_ne!(context().as_deref(), Some(initial.as_str()));
+        std::fs::write(repo.path().join("a"), "one\n").unwrap();
+        let mode = std::fs::metadata(repo.path().join("a"))
+            .unwrap()
+            .permissions();
+        std::fs::set_permissions(
+            repo.path().join("a"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert_ne!(context().as_deref(), Some(initial.as_str()));
+        std::fs::set_permissions(repo.path().join("a"), mode).unwrap();
+        git(repo.path(), &["config", "oms.reuse-fixture", "changed"]);
+        assert_ne!(context().as_deref(), Some(initial.as_str()));
+        git(repo.path(), &["config", "--unset", "oms.reuse-fixture"]);
+        assert_eq!(context().as_deref(), Some(initial.as_str()));
+        git(
+            repo.path(),
+            &["config", "extensions.worktreeConfig", "true"],
+        );
+        let worktree_config = context().unwrap();
+        git(
+            repo.path(),
+            &["config", "--worktree", "oms.reuse-fixture", "changed"],
+        );
+        assert_ne!(context().as_deref(), Some(worktree_config.as_str()));
+        // No target-content model is inferred from a link's own stored bytes.
+        std::os::unix::fs::symlink("a", repo.path().join("linked-a")).unwrap();
+        git(repo.path(), &["add", "linked-a"]);
+        assert_eq!(context(), None);
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            control
+                .acceptance_reuse_context(repo.path())
+                .unwrap_err()
+                .code,
+            130
+        );
     }
 
     #[test]

@@ -958,15 +958,32 @@ pub(crate) mod tests {
                    "patch": ".oms/landing-patches/land-1.patch", "patch_sha256": sha,
                    "task_id": "", "plan_id": "", "base": base}),
         ];
-        let index = repo.0.join(".oms/artifacts/index.jsonl");
-        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
-        let lines = rows.iter().map(|v| format!("{v}\n")).collect::<String>();
-        std::fs::write(&index, lines).unwrap();
-        let snapshot = finalize_snapshot(&repo.0, &request, &service, &AtomicBool::new(false));
-        std::fs::remove_dir_all(repo.0.join(".oms")).unwrap();
-        let snapshot = snapshot.unwrap();
+        let snapshot_of = |rows: &[Value]| {
+            let index = repo.0.join(".oms/artifacts/index.jsonl");
+            std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+            let lines = rows.iter().map(|v| format!("{v}\n")).collect::<String>();
+            std::fs::write(&index, lines).unwrap();
+            let snapshot = finalize_snapshot(&repo.0, &request, &service, &AtomicBool::new(false));
+            std::fs::remove_dir_all(repo.0.join(".oms")).unwrap();
+            snapshot.unwrap()
+        };
+        let snapshot = snapshot_of(&rows);
         assert_eq!(snapshot["admission_event_ids"], json!(["ev-land"]));
         assert!(array(&snapshot["related_rows"]).contains(&rows[1]));
+        // A later task-bound landing of the same patch stays the latest proof.
+        let mut later = rows.to_vec();
+        later.push(json!({"kind": "patch-admit", "event_id": "ev-admit-2", "exit": 0,
+            "patch_sha256": sha, "patch_external": {"name": "land-2.patch", "owned": false, "sha256": sha},
+            "base": base, "verification": "command", "verify_exit": 0}));
+        later.push(
+            json!({"kind": "patch-land", "event_id": "ev-land-2", "exit": 0,
+            "landing_id": "land-2", "patch": ".oms/landing-patches/land-2.patch",
+            "patch_sha256": sha, "task_id": TASK, "plan_id": "", "base": base}),
+        );
+        assert_eq!(
+            snapshot_of(&later)["admission_event_ids"],
+            json!(["ev-land-2"])
+        );
     }
 
     #[test]
