@@ -5069,13 +5069,6 @@ fn review_gate_timeout_and_pinned_base() {
             moved_out.contains(&format!("elapsed 4s, diff {feature_diff_bytes} bytes")),
             "{moved_out}"
         );
-        let reabbreviated = run_case(Mode::ReabbreviateIds, ".oms/review-reabbreviated", &STOP);
-        let reabbreviated_out = String::from_utf8_lossy(&reabbreviated.1);
-        assert_eq!(reabbreviated.0, 0, "{reabbreviated:?}");
-        assert!(
-            !reabbreviated_out.contains("review scope changed"),
-            "{reabbreviated_out}"
-        );
 
         let verdicts_name = storage::names(&repo.0, Path::new(".oms/review-pinned-base"), ".json")
             .unwrap()
@@ -5103,6 +5096,18 @@ fn review_gate_timeout_and_pinned_base() {
 
         // Reset origin/main back to base_v1 for subsequent cases.
         repo.git(&["update-ref", "refs/remotes/origin/main", &base_v1]);
+
+        // An uncommitted tracked edit also crosses the read-only seat guard,
+        // which compares its own pre- and post-call diffs.
+        repo.write("lib.rs", "pub fn v() -> i32 { 3 }\n");
+        let reabbreviated = run_case(Mode::ReabbreviateIds, ".oms/review-reabbreviated", &STOP);
+        let reabbreviated_out = String::from_utf8_lossy(&reabbreviated.1);
+        assert_eq!(reabbreviated.0, 0, "{reabbreviated:?}");
+        assert!(
+            !reabbreviated_out.contains("review scope changed"),
+            "{reabbreviated_out}"
+        );
+        repo.write("lib.rs", "pub fn v() -> i32 { 2 }\n");
 
         // 2. An interrupted seat keeps the interrupted wording (not timed out).
         let interrupted_seat =
