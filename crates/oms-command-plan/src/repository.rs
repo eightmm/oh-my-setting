@@ -415,6 +415,7 @@ impl Git<'_> {
                 "--no-ext-diff",
                 "--no-textconv",
                 "--binary",
+                "--full-index",
                 "HEAD",
                 "--",
             ],

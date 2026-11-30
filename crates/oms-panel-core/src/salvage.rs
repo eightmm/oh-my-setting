@@ -386,6 +386,7 @@ pub fn capture<S: Services + ?Sized>(
             "diff",
             "--cached",
             "--binary",
+            "--full-index",
             "--no-ext-diff",
             "--no-textconv",
             "--src-prefix=a/",

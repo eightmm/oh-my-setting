@@ -659,11 +659,18 @@ pub(crate) fn admit(
                 let base = Sandbox::new(repo, &snapshot.head, c.interrupted)?;
                 let tests: Vec<_> = changed.iter().filter(|p| test_path(p)).collect();
                 if !tests.is_empty() {
-                    let mut args: Vec<OsString> =
-                        ["diff", "--cached", "--binary", "--no-renames", "HEAD", "--"]
-                            .iter()
-                            .map(OsString::from)
-                            .collect();
+                    let mut args: Vec<OsString> = [
+                        "diff",
+                        "--cached",
+                        "--binary",
+                        "--full-index",
+                        "--no-renames",
+                        "HEAD",
+                        "--",
+                    ]
+                    .iter()
+                    .map(OsString::from)
+                    .collect();
                     args.extend(
                         tests
                             .iter()
