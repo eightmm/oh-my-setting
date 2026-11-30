@@ -96,13 +96,20 @@ fn same_stat(before: &Stat, after: &Stat) -> bool {
 
 impl ReceiptGeneration {
     fn same_core(&self, other: &Self) -> bool {
+        let (Some((leaf, dirs)), Some((other_leaf, other_dirs))) =
+            (self.chain.split_last(), other.chain.split_last())
+        else {
+            return false;
+        };
+        // Directories prove identity only: an atomic supplement write renames
+        // into .oms/usage and moves its timestamps without touching receipts.
         self.repo == other.repo
-            && self.chain.len() == other.chain.len()
-            && self
-                .chain
-                .iter()
-                .zip(&other.chain)
-                .all(|(before, after)| same_stat(before, after))
+            && dirs.len() == other_dirs.len()
+            && dirs.iter().zip(other_dirs).all(|(before, after)| {
+                (before.st_dev, before.st_ino, before.st_mode, before.st_uid)
+                    == (after.st_dev, after.st_ino, after.st_mode, after.st_uid)
+            })
+            && same_stat(leaf, other_leaf)
     }
 
     /// Reuse requires proof about the supplement on both sides.
@@ -1938,7 +1945,10 @@ mod receipt_token_tests {
         let changed = racing
             .refresh(&repo.0, &stop, |repo| {
                 let loaded = usage::load(repo)?;
-                std::fs::write(&supplement, b"{torn").unwrap();
+                // Replace it the way writers do: a sibling file renamed over it.
+                let staged = supplement.with_extension("staged");
+                std::fs::write(&staged, b"{torn").unwrap();
+                std::fs::rename(&staged, &supplement).unwrap();
                 Ok(loaded)
             })
             .unwrap()[attempt]
