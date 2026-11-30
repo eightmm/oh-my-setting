@@ -437,17 +437,18 @@ pub fn five_hour(row: &Value, now: f64) -> Option<(u8, f64)> {
     }
 }
 pub fn full_five_hour(row: &Value, now: f64) -> bool {
-    let observed = row
-        .get("five_hour_observed_at")
-        .or_else(|| row.get("observed_at"))
-        .or_else(|| row.get("timestamp"));
-    row.get("five_hour_source").unwrap_or(&row["source"]) != "cache stale"
+    // A null short-window field falls back to the row's own provenance.
+    let field = |key| row.get(key).filter(|value: &&Value| !value.is_null());
+    let observed = field("five_hour_observed_at")
+        .or_else(|| field("observed_at"))
+        .or_else(|| field("timestamp"));
+    field("five_hour_source").unwrap_or(&row["source"]) != "cache stale"
         && number(&row["five_hour_used"]).is_some_and(|used| (100.0..=100.0).contains(&used))
         && stamp(&row["five_hour_resets_at"])
             .is_some_and(|reset| reset > now && reset <= now + 18000.0)
         && observed
             .and_then(stamp)
-            .is_some_and(|t| t <= now && t >= 0.0 && now - t <= 604800.0)
+            .is_some_and(|t| t < now + 1.0 && t >= 0.0 && now - t <= 604800.0)
 }
 pub fn quota_bar(left: u8, width: usize) -> String {
     let count = ((left.min(100) as usize * width + 50) / 100).min(width);
@@ -1487,6 +1488,14 @@ mod receipt_token_tests {
         let mut account = serde_json::Map::new();
         insert_five_hour(&mut account, &readings.shorts);
         assert!(!full_five_hour(&Value::Object(account), now));
+        // Whole-second clocks still accept a reading stamped earlier in the
+        // current second; a null short-window field falls back to the row.
+        let row = json!({"five_hour_used": 100, "five_hour_resets_at": now + 60.0,
+            "five_hour_observed_at": null, "timestamp": now + 0.5, "five_hour_source": null});
+        assert!(full_five_hour(&row, now));
+        let mut stale = row.clone();
+        stale["source"] = json!("cache stale");
+        assert!(!full_five_hour(&stale, now));
 
         write_at(
             &older_day,

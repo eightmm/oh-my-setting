@@ -2473,6 +2473,7 @@ fn spread_routes_by_panel_room_id() {
                     id: id.into(),
                     home: home.clone(),
                     used: None,
+                    short_full: false,
                     running,
                     usable: true,
                     models: None,

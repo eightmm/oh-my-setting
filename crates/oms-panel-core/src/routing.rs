@@ -1623,6 +1623,7 @@ fn account_readings(status: &Value, provider: &str, accounts: &Accounts, now: u6
         account["five_hour_observed_at"] = row
             .get("five_hour_observed_at")
             .or_else(|| row.get("observed_at"))
+            .or_else(|| row.get("timestamp"))
             .cloned()
             .unwrap_or(Value::Null);
     }

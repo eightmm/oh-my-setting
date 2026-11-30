@@ -5378,12 +5378,14 @@ fn project_bound_codex_quota(
         "observed_at",
         "five_hour_used",
         "five_hour_resets_at",
+        "five_hour_observed_at",
     ] {
         status.remove(key);
     }
-    if let Some((used, reset, _)) = five_hour {
+    if let Some((used, reset, at)) = five_hour {
         status.insert("five_hour_used".into(), json!(used));
         status.insert("five_hour_resets_at".into(), json!(reset));
+        status.insert("five_hour_observed_at".into(), json!(at));
     }
     if let Some((used, observed, reset)) = weekly {
         status.insert("weekly_used".into(), json!(used));

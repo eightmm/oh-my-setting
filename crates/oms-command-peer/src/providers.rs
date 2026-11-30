@@ -615,7 +615,7 @@ fn quota(home: &Path) -> Option<(Option<f64>, bool)> {
                     .map(|v| v.timestamp_millis() as f64 / 1000.0)
             });
             let now = crate::seconds() as f64;
-            if !observed.is_some_and(|t| t <= now && now - t <= 604800.0) {
+            if !observed.is_some_and(|t| t < now + 1.0 && now - t <= 604800.0) {
                 return None;
             }
             let mut weekly = None;
