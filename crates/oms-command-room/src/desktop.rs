@@ -679,11 +679,12 @@ impl Room<'_> {
             }
             return Ok(main);
         }
-        // A pre-upgrade child of the provider that now holds Main stays read-only.
+        // A pre-upgrade child of the provider that now holds Main stays read-only;
+        // unresolved Main custody refuses the child instead of unlocking it.
         let held = retained.text("status") != "not_found"
             && self
-                .main_lead_receipt(&room, consumer, &provider, operations.as_ref())
-                .is_ok_and(|main| main.is_some());
+                .main_lead_receipt(&room, consumer, &provider, operations.as_ref())?
+                .is_some();
         drop(operations);
         if !open {
             let mut retained = retained;

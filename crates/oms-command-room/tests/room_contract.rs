@@ -1620,6 +1620,14 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
                         "an existing child receipt stays observable, marked read-only, after the Main changes role"
                     );
                     assert!(linked.get("mainLead").is_none());
+                    let mut twin = native_main.clone();
+                    twin.attempt_id = "twin-main".into();
+                    let twins = [native_main.clone(), twin];
+                    assert_ne!(
+                        native_lead("desktop-lead-status", provider, &[], &twins).0,
+                        0,
+                        "duplicate live Mains never unlock a retained child"
+                    );
                     assert!(
                         !success(native_lead(
                             "desktop-lead-open",

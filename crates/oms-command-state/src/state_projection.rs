@@ -2044,8 +2044,9 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
                 AttemptRoom::Named(room) if current_room == Some(room)))
     });
     let first = candidates.next();
-    let complete =
-        census.is_some() || attempts.get("active").int().ok() == Some(window.len() as i128);
+    let complete = census.is_some()
+        || (attempts.get("available").truth()
+            && attempts.get("active").int().ok() == Some(window.len() as i128));
     // A partial window cannot establish uniqueness, even within a bound Room.
     let main = first.filter(|row| {
         attempt_room(row) != AttemptRoom::Invalid && candidates.next().is_none() && complete
@@ -3548,6 +3549,20 @@ mod panel_snapshot_tests {
         assert_eq!(partial.get("dashboard").get("main"), &Value::Null);
         assert_eq!(
             partial.get("dashboard").get("mainUnresolved"),
+            &Value::Bool(true)
+        );
+        // A failed lifecycle read never establishes that no Main exists.
+        let mut failed = report.clone();
+        failed
+            .set(
+                "attempts",
+                json::parse(br#"{"available":false,"active":0,"active_recent":[]}"#).unwrap(),
+            )
+            .unwrap();
+        let failed = panel_snapshot(&failed, &Value::Null);
+        assert_eq!(failed.get("dashboard").get("main"), &Value::Null);
+        assert_eq!(
+            failed.get("dashboard").get("mainUnresolved"),
             &Value::Bool(true)
         );
         // A Room binding does not make the truncated window authoritative.
