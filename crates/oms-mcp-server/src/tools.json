@@ -512,7 +512,7 @@
         "graph"
       ]
     },
-    "ui_resource": "ui://oms/project-graph/v1.html",
+    "ui_resource": "ui://oms/project-graph/v2.html",
     "annotations": {
       "readOnlyHint": true,
       "destructiveHint": false,

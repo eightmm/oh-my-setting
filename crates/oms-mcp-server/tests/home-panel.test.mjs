@@ -39,6 +39,156 @@ function load() {
 const home = load();
 const plain = value => JSON.parse(JSON.stringify(value));
 
+// Exercise the actual bridge, including async completions, without a browser or live host.
+function hosted() {
+  const elements = new Map(), messages = [], listeners = new Map(), timers = new Map(), intervals = new Map();
+  let nextTimer = 0, resize, disconnected = false;
+  const element = id => { if (!elements.has(id)) elements.set(id, inert()); return elements.get(id); };
+  const document = inert();
+  document.getElementById = element;
+  document.querySelector = () => ({ getBoundingClientRect: () => ({ width: 640, height: 480 }) });
+  document.visibilityState = 'visible';
+  const parent = { postMessage: (message, origin) => messages.push({ ...plain(message), origin }) };
+  const ctx = {
+    document, navigator: { language: 'en-US' }, console, performance, parent,
+    setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; }, clearTimeout: id => timers.delete(id),
+    setInterval: fn => { intervals.set(++nextTimer, fn); return nextTimer; }, clearInterval: id => intervals.delete(id),
+    requestAnimationFrame: () => 0, cancelAnimationFrame() {},
+    addEventListener: (name, fn) => listeners.set(name, fn), matchMedia: () => ({ matches: true }),
+    ResizeObserver: class { constructor(fn) { resize = fn; } observe() {} disconnect() { disconnected = true; } },
+  };
+  ctx.window = ctx;
+  createContext(ctx); runInContext(script, ctx);
+  const deliver = (message, extra = {}) => listeners.get('message')({ source: parent, origin: 'https://host.example', data: { jsonrpc: '2.0', ...message }, ...extra });
+  const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+  return { ctx, messages, element, intervals, timers, deliver, flush,
+    resize: () => resize?.(), disconnected: () => disconnected,
+    state: () => plain(runInContext('({cards,disposed,loading,failed,hostMode,pending:pending.size})', ctx)),
+    async initialize(capabilities = { serverTools: {} }) {
+      deliver({ id: messages.find(m => m.method === 'ui/initialize').id, result: { protocolVersion: '2026-01-26', hostCapabilities: capabilities, hostContext: {} } });
+      await flush();
+    },
+    async finish(cards) {
+      const call = messages.filter(m => m.method === 'tools/call').at(-1);
+      deliver({ id: call.id, result: { structuredContent: { cards } } }); await flush();
+    },
+  };
+}
+
+test('home bridge ignores malformed and foreign RPC replies until a valid response arrives', async () => {
+  const view = hosted(), init = view.messages[0];
+  assert.equal(init.method, 'ui/initialize');
+  assert.equal(init.params.protocolVersion, '2026-01-26');
+  for (const fields of [{}, { result: {}, error: { code: -32000, message: 'bad' } }, { error: null }, { error: { message: 'missing code' } }]) {
+    view.deliver({ id: init.id, ...fields }); await view.flush();
+    assert.equal(view.state().pending, 1);
+    assert.equal(view.messages.length, 1);
+  }
+  view.deliver({ id: init.id, result: {} }, { source: {} }); await view.flush();
+  assert.equal(view.messages.length, 1);
+  await view.initialize();
+  assert.deepEqual(view.messages.map(m => m.method), ['ui/initialize', 'ui/notifications/initialized', 'tools/call']);
+  const call = view.messages.at(-1);
+  view.deliver({ id: call.id, result: { structuredContent: { cards: [{ alias: 'foreign' }] } } }, { origin: 'https://other.example' });
+  assert.equal(view.state().cards, null);
+  await view.finish([{ alias: 'current', state: 'fresh' }]);
+  assert.equal(view.state().cards[0].alias, 'current');
+  view.resize(); view.resize();
+  assert.equal(view.messages.filter(m => m.method === 'ui/notifications/size-changed').length, 1);
+  assert.deepEqual(view.messages.at(-1).params, { width: 640, height: 480 });
+});
+
+test('home teardown stops polling, pending completions, size updates and late notifications', async () => {
+  const view = hosted();
+  await view.initialize();
+  await view.finish([{ alias: 'before', state: 'fresh' }]);
+  view.element('refresh').onclick(); await view.flush();
+  const pendingCall = view.messages.at(-1);
+  assert.equal(view.intervals.size, 1);
+  view.deliver({ id: 'teardown', method: 'ui/resource-teardown', params: {} }); await view.flush();
+  const count = view.messages.length, title = view.element('title').textContent;
+  view.deliver({ id: pendingCall.id, result: { structuredContent: { cards: [{ alias: 'late-response' }] } } });
+  view.deliver({ method: 'ui/notifications/tool-result', params: { structuredContent: { cards: [{ alias: 'late-notification' }] } } });
+  view.deliver({ method: 'ui/notifications/host-context-changed', params: { locale: 'ko' } });
+  view.element('refresh').onclick(); view.resize(); await view.flush();
+  assert.equal(view.state().disposed, true);
+  assert.equal(view.state().cards[0].alias, 'before');
+  assert.equal(view.state().failed, false);
+  assert.equal(view.state().pending, 0);
+  assert.equal(view.intervals.size, 0);
+  assert.equal(view.timers.size, 0);
+  assert.equal(view.disconnected(), true);
+  assert.equal(view.messages.length, count);
+  assert.equal(view.element('title').textContent, title);
+  assert.equal(view.element('refresh').disabled, true);
+  assert.deepEqual(view.messages.at(-1).result, {});
+});
+
+test('home announces refresh failures while retaining cards and clears the status on unchanged recovery', async () => {
+  const view = hosted(), cards = [{ alias: 'kept', state: 'fresh' }];
+  await view.initialize(); await view.finish(cards);
+  view.element('refresh').onclick(); await view.flush();
+  view.deliver({ id: view.messages.at(-1).id, error: { code: -32000, message: 'unavailable' } }); await view.flush();
+  assert.equal(view.state().cards[0].alias, 'kept');
+  assert.equal(view.element('status').hidden, false);
+  assert.match(view.element('status').textContent, /Could not load/);
+  view.element('refresh').onclick(); await view.flush(); await view.finish(cards);
+  assert.equal(view.element('status').hidden, true);
+  assert.equal(view.element('status').textContent, '');
+});
+
+test('home keeps host-delivered cards without tools capability and never schedules a refresh', async () => {
+  for (const capabilities of [{}, { serverTools: false }, { serverTools: [] }]) {
+    const view = hosted();
+    await view.initialize(capabilities);
+    assert.deepEqual(view.messages.map(m => m.method), ['ui/initialize', 'ui/notifications/initialized']);
+    assert.equal(view.state().hostMode, 'passive');
+    assert.equal(view.element('refresh').disabled, true);
+    assert.match(view.element('status').textContent, /does not support refresh/);
+    const payload = { structuredContent: { cards: [{ alias: 'delivered', state: 'stale' }] } };
+    view.deliver({ method: 'ui/notifications/tool-result', params: payload });
+    assert.equal(view.state().cards[0].alias, 'delivered');
+    assert.equal(view.state().failed, false);
+    view.element('refresh').onclick();
+    for (const tick of view.intervals.values()) tick();
+    runInContext('scheduleWarmup(); due()', view.ctx); await view.flush();
+    assert.equal(view.timers.size, 0, 'passive hosts never arm warmup or RPC timers');
+    assert.equal(view.messages.some(m => m.method === 'tools/call'), false);
+    assert.equal(view.state().failed, false);
+    assert.match(view.element('status').textContent, /does not support refresh/);
+    assert.doesNotMatch(view.element('status').textContent, /Could not load|Retrying/);
+    view.ctx.OMSHome.setLang('ko', true);
+    assert.match(view.element('status').textContent, /새로고침을 지원하지 않습니다/);
+    view.deliver({ method: 'ui/notifications/tool-result', params: payload });
+    assert.match(view.element('status').textContent, /새로고침을 지원하지 않습니다/, 'unchanged cards retain the capability notice');
+    assert.equal(view.element('refresh').disabled, true);
+    assert.equal(view.element('refresh').textContent, '새로고침');
+  }
+});
+
+test('home rejects unsupported or malformed initialization without initialized, tool calls or retry loops', async () => {
+  for (const result of [null, [], {}, { protocolVersion: 'unsupported', hostCapabilities: {} },
+    { protocolVersion: '2026-01-26', hostCapabilities: null }, { protocolVersion: '2026-01-26', hostCapabilities: [] }]) {
+    const view = hosted();
+    view.deliver({ id: view.messages[0].id, result }); await view.flush();
+    assert.equal(view.state().hostMode, 'unsupported');
+    assert.equal(view.state().failed, false);
+    assert.equal(view.element('refresh').disabled, true);
+    assert.equal(view.element('refresh').textContent, 'Refresh');
+    assert.match(view.element('status').textContent, /connection is unsupported/);
+    view.element('refresh').onclick();
+    for (const tick of view.intervals.values()) tick();
+    runInContext('scheduleWarmup(); due()', view.ctx); await view.flush();
+    assert.equal(view.messages.length, 1);
+    assert.equal(view.timers.size, 0);
+    view.deliver({ method: 'ui/notifications/tool-result', params: { structuredContent: { cards: [{ alias: 'not-negotiated' }] } } });
+    assert.equal(view.state().cards, null, 'unsupported connections cannot deliver a card view');
+    view.ctx.OMSHome.setLang('ko', true);
+    assert.match(view.element('status').textContent, /연결 방식은 지원하지 않습니다/);
+    assert.equal(view.element('refresh').disabled, true);
+  }
+});
+
 const AREAS = ['chem-ml', 'vision', 'web', null];
 function cards(n, offset = 0) {
   return Array.from({ length: n }, (_, k) => {
