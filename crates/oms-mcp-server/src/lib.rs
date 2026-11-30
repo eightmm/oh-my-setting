@@ -809,8 +809,9 @@ impl Server<'_> {
                         .cancel(&request);
                     return Ok(());
                 }
-                if let Err(response) =
-                    protocol::validate(&request, self.protocol, self.supported_protocols())
+                if request.is_array()
+                    && let Err(response) =
+                        protocol::validate(&request, self.protocol, self.supported_protocols())
                 {
                     return write(Some(response));
                 }
@@ -837,7 +838,7 @@ impl Server<'_> {
                     .lock()
                     .map_err(|_| io::Error::other("MCP writer unavailable"))?
                     .1
-                    .register(request, self.protocol, self.supported_protocols());
+                    .register(request);
                 let frame = match frame {
                     Ok(frame) => frame,
                     Err(response) => return write(Some(response)),
@@ -852,11 +853,7 @@ impl Server<'_> {
                         let response = if is_open {
                             frame.run(&mut self)
                         } else {
-                            protocol::busy(
-                                &frame.message,
-                                self.protocol,
-                                self.supported_protocols(),
-                            )
+                            frame.busy(self.protocol, self.supported_protocols())
                         };
                         finish(&frame, response, true)
                     }

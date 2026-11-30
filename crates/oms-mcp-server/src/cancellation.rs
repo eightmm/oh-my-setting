@@ -112,15 +112,10 @@ impl Requests {
         }
     }
 
-    pub fn register(
-        &mut self,
-        message: Value,
-        legacy: &'static str,
-        supported: &'static [&'static str],
-    ) -> Result<Frame, Value> {
+    pub fn register(&mut self, message: Value) -> Result<Frame, Value> {
         let mut tickets: Vec<Ticket> = Vec::new();
         for member in members(&message) {
-            if member.is_array() || protocol::validate(member, legacy, supported).is_err() {
+            if member.is_array() {
                 continue;
             }
             let Some(key) = member.get("id").and_then(key) else {
@@ -147,7 +142,7 @@ impl Requests {
             });
         }
         self.active.extend(tickets.iter().cloned());
-        // The whole validated batch is accepted before any member executes.
+        // The whole admitted batch is accepted before any member executes.
         // A cancellation member can therefore cancel its sibling request.
         for member in members(&message) {
             self.cancel(member);
@@ -184,6 +179,23 @@ impl Frame {
                 .iter()
                 .any(|ticket| ticket.key == key && ticket.cancelled.load(Ordering::Acquire))
         })
+    }
+
+    pub fn busy(&self, legacy: &'static str, supported: &'static [&'static str]) -> Option<Value> {
+        if let Some(items) = self.message.as_array() {
+            let remaining = Value::Array(
+                items
+                    .iter()
+                    .filter(|item| !self.cancelled(item))
+                    .cloned()
+                    .collect(),
+            );
+            protocol::busy(&remaining, legacy, supported)
+        } else if self.cancelled(&self.message) {
+            None
+        } else {
+            protocol::busy(&self.message, legacy, supported)
+        }
     }
 
     pub fn run(&self, server: &mut Server<'_>) -> Option<Value> {
@@ -259,9 +271,7 @@ mod tests {
         );
         requests.cancel(&cancel);
         let request = wire(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
-        let frame = requests
-            .register(request.clone(), crate::FALLBACK, PROTOCOLS)
-            .unwrap();
+        let frame = requests.register(request.clone()).unwrap();
         assert!(!frame.cancelled(&request));
         requests.cancel(&cancel);
         assert!(frame.cancelled(&request));
@@ -272,17 +282,13 @@ mod tests {
         );
         assert!(requests.active.is_empty());
         requests.cancel(&cancel);
-        let next = requests
-            .register(request.clone(), crate::FALLBACK, PROTOCOLS)
-            .unwrap();
+        let next = requests.register(request.clone()).unwrap();
         assert!(!next.cancelled(&request));
         requests.finish(&next, None);
         let initialize = wire(
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}"#,
         );
-        let frame = requests
-            .register(initialize.clone(), crate::FALLBACK, PROTOCOLS)
-            .unwrap();
+        let frame = requests.register(initialize.clone()).unwrap();
         requests.cancel(&cancel);
         assert!(!frame.cancelled(&initialize));
     }

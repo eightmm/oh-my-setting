@@ -349,6 +349,9 @@ fn source_check_scans_untracked_sources_and_the_root_verify_script() {
         "scripts/new.sh",
         "#!/usr/bin/env bash\nprintf 'new runtime'\n",
     );
+    write("scripts/.sh", "echo hidden\n");
+    std::os::unix::fs::symlink("missing", root.join("scripts/dangling.sh")).unwrap();
+    std::os::unix::fs::symlink("README", root.join("scripts/linked.sh")).unwrap();
     write("scripts/README", "Script documentation.\n");
     write("scripts/settings.json", "{}\n");
     fs::write(root.join("scripts/icon.bin"), [0xff]).unwrap();
@@ -368,6 +371,28 @@ fn source_check_scans_untracked_sources_and_the_root_verify_script() {
         .into_iter()
         .filter(|line| !line.contains("MODULE_ALLOW_PATHS"))
         .collect::<Vec<_>>();
+    assert!(
+        found
+            .iter()
+            .any(|line| line.starts_with("scripts/.sh:1: native command launcher")),
+        "{found:#?}"
+    );
+    for path in ["scripts/dangling.sh", "scripts/linked.sh"] {
+        assert!(
+            found
+                .iter()
+                .any(|line| line.starts_with(path) && line.contains("symlink")),
+            "{found:#?}"
+        );
+    }
+    let found: Vec<_> = found
+        .into_iter()
+        .filter(|line| {
+            !line.starts_with("scripts/.sh:")
+                && !line.starts_with("scripts/dangling.sh:")
+                && !line.starts_with("scripts/linked.sh:")
+        })
+        .collect();
     assert_eq!(found.len(), 7, "{found:#?}");
     assert!(found[0].starts_with("scripts/new.js:1: native command launcher"));
     assert!(found[1].starts_with("scripts/new.sh:1: native command launcher"));

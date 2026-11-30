@@ -7771,6 +7771,26 @@ fn legacy_batches() {
             {"jsonrpc":"2.0","id":1003,"error":{"code":-32602,"message":"invalid params: expected object"}}
         ])
     );
+    // Invalid members still reserve their valid IDs and can be cancelled.
+    send(
+        &mut c,
+        &json!([
+            {"jsonrpc":"2.0","id":"bad-member","method":"ping","params":[]},
+            {"jsonrpc":"2.0","id":"bad-member","method":"ping"}
+        ]),
+    );
+    assert_eq!(
+        c.read()["error"]["message"],
+        "invalid request: duplicate active id"
+    );
+    send(
+        &mut c,
+        &json!([
+            {"jsonrpc":"2.0","id":"cancel-bad","method":"ping","params":[]},
+            {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancel-bad"}}
+        ]),
+    );
+    assert_eq!(c.call("ping", json!({}))["result"], json!({}));
     send(
         &mut c,
         &json!([notification, {"jsonrpc":"2.0","method":"notifications/initialized"}]),
@@ -7843,6 +7863,8 @@ fn legacy_batches() {
             {"jsonrpc":"2.0","id":9020,"method":"tools/call","params":{"name":"oms_list_approvals","arguments":{}}},
             notification,
             {"jsonrpc":"1.0","id":9021,"method":"tools/call","params":{"name":"oms_list_approvals"}},
+            {"jsonrpc":"1.0","id":9022,"method":"ping"},
+            {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9022}},
             [ping]
         ]),
     );
@@ -7929,6 +7951,14 @@ fn request_cancellation() {
                     .is_object()
             );
             assert_eq!(client.call("ping", json!({}))["result"], json!({}));
+            send(
+                &mut client,
+                &json!({"jsonrpc":"2.0","id":17,"method":"ping","params":[]}),
+            );
+            assert_eq!(
+                client.read()["error"]["message"],
+                "invalid request: duplicate active id"
+            );
             send(&mut client, &survivor);
             let duplicate = client.read();
             assert!(duplicate["id"].is_null());

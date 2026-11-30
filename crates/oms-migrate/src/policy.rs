@@ -313,7 +313,7 @@ fn native_launcher_name(path: &str) -> Option<&str> {
 
 fn native_launcher_source(path: &str, source: &[u8], executable: bool) -> bool {
     native_launcher_name(path).is_some_and(|name| {
-        let extension = Path::new(name).extension().and_then(|s| s.to_str());
+        let extension = name.rsplit_once('.').map(|(_, extension)| extension);
         executable
             || source.starts_with(b"#!")
             || matches!(
@@ -399,15 +399,21 @@ pub fn source_check(repo: &Path) -> Result<Vec<String>> {
         if language(path).is_none() && native_launcher_name(path).is_none() {
             continue;
         }
+        let metadata = match fs::symlink_metadata(repo.join(path)) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("cannot inspect source {path:?}: {error}")),
+        };
+        if native_launcher_name(path).is_some() && metadata.file_type().is_symlink() {
+            failures.push(format!(
+                "{path}:1: native command launcher must not be a symlink"
+            ));
+            continue;
+        }
         match fs::read(repo.join(path)) {
             Ok(source) => {
                 let executable = native_launcher_name(path).is_some()
-                    && fs::metadata(repo.join(path))
-                        .map_err(|error| format!("cannot inspect script mode {path:?}: {error}"))?
-                        .permissions()
-                        .mode()
-                        & 0o111
-                        != 0;
+                    && metadata.permissions().mode() & 0o111 != 0;
                 if language(path).is_none() && !native_launcher_source(path, &source, executable) {
                     continue;
                 }
