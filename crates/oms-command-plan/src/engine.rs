@@ -845,8 +845,7 @@ impl<'a> Plan<'a> {
         spawn: impl FnOnce() -> std::result::Result<T, E>,
         now: impl Fn() -> Result<String>,
     ) -> Result<std::result::Result<T, E>> {
-        let (plan, guard, groups) =
-            self.delegate_writer_before(deadline, |lock| lock.acquire(None))?;
+        let (plan, guard, groups) = self.delegate_writer_before(deadline)?;
         loop {
             plan.recheck_delegate_groups(&groups, deadline)?;
             let checked = plan.load().and_then(|mut snapshot| {
@@ -884,7 +883,6 @@ impl<'a> Plan<'a> {
     fn delegate_writer_before(
         mut self,
         deadline: std::time::Instant,
-        acquire: impl FnOnce(&oms_lock::Lock) -> std::result::Result<oms_lock::Guard, oms_lock::Error>,
     ) -> Result<(
         Self,
         oms_lock::Guard,
@@ -903,7 +901,19 @@ impl<'a> Plan<'a> {
         Context::before(self.interrupted, Some(deadline))?;
         let authority = oms_lock::Lock::for_file(&self.context.state_repo.join(ACTIVE), settings)
             .map_err(delegate_lock_error)?;
-        let guard = acquire(&authority).map_err(delegate_lock_error)?;
+        // Another Plan writer may hold ACTIVE briefly: poll until the start
+        // deadline, so contention delays a start and interruption stays prompt.
+        let guard = loop {
+            Context::before(self.interrupted, Some(deadline))?;
+            match authority.try_acquire() {
+                Ok(guard) => break guard,
+                Err(oms_lock::Error::Busy) => std::thread::sleep(
+                    crate::team::BOUNDED_LOCK_POLL
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                ),
+                Err(error) => return Err(delegate_lock_error(error)),
+            }
+        };
 
         self.proof_deadline = Some(deadline);
         let groups = std::sync::Arc::new(crate::storage::GroupProofSnapshot::new());
@@ -989,8 +999,7 @@ impl<'a> Plan<'a> {
         checkout: impl Fn(std::time::Instant) -> Result<T>,
         recheck_checkout: impl Fn(&T) -> Result<()>,
     ) -> Result<DelegateBinding> {
-        let (plan, guard, groups) =
-            self.delegate_writer_before(deadline, |lock| lock.acquire(None))?;
+        let (plan, guard, groups) = self.delegate_writer_before(deadline)?;
         let req = Request::new(Action::Start)
             .with("id", binding.task_id())
             .with("lease-id", binding.lease_id());
@@ -4537,6 +4546,34 @@ mod tests {
             match mode {
                 "qualified" => {
                     result.unwrap().unwrap();
+                    let held = oms_lock::Lock::for_file(
+                        &repo.0.join(ACTIVE),
+                        context.lock_settings.clone(),
+                    )
+                    .unwrap()
+                    .try_acquire()
+                    .unwrap();
+                    let interrupt = AtomicBool::new(false);
+                    let waited = Instant::now();
+                    let interrupted = std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            std::thread::sleep(Duration::from_millis(200));
+                            interrupt.store(true, std::sync::atomic::Ordering::Release);
+                        });
+                        Plan::open(context.clone(), &host, &interrupt)
+                            .unwrap()
+                            .with_running_delegate_before_clock(
+                                &running,
+                                "codex",
+                                Instant::now() + Duration::from_secs(30),
+                                || Ok::<(), crate::Error>(()),
+                                || Ok(()),
+                                || Ok(expiry.clone()),
+                            )
+                    });
+                    drop(held);
+                    assert_eq!(interrupted.err().map(|e| e.code), Some(130));
+                    assert!(waited.elapsed() < Duration::from_secs(5));
                     assert!(spawned.get());
                     assert_eq!(host.group_reads.get(), 2);
                     assert_eq!(checkouts.get(), 2);
