@@ -74,6 +74,129 @@ pub(crate) fn state_directory(git: &Git<'_>) -> Result<PathBuf> {
         .join("oh-my-setting/land")
         .join(format!("{name}-{crc}-{size}")))
 }
+
+/// Retry the latest merged landing's deferred installation when its own CI is full.
+pub fn retry_pending_install(
+    repo: &Path,
+    source: &Path,
+    interrupted: &AtomicBool,
+    services: &dyn crate::Services,
+) -> Result<()> {
+    let _groups = storage::with_group_resolver(
+        services
+            .plan()
+            .and_then(|plan| plan.group_membership_resolver()),
+    );
+    let git = Git::new(repo, interrupted);
+    let directory = state_directory(&git)?;
+    if !directory.is_dir() {
+        return Ok(());
+    }
+    let _active = storage::lock(&directory.join("active"), interrupted)?;
+    let mut rows = Vec::new();
+    for entry in std::fs::read_dir(&directory)? {
+        let entry = entry?;
+        if entry.path().extension() != Some(OsStr::new("json")) {
+            continue;
+        }
+        let raw = storage::read_external(&entry.path(), false)?;
+        let row = V::parse(&raw)?;
+        if row
+            .get("merge")
+            .get("commit")
+            .text()
+            .is_some_and(|s| crate::hex(s, 40))
+        {
+            rows.push((string(&row, "started_at"), entry.path(), raw, row));
+        }
+    }
+    rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    let Some((started, path, raw, mut row)) = rows.pop() else {
+        return Ok(());
+    };
+    if started.is_empty() || rows.last().is_some_and(|prior| prior.0 == started) {
+        return Ok(());
+    }
+    let update = row.get("update");
+    if update.get("rc").text() != Some("skipped")
+        || !matches!(
+            update.get("reason").text(),
+            Some("merge-commit-pending-ci" | "full-ci-required")
+        )
+    {
+        return Ok(());
+    }
+    let attempts = match update.get("attempts") {
+        V::Num(n) => n.parse::<usize>().unwrap_or(3),
+        V::Null => 0,
+        _ => 3,
+    };
+    if attempts >= 3 {
+        return Ok(());
+    }
+    let sha = string(row.get("merge"), "commit");
+    let remote = string(&row, "remote");
+    let target = string(&row, "target");
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || !remote
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || git
+            .run(&["check-ref-format", &format!("refs/heads/{target}")])
+            .is_err()
+        || !git
+            .succeeds(&[
+                "merge-base",
+                "--is-ancestor",
+                &sha,
+                &format!("refs/remotes/{remote}/{target}"),
+            ])
+            .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let destination = git.text(&["remote", "get-url", "--push", "--all", &remote])?;
+    if destination.lines().count() != 1 {
+        return Ok(());
+    }
+    let c = Context {
+        cwd: repo,
+        source,
+        interrupted,
+        services,
+        relay_receipt: std::cell::RefCell::new(None),
+    };
+    let mut full = false;
+    for event in ["push", "workflow_dispatch"] {
+        if let Some(run) = ci::latest(&c, &destination, &sha, &target, event)?
+            && ci::conclusion(&run, &sha)? == "success"
+        {
+            let details = ci::run_details(&c, &destination, run.get("databaseId"), &sha)?;
+            if ci::full_scope(&details, &sha).is_ok_and(|scope| scope == "full") {
+                full = true;
+                break;
+            }
+        }
+    }
+    if !full {
+        return Ok(());
+    }
+    let result = services
+        .after_land(repo, &row, interrupted)
+        .unwrap_or_else(|e| obj([("rc", 1usize.into()), ("stderr", e.message.into())]));
+    if result.get("rc") == &0usize.into() {
+        row.set("update", result);
+    } else {
+        let mut update = row.get("update").clone();
+        if result.get("rc") != &76usize.into() {
+            update.set("attempts", attempts + 1);
+        }
+        update.set("last_attempt", result);
+        row.set("update", update);
+    }
+    storage::write_external(&path, Some(&raw), &row.json(false)?, interrupted)
+}
 pub(crate) fn request_stamp(head: &str, parts: &[&str]) -> Result<String> {
     let request = V::Arr(parts.iter().map(|s| V::from(*s)).collect());
     let value = oms_command_plan::json::parse(&request.json(false)?)?;

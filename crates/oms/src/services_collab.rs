@@ -3173,6 +3173,10 @@ impl CollabServices<'_> {
             json!("skipped")
         };
 
+        check()?;
+        let _ =
+            oms_command_landing::delivery::retry_pending_install(repo, source, stop, &self.control);
+
         // Idle threads: delegate to thread's locked stale closure (excludes rooms
         // and rechecks CURRENT/activity timestamps under each log lock).
         check()?;
