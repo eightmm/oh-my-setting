@@ -537,7 +537,14 @@ fn worker_scope<'a>(
     }
     let provider = lead["provider"].as_str()?;
     let role = lead["refs"].get("panel_role");
-    let lead_member_id = if lead["tool"] == "panel-native-assignment" {
+    let main_lead = lead["tool"] == "panel-main"
+        && active_owner == Some(lead_id)
+        && crate::native_panel::main_lead_provider(lead) == Some(provider)
+        && participant(lead)?.or_else(|| lead["attempt_id"].as_str()) == Some(owner)
+        && parent(lead)?.is_none();
+    let lead_member_id = if main_lead {
+        Some(owner)
+    } else if lead["tool"] == "panel-native-assignment" {
         if provider != "codex"
             || lead["refs"]["native_assignment_schema"] != "1"
             || role.is_some_and(|r| r != "lead")
@@ -552,11 +559,23 @@ fn worker_scope<'a>(
         }
         participant(lead)?
     };
-    if attempt_room(lead) != AttemptRoom::Named(room) || lead_member_id == Some(owner) {
+    if attempt_room(lead) != AttemptRoom::Named(room)
+        || (!main_lead && lead_member_id == Some(owner))
+    {
         return None;
     }
     let lm = lead_member_id.and_then(member);
-    if lm.is_some_and(|m| {
+    if main_lead {
+        let m = lm?;
+        if members.iter().filter(|m| m["participant"] == owner).count() != 1
+            || m["joined"] != true
+            || m["provider"] != provider
+            || m["role"] != "main"
+            || !(m["parent"].is_null() || m["parent"] == "")
+        {
+            return None;
+        }
+    } else if lm.is_some_and(|m| {
         m["joined"] != true
             || m["parent"] != owner
             || m["provider"] != provider
@@ -721,6 +740,53 @@ mod tests {
         assert!(
             worker_scope(&[m, lead, child.clone(), child], &main, "r", "l", "worker").is_none()
         );
+    }
+
+    #[test]
+    fn main_lead_worker_output_requires_the_exact_marked_owner_and_child() {
+        let main = json!({"participant":"m","room":"r","provider":"codex","state":"joined",
+        "participantsOmitted":0,"participants":[
+            {"participant":"m","room":"r","role":"main","joined":true,"provider":"codex"},
+            {"participant":"w","room":"r","parent":"m","role":"worker","joined":false,"provider":"claude"}
+        ]});
+        let lead = json!({"attempt_id":"main","provider":"codex","tool":"panel-main","terminal":false,
+            "refs":{"panel_role":"main","panel_room_id":"r","panel_room_participant":"m",
+                "panel_owner":"codex","panel_harness":"codex","panel_coordination":"lead-main","panel_main_lead_provider":"codex"}});
+        let child = json!({"attempt_id":"worker","provider":"claude","tool":"peer-ask","parent_attempt_id":"main","terminal":true,
+            "refs":{"panel_role":"worker","panel_room_participant":"w"}});
+        let ok = |l: Value, c: Value| worker_scope(&[l, c], &main, "r", "main", "worker").is_some();
+        assert!(ok(lead.clone(), child.clone()));
+        for (field, value) in [
+            ("panel_coordination", json!("dedicated")),
+            ("panel_main_lead_provider", json!("claude")),
+            ("panel_harness", json!("pi")),
+            ("panel_owner", json!("claude")),
+            ("panel_room_id", json!("other")),
+            ("panel_room_participant", json!("other")),
+        ] {
+            let mut invalid = lead.clone();
+            invalid["refs"][field] = value;
+            assert!(!ok(invalid, child.clone()), "accepted mismatched {field}");
+        }
+        let mut legacy = lead.clone();
+        legacy["refs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("panel_coordination");
+        assert!(!ok(legacy, child.clone()));
+        let mut terminal = lead.clone();
+        terminal["terminal"] = true.into();
+        assert!(!ok(terminal, child.clone()));
+        let mut foreign = child.clone();
+        foreign["parent_attempt_id"] = "other-main".into();
+        assert!(!ok(lead.clone(), foreign));
+        let mut wrong_room = child.clone();
+        wrong_room["refs"]["panel_room_id"] = "other".into();
+        assert!(!ok(lead.clone(), wrong_room));
+        assert!(worker_scope(&[lead.clone(), child.clone()], &main, "r", "main", "main").is_none());
+        let mut duplicate = lead.clone();
+        duplicate["attempt_id"] = "other-main".into();
+        assert!(worker_scope(&[lead, child, duplicate], &main, "r", "main", "worker").is_none());
     }
 
     #[test]

@@ -1978,11 +1978,24 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
         } else {
             row.get("provider")
         };
+        let main_lead = main_lead_provider(row);
         object([
             ("id", label(row.get("attempt_id"), 128)),
             ("provider", label(provider, 64)),
             ("tool", label(row.get("tool"), 96)),
             ("role", label(refs.get("panel_role"), 64)),
+            (
+                "coordination",
+                if main_lead.is_some() {
+                    string("lead-main")
+                } else {
+                    Value::Null
+                },
+            ),
+            (
+                "mainLeadProvider",
+                main_lead.map(string).unwrap_or(Value::Null),
+            ),
             (
                 "participant",
                 label(refs.get("panel_room_participant"), 160),
@@ -2018,7 +2031,12 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
     } else {
         None
     };
-    let window = active.array().unwrap_or(&[]);
+    // The full live-Main census is authoritative; the display window only
+    // counts when it holds every active attempt.
+    let census = (attempts.get("available").truth())
+        .then(|| attempts.get("active_mains").array().ok())
+        .flatten();
+    let window = census.or(active.array().ok()).unwrap_or(&[]);
     let mut candidates = window.iter().filter(|r| {
         r.text("tool") == "panel-main"
             && (!bound_room
@@ -2026,13 +2044,15 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
                 AttemptRoom::Named(room) if current_room == Some(room)))
     });
     let first = candidates.next();
-    // A partial repository-wide window cannot establish uniqueness.
+    let complete = census.is_some()
+        || (attempts.get("available").truth()
+            && attempts.get("active").int().ok() == Some(window.len() as i128));
+    // A partial window cannot establish uniqueness, even within a bound Room.
     let main = first.filter(|row| {
-        attempt_room(row) != AttemptRoom::Invalid
-            && candidates.next().is_none()
-            && (current_room.is_some()
-                || attempts.get("active").int().ok() == Some(window.len() as i128))
+        attempt_room(row) != AttemptRoom::Invalid && candidates.next().is_none() && complete
     });
+    // No Main is a fact only when the window is complete and holds no candidate.
+    let main_unresolved = main.is_none() && (first.is_some() || !complete);
     let goal_text = |v: &Value| {
         v.str()
             .ok()
@@ -2132,6 +2152,7 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
             Value::Bool(!report.get("collection").get("ok").truth()),
         ),
         ("main", main.map(attempt).unwrap_or(Value::Null)),
+        ("mainUnresolved", Value::Bool(main_unresolved)),
         (
             "active",
             if attempts.get("available").truth() {
@@ -3402,6 +3423,38 @@ mod panel_snapshot_tests {
     }
 
     #[test]
+    fn main_lead_snapshot_preserves_canonical_authority_and_native_harness() {
+        for (harness, provider) in [
+            ("codex", "codex"),
+            ("claude", "claude"),
+            ("agy", "antigravity"),
+        ] {
+            let raw = format!(
+                r#"{{"attempts":{{"available":true,"active":1,"active_recent":[{{"tool":"panel-main","attempt_id":"owner","provider":"{provider}","state":"working","terminal":false,"refs":{{"panel_harness":"{harness}","panel_owner":"{provider}","panel_role":"main","panel_coordination":"lead-main","panel_main_lead_provider":"{provider}","panel_room_id":"here"}}}}]}}}}"#
+            );
+            let report = json::parse(raw.as_bytes()).unwrap();
+            let snapshot = panel_snapshot(&report, &Value::Null);
+            let main = snapshot.get("dashboard").get("main");
+            assert_eq!(main.text("role"), "main");
+            assert_eq!(main.text("provider"), harness);
+            assert_eq!(main.text("coordination"), "lead-main");
+            assert_eq!(main.text("mainLeadProvider"), provider);
+            for (from, to) in [
+                ("lead-main", "dedicated"),
+                ("lead-main", ""),
+                ("\"terminal\":false", "\"terminal\":true"),
+            ] {
+                let altered = json::parse(raw.replace(from, to).as_bytes()).unwrap();
+                let snapshot = panel_snapshot(&altered, &Value::Null);
+                assert_eq!(
+                    snapshot.get("dashboard").get("main").get("coordination"),
+                    &Value::Null
+                );
+            }
+        }
+    }
+
+    #[test]
     fn compact_snapshot_binds_room_and_omits_private_or_unbounded_source_columns() {
         let mut report = crate::json::parse(br#"{"kind":"oms-dashboard","schema":1,
             "attempts":{"available":true,"active":1,"active_recent":[{"attempt_id":"main-1","tool":"panel-main","provider":"codex","state":"working","refs":{"panel_harness":"pi","panel_role":"main","panel_room_id":"room-a","panel_label":"Launch note"}}],
@@ -3481,8 +3534,67 @@ mod panel_snapshot_tests {
         assert_eq!(unbound.get("dashboard").get("tasks"), &Value::Null);
         assert_eq!(unbound.get("dashboard").get("currentRoom"), &Value::Null);
         assert_eq!(unbound.get("dashboard").get("main").text("id"), "main-1");
+        assert_eq!(
+            unbound.get("dashboard").get("mainUnresolved"),
+            &Value::Bool(false)
+        );
         let mut attempts = report.get("attempts").clone();
         let first = attempts.get("active_recent").array().unwrap()[0].clone();
+        // A truncated unbound window cannot say whether its Main is the only one.
+        let mut partial = report.clone();
+        let mut window = attempts.clone();
+        window.set("active", number(9)).unwrap();
+        partial.set("attempts", window).unwrap();
+        let partial = panel_snapshot(&partial, &Value::Null);
+        assert_eq!(partial.get("dashboard").get("main"), &Value::Null);
+        assert_eq!(
+            partial.get("dashboard").get("mainUnresolved"),
+            &Value::Bool(true)
+        );
+        // A failed lifecycle read never establishes that no Main exists.
+        let mut failed = report.clone();
+        failed
+            .set(
+                "attempts",
+                json::parse(br#"{"available":false,"active":0,"active_recent":[]}"#).unwrap(),
+            )
+            .unwrap();
+        let failed = panel_snapshot(&failed, &Value::Null);
+        assert_eq!(failed.get("dashboard").get("main"), &Value::Null);
+        assert_eq!(
+            failed.get("dashboard").get("mainUnresolved"),
+            &Value::Bool(true)
+        );
+        // A Room binding does not make the truncated window authoritative.
+        let mut bound = report.clone();
+        let mut window = attempts.clone();
+        window.set("active", number(9)).unwrap();
+        bound.set("attempts", window.clone()).unwrap();
+        bound
+            .set(
+                "attention",
+                json::parse(br#"{"room_mail":{"bound":true,"healthy":true,"room_id":"room-a"}}"#)
+                    .unwrap(),
+            )
+            .unwrap();
+        let hidden = panel_snapshot(&bound, &Value::Null);
+        assert_eq!(hidden.get("dashboard").get("main"), &Value::Null);
+        assert_eq!(
+            hidden.get("dashboard").get("mainUnresolved"),
+            &Value::Bool(true)
+        );
+        // The full live-Main census resolves a Main the display window dropped.
+        window.set("active_recent", Value::Array(vec![])).unwrap();
+        window
+            .set("active_mains", Value::Array(vec![first.clone()]))
+            .unwrap();
+        bound.set("attempts", window).unwrap();
+        let census = panel_snapshot(&bound, &Value::Null);
+        assert_eq!(census.get("dashboard").get("main").text("id"), "main-1");
+        assert_eq!(
+            census.get("dashboard").get("mainUnresolved"),
+            &Value::Bool(false)
+        );
         let mut second = first.clone();
         second.set("attempt_id", string("other-main")).unwrap();
         attempts.set("active", number(2)).unwrap();
@@ -3496,6 +3608,10 @@ mod panel_snapshot_tests {
             .unwrap();
         let ambiguous = panel_snapshot(&report, &Value::Null);
         assert_eq!(ambiguous.get("dashboard").get("main"), &Value::Null);
+        assert_eq!(
+            ambiguous.get("dashboard").get("mainUnresolved"),
+            &Value::Bool(true)
+        );
         assert_eq!(ambiguous.get("dashboard").text("goal"), goal);
         assert_eq!(
             ambiguous.get("dashboard").text("goalAvailability"),

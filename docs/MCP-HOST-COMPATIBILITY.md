@@ -151,7 +151,7 @@ OMS 실행 수명과 기록은 backend에 두고 재접속 시 같은 run을 조
 |---|---|---|
 | Home | `ui://oms/home/v2.html` | `ui://oms/home/v1.html` |
 | Project Graph | `ui://oms/project-graph/v2.html` | `ui://oms/project-graph/v1.html` |
-| Conversation | `ui://oms/conversation-panel/v47.html` | v1–v46의 기존 conversation URI |
+| Conversation | `ui://oms/conversation-panel/v48.html` | v1–v47의 기존 conversation URI |
 
 [Home HTML](../crates/oms-mcp-server/src/home-panel.html)과
 [Graph HTML](../crates/oms-mcp-server/src/project-graph.html)은 이제

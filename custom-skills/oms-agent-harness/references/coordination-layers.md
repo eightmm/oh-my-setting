@@ -1,14 +1,16 @@
 # Coordination Layers
 
-A team has three layers. A layer says who manages, who integrates and who
-produces. A [worker role](roles.md) says how one leaf does its task. Choose
-them separately: a layer comes from the assignment, never from a role label,
-provider or model.
+A team has Provider Leads and leaf Workers. One Lead holds Main responsibility
+for its Room and integration target. Main authority, provider identity and a
+[worker role](roles.md) are separate: a label or model grants no capability.
+New native Codex, Claude and AGY panels use this Main Lead without opening a
+second Lead for its own provider. Retained sessions and gateway-backed Pi keep
+their existing topology.
 
 | Layer | One line | Count |
 |---|---|---|
-| Overall Main | Manager. Plans, assigns, reviews, decides. Produces nothing. | One per Room and integration target |
-| Provider Lead | Team lead. Runs one assignment with native children and integrates it. | Native sessions Main opens, per provider |
+| Main Lead | Holds Main authority. Plans, assigns, reviews, decides. Produces nothing. | One per Room and integration target |
+| Other Provider Lead | Runs one assignment with native children and integrates it. | As needed within the Main's scope |
 | Leaf Worker | Producer. Does one bounded task in one role and returns evidence. | As capacity allows |
 
 These layers apply while a team runs: a panel Main, or a session the user asked
@@ -18,11 +20,11 @@ follows the ordinary allocation in
 
 ## Who does what
 
-| Function | Overall Main | Provider Lead | Leaf Worker |
+| Function | Main Lead | Other Provider Lead | Leaf Worker |
 |---|---|---|---|
 | Goal, scope, acceptance criteria | Owns, with the user | Follows the assignment | Follows the brief |
 | Split and order work | Across teams and providers | Inside its assignment | Proposes a split to its parent |
-| Assign work | Leads and managed workers | Native children only | None |
+| Assign work | Managed workers and other Leads; native children only with proven leaf isolation | Native children within the inherited child boundary | None |
 | Read source | Returned evidence and decisive text | Its assigned scope | Its task |
 | Edit repository files | None | Small integration or unblocking edits in scope | Assigned paths, write roles only |
 | Review results | Evidence review, independent gate | First review of child results | Reviewer roles, in a separate context |
@@ -31,13 +33,24 @@ follows the ordinary allocation in
 | Commit, push, land, install, publish | With user authority | None | None |
 | Talk to the user | Owns | Through Main | Through its parent |
 
-## Overall Main manages
+## Main Lead manages
 
 Main decides; workers produce. Main runs OMS commands, reads returned results
 and the decisive part of a diff, runs deterministic verification commands,
 admits and applies worker patches with `oms patch-admit`, `oms panel --accept`
 or `oms patch-land`, and reports to the user. It writes no code, test, document or
 configuration and makes no repository edit, including small ones.
+Its own provider's work goes directly to OMS-managed Plan or role workers.
+Canonical Plan work keeps the existing Plan claims and `plan-run` checks.
+Main may spawn native children directly only when their host proves leaf
+isolation: Main owner, Room participant, approval, lease and publication
+authority must not pass to the child, and OMS child markers and the assigned
+scope must be enforced. A leaf-role prompt or native depth label alone does not
+prove this boundary. The current Main native launch path does not establish
+that proof; use managed workers. Other provider Leads retain the child boundary
+established by their OMS launch. Native child output alone is not task
+acceptance. Review results independently; holding Main responsibility does not
+make a writer its own gate.
 
 | Main needs | Route |
 |---|---|
@@ -59,12 +72,28 @@ Two exceptions, both visible:
 - No worker can start (no provider, capacity or authority). Main reports the
   blocker to the user and waits; it does not do the work quietly.
 
-Small edits cost less on a routine or light worker than in Main's context, so
-size alone is no reason for Main to edit.
+Size alone is no reason for Main to edit.
+
+## Main identity and handover
+
+New native launches record `panel_coordination=lead-main` and
+`panel_main_lead_provider` while retaining `panel_role=main`, the existing Room
+participant, lifecycle attempt and ownership checks. On this marked Main,
+plain `--orchestrator PROVIDER` reuses the Main when PROVIDER is its own provider;
+`--focus-orchestrator PROVIDER` focuses that Main. Native Lead-input, result,
+account and model selectors cannot use this path to create a proxy or send a
+task to itself. Use its own workers instead. Claude/AGY `--task-id` keeps its
+existing managed `plan-run` route; Codex canonical work can use
+`oms plan-run --to codex --id ID`. Existing same-provider Lead receipts remain
+readable, and unmarked sessions keep their prior behavior until a normal restart.
+
+Switch Main only through the existing explicit, checked Main swap. Preserve
+Plan, Room, approvals and retained result evidence. A provider timeout or quota
+reading does not elect a successor or revoke the current owner's authority.
 
 ## Provider Lead leads one team
 
-A Lead owns one assignment from Main at a time: plan the slice, brief native
+Another Lead owns one assignment from Main at a time: plan the slice, brief native
 children with a role, disjoint paths and checks, wait, review their evidence,
 integrate inside the assigned scope, run the scope's checks and report.
 
@@ -87,9 +116,9 @@ publish, even when its native CLI could.
 
 ## Escalation
 
-Each layer asks only the layer above: Worker to its parent, Lead to Main, Main
-to the user. Main asks the user about scope, authority, interface or risk, not
-about work it can route.
+Each Worker asks its parent, which may be the Main Lead directly. Other Leads
+escalate to Main; Main asks the user about scope, authority, interface or risk.
+Keep work that Main can route within the current authority moving.
 
 ## Declared, not enforced
 
