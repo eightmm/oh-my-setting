@@ -3755,7 +3755,7 @@ impl Server<'_> {
             let d = self
                 .panel_snapshot_projection(repo, meta)
                 .map_err(|_| "The current Main could not be verified.")?;
-            ["main", "conversationMain"].iter().find_map(|k| {
+            let found = ["main", "conversationMain"].iter().find_map(|k| {
                 let m = &d[*k];
                 (m["coordination"] == "lead-main"
                     && m["state"].as_str().is_none_or(|s| {
@@ -3773,7 +3773,13 @@ impl Server<'_> {
                     }))
                 .then(|| m["mainLeadProvider"].as_str().map(str::to_owned))
                 .flatten()
-            })
+            });
+            // A dashboard that cannot say whether a Main is live refuses Lead
+            // controls instead of treating every provider as free.
+            if found.is_none() && d["mainUnresolved"] != false {
+                return Err("The current Main could not be verified.".into());
+            }
+            found
         };
         let mut rows = Vec::new();
         let mut private = None;

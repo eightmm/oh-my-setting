@@ -4313,6 +4313,15 @@ fn project_scoped_lead_conversations() {
         prefs,
         json!({"project":"approved","projectKey":key,"provider":"codex","leadRequestId":codex_req}),
     ));
+    // A partial window that cannot say whether a Main is live fails closed.
+    fixture_settings(&source, json!({"projectLead":true,"mainUnresolved":true}));
+    bad(
+        &app.tool(
+            prefs,
+            json!({"project":"approved","projectKey":key,"provider":"claude","leadRequestId":claude_req}),
+        ),
+        "could not be verified",
+    );
     fixture_settings(&source, json!({"projectLead":true,"dashboardExit":3}));
     bad(
         &app.tool(
@@ -10958,9 +10967,10 @@ fn fake_oms() {
             std::process::exit(code as i32);
         }
         let main = cfg.get("projectMain").cloned().unwrap_or(Value::Null);
+        let unresolved = cfg["mainUnresolved"].as_bool().unwrap_or(false);
         println!(
             "{}",
-            json!({"schema":1,"kind":"oms-panel-snapshot","dashboard":{"scope":"repository","main":main}})
+            json!({"schema":1,"kind":"oms-panel-snapshot","dashboard":{"scope":"repository","main":main,"mainUnresolved":unresolved}})
         );
         return;
     }

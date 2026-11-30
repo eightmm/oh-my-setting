@@ -2039,13 +2039,14 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
                 AttemptRoom::Named(room) if current_room == Some(room)))
     });
     let first = candidates.next();
+    let complete =
+        current_room.is_some() || attempts.get("active").int().ok() == Some(window.len() as i128);
     // A partial repository-wide window cannot establish uniqueness.
     let main = first.filter(|row| {
-        attempt_room(row) != AttemptRoom::Invalid
-            && candidates.next().is_none()
-            && (current_room.is_some()
-                || attempts.get("active").int().ok() == Some(window.len() as i128))
+        attempt_room(row) != AttemptRoom::Invalid && candidates.next().is_none() && complete
     });
+    // No Main is a fact only when the window is complete and holds no candidate.
+    let main_unresolved = main.is_none() && (first.is_some() || !complete);
     let goal_text = |v: &Value| {
         v.str()
             .ok()
@@ -2145,6 +2146,7 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
             Value::Bool(!report.get("collection").get("ok").truth()),
         ),
         ("main", main.map(attempt).unwrap_or(Value::Null)),
+        ("mainUnresolved", Value::Bool(main_unresolved)),
         (
             "active",
             if attempts.get("available").truth() {
@@ -3526,8 +3528,23 @@ mod panel_snapshot_tests {
         assert_eq!(unbound.get("dashboard").get("tasks"), &Value::Null);
         assert_eq!(unbound.get("dashboard").get("currentRoom"), &Value::Null);
         assert_eq!(unbound.get("dashboard").get("main").text("id"), "main-1");
+        assert_eq!(
+            unbound.get("dashboard").get("mainUnresolved"),
+            &Value::Bool(false)
+        );
         let mut attempts = report.get("attempts").clone();
         let first = attempts.get("active_recent").array().unwrap()[0].clone();
+        // A truncated unbound window cannot say whether its Main is the only one.
+        let mut partial = report.clone();
+        let mut window = attempts.clone();
+        window.set("active", number(9)).unwrap();
+        partial.set("attempts", window).unwrap();
+        let partial = panel_snapshot(&partial, &Value::Null);
+        assert_eq!(partial.get("dashboard").get("main"), &Value::Null);
+        assert_eq!(
+            partial.get("dashboard").get("mainUnresolved"),
+            &Value::Bool(true)
+        );
         let mut second = first.clone();
         second.set("attempt_id", string("other-main")).unwrap();
         attempts.set("active", number(2)).unwrap();
@@ -3541,6 +3558,10 @@ mod panel_snapshot_tests {
             .unwrap();
         let ambiguous = panel_snapshot(&report, &Value::Null);
         assert_eq!(ambiguous.get("dashboard").get("main"), &Value::Null);
+        assert_eq!(
+            ambiguous.get("dashboard").get("mainUnresolved"),
+            &Value::Bool(true)
+        );
         assert_eq!(ambiguous.get("dashboard").text("goal"), goal);
         assert_eq!(
             ambiguous.get("dashboard").text("goalAvailability"),
