@@ -1,6 +1,6 @@
 //! Terminal text is untrusted. Only renderer-owned escape sequences reach the TTY.
 use crate::layout::View;
-use crate::{attention, navigation, rows, text};
+use crate::{attention, board_snapshot::BoardSnapshot, navigation, rows, text};
 use oms_panel_core::Value;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -966,6 +966,22 @@ pub fn calls(report: &Value) -> Vec<Value> {
                     fields.remove("event_tokens");
                     fields.remove("receipt_tokens");
                     fields.remove("board_recent");
+                    for key in [
+                        "board_activity_only",
+                        "board_source_attempt",
+                        "board_source_id",
+                        "board_source",
+                        "board_attention_local",
+                        "board_attention_id",
+                        "board_attention_persistent",
+                        "attention_kind",
+                        "attention_id",
+                        "attention_class",
+                        "attention_who",
+                        "attention_what",
+                    ] {
+                        fields.remove(key);
+                    }
                 }
                 child
             }),
@@ -980,7 +996,7 @@ pub fn calls(report: &Value) -> Vec<Value> {
         }
         if matches!(text(call, "state"), "review" | "done")
             && matches!(
-                report["finalized"][text(call, "task_id")].as_str(),
+                attention::finalized_for(report, call),
                 Some("completed" | "accepted")
             )
         {
@@ -1367,11 +1383,10 @@ fn classify_room_only_call(
             call["created_at"] = d["created_at"].clone();
         }
     }
-    let finalized_done = !text(call, "task_id").is_empty()
-        && matches!(
-            report["finalized"][text(call, "task_id")].as_str(),
-            Some("completed" | "accepted")
-        );
+    let finalized_done = matches!(
+        attention::finalized_for(report, call),
+        Some("completed" | "accepted")
+    );
     let dispatch_state = dispatch.map_or("", |d| text(d, "state"));
     let dispatch_access = dispatch.map_or("", |d| text(&d["route"], "access"));
     let dispatch_exit = dispatch.and_then(|d| d["exit"].as_i64());
@@ -1662,7 +1677,7 @@ fn panel_main_has_live_children(report: &Value, call: &Value) -> bool {
     })
 }
 
-fn apply_board_projection(report: &Value, all: &mut Vec<Value>) {
+pub(crate) fn apply_board_projection(report: &Value, all: &mut Vec<Value>) {
     project_board_rows(report, all);
     // Marked after projection so peer activity rows count too. Recorded run
     // time only: a long row is not judged alive or stuck.
@@ -1800,6 +1815,10 @@ fn project_board_rows(report: &Value, all: &mut Vec<Value>) {
             "started_at": row["started_at"],
             "board_elapsed": if elapsed.is_empty() { "—" } else { elapsed },
             "board_activity_only": true,
+            // Display identity is separate from the actionable Room attempt.
+            "board_source_attempt": aid,
+            "board_source_id": row_id,
+            "board_source": text(row, "source"),
             "refs": {
                 "panel_alias": worktree,
                 "worktree": worktree,
@@ -1809,23 +1828,20 @@ fn project_board_rows(report: &Value, all: &mut Vec<Value>) {
 }
 
 pub fn visible(report: &Value, nav: &navigation::Navigation) -> Vec<Value> {
-    let mut all = calls(report);
-    apply_board_projection(report, &mut all);
+    let BoardSnapshot {
+        calls: mut all,
+        attention,
+    } = BoardSnapshot::build(report, &BTreeMap::new());
     let main_id = overall_main(&report["room"], &all).map(|call| {
         (
             text(call, "participant").to_owned(),
             text(call, "attempt").to_owned(),
         )
     });
-    let attention = if nav.attention_only {
-        attention::items(report, &BTreeMap::new())
-    } else {
-        Vec::new()
-    };
     if nav.attention_only {
-        all.extend(attention_extra_rows(report, &all, &attention));
+        all.extend(attention_extra_rows(report, &all, attention.items()));
     }
-    fold_repeats(report, nav, main_id.as_ref(), &mut all);
+    fold_repeats(report, nav, main_id.as_ref(), &mut all, &attention);
     let main = main_id.as_ref().and_then(|(participant, attempt)| {
         all.iter().find(|call| {
             call["role"] == "main"
@@ -1834,11 +1850,10 @@ pub fn visible(report: &Value, nav: &navigation::Navigation) -> Vec<Value> {
         })
     });
     let direct = direct_work(report, &all, main);
-    let attention_calls = attention_call_ids(&attention);
     main.into_iter()
         .chain(
             board_rows(
-                visible_from(&all, nav, main, &direct, &attention_calls),
+                visible_from(&all, nav, main, &direct, &attention).rows,
                 nav,
                 main,
                 &all,
@@ -1928,6 +1943,17 @@ fn direct_work<'a>(
         || attempt["provider"] != main["provider"]
         || oms_panel_core::state::main_participant(attempt) != owner
         || !event_room_matches(room_id, attempt)
+        // Presentation deduplicates attempts. Keep Room binding ambiguity as
+        // authority evidence even if two members project to the same row.
+        || rows(&room["participants"])
+            .iter()
+            .filter(|member| {
+                ["participant", "attempt"]
+                    .iter()
+                    .any(|key| [owner, main_attempt].contains(&text(member, key)))
+            })
+            .count()
+            > 1
         || calls.iter().any(|call| {
             !std::ptr::eq(call, main)
                 && ["participant", "attempt"]
@@ -2374,14 +2400,6 @@ fn collapsed_history(nav: &navigation::Navigation, call: &Value) -> bool {
                 .is_none_or(|finished| (oms_panel_core::timestamp() as f64 - finished) >= 300.0))
 }
 
-fn attention_call_ids(items: &[attention::Item]) -> BTreeSet<&str> {
-    items
-        .iter()
-        .filter(|item| item.row_id.0 == "call")
-        .map(|item| item.row_id.1.as_str())
-        .collect()
-}
-
 fn attention_item_age(
     report: &Value,
     calls: &[Value],
@@ -2414,7 +2432,7 @@ fn attention_item_stamp(
     let ts = parse_str(&item.stamp).or_else(|| match item.row_id.0.as_str() {
         "call" => calls
             .iter()
-            .find(|call| text(call, "participant") == item.row_id.1)
+            .find(|call| attention::call_row_id(call) == item.row_id)
             .and_then(|call| oms_panel_core::metrics::stamp(&call["updated_at"])),
         "message" => rows(&report["room"]["messages"])
             .iter()
@@ -2913,49 +2931,15 @@ fn render_attention_band(
     out
 }
 
-fn attention_pass(v: &Value, attention_calls: &BTreeSet<&str>) -> bool {
-    v["attention_kind"].is_string()
-        || (v["room_only_history"] != true
-            && v["room_only_stale"] != true
-            && (awaiting_review(v)
-                || v["lifecycle_stale"] == true
-                || attention_calls.contains(text(v, "participant"))
-                || [
-                    "waiting_input",
-                    "waiting_approval",
-                    "blocked",
-                    "orphaned",
-                    "failed",
-                    "timed_out",
-                    "abandoned",
-                ]
-                .contains(&text(v, "state"))))
-}
-
-/// Rows the Board could list and how many each stage removed (history,
-/// attention, text), for the empty-board hint.
-fn room_stages(
-    all: &[Value],
-    nav: &navigation::Navigation,
-    main: Option<&Value>,
-    attention_calls: &BTreeSet<&str>,
-) -> (usize, [usize; 3]) {
-    let words = navigation::words(&nav.filter);
-    let mut out = (0, [0; 3]);
-    for v in all
-        .iter()
-        .filter(|v| !main.is_some_and(|main| std::ptr::eq(*v, main)))
-    {
-        out.0 += 1;
-        if collapsed_history(nav, v) || fold_inactive(nav, v) {
-            out.1[0] += 1;
-        } else if nav.attention_only && !attention_pass(v, attention_calls) {
-            out.1[1] += 1;
-        } else if !navigation::matches_words(v, &words) {
-            out.1[2] += 1;
-        }
-    }
-    out
+/// Counts are accumulated at the same exclusion point that removes each row.
+/// A row has one reason, so the empty-board hint cannot disagree with the list.
+struct FilteredBoard<'a> {
+    rows: Vec<&'a Value>,
+    total: usize,
+    history: usize,
+    inactive: usize,
+    attention: usize,
+    text: usize,
 }
 
 /// Overview only: an attempt whose printed row repeats an earlier one's (same
@@ -2969,6 +2953,7 @@ fn fold_repeats(
     nav: &navigation::Navigation,
     main_id: Option<&(String, String)>,
     all: &mut [Value],
+    attention: &attention::Snapshot,
 ) {
     if !default_overview(nav) {
         return;
@@ -2997,7 +2982,8 @@ fn fold_repeats(
             let display = call_display(call);
             let key = (
                 is_direct_work(call, &direct),
-                attention_pass(call, &BTreeSet::new()),
+                attention.class_for(call),
+                text(&call["refs"], "plan_id").to_owned(),
                 provider_bucket(call),
                 display.role.to_owned(),
                 display.name,
@@ -3005,7 +2991,7 @@ fn fold_repeats(
                 text(call, "state").to_owned(),
                 model_label(call),
             );
-            let key_attention = key.1;
+            let key_attention = key.1.is_some();
             match first.entry(key) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(index);
@@ -3042,22 +3028,39 @@ fn visible_from<'a>(
     nav: &navigation::Navigation,
     main: Option<&Value>,
     direct: &BTreeSet<(&str, &str)>,
-    attention_calls: &BTreeSet<&str>,
-) -> Vec<&'a Value> {
+    attention: &attention::Snapshot,
+) -> FilteredBoard<'a> {
     let groups = provider_order(all, main);
     let words = navigation::words(&nav.filter);
-    let mut filtered: Vec<_> = all
+    let mut filtered = FilteredBoard {
+        rows: Vec::new(),
+        total: 0,
+        history: 0,
+        inactive: 0,
+        attention: 0,
+        text: 0,
+    };
+    for call in all
         .iter()
-        .filter(|v| !main.is_some_and(|main| std::ptr::eq(*v, main)))
-        .filter(|v| !collapsed_history(nav, v) && !fold_inactive(nav, v))
-        .filter(|v| v["board_repeat_folded"] != true)
-        .filter(|v| navigation::matches_words(v, &words))
-        .filter(|v| !nav.attention_only || attention_pass(v, attention_calls))
-        .collect();
+        .filter(|call| !main.is_some_and(|main| std::ptr::eq(*call, main)))
+    {
+        filtered.total += 1;
+        if collapsed_history(nav, call) {
+            filtered.history += 1;
+        } else if fold_inactive(nav, call) || call["board_repeat_folded"] == true {
+            filtered.inactive += 1;
+        } else if nav.attention_only && !attention.contains(call) {
+            filtered.attention += 1;
+        } else if !navigation::matches_words(call, &words) {
+            filtered.text += 1;
+        } else {
+            filtered.rows.push(call);
+        }
+    }
     if nav.view == View::Auto {
         // Long runs close their provider group, newest first, so paging drops
         // the oldest one first.
-        filtered.sort_by_key(|call| {
+        filtered.rows.sort_by_key(|call| {
             (
                 !is_direct_work(call, direct),
                 groups
@@ -3265,9 +3268,11 @@ fn frame_with_capacity(
     } else {
         columns
     };
-    let mut all = calls(report);
-    apply_board_projection(report, &mut all);
-    let attention = attention::items(report, read);
+    let BoardSnapshot {
+        calls: mut all,
+        attention: attention_snapshot,
+    } = BoardSnapshot::build(report, read);
+    let attention = attention_snapshot.items();
     let board_main = (report["collection"]["ok"] == true && report["capacity_stale"] != true)
         .then(|| &report["board"]["main"])
         .filter(|m| m.is_object());
@@ -3278,9 +3283,9 @@ fn frame_with_capacity(
         )
     });
     if nav.attention_only {
-        all.extend(attention_extra_rows(report, &all, &attention));
+        all.extend(attention_extra_rows(report, &all, attention));
     }
-    fold_repeats(report, nav, main_id.as_ref(), &mut all);
+    fold_repeats(report, nav, main_id.as_ref(), &mut all, &attention_snapshot);
     let pinned = main_id.as_ref().and_then(|(participant, attempt)| {
         all.iter().find(|call| {
             call["role"] == "main"
@@ -3290,38 +3295,41 @@ fn frame_with_capacity(
     });
     let direct = direct_work(report, &all, pinned);
     let pinned_count = usize::from(pinned.is_some());
-    let total = all.len() - pinned_count;
-    let history = all
-        .iter()
-        .filter(|call| !pinned.is_some_and(|main| std::ptr::eq(*call, main)))
-        .filter(|call| collapsed_history(nav, call))
-        .count();
-    let inactive = all
-        .iter()
-        .filter(|call| !pinned.is_some_and(|main| std::ptr::eq(*call, main)))
-        .filter(|call| fold_inactive(nav, call) || call["board_repeat_folded"] == true)
-        .count();
-    let attention_calls = attention_call_ids(&attention);
-    let filtered = visible_from(&all, nav, pinned, &direct, &attention_calls);
+    let filtered = visible_from(&all, nav, pinned, &direct, &attention_snapshot);
+    let total = filtered.total;
+    let history = filtered.history;
+    let inactive = filtered.inactive;
+    let removed = [history + inactive, filtered.attention, filtered.text];
     let review = if default_overview(nav) {
-        all.iter().filter(|call| awaiting_review(call)).count()
+        all.iter()
+            .filter(|call| {
+                attention_snapshot.class_for(call) == Some(attention::AttentionClass::Decide)
+            })
+            .count()
     } else {
-        filtered.iter().filter(|call| awaiting_review(call)).count()
+        filtered
+            .rows
+            .iter()
+            .filter(|call| {
+                attention_snapshot.class_for(call) == Some(attention::AttentionClass::Decide)
+            })
+            .count()
     };
-    let filtered_count = filtered.len();
+    let filtered_count = filtered.rows.len();
+    let filtered = filtered.rows;
     let calls = board_rows(filtered, nav, pinned, &all);
     let selected_worker = nav.selected.checked_sub(pinned_count);
     let main_selected = pinned.is_some() && nav.selected == 0;
     let selected_entry = selected_worker.and_then(|index| calls.get(index));
     let view = nav.view.resolved(columns, height);
-    let plan = room_plan(report, &all, &attention);
+    let plan = room_plan(report, &all, attention);
 
     let mut lines = Vec::new();
     lines.push(header_line(
         report,
         &calls,
         review,
-        &attention,
+        attention,
         plan.as_ref(),
         if nav.view == View::Auto {
             View::Auto
@@ -3553,11 +3561,7 @@ fn frame_with_capacity(
         }
         main.lines.truncate(main_room);
         let groups = provider_groups(&all, &calls, &direct, pinned, &report["provider_sessions"]);
-        let (room_total, removed) = if calls.is_empty() {
-            room_stages(&all, nav, pinned, &attention_calls)
-        } else {
-            (0, [0; 3])
-        };
+        let room_total = if calls.is_empty() { total } else { 0 };
         let has_direct = calls
             .iter()
             .any(|entry| is_direct_work(entry.call, &direct));
@@ -3647,7 +3651,7 @@ fn frame_with_capacity(
             lines.extend(render_attention_band(
                 report,
                 &all,
-                &attention,
+                attention,
                 columns,
                 use_cards,
                 attn_budget,
@@ -3691,6 +3695,7 @@ fn frame_with_capacity(
                 &all,
                 &calls,
                 &direct,
+                &attention_snapshot,
                 nav,
                 selected_worker,
                 offset,
@@ -4843,6 +4848,7 @@ fn render_provider_rows(
     all: &[Value],
     calls: &[TreeEntry<'_>],
     direct: &BTreeSet<(&str, &str)>,
+    attention: &attention::Snapshot,
     nav: &navigation::Navigation,
     selected_worker: Option<usize>,
     offset: usize,
@@ -4975,13 +4981,15 @@ fn render_provider_rows(
                 .filter(|call| {
                     provider_bucket(call) == group
                         && !is_direct_work(call, direct)
-                        && awaiting_review(call)
+                        && attention.class_for(call) == Some(attention::AttentionClass::Decide)
                 })
                 .count()
         } else {
             members
                 .iter()
-                .filter(|(_, call)| awaiting_review(call))
+                .filter(|(_, call)| {
+                    attention.class_for(call) == Some(attention::AttentionClass::Decide)
+                })
                 .count()
         };
         if awaiting > 0 {
@@ -8566,9 +8574,10 @@ mod tests {
                 {"attempt_id":"write-review","provider":"codex","state":"review","refs":{"panel_access":"write"}},
                 {"attempt_id":"write-failed","provider":"codex","state":"failed","refs":{"panel_access":"write"}},
                 {"attempt_id":"approved","task_id":"accepted-task","provider":"codex","state":"review",
-                    "refs":{"panel_access":"write"}}
+                    "refs":{"panel_access":"write","plan_id":"plan-finished"}}
             ]},
             "returned_workers":{"read-done":"2026-11-19T07:00:00Z"},
+            "plan":{"plan_id":"plan-finished"},
             "finalized":{"accepted-task":"accepted"}
         });
         let read = BTreeMap::new();
@@ -8581,7 +8590,9 @@ mod tests {
             ("approved", false),
         ] {
             assert_eq!(
-                attention.iter().any(|item| item.row_id.1 == id),
+                attention
+                    .iter()
+                    .any(|item| item.row_id == attention::call_row_id(&json!({"attempt": id}))),
                 expected,
                 "{id}"
             );
@@ -8645,8 +8656,9 @@ mod tests {
             json!({
                 "attempts":{"recent":[{
                     "attempt_id":"builder-1","task_id":"build","provider":"codex",
-                    "tool":"codex-delegate","state":state,"refs":{"panel_access":"write"}
+                    "tool":"codex-delegate","state":state,"refs":{"panel_access":"write","plan_id":"plan-build"}
                 }]},
+                "plan":{"plan_id":"plan-build"},
                 "finalized":{"build":outcome}
             })
         };
@@ -8919,6 +8931,178 @@ mod tests {
                 .join("\n")
                 .contains("task ×")
         );
+    }
+
+    #[test]
+    fn attention_snapshot_keeps_attempts_plan_scope_folding_and_filter_counts_consistent() {
+        let now = oms_panel_core::timestamp();
+        let attempt = |id: &str, task: &str, plan: &str, state: &str, age: u64| {
+            json!({"attempt_id": id, "task_id": task, "provider": "codex",
+                "state": state, "tool": "peer-delegate", "title": "Same work",
+                "created_at": now - age, "updated_at": now - 10,
+                "refs": {"panel_room_participant": "codex-delegate", "panel_role": "worker",
+                    "panel_alias": "delegate", "plan_id": plan}})
+        };
+        let oldest = attempt("a-open-old", "open", "plan-current", "failed", 100);
+        let mut report = json!({"generated_at": now, "collection": {"ok": true},
+            "plan": {"plan_id": "plan-current"},
+            "finalized": {"settled": "failed", "accepted": "accepted"},
+            "attempts": {"active": [
+                attempt("a-settled", "settled", "plan-current", "failed", 120),
+                oldest.clone(),
+                attempt("a-open-new", "open", "plan-current", "failed", 40),
+                attempt("a-foreign", "accepted", "plan-foreign", "failed", 60),
+                attempt("a-unknown", "accepted", "", "failed", 50),
+                attempt("a-accepted", "accepted", "plan-current", "review", 30),
+                attempt("a-rework", "settled", "plan-current", "review", 20)
+            ], "recent": [oldest]}});
+        let nav = navigation::Navigation {
+            attention_only: true,
+            ..Default::default()
+        };
+        let snapshot = BoardSnapshot::build(&report, &BTreeMap::new());
+        let keys = snapshot
+            .attention
+            .items()
+            .iter()
+            .map(|item| item.row_id.clone())
+            .collect::<BTreeSet<_>>();
+        let filtered = visible(&report, &nav);
+        assert_eq!(keys.len(), 5, "{:?}", snapshot.attention.items());
+        assert_eq!(filtered.len(), keys.len());
+        assert_eq!(
+            filtered
+                .iter()
+                .map(attention::call_row_id)
+                .collect::<BTreeSet<_>>(),
+            keys
+        );
+        assert!(
+            !filtered
+                .iter()
+                .any(|call| matches!(text(call, "attempt"), "a-settled" | "a-accepted"))
+        );
+        assert!(filtered.iter().any(|call| call["attempt"] == "a-rework"));
+        let overview = visible(&report, &Default::default());
+        let old = overview
+            .iter()
+            .find(|call| call["attempt"] == "a-open-old")
+            .unwrap();
+        assert_eq!(old["board_repeats"], 2);
+        assert!(!overview.iter().any(|call| call["attempt"] == "a-open-new"));
+        assert!(overview.iter().any(|call| call["attempt"] == "a-settled"));
+        assert!(overview.iter().any(|call| call["attempt"] == "a-foreign"));
+        assert!(overview.iter().any(|call| call["attempt"] == "a-unknown"));
+        let board = frame(&report, &Default::default(), 160, 32, &BTreeMap::new()).join("\n");
+        assert!(
+            board.lines().next().unwrap().contains("5 attention"),
+            "{board}"
+        );
+        assert!(
+            board.contains("4 failed") && board.contains("1 decide"),
+            "{board}"
+        );
+        // The same exclusion pass supplies both the rows and the empty hint.
+        let search = navigation::Navigation {
+            filter: "absent".into(),
+            ..nav
+        };
+        let trace = visible_from(
+            &snapshot.calls,
+            &search,
+            None,
+            &BTreeSet::new(),
+            &snapshot.attention,
+        );
+        assert!(trace.rows.is_empty());
+        assert_eq!(
+            (
+                trace.total,
+                trace.history,
+                trace.inactive,
+                trace.attention,
+                trace.text
+            ),
+            (7, 0, 0, 2, 5)
+        );
+        assert_eq!(
+            trace.total,
+            trace.rows.len() + trace.history + trace.inactive + trace.attention + trace.text
+        );
+        // Settling current-plan failures leaves foreign-plan and rework attention intact.
+        report["finalized"]["open"] = json!("rejected");
+        let settled = visible(&report, &search);
+        assert!(settled.is_empty());
+        let new_snapshot = BoardSnapshot::build(&report, &BTreeMap::new());
+        assert_eq!(new_snapshot.attention.items().len(), 3);
+        assert!(
+            new_snapshot
+                .calls
+                .iter()
+                .filter(|call| call["refs"]["plan_id"] == "plan-foreign")
+                .all(|call| new_snapshot.attention.contains(call))
+        );
+    }
+
+    #[test]
+    fn attention_classifies_the_projected_activity_and_preserves_read_only_identity() {
+        let now = oms_panel_core::timestamp();
+        let report = json!({"generated_at": now, "collection": {"ok": true},
+        "attempts": {"recent": [{"attempt_id": "a-shadow", "tool": "consult", "provider": "claude",
+            "state": "failed", "created_at": now - 30, "updated_at": now - 10,
+            "refs": {"mcp_operation": "op-shadow", "panel_role": "advisor"}}]},
+        "board": {"activity": [
+            {"id": "operation:shadow", "source": "peer_operation", "operation": "op-shadow",
+                "attempt_id": "a-shadow", "provider": "claude", "tool": "consult", "state": "running",
+                "started_at": now - 30, "updated_at": now - 10},
+            {"id": "scratch:failed", "source": "scratch_lifecycle", "provider": "codex",
+                "tool": "peer-delegate", "state": "failed", "started_at": now - 20, "updated_at": now - 10},
+            {"id": "operation:failed", "source": "peer_operation", "provider": "codex",
+                "attempt_id": "a-peer-failed", "tool": "peer-review", "state": "failed",
+                "started_at": now - 25, "updated_at": now - 10}
+        ]}});
+        let snapshot = BoardSnapshot::build(&report, &BTreeMap::new());
+        assert_eq!(snapshot.calls.len(), 3);
+        assert_eq!(snapshot.attention.items().len(), 2);
+        let shadow = snapshot
+            .calls
+            .iter()
+            .find(|call| call["board_source_attempt"] == "a-shadow")
+            .unwrap();
+        assert_eq!(shadow["state"], "running");
+        assert!(!snapshot.attention.contains(shadow));
+        assert!(
+            snapshot
+                .calls
+                .iter()
+                .all(|call| call["attempt"] == "" && call["board_activity_only"] == true)
+        );
+        let shown = visible(
+            &report,
+            &navigation::Navigation {
+                attention_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(shown.len(), 2);
+        assert_eq!(
+            shown
+                .iter()
+                .map(attention::call_row_id)
+                .collect::<BTreeSet<_>>(),
+            snapshot
+                .attention
+                .items()
+                .iter()
+                .map(|item| item.row_id.clone())
+                .collect()
+        );
+        let board = frame(&report, &Default::default(), 120, 28, &BTreeMap::new()).join("\n");
+        assert!(
+            board.lines().next().unwrap().contains("2 attention"),
+            "{board}"
+        );
+        assert!(board.contains("2 failed"), "{board}");
     }
 
     #[test]
@@ -10391,10 +10575,16 @@ mod tests {
                 .map(|item| item.row_id.1)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(stale_ids(&lifecycle), ["direct"]);
+        assert_eq!(
+            stale_ids(&lifecycle),
+            [attention::call_row_id(&json!({"attempt":"direct-attempt"})).1]
+        );
         let stale = attention::items(&lifecycle, &read);
         assert_eq!(stale[0].what, "no recent lifecycle events: Direct changes");
-        let marked = BTreeMap::from([(attention::row_key(&stale[0].row_id), "stale".into())]);
+        let marked = BTreeMap::from([(
+            attention::read_key(&lifecycle, &stale[0]).unwrap(),
+            "stale".into(),
+        )]);
         assert!(!attention::items(&lifecycle, &marked)[0].unread);
         let attention_nav = navigation::Navigation {
             attention_only: true,
@@ -14906,10 +15096,7 @@ mod tests {
         );
 
         let mixed_attention = crate::attention::items(&mixed_report, &read);
-        let attention_ids: BTreeSet<&str> = mixed_attention
-            .iter()
-            .map(|item| item.row_id.1.as_str())
-            .collect();
+        let mixed_snapshot = BoardSnapshot::build(&mixed_report, &read);
         assert_eq!(mixed_attention.len(), 12, "{mixed_attention:?}");
         for forbidden in [
             "left-wait-0",
@@ -14929,8 +15116,12 @@ mod tests {
             "undated-disp-unk-0",
         ] {
             assert!(
-                !attention_ids.contains(forbidden),
-                "{forbidden} leaked into attention::items: {attention_ids:?}"
+                mixed_snapshot
+                    .calls
+                    .iter()
+                    .filter(|call| call["participant"] == forbidden)
+                    .all(|call| !mixed_snapshot.attention.contains(call)),
+                "{forbidden} leaked into attention::items: {mixed_attention:?}"
             );
         }
         let mixed_overview = frame(&mixed_report, &overview_nav, 140, 30, &read).join("\n");
@@ -15561,7 +15752,8 @@ mod tests {
                     "refs": {
                         "panel_room_id": "room-demo",
                         "panel_room_participant": "call-fin",
-                        "panel_access": "write"
+                        "panel_access": "write",
+                        "plan_id": "plan-final"
                     }
                 }
             },
@@ -15573,6 +15765,7 @@ mod tests {
                 .unwrap()
                 .to_rfc3339()
             },
+            "plan": {"plan_id": "plan-final"},
             "finalized": {"task-final": "accepted"}
         });
 
@@ -16188,6 +16381,8 @@ mod tests {
                     },
                     {
                         "participant": "w-fail",
+                        "initial_seq": 1,
+                        "seq": 1,
                         "role": "builder",
                         "provider": "claude",
                         "model": "sonnet",
@@ -16253,9 +16448,12 @@ mod tests {
         assert_eq!(items.len(), 5, "{items:?}");
         let read_item = items
             .iter()
-            .find(|item| item.row_id == ("call".into(), "w-fail".into()))
+            .find(|item| item.cls == "failed")
             .expect("failed call in attention");
-        let read = BTreeMap::from([(attention::row_key(&read_item.row_id), read_item.cls.clone())]);
+        let read = BTreeMap::from([(
+            attention::read_key(&report, read_item).unwrap(),
+            read_item.cls.clone(),
+        )]);
 
         for columns in [40, 80, 120] {
             let plain = frame_styled(
@@ -16898,13 +17096,13 @@ mod tests {
         assert!(
             agree_attention
                 .iter()
-                .any(|item| item.cls == "decide" && item.row_id.1 == "w-decide"),
+                .any(|item| item.cls == "decide" && item.task.as_deref() == Some("t-decide")),
             "decide worker missing from attention: {agree_attention:?}"
         );
         assert!(
             agree_attention
                 .iter()
-                .any(|item| item.cls == "failed" && item.row_id.1 == "w-failed"),
+                .any(|item| item.cls == "failed" && item.task.as_deref() == Some("t-failed")),
             "failed worker missing from attention: {agree_attention:?}"
         );
         assert!(
