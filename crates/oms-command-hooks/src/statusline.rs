@@ -483,8 +483,12 @@ fn live(repo: &Path) -> Live {
     }
     // Mirrors the ledger fold: a fail adds to its fingerprint, `resolved` clears
     // it, and an expired hook failure counts for nothing. The ledger is only
-    // compacted on request, so its newest rows are read once it outgrows the cap.
-    if let Ok((raw, read)) = read_tail(&state.join("failures.jsonl"), budget.min(1 << 20)) {
+    // compacted on request, so its newest rows are read once it outgrows the cap
+    // (one byte of the budget stays for the read's row-boundary look-behind).
+    if let Ok((raw, read)) = read_tail(
+        &state.join("failures.jsonl"),
+        budget.saturating_sub(1).min(1 << 20),
+    ) {
         budget = budget.saturating_sub(read);
         let ttl = cap("OMS_HOOK_FAIL_TTL", 86400, 0, 365 * 86400) as f64;
         let mut open = std::collections::BTreeMap::<String, (usize, bool)>::new();
