@@ -587,11 +587,10 @@ fn run_observed(
                 ));
             }
         }
-        let classification = oms_failure::classify(
-            &format!("{cmd} {summary}"),
-            i64::try_from(exit).ok(),
-            opts.get("failure-code"),
-        );
+        // Rules match failure output; a command's own words (`timeout 60 …`,
+        // `grep cas`) say nothing about why it failed.
+        let classification =
+            oms_failure::classify(&summary, i64::try_from(exit).ok(), opts.get("failure-code"));
         let state_fp = oms_command_task::state_fingerprint(&repo, ctx.interrupted)
             .map_err(|e| error(e.code, e))?;
         let mut row = object([
