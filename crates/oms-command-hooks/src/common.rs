@@ -512,16 +512,20 @@ pub fn read_tail(path: &Path, max: usize) -> Result<(Vec<u8>, usize), String> {
         return Err("file is unsafe".into());
     }
     // One byte before a cut window shows whether it already starts a row.
-    let start = (info.st_size as u64).saturating_sub(max as u64 + 1);
+    let cut = info.st_size as u64 > max as u64;
     let mut file = fs::File::from(fd);
-    file.seek(SeekFrom::Start(start))
-        .map_err(|_| "cannot read file")?;
+    file.seek(SeekFrom::Start(if cut {
+        info.st_size as u64 - max as u64 - 1
+    } else {
+        0
+    }))
+    .map_err(|_| "cannot read file")?;
     let mut raw = Vec::new();
-    file.take(max as u64 + u64::from(start > 0))
+    file.take(max as u64 + u64::from(cut))
         .read_to_end(&mut raw)
         .map_err(|_| "cannot read file")?;
     let read = raw.len();
-    if start > 0 {
+    if cut {
         let first = raw
             .iter()
             .position(|b| *b == b'\n')
