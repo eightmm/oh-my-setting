@@ -67,9 +67,6 @@ impl Default for TieBand {
 pub struct Council {
     pub extra: Vec<Candidate>,
 }
-fn enabled() -> bool {
-    true
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -79,8 +76,6 @@ pub struct Policy {
     pub roles: BTreeMap<String, RoleTier>,
     #[serde(default)]
     pub tie_band: TieBand,
-    #[serde(default = "enabled")]
-    pub auto_review: bool,
     #[serde(default)]
     pub council: Council,
 }

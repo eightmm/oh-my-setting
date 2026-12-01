@@ -252,7 +252,6 @@ fn shape(event: &J) -> Result<()> {
             "event_id",
             "task_id",
             "call_id",
-            "attempt_id",
             "role",
             "access",
             "verify_status",
@@ -345,6 +344,9 @@ fn shape(event: &J) -> Result<()> {
                     Some("main" | "worker" | "advisor" | "reviewer" | "researcher")
                 )
                 && matches!(str_of(event, "access"), Some("read" | "write"))
+                && get(event, "attempt_id").is_none_or(|v| {
+                    *v == J::Null || str_of(event, "attempt_id").is_some_and(valid_room)
+                })
                 && int("exit")
                 && boolean("needs_review")
                 && matches!(

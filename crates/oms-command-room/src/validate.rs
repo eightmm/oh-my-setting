@@ -12,9 +12,6 @@ fn id(e: &Value, k: &str, label: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn same_review(a: &Value, b: &Value) -> bool {
-    a["call_id"] == b["call_id"] && a["patch_sha256"] == b["patch_sha256"]
-}
 impl Room<'_> {
     pub(crate) fn checked_leave_parent<'s>(
         &'s self,
@@ -211,10 +208,7 @@ impl Room<'_> {
         if state.flag("closed") && !matches!(kind, "received" | "leave") {
             return Err(Error::new("room is closed"));
         }
-        let structured = if matches!(
-            kind,
-            "call-result" | "review-dispatch" | "review-dispatch-failed"
-        ) {
+        let structured = if kind == "call-result" {
             self.structured_rows(room_id, rows)?
                 .into_iter()
                 .map(|r| r["room_event"].clone())
@@ -226,9 +220,6 @@ impl Room<'_> {
             .iter()
             .find(|old| old.text("kind") == kind && old["event_id"] == e["event_id"])
         {
-            if kind == "review-dispatch" {
-                return Err(Error::new("review patch digest already claimed"));
-            }
             if old == e {
                 return Ok(false);
             }
@@ -590,9 +581,11 @@ impl Room<'_> {
                     ("event_id", "event"),
                     ("task_id", "task"),
                     ("call_id", "call"),
-                    ("attempt_id", "attempt"),
                 ] {
                     id(e, k, label)?;
+                }
+                if !e["attempt_id"].is_null() {
+                    id(e, "attempt_id", "attempt")?;
                 }
                 self.result_participant(&state, e.text("call_id"))?;
                 for k in ["artifact", "patch"] {
@@ -607,48 +600,6 @@ impl Room<'_> {
                     && strings(v)?.iter().any(|p| !safe_room_path(p))
                 {
                     return Err(Error::new("call result files must be repository-relative"));
-                }
-            }
-            "review-dispatch" | "review-dispatch-failed" => {
-                for (k, label) in [
-                    ("event_id", "event"),
-                    ("task_id", "task"),
-                    ("call_id", "call"),
-                    ("review_call_id", "call"),
-                ] {
-                    id(e, k, label)?;
-                }
-                self.result_participant(&state, e.text("call_id"))?;
-                if !controller_review_ids(e) {
-                    return Err(Error::new(
-                        "automatic review ids do not match the reviewed call",
-                    ));
-                }
-                let claims = structured
-                    .iter()
-                    .filter(|p| p.text("kind") == "review-dispatch" && same_review(p, e))
-                    .collect::<Vec<_>>();
-                let failures: BTreeSet<_> = structured
-                    .iter()
-                    .filter(|p| p.text("kind") == "review-dispatch-failed" && same_review(p, e))
-                    .map(|p| p.number("attempt"))
-                    .collect();
-                if kind == "review-dispatch" {
-                    let expected = claims.len() as u64 + 1;
-                    if e.number("attempt") != expected
-                        || expected > 2
-                        || claims
-                            .last()
-                            .is_some_and(|p| !failures.contains(&p.number("attempt")))
-                    {
-                        return Err(Error::new("review patch digest already claimed"));
-                    }
-                } else if !claims.iter().any(|p| p["attempt"] == e["attempt"])
-                    || failures.contains(&e.number("attempt"))
-                {
-                    return Err(Error::new(
-                        "automatic review failure does not match an active claim",
-                    ));
                 }
             }
             "message" => {

@@ -790,6 +790,85 @@ fn room_label(label: &str) -> bool {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn publish_call_result(
+    repo: &Path,
+    execution_repo: &Path,
+    room: &str,
+    member: &str,
+    task: &str,
+    role: &str,
+    access: &str,
+    exit: i32,
+    service: &dyn Services,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let store = Store::open(repo)?;
+    let event_path = format!(".oms/artifacts/panel-dispatch/{member}-room-result.json");
+    let tx = store.transaction("panel-room-result", std::time::Duration::from_secs(10))?;
+    if let Some(event) = tx.json(Path::new(&event_path), 65536, true)? {
+        drop(tx);
+        return service.room_call_result(repo, room, &event, stop);
+    }
+    let attempts = query(
+        service,
+        NativeCommand::Events,
+        execution_repo,
+        &["list", "--json"],
+        stop,
+    )
+    .ok();
+    let mut matches = attempts.as_ref().into_iter().flat_map(array).filter(|row| {
+        row["refs"]["panel_room_participant"] == member
+            && row["refs"]["panel_room_id"] == room
+            && row["task_id"] == task
+    });
+    let attempt_id = matches
+        .next()
+        .map(|v| text(v, "attempt_id"))
+        .filter(|id| crate::identifier(id).is_ok());
+    let attempt_id = if matches.next().is_none() {
+        attempt_id
+    } else {
+        None
+    };
+    let index = crate::results::index_rows(execution_repo).unwrap_or_default();
+    let row = attempt_id.as_ref().and_then(|id| {
+        index
+            .iter()
+            .rev()
+            .find(|row| row["kind"] == "delegate" && row["attempt_id"] == *id)
+    });
+    let status = row
+        .and_then(|v| v["verification"].as_str())
+        .filter(|v| ["passed", "failed", "not_run"].contains(v))
+        .unwrap_or("not_run");
+    let mut event = serde_json::json!({"kind":"call-result", "event_id":format!("result-{}", crate::digest(member.as_bytes())), "task_id":task, "call_id":member, "role":role, "access":access, "exit":exit, "verify_status":status, "verify_exit":row.and_then(|v| v["verify_exit"].as_i64()), "needs_review":access == "write"});
+    if let Some(id) = attempt_id {
+        event["attempt_id"] = id.into();
+    }
+    tx.write_json(Path::new(&event_path), &event, true, 65536)?;
+    drop(tx);
+    service.room_call_result(repo, room, &event, stop)
+}
+
+fn clear_room_result_pending(store: &Store, member: &str, stop: &AtomicBool) -> Result<()> {
+    let tx = store.dispatch_transaction(stop)?;
+    let snapshot = tx
+        .snapshot()
+        .map_err(reservation_error)?
+        .ok_or_else(|| Error::new("dispatch reservation disappeared"))?;
+    let mut registry = crate::decode(&snapshot, MAX_REGISTRY)?;
+    let entry = registry["calls"]
+        .get_mut(member)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| Error::new("dispatch reservation disappeared"))?;
+    entry.remove("room_result_pending");
+    tx.replace(Some(&snapshot), &crate::value::encoded(&registry)?)
+        .map_err(reservation_error)?;
+    Ok(())
+}
+
 pub fn dispatch(
     repo: &Path,
     request: &DispatchRequest,
@@ -957,6 +1036,99 @@ pub fn dispatch(
                             == Some("same-family judge (owner-pinned)"),
                     "from-task requires independent model-family judgment",
                 )?;
+            }
+        }
+    }
+    // Retry pending receipts before checking scopes.
+    // The dispatch lock is released before reading lifecycle state or calling Room.
+    if !request.dry_run {
+        if let (Some(room), Some(main), Some(main_attempt)) =
+            (&request.room, &request.main, &request.main_attempt)
+        {
+            require(
+                crate::state::active_mains(array(&attempts), room, &request.route.owner)
+                    .iter()
+                    .any(|v| {
+                        v["attempt_id"] == *main_attempt
+                            && (v["refs"]["panel_room_participant"] == *main
+                                || (v["refs"].get("panel_room_participant").is_none()
+                                    && crate::state::main_participant(v) == *main))
+                    }),
+                "room caller is not the selected owner main",
+            )?;
+        }
+        let snapshot = {
+            let tx = store.dispatch_transaction(stop)?;
+            tx.snapshot().map_err(reservation_error)?
+        };
+        if let Some(snapshot) = snapshot {
+            let registry = crate::decode(&snapshot, MAX_REGISTRY)?;
+            if let Some(calls) = registry["calls"].as_object() {
+                for (member, entry) in calls {
+                    if entry["room_result_pending"] != true {
+                        continue;
+                    }
+                    let Some(exit) = entry["exit"].as_i64().and_then(|v| i32::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    let Some(room) = entry["room"].as_str() else {
+                        continue;
+                    };
+                    let execution_repo = entry["execution_repo"]
+                        .as_str()
+                        .map(Path::new)
+                        .unwrap_or(repo);
+                    let published = publish_call_result(
+                        repo,
+                        execution_repo,
+                        room,
+                        member,
+                        &text(entry, "task_id"),
+                        &text(&entry["route"], "kind"),
+                        &text(&entry["route"], "access"),
+                        exit,
+                        service,
+                        stop,
+                    );
+                    let permanent = if published.is_ok() {
+                        true
+                    } else {
+                        let state = query(
+                            service,
+                            NativeCommand::Room,
+                            repo,
+                            &["show", "--id", room, "--json"],
+                            stop,
+                        );
+                        match state {
+                            Ok(state) if state["participants"].is_array() => {
+                                state["closed"] == true
+                                    || !array(&state["participants"])
+                                        .iter()
+                                        .any(|p| p["participant"] == *member && p["joined"] == true)
+                            }
+                            _ => query(
+                                service,
+                                NativeCommand::Room,
+                                repo,
+                                &["list", "--json"],
+                                stop,
+                            )
+                            .ok()
+                            .is_some_and(|v| {
+                                v["incomplete"] == false
+                                    && v["rooms"].is_array()
+                                    && !array(&v["rooms"]).iter().any(|r| r["id"] == room)
+                            }),
+                        }
+                    };
+                    let clear_failed =
+                        permanent && clear_room_result_pending(&store, member, stop).is_err();
+                    if published.is_err() || clear_failed {
+                        eprintln!("warning: could not publish or clear pending Room call result");
+                    }
+                }
             }
         }
     }
@@ -1250,16 +1422,42 @@ pub fn dispatch(
         };
         registry["calls"][&member]["state"] = state.into();
         registry["calls"][&member]["exit"] = output.code.into();
+        if state == "awaiting" && request.room.is_some() {
+            registry["calls"][&member]["room_result_pending"] = true.into();
+        }
         tx.replace(Some(&snapshot), &crate::value::encoded(&registry)?)
             .map_err(reservation_error)?;
         let receipt = serde_json::json!({"schema":1,"member":member,"task_id":request.task_id,"exit":output.code,"cleanup_complete":output.cleanup_complete,"output_complete":output.output_complete,"state":state,"route_snapshot":request.route.snapshot,"route_snapshot_sha256":route_snapshot_sha256});
         tx.artifact(&member, "process", &crate::value::encoded(&receipt)?)
             .map_err(reservation_error)?;
+        drop(tx);
         if state == "awaiting"
             && output.code == 0
             && let Some((launch, proof)) = protected.as_ref().zip(proof.as_ref())
         {
             let _ = publish_stop_proof(&store, launch, proof, &reservation, service, stop);
+        }
+        if state == "awaiting"
+            && let Some(room) = &request.room
+        {
+            if publish_call_result(
+                repo,
+                execution.repo(),
+                room,
+                &member,
+                &request.task_id,
+                &request.route.kind,
+                &request.route.access,
+                output.code,
+                service,
+                &settlement_stop,
+            )
+            .is_err()
+            {
+                eprintln!("warning: could not publish Room call result; retry is pending");
+            } else if clear_room_result_pending(&store, &member, &settlement_stop).is_err() {
+                eprintln!("warning: could not clear pending Room call result");
+            }
         }
         Ok(receipt)
     };
@@ -1680,6 +1878,19 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
 
+    #[test]
+    fn call_result_releases_overlapping_scope() {
+        let mut room = json!({"participants":[
+            {"participant":"main-a", "joined":true},
+            {"participant":"main-b", "joined":true},
+            {"participant":"call-a", "joined":true, "parent":"main-a", "owns":["src"]}
+        ], "call_results":{}});
+        let scopes = vec!["src/file.rs".to_owned()];
+        assert_eq!(scope_overlaps(&room, "main-b", &scopes).unwrap().len(), 1);
+        room["call_results"]["call-a"] = json!({"kind":"call-result"});
+        assert!(scope_overlaps(&room, "main-b", &scopes).unwrap().is_empty());
+    }
+
     fn sample_request(main_attempt: &str) -> DispatchRequest {
         DispatchRequest {
             route: Route {
@@ -1838,6 +2049,9 @@ mod tests {
             calls: Cell<usize>,
             published: RefCell<Vec<u8>>,
             join: RefCell<Vec<OsString>>,
+            results: RefCell<Vec<Value>>,
+            failed_once: Cell<bool>,
+            result_rooms: RefCell<Vec<String>>,
         }
         impl PeerExecutor for Host {
             fn execute(&self, _: &ExecutionRequest, _: &AtomicBool) -> Result<CommandOutput> {
@@ -1853,11 +2067,22 @@ mod tests {
                 _: &AtomicBool,
             ) -> Result<CommandOutput> {
                 let stdout = match command {
+                    NativeCommand::Events if self.mode == "label_no_attempt" && self.calls.get() > 0 => b"[]".to_vec(),
+                    NativeCommand::Events if self.mode.starts_with("label") && self.calls.get() > 0 => {
+                        let join = self.join.borrow();
+                        let member = join.windows(2).find(|v| v[0] == "--participant").unwrap()[1].to_str().unwrap();
+                        serde_json::to_vec(&json!([{"tool":"panel-main", "provider":"antigravity", "terminal":false, "attempt_id":"att_main_1", "refs":{"panel_room_id":"room-1", "panel_room_participant":"main-a"}}, {"attempt_id":"att_worker", "task_id":"t1", "refs":{"panel_room_id":"room-1", "panel_room_participant":member}}])).unwrap()
+                    },
                     NativeCommand::Events if self.mode.starts_with("label") => serde_json::to_vec(&json!([{
                         "tool":"panel-main", "provider":"antigravity", "terminal":false,
                         "attempt_id":"att_main_1", "refs":{"panel_room_id":"room-1", "panel_room_participant":"main-a"}
                     }])).unwrap(),
                     NativeCommand::Events => b"[]".to_vec(),
+                    NativeCommand::Room if args[0] == "show" && self.mode == "label_retry_fail" && self.calls.get() > 0 => {
+                        let join = self.join.borrow();
+                        let member = join.windows(2).find(|v| v[0] == "--participant").unwrap()[1].to_str().unwrap();
+                        serde_json::to_vec(&json!({"participants":[{"participant":member,"joined":true}]})).unwrap()
+                    },
                     NativeCommand::Room if args[0] == "show" => b"{\"participants\":[]}".to_vec(),
                     NativeCommand::Room if args[0] == "join" => {
                         *self.join.borrow_mut() = args.to_vec();
@@ -1871,6 +2096,27 @@ mod tests {
                     output_complete: true,
                     ..Default::default()
                 })
+            }
+            fn room_call_result(
+                &self,
+                _: &Path,
+                room: &str,
+                event: &Value,
+                _: &AtomicBool,
+            ) -> Result<()> {
+                if matches!(self.mode, "label_departed" | "label_retry_fail")
+                    || (self.mode == "label_fail" && !self.failed_once.replace(true))
+                {
+                    return Err(Error::new("simulated Room publication failure"));
+                }
+                self.result_rooms.borrow_mut().push(room.to_owned());
+                let mut results = self.results.borrow_mut();
+                if let Some(old) = results.iter().find(|v| v["event_id"] == event["event_id"]) {
+                    assert_eq!(old, event);
+                } else {
+                    results.push(event.clone());
+                }
+                Ok(())
             }
             fn command_context(
                 &self,
@@ -1887,9 +2133,10 @@ mod tests {
                 let member = registry["calls"]
                     .as_object()
                     .unwrap()
-                    .keys()
-                    .next()
+                    .iter()
+                    .find(|(_, v)| v["state"] == "running" || v["state"] == "reserved")
                     .unwrap()
+                    .0
                     .clone();
                 if matches!(self.mode, "metadata" | "label") {
                     let environment = |name: &str| {
@@ -1961,11 +2208,16 @@ mod tests {
                     }
                     "cancel" => interrupted.store(true, std::sync::atomic::Ordering::Release),
                     "error" | "policy" | "label" | "label_none" | "label_long"
-                    | "label_unicode" | "label_unplain" | "label_dash" | "label_option" => {}
+                    | "label_unicode" | "label_unplain" | "label_dash" | "label_option"
+                    | "label_unknown" | "label_fail" | "label_no_attempt" | "label_departed"
+                    | "label_retry_fail" | "label_bad_verify" => {}
                     _ => unreachable!(),
                 }
                 tx.write_json(path, &registry, false, 4 * 1024 * 1024)?;
                 *self.published.borrow_mut() = store.read(path, 4 * 1024 * 1024, false)?;
+                if self.mode == "label_bad_verify" {
+                    std::fs::write(request.cwd.join(".oms/artifacts/index.jsonl"), b"{\"kind\":\"delegate\",\"attempt_id\":\"att_worker\",\"verification\":\"passed\",\"verify_exit\":\"invalid\"}\n").unwrap();
+                }
                 if self.mode == "error" {
                     return Err(Error {
                         code: 125,
@@ -1974,7 +2226,7 @@ mod tests {
                 }
                 Ok(CommandOutput {
                     code: if self.mode == "cancel" { 130 } else { 0 },
-                    cleanup_complete: true,
+                    cleanup_complete: self.mode != "label_unknown",
                     output_complete: true,
                     ..Default::default()
                 })
@@ -1998,6 +2250,12 @@ mod tests {
             "label_unplain",
             "label_dash",
             "label_option",
+            "label_unknown",
+            "label_fail",
+            "label_no_attempt",
+            "label_departed",
+            "label_retry_fail",
+            "label_bad_verify",
         ] {
             let root = std::env::temp_dir().join(format!(
                 "oms-dispatch-settlement-{}",
@@ -2053,12 +2311,63 @@ mod tests {
                 calls: Cell::new(0),
                 published: RefCell::new(vec![]),
                 join: RefCell::new(vec![]),
+                results: RefCell::new(vec![]),
+                failed_once: Cell::new(false),
+                result_rooms: RefCell::new(vec![]),
             };
             let result = dispatch(&root.0, &request, &host, &AtomicBool::new(false));
             assert_eq!(host.calls.get(), 1, "{mode}: {result:?}");
             let path = root
                 .0
                 .join(".oms/artifacts/panel-dispatch/reservations.json");
+            if matches!(mode, "label_fail" | "label_departed" | "label_retry_fail") {
+                assert_eq!(result.unwrap()["state"], "awaiting");
+                let mut registry: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                let (member, entry) = registry["calls"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .next()
+                    .unwrap();
+                let member = member.clone();
+                assert_eq!(entry["room_result_pending"], true);
+                if mode == "label_fail" {
+                    wip_counts(&request, &[], registry["calls"].as_object_mut().unwrap());
+                    assert_eq!(registry["calls"][&member]["state"], "settled");
+                    registry["calls"][&member]["main_attempt"] = "att_previous".into();
+                    registry["calls"][&member]["main"] = "main-previous".into();
+                    registry["calls"][&member]["room"] = "room-previous".into();
+                    std::fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+                }
+                std::fs::remove_file(root.0.join(format!(
+                    ".oms/artifacts/panel-dispatch/{member}-process.json"
+                )))
+                .unwrap();
+                let second = dispatch(&root.0, &request, &host, &AtomicBool::new(false)).unwrap();
+                assert_eq!(second["state"], "awaiting");
+                let registry: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                if mode == "label_retry_fail" {
+                    assert_eq!(registry["calls"][&member]["room_result_pending"], true);
+                } else {
+                    assert!(
+                        registry["calls"][&member]
+                            .get("room_result_pending")
+                            .is_none()
+                    );
+                }
+                if mode == "label_fail" {
+                    assert!(host.results.borrow().iter().any(|v| v["call_id"] == member));
+                    assert!(
+                        host.result_rooms
+                            .borrow()
+                            .iter()
+                            .any(|r| r == "room-previous")
+                    );
+                }
+                continue;
+            }
             if mode.starts_with("label") {
                 let join = host.join.borrow();
                 let value = |flag: &str| {
@@ -2070,7 +2379,39 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .to_owned();
-                assert_eq!(value("--participant"), Some(member));
+                assert_eq!(value("--participant"), Some(member.clone()));
+                if mode == "label_unknown" {
+                    assert!(host.results.borrow().is_empty());
+                    assert_eq!(result.unwrap()["state"], "unknown");
+                    continue;
+                }
+                let results = host.results.borrow();
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0]["call_id"], member);
+                if mode == "label_bad_verify" {
+                    assert_eq!(results[0]["verify_status"], "passed");
+                    assert!(results[0]["verify_exit"].is_null());
+                } else {
+                    assert_eq!(results[0]["verify_status"], "not_run");
+                }
+                if mode == "label_no_attempt" {
+                    assert!(results[0].get("attempt_id").is_none());
+                }
+                drop(results);
+                publish_call_result(
+                    &root.0,
+                    &root.0,
+                    "room-1",
+                    &member,
+                    "t1",
+                    "worker",
+                    "read",
+                    0,
+                    &host,
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+                assert_eq!(host.results.borrow().len(), 1);
                 assert_eq!(value("--task-id"), Some("t1".into()));
                 assert_eq!(value("--parent"), Some("main-a".into()));
                 assert_eq!(
@@ -2142,6 +2483,9 @@ mod tests {
                 calls: Cell::new(0),
                 published: RefCell::new(vec![]),
                 join: RefCell::new(vec![]),
+                results: RefCell::new(vec![]),
+                failed_once: Cell::new(false),
+                result_rooms: RefCell::new(vec![]),
             };
             assert!(dispatch(Path::new("."), &request, &host, &AtomicBool::new(false)).is_err());
             assert_eq!(host.calls.get(), 0);

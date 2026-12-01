@@ -162,7 +162,6 @@ pub fn required(kind: &str) -> Option<&'static [&'static str]> {
             "event_id",
             "task_id",
             "call_id",
-            "attempt_id",
             "role",
             "access",
             "verify_status",
@@ -344,7 +343,8 @@ pub fn event_shape(event: &Value) -> Result<()> {
         return Err(Error::new("invalid room delivery target"));
     }
     if kind == "call-result" {
-        if !ROLES.contains(&event.text("role"))
+        if !event["attempt_id"].is_null() && !event["attempt_id"].is_string()
+            || !ROLES.contains(&event.text("role"))
             || !matches!(event.text("access"), "read" | "write")
             || event["exit"].as_i64().is_none()
             || event["needs_review"].as_bool().is_none()
