@@ -8,12 +8,17 @@ description: >
 
 # Agent Harness
 
-OMS is an agent-side control plane.
-Overall Main owns scope, admission, verification, commit, push, release, and
-synthesis across providers. An explicitly authorized Provider Lead can coordinate
-native subagents within that scope and the host's permissions. Leaf Workers
-return evidence and patches without recursively delegating. While a team runs,
-Main manages and edits nothing: see
+OMS is an agent-side control plane. Treat Main as the sole authority held by one
+Provider Lead: scope, admission, verification, commit, push, release and synthesis.
+New native panel sessions use that Main Lead for its own provider; retained
+sessions and gateway-backed Pi keep their existing topology. Route the Main
+Lead's work directly to OMS-managed Plan or role workers. Spawn native children
+from Main only when the host proves leaf isolation that removes Main owner,
+Room participant, approval, lease and publication authority and enforces OMS
+child markers and assigned scope; otherwise use managed workers. Use other
+Leads within their assigned scope and host permissions. Keep review
+independent of the writer. Leaf Workers return evidence and patches without
+recursively delegating. While a team runs, Main manages and edits nothing: see
 [coordination-layers.md](references/coordination-layers.md).
 Operate OMS internally. Users give goals, constraints, and authority.
 Never ask users to copy commands, digests, `.oms` paths, or recovery procedures.

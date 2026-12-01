@@ -547,6 +547,101 @@ impl Room<'_> {
         )
     }
 
+    fn main_lead_receipt(
+        &self,
+        room: &Value,
+        consumer: &str,
+        provider: &str,
+        operations: &dyn crate::OperationsRead,
+    ) -> Result<Option<Value>> {
+        let owner = member(room, room.text("owner"))?;
+        if owner.text("provider") != provider {
+            return Ok(None);
+        }
+        let mains = operations
+            .attempts()
+            .iter()
+            .filter(|a| {
+                a.tool == "panel-main"
+                    && !a.terminal
+                    && (a.refs.text("panel_room_id") == room.text("id")
+                        || a.refs.text("panel_room") == room.text("id"))
+            })
+            .collect::<Vec<_>>();
+        if !mains.iter().any(|a| {
+            a.refs.get("panel_coordination").is_some()
+                || a.refs.get("panel_main_lead_provider").is_some()
+        }) {
+            return Ok(None);
+        }
+        let [main] = mains.as_slice() else {
+            return Err(Error::new("Main Lead lifecycle is not unique"));
+        };
+        let harness = main.refs.text("panel_harness");
+        let participant = main
+            .refs
+            .get("panel_room_participant")
+            .map_or(main.attempt_id.as_str(), |value| {
+                value.as_str().unwrap_or("")
+            });
+        let tagged_room = crate::AttemptRoom::from_tags(
+            main.refs
+                .get("panel_room_id")
+                .map(|v| v.as_str().unwrap_or("")),
+            main.refs
+                .get("panel_room")
+                .map(|v| v.as_str().unwrap_or("")),
+        );
+        if tagged_room != crate::AttemptRoom::Named(room.text("id"))
+            || main.refs.text("panel_role") != "main"
+            || main.refs.text("panel_owner") != provider
+            || main.provider != provider
+            || participant != room.text("owner")
+            || !crate::main_owner_matches(harness, provider)
+            || main
+                .refs
+                .get("panel_session_digest")
+                .is_some_and(|digest| digest.as_str() != Some(consumer))
+            || !matches!(
+                main.state.as_str(),
+                "working"
+                    | "running"
+                    | "waiting_input"
+                    | "waiting_approval"
+                    | "verifying"
+                    | "review"
+                    | "blocked"
+            )
+        {
+            return Err(Error::new("Main Lead lifecycle is inconsistent"));
+        }
+        identifier(&main.attempt_id, "attempt")?;
+        if main.refs.text("panel_coordination") == "dedicated"
+            && main.refs.get("panel_main_lead_provider").is_none()
+            && harness == "pi"
+        {
+            return Ok(None);
+        }
+        if main.refs.text("panel_coordination") != "lead-main"
+            || main.refs.text("panel_main_lead_provider") != provider
+            || !matches!(harness, "codex" | "claude" | "agy" | "antigravity")
+        {
+            return Err(Error::new("Main Lead lifecycle is inconsistent"));
+        }
+        operations.check()?;
+        Ok(Some(obj([
+            ("status", "main".into()),
+            ("request", Value::Null),
+            ("room", room["id"].clone()),
+            ("participant", room["owner"].clone()),
+            ("attempt", main.attempt_id.as_str().into()),
+            ("provider", provider.into()),
+            ("harness", harness.into()),
+            ("coordination", "lead-main".into()),
+            ("role", "main".into()),
+        ])))
+    }
+
     pub(crate) fn desktop_lead(
         &self,
         id: &str,
@@ -558,7 +653,6 @@ impl Room<'_> {
         self.check_desktop_consumer(id, consumer)?;
         let operations = self.operations()?;
         let room = self.assignment_owner_with(id, consumer, operations.as_ref())?;
-        drop(operations);
         let provider = self.services.canonical_provider(provider)?;
         let (title, _) =
             lead_titles(&provider).ok_or_else(|| Error::new("unsupported Lead provider"))?;
@@ -572,7 +666,31 @@ impl Room<'_> {
         if retained.text("status") != "not_found" && retained.text("purpose") != "provider-lead" {
             return Err(Error::new("provider Lead slot has conflicting evidence"));
         }
+        // A pre-upgrade child keeps its exact receipt and history. An empty slot
+        // belongs to the marked Main itself, never to a new read-only peer.
+        if retained.text("status") == "not_found"
+            && let Some(main) =
+                self.main_lead_receipt(&room, consumer, &provider, operations.as_ref())?
+        {
+            if pinned.is_some() {
+                return Err(Error::new(
+                    "Main Lead has no child request; reopen its Main conversation",
+                ));
+            }
+            return Ok(main);
+        }
+        // A pre-upgrade child of the provider that now holds Main stays read-only;
+        // unresolved Main custody refuses the child instead of unlocking it.
+        let held = retained.text("status") != "not_found"
+            && self
+                .main_lead_receipt(&room, consumer, &provider, operations.as_ref())?
+                .is_some();
+        drop(operations);
         if !open {
+            let mut retained = retained;
+            if held {
+                retained.set("mainLead", true);
+            }
             return Ok(retained);
         }
         // Replay the exact recorded join, including its original display name.

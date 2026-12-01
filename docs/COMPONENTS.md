@@ -485,7 +485,7 @@ Doctor also projects the saved tool capability selection. It reports missing,
 invalid and unreadable receipts explicitly and includes only bounded selection
 fields, never the receipt path or extra contents. This selection is separate
 from the installation component profile and repository runtime configuration.
-On Linux, the `mcp servers` section inspects the current user's running `oms mcp-server` processes in `/proc` read-only and warns when any still serves an older native build than the installed revision (other platforms report an `info` row). After a successful `oms install` or `oms update`, the same scan sends one signal to each idle stale server. A server that catches SIGUSR1 receives it and re-executes the installed build on the same pid and stdio between requests. It keeps the negotiated protocol and sends `tools` and `resources` `list_changed` notifications, so every host keeps its connection. An older server receives TERM only when its host is Claude Code or the `agy` CLI, both of which redial on the next call. Codex 0.172 does not redial, and Antigravity's `language_server` was not probed (#505). Busy servers and older servers on those hosts stay running, and `oms doctor` keeps listing them.
+On Linux, the `mcp servers` section inspects the current user's running `oms mcp-server` processes in `/proc` read-only and warns when any still serves an older native build than the installed revision (other platforms report an `info` row). After a successful `oms install` or `oms update`, the same scan sends one signal to each idle stale server. A server that catches SIGUSR1 receives it and re-executes the installed build on the same pid and stdio between requests. It keeps the negotiated legacy protocol; modern requests carry their own metadata, and `tools` and `resources` `list_changed` notifications let every host keep its connection while refreshing those lists. An older server receives TERM only when its host is Claude Code or the `agy` CLI, both of which redial on the next call. Codex 0.172 does not redial, and Antigravity's `language_server` was not probed (#505). Busy servers and older servers on those hosts stay running, and `oms doctor` keeps listing them.
 
 
 ### Workspace and installation status
@@ -3500,8 +3500,9 @@ a finished result names the thread to continue from.
 ### MCP Apps
 
 `oms_project_graph_render` is the presentation-only graph tool. It
-links the versioned `ui://oms/project-graph/v1.html` resource, while map,
+links the versioned `ui://oms/project-graph/v2.html` resource, while map,
 query, trace, blast, API, search, and affected remain reusable data tools.
+The v1 URI remains a read alias for the current viewer.
 Node selection creates an editable instruction draft and never sends it
 without an explicit user action.
 
@@ -3511,7 +3512,11 @@ The server is dual-era. `initialize` still
 negotiates for legacy clients; a `2026-07-28` client needs no handshake —
 `server/discover` answers statelessly and the revision named in each
 request's `_meta` selects the result shape, with `-32022` for a revision the
-server does not implement. Requests naming no revision keep their bytes.
+server does not implement. Modern requests must include both the protocol version
+and client capabilities in `_meta`; `initialize` only negotiates legacy revisions.
+Valid legacy requests keep their legacy result shape. See the scoped
+[protocol audit](MCP-HOST-COMPATIBILITY.md#8-2026-11-29-소스와-fixture-점검)
+for wire limits, March 2025 batch support and remaining cancellation work.
 
 ### MCP Tasks
 

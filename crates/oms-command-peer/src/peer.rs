@@ -1182,6 +1182,7 @@ fn call_routed(
                 "--no-ext-diff",
                 "--no-textconv",
                 "--binary",
+                "--full-index",
                 "HEAD",
                 "--",
             ],
@@ -1360,6 +1361,7 @@ fn call_routed(
                         "--no-ext-diff",
                         "--no-textconv",
                         "--binary",
+                        "--full-index",
                         "HEAD",
                         "--",
                     ],
@@ -2279,6 +2281,52 @@ fn agree(seats: &[Seat]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Abbreviated blob ids lengthen as the object store grows, so a patch
+    /// captured now and recomputed later must both carry full ids.
+    #[test]
+    fn binary_diffs_carry_full_object_ids() {
+        // Every workspace crate's sources: a diff that is compared or replayed
+        // must not change shape when git lengthens abbreviated object ids.
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut missing = Vec::new();
+        let mut sources = Vec::new();
+        let mut dirs: Vec<_> = std::fs::read_dir(&crates)
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("src"))
+            .filter(|src| src.is_dir())
+            .collect();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    sources.push(path);
+                }
+            }
+        }
+        for path in sources {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<_> = text.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                if !line.contains("\"--binary\"") || line.contains("\"apply\"") {
+                    continue;
+                }
+                let near = &lines[index.saturating_sub(3)..(index + 4).min(lines.len())];
+                if near.iter().any(|l| l.contains("\"apply\"")) {
+                    continue;
+                }
+                if !near.iter().any(|l| l.contains("\"--full-index\"")) {
+                    missing.push(format!("{}:{}", path.display(), index + 1));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "binary diff without --full-index: {missing:?}"
+        );
+    }
+
     #[test]
     fn gate_diff_budget_defaults_to_192_kib_and_the_override_wins() {
         assert_eq!(super::budget_from(None, true), 196608);

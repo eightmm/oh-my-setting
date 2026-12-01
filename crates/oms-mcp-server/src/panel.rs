@@ -18,8 +18,11 @@ mod lead_plan_context;
 mod lead_turns;
 pub(crate) use lead_turns::LeadTurnCache;
 
-const URI: &str = "ui://oms/conversation-panel/v46.html";
-const HOME_URI: &str = "ui://oms/home/v1.html";
+const URI: &str = "ui://oms/conversation-panel/v48.html";
+const V47: &str = "ui://oms/conversation-panel/v47.html";
+const V46: &str = "ui://oms/conversation-panel/v46.html";
+const HOME_URI: &str = "ui://oms/home/v2.html";
+const HOME_V1: &str = "ui://oms/home/v1.html";
 const V45: &str = "ui://oms/conversation-panel/v45.html";
 const V44: &str = "ui://oms/conversation-panel/v44.html";
 const V43: &str = "ui://oms/conversation-panel/v43.html";
@@ -535,7 +538,7 @@ pub(super) fn definitions(profile: ToolProfile) -> Value {
     record_issue["_meta"]["ui"]["visibility"] = json!(["app"]);
     let mut open_leads = make(
         OPEN_LEADS,
-        "Open bounded OMS readiness conversations for the selected Leads in this chat's verified Room. Omitted providers selects all three. Reopening reuses the same requests.",
+        "Open bounded OMS readiness conversations for the selected Leads in this chat's verified Room. The Main Lead is reused without starting a separate conversation; omitted providers selects the roster. Reopening reuses the same requests.",
         json!({"project":project,"room":ident,"projectKey":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Optional previously observed physical project key; refuses if the binding changed."},"providers":{"type":"array","items":{"type":"string","enum":LEAD_PROVIDERS},"minItems":1,"maxItems":3,"uniqueItems":true}}),
         &["room"],
         true,
@@ -1608,9 +1611,9 @@ impl Server<'_> {
                     {"uri":HOME_URI,"name":"oms-home-panel","title":"OMS Home","mimeType":MIME}
                 ]})
             }
-            "resources/read" if params["uri"].as_str() == Some(HOME_URI) => {
+            "resources/read" if matches!(params["uri"].as_str(), Some(HOME_URI | HOME_V1)) => {
                 json!({"contents":[{
-                    "uri":HOME_URI,"mimeType":MIME,"text":include_str!("home-panel.html"),
+                    "uri":params["uri"],"mimeType":MIME,"text":include_str!("home-panel.html"),
                     "_meta":{"ui":{"preferredDisplayMode":"fullscreen","csp":{"connectDomains":[],"resourceDomains":["https://fonts.googleapis.com","https://fonts.gstatic.com"]}}}
                 }]})
             }
@@ -1663,12 +1666,14 @@ impl Server<'_> {
                             | V43
                             | V44
                             | V45
+                            | V46
+                            | V47
                     )
                 ) =>
             {
                 json!({"contents":[{
                     "uri":params["uri"],"mimeType":MIME,"text":include_str!("conversation-panel.html"),
-                    "_meta":{"ui":{"preferredDisplayMode":"fullscreen","csp":{"connectDomains":[],"resourceDomains":[]}}}
+                    "_meta":{"ui":{"preferredDisplayMode":"fullscreen","csp":{"connectDomains":[],"resourceDomains":[]},"permissions":{"clipboardWrite":{}}}}
                 }]})
             }
             "resources/read" => return error(id, -32602, "unknown panel resource"),
@@ -3132,7 +3137,7 @@ impl Server<'_> {
             if name == OPEN_LEADS {
                 return Err("Invalid Room.".into());
             }
-            return self.project_lead_conversations(repo, name, args);
+            return self.project_lead_conversations(repo, name, args, meta);
         }
         if self.config.profile == ToolProfile::McpApp {
             return Err("Room-bound Lead controls are not available in this profile.".into());
@@ -3224,6 +3229,49 @@ impl Server<'_> {
                 rows.push(row);
                 continue;
             };
+            let canonical = if provider == "agy" {
+                "antigravity"
+            } else {
+                provider
+            };
+            if prior["status"] == "main" {
+                let identity = |key: &str| {
+                    prior[key].as_str().is_some_and(|value| {
+                        crate::matches("[a-zA-Z0-9][a-zA-Z0-9._-]{0,159}", value)
+                    })
+                };
+                let harness = if canonical == "antigravity" {
+                    "agy"
+                } else {
+                    canonical
+                };
+                if prior["room"] != room
+                    || prior["provider"] != canonical
+                    || !(prior["harness"] == harness || prior["harness"] == canonical)
+                    || prior["coordination"] != "lead-main"
+                    || prior["role"] != "main"
+                    || prior.get("request") != Some(&Value::Null)
+                    || !identity("participant")
+                    || !identity("attempt")
+                {
+                    return Err("The Main Lead identity could not be verified.".into());
+                }
+                if !matches!(name, OPEN_LEADS | LEAD_STATUS)
+                    || args.get("leadRequestId").is_some()
+                    || args.get("turnId").is_some()
+                    || args.get("before").is_some()
+                    || args.get("answerPage").is_some()
+                {
+                    return Err("Use the existing Main conversation for this Lead.".into());
+                }
+                has_authority = true;
+                row["status"] = json!("main");
+                for field in ["participant", "attempt", "harness", "coordination", "role"] {
+                    row[field] = prior[field].clone();
+                }
+                rows.push(row);
+                continue;
+            }
             let Some(request) = prior["request"].as_str().filter(|id| {
                 uuid(id)
                     && id.as_bytes()[14] == b'8'
@@ -3231,11 +3279,6 @@ impl Server<'_> {
             }) else {
                 rows.push(row);
                 continue;
-            };
-            let canonical = if provider == "agy" {
-                "antigravity"
-            } else {
-                provider
             };
             let valid = |data: &Value| {
                 data["request"] == request
@@ -3258,6 +3301,9 @@ impl Server<'_> {
                 continue;
             }
             has_authority = true;
+            if prior["mainLead"] == true && name == SEND_LEAD && args["mode"] == "write" {
+                return Err("This provider holds Main; its earlier Lead stays read-only.".into());
+            }
             row["requestId"] = json!(request);
             let resolve = || -> PanelResult<(&'static str, Option<String>)> {
                 let write = name == OPEN_LEADS;
@@ -3661,6 +3707,7 @@ impl Server<'_> {
         repo: &Path,
         name: &str,
         args: &Value,
+        meta: &Value,
     ) -> PanelResult<Value> {
         const PROJECT_LEAD_STAMP: &str = "2026-01-01T00:00:00Z";
         let selected = args
@@ -3700,6 +3747,40 @@ impl Server<'_> {
                 Err(BINDING.to_owned())
             }
         };
+        // A live Main Lead keeps its provider's conversation; only status reads may
+        // name that provider here, and an unreadable Main refuses the rest.
+        let main_lead = if name == LEAD_STATUS {
+            None
+        } else {
+            let d = self
+                .panel_snapshot_projection(repo, meta)
+                .map_err(|_| "The current Main could not be verified.")?;
+            let found = ["main", "conversationMain"].iter().find_map(|k| {
+                let m = &d[*k];
+                (m["coordination"] == "lead-main"
+                    && m["state"].as_str().is_none_or(|s| {
+                        matches!(
+                            s,
+                            "starting"
+                                | "working"
+                                | "running"
+                                | "verifying"
+                                | "waiting_input"
+                                | "waiting_approval"
+                                | "blocked"
+                                | "review"
+                        )
+                    }))
+                .then(|| m["mainLeadProvider"].as_str().map(str::to_owned))
+                .flatten()
+            });
+            // A dashboard that cannot say whether a Main is live refuses Lead
+            // controls instead of treating every provider as free.
+            if found.is_none() && d["mainUnresolved"] != false {
+                return Err("The current Main could not be verified.".into());
+            }
+            found
+        };
         let mut rows = Vec::new();
         let mut private = None;
         let mut turn = None;
@@ -3713,6 +3794,9 @@ impl Server<'_> {
             } else {
                 provider
             };
+            if main_lead.as_deref() == Some(canonical) {
+                return Err("Use the existing Main conversation for this Lead.".into());
+            }
             let request = Self::project_lead_request(&key, canonical);
             if (settings || matches!(name, SEND_LEAD | STOP_LEAD) || full_answer)
                 && args["leadRequestId"] != request

@@ -344,6 +344,8 @@ pub(crate) fn scope(args: &Args, repo: &Path, context: &Context<'_>) -> Result<(
     };
     let head = base_ref(repo, "HEAD", context)?;
     let diff_base = args.value("_review-since", &base);
+    // Full object ids keep the scope hash stable while the repository's
+    // object count, and with it Git's auto-abbreviation length, changes.
     let patch = process::git(
         context,
         repo,
@@ -352,6 +354,7 @@ pub(crate) fn scope(args: &Args, repo: &Path, context: &Context<'_>) -> Result<(
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
+            "--full-index",
             diff_base,
             "--",
         ],
@@ -2093,6 +2096,7 @@ fn review_depth(repo: &Path, base: &str, context: &Context<'_>) -> Result<(V, Ve
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
+            "--full-index",
             base,
             "--",
         ],

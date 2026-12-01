@@ -1,5 +1,6 @@
 use oms_migrate::policy::{dependency_violations, source_check, source_violations};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 const RS: &str = "crates/x/src/y.rs";
@@ -170,18 +171,107 @@ fn bash_shellcheck_disables_must_name_codes_outside_strings() {
     );
     let reason = "name the specific SCxxxx codes and the reason";
     assert_eq!(
-        source_violations("scripts/z.sh", bash),
+        source_violations("scripts/lib/z.sh", bash),
         [
-            format!("scripts/z.sh:2: # shellcheck disable=all; {reason}"),
-            format!("scripts/z.sh:4: # shellcheck disable=SC1091,all; {reason}"),
-            format!("scripts/z.sh:6: # shellcheck disable=all; {reason}"),
-            format!("scripts/z.sh:9: # shellcheck disable=all; {reason}"),
+            format!("scripts/lib/z.sh:2: # shellcheck disable=all; {reason}"),
+            format!("scripts/lib/z.sh:4: # shellcheck disable=SC1091,all; {reason}"),
+            format!("scripts/lib/z.sh:6: # shellcheck disable=all; {reason}"),
+            format!("scripts/lib/z.sh:9: # shellcheck disable=all; {reason}"),
         ]
     );
     let disable = "# shellcheck disable=all\n";
     let shell = |shebang: &str| source_violations("scripts/oms", &format!("{shebang}\n{disable}"));
     assert_eq!(shell("#!/usr/bin/env bash").len(), 1);
     assert!(shell("#!/usr/bin/env node").is_empty());
+}
+
+#[test]
+fn native_command_launchers_preserve_route_and_refusal_boundaries() {
+    let strict = include_str!("../../../scripts/run.sh");
+    let recover = include_str!("../../../scripts/doctor.sh");
+    let uninstall = include_str!("../../../scripts/uninstall.sh");
+    let hook = include_str!("../../../scripts/command-guard-hook.sh");
+    for (path, source) in [
+        ("scripts/run.sh", strict),
+        ("scripts/doctor.sh", recover),
+        ("scripts/uninstall.sh", uninstall),
+        ("scripts/command-guard-hook.sh", hook),
+    ] {
+        assert!(source_violations(path, source).is_empty(), "{path}");
+    }
+    let rejects = |path: &str, source: &str| {
+        let found = source_violations(path, source);
+        assert!(
+            found
+                .iter()
+                .any(|message| message.starts_with(&format!("{path}:1: native command launcher"))),
+            "{path}: {found:?}"
+        );
+    };
+    for changed in [
+        format!("{strict}printf 'extra runtime logic\\n'\n"),
+        strict.replace(
+            "set -euo pipefail\n",
+            "set -euo pipefail\nnode -e 'process.exit(0)'\n",
+        ),
+        strict.replace("\"run\" \"$@\"", "\"room\" \"$@\""),
+        strict.replace("\"$@\"", "\"$1\""),
+        strict.replace("\"strict\"", "\"recover\""),
+        strict.replace("exit 2", "exit 0"),
+        strict.replace("pwd -P", "pwd"),
+        strict.replace("#!/usr/bin/env bash", "#!/usr/bin/env node"),
+        "#!/usr/bin/env bash\n# Native OMS entrypoint for run.\nnode runtime.js\n".into(),
+    ] {
+        rejects("scripts/run.sh", &changed);
+    }
+    rejects(
+        "scripts/doctor.sh",
+        &recover.replace("\"recover\"", "\"strict\""),
+    );
+    rejects(
+        "scripts/command-guard-hook.sh",
+        &hook.replace("exit 0", "exit 2"),
+    );
+    rejects("scripts/run.sh", &hook.replace("command-guard-hook", "run"));
+    for path in [
+        "scripts/new.sh",
+        "scripts/new.bash",
+        "scripts/new.js",
+        "scripts/new.JS",
+        "scripts/new.mjs",
+        "scripts/new.cjs",
+        "scripts/new.py",
+        "scripts/new.ts",
+        "scripts/new.custom",
+        "scripts/new",
+    ] {
+        rejects(path, "#!/usr/bin/env node\nprocess.exit(0);\n");
+    }
+    // A new native-only launcher does not need a second public command registry.
+    let new = strict
+        .replace("for run", "for new-command")
+        .replace("\"run\"", "\"new-command\"");
+    assert!(source_violations("scripts/new-command.sh", &new).is_empty());
+    for path in [
+        "scripts/oms",
+        "scripts/check.sh",
+        "scripts/package-native-release.sh",
+        "scripts/lib/helper.sh",
+        "tests/helper.sh",
+        "templates/helper.sh",
+        "plugins/host/extension.js",
+    ] {
+        assert!(
+            source_violations(
+                path,
+                "#!/usr/bin/env bash\nprintf 'bootstrap or host glue\\n'\n"
+            )
+            .is_empty(),
+            "{path}"
+        );
+    }
+    assert!(source_violations("scripts/README", "Script documentation.\n").is_empty());
+    assert!(source_violations("scripts/settings.json", "{}\n").is_empty());
 }
 
 #[test]
@@ -225,10 +315,10 @@ fn workaround_and_commented_out_code_comments_are_rejected_outside_docs() {
         "# FIXME after the terminator\n",
     );
     assert_eq!(
-        source_violations("scripts/z.sh", bash),
+        source_violations("scripts/lib/z.sh", bash),
         [
-            format!("scripts/z.sh:3: \"remove after\" {marker}"),
-            format!("scripts/z.sh:10: FIXME {marker}"),
+            format!("scripts/lib/z.sh:3: \"remove after\" {marker}"),
+            format!("scripts/lib/z.sh:10: FIXME {marker}"),
         ]
     );
 }
@@ -254,6 +344,22 @@ fn source_check_scans_untracked_sources_and_the_root_verify_script() {
     write("src/fixture_util.rs", "// FIXME\n");
     write("tests/fixtures/sample.rs", "// FIXME\n");
     write("ignored.rs", "// FIXME\n");
+    write("scripts/new.js", "#!/usr/bin/env node\nprocess.exit(0);\n");
+    write(
+        "scripts/new.sh",
+        "#!/usr/bin/env bash\nprintf 'new runtime'\n",
+    );
+    write("scripts/.sh", "echo hidden\n");
+    std::os::unix::fs::symlink("missing", root.join("scripts/dangling.sh")).unwrap();
+    std::os::unix::fs::symlink("README", root.join("scripts/linked.sh")).unwrap();
+    write("scripts/README", "Script documentation.\n");
+    write("scripts/settings.json", "{}\n");
+    fs::write(root.join("scripts/icon.bin"), [0xff]).unwrap();
+    write("scripts/run.sh", include_str!("../../../scripts/run.sh"));
+    for path in ["scripts/no-shebang", "scripts/no-shebang.custom"] {
+        write(path, "printf 'new runtime'\n");
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o700)).unwrap();
+    }
     write("verify", "#!/usr/bin/env bash\n# shellcheck disable=all\n");
     write(
         "tools/verify",
@@ -265,8 +371,34 @@ fn source_check_scans_untracked_sources_and_the_root_verify_script() {
         .into_iter()
         .filter(|line| !line.contains("MODULE_ALLOW_PATHS"))
         .collect::<Vec<_>>();
-    assert_eq!(found.len(), 3, "{found:#?}");
-    assert!(found[0].starts_with("src/fixture_util.rs:1: FIXME comment"));
-    assert!(found[1].starts_with("src/new.rs:1: #[allow(clippy::all)] silences"));
-    assert!(found[2].starts_with("verify:2: # shellcheck disable=all;"));
+    assert!(
+        found
+            .iter()
+            .any(|line| line.starts_with("scripts/.sh:1: native command launcher")),
+        "{found:#?}"
+    );
+    for path in ["scripts/dangling.sh", "scripts/linked.sh"] {
+        assert!(
+            found
+                .iter()
+                .any(|line| line.starts_with(path) && line.contains("symlink")),
+            "{found:#?}"
+        );
+    }
+    let found: Vec<_> = found
+        .into_iter()
+        .filter(|line| {
+            !line.starts_with("scripts/.sh:")
+                && !line.starts_with("scripts/dangling.sh:")
+                && !line.starts_with("scripts/linked.sh:")
+        })
+        .collect();
+    assert_eq!(found.len(), 7, "{found:#?}");
+    assert!(found[0].starts_with("scripts/new.js:1: native command launcher"));
+    assert!(found[1].starts_with("scripts/new.sh:1: native command launcher"));
+    assert!(found[2].starts_with("scripts/no-shebang:1: native command launcher"));
+    assert!(found[3].starts_with("scripts/no-shebang.custom:1: native command launcher"));
+    assert!(found[4].starts_with("src/fixture_util.rs:1: FIXME comment"));
+    assert!(found[5].starts_with("src/new.rs:1: #[allow(clippy::all)] silences"));
+    assert!(found[6].starts_with("verify:2: # shellcheck disable=all;"));
 }

@@ -1587,6 +1587,7 @@ fn normalize(row: &Value, cached_agy_model: &mut Option<Option<String>>) -> Valu
     }
     json!({"participant":participant,"attempt":attempt,"tool":text(row,"tool"),"task_id":text(row,"task_id"),
         "role":role,"provider":provider,
+        "coordination":crate::native_panel::main_lead_provider(row).map(|_| "lead-main"),
         "model":model,"purpose":choose("purpose","panel_purpose"),
         "alias":choose("alias","panel_alias"),"title":title,
         "parent":refs["panel_room_parent"].as_str().unwrap_or(text(row,"parent_attempt_id")),
@@ -1869,6 +1870,14 @@ pub(crate) fn is_overall_main(report: &Value, call: &Value) -> bool {
         && pinned_main(report).is_some_and(|main| {
             main["participant"] == call["participant"] && main["attempt"] == call["attempt"]
         })
+}
+
+pub(crate) fn main_title(call: &Value) -> &'static str {
+    if call["role"] == "main" && call["coordination"] == "lead-main" {
+        "Main Lead"
+    } else {
+        "Overall Main"
+    }
 }
 
 fn overall_main<'a>(room: &Value, calls: &'a [Value]) -> Option<&'a Value> {
@@ -5997,6 +6006,7 @@ fn render_main_section(
     };
     let goal_rows = out.len();
     let mut switch_cols = None;
+    let title = main.map_or("Overall Main", main_title);
     if use_cards {
         let (top, cols) = if allow_switch
             && main.is_some_and(|call| {
@@ -6004,7 +6014,7 @@ fn render_main_section(
                     || crate::native_panel::claude_assisted_exit_available()
             }) {
             card_top_with_action(
-                "Overall Main",
+                title,
                 Some(state),
                 &MAIN_SWITCH_LABELS,
                 columns,
@@ -6013,13 +6023,7 @@ fn render_main_section(
             )
         } else {
             (
-                card_top_styled(
-                    "Overall Main",
-                    Some(state),
-                    columns,
-                    colored,
-                    SGR_MAIN_TITLE,
-                ),
+                card_top_styled(title, Some(state), columns, colored, SGR_MAIN_TITLE),
                 None,
             )
         };
@@ -6045,11 +6049,7 @@ fn render_main_section(
             .collect::<Vec<_>>()
             .join(" · ")
     } else {
-        let label = if columns >= 28 {
-            "Overall Main"
-        } else {
-            "Main"
-        };
+        let label = if columns >= 28 { title } else { "Main" };
         if model.is_empty() {
             format!("{label} {provider}")
         } else {
@@ -6631,7 +6631,12 @@ fn render_main_detail_card(
     colored: bool,
     room: usize,
 ) -> Vec<String> {
-    let mut out = vec![card_top("Overall Main", Some("Esc back"), columns, colored)];
+    let mut out = vec![card_top(
+        main_title(call),
+        Some("Esc back"),
+        columns,
+        colored,
+    )];
     let mut rows = main_summary(call);
     rows.extend(
         [("Participant", "participant"), ("Attempt", "attempt")]
@@ -10881,6 +10886,18 @@ mod tests {
             joined.contains("Overall Main") && joined.contains("▸ Claude"),
             "{joined}"
         );
+        let mut unified = report.clone();
+        let refs = &mut unified["room_attempts"]["att_8aa76df1a6c6415c8ce8d8ef2f639c67"]["refs"];
+        refs["panel_harness"] = "claude".into();
+        refs["panel_owner"] = "claude".into();
+        refs["panel_coordination"] = "lead-main".into();
+        refs["panel_main_lead_provider"] = "claude".into();
+        let unified_lines = frame_styled(&unified, &nav, 90, 24, &read, false, false).join("\n");
+        assert!(unified_lines.contains("Main Lead"), "{unified_lines}");
+        let main = pinned_main(&unified).unwrap();
+        assert_eq!(main["role"], "main");
+        assert_eq!(main["attempt"], "att_8aa76df1a6c6415c8ce8d8ef2f639c67");
+        assert_eq!(main_title(&main), "Main Lead");
         assert!(joined.contains("Overall Main"), "{joined}");
         assert!(joined.contains("Worker     W1 · Worker label"), "{joined}");
         assert!(joined.contains("[✓ exited]"), "{joined}");

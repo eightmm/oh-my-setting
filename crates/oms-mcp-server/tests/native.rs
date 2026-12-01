@@ -365,7 +365,7 @@ fn cross_host_project_reads() {
             json!([{"type":"aux_pane","title":"OMS"},{"type":"global","title":"OMS"}])
         );
         let uri = &opener["_meta"]["ui"]["resourceUri"];
-        assert_eq!(uri, "ui://oms/conversation-panel/v46.html");
+        assert_eq!(uri, "ui://oms/conversation-panel/v48.html");
         assert_eq!(opener["_meta"]["openai/outputTemplate"], *uri);
         let view = c.call("resources/read", json!({"uri":uri}));
         let html = view["result"]["contents"][0]["text"].as_str().unwrap();
@@ -695,7 +695,7 @@ fn cross_host_project_reads() {
     native["selection"]["definition"] = definition.clone();
     fixture_settings(&source, json!({"stdout":native.to_string()}));
     let params = json!({"name":"oms_panel_project_graph","arguments":{"project":"fixture","node":node,"limit":60},
-        "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}});
+        "_meta":modern()});
     let wire_call = |c: &mut Client, id: Value| {
         let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params});
         c.raw(format!("{request}\n").as_bytes());
@@ -752,7 +752,7 @@ fn cross_host_project_reads() {
 fn home_panel_opener() {
     use std::os::unix::fs::PermissionsExt;
 
-    const HOME_URI: &str = "ui://oms/home/v1.html";
+    const HOME_URI: &str = "ui://oms/home/v2.html";
     let home_html = include_str!("../src/home-panel.html");
     assert!(
         home_html.len() <= 256 * 1024,
@@ -894,6 +894,12 @@ fn home_panel_opener() {
         assert_eq!(content["uri"], HOME_URI);
         assert_eq!(content["mimeType"], "text/html;profile=mcp-app");
         assert_eq!(content["text"].as_str().unwrap(), home_html);
+        let historical = c.call("resources/read", json!({"uri":"ui://oms/home/v1.html"}));
+        assert_eq!(
+            historical["result"]["contents"][0]["uri"],
+            "ui://oms/home/v1.html"
+        );
+        assert_eq!(historical["result"]["contents"][0]["text"], content["text"]);
         assert_eq!(
             content["_meta"]["ui"]["csp"],
             json!({
@@ -2793,6 +2799,80 @@ fn desktop_lead_conversations() {
     );
     let key = initial["projectKey"].as_str().unwrap();
     assert_eq!(key.len(), 64);
+    // A Main Lead reuses the current owner; neither status nor opening starts a peer.
+    let main_receipt = json!({"status":"main","request":null,"room":"lead-room","participant":"owner",
+        "attempt":"main-attempt","provider":"codex","harness":"codex","coordination":"lead-main","role":"main"});
+    fixture_settings(
+        &source,
+        json!({"leadRoom":true,"mainLeadReceipt":main_receipt}),
+    );
+    let main_only = json!({"room":"lead-room","projectKey":key,"providers":["codex"]});
+    for name in [read, open] {
+        let selection = if name == read {
+            json!({"room":"lead-room","projectKey":key,"provider":"codex"})
+        } else {
+            main_only.clone()
+        };
+        let response = payload(&call(&mut c, name, &selection, owner));
+        let row = &response["leads"][0];
+        assert_eq!(row["status"], "main");
+        assert_eq!(row["requestId"], Value::Null);
+        assert_eq!(row["participant"], "owner");
+        assert_eq!(row["attempt"], "main-attempt");
+        assert_eq!(runs(), 0);
+        assert!(!source.join("lead-fixture-codex").exists());
+    }
+    let selected_main = json!({"room":"lead-room","projectKey":key,"provider":"codex",
+        "leadRequestId":initial["leads"][0]["requestId"]});
+    // The panel's write toggle and session controls reach Main's provider only through
+    // the existing Main conversation.
+    for (name, mode) in [
+        ("oms_lead_settings", None),
+        ("oms_update_lead_settings", None),
+        ("oms_send_lead_message", None),
+        ("oms_send_lead_message", Some("write")),
+        ("oms_stop_lead_message", None),
+        ("oms_read_lead_stream", None),
+    ] {
+        let mut selected = selected_main.clone();
+        if !name.contains("settings") {
+            selected["turnId"] = json!("12345678-1234-4234-9234-123456789abc");
+        }
+        if name == "oms_send_lead_message" {
+            selected["text"] = json!("Explicit question");
+        }
+        if let Some(mode) = mode {
+            selected["mode"] = json!(mode);
+        }
+        if name == "oms_update_lead_settings" {
+            selected["revision"] = json!(0);
+        }
+        if name == "oms_read_lead_stream" {
+            selected["cursor"] = json!(0);
+        }
+        bad(
+            &call(&mut c, name, &selected, owner),
+            "existing Main conversation",
+        );
+        assert_eq!(runs(), 0);
+    }
+    for (field, value) in [
+        ("room", json!("foreign")),
+        ("participant", json!("../owner")),
+        ("attempt", Value::Null),
+        ("provider", json!("claude")),
+        ("harness", json!("pi")),
+        ("coordination", json!("dedicated")),
+        ("role", json!("worker")),
+        ("request", initial["leads"][0]["requestId"].clone()),
+    ] {
+        let mut receipt = main_receipt.clone();
+        receipt[field] = value;
+        fixture_settings(&source, json!({"leadRoom":true,"mainLeadReceipt":receipt}));
+        bad(&call(&mut c, open, &main_only, owner), "Main Lead identity");
+        assert_eq!(runs(), 0);
+    }
+    setup(true);
     // The worker reader and Lead chat must agree on the current physical checkout.
     worker_output_reader(&mut c, &source, key, owner);
     setup(true);
@@ -3692,6 +3772,12 @@ fn desktop_lead_conversations() {
     good(&call(&mut c, send, &uncertain, owner));
     bad(&call(&mut c, send, &message(1, 14), owner), "unresolved");
     assert_eq!(runs(), 9);
+    // A pre-upgrade child of the provider that now holds Main stays read-only.
+    fixture_settings(&source, json!({"leadRoom":true,"mainLeadHeld":true}));
+    let mut held = message(0, 15);
+    held["mode"] = json!("write");
+    bad(&call(&mut c, send, &held, owner), "stays read-only");
+    assert_eq!(runs(), 9);
 }
 
 fn lead_turn_failure_degrades_per_row() {
@@ -4186,6 +4272,65 @@ fn project_scoped_lead_conversations() {
             .unwrap()["mode"],
         "write"
     );
+
+    // A live Main Lead keeps its provider's conversation: status still lists it, every
+    // other action on it is refused before any run, and the other Leads stay usable.
+    let claude_req = status["leads"][1]["requestId"].as_str().unwrap().to_owned();
+    let main_lead = json!({"tool":"panel-main","role":"main","state":"working",
+        "coordination":"lead-main","mainLeadProvider":"codex"});
+    fixture_settings(&source, json!({"projectLead":true,"projectMain":main_lead}));
+    let before = runs();
+    good(&app.tool(read, json!({"project":"approved"})));
+    let turn6 = "10000000-0000-4000-8000-0000000000a6";
+    for (name, extra) in [
+        (
+            send,
+            json!({"turnId":turn6,"text":"Edit file","mode":"write"}),
+        ),
+        (send, json!({"turnId":turn6,"text":"Question"})),
+        (prefs, json!({})),
+        (update_prefs, json!({"revision":rev,"model":"gpt-6-astra"})),
+        ("oms_stop_lead_message", json!({"turnId":turn5})),
+        ("oms_read_lead_stream", json!({"turnId":turn5,"cursor":0})),
+    ] {
+        let mut a = json!({"project":"approved","projectKey":key,"provider":"codex","leadRequestId":codex_req});
+        a.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        bad(&app.tool(name, a), "existing Main conversation");
+    }
+    assert_eq!(runs(), before);
+    good(&app.tool(
+        prefs,
+        json!({"project":"approved","projectKey":key,"provider":"claude","leadRequestId":claude_req}),
+    ));
+    fixture_settings(
+        &source,
+        json!({"projectLead":true,"projectMain":{"state":"done",
+        "coordination":"lead-main","mainLeadProvider":"codex"}}),
+    );
+    good(&app.tool(
+        prefs,
+        json!({"project":"approved","projectKey":key,"provider":"codex","leadRequestId":codex_req}),
+    ));
+    // A partial window that cannot say whether a Main is live fails closed.
+    fixture_settings(&source, json!({"projectLead":true,"mainUnresolved":true}));
+    bad(
+        &app.tool(
+            prefs,
+            json!({"project":"approved","projectKey":key,"provider":"claude","leadRequestId":claude_req}),
+        ),
+        "could not be verified",
+    );
+    fixture_settings(&source, json!({"projectLead":true,"dashboardExit":3}));
+    bad(
+        &app.tool(
+            prefs,
+            json!({"project":"approved","projectKey":key,"provider":"claude","leadRequestId":claude_req}),
+        ),
+        "could not be verified",
+    );
+    fixture_settings(&source, json!({"projectLead":true}));
 
     // Security boundaries remain enforced: bad projectKey, unknown alias, room in mcp-app, delegated child.
     bad(
@@ -4827,7 +4972,7 @@ fn conversation_panel() {
         json!([{"type":"thread"}])
     );
     let uri = &tools[0]["_meta"]["ui"]["resourceUri"];
-    assert_eq!(uri, "ui://oms/conversation-panel/v46.html");
+    assert_eq!(uri, "ui://oms/conversation-panel/v48.html");
     for name in [
         "oms_panel_usage",
         "oms_panel_project_graph",
@@ -4862,7 +5007,7 @@ fn conversation_panel() {
     let resources = c.call("resources/list", json!({}))["result"]["resources"].clone();
     assert_eq!(resources.as_array().unwrap().len(), 2);
     assert_eq!(resources[0]["uri"], *uri);
-    assert_eq!(resources[1]["uri"], "ui://oms/home/v1.html");
+    assert_eq!(resources[1]["uri"], "ui://oms/home/v2.html");
     let read = |c: &mut Client, uri: &Value| {
         c.call("resources/read", json!({"uri":uri}))["result"]["contents"][0].clone()
     };
@@ -4926,6 +5071,8 @@ fn conversation_panel() {
         json!("ui://oms/conversation-panel/v43.html"),
         json!("ui://oms/conversation-panel/v44.html"),
         json!("ui://oms/conversation-panel/v45.html"),
+        json!("ui://oms/conversation-panel/v46.html"),
+        json!("ui://oms/conversation-panel/v47.html"),
     ] {
         let historical = read(&mut c, &historical_uri);
         assert_eq!(historical["uri"], historical_uri);
@@ -7129,6 +7276,7 @@ fn environment_authority() {
 }
 fn parser_reference() {
     use oms_context::Json;
+    use oms_mcp_server::value;
     fn same(a: &Json, b: &Json) -> bool {
         match (a, b) {
             (Json::Array(a), Json::Array(b)) => {
@@ -7145,71 +7293,77 @@ fn parser_reference() {
             _ => a == b,
         }
     }
+    fn expand(case: &Value, field: &str) -> String {
+        use sha2::{Digest, Sha256};
+        if let Some(raw) = case[field].as_str() {
+            return raw.to_owned();
+        }
+        let raw = case[format!("{field}_chunks")]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|chunk| {
+                chunk[0]
+                    .as_str()
+                    .unwrap()
+                    .repeat(chunk[1].as_u64().unwrap() as usize)
+            })
+            .collect::<String>();
+        assert_eq!(
+            raw.len(),
+            case[format!("{field}_bytes")].as_u64().unwrap() as usize
+        );
+        assert_eq!(
+            format!("{:x}", Sha256::digest(raw.as_bytes())),
+            case[format!("{field}_sha256")]
+        );
+        raw
+    }
     let t = Temp::new();
     let source = t.source();
     let repo = t.repo();
     let mut c = Client::new(&source, &repo, true, true, false);
     let corpus: Value = serde_json::from_str(include_str!("parser-reference.json")).unwrap();
     for case in corpus["cases"].as_array().unwrap() {
-        let request = if let Some(raw) = case["request"].as_str() {
-            raw.to_owned()
+        let request = expand(case, "request");
+        let historical = expand(case, "response");
+        // The Python corpus remains frozen for internal artifacts, including
+        // duplicate-key, non-finite, decimal normalization and depth behavior.
+        let parsed = value::from_str(&request);
+        if request.is_empty() {
+            assert!(parsed.is_err());
+        } else if historical.is_empty() {
+            assert!(parsed.is_ok(), "{}", case["name"]);
         } else {
-            use sha2::{Digest, Sha256};
-            let raw = case["request_chunks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|chunk| {
-                    chunk[0]
-                        .as_str()
-                        .unwrap()
-                        .repeat(chunk[1].as_u64().unwrap() as usize)
-                })
-                .collect::<String>();
-            assert_eq!(raw.len(), case["request_bytes"].as_u64().unwrap() as usize);
-            assert_eq!(
-                format!("{:x}", Sha256::digest(raw.as_bytes())),
-                case["request_sha256"]
-            );
-            raw
-        };
+            let expected = value::from_str(&historical).unwrap();
+            if expected["error"]["code"].as_i64() == Some(-32700) {
+                assert!(parsed.is_err(), "{}", case["name"]);
+            } else {
+                let parsed = parsed.unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
+                if expected.get("result").is_some() {
+                    assert_eq!(parsed["id"], expected["id"], "{}", case["name"]);
+                }
+            }
+        }
+        // Add the required envelope without reparsing the original bytes:
+        // duplicate keys, large numbers and invalid JSON must reach the wire.
+        let request = request.strip_prefix('{').map_or_else(
+            || request.clone(),
+            |tail| format!("{{\"jsonrpc\":\"2.0\",{tail}"),
+        );
         c.raw(format!("{request}\n").as_bytes());
-        let expanded;
-        let expected = if let Some(expected) = case["response"].as_str() {
-            expected
-        } else {
-            use sha2::{Digest, Sha256};
-            expanded = case["response_chunks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|chunk| {
-                    chunk[0]
-                        .as_str()
-                        .unwrap()
-                        .repeat(chunk[1].as_u64().unwrap() as usize)
-                })
-                .collect::<String>();
-            assert_eq!(
-                expanded.len(),
-                case["response_bytes"].as_u64().unwrap() as usize
-            );
-            assert_eq!(
-                format!("{:x}", Sha256::digest(expanded.as_bytes())),
-                case["response_sha256"]
-            );
-            &expanded
-        };
+        let expected = case["wire_response"].as_str().unwrap_or(&historical);
         if expected.is_empty() {
-            c.call("ping", json!({}));
+            assert_eq!(c.call("ping", json!({}))["result"], json!({}));
             continue;
         }
         let actual = c.read_line();
-        let expected = oms_context::parse_session_json(expected.as_bytes()).unwrap();
-        let actual = oms_context::parse_session_json(actual.as_bytes()).unwrap();
+        // The strict common parser retains raw number spelling on both sides.
+        let expected = oms_context::parse_json_bounded(expected.as_bytes(), usize::MAX).unwrap();
+        let actual = oms_context::parse_json_bounded(actual.as_bytes(), usize::MAX).unwrap();
         assert!(
             same(&actual, &expected),
-            "canonical case {}: {:?} != {:?}",
+            "wire case {}: {:?} != {:?}",
             case["name"],
             actual,
             expected
@@ -7222,7 +7376,13 @@ fn lossless_values() {
     use std::os::unix::ffi::OsStringExt;
     fn call(c: &mut Client, method: &str, params: Value) -> value::Value {
         c.id += 1;
-        c.raw(format!("{}\n", json!({"id":c.id,"method":method,"params":params})).as_bytes());
+        c.raw(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":c.id,"method":method,"params":params})
+            )
+            .as_bytes(),
+        );
         value::from_str(&c.read_line()).unwrap()
     }
     let mut bytes = b"raw-".to_vec();
@@ -7366,7 +7526,7 @@ fn discovery_protocols() {
     assert_eq!(listed["result"]["tools"], golden);
     assert_eq!(golden.as_array().unwrap().len(), 33);
     assert_eq!(listed["result"]["ttlMs"], 300000);
-    let d = c.call("server/discover", json!({}));
+    let d = c.call("server/discover", json!({"_meta":modern()}));
     assert_eq!(
         d["result"]["supportedVersions"],
         json!(["2026-07-28", "2025-06-18", "2025-03-26"])
@@ -7378,16 +7538,67 @@ fn discovery_protocols() {
             .is_none()
     );
     for p in ["1900", "2025-03-26", "2026-07-28"] {
-        let r = c.call("initialize", json!({"protocolVersion":p}));
+        let r = c.call("initialize", json!({"protocolVersion":p,"capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}));
         assert_eq!(
             r["result"]["protocolVersion"],
-            if p == "1900" { "2025-06-18" } else { p }
+            if p == "2025-03-26" { p } else { "2025-06-18" }
         );
     }
+    // An initialize handshake only establishes legacy context. A modern
+    // request never inherits metadata from it or changes later legacy calls.
+    assert_eq!(c.call("ping", json!({}))["result"], json!({}));
     assert_eq!(
-        c.call("ping", json!({}))["result"]["resultType"],
+        c.call("tools/list", json!({"_meta":modern()}))["result"]["resultType"],
         "complete"
     );
+    assert!(
+        c.call("tools/list", json!({}))["result"]
+            .get("resultType")
+            .is_none()
+    );
+    assert_eq!(
+        c.call("ping", json!({"_meta":modern()}))["error"]["code"],
+        -32601
+    );
+    assert_eq!(c.call("initialize", json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"},"_meta":modern()}))["error"]["code"], -32601);
+    assert_eq!(
+        c.call("server/discover", json!({}))["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        c.call(
+            "server/discover",
+            json!({"_meta":{META:"2025-06-18",CAPS:{}}})
+        )["error"]["code"],
+        -32601
+    );
+    for metadata in [
+        json!(null),
+        json!([]),
+        json!({META:42}),
+        json!({META:"2026-07-28"}),
+        json!({CAPS:{}}),
+        json!({META:"2026-07-28",CAPS:null}),
+        json!({META:"2026-07-28",CAPS:[]}),
+        json!({META:"2026-07-28",CAPS:{"roots":true}}),
+        json!({META:"2026-07-28",CAPS:{"roots":{"listChanged":"true"}}}),
+        json!({META:"2026-07-28",CAPS:{"extensions":{EXT:false}}}),
+        json!({META:"2026-07-28",CAPS:{},"io.modelcontextprotocol/clientInfo":{"name":"fixture"}}),
+    ] {
+        assert_eq!(
+            c.call("tools/list", json!({"_meta":metadata}))["error"]["code"],
+            -32602,
+            "{metadata}"
+        );
+    }
+    for params in [
+        json!({}),
+        json!({"protocolVersion":1,"capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}),
+        json!({"protocolVersion":"2025-03-26","capabilities":[],"clientInfo":{"name":"fixture","version":"1"}}),
+        json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{}}),
+    ] {
+        assert_eq!(c.call("initialize", params)["error"]["code"], -32602);
+    }
     assert!(
         c.call("ping", json!({"_meta":{META:"2025-03-26"}}))["result"]
             .get("resultType")
@@ -7407,15 +7618,32 @@ fn discovery_protocols() {
     }
     assert_eq!(
         c.call("resources/list", json!({}))["result"]["resources"][0]["uri"],
-        "ui://oms/project-graph/v1.html"
+        "ui://oms/project-graph/v2.html"
     );
     let resource = c.call(
         "resources/read",
-        json!({"uri":"ui://oms/project-graph/v1.html","_meta":modern()}),
+        json!({"uri":"ui://oms/project-graph/v2.html","_meta":modern()}),
     );
     let html = resource["result"]["contents"][0]["text"].as_str().unwrap();
     assert!(html.contains("Instruction draft") && html.contains("sendFollowUpMessage"));
     assert_eq!(resource["result"]["ttlMs"], 300000);
+    assert_eq!(
+        resource["result"]["contents"][0]["_meta"]["ui"]["csp"],
+        json!({"connectDomains":[],"resourceDomains":[]})
+    );
+    assert_eq!(
+        resource["result"]["contents"][0]["_meta"]["ui"]["permissions"],
+        json!({"clipboardWrite":{}})
+    );
+    let historical = c.call(
+        "resources/read",
+        json!({"uri":"ui://oms/project-graph/v1.html","_meta":modern()}),
+    );
+    assert_eq!(
+        historical["result"]["contents"][0]["uri"],
+        "ui://oms/project-graph/v1.html"
+    );
+    assert_eq!(historical["result"]["contents"][0]["text"], html);
     assert_eq!(
         c.call("resources/read", json!({"uri":"file:any"}))["error"]["code"],
         -32602
@@ -7434,7 +7662,7 @@ fn discovery_protocols() {
     assert_eq!(c.tool("unknown", json!({}))["error"]["code"], -32602);
     let mut core = Client::new(&source, &repo, false, false, false);
     assert_eq!(
-        core.call("tools/list", Value::Null)["result"]["tools"]
+        core.call("tools/list", json!({}))["result"]["tools"]
             .as_array()
             .unwrap()
             .len(),
@@ -7451,25 +7679,116 @@ fn transport_bounds() {
     let source = t.source();
     let repo = t.repo();
     let mut c = Client::new(&source, &repo, false, false, false);
-    c.raw(b"\n \r\n{\"method\":\"ping\"}\n{\"method\":\"ping\",\"id\":null}\n");
+    c.raw(b"\n \r\n{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n");
     assert_eq!(c.call("ping", json!({}))["result"], json!({}));
     for (input, code) in [
         (b"bad\n".as_slice(), -32700),
         (b"\xff\n".as_slice(), -32700),
         (b"[]\n".as_slice(), -32600),
-        (b"{\"id\":true,\"method\":\"ping\"}\n".as_slice(), -32600),
-        (b"{\"id\":1,\"method\":false}\n".as_slice(), -32600),
+        (b"{\"id\":1,\"method\":\"ping\"}\n".as_slice(), -32600),
+        (
+            b"{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}\n".as_slice(),
+            -32600,
+        ),
+        (
+            b"{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}\n".as_slice(),
+            -32600,
+        ),
+        (
+            b"{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}\n".as_slice(),
+            -32600,
+        ),
+        (
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":false}\n".as_slice(),
+            -32600,
+        ),
+        (
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"id\":2}\n".as_slice(),
+            -32700,
+        ),
+        (
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"unused\":NaN}\n".as_slice(),
+            -32700,
+        ),
+        (
+            b"\x1c{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\x1f\n".as_slice(),
+            -32700,
+        ),
+        (
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":\"\\ud800\"}\n"
+                .as_slice(),
+            -32602,
+        ),
     ] {
         c.raw(input);
-        assert_eq!(c.read()["error"]["code"], code);
+        assert_eq!(c.read()["error"]["code"], code, "{input:?}");
     }
-    c.raw(b"{\"id\":1,\"method\":\"ping\",\"params\":\"\\ud800\"}\n");
-    assert_eq!(c.read()["result"], json!({}));
-    c.raw(b"\x1c{\"id\":991,\"method\":\"ping\"}\x1f\n");
-    assert_eq!(c.read()["id"], 991);
+    // Numeric correlation is exact, including mathematical integers written
+    // as decimals/exponents and values beyond the f64 integer/range limits.
+    for id in [
+        "0",
+        "-0",
+        "1.0",
+        "1e0",
+        "-12.00",
+        "1.20e1",
+        "120e-1",
+        "0e-99999",
+        "9007199254740993",
+        "1e999",
+    ] {
+        c.raw(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n").as_bytes());
+        assert_eq!(
+            c.read_line().trim_end(),
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")
+        );
+    }
+    for id in [
+        "1.5",
+        "9007199254740992.5",
+        "1.0000000000000000001",
+        "1e-99999",
+        "1001e-1",
+    ] {
+        c.raw(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n").as_bytes());
+        let response = c.read();
+        assert_eq!(response["error"]["code"], -32600, "{id}");
+        assert!(response["id"].is_null());
+    }
+    for id in ["NaN", "Infinity", "-Infinity"] {
+        c.raw(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n").as_bytes());
+        assert_eq!(c.read()["error"]["code"], -32700);
+    }
+    // No malformed request, absent-ID notification or explicit null ID can
+    // execute a tool, regardless of which method name it carries.
+    for request in [
+        json!({"id":1,"method":"tools/call","params":{"name":"oms_inbox"}}),
+        json!({"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"oms_inbox"}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oms_inbox","_meta":{META:"2026-07-28"}}}),
+    ] {
+        c.raw(format!("{request}\n").as_bytes());
+        assert!(c.read()["error"].is_object());
+    }
+    for params in [
+        json!({"name":"oms_inbox"}),
+        json!({"name":"oms_peer_start","arguments":{"kind":"consult","prompt":"ignored"}}),
+        Value::Null,
+    ] {
+        c.raw(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","method":"tools/call","params":params})
+            )
+            .as_bytes(),
+        );
+    }
+    assert_eq!(c.call("ping", json!({}))["result"], json!({}));
+    assert!(!source.join("last-call.json").exists());
+    assert!(!repo.join(".oms").exists());
+    let frame = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n";
     let exact = format!(
-        "{}{{\"id\":99,\"method\":\"ping\"}}\n",
-        " ".repeat(oms_mcp_server::MAX_REQUEST_BYTES - 26)
+        "{}{frame}",
+        " ".repeat(oms_mcp_server::MAX_REQUEST_BYTES - frame.len())
     );
     assert_eq!(exact.len(), oms_mcp_server::MAX_REQUEST_BYTES);
     c.raw(exact.as_bytes());
@@ -7479,11 +7798,23 @@ fn transport_bounds() {
     assert_eq!(c.read()["error"]["code"], -32600);
     let deep = format!("{}0{}\n", "[".repeat(2000), "]".repeat(2000));
     c.raw(deep.as_bytes());
+    assert_eq!(c.read()["error"]["code"], -32700);
+    assert_eq!(c.call("ping", Value::Null)["error"]["code"], -32602);
+    c.raw(
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":"i".repeat(1025),"method":"ping"})
+        )
+        .as_bytes(),
+    );
     assert_eq!(c.read()["error"]["code"], -32600);
-    assert_eq!(c.call("ping", Value::Null)["result"], json!({}));
-    c.raw(format!("{}\n", json!({"id":"i".repeat(1025),"method":"ping"})).as_bytes());
-    assert_eq!(c.read()["error"]["code"], -32600);
-    c.raw(format!("{}\n", json!({"id":1,"method":"m".repeat(129)})).as_bytes());
+    c.raw(
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"m".repeat(129)})
+        )
+        .as_bytes(),
+    );
     assert_eq!(c.read()["error"]["code"], -32600);
     let flag = AtomicBool::new(false);
     let mut output = Vec::new();
@@ -7491,7 +7822,7 @@ fn transport_bounds() {
         &source,
         &repo,
         &flag,
-        &mut std::io::Cursor::new(b"{\"id\":992,\"method\":\"ping\"}"),
+        &mut std::io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":992,\"method\":\"ping\"}"),
         &mut output,
         pinned(&source, config(false, false)),
     )
@@ -7546,6 +7877,439 @@ fn transport_bounds() {
         );
     }
 }
+// March 2025 still requires JSON-RPC batches; later versions removed them.
+// The panel runtime queue must remain the sole execution path for every
+// runtime member, and a frame must not change protocol era midway through.
+fn legacy_batches() {
+    fn initialize(c: &mut Client, version: &str) {
+        assert_eq!(c.call("initialize", json!({"protocolVersion":version,"capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}))["result"]["protocolVersion"], version);
+    }
+    fn send(c: &mut Client, frame: &Value) {
+        c.raw(format!("{frame}\n").as_bytes());
+    }
+    let t = Temp::new();
+    let source = t.source();
+    let repo = t.repo();
+    let mut c = Client::new(&source, &repo, true, true, false);
+    let ping = json!({"jsonrpc":"2.0","id":1001,"method":"ping"});
+    let tool =
+        json!({"jsonrpc":"2.0","id":1002,"method":"tools/call","params":{"name":"oms_inbox"}});
+    let notification = json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"oms_peer_start","arguments":{"kind":"consult","prompt":"ignored"}}});
+    send(&mut c, &json!([ping]));
+    assert_eq!(c.read()["error"]["code"], -32600);
+    initialize(&mut c, "2025-03-26");
+    send(
+        &mut c,
+        &json!([ping, notification, false, {"jsonrpc":"2.0","id":1003,"method":"ping","params":[]}]),
+    );
+    let responses = c.read();
+    assert_eq!(
+        responses,
+        json!([
+            {"jsonrpc":"2.0","id":1001,"result":{}},
+            {"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request: expected object"}},
+            {"jsonrpc":"2.0","id":1003,"error":{"code":-32602,"message":"invalid params: expected object"}}
+        ])
+    );
+    // Invalid members still reserve their valid IDs and can be cancelled.
+    send(
+        &mut c,
+        &json!([
+            {"jsonrpc":"2.0","id":"bad-member","method":"ping","params":[]},
+            {"jsonrpc":"2.0","id":"bad-member","method":"ping"}
+        ]),
+    );
+    assert_eq!(
+        c.read()["error"]["message"],
+        "invalid request: duplicate active id"
+    );
+    send(
+        &mut c,
+        &json!([
+            {"jsonrpc":"2.0","id":"cancel-bad","method":"ping","params":[]},
+            {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancel-bad"}}
+        ]),
+    );
+    assert_eq!(c.call("ping", json!({}))["result"], json!({}));
+    send(
+        &mut c,
+        &json!([notification, {"jsonrpc":"2.0","method":"notifications/initialized"}]),
+    );
+    assert_eq!(c.call("ping", json!({}))["result"], json!({}));
+    let numbered: Vec<_> = (2000..2017)
+        .map(|id| json!({"jsonrpc":"2.0","id":id,"method":"ping"}))
+        .collect();
+    for frame in [json!([]), json!(numbered)] {
+        send(&mut c, &frame);
+        assert_eq!(c.read()["error"]["code"], -32600);
+    }
+    send(&mut c, &json!(&numbered[..16]));
+    assert_eq!(c.read().as_array().unwrap().len(), 16);
+    send(&mut c, &json!([[ping], ping]));
+    let nested = c.read();
+    assert_eq!(nested[0]["error"]["code"], -32600);
+    assert_eq!(nested[1]["result"], json!({}));
+    for foreign in [
+        json!({"jsonrpc":"2.0","id":1004,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}),
+        json!({"jsonrpc":"2.0","id":1004,"method":"tools/list","params":{"_meta":modern()}}),
+        json!({"jsonrpc":"2.0","id":1004,"method":"ping","params":{"_meta":{META:"2025-06-18"}}}),
+    ] {
+        for frame in [json!([tool, foreign]), json!([foreign, tool])] {
+            send(&mut c, &frame);
+            assert_eq!(c.read()["error"]["code"], -32600);
+        }
+    }
+    assert!(!source.join("last-call.json").exists());
+    assert!(!repo.join(".oms").exists());
+    initialize(&mut c, "2025-06-18");
+    send(
+        &mut c,
+        &json!([{"jsonrpc":"2.0","id":1005,"method":"ping","params":{"_meta":{META:"2025-03-26"}}}]),
+    );
+    assert_eq!(c.read()["error"]["code"], -32600);
+
+    std::fs::create_dir(repo.join(".oms")).unwrap();
+    let mut panel = Client::with_depth(&source, &repo, "chatgpt-panel", false, false, "0".as_ref());
+    initialize(&mut panel, "2025-03-26");
+    let snapshot = json!({"schema":1,"kind":"oms-panel-snapshot","dashboard":{"scope":"repository","currentRoom":null,"project":"demo","goal":"Check batch queue","active":null,"activeAttempts":[],"attention":[]}});
+    fixture_settings(
+        &source,
+        json!({"snapshotGate":true,"stdout":snapshot.to_string()}),
+    );
+    send(
+        &mut panel,
+        &json!([
+            {"jsonrpc":"2.0","id":9001,"method":"tools/call","params":{"name":"oms_panel_snapshot","arguments":{}}},
+            {"jsonrpc":"2.0","id":9002,"method":"ping"}
+        ]),
+    );
+    until(|| source.join("snapshot-ready").exists());
+    let snapshot_pid = record(&source)["pid"].clone();
+    assert_eq!(panel.call("ping", json!({}))["result"], json!({}));
+    assert_eq!(
+        panel.call("resources/read", json!({"uri":"ui://oms/home/v2.html"}))["result"]["contents"]
+            [0]["uri"],
+        "ui://oms/home/v2.html"
+    );
+    for id in 9010..9018 {
+        send(
+            &mut panel,
+            &json!([{"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"oms_list_approvals","arguments":{}}}]),
+        );
+    }
+    send(
+        &mut panel,
+        &json!([
+            {"jsonrpc":"2.0","id":9020,"method":"tools/call","params":{"name":"oms_list_approvals","arguments":{}}},
+            notification,
+            {"jsonrpc":"1.0","id":9021,"method":"tools/call","params":{"name":"oms_list_approvals"}},
+            {"jsonrpc":"1.0","id":9022,"method":"ping"},
+            {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9022}},
+            [ping]
+        ]),
+    );
+    let full = panel.read();
+    assert_eq!(full.as_array().unwrap().len(), 3);
+    assert_eq!(full[0]["id"], 9020);
+    assert_eq!(full[0]["error"]["code"], -32000);
+    assert_eq!(full[1]["error"]["code"], -32600);
+    assert_eq!(full[2]["error"]["code"], -32600);
+    assert_eq!(record(&source)["pid"], snapshot_pid);
+    std::fs::write(source.join("snapshot-release"), "").unwrap();
+    let ready = panel.read();
+    assert_eq!(ready.as_array().unwrap().len(), 2);
+    assert_eq!(ready[0]["id"], 9001);
+    assert_eq!(payload(&ready[0])["dashboard"]["project"], "demo");
+    assert_eq!(ready[1]["id"], 9002);
+    assert_eq!(ready[1]["result"], json!({}));
+    for id in 9010..9018 {
+        let queued = panel.read();
+        assert_eq!(queued.as_array().unwrap().len(), 1);
+        assert_eq!(queued[0]["id"], id);
+        assert_eq!(payload(&queued[0])["approvals"], json!([]));
+    }
+}
+
+fn request_cancellation() {
+    let send = |client: &mut Client, message: &Value| {
+        client.raw(format!("{message}\n").as_bytes());
+    };
+    for profile in ["core", "full", "chatgpt-panel", "mcp-app"] {
+        for batch in [false, true] {
+            let t = Temp::new();
+            let source = t.source();
+            let repo = t.repo();
+            std::fs::create_dir(repo.join(".oms")).unwrap();
+            let arguments = if profile == "mcp-app" {
+                use std::os::unix::fs::PermissionsExt;
+                let dir = source.join("test-config/oh-my-setting");
+                std::fs::create_dir_all(&dir).unwrap();
+                let map = dir.join("desktop-projects.json");
+                std::fs::write(&map, json!({"fixture":repo}).to_string()).unwrap();
+                std::fs::set_permissions(map, std::fs::Permissions::from_mode(0o600)).unwrap();
+                json!({"project":"fixture"})
+            } else {
+                json!({})
+            };
+            let snapshot = json!({"schema":1,"kind":"oms-panel-snapshot","dashboard":{"scope":"repository","currentRoom":null,"project":"demo","active":null,"activeAttempts":[],"attention":[]}});
+            fixture_settings(
+                &source,
+                json!({"snapshotGate":true,"recordAll":true,"stdout":snapshot.to_string()}),
+            );
+            let mut client =
+                Client::with_depth(&source, &repo, profile, false, false, "0".as_ref());
+            let version = if batch { "2025-03-26" } else { "2025-06-18" };
+            assert_eq!(client.call("initialize", json!({"protocolVersion":version,"capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}))["result"]["protocolVersion"], version);
+            let mut running = json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"oms_panel_snapshot","arguments":arguments}});
+            if !batch {
+                running["params"]["_meta"] = modern();
+            }
+            let queued = json!({"jsonrpc":"2.0","id":"queued","method":"tools/call","params":{"name":match profile {"full" => "oms_state_compact", "core" => "oms_repo_state", _ => "oms_panel_snapshot"},"arguments":if profile == "full" {json!({"apply":true})} else {arguments.clone()}}});
+            let survivor = json!({"jsonrpc":"2.0","id":"17","method":"tools/call","params":{"name":"oms_panel_snapshot","arguments":arguments}});
+            if batch {
+                send(&mut client, &json!([running, queued, survivor]));
+            } else {
+                send(&mut client, &running);
+                until(|| source.join("snapshot-ready").exists());
+                send(&mut client, &queued);
+                send(&mut client, &survivor);
+            }
+            until(|| source.join("snapshot-ready").exists());
+            for notification in [
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"queued"}}),
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"future"}}),
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"17","reason":[]}}),
+                json!({"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":"17"}}),
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":17.0}}),
+            ] {
+                send(&mut client, &notification);
+            }
+            // A request-shaped message must not cancel anything. The cheap
+            // ping also proves input consumed cancellation while work is held.
+            assert!(
+                client.call("notifications/cancelled", json!({"requestId":"17"}))["error"]
+                    .is_object()
+            );
+            assert_eq!(client.call("ping", json!({}))["result"], json!({}));
+            send(
+                &mut client,
+                &json!({"jsonrpc":"2.0","id":17,"method":"ping","params":[]}),
+            );
+            assert_eq!(
+                client.read()["error"]["message"],
+                "invalid request: duplicate active id"
+            );
+            send(&mut client, &survivor);
+            let duplicate = client.read();
+            assert!(duplicate["id"].is_null());
+            assert_eq!(duplicate["error"]["code"], -32600);
+            std::fs::write(source.join("snapshot-release"), "").unwrap();
+            let received = client.read();
+            let surviving = if batch {
+                assert_eq!(received.as_array().unwrap().len(), 1);
+                &received[0]
+            } else {
+                &received
+            };
+            assert_eq!(surviving["id"], "17");
+            good(surviving);
+            assert_eq!(client.call("ping", json!({}))["result"], json!({}));
+            let calls: Vec<Value> = std::fs::read_to_string(source.join("call-log.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                calls.len(),
+                2,
+                "queued work must never invoke its command: {calls:?}"
+            );
+            assert!(calls.iter().all(|call| call["argv"][0] == "dashboard"));
+            // Neither an unknown nor a completed cancellation poisons a later
+            // request using that identifier; no tombstone is retained.
+            send(
+                &mut client,
+                &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"17"}}),
+            );
+            for id in ["future", "17", "queued"] {
+                send(
+                    &mut client,
+                    &json!({"jsonrpc":"2.0","id":id,"method":"tools/list"}),
+                );
+                let reply = client.read();
+                assert_eq!(reply["id"], id);
+                assert!(reply["result"]["tools"].is_array());
+            }
+            // A batch with no surviving responses emits nothing, including no
+            // empty array. The following ping is the first visible response.
+            if batch {
+                send(
+                    &mut client,
+                    &json!([
+                    {"jsonrpc":"2.0","id":"cancel-in-frame","method":"ping"},
+                        {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancel-in-frame"}}
+                    ]),
+                );
+                assert_eq!(client.call("ping", json!({}))["result"], json!({}));
+            }
+        }
+    }
+}
+
+fn handoff_protocols() {
+    use std::sync::atomic::Ordering;
+    let t = Temp::new();
+    let source = t.source();
+    let repo = t.repo();
+    let stop = AtomicBool::new(false);
+    // An older build could have saved MODERN through initialize. Resume may
+    // preserve only legacy context; modern metadata never becomes session state.
+    for profile in [
+        ToolProfile::Core,
+        ToolProfile::Full,
+        ToolProfile::ChatGptPanel,
+        ToolProfile::McpApp,
+    ] {
+        let mut cfg = pinned(&source, config(false, false));
+        cfg.profile = profile;
+        let mut server = Server::new(&source, &repo, &stop, cfg).unwrap();
+        server.resume("2026-07-28");
+        server.resume("unknown");
+        let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+        let legacy = server.handle(&ping).unwrap();
+        assert_eq!(legacy["result"].to_string(), "{}");
+        assert_eq!(
+            server.handle(&json!([ping])).unwrap()["error"]["code"].as_i64(),
+            Some(-32600)
+        );
+        let modern =
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":modern()}});
+        assert_eq!(
+            server.handle(&modern).unwrap()["result"]["resultType"].as_str(),
+            Some("complete")
+        );
+        let missing = json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{META:"2026-07-28"}}});
+        assert_eq!(
+            server.handle(&missing).unwrap()["error"]["code"].as_i64(),
+            Some(-32602)
+        );
+        assert_eq!(server.handle(&ping).unwrap()["result"].to_string(), "{}");
+        server.resume("2025-03-26");
+        // Unsupported/modern hints also leave a supported legacy context intact.
+        server.resume("2026-07-28");
+        server.resume("unknown");
+        assert_eq!(
+            server.handle(&json!([ping])).unwrap()[0]["result"].to_string(),
+            "{}"
+        );
+        server.resume("2025-06-18");
+        assert_eq!(
+            server.handle(&json!([ping])).unwrap()["error"]["code"].as_i64(),
+            Some(-32600)
+        );
+    }
+    let mut notices = Vec::new();
+    oms_mcp_server::announce_list_changes(&mut notices).unwrap();
+    let notices: Vec<Value> = String::from_utf8(notices)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        notices,
+        vec![
+            json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
+            json!({"jsonrpc":"2.0","method":"notifications/resources/list_changed"})
+        ]
+    );
+
+    // A requested handoff ends reading at a frame boundary, then drains a
+    // runtime batch already accepted by the panel worker before returning.
+    struct Boundary<'a> {
+        remaining: &'a [u8],
+        reached: &'a AtomicBool,
+    }
+    impl std::io::Read for Boundary<'_> {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            unreachable!("BufRead boundary fixture")
+        }
+    }
+    impl BufRead for Boundary<'_> {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if self.remaining.is_empty() {
+                self.reached.store(true, Ordering::SeqCst);
+                Err(std::io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(self.remaining)
+            }
+        }
+        fn consume(&mut self, n: usize) {
+            self.remaining = &self.remaining[n..];
+        }
+    }
+    std::fs::create_dir(repo.join(".oms")).unwrap();
+    let snapshot = json!({"schema":1,"kind":"oms-panel-snapshot","dashboard":{"scope":"repository","currentRoom":null,"project":"demo","goal":"Drain before handoff","active":null,"activeAttempts":[],"attention":[]}});
+    fixture_settings(
+        &source,
+        json!({"snapshotGate":true,"stdout":snapshot.to_string()}),
+    );
+    let mut cfg = pinned(&source, config(false, false));
+    cfg.profile = ToolProfile::ChatGptPanel;
+    let server = Server::new(&source, &repo, &stop, cfg).unwrap();
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}});
+    let modern = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":modern()}});
+    let batch = json!([
+        {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"oms_panel_snapshot","arguments":{}}},
+        {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"oms_list_approvals","arguments":{}}},
+        {"jsonrpc":"2.0","id":5,"method":"ping"}
+    ]);
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}});
+    let bytes = format!("{init}\n{modern}\n{batch}\n{cancel}\n");
+    let reached = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let handoff = AtomicBool::new(true);
+    let mut input = Boundary {
+        remaining: bytes.as_bytes(),
+        reached: &reached,
+    };
+    let mut output = Vec::new();
+    let resumed = std::thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            let result = server.serve_connection(&mut input, &mut output, Some(&handoff));
+            finished.store(true, Ordering::SeqCst);
+            result
+        });
+        until(|| reached.load(Ordering::SeqCst) && source.join("snapshot-ready").exists());
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "handoff must await accepted runtime work"
+        );
+        std::fs::write(source.join("snapshot-release"), "").unwrap();
+        serving.join().unwrap().unwrap()
+    });
+    assert_eq!(resumed, Some("2025-03-26"));
+    let responses: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(
+        responses[0]["result"]["capabilities"]["tools"]["listChanged"],
+        true
+    );
+    assert_eq!(
+        responses[0]["result"]["capabilities"]["resources"]["listChanged"],
+        true
+    );
+    assert_eq!(responses[1]["result"]["resultType"], "complete");
+    assert_eq!(payload(&responses[2][0])["dashboard"]["project"], "demo");
+    assert_eq!(responses[2].as_array().unwrap().len(), 2);
+    assert_eq!(responses[2][1], json!({"jsonrpc":"2.0","id":5,"result":{}}));
+}
+
 fn raw_peer_paths() {
     use oms_mcp_server::value::{self, ToValue};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -7566,7 +8330,7 @@ fn raw_peer_paths() {
     let mut c = Client::new(&source, &repo, true, true, false);
     for kind in ["consult", "advise", "ask"] {
         c.id += 1;
-        c.raw(format!("{}\n",json!({"id":c.id,"method":"tools/call","params":{"name":"oms_peer_start","arguments":{"kind":kind,"prompt":"raw path question"}}})).as_bytes());
+        c.raw(format!("{}\n",json!({"jsonrpc":"2.0","id":c.id,"method":"tools/call","params":{"name":"oms_peer_start","arguments":{"kind":kind,"prompt":"raw path question"}}})).as_bytes());
         let response = value::from_str(&c.read_line()).unwrap();
         assert_eq!(response["result"]["isError"], false, "{response}");
         let payload = value::parse(
@@ -7645,7 +8409,7 @@ fn raw_peer_paths() {
         repo.clone()
     };
     let raw_repo = non_utf8_repo.to_value().to_string();
-    c.raw(format!("{{\"id\":999,\"method\":\"tools/call\",\"params\":{{\"name\":\"oms_inbox\",\"arguments\":{{\"repo\":{raw_repo}}}}}}}\n").as_bytes());
+    c.raw(format!("{{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"tools/call\",\"params\":{{\"name\":\"oms_inbox\",\"arguments\":{{\"repo\":{raw_repo}}}}}}}\n").as_bytes());
     bad(&c.read(), "repo must be valid UTF-8 text");
 }
 
@@ -8073,6 +8837,25 @@ fn graph_render() {
             "--ui-model"
         ])
     );
+    // Internal artifact compatibility must not put Python-only numbers on
+    // stdout. Preserve each request's ID and the other results in a batch.
+    fixture_settings(
+        &source,
+        json!({"stdout":r#"{"kind":"project","nodes":[],"edges":[],"counts":{"shown_nodes":NaN}}"#}),
+    );
+    assert_eq!(
+        c.tool("oms_project_graph_render", json!({}))["error"]["code"],
+        -32603
+    );
+    c.call("initialize", json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}));
+    c.raw(format!("{}\n",json!([
+        {"jsonrpc":"2.0","id":10001,"method":"tools/call","params":{"name":"oms_project_graph_render","arguments":{}}},
+        {"jsonrpc":"2.0","id":10002,"method":"ping"}
+    ])).as_bytes());
+    let mixed = c.read();
+    assert_eq!(mixed[0]["id"], 10001);
+    assert_eq!(mixed[0]["error"]["code"], -32603);
+    assert_eq!(mixed[1], json!({"jsonrpc":"2.0","id":10002,"result":{}}));
     for value in [
         "garbage".to_owned(),
         "[]".to_owned(),
@@ -8554,7 +9337,7 @@ fn peer_status_tasks() {
     assert_eq!(
         c.call(
             "tasks/get",
-            json!({"taskId":op,"_meta":{META:"2026-07-28"}})
+            json!({"taskId":op,"_meta":{META:"2026-07-28",CAPS:{}}})
         )["error"]["code"],
         -32021
     );
@@ -9860,7 +10643,7 @@ fn executor_injection() {
     let rows: Value = serde_json::from_str(include_str!("fixed-argv.json")).unwrap();
     for (i, row) in rows.as_array().unwrap().iter().enumerate() {
         let out = server
-            .handle(&json!({"id":i,"method":"tools/call","params":{"name":row["name"],"arguments":row["arguments"]}}))
+            .handle(&json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":row["name"],"arguments":row["arguments"]}}))
             .unwrap();
         let out: Value = serde_json::from_str(&out.to_string()).unwrap();
         good(&out);
@@ -10176,6 +10959,21 @@ fn fake_oms() {
             return;
         }
     }
+    if cfg["projectLead"] == true
+        && args.first().is_some_and(|v| v == "dashboard")
+        && !args.iter().any(|v| v == "--conversation-digest")
+    {
+        if let Some(code) = cfg["dashboardExit"].as_i64() {
+            std::process::exit(code as i32);
+        }
+        let main = cfg.get("projectMain").cloned().unwrap_or(Value::Null);
+        let unresolved = cfg["mainUnresolved"].as_bool().unwrap_or(false);
+        println!(
+            "{}",
+            json!({"schema":1,"kind":"oms-panel-snapshot","dashboard":{"scope":"repository","main":main,"mainUnresolved":unresolved}})
+        );
+        return;
+    }
     if args.first().is_some_and(|v| v == "dashboard")
         && args.iter().any(|v| v == "--conversation-digest")
     {
@@ -10425,6 +11223,10 @@ fn fake_oms() {
         assert!(arg("--request").is_none_or(|id| id == request));
         let path = source.join(format!("lead-fixture-{provider}"));
         let absent = !path.exists();
+        if absent && *provider == "codex" && cfg["mainLeadReceipt"].is_object() {
+            println!("{}", cfg["mainLeadReceipt"]);
+            return;
+        }
         let mut row = if absent {
             json!({"request":request,"status":"not_found"})
         } else {
@@ -10456,7 +11258,11 @@ fn fake_oms() {
                 row["status"] = json!("started");
                 std::fs::write(&path, row.to_string()).unwrap();
             }
-            "desktop-lead-status" => (),
+            "desktop-lead-status" => {
+                if cfg["mainLeadHeld"] == true && *provider == "codex" && !absent {
+                    row["mainLead"] = json!(true);
+                }
+            }
             other => panic!("unexpected lead command {other}"),
         }
         println!("{row}");
@@ -10898,7 +11704,7 @@ fn command_interruption() {
         let waiter = scope.spawn(|| {
             let mut s =
                 Server::new(&source, &repo, &flag, pinned(&source, config(false, false))).unwrap();
-            s.handle(&json!({"id":1,"method":"tools/call","params":{"name":"oms_inbox"}}))
+            s.handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oms_inbox"}}))
                 .unwrap()
         });
         until(|| source.join("last-call.json").is_file());
@@ -10937,7 +11743,7 @@ fn main() {
         let mut cfg = config(false, true);
         cfg.peer_owner = std::env::current_exe().unwrap();
         let mut s = Server::new(Path::new(&args[2]), Path::new(&args[3]), &flag, cfg).unwrap();
-        let v = s.handle(&json!({"id":1,"method":"tools/call","params":{"name":"oms_peer_start","arguments":{"kind":"consult","prompt":"q"}}})).unwrap();
+        let v = s.handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oms_peer_start","arguments":{"kind":"consult","prompt":"q"}}})).unwrap();
         println!("{v}");
         return;
     }
@@ -10952,7 +11758,7 @@ fn main() {
         let mut s =
             Server::with_executor(Path::new(&args[2]), Path::new(&args[3]), &flag, cfg, rec)
                 .unwrap();
-        let v = s.handle(&json!({"id":1,"method":"tools/call","params":{"name":"oms_peer_start","arguments":{"kind":"ask","prompt":"q"}}})).unwrap();
+        let v = s.handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oms_peer_start","arguments":{"kind":"ask","prompt":"q"}}})).unwrap();
         println!("{v}");
         return;
     }
@@ -10961,7 +11767,7 @@ fn main() {
         cfg.peer_owner = PathBuf::from("missing");
         let flag = AtomicBool::new(false);
         let mut server = Server::new(Path::new(&args[2]), Path::new(&args[3]), &flag, cfg).unwrap();
-        println!("{}",server.handle(&json!({"id":1,"method":"tools/call","params":{"name":"oms_peer_start","arguments":{"kind":"consult","prompt":"q"}}})).unwrap());
+        println!("{}",server.handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oms_peer_start","arguments":{"kind":"consult","prompt":"q"}}})).unwrap());
         return;
     }
     if args.get(1).is_some_and(|a| a == "--profile-check") {
@@ -10990,7 +11796,7 @@ fn main() {
         .unwrap();
         let v = s
             .handle(
-                &json!({"id":1,"method":"tools/call","params":{"name":"oms_inbox","arguments":{}}}),
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oms_inbox","arguments":{}}}),
             )
             .unwrap();
         good(&serde_json::from_str(&v.to_string()).unwrap());
@@ -11004,7 +11810,7 @@ fn main() {
         let mut s = Server::new(Path::new(&args[2]), Path::new(&args[3]), &flag, cfg).unwrap();
         let v = s
             .handle(
-                &json!({"id":1,"method":"tools/call","params":{"name":"oms_inbox","arguments":{}}}),
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oms_inbox","arguments":{}}}),
             )
             .unwrap();
         good(&serde_json::from_str(&v.to_string()).unwrap());
@@ -11020,7 +11826,7 @@ fn main() {
         let mut s = Server::new(Path::new(&args[2]), Path::new(&args[3]), &flag, cfg).unwrap();
         let v = s
             .handle(
-                &json!({"id":1,"method":"tools/call","params":{"name":"oms_open_panel","arguments":{}}}),
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oms_open_panel","arguments":{}}}),
             )
             .unwrap();
         println!("{v}");
@@ -11053,7 +11859,7 @@ fn main() {
         .unwrap();
         return;
     }
-    let cases: [(&str, fn()); 41] = [
+    let cases: [(&str, fn()); 44] = [
         ("lossless_values", lossless_values),
         ("raw_peer_paths", raw_peer_paths),
         ("parser_reference", parser_reference),
@@ -11087,6 +11893,9 @@ fn main() {
         ("command_interruption", command_interruption),
         ("discovery_protocols", discovery_protocols),
         ("transport_bounds", transport_bounds),
+        ("legacy_batches", legacy_batches),
+        ("request_cancellation", request_cancellation),
+        ("handoff_protocols", handoff_protocols),
         ("fixed_argv", fixed_argv),
         ("new_command_tools", new_command_tools),
         ("symbol_slice", symbol_slice),
@@ -11132,5 +11941,9 @@ fn main() {
     let flag = AtomicBool::new(false);
     let mut server =
         Server::new(&source, &repo, &flag, pinned(&source, config(false, false))).unwrap();
-    assert!(server.handle(&json!({"method":"ping"})).is_none());
+    assert!(
+        server
+            .handle(&json!({"jsonrpc":"2.0","method":"ping"}))
+            .is_none()
+    );
 }

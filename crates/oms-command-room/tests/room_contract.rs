@@ -1395,6 +1395,160 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
             );
             assert_ne!(closed_main.0, 0);
             assert_eq!(fs::read(&log).unwrap(), before);
+
+            let mut native_main = terminal.clone();
+            native_main.attempt_id = "main-attempt".into();
+            native_main.terminal = false;
+            native_main.state = "working".into();
+            for (key, value) in [
+                ("panel_room_participant", "owner"),
+                ("panel_role", "main"),
+                ("panel_owner", "codex"),
+                ("panel_harness", "codex"),
+                ("panel_coordination", "lead-main"),
+                ("panel_main_lead_provider", "codex"),
+            ] {
+                native_main.refs.set(key, value);
+            }
+            native_main
+                .refs
+                .set("panel_session_digest", digest.as_str());
+            let native_lead =
+                |action, provider, extra: &[&str], attempts: &[oms_command_room::Attempt]| {
+                    let mut values = vec![
+                        action,
+                        "--id",
+                        "ask-room",
+                        "--conversation-digest",
+                        &digest,
+                        "--provider",
+                        provider,
+                    ];
+                    values.extend_from_slice(extra);
+                    run_with_services(&args(&values), &repo.0, &STOP, &FixtureServices(attempts))
+                };
+            let current = std::slice::from_ref(&native_main);
+            for action in ["desktop-lead-status", "desktop-lead-open"] {
+                let main = success(native_lead(action, "codex", &[], current));
+                assert_eq!(main.text("status"), "main");
+                assert!(main["request"].is_null());
+                assert_eq!(main.text("room"), "ask-room");
+                assert_eq!(main.text("participant"), "owner");
+                assert_eq!(main.text("attempt"), "main-attempt");
+                assert_eq!(main.text("provider"), "codex");
+                assert_eq!(main.text("harness"), "codex");
+                assert_eq!(main.text("coordination"), "lead-main");
+                assert_eq!(main.text("role"), "main");
+                assert_eq!(
+                    fs::read(&log).unwrap(),
+                    before,
+                    "Main does not reserve a peer"
+                );
+                let empty = success(lead("desktop-lead-status", &digest, "codex", &[]));
+                assert_ne!(
+                    native_lead(
+                        action,
+                        "codex",
+                        &["--request", empty.text("request")],
+                        current
+                    )
+                    .0,
+                    0,
+                    "a Main cannot be addressed as its previous child slot"
+                );
+            }
+            assert_eq!(
+                success(native_lead("desktop-lead-status", "claude", &[], current)).text("status"),
+                "not_found",
+                "another provider retains its own slot"
+            );
+            for (key, value) in [
+                ("panel_room_participant", "foreign"),
+                ("panel_role", "worker"),
+                ("panel_owner", "claude"),
+                ("panel_harness", "pi"),
+                ("panel_coordination", "dedicated"),
+                ("panel_main_lead_provider", "claude"),
+                ("panel_room", "foreign-room"),
+                ("panel_session_digest", "foreign-consumer"),
+            ] {
+                let mut invalid = native_main.clone();
+                invalid.refs.set(key, value);
+                assert_ne!(
+                    native_lead("desktop-lead-open", "codex", &[], &[invalid]).0,
+                    0,
+                    "inconsistent Main lifecycle must not start a peer: {key}"
+                );
+            }
+            for field in ["panel_coordination", "panel_main_lead_provider"] {
+                let mut invalid = native_main.clone();
+                invalid.refs.remove(field);
+                assert_ne!(
+                    native_lead("desktop-lead-open", "codex", &[], &[invalid]).0,
+                    0
+                );
+            }
+            let mut invalid = native_main.clone();
+            invalid.provider = "claude".into();
+            assert_ne!(
+                native_lead("desktop-lead-open", "codex", &[], &[invalid]).0,
+                0
+            );
+            let mut invalid = native_main.clone();
+            invalid.state = "done".into();
+            assert_ne!(
+                native_lead("desktop-lead-open", "codex", &[], &[invalid]).0,
+                0
+            );
+            let mut duplicate = native_main.clone();
+            duplicate.attempt_id = "second-main".into();
+            assert_ne!(
+                native_lead(
+                    "desktop-lead-open",
+                    "codex",
+                    &[],
+                    &[native_main.clone(), duplicate]
+                )
+                .0,
+                0
+            );
+            let mut legacy_duplicate = native_main.clone();
+            legacy_duplicate.attempt_id = "legacy-main".into();
+            legacy_duplicate.refs.remove("panel_room_id");
+            legacy_duplicate.refs.set("panel_room", "ask-room");
+            legacy_duplicate.refs.remove("panel_coordination");
+            legacy_duplicate.refs.remove("panel_main_lead_provider");
+            assert_ne!(
+                native_lead(
+                    "desktop-lead-open",
+                    "codex",
+                    &[],
+                    &[native_main.clone(), legacy_duplicate]
+                )
+                .0,
+                0,
+                "legacy Room references cannot hide a competing Main"
+            );
+            for pi in [false, true] {
+                let mut legacy = native_main.clone();
+                legacy.refs.remove("panel_main_lead_provider");
+                legacy.refs.remove("panel_coordination");
+                if pi {
+                    legacy.refs.set("panel_harness", "pi");
+                    legacy.refs.set("panel_coordination", "dedicated");
+                }
+                assert_eq!(
+                    success(native_lead("desktop-lead-status", "codex", &[], &[legacy]))
+                        .text("status"),
+                    "not_found",
+                    "legacy and dedicated Pi owners keep separate provider slots"
+                );
+            }
+            assert_eq!(
+                fs::read(&log).unwrap(),
+                before,
+                "all role checks are read-only"
+            );
             let mut requests = std::collections::BTreeSet::new();
             for (provider, canonical, title) in [
                 ("codex", "codex", "OMS Lead · Codex"),
@@ -1457,6 +1611,33 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
                 let bytes = fs::read(&log).unwrap();
                 let recovered = success(lead("desktop-lead-status", &digest, canonical, &[]));
                 assert_eq!(recovered, linked);
+                if provider == "codex" {
+                    let mut held = linked.clone();
+                    held.set("mainLead", true);
+                    assert_eq!(
+                        success(native_lead("desktop-lead-status", provider, &[], current)),
+                        held,
+                        "an existing child receipt stays observable, marked read-only, after the Main changes role"
+                    );
+                    assert!(linked.get("mainLead").is_none());
+                    let mut twin = native_main.clone();
+                    twin.attempt_id = "twin-main".into();
+                    let twins = [native_main.clone(), twin];
+                    assert_ne!(
+                        native_lead("desktop-lead-status", provider, &[], &twins).0,
+                        0,
+                        "duplicate live Mains never unlock a retained child"
+                    );
+                    assert!(
+                        !success(native_lead(
+                            "desktop-lead-open",
+                            provider,
+                            &["--request", request],
+                            current
+                        ))
+                        .flag("fresh")
+                    );
+                }
                 assert!(!open().flag("fresh"));
                 let prior = success(run(
                     &repo,

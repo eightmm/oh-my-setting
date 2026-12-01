@@ -49,12 +49,15 @@ function createdElement(tag, registry) {
 async function panel(projects, dashboard = {}, options = {}) {
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, new Element()]));
   const get = id => elements.get(id);
+  // The movable Main card keeps its real controls when it joins the Lead roster.
+  get('main-card').append(...['avatar','main-name','main-lead-badge','main-status','header-main'].map(get));
+  get('main-anchor').append(get('main-card'));
   get('launch').elements = {main:{value:'codex'}};
   get('launch').reset = () => { get('brief').value = ''; };
   const window = new EventTarget();
   window.scrollTo = (_x,y) => { window.scrollY = y; };
   const calls = [];
-  const host = {modes:[],contexts:[],status:null, failStart:true, replies:[], links:[], messages:[], notices:[], tools:options.tools, toolError:options.toolError};
+  const host = {modes:[],contexts:[],status:null, failStart:true, replies:[], links:[], messages:[], notices:[], notifications:[], tools:options.tools, toolError:options.toolError};
   function notify(payload) {
     window.dispatchEvent(Object.assign(new Event('message'), {
       source:window.parent, origin:'https://oms.example', data:{jsonrpc:'2.0', ...payload}
@@ -87,6 +90,7 @@ async function panel(projects, dashboard = {}, options = {}) {
     if (!method) { host.replies.push(JSON.parse(JSON.stringify(message))); return; }
     if (id == null) {
       host.notices.push(method);
+      host.notifications.push(JSON.parse(JSON.stringify(message)));
       if (method === 'ui/notifications/initialized' && options.initialOpen) {
         for (const [kind, openParams] of options.initialOpen) queueMicrotask(() => notify({method:'ui/notifications/tool-' + kind, params:openParams}));
       }
@@ -96,6 +100,7 @@ async function panel(projects, dashboard = {}, options = {}) {
     if (method === 'ui/initialize') {
       host.initialize = params;
       result = {hostInfo:{name:options.host || 'Codex',version:options.version},hostContext:options.hostContext??{displayMode:options.mode,availableDisplayModes:options.modes,locale:options.locale},hostCapabilities:{openLinks:options.openLinks ? {} : undefined,message:options.message ? {text:{}} : undefined,experimental:options.compose ? {"openai/message":{}} : {},updateModelContext:options.context ? {text:{},structuredContent:{}} : undefined}};
+      if (options.holdInitialize) { host.releaseInitialize = () => notify({id,result}); return; }
     }
     if (method === 'ui/request-display-mode') {
       host.modes.push(params.mode);
@@ -143,6 +148,7 @@ async function panel(projects, dashboard = {}, options = {}) {
   const root=new Element(), colors=new Map();
   root.style={setProperty:(k,v)=>colors.set(k,v),removeProperty:k=>colors.delete(k),getPropertyValue:k=>colors.get(k)??''};
   const document = {documentElement:root,getElementById:get, createElement:tag => createdElement(tag, elements), title:'',
+    querySelector: selector => selector === 'main' ? options.contentRoot : null,
     querySelectorAll: selector => staticNodes.filter(node => node.attributes.has(selector.slice(1, -1)))};
   class Option extends Element { tagName = 'option'; constructor(text = '', value = text) { super(); this.textContent = text; this.value = value; } }
   // Opt-in only: the default document stays plain so the panel's optional calls stay exercised.
@@ -155,6 +161,7 @@ async function panel(projects, dashboard = {}, options = {}) {
     k==='border-radius'?v.trim().split(/\s+/).every((p,i)=>i<4 && /^(?:0|(?:\d+|\d*\.\d+)(?:px|r?em|%))$/i.test(p)):
     k==='font-family' && v.split(',').every(f=>/^(?:"[^"]+"|'[^']+'|[a-z_-][a-z0-9_-]*(?:\s+[a-z_-][a-z0-9_-]*)*)$/i.test(f.trim())));
   const context = createContext({window, document, Option, TextEncoder, CSS:{supports:cssSupports}, setTimeout, clearTimeout,
+    ResizeObserver:options.ResizeObserver, MutationObserver:options.MutationObserver,
     crypto:{randomUUID,subtle:{async digest(algorithm,bytes){assert.equal(algorithm,'SHA-256');return createHash('sha256').update(bytes).digest();}}},
     ...options.timers, ...(options.navigator && {navigator:options.navigator}), ...(options.storage && {localStorage:options.storage})});
   runInContext(script, context);
@@ -234,7 +241,7 @@ test('Main launch uses all selected Lead preferences only when the user submits'
   await p.event('launch','submit');
   const request=p.calls.find(c=>c.name==='oms_start_main').args;
   assert.equal(request.main,'claude');
-  assert.equal(request.goal,'Requested provider Leads: Codex, Claude, AGY. Check the release.');
+  assert.equal(request.goal,'Requested provider Leads: Codex, AGY. Check the release.');
 });
 
 for (const edit of ['none','whitespace','brief','leads','main']) {
@@ -343,6 +350,88 @@ test('teardown acknowledges the host and discards late reads without sending mor
   assert.equal(p.get('view').hidden, true);
   assert.equal(p.calls.length, mark);
 });
+
+function panelSizeFixture(observer = 'resize') {
+  const jobs = new Map(), observers = [], dimensions = {width:640.2,height:420.1};
+  const contentRoot = new Element();
+  contentRoot.getBoundingClientRect = () => dimensions;
+  class Observer {
+    constructor(callback) { this.callback = callback; observers.push(this); }
+    observe(target) { this.target = target; }
+    disconnect() { this.disconnected = true; }
+  }
+  const frames = () => [...jobs].filter(([, job]) => job.ms < 100);
+  return {dimensions, observers, frames, options:{contentRoot,
+    ...(observer === 'resize' ? {ResizeObserver:Observer} : observer === 'mutation' ? {MutationObserver:Observer} : {}),
+    timers:{setTimeout(fn,ms) { const id=Symbol(); jobs.set(id,{fn,ms}); return id; },clearTimeout(id) { jobs.delete(id); }}},
+    flush() { for (const [id,job] of frames()) { jobs.delete(id); job.fn(); } }
+  };
+}
+const sizeNotices = p => p.host.notifications.filter(n => n.method === 'ui/notifications/size-changed');
+
+test('conversation size reports start after initialization and coalesce content growth and shrink without moving focus', async () => {
+  const f = panelSizeFixture(), p = await panel(['one'],{}, {...f.options,holdInitialize:true});
+  assert.equal(sizeNotices(p).length,0);
+  assert.equal(f.observers.length,0);
+  p.host.releaseInitialize();await setImmediate();
+  assert.equal(p.host.notices[0],'ui/notifications/initialized');
+  assert.equal(f.observers[0].target,f.options.contentRoot);
+  p.document.activeElement=p.get('brief');
+  // A host viewport larger than the content must not pin the next content height.
+  p.document.documentElement.clientHeight=1200;
+  f.observers[0].callback();f.observers[0].callback();
+  assert.equal(f.frames().length,1);f.flush();
+  assert.deepEqual(sizeNotices(p).map(n=>n.params),[{width:641,height:421}]);
+  Object.assign(f.dimensions,{width:640.2,height:800.8});f.observers[0].callback();f.flush();
+  Object.assign(f.dimensions,{width:320,height:220});f.observers[0].callback();f.observers[0].callback();f.flush();
+  f.observers[0].callback();f.flush();
+  assert.deepEqual(sizeNotices(p).map(n=>n.params),[{width:641,height:421},{width:641,height:801},{width:320,height:220}]);
+  assert.ok(sizeNotices(p).every(n=>n.jsonrpc==='2.0'&&!('id' in n)));
+  for (const dimensions of [{width:0,height:220},{width:320,height:NaN},{width:Infinity,height:220}]) {
+    Object.assign(f.dimensions,dimensions);f.observers[0].callback();f.flush();
+  }
+  assert.equal(sizeNotices(p).length,3);
+  assert.equal(p.document.activeElement,p.get('brief'));
+  assert.equal(p.get('brief').focused,undefined);
+});
+
+for (const observer of ['mutation','none']) {
+  test('conversation size uses initial measurement and window resize with ' + observer + ' fallback',async()=>{
+    const f=panelSizeFixture(observer),p=await panel(['one'],{},f.options);
+    f.flush();assert.equal(sizeNotices(p).length,1);
+    Object.assign(f.dimensions,{width:350,height:290});
+    if (observer==='mutation') {
+      assert.equal(f.observers[0].target,f.options.contentRoot);
+      f.observers[0].callback();
+    }
+    p.window.dispatchEvent(new Event('resize'));
+    p.window.dispatchEvent(new Event('resize'));
+    assert.equal(f.frames().length,1);f.flush();
+    assert.deepEqual(sizeNotices(p).at(-1).params,{width:350,height:290});
+    p.window.dispatchEvent(new Event('pagehide'));
+    if (observer==='mutation') assert.equal(f.observers[0].disconnected,true);
+  });
+}
+
+for (const close of ['teardown','pagehide']) {
+  const closePanel=p=>close==='teardown' ? p.notify({method:'ui/resource-teardown',id:'size-close',params:{}}) : p.window.dispatchEvent(new Event('pagehide'));
+  test(close + ' disconnects conversation size reporting and discards an already queued callback',async()=>{
+    const f=panelSizeFixture(),p=await panel(['one'],{},f.options);
+    const late=f.frames()[0][1].fn, observer=f.observers[0];
+    closePanel(p);
+    assert.equal(observer.disconnected,true);assert.equal(f.frames().length,0);
+    late();observer.callback();p.window.dispatchEvent(new Event('resize'));f.flush();
+    assert.equal(sizeNotices(p).length,0);
+    assert.equal(f.frames().length,0);
+    if(close==='teardown')assert.deepEqual(p.host.replies,[{jsonrpc:'2.0',id:'size-close',result:{}}]);
+  });
+  test(close + ' while initialization is pending cannot restart conversation notifications',async()=>{
+    const f=panelSizeFixture(),p=await panel(['one'],{}, {...f.options,holdInitialize:true});
+    closePanel(p);p.host.releaseInitialize();await setImmediate();f.flush();
+    assert.equal(p.host.notices.length,0);assert.equal(f.observers.length,0);
+    assert.equal(p.calls.length,0);
+  });
+}
 
 for (const failure of ['unavailable', 'different request']) {
   test('manual retry stays read-only when lookup returns ' + failure, async () => {
@@ -501,6 +590,135 @@ function leadStatus(args,status='not_started',projectKey='b'.repeat(64)){
   const leads=['codex','claude','agy'].map((provider,i)=>({provider,status,requestId:'12345678-1234-8234-9234-123456789ab'+i}));
   return {projectKey,room:args.room,leads:leads.filter(r=>(!args.provider || r.provider===args.provider) && (!args.providers || args.providers.includes(r.provider)))};
 }
+function mainLeadDashboard() {
+  const direct={room:main.room,participant:'direct-child',parent:main.participant,role:'worker',provider:'claude',joined:true,label:'Direct checks'};
+  return {...dashboard,conversationMain:{...main,coordination:'lead-main',mainLeadProvider:'codex',attempt:'m',participants:[lead,direct]},
+    conversationAttempts:[...dashboard.conversationAttempts.map(r=>r.id==='m'?{...r,tool:'panel-main',coordination:'lead-main',mainLeadProvider:'codex'}:{...r}),
+      {id:'direct-run',room:main.room,participant:direct.participant,parentAttempt:'m',role:'worker',provider:'claude',state:'working',taskTitle:'Direct checks'}]};
+}
+function mainLeadStatus(args,status='not_started') {
+  const value=leadStatus(args,status);
+  value.leads=value.leads.map(row=>row.provider==='codex'?{provider:'codex',status:'main',requestId:null,latestTurn:null,
+    participant:main.participant,attempt:'m',harness:'codex',coordination:'lead-main',role:'main'}:row);
+  return value;
+}
+function descendants(node) { return [node,...(node.children||[]).filter(c=>c&&typeof c==='object').flatMap(descendants)]; }
+
+test('a marked Main is one Lead in the roster, keeps its own conversation and exposes exact direct workers',async()=>{
+  const d=mainLeadDashboard(),uri='codex://threads/01234567-89ab-cdef-0123-456789abcdef';
+  const p=await panel(['one'],d,{locale:'en',openLinks:true,tools:{
+    [managedRead]:a=>mainLeadStatus(a),
+    [managedOpen]:a=>mainLeadStatus(a,'ready'),
+    oms_panel_chat:a=>({...a,source:'room',provider:'codex',self:true,nativeUri:uri,messages:[]}),
+    oms_worker_output:a=>({structuredContent:{projectKey:a.projectKey,room:a.room,leadAttempt:a.leadAttempt,
+      workerAttempt:a.workerAttempt,status:'running',source:null,text:null,truncated:false}}),
+  }});
+  assert.equal(p.get('main-name').textContent,'OMS Lead · Codex');
+  assert.equal(p.get('main-lead-badge').hidden,false);
+  const first=p.get('leads').children[0];
+  assert.equal(descendants(p.get('leads')).filter(n=>n===p.get('main-card')).length,1);
+  assert.ok(descendants(first).includes(p.get('header-main')));
+  assert.match(first.textContent,/Direct checks/);
+  assert.match(first.textContent,/Codex assignment.*Verifying/,'existing same-provider work stays visible');
+  assert.equal(p.run("lSl.get('codex').connect.hidden"),true);
+  assert.equal(p.run("lSl.get('codex').open.hidden"),true);
+  assert.equal(p.calls.filter(c=>c.name===managedOpen).length,0);
+  await p.event('header-main','click');
+  assert.deepEqual(p.host.links,[uri]);
+  assert.deepEqual({...p.calls.find(c=>c.name==='oms_panel_chat').args},{project:'one',room:main.room,participant:main.participant});
+  await p.event('open-leads','click');
+  const opened=p.calls.find(c=>c.name===managedOpen);
+  assert.deepEqual([...opened.args.providers],['claude','agy']);
+  assert.ok(!p.calls.some(c=>c.name===managedRead&&c.args.provider==='codex'));
+  const output=descendants(first).find(n=>n.className==='subtle worker-output-link');
+  assert.ok(output);output.dispatchEvent(new Event('click'));await setImmediate();
+  const read=p.calls.find(c=>c.name==='oms_worker_output');
+  assert.equal(read.args.leadAttempt,'m');assert.equal(read.args.workerAttempt,'direct-run');
+  assert.equal(read.args.room,main.room);
+});
+
+test('clearing the project returns a rostered Main card to its anchor',async()=>{
+  const p=await panel(['one'],mainLeadDashboard(),{locale:'en',tools:{[managedRead]:a=>mainLeadStatus(a)}});
+  assert.ok(descendants(p.get('leads')).includes(p.get('main-card')));
+  p.get('main-anchor').replaceChildren(); // a real DOM append moved the card out
+  p.run('clearProject()');
+  assert.deepEqual(p.get('main-anchor').children,[p.get('main-card')]);
+  assert.ok(!descendants(p.get('leads')).includes(p.get('main-card')));
+});
+
+test('an app-host Main Lead card offers no project consultation',async()=>{
+  const observed={id:'observed-main',tool:'panel-main',role:'main',room:'observed-room',provider:'codex',state:'working',coordination:'lead-main',mainLeadProvider:'codex'};
+  const p=await panel(['one'],{conversationBinding:'unconfirmed',currentRoom:observed.room,main:observed},{readOnly:true,locale:'en',tools:{
+    oms_list_projects:()=>({projects:['one'],projectKeys:{one:'b'.repeat(64)},binding:'catalog',readOnly:true,leadChat:true}),
+    [managedRead]:a=>({...leadStatus(a,'ready'),room:null})}});
+  assert.ok(descendants(p.get('leads').children[0]).includes(p.get('main-card')));
+  assert.equal(p.run("lSl.get('codex').open.hidden"),true);
+  assert.equal(p.run("lSl.get('claude').open.hidden"),false);
+});
+
+test('Main Lead identity is never inferred from provider, Pi, a stale snapshot or a foreign receipt',async()=>{
+  for(const alter of [
+    d=>delete d.conversationMain.coordination,
+    d=>d.conversationMain.harness='pi',
+    d=>d.conversationMain.attempt='foreign',
+    d=>d.conversationAttempts[0].participant='foreign',
+    d=>d.conversationBinding='ambiguous',
+  ]){
+    const d=mainLeadDashboard();alter(d);
+    const p=await panel(['one'],d,{locale:'en',tools:{[managedRead]:a=>mainLeadStatus(a)}});
+    assert.equal(p.get('main-lead-badge').hidden,true);
+    assert.ok(!descendants(p.get('leads')).includes(p.get('main-card')));
+    assert.equal(p.calls.filter(c=>c.name===managedOpen).length,0);
+  }
+  for(const changed of [{participant:'foreign'},{attempt:'foreign'},{harness:'pi'},{requestId:randomUUID()},{role:'worker'}]){
+    const p=await panel(['one'],mainLeadDashboard(),{tools:{[managedRead]:a=>{const v=mainLeadStatus(a);Object.assign(v.leads[0],changed);return v;}}});
+    assert.equal(p.get('open-leads').disabled,true);
+    await p.event('open-leads','click');assert.equal(p.calls.filter(c=>c.name===managedOpen).length,0);
+  }
+});
+
+test('saved peer opening excludes Main and a new Main attempt invalidates old controls',async()=>{
+  const d=mainLeadDashboard(),storage={getItem:k=>k.startsWith('oms.lead-conversations.')?'on':null};
+  const p=await panel(['one'],d,{storage,tools:{[managedRead]:a=>mainLeadStatus(a),[managedOpen]:a=>mainLeadStatus(a,'ready')}});
+  const opened=p.calls.filter(c=>c.name===managedOpen);
+  assert.equal(opened.length,1);assert.deepEqual([...opened[0].args.providers],['claude','agy']);
+  const old=p.run('lCtl');
+  d.conversationMain.attempt='next';d.conversationAttempts[0].id='next';
+  await p.event('refresh','click');
+  assert.notEqual(p.run('lCtl'),old);
+  assert.equal(p.get('open-leads').disabled,true,'old Main receipt is no longer usable');
+});
+
+test('read-only native Main observations join the Lead roster without conversation or action authority',async()=>{
+  for(const [provider,canonical,label]of[['codex','codex','Codex'],['claude','claude','Claude'],['agy','antigravity','AGY']]){
+    const observed={id:'observed-main',tool:'panel-main',role:'main',room:'observed-room',provider,state:'working',coordination:'lead-main',mainLeadProvider:canonical};
+    const d={conversationBinding:'unconfirmed',currentRoom:observed.room,main:observed};
+    const p=await panel(['one'],d,{readOnly:true,locale:'en'});
+    assert.equal(p.get('main-name').textContent,'OMS Lead · '+label);
+    assert.equal(p.get('main-lead-badge').hidden,false);
+    const index=['codex','claude','agy'].indexOf(provider);
+    assert.ok(descendants(p.get('leads').children[index]).includes(p.get('main-card')));
+    assert.equal(p.get('header-main').hidden,true);
+    assert.equal(p.get('new-goal').hidden,true);
+    await p.event('header-main','click');await p.event('open-leads','click');
+    assert.deepEqual(p.calls.map(c=>c.name),['oms_list_projects','oms_panel_snapshot']);
+    assert.equal(p.run('jMn()'),null);
+    for(const altered of [
+      {...d,conversationBinding:'ambiguous'},
+      {...d,currentRoom:'foreign'},
+      {...d,main:{...observed,state:'done'}},
+      {...d,main:{...observed,tool:'peer-ask'}},
+      {...d,main:{...observed,role:'worker'}},
+      {...d,main:{...observed,mainLeadProvider:'pi'}},
+    ]){
+      const q=await panel(['one'],altered,{readOnly:true,locale:'en'});
+      assert.equal(q.get('main-lead-badge').hidden,true);
+      assert.ok(!descendants(q.get('leads')).includes(q.get('main-card')));
+      assert.deepEqual(q.calls.map(c=>c.name),['oms_list_projects','oms_panel_snapshot']);
+    }
+  }
+});
+
 const startup=['oms_list_projects','oms_panel_snapshot','oms_list_approvals',managedRead];
 test('host appearance follows initialization and partial updates without reloading the project',async()=>{
   const primary='--color-background-primary', ink='--color-text-primary';
@@ -1420,7 +1638,7 @@ test('the launcher counts and normalizes the brief, and the container width sele
   assert.equal(count.textContent,'0 / 2,000');
   brief.value='x'.repeat(2000);await p.event('brief','input');
   assert.equal(count.textContent,'2,000 / 2,000');assert.equal(count.getAttribute('data-tone'),'muted');
-  assert.equal(p.get('start').textContent,'Start Codex as the new Main');
+  assert.equal(p.get('start').textContent,'Start Codex in the Main role');
   p.get('lead-claude').checked=true;await p.event('launch','change');
   assert.equal(count.getAttribute('data-tone'),'warn');
   assert.equal(count.textContent,'2,034 / 2,000');
@@ -2183,9 +2401,9 @@ test('new-goal Main cards show recorded weekly left from the shared usage read a
   // Weekly only, 20% left warns and 21% does not; a missing or null window stays unknown.
   assert.deepEqual(['codex','claude','antigravity','pi'].map(line),[['주간 20% 남음 · 2분 전','warn'],['주간 21% 남음 · 오래됨 · 45분 전','plain'],unknown,unknown]);
   await f.fire(1500);assert.equal(count(p,'oms_panel_usage'),1,'the usage strip reuses the launcher read');
-  assert.equal(p.get('start').textContent,'Codex로 새 Main 시작');
+  assert.equal(p.get('start').textContent,'Main 역할로 Codex 시작');
   p.get('launch').elements.main.value='agy';await p.event('launch','change');
-  assert.equal(p.get('start').textContent,'AGY로 새 Main 시작');
+  assert.equal(p.get('start').textContent,'Main 역할로 AGY 시작');
 });
 
 test('v43 new-goal board picker reads on open only, shows non-excluded picks and feeds a pick to issue review',async()=>{
@@ -2340,13 +2558,13 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
       tools:{oms_list_projects:()=>({projects:['one'],projectKeys:{one:key}})},
       toolError:rpcError
     });
-    assert.equal(s.run('hostToolsUnavailable'),false);
+    assert.equal(s.run('noHostTools'),false);
     assert.equal(s.get('host-retry').hidden,true);
     assert.equal(s.get('refresh').disabled,false);
     assert.equal(s.get('auto-refresh').disabled,false);
     s.host.toolError=null;
     await s.event('refresh','click');
-    assert.equal(s.run('hostToolsUnavailable'),false);
+    assert.equal(s.run('noHostTools'),false);
     assert.equal(s.get('goal').textContent,'Live after transient server error');
   }
 
@@ -2355,7 +2573,7 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
     locale:'en',
     tools:{oms_list_projects:()=>{if(initialToolError)throw new Error('server tool error');return {projects:['one'],projectKeys:{one:key}};}},
   });
-  assert.equal(toolIsErrorPanel.run('hostToolsUnavailable'),false);
+  assert.equal(toolIsErrorPanel.run('noHostTools'),false);
   assert.equal(toolIsErrorPanel.get('host-retry').hidden,true);
   assert.equal(toolIsErrorPanel.get('refresh').disabled,false);
   initialToolError=false;
@@ -2373,7 +2591,7 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
     tools:{oms_list_projects:()=>({projects:['one','two'],projectKeys:{one:key,two:'c'.repeat(64)}})},
     toolError:params=>{attempts.push(params.name);return activeError;}
   });
-  assert.equal(p.run('hostToolsUnavailable'),true);
+  assert.equal(p.run('noHostTools'),true);
   assert.equal(p.get('host-retry').hidden,false);
   assert.equal(p.get('host-retry').disabled,false);
   assert.equal(p.get('host-retry').textContent,'Retry');
@@ -2394,7 +2612,7 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
   assert.equal(p.get('project').textContent,'one');
   assert.equal(p.get('goal').textContent,'Rendered from initial open');
   assert.equal(p.get('main-name').textContent,'OMS Main · Codex');
-  assert.equal(p.run('hostToolsUnavailable'),true);
+  assert.equal(p.run('noHostTools'),true);
   assert.equal(p.get('host-retry').hidden,false);
   assert.equal(p.get('host-retry').disabled,false);
   assert.equal(p.get('refresh').disabled,true);
@@ -2433,7 +2651,7 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
   p.document.activeElement=p.get('host-retry');
   await p.event('host-retry','click');
   assert.deepEqual(attempts.slice(mark),['oms_list_projects']);
-  assert.equal(p.run('hostToolsUnavailable'),true);
+  assert.equal(p.run('noHostTools'),true);
   assert.equal(p.get('view').hidden,false);
   assert.equal(p.get('goal').textContent,'Rendered from initial open');
   assert.equal(p.get('host-retry').hidden,false);
@@ -2453,7 +2671,7 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
   activeError=null;
   p.document.activeElement=p.get('host-retry');
   await p.event('host-retry','click');
-  assert.equal(p.run('hostToolsUnavailable'),false);
+  assert.equal(p.run('noHostTools'),false);
   assert.equal(p.get('host-retry').hidden,true);
   assert.equal(p.get('host-retry').disabled,true);
   assert.equal(p.get('refresh').focused,1);
@@ -2486,14 +2704,14 @@ test('hostToolsUnavailable sets only for host transport refusal before any tools
   assert.equal(q.get('followup-main').disabled,false);
   q.host.tools.oms_panel_snapshot=()=>{throw new Error('server tool error');};
   await q.event('refresh','click');
-  assert.equal(q.run('hostToolsUnavailable'),false);
+  assert.equal(q.run('noHostTools'),false);
   q.host.tools.oms_panel_snapshot=args=>({dashboard:{...dashboard,project:args.project,goal:'Recovered live'}});
   await q.event('refresh','click');
   assert.equal(q.get('goal').textContent,'Recovered live');
   for(const laterError of [serverBusy,invalidParams,methodNotFound,ipcUnavailable]){
     q.host.toolError=laterError;
     await q.event('refresh','click');
-    assert.equal(q.run('hostToolsUnavailable'),false);
+    assert.equal(q.run('noHostTools'),false);
     assert.equal(q.get('host-retry').hidden,true);
     assert.equal(q.get('refresh').disabled,false);
     assert.equal(q.get('auto-refresh').disabled,false);

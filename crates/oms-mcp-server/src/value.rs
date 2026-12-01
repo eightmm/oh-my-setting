@@ -141,6 +141,48 @@ pub struct Number {
     integer: bool,
 }
 impl Number {
+    fn wire(raw: &str) -> Self {
+        Self {
+            spelling: raw.into(),
+            integer: !raw.contains(['.', 'e', 'E']),
+        }
+    }
+
+    /// MCP IDs are mathematical integers. Keep their original spelling and
+    /// decide from decimal digits, without a lossy floating-point round trip.
+    pub(crate) fn integral(&self) -> bool {
+        let raw = self.spelling.trim_start_matches('-');
+        let (mantissa, exponent) = raw.split_once(['e', 'E']).unwrap_or((raw, "0"));
+        if !mantissa.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return false;
+        }
+        if mantissa.bytes().all(|b| b == b'0' || b == b'.') {
+            return true;
+        }
+        let scale = mantissa.split_once('.').map_or(0, |(_, f)| f.len()) as i64;
+        let zeroes = mantissa
+            .bytes()
+            .rev()
+            .filter(|b| *b != b'.')
+            .take_while(|b| *b == b'0')
+            .count() as i64;
+        // A wire record is bounded to 256 KiB. Saturating well beyond that
+        // bound handles arbitrarily long exponents without allocating powers.
+        let negative = exponent.starts_with('-');
+        let magnitude = exponent
+            .trim_start_matches(['-', '+'])
+            .bytes()
+            .fold(0i64, |n, b| {
+                (n.saturating_mul(10) + i64::from(b - b'0')).min(1_000_000)
+            });
+        let exponent = if negative { -magnitude } else { magnitude };
+        exponent >= scale - zeroes
+    }
+
+    fn json_number(&self) -> bool {
+        !matches!(self.spelling.as_str(), "NaN" | "Infinity" | "-Infinity")
+    }
+
     fn parse(raw: &str) -> Self {
         if !raw.contains(['.', 'e', 'E']) && !matches!(raw, "NaN" | "Infinity" | "-Infinity") {
             return Self {
@@ -548,19 +590,47 @@ pub fn parse(raw: &[u8], limit: usize) -> Result<Value, &'static str> {
         rest = &rest[3..];
     }
     let parsed = oms_context::parse_experiment_json_with_depth(raw, limit, DEPTH)?;
+    Ok(from_context(&parsed, false))
+}
+
+/// Strict UTF-8 wire JSON uses the common bounded parser. Internal artifacts
+/// retain `parse`'s Python-compatible numeric and duplicate-key semantics.
+pub(crate) fn parse_wire(raw: &[u8], limit: usize) -> Result<Value, &'static str> {
+    let parsed = oms_context::parse_json_bounded(raw, limit)?;
+    Ok(from_context(&parsed, true))
+}
+
+pub(crate) fn wire_compatible(value: &Value) -> bool {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Number(number) if !number.json_number() => return false,
+            Value::Array(items) => pending.extend(items),
+            Value::Object(fields) => pending.extend(fields.iter().map(|(_, value)| value)),
+            _ => (),
+        }
+    }
+    true
+}
+
+fn from_context(parsed: &oms_context::Json, wire: bool) -> Value {
     enum Frame<'a> {
         Node(&'a oms_context::Json),
         Array(usize),
         Object(Vec<Text>),
     }
-    let mut stack = vec![Frame::Node(&parsed)];
+    let mut stack = vec![Frame::Node(parsed)];
     let mut out = Vec::new();
     while let Some(frame) = stack.pop() {
         match frame {
             Frame::Node(v) => match v {
                 oms_context::Json::Null => out.push(Value::Null),
                 oms_context::Json::Bool(v) => out.push(Value::Bool(*v)),
-                oms_context::Json::Number(n) => out.push(Value::Number(Number::parse(n))),
+                oms_context::Json::Number(n) => out.push(Value::Number(if wire {
+                    Number::wire(n)
+                } else {
+                    Number::parse(n)
+                })),
                 oms_context::Json::String(s) => out.push(Value::String(Text(s.clone()))),
                 oms_context::Json::Array(a) => {
                     stack.push(Frame::Array(a.len()));
@@ -583,7 +653,7 @@ pub fn parse(raw: &[u8], limit: usize) -> Result<Value, &'static str> {
             }
         }
     }
-    Ok(out.pop().unwrap())
+    out.pop().unwrap()
 }
 fn quoted(out: &mut Vec<u8>, text: &Text, ascii: bool) {
     out.push(b'"');

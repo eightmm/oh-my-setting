@@ -10,8 +10,8 @@ description: >
 
 # Panel Orchestrator
 
-The user chooses the sole Overall Main from the installed panel launch
-options. Main manages: it scopes, splits and assigns the work, reviews
+The user chooses the Lead that holds the sole Main responsibility from the
+installed panel launch options. Main manages: it scopes, splits and assigns the work, reviews
 evidence, verifies the integrated result and owns acceptance. Workers produce;
 Main edits nothing in the repository. Commit, push, install or publish only
 with explicit user authority.
@@ -29,12 +29,24 @@ with explicit user authority.
 
 ## Choose the execution path
 
-- In an OMS-managed tmux panel, open or reuse an explicitly assigned native
+- For a new native Main Lead, delegate its own provider's work directly to
+  OMS-managed Plan or role workers. Native children from Main require host-proven
+  leaf isolation that removes Main owner, Room participant, approval, lease and
+  publication authority and enforces OMS child markers and assigned scope.
+  The current Main native launch does not establish that proof; use managed
+  workers. Keep canonical Plan work on its existing `plan-run` path.
+  Plain `--orchestrator` for that provider reuses
+  Main; native Lead-input, account and model selectors on this self-target are
+  refused. Claude/AGY `--task-id` still selects managed Plan work; use
+  `oms plan-run --to codex --id ID` for Codex canonical work.
+  Preserve existing same-provider Lead receipts. Unmarked sessions and Pi's
+  gateway-backed Main retain their separate Lead behavior.
+- In an OMS-managed tmux panel, open or reuse another explicitly assigned native
   Provider Lead with `oms panel --orchestrator PROVIDER --owner OWNER --room ROOM_ID`
   (`codex`, `claude`, or `antigravity`). Use the same command with
   `--task "ASSIGNMENT"` to send the role, scope and completion checks to the
   connected, idle session.
-- A Lead leads one assignment: it assigns independent work to native children
+- Another Provider Lead leads one assignment: it assigns independent work to native children
   when the provider supports it, with disjoint paths, checks and least
   permissions, waits, reviews evidence and verifies its integrated scope. Lead
   edits stay small (integration, unblocking); scope, provider and permission
@@ -94,6 +106,8 @@ with explicit user authority.
   worktree verification so they never contend for one build lock.
 - Gate the whole change with an independent cross-family
   `oms peer-review --gate`; the author family does not review itself.
+- Transfer Main responsibility only through the existing checked Main swap;
+  provider failure or quota alone does not authorize a successor.
 
 ## Landing and finalizing
 

@@ -499,9 +499,9 @@
     },
     "_meta": {
       "ui": {
-        "resourceUri": "ui://oms/project-graph/v1.html"
+        "resourceUri": "ui://oms/project-graph/v2.html"
       },
-      "openai/outputTemplate": "ui://oms/project-graph/v1.html",
+      "openai/outputTemplate": "ui://oms/project-graph/v2.html",
       "openai/toolInvocation/invoking": "Rendering project graph…",
       "openai/toolInvocation/invoked": "Project graph ready."
     }

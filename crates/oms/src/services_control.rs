@@ -4732,7 +4732,10 @@ mod tests {
         let issued = json::parse(&issued.stdout).unwrap();
         let lease = issued.text("lease_id");
         std::fs::write(repo.path().join("a.txt"), "after\n").unwrap();
-        let patch = format!("{}\n", git(repo.path(), &["diff", "--binary"]));
+        let patch = format!(
+            "{}\n",
+            git(repo.path(), &["diff", "--binary", "--full-index"])
+        );
         git(repo.path(), &["checkout", "--", "a.txt"]);
         let source = repo.path().join(".oms/source.patch");
         let report = repo.path().join(".oms/report.md");

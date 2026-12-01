@@ -50,12 +50,14 @@
       "id": null,
       "error": {
         "code": -32600,
-        "message": "invalid request: expected object"
+        "message": "invalid request: unsupported or oversized batch"
       }
     }
   },
   {
-    "request": {},
+    "request": {
+      "jsonrpc": "2.0"
+    },
     "expected": {
       "jsonrpc": "2.0",
       "id": null,
@@ -67,6 +69,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "method": false
     },
     "expected": {
@@ -80,6 +83,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": null
     },
@@ -94,6 +98,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": true,
       "method": "ping"
     },
@@ -108,6 +113,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": {},
       "method": "ping"
     },
@@ -122,6 +128,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": [],
       "method": "ping"
     },
@@ -136,6 +143,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
       "method": "ping"
     },
@@ -150,6 +158,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
     },
@@ -164,25 +173,120 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "method": "ping"
     },
     "expected": null
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": null,
       "method": "initialize",
       "params": {
         "protocolVersion": "2026-07-28"
       }
     },
-    "expected": null
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": null,
+      "error": {
+        "code": -32600,
+        "message": "invalid request: invalid id"
+      }
+    }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "server/discover",
       "params": null
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "server/discover",
+      "params": false
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "server/discover",
+      "params": 7
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "server/discover",
+      "params": "text"
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "server/discover",
+      "params": []
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "server/discover",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
+        }
+      }
     },
     "expected": {
       "jsonrpc": "2.0",
@@ -219,105 +323,7 @@
   },
   {
     "request": {
-      "id": 1,
-      "method": "server/discover",
-      "params": false
-    },
-    "expected": {
       "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32602,
-        "message": "invalid params: expected object"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "server/discover",
-      "params": 7
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32602,
-        "message": "invalid params: expected object"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "server/discover",
-      "params": "text"
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32602,
-        "message": "invalid params: expected object"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "server/discover",
-      "params": []
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32602,
-        "message": "invalid params: expected object"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "server/discover",
-      "params": {}
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "result": {
-        "resultType": "complete",
-        "supportedVersions": [
-          "2026-07-28",
-          "2025-06-18",
-          "2025-03-26"
-        ],
-        "capabilities": {
-          "tools": {
-            "listChanged": true
-          },
-          "resources": {
-            "subscribe": false,
-            "listChanged": true
-          },
-          "extensions": {
-            "io.modelcontextprotocol/tasks": {}
-          }
-        },
-        "_meta": {
-          "io.modelcontextprotocol/serverInfo": {
-            "name": "oh-my-setting",
-            "version": "fixture"
-          }
-        },
-        "ttlMs": 300000,
-        "cacheScope": "private"
-      }
-    }
-  },
-  {
-    "request": {
       "id": 1,
       "method": "initialize",
       "params": null
@@ -325,26 +331,15 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {
-        "protocolVersion": "2025-06-18",
-        "capabilities": {
-          "tools": {
-            "listChanged": true
-          },
-          "resources": {
-            "subscribe": false,
-            "listChanged": true
-          }
-        },
-        "serverInfo": {
-          "name": "oh-my-setting",
-          "version": "fixture"
-        }
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "initialize",
       "params": false
@@ -360,6 +355,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "initialize",
       "params": 7
@@ -375,6 +371,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "initialize",
       "params": "text"
@@ -390,6 +387,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "initialize",
       "params": []
@@ -405,6 +403,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "initialize",
       "params": {}
@@ -412,26 +411,15 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {
-        "protocolVersion": "2025-06-18",
-        "capabilities": {
-          "tools": {
-            "listChanged": true
-          },
-          "resources": {
-            "subscribe": false,
-            "listChanged": true
-          }
-        },
-        "serverInfo": {
-          "name": "oh-my-setting",
-          "version": "fixture"
-        }
+      "error": {
+        "code": -32602,
+        "message": "invalid params: initialize requires protocolVersion, capabilities and clientInfo"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": null
@@ -439,11 +427,15 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {}
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": false
@@ -451,11 +443,15 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {}
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": 7
@@ -463,11 +459,15 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {}
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": "text"
@@ -475,11 +475,15 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {}
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": []
@@ -487,11 +491,15 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {}
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {}
@@ -504,6 +512,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/list",
       "params": null
@@ -511,10 +520,90 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "resources/list",
+      "params": false
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "resources/list",
+      "params": 7
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "resources/list",
+      "params": "text"
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "resources/list",
+      "params": []
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "resources/list",
+      "params": {}
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
       "result": {
         "resources": [
           {
-            "uri": "ui://oms/project-graph/v1.html",
+            "uri": "ui://oms/project-graph/v2.html",
             "name": "oms-project-graph",
             "title": "OMS Project Graph",
             "description": "Interactive bounded project graph with editable Codex instruction drafts.",
@@ -526,88 +615,7 @@
   },
   {
     "request": {
-      "id": 1,
-      "method": "resources/list",
-      "params": false
-    },
-    "expected": {
       "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32602,
-        "message": "invalid params: expected object"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "resources/list",
-      "params": 7
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32602,
-        "message": "invalid params: expected object"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "resources/list",
-      "params": "text"
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32602,
-        "message": "invalid params: expected object"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "resources/list",
-      "params": []
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32602,
-        "message": "invalid params: expected object"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "resources/list",
-      "params": {}
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "result": {
-        "resources": [
-          {
-            "uri": "ui://oms/project-graph/v1.html",
-            "name": "oms-project-graph",
-            "title": "OMS Project Graph",
-            "description": "Interactive bounded project graph with editable Codex instruction drafts.",
-            "mimeType": "text/html;profile=mcp-app"
-          }
-        ]
-      }
-    }
-  },
-  {
-    "request": {
       "id": 1,
       "method": "resources/read",
       "params": null
@@ -623,6 +631,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": false
@@ -638,6 +647,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": 7
@@ -653,6 +663,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": "text"
@@ -668,6 +679,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": []
@@ -683,6 +695,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": {}
@@ -698,9 +711,90 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
       "params": null
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/call",
+      "params": false
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/call",
+      "params": 7
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/call",
+      "params": "text"
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/call",
+      "params": []
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/call",
+      "params": {}
     },
     "expected": {
       "jsonrpc": "2.0",
@@ -713,8 +807,25 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
-      "method": "tools/call",
+      "method": "tasks/get",
+      "params": null
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32602,
+        "message": "invalid params: expected object"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tasks/get",
       "params": false
     },
     "expected": {
@@ -728,8 +839,9 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
-      "method": "tools/call",
+      "method": "tasks/get",
       "params": 7
     },
     "expected": {
@@ -743,8 +855,9 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
-      "method": "tools/call",
+      "method": "tasks/get",
       "params": "text"
     },
     "expected": {
@@ -758,8 +871,9 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
-      "method": "tools/call",
+      "method": "tasks/get",
       "params": []
     },
     "expected": {
@@ -773,126 +887,39 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
-      "method": "tools/call",
+      "method": "tasks/get",
       "params": {}
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32601,
+        "message": "method not found: tasks/get"
+      }
+    }
+  },
+  {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tasks/update",
+      "params": null
     },
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
         "code": -32602,
-        "message": "invalid tool name"
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
-      "id": 1,
-      "method": "tasks/get",
-      "params": null
-    },
-    "expected": {
       "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32601,
-        "message": "method not found: tasks/get"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "tasks/get",
-      "params": false
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32601,
-        "message": "method not found: tasks/get"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "tasks/get",
-      "params": 7
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32601,
-        "message": "method not found: tasks/get"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "tasks/get",
-      "params": "text"
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32601,
-        "message": "method not found: tasks/get"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "tasks/get",
-      "params": []
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32601,
-        "message": "method not found: tasks/get"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "tasks/get",
-      "params": {}
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32601,
-        "message": "method not found: tasks/get"
-      }
-    }
-  },
-  {
-    "request": {
-      "id": 1,
-      "method": "tasks/update",
-      "params": null
-    },
-    "expected": {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "error": {
-        "code": -32601,
-        "message": "method not found: tasks/update"
-      }
-    }
-  },
-  {
-    "request": {
       "id": 1,
       "method": "tasks/update",
       "params": false
@@ -901,13 +928,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/update"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/update",
       "params": 7
@@ -916,13 +944,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/update"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/update",
       "params": "text"
@@ -931,13 +960,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/update"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/update",
       "params": []
@@ -946,13 +976,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/update"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/update",
       "params": {}
@@ -968,6 +999,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/cancel",
       "params": null
@@ -976,13 +1008,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/cancel"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/cancel",
       "params": false
@@ -991,13 +1024,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/cancel"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/cancel",
       "params": 7
@@ -1006,13 +1040,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/cancel"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/cancel",
       "params": "text"
@@ -1021,13 +1056,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/cancel"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/cancel",
       "params": []
@@ -1036,13 +1072,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/cancel"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/cancel",
       "params": {}
@@ -1058,6 +1095,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/result",
       "params": null
@@ -1066,13 +1104,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/result"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/result",
       "params": false
@@ -1081,13 +1120,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/result"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/result",
       "params": 7
@@ -1096,13 +1136,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/result"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/result",
       "params": "text"
@@ -1111,13 +1152,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/result"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/result",
       "params": []
@@ -1126,13 +1168,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: tasks/result"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/result",
       "params": {}
@@ -1148,6 +1191,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/templates/list",
       "params": null
@@ -1156,13 +1200,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: resources/templates/list"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/templates/list",
       "params": false
@@ -1171,13 +1216,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: resources/templates/list"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/templates/list",
       "params": 7
@@ -1186,13 +1232,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: resources/templates/list"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/templates/list",
       "params": "text"
@@ -1201,13 +1248,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: resources/templates/list"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/templates/list",
       "params": []
@@ -1216,13 +1264,14 @@
       "jsonrpc": "2.0",
       "id": 1,
       "error": {
-        "code": -32601,
-        "message": "method not found: resources/templates/list"
+        "code": -32602,
+        "message": "invalid params: expected object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/templates/list",
       "params": {}
@@ -1238,6 +1287,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": {
@@ -1255,6 +1305,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": {
@@ -1272,6 +1323,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": {
@@ -1289,6 +1341,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": {
@@ -1306,6 +1359,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": {
@@ -1323,6 +1377,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": {
@@ -1340,6 +1395,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": {
@@ -1357,6 +1413,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "resources/read",
       "params": {
@@ -1374,6 +1431,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
       "params": {
@@ -1391,6 +1449,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
       "params": {
@@ -1408,6 +1467,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
       "params": {
@@ -1425,6 +1485,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
       "params": {
@@ -1442,6 +1503,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
       "params": {
@@ -1459,6 +1521,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
       "params": {
@@ -1476,6 +1539,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
       "params": {
@@ -1493,6 +1557,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
       "params": {
@@ -1511,6 +1576,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
       "params": {
@@ -1529,6 +1595,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
       "params": {
@@ -1547,6 +1614,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
       "params": {
@@ -1565,10 +1633,16 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "initialize",
       "params": {
-        "protocolVersion": "unknown"
+        "protocolVersion": "unknown",
+        "capabilities": {},
+        "clientInfo": {
+          "name": "fixture",
+          "version": "1"
+        }
       }
     },
     "expected": {
@@ -1594,6 +1668,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1603,11 +1678,15 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {}
+      "error": {
+        "code": -32602,
+        "message": "invalid params: _meta must be an object"
+      }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1622,24 +1701,28 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
         "_meta": {
-          "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
         }
       }
     },
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {
-        "resultType": "complete"
+      "error": {
+        "code": -32601,
+        "message": "method not found: ping"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1667,6 +1750,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1678,23 +1762,31 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {}
+      "error": {
+        "code": -32602,
+        "message": "invalid params: protocolVersion must be text"
+      }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "initialize",
       "params": {
-        "protocolVersion": "2026-07-28"
+        "protocolVersion": "2026-07-28",
+        "capabilities": {},
+        "clientInfo": {
+          "name": "fixture",
+          "version": "1"
+        }
       }
     },
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
       "result": {
-        "resultType": "complete",
-        "protocolVersion": "2026-07-28",
+        "protocolVersion": "2025-06-18",
         "capabilities": {
           "tools": {
             "listChanged": true
@@ -1702,9 +1794,6 @@
           "resources": {
             "subscribe": false,
             "listChanged": true
-          },
-          "extensions": {
-            "io.modelcontextprotocol/tasks": {}
           }
         },
         "serverInfo": {
@@ -1716,6 +1805,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1725,13 +1815,15 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {
-        "resultType": "complete"
+      "error": {
+        "code": -32602,
+        "message": "invalid params: _meta must be an object"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1741,31 +1833,33 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {
-        "resultType": "complete"
-      }
+      "result": {}
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
         "_meta": {
-          "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
         }
       }
     },
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {
-        "resultType": "complete"
+      "error": {
+        "code": -32601,
+        "message": "method not found: ping"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1793,6 +1887,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1804,17 +1899,24 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {
-        "resultType": "complete"
+      "error": {
+        "code": -32602,
+        "message": "invalid params: protocolVersion must be text"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "initialize",
       "params": {
-        "protocolVersion": "2025-03-26"
+        "protocolVersion": "2025-03-26",
+        "capabilities": {},
+        "clientInfo": {
+          "name": "fixture",
+          "version": "1"
+        }
       }
     },
     "expected": {
@@ -1840,6 +1942,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1849,11 +1952,15 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {}
+      "error": {
+        "code": -32602,
+        "message": "invalid params: _meta must be an object"
+      }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1868,24 +1975,28 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
         "_meta": {
-          "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
         }
       }
     },
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {
-        "resultType": "complete"
+      "error": {
+        "code": -32601,
+        "message": "method not found: ping"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1913,6 +2024,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1924,15 +2036,24 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {}
+      "error": {
+        "code": -32602,
+        "message": "invalid params: protocolVersion must be text"
+      }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "initialize",
       "params": {
-        "protocolVersion": "2025-06-18"
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {
+          "name": "fixture",
+          "version": "1"
+        }
       }
     },
     "expected": {
@@ -1958,6 +2079,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1967,11 +2089,15 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {}
+      "error": {
+        "code": -32602,
+        "message": "invalid params: _meta must be an object"
+      }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -1986,24 +2112,28 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
         "_meta": {
-          "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
         }
       }
     },
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {
-        "resultType": "complete"
+      "error": {
+        "code": -32601,
+        "message": "method not found: ping"
       }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -2031,6 +2161,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "ping",
       "params": {
@@ -2042,17 +2173,22 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "result": {}
+      "error": {
+        "code": -32602,
+        "message": "invalid params: protocolVersion must be text"
+      }
     }
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/get",
       "params": {
         "taskId": "../invalid",
         "_meta": {
-          "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}
         }
       }
     },
@@ -2074,6 +2210,7 @@
   },
   {
     "request": {
+      "jsonrpc": "2.0",
       "id": 1,
       "method": "tasks/get",
       "params": {

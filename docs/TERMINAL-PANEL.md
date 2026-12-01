@@ -50,7 +50,7 @@ never read.
 
 ## Quick start
 
-1. Run `oms panel` from a Git checkout in a foreground terminal with tmux. For a fresh Main, choose an installed harness by number or press Enter for the first choice. A new Main can open installed provider orchestrators in background windows. For a verified running Main, Enter selects **Continue current Main**. Choose the Board option to focus the existing Board. Press `s` there to switch a verified managed Codex Main. Linux hosts with process verification also support assisted Claude switching. Run `oms panel --reopen` in the existing window to restore its Board without the picker.
+1. Run `oms panel` from a Git checkout in a foreground terminal with tmux. For a fresh Main, choose an installed harness by number or press Enter for the first choice. A new native Main is also its provider's Lead; automatic startup opens only other installed providers. Pi keeps its dedicated Main topology. For a verified running Main, Enter selects **Continue current Main**. Choose the Board option to focus the existing Board. Press `s` there to switch a verified managed Codex Main. Linux hosts with process verification also support assisted Claude switching. Run `oms panel --reopen` in the existing window to restore its Board without the picker.
 2. A landscape tmux window puts the board and its docked orchestrator on the left, with Overall Main on the right. A portrait window stacks the board, docked orchestrator and Overall Main in that order. See [Layout modes and resizing](#layout-modes-and-resizing).
 3. Weekly quota left sits directly below the Room title. Click the weekly line or press `w` for provider readings, sources and reset times. A dash means the Board has no verified reading. The header shows plan progress for work linked to the current Room.
 4. The control window's **Needs you** inbox lists failed or timed-out calls, calls or mains waiting for approval or input, unanswered broadcasts and patches awaiting admission. Select with arrows or a click; Enter opens the selected chat or result.
@@ -118,12 +118,38 @@ still requires the user's authority; a local result can be completed first.
 
 ### Provider orchestrator launch selection
 
-Overall Main can open a Codex, Claude, or Antigravity orchestrator in its Room.
+New native Codex, Claude and AGY sessions are Main Leads: one provider Lead holds
+the sole Main authority and keeps its existing Room, participant and attempt.
+Main delegates its own provider's work directly to OMS-managed Plan or role
+workers. Native children spawned directly by Main require host-proven leaf
+isolation that removes Main owner, Room participant, approval, lease and
+publication authority and enforces OMS child markers and assigned scope.
+The current Main native launch path does not establish that proof; a leaf-role
+prompt does not provide it. Use managed workers. Other provider Leads retain
+the child boundary established by their OMS launch. Canonical tasks still
+require the existing Plan claim, review and landing paths. Main responsibility
+never substitutes for independent review of the writer's work.
+
+Plain `--orchestrator PROVIDER --room ROOM` for this Main's own provider reuses
+Main; `--focus-orchestrator PROVIDER` focuses its existing pane. This reuse path
+rejects native Lead-input/result selectors and explicit account, model, effort or
+account-spread options. It does not send work into Main's own composer. Use its
+workers or the existing `plan-run` route for that work. Claude/AGY
+`--orchestrator PROVIDER --task-id ID` still selects managed Plan work before
+native input routing; Codex canonical work can use
+`oms plan-run --to codex --id ID`. An already recorded
+same-provider Lead retains its evidence and original controls. Unmarked sessions
+and gateway-backed Pi keep their earlier separate-session behavior; a normal
+fresh native launch records the new Main Lead topology. Main changes still use
+the explicit [checked swap](#swap-the-main), with no automatic election.
+
+Main can open another Codex, Claude, or Antigravity orchestrator in its Room.
 For a new provider session, `--model MODEL` requests a native model ID or alias,
 and `--reasoning-effort EFFORT` requests a native effort token. Omitting both
 uses the provider's existing launch settings. For example,
 
 ```bash
+# From a Claude or AGY Main Lead:
 oms panel --orchestrator codex --room ROOM --model MODEL --reasoning-effort EFFORT
 ```
 
@@ -1489,8 +1515,10 @@ waives the 90% quota cap); missing, stale or malformed readings remain eligible.
 `spread` is best-effort: simultaneous decisions can choose the same account,
 and workers in other repositories are outside its count.
 
-For a fresh native Claude lead, run `oms panel --orchestrator claude --spread-accounts`
-from its authorized Main. With Claude registry `policy: spread`, OMS chooses the
+For a fresh native Claude lead under another provider's Main, run
+`oms panel --orchestrator claude --spread-accounts`. A new Claude Main Lead uses
+its own workers and rejects this self-targeted account selector. With Claude
+registry `policy: spread`, OMS chooses the
 eligible private home with the fewest active OMS worker attempts recorded in this
 repository with the exact `panel_account=claude:<alias>` reference. Registry order
 breaks ties. This native selection uses the worker count alone. Existing leads
@@ -1503,8 +1531,8 @@ The detail shows callback age and reset. An observation with missing proof or
 an elapsed window leaves Weekly unavailable. This reading stays outside
 account ranking.
 
-For an open Claude or Antigravity lead, use `--orchestrator PROVIDER --task TEXT`
-from the current Main. OMS sends Enter once when it can verify the complete draft
+For an open Claude or Antigravity lead separate from Main, use
+`--orchestrator PROVIDER --task TEXT` from the current Main. OMS sends Enter once when it can verify the complete draft
 in the provider composer. A narrow pane, cropped composer or wrap that hides text
 can leave a draft without submitting it. Inspect the provider pane. If Enter was
 withheld, review and submit the draft directly in that pane. If Enter may have

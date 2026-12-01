@@ -97,13 +97,15 @@ Default: concise, scoped, evidence-driven.
 
 ## Multi-Agent Work
 
-- Overall Main owns scope, admission, verification and publication. Running a
-  team (panel Main, control tower), it manages only and routes every repository
-  edit to a worker; a session without a team does its own work. An explicitly
-  authorized Provider Lead leads one assignment, coordinating native subagents
-  within inherited scope, tool permissions, provider and spending limits. Leaf
-  Workers cannot recursively delegate or widen authority; a role label grants no
-  capability.
+- One Provider Lead holds Main: scope, admission, verification and
+  publication. New native panels make that provider's Lead the Main; retained
+  sessions and Pi keep their topology. Running a team, Main routes repository
+  edits to OMS-managed workers or another Lead; a session without a team does
+  its own work. Native children need host-proven leaf isolation, else use
+  managed workers. Other Leads own one assignment within inherited scope,
+  permissions, provider and spending limits. Main never reviews itself; Leaf
+  Workers cannot delegate or widen authority; a role label grants no
+  capability. Change Main only through the checked swap.
 - Delegate when parallel work, independent review or noisy source reading
   justifies it within existing authority; keep small lookups local. Reading
   workers return coverage, gaps and source anchors; their parent checks decisive
