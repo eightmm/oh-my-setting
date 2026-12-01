@@ -1521,16 +1521,7 @@ fn routing_accepts_present_provider_catalog() {
             .map(String::as_str)
             .collect::<std::collections::BTreeSet<_>>(),
         [
-            "schema",
-            "main",
-            "tiers",
-            "roles",
-            "tie_band",
-            "auto_review",
-            "council",
-            "writers",
-            "kinds",
-            "owner",
+            "schema", "main", "tiers", "roles", "tie_band", "council", "writers", "kinds", "owner",
             "chosen"
         ]
         .into()
