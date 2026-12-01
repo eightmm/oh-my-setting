@@ -570,27 +570,32 @@ fn keys_are(value: &V, allowed: &[&str]) -> bool {
     matches!(value,V::Obj(fields) if fields.keys().all(|k|allowed.iter().any(|s|k==s.as_bytes())))
 }
 fn quota(home: &Path) -> Option<f64> {
+    // Rollouts live under sessions/YYYY/MM/DD: directories are walked newest
+    // name first, so the entry bound ends the walk among the oldest days
+    // instead of hiding a long-lived home's current reading.
     let mut pending = vec![(home.join("sessions"), 0)];
     let mut files = vec![];
     let mut seen = 0;
-    while let Some((dir, depth)) = pending.pop() {
+    'walk: while let Some((dir, depth)) = pending.pop() {
         if depth > 3 {
             continue;
         }
-        let entries = std::fs::read_dir(dir).ok()?;
-        for entry in entries {
+        let mut dirs = vec![];
+        for entry in std::fs::read_dir(dir).ok()? {
             let entry = entry.ok()?;
             seen += 1;
             if seen > 8192 {
-                return None;
+                break 'walk;
             }
             let kind = entry.file_type().ok()?;
             if kind.is_dir() {
-                pending.push((entry.path(), depth + 1));
+                dirs.push(entry.path());
             } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(".jsonl") {
                 files.push((entry.metadata().ok()?.modified().ok()?, entry.path()));
             }
         }
+        dirs.sort();
+        pending.extend(dirs.into_iter().map(|dir| (dir, depth + 1)));
     }
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
     // A later non-quota append can make an older reading's file the newest, so
@@ -5468,6 +5473,7 @@ mod quota_tests {
         std::fs::create_dir_all(home.join("sessions")).unwrap();
         for (name, ago, body) in files {
             let path = home.join("sessions").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, body).unwrap();
             std::fs::File::options()
                 .append(true)
@@ -5482,6 +5488,29 @@ mod quota_tests {
     }
     fn one(age: i64, primary: &str, secondary: &str) -> Option<f64> {
         read(&[("rollout.jsonl", 0, row(age, primary, secondary))])
+    }
+
+    #[test]
+    fn a_long_lived_session_tree_still_reads_the_newest_day() {
+        let mut files: Vec<(String, u64, String)> = (0..8200)
+            .map(|i| {
+                (
+                    format!("2025/01/{:02}/old-{i}.jsonl", i % 28 + 1),
+                    86_400,
+                    String::new(),
+                )
+            })
+            .collect();
+        files.push((
+            "2026/12/02/new.jsonl".into(),
+            0,
+            row(60, &short("40", 600), &weekly()),
+        ));
+        let files: Vec<_> = files
+            .iter()
+            .map(|(n, a, b)| (n.as_str(), *a, b.clone()))
+            .collect();
+        assert_eq!(read(&files), Some(10.0));
     }
 
     #[test]
