@@ -942,7 +942,7 @@ fn open_pr(r: &Run<'_>, repo_arg: &str) -> Result<Option<V>> {
             "open",
             "--json",
             if r.ci_wait > 0 {
-                "number,url,headRefOid,headRefName,baseRefName,isCrossRepository"
+                "number,url,headRefOid,headRefName,baseRefName,isCrossRepository,isDraft"
             } else {
                 "number,url,headRefOid"
             },
@@ -1350,7 +1350,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         std::thread::park_timeout(Duration::from_secs(2));
         pr = open_pr(r, &repo_arg)?;
     }
-    let Some(pr) = pr.filter(|p| {
+    let Some(mut pr) = pr.filter(|p| {
         p.get("headRefOid").text() == Some(&snapshot.head) && p.get("number").integer(true)
     }) else {
         return finish(
@@ -1423,7 +1423,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         )
         .map(Pass::Done);
     }
-    let checkpoint = prior.ok_or_else(|| Error::new(2, "merge requires a CI checkpoint"))?;
+    let mut checkpoint = prior.ok_or_else(|| Error::new(2, "merge requires a CI checkpoint"))?;
     let delete_branch = dependent_pr_delete_guard(r, &repo_arg)?;
     let flag = format!("--{method}");
     let mut merge_state = obj([
@@ -1455,7 +1455,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             }
         }
         // The observed verdict predates writer reentry; a rerun may have replaced it.
-        let fresh = observe_pr_ci(r, row, Duration::ZERO, None)?;
+        let mut fresh = observe_pr_ci(r, row, Duration::ZERO, None)?;
         let moved = pr_observation::validate_destination(r, &pr, base)?;
         let writer = active
             .as_ref()
@@ -1465,6 +1465,104 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             .map_err(|e| Error::new(e.exit_code(), e.to_string()))?;
         if let Some(moved) = moved {
             return update_target(r, row, moved, Some(&checkpoint), false);
+        }
+        if let PrCi::Failed(reason) = &fresh {
+            return finish_checked(r.receipt, row, "failed", reason, c, Some(&checkpoint))
+                .map(Pass::Done);
+        }
+        if pr.get("isDraft") == &V::Bool(true) {
+            row.set(
+                "pr_ready",
+                obj([
+                    ("state", "requested".into()),
+                    ("head", snapshot.head.clone().into()),
+                ]),
+            );
+            let intent = row.json(false)?;
+            storage::write_external(r.receipt, Some(&checkpoint), &intent, c.interrupted)?;
+            checkpoint = intent;
+            crate::check(c.interrupted)?;
+            writer
+                .check()
+                .map_err(|e| Error::new(e.exit_code(), e.to_string()))?;
+            let ready = gh_exec(
+                r,
+                &scratch.path,
+                &["pr", "ready", &number, "--repo", &repo_arg],
+            );
+            crate::check(c.interrupted)?;
+            let code = ready.as_ref().ok().map(|result| result.code);
+            row.set(
+                "pr_ready",
+                obj([
+                    ("state", "unconfirmed".into()),
+                    ("head", snapshot.head.clone().into()),
+                    ("rc", code.map_or(V::Null, |code| V::Num(code.to_string()))),
+                ]),
+            );
+            // GitHub readiness has no expected-head precondition. Observe the
+            // entire identity again; only our intended draft transition may differ.
+            let mut expected = pr.clone();
+            expected.set("isDraft", false);
+            let observed = pr_observation::validate_destination(r, &expected, base);
+            crate::check(c.interrupted)?;
+            if code != Some(0) {
+                return finish_checked(
+                    r.receipt,
+                    row,
+                    "failed",
+                    "draft readiness failed or outcome unknown; nothing merged; retry observes the current PR",
+                    c,
+                    Some(&checkpoint),
+                )
+                .map(Pass::Done);
+            }
+            match observed {
+                Ok(Some(moved)) => {
+                    return update_target(r, row, moved, Some(&checkpoint), false);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    return finish_checked(
+                        r.receipt,
+                        row,
+                        "failed",
+                        "draft readiness not confirmed for the exact reviewed PR; nothing merged",
+                        c,
+                        Some(&checkpoint),
+                    )
+                    .map(Pass::Done);
+                }
+            }
+            pr = expected;
+            let mut confirmed = row.get("pr_ready").clone();
+            confirmed.set("state", "confirmed");
+            row.set("pr_ready", confirmed);
+            // Readiness can trigger new checks. A formerly green head is not
+            // enough if those checks or the destination changed after the request.
+            fresh = observe_pr_ci(r, row, Duration::ZERO, None)?;
+            if let Some(moved) = pr_observation::validate_destination(r, &pr, base)? {
+                return update_target(r, row, moved, Some(&checkpoint), false);
+            }
+            writer
+                .check()
+                .map_err(|e| Error::new(e.exit_code(), e.to_string()))?;
+        } else if pr.get("isDraft") != &V::Bool(false) {
+            return finish_checked(
+                r.receipt,
+                row,
+                "failed",
+                "PR draft status unavailable; nothing readied or merged",
+                c,
+                Some(&checkpoint),
+            )
+            .map(Pass::Done);
+        } else if row.get("pr_ready").get("head").text() == Some(snapshot.head.as_str()) {
+            // A prior request may have applied despite an uncertain response.
+            // Only the fresh observation establishes readiness on this retry.
+            let mut observed = row.get("pr_ready").clone();
+            observed.set("state", "observed-ready");
+            row.set("pr_ready", observed);
         }
         ci_scope = match fresh {
             PrCi::Passed(scope) => scope,
