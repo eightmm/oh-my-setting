@@ -175,6 +175,9 @@ fn status(c: &Context<'_>, o: &Options, git: &Git<'_>, directory: &Path) -> Resu
             },
             observed.as_str()
         ));
+        if let Some(expected) = row.get("expected_head").text() {
+            writeln!(out.stdout, "  expected head: {expected}")?;
+        }
         if state == "superseded" {
             writeln!(
                 out.stdout,
@@ -390,10 +393,37 @@ enum Pass {
 }
 
 fn requests_target_update(o: &Options, mode: Mode, ci_wait: u64) -> bool {
-    mode == Mode::Pr
+    !o.has("expected-head")
+        && mode == Mode::Pr
         && o.has("merge")
         && ci_wait > 0
         && matches!(o.value("merge-method", "squash"), "squash" | "merge")
+}
+
+fn validate_expected_head(r: &Run<'_>) -> Result<()> {
+    if !r.o.has("expected-head") {
+        return Ok(());
+    }
+    let expected = r.o.get("expected-head");
+    require(
+        r.git.snapshot()?.head.eq_ignore_ascii_case(expected),
+        "local HEAD differs from --expected-head",
+    )?;
+    require(
+        crate::review::remote_tip(r.git, r.destination, r.head_branch)?
+            .is_some_and(|tip| tip.eq_ignore_ascii_case(expected)),
+        "remote head branch differs from --expected-head",
+    )?;
+    let pr = open_pr(r, &ci::query_repo(r.destination)?)?;
+    require(
+        pr.as_ref().is_some_and(|p| {
+            p.get("headRefOid")
+                .text()
+                .is_some_and(|head| head.eq_ignore_ascii_case(expected))
+                && p.get("number").integer(true)
+        }),
+        "no open pull request at --expected-head",
+    )
 }
 
 fn receipt_has_completed_or_requested_merge(row: &V) -> bool {
@@ -1212,7 +1242,24 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             return update_target(r, row, moved, None, false);
         }
         git.transport_safe()?;
+        validate_expected_head(r)?;
         let existing = crate::review::remote_tip(git, r.destination, head_branch)?;
+        if o.has("expected-head") {
+            require(
+                existing.as_deref() == Some(&snapshot.head),
+                "remote head branch differs from --expected-head",
+            )?;
+            row.set(
+                "push",
+                obj([
+                    ("rc", 0usize.into()),
+                    ("base", base.into()),
+                    ("head_branch", head_branch.into()),
+                    ("moved", 0usize.into()),
+                ]),
+            );
+            save(r.receipt, row, c.interrupted)?;
+        }
         if let Some(tip) = existing.as_deref().filter(|t| *t != snapshot.head) {
             let ancestor = git.output(
                 &[
@@ -1268,6 +1315,10 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
     let scratch = storage::Temp::new("oh-my-setting-land-pr")?;
     let mut pr = open_pr(r, &repo_arg)?;
     if pr.is_none() {
+        require(
+            !o.has("expected-head"),
+            "no open pull request at --expected-head",
+        )?;
         let body_path = scratch.path.join("body.md");
         std::fs::write(&body_path, &body)?;
         let created = gh_exec(
@@ -1424,7 +1475,11 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         .map(Pass::Done);
     }
     let mut checkpoint = prior.ok_or_else(|| Error::new(2, "merge requires a CI checkpoint"))?;
-    let delete_branch = dependent_pr_delete_guard(r, &repo_arg)?;
+    let delete_branch = if o.has("expected-head") {
+        BranchDelete::SkipUnverified
+    } else {
+        dependent_pr_delete_guard(r, &repo_arg)?
+    };
     let flag = format!("--{method}");
     let mut merge_state = obj([
         ("method", method.into()),
@@ -1439,7 +1494,10 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
     if delete_branch.allowed() {
         merge_args.push("--delete-branch");
     }
-    merge_args.extend(["--match-head-commit", &snapshot.head]);
+    merge_args.extend([
+        "--match-head-commit",
+        o.value("expected-head", &snapshot.head),
+    ]);
     let ci_scope;
     let merged = {
         // Same writer -> publication lock order as the initial push. A sibling
@@ -1582,6 +1640,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         writer
             .check()
             .map_err(|e| Error::new(e.exit_code(), e.to_string()))?;
+        validate_expected_head(r)?;
         gh_exec(r, &scratch.path, &merge_args)?
     };
     if merged.code != 0 {
@@ -2068,6 +2127,12 @@ fn execute_pass(
     }
     git.tracked_clean()?;
     let snapshot = git.snapshot()?;
+    if o.has("expected-head") {
+        require(
+            snapshot.head.eq_ignore_ascii_case(o.get("expected-head")),
+            "local HEAD differs from --expected-head",
+        )?;
+    }
     let branch = git.text(&["rev-parse", "--abbrev-ref", "HEAD"])?;
     require(
         mode == Mode::Pr || !(o.has("head-branch") || o.has("merge") || o.has("why")),
@@ -2311,6 +2376,9 @@ fn execute_pass(
         row.set("target_update", previous.evidence.clone());
         row.set("gate", gate_pending());
     }
+    if o.has("expected-head") {
+        row.set("expected_head", o.get("expected-head"));
+    }
     if moved_before_gate.is_some() {
         row.set("head_branch", head_branch.as_str());
     }
@@ -2346,6 +2414,9 @@ fn execute_pass(
     };
     if let Some(moved) = moved_before_gate {
         return update_target(&ctx, &mut row, moved, Some(&previous), true);
+    }
+    if !(base == snapshot.head && row.get("merge").get("state").text() == Some("MERGED")) {
+        validate_expected_head(&ctx)?;
     }
     if let Some(failed) = gate_phase(&ctx, &mut row, (!base.is_empty()).then_some(base.as_str()))? {
         return Ok(Pass::Done(failed));

@@ -142,6 +142,9 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         if let Some(successor) = row.get("successor_request").text() {
             text.push_str(&format!("  successor request: {successor}\n"));
         }
+        if let Some(expected) = row.get("expected_head").text() {
+            text.push_str(&format!("  expected head: {expected}\n"));
+        }
         Output::text(text)
     };
     out.code = code;
@@ -457,7 +460,7 @@ fn observe(
             }));
         }
     };
-    Ok(Ok(obj([
+    let mut result = obj([
         ("verdict", "verified".into()),
         ("reason", "same-tree".into()),
         ("reviewed_head", head.into()),
@@ -477,5 +480,9 @@ fn observe(
         ("tree_equal", true.into()),
         ("local_gate_scope", row.get("gate").get("scope").clone()),
         ("ci", evidence),
-    ])))
+    ]);
+    if row.has("expected_head") {
+        result.set("expected_head", row.get("expected_head").clone());
+    }
+    Ok(Ok(result))
 }

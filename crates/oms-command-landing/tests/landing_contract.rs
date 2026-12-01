@@ -8859,3 +8859,133 @@ fn github_board_drift_reports_status_mismatches_missing_exclusions_and_completen
     // Strictly read-only: zero POST requests across all cases.
     assert_eq!(r.posts(), 0);
 }
+
+fn check_expected_head(scenarios: &[&str]) {
+    for &scenario in scenarios {
+        let f = TargetMoveFixture::new(1, false);
+        f.iso.git(
+            &f.repo,
+            &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+        );
+        let git_wrapper = f.iso.bin.join("git");
+        let wrapper = fs::read_to_string(&git_wrapper).unwrap().replace(
+            "for a in \"$@\"; do",
+            "if [ \"$1\" = push ]; then : > \"$HOME/expected-push\"; fi\nfor a in \"$@\"; do",
+        );
+        fs::write(git_wrapper, wrapper).unwrap();
+        if scenario != "missing" {
+            fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+        }
+        if scenario == "target" {
+            f.advance_target();
+        }
+        if scenario == "remote" {
+            f.iso
+                .git(&f.bare, &["update-ref", "refs/heads/feature", &f.base]);
+        }
+        if scenario == "during-ci" {
+            f.advance_during_ci(1);
+        }
+        if scenario == "pr" {
+            let script = fs::read_to_string(&f.gh).unwrap();
+            let script = script.replace(
+                "draft=false\n      if",
+                &format!("tip={}\n      draft=false\n      if", f.base),
+            );
+            fs::write(&f.gh, script).unwrap();
+        }
+        let expected = if scenario == "local" {
+            &f.base
+        } else {
+            &f.head
+        };
+        let result = f.land(&[
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--expected-head",
+            expected,
+            "--merge",
+            "--merge-method",
+            "squash",
+        ]);
+        let calls = fs::read_to_string(&f.log).unwrap_or_default();
+        if scenario == "success" {
+            assert_eq!(result.0, 0, "{scenario}: {result:?}");
+            assert!(
+                calls.contains(&format!("--match-head-commit {}", f.head)),
+                "{calls}"
+            );
+            assert_eq!(
+                f.receipt(&f.head).get("expected_head").text(),
+                Some(f.head.as_str())
+            );
+            assert!(!calls.contains("--delete-branch"), "{calls}");
+        } else {
+            assert_ne!(result.0, 0, "{scenario}: {result:?}");
+            assert!(!calls.contains("pr merge"), "{scenario}: {calls}");
+            if scenario == "during-ci" {
+                assert!(result.2.contains("target moved during CI"), "{result:?}");
+            } else {
+                assert!(!f.iso.home.path().join("land-gates").exists(), "{scenario}");
+            }
+        }
+        assert!(!calls.contains("pr create"), "{scenario}: {calls}");
+        assert!(
+            !f.iso.home.path().join("expected-push").exists(),
+            "{scenario}"
+        );
+        assert_eq!(f.checkout_head(), f.head, "{scenario}");
+        assert_eq!(
+            f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/feature"]),
+            if scenario == "remote" {
+                f.base.as_str()
+            } else {
+                f.head.as_str()
+            },
+            "{scenario}"
+        );
+    }
+}
+
+#[test]
+fn expected_head_fences_before_gate() {
+    check_expected_head(&["target", "pr", "local", "remote", "missing"]);
+}
+
+#[test]
+fn expected_head_fences_during_ci() {
+    check_expected_head(&["during-ci"]);
+}
+
+#[test]
+fn expected_head_merge_uses_reviewed_sha() {
+    check_expected_head(&["success"]);
+}
+
+#[test]
+fn expected_head_requires_pr_branch_and_full_sha() {
+    let iso = Isolated::new();
+    let repo = iso.repo("expected-usage");
+    let sha = "0123456789012345678901234567890123456789";
+    for args in [
+        vec!["--expected-head", sha, "--head-branch", "feature"],
+        vec!["--pr", "--expected-head", sha],
+        vec![
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--expected-head",
+            "1234",
+        ],
+        vec![
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--expected-head",
+            "ABCDEF0123456789012345678901234567890123",
+        ],
+    ] {
+        assert_refused(&iso.run("land", &repo, &args), "--expected-head requires");
+    }
+}

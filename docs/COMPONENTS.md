@@ -3772,6 +3772,8 @@ merge and preserve the checkpoint. GitHub checks the source SHA in the merge req
 change after the last observation still requires the post-merge tree/base checks.
 PRs observed with a nonzero `--ci-wait` require one exact push URL.
 
+With `--pr --head-branch NAME --expected-head SHA`, land requires a full 40-hex reviewed SHA matching local HEAD, the destination branch and an existing open PR before the gate and again during CI and before merging. It does not push, create or delete the branch, or update it when the target moves. The receipt records `expected_head`.
+
 When `--merge` reuses a same-repository Draft PR, land checks the PR's current
 identity and reviewed head after CI, marks it ready, then reads it again before
 merging. A changed head, missing required state, or uncertain readiness stops the
