@@ -809,7 +809,7 @@ fn routing_defaults_order_and_validation_edges() {
         assert_eq!(apply(&data).0, 0);
     }
     let mut defaults = baseline.clone();
-    for key in ["auto_review", "council", "tie_band"] {
+    for key in ["council", "tie_band"] {
         defaults.as_object_mut().unwrap().remove(key);
     }
     assert_eq!(apply(&defaults), apply(&baseline));
@@ -918,8 +918,8 @@ fn routing_defaults_order_and_validation_edges() {
         ("/schema", json!(3), "unsupported panel routing policy"),
         (
             "/auto_review",
-            json!(0),
-            "panel auto-review setting must be boolean",
+            json!(true),
+            "unsupported panel routing policy",
         ),
         (
             "/tie_band",

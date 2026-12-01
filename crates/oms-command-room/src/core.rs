@@ -1057,17 +1057,6 @@ impl<'a> Room<'a> {
         )?;
         Ok(())
     }
-    pub fn claim_review(&self, id: &str, event: &Value) -> Result<bool> {
-        match self.append(id, event, "Automatic review claimed") {
-            Ok(_) => Ok(true),
-            Err(e) if e.message.contains("review patch digest already claimed") => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-    pub fn fail_review(&self, id: &str, event: &Value) -> Result<()> {
-        self.append(id, event, "Automatic review launch failed")?;
-        Ok(())
-    }
     pub fn messages(&self, id: &str) -> Result<Vec<Value>> {
         Ok(project(&self.snapshot(&self.resolve(id)?)?.rows)?
             .list("messages")
@@ -2118,6 +2107,35 @@ fn turn_text(text: &str) -> String {
 #[cfg(test)]
 mod optimization_tests {
     use super::*;
+
+    #[test]
+    fn historical_review_events_still_project() {
+        let digest = "a".repeat(64);
+        let (claim, failed, reviewer) = crate::model::review_ids("call-a", &digest, 1);
+        let created = obj([
+            ("thread", "room-a".into()),
+            ("text", "Room".into()),
+            ("room_event", obj([("kind", "created".into())])),
+        ]);
+        let event = |kind: &str, id: &str| {
+            obj([
+                ("kind", kind.into()),
+                ("event_id", id.into()),
+                ("task_id", "task-a".into()),
+                ("call_id", "call-a".into()),
+                ("patch_sha256", digest.clone().into()),
+                ("review_call_id", reviewer.clone().into()),
+                ("attempt", 1u64.into()),
+            ])
+        };
+        let rows = vec![
+            created,
+            obj([("room_event", event("review-dispatch", &claim))]),
+            obj([("room_event", event("review-dispatch-failed", &failed))]),
+        ];
+        assert!(crate::model::project(&rows).is_ok());
+        assert_eq!(crate::model::structured_of(&rows).unwrap().len(), 2);
+    }
 
     #[test]
     fn append_batch_stages_validation_and_preserves_prior_bytes() {

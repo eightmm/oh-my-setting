@@ -254,8 +254,8 @@ For one-step owner patch acceptance, `oms panel --accept TASK --repo PATH --mess
 after a published landing, `oms panel --finalize --landed-commit SHA` binds the owner
 result to that accepted change. Acceptance treats a `--continue` chain as one candidate:
 its latest round supersedes earlier unadmitted rounds, and its patch still needs a
-matching passing review gate. Choose the role from the task's scope and source, rely on
-the automatic reviewer gate, and add a critic or security-auditor when the change
+matching passing review gate. Choose the role from the task's scope and source, run an explicit
+reviewer gate, and add a critic or security-auditor when the change
 warrants one.
 
 Use `oms agent-plan add` only for bounded gaps outside the reviewed proposal.
@@ -301,58 +301,11 @@ not presented as a completed drive.
 Use the shared `OMS_ROOM_REPO` for plan and result records when editing elsewhere.
 For `--dispatch`, it selects the state repository for the room, main attempt,
 and call results; `--repo` still selects the source and execution repository
-for workers, researchers, advisors and reviewers. Explicit reviews inspect and verify
-that source repository. Automatic patch reviews instead construct a private checkout
-of the worker's recorded base plus its digest-verified patch; both the complete diff
-and mechanical gate use that candidate. Missing base objects, digest mismatches or
-patch-application failures require manual review; they never fall back to testing
-the unpatched source. The gate rejects candidate changes by the verifier.
-
-
-#### Automatic patch review
-
-Automatic review uses routine for patches containing only `.md` or `.rst` files under
-`docs/` or top-level `README.md` and `CHANGELOG.md`, excluding `AGENTS.md` and
-`CLAUDE.md`; otherwise it uses deep. Unknown or unsafe paths and trust-boundary patterns
-also use deep (`FRONTIER_PATTERNS` in the [recommend module](../crates/oms-command-panel/src/recommend.rs): plugins,
-hooks, install/uninstall, land and patch scripts, workflows, rules,
-permission/settings/policy files). Patch admission reports `security: ADVISE` with risk
-paths and auditor guidance, or `SKIP` when none are found; this advisory does not change
-the `ADMIT`/`REJECT` verdict.
-
-
-#### Review triggers and findings
-
-A write call with a digest-verified patch, no failed verify and no guard stop starts
-this review automatically when it exits 0. If the worker exits nonzero, the recorded
-call verifier must actually have run and passed; the worker failure remains visible and
-review does not imply acceptance. Timeout and signal exits do not start automatic
-review. The reviewer is told that a failed worker may have left a partial patch, and its
-completion hint requires owner judgment. The candidate patch must also apply for the
-review gate to run (`auto_review` in config/panel-routing.json, default true).
-
-It reuses the call's `--verify`, else the plan task's, and mails the main for manual
-review when neither exists. A completed FAIL verdict with findings drafts a `--continue`
-fix brief and retains its manual command. After releasing reviewer settlement, the
-controller reserves and launches one automatic continuation through `oms panel`, and
-posts the task, review artifact and fix brief to the owner. The reservation is durable
-on the writer attempt (`panel_auto_rework` names the reviewer run) across the task's
-main lineage; replay cannot launch it again. A controller exit after reservation may
-lose the launch; the fix-brief notice remains for owner recovery. A second blocking
-review needs design judgment: the main runs `oms panel --council` over the findings,
-records consensus and dissent, then decides whether to dispatch a narrowed brief, fix
-directly, or finalize rejected, and implements the decision. Worker failures and guard
-stops require authority judgment: the main acts within its delegated authority and asks
-the user only when the next step exceeds it or is ambiguous.
-Continuation retains the task's WIP slot. A refused or failed continuation is reported
-and leaves the manual notice available. It runs in the writer's recorded execution
-repository; room state stays in the state repository, and the fix brief is passed by
-absolute path from that state repository. Gate crashes, failed verification and reviews
-without findings never launch rework. Gate reviewers make a full pass over the scoped diff
-and report every evidenced blocking finding. A follow-up gate receives screened findings
-from the last completed failed gate's final provider attempt and checks whether each
-remains blocking. The carried findings are bounded to 3000 bytes; an omission notice
-links the previous artifact when findings exceed that limit.
+for workers, researchers, advisors and reviewers. Explicit reviews inspect and verify that source repository. A Room-joined read or write dispatch settling at `awaiting` publishes a
+`call-result` best effort, retried while `room_result_pending` is set; a
+dispatch settling at `unknown` publishes none.
+Review is explicit: use `oms peer-review --gate` or `oms panel --dispatch reviewer`.
+Use `oms autopilot` for the unattended loop.
 
 
 #### Room selection
@@ -2248,7 +2201,7 @@ sensitive-looking text and private absolute paths, and is cleaned of terminal co
 
 New result revisions are immutable artifacts registered in the existing artifact index,
 rather than a second task database. For each landed write patch, `accepted` also
-requires a passing automatic review gate. Before any side effect, `--finalize` waits up
+requires a passing explicit review gate. Before any side effect, `--finalize` waits up
 to 120 seconds for live review read passes on the same execution checkout; if they
 remain, it exits 75, so retry later. If review is missing or ends without a verdict,
 finalize `completed` (not `accepted`) and explain why in the summary. Finalization
@@ -2336,7 +2289,7 @@ oms panel --results --task-id ID
 oms panel --retry-delivery --task-id ID
 ```
 
-Accepted results also require a passing automatic reviewer gate for each landed write patch.
+Accepted results also require a passing explicit reviewer gate for each landed write patch.
 
 ### Accept and publish a patch
 
@@ -2352,7 +2305,7 @@ publication proof finishes the plan before recording its result.
 
 For reviewed patches admitted and committed together in a batch, the same finalize
 command works without a `panel_accept` record. The latest write candidate must belong
-to the current task lease and have a passing automatic review gate bound to its
+to the current task lease and have a passing explicit review gate bound to its
 `patch_sha256`. The receipt's push-base-to-landed range must introduce an exact replay
 of those patch bytes on every touched path, and the landed tree must retain those
 bytes; other tasks' paths may share that commit. A patch already present in the base
@@ -2713,13 +2666,10 @@ and send a numeric result handoff. Sensitive summaries are withheld with an `oms
 --results --task-id` pointer; room races can still prevent delivery, while the indexed
 evidence remains available. Each finished call sends one result handoff containing its
 outcome, verification or review judgment, retained artifact path and next command.
-Failures combine the judgment and result in that handoff. Automatic-review launch
-retries defer the handoff until a reviewer launch or manual-review decision is settled.
-
-Successful write results stay quiet while their automatic review runs. A passing
-automatic review also prepares an editable completion summary and an owner finalization
-command, or names the paths outside the worker's declared scope instead of a command
-acceptance would refuse; admission and acceptance remain explicit. Room hooks render one
+Failures combine the judgment and result in that handoff. A Room-joined read or write dispatch settling at `awaiting` also publishes a
+`call-result` best effort, retried while `room_result_pending` is set; a
+dispatch settling at `unknown` publishes none.
+Review is explicit; `oms autopilot` provides an unattended loop. Room hooks render one
 line per message: exact message ID, sender role and ID, the first 300 characters of text
 and the artifact path when present, including paths beyond the excerpt. The untrusted
 peer-data framing remains. One `oms room ack` command lists the delivered IDs; delivery

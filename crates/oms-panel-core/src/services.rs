@@ -276,6 +276,30 @@ pub trait Services: PeerExecutor {
     ) -> Result<Vec<u8>> {
         Err(Error::new("native publication receipt adapter unavailable"))
     }
+    fn room_call_result(
+        &self,
+        repo: &Path,
+        room_id: &str,
+        event: &Value,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        let local = oms_command_room::LocalServices;
+        let room = oms_command_room::Room::open(
+            repo,
+            oms_command_room::Session::from_env(),
+            &local,
+            stop,
+            false,
+            true,
+        )
+        .map_err(Error::new)?;
+        let bytes = crate::value::encoded(event)?;
+        let event = oms_command_room::value::parse(&bytes, oms_command_room::MAX_ROW)
+            .map_err(Error::new)?;
+        room.append(room_id, &event, "Call completed")
+            .map_err(Error::new)?;
+        Ok(())
+    }
     /// Complete canonical room history, oldest sealed predecessor first. Display
     /// projections and lifecycle refs cannot authenticate main swaps.
     fn room_history(&self, repo: &Path, room_id: &str, stop: &AtomicBool) -> Result<Vec<Value>> {

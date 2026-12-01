@@ -1,6 +1,5 @@
 {
   "schema": 2,
-  "auto_review": true,
   "council": {"extra": [{"provider": "antigravity", "model": "gemini-4-carbon-high", "effort": "high"}]},
   "tie_band": {"gap": 15},
   "main": {
