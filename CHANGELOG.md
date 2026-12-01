@@ -27,6 +27,10 @@ follows [Keep a Changelog](https://keepachangelog.com/); versions track the
   The command guard refuses an agent's `git commit` on main/master and
   `git push` to it outside a landing run. Global rules, templates and skills
   describe this pull-request workflow for every OMS project.
+- `oms land --merge` can mark an existing same-repository Draft PR ready after
+  CI succeeds for the reviewed head. Fresh PR checks before and after readiness
+  refuse changed or uncertain state, and the merge still matches the reviewed
+  commit. Publish-only land keeps drafts unchanged ([#752](https://github.com/eightmm/oh-my-setting/issues/752)).
 
 ### Added
 
