@@ -749,13 +749,12 @@ impl Store {
         }
         let exists = self.shared.exists();
         mutate(&self.shared, flag, |old| {
-            let mut out = if !exists {
+            let out = if !exists {
                 self.initial().into_bytes()
             } else {
                 old.to_vec()
             };
-            out.extend_from_slice(&record);
-            Ok(out)
+            Ok(appended(out, &record))
         })?;
         drop(_g);
         if !held {
@@ -822,13 +821,12 @@ impl Store {
         let _g = lock(&self.pins, flag)?;
         let exists = self.pins.exists();
         mutate(&self.pins, flag, |old| {
-            let mut out = if !exists {
+            let out = if !exists {
                 format!("# Pinned Agent Memory\n\n- scope: {}\n\nPinned high-signal notes always eligible for provider context. Keep short.\n\n",self.scope).into_bytes()
             } else {
                 old.to_vec()
             };
-            out.extend_from_slice(record.as_bytes());
-            Ok(out)
+            Ok(appended(out, record.as_bytes()))
         })?;
         drop(_g);
         if db::sync(self, flag).is_err() {
@@ -1064,6 +1062,15 @@ impl Store {
     }
 }
 use records::{COMPLETE, START};
+/// A hand edit may drop a source's final newline; a record glued to that last
+/// line would lose its metadata marker, so it starts on a fresh line.
+pub(crate) fn appended(mut source: Vec<u8>, record: &[u8]) -> Vec<u8> {
+    if source.last().is_some_and(|b| !matches!(b, b'\n' | b'\r')) {
+        source.push(b'\n');
+    }
+    source.extend_from_slice(record);
+    source
+}
 pub(crate) fn metadata_text(m: &BTreeMap<String, String>) -> String {
     let mut s = format!("{START}\n");
     for (k, v) in m {
