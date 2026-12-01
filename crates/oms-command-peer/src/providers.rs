@@ -602,6 +602,8 @@ fn quota(home: &Path) -> Option<f64> {
         .rev()
         .filter_map(|(_, path)| latest_limits(path))
         .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    // Milliseconds only order observations; ages use whole seconds like `now`.
+    let observed = observed.floor();
     let now = crate::seconds() as f64;
     if !(0.0..=604800.0).contains(&(now - observed)) {
         return None;
@@ -5540,6 +5542,13 @@ mod quota_tests {
         let at = |fraction: &str, short: String| {
             row_at(&format!("{second}.{fraction}Z"), &short, &weekly())
         };
+        // A reading from the current second is fresh, not from the future.
+        let current = chrono::DateTime::from_timestamp(now(), 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        let fresh = row_at(&format!("{current}.999Z"), &short("100", 600), &weekly());
+        assert_eq!(read(&[("a.jsonl", 0, fresh)]), Some(100.0));
         for (newest, early, late) in [(100.0, "40", "100"), (10.0, "100", "40")] {
             assert_eq!(
                 read(&[
