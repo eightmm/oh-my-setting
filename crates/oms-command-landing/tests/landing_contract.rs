@@ -9032,6 +9032,8 @@ fn expected_head_rerun_after_squash_returns_the_recorded_merge() {
     fs::remove_file(f.iso.home.path().join("gh.pr")).unwrap();
     let calls = fs::read_to_string(&f.log).unwrap_or_default();
     let before = f.receipt(&f.head).json(false).unwrap();
+    // An adopted repository receives a relay card for the replay.
+    fs::create_dir(f.repo.join(".oms")).unwrap();
     let rerun = f.land(&args);
     assert_eq!(rerun.0, 0, "{rerun:?}");
     assert!(
@@ -9040,6 +9042,9 @@ fn expected_head_rerun_after_squash_returns_the_recorded_merge() {
     );
     assert_eq!(fs::read_to_string(&f.log).unwrap_or_default(), calls);
     assert_eq!(f.receipt(&f.head).json(false).unwrap(), before);
+    let card = V::parse(&fs::read(f.repo.join(".oms/hooks/relay/land.json")).unwrap()).unwrap();
+    assert_eq!(card.get("state").text(), Some("passed"), "{card:?}");
+    assert_eq!(card.get("exit"), &V::from(0i64), "{card:?}");
     let directory = fs::read_dir(f.iso.home.path().join(".local/state/oh-my-setting/land"))
         .unwrap()
         .next()
@@ -9075,8 +9080,8 @@ fn expected_head_rerun_after_squash_returns_the_recorded_merge() {
         .unwrap();
         let _held = lock.try_acquire().unwrap();
         let busy = f.land(&args);
-        assert!(!busy.1.contains("already recorded"), "{busy:?}");
-        assert_ne!(busy.0, 0, "{busy:?}");
+        assert_eq!(busy.0, 75, "{busy:?}");
+        assert!(busy.2.contains("landing is busy"), "{busy:?}");
     }
     // A receipt others can write is not trusted as proof.
     let path = fs::read_dir(&directory)
@@ -9095,6 +9100,28 @@ fn expected_head_rerun_after_squash_returns_the_recorded_merge() {
     refused(f.land(&args));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(f.land(&args).0, 0);
+    let gate = r#"git rev-parse HEAD refs/remotes/origin/main >> "$HOME/land-gates""#;
+    let env = [("OMS_GH_BIN", f.gh.to_str().unwrap())];
+    // The original run disabled the update, so a rerun that wants one is new work.
+    refused(
+        f.iso.run_with_services(
+            "land",
+            &f.repo,
+            &[
+                &["--gate", gate, "--ignore-siblings", "--ci-wait", "2"][..],
+                &args[..],
+            ]
+            .concat(),
+            &env,
+        ),
+    );
+    // Only a passed receipt is replayed.
+    let saved = fs::read(&path).unwrap();
+    let mut failed = V::parse(&saved).unwrap();
+    failed.set("state", "failed");
+    fs::write(&path, failed.json(false).unwrap()).unwrap();
+    refused(f.land(&args));
+    fs::write(&path, saved).unwrap();
     // A different gate is a different request and still meets the guard.
     let other = f.iso.run_with_services(
         "land",

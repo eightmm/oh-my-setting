@@ -426,11 +426,12 @@ fn validate_expected_head(r: &Run<'_>) -> Result<()> {
     )
 }
 
-/// The saved outcome of this exact pull-request request once its own receipt
+/// The saved success of this exact pull-request request once its own receipt
 /// records a confirmed merge. The merge itself moves the target, so a rerun
-/// would otherwise stop at the ancestor guard. Only an idle request read from
-/// the private store qualifies; a run that asks for handoff or shared sync takes
-/// the ordinary path.
+/// would otherwise stop at the ancestor guard. Only a `passed` receipt from the
+/// private store qualifies, read again while the request is idle; a rerun that
+/// asks for handoff, shared sync or an update the original run disabled takes
+/// the ordinary path. Anything that does not qualify returns `None`.
 #[allow(clippy::too_many_arguments)]
 fn recorded_merge(
     o: &Options,
@@ -446,30 +447,42 @@ fn recorded_merge(
     if o.has("handoff-receipt-to") || o.has("sync-shared") {
         return None;
     }
+    let name = format!("{stamp}.json");
+    let read = || {
+        let root = oms_safe_fs::Root::open_private_workspace(directory, |_| false).ok()?;
+        let row = V::parse(&crate::reconcile::read_private(&root, &name)?).ok()?;
+        (row.get("state").text() == Some("passed")
+            && crate::reconcile::matches_checkout(&row, head, stamp, repo_digest)
+            && row.get("gate").get("command").text() == Some(gate)
+            && row.get("mode").text() == Some("pr")
+            && row.get("remote").text() == Some(remote)
+            && row.get("target").text() == Some(target)
+            && row.get("head_branch").text() == Some(head_branch)
+            && row.get("merge").get("state").text() == Some("MERGED")
+            && (o.has("no-update") || row.get("update").get("reason").text() != Some("disabled")))
+        .then_some(row)
+    };
+    read()?;
     let idle = |name: &str| {
         storage::file_lock(&directory.join(name))
             .ok()?
             .try_acquire()
             .ok()
     };
-    // Held until the outcome is read: a publisher or observer of this request
-    // may still change the receipt it shares with an earlier attempt.
-    let _active = idle("active")?;
-    let _observer = idle(&pr_observation::owner_name(stamp))?;
-    let root = oms_safe_fs::Root::open_private_workspace(directory, |_| false).ok()?;
-    let name = format!("{stamp}.json");
-    let row = V::parse(&crate::reconcile::read_private(&root, &name)?).ok()?;
-    let state = row.get("state").text()?;
-    (matches!(state, "passed" | "failed")
-        && crate::reconcile::matches_checkout(&row, head, stamp, repo_digest)
-        && row.get("gate").get("command").text() == Some(gate)
-        && row.get("mode").text() == Some("pr")
-        && row.get("remote").text() == Some(remote)
-        && row.get("target").text() == Some(target)
-        && row.get("head_branch").text() == Some(head_branch)
-        && row.get("merge").get("state").text() == Some("MERGED"))
-    .then(|| Output {
-        code: i32::from(state != "passed"),
+    // A publisher or observer of this request may still be changing the
+    // receipt; the locks are held until it has been read again.
+    let (Some(_active), Some(_observer)) =
+        (idle("active"), idle(&pr_observation::owner_name(stamp)))
+    else {
+        return Some(Output {
+            code: 75,
+            stdout: vec![],
+            stderr: b"error: this request's landing is busy; rerun land when it is idle\n".to_vec(),
+        });
+    };
+    let row = read()?;
+    Some(Output {
+        code: 0,
         stdout: format!(
             "land: already recorded: {}\nreceipt: {}\n",
             string(&row, "message"),
@@ -2303,8 +2316,11 @@ fn execute_pass(
             &head_branch,
         )
     {
-        // The relay card reports the saved outcome, not a missing receipt.
-        *c.relay_receipt.borrow_mut() = Some(directory.join(format!("{stamp}.json")));
+        // A replayed success reports its saved receipt; a busy refusal names
+        // no receipt, like any refusal before admission.
+        if output.code == 0 {
+            *c.relay_receipt.borrow_mut() = Some(directory.join(format!("{stamp}.json")));
+        }
         return Ok(Pass::Done(output));
     }
     let mut moved_before_gate = None;
