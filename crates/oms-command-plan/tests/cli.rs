@@ -5654,6 +5654,34 @@ fn github_pr_recording_requires_accepted_same_repo_pr_url() {
         0,
     );
     assert_eq!(task("pr-ok").text("pr"), format!("{REPO}#19"));
+    land_case(
+        "expected-head",
+        "7",
+        &|base, commit| {
+            let mut r = base_receipt(base, commit);
+            r.set("push", object([("rc", string("pending"))])).unwrap();
+            r.set("expected_head", string(commit)).unwrap();
+            r.set("head_branch", string("feature")).unwrap();
+            r.set(
+                "published_head",
+                object([
+                    ("sha", string(commit)),
+                    ("base", string(base)),
+                    ("head_branch", string("feature")),
+                ]),
+            )
+            .unwrap();
+            r.set("pr_number", number(19)).unwrap();
+            r.set(
+                "pr_url",
+                string("https://github.com/Example-Org/Example-Repo/pull/19"),
+            )
+            .unwrap();
+            r
+        },
+        0,
+    );
+    assert_eq!(task("expected-head").text("pr"), format!("{REPO}#19"));
 
     // A passed receipt for the same path cannot complete a different exact review.
     let published = task("pr-ok");

@@ -268,11 +268,18 @@ pub fn gate_timings(raw: &str, tsv: bool) -> V {
     ])
 }
 pub fn recorded_base(receipt: &V) -> Result<Option<&str>> {
-    if !receipt.get("push").has("base") {
+    let publication = if receipt.get("sha").text().is_some()
+        && receipt.get("published_head").get("sha").text() == receipt.get("sha").text()
+        && receipt.get("expected_head").text() == receipt.get("sha").text()
+    {
+        receipt.get("published_head")
+    } else {
+        receipt.get("push")
+    };
+    if !publication.has("base") {
         return Ok(None);
     }
-    let base = receipt
-        .get("push")
+    let base = publication
         .get("base")
         .text()
         .ok_or_else(|| Error::new(2, "invalid receipt push.base"))?;

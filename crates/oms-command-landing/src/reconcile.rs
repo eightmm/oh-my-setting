@@ -233,11 +233,19 @@ fn observe(
     // immutable pre-CI checkpoint then remains running with no final outcome.
     // The same PR, recorded push/base, merged tree and full CI proofs below
     // still apply; a gate-only or contradictory terminal receipt cannot qualify.
+    need!(
+        !row.has("expected_head") || row.get("expected_head").text() == Some(head),
+        R,
+        "expected-head-mismatch"
+    );
+    let published_expected = row.get("expected_head").text() == Some(head)
+        && row.get("published_head").get("sha").text() == Some(head)
+        && row.get("published_head").get("head_branch").text() == Some(head_branch.as_str());
     let published_running = row.get("state").text() == Some("running")
         && !row.has("finished_at")
         && !row.has("merge")
         && row.get("ci").get("conclusion").text() == Some("pending")
-        && row.get("push").get("moved") == &1usize.into();
+        && (published_expected || row.get("push").get("moved") == &1usize.into());
     let full_gate = oms_command_plan::floor::split(gate, false)
         .is_ok_and(|words| words == ["bash", "scripts/check.sh", "--parallel"]);
     need!(
@@ -253,8 +261,10 @@ fn observe(
                 || (row.get("gate").get("rc") == &0usize.into()
                     && (published_running
                         || matches!(row.get("state").text(), Some("awaiting-merge" | "passed")))
-                    && row.get("push").get("rc") == &0usize.into()
-                    && row.get("push").get("head_branch").text() == Some(head_branch.as_str())
+                    && (published_expected
+                        || (row.get("push").get("rc") == &0usize.into()
+                            && row.get("push").get("head_branch").text()
+                                == Some(head_branch.as_str())))
                     && crate::helpers::recorded_base(&row).ok().flatten().is_some()
                     && row.get("gate").get("scope").text()
                         == Some(if full_gate { "full" } else { "unknown" })))
