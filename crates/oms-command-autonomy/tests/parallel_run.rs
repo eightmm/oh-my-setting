@@ -1089,7 +1089,9 @@ fn goal_drive_failed_parallel_call_keeps_spent_reservations_and_healthy_results(
     ) {
         return;
     }
-    let repo = goal_fixture(&[("a", "a/"), ("b", "b/"), ("c", "c/")]);
+    // `c` shares `b`'s path so it cannot refill the window if `b` reaches the
+    // controller before `a`'s panic does.
+    let repo = goal_fixture(&[("a", "a/"), ("b", "b/"), ("c", "b/")]);
     let mock = Mock {
         goal: true,
         acceptance_after: 1,
@@ -1111,11 +1113,8 @@ fn goal_drive_failed_parallel_call_keeps_spent_reservations_and_healthy_results(
     // Sibling `a` fails retryably; `b` commits disjointly before `a` resumes.
     // Keep `c` out of the initial window even if `b` returns before the
     // controller receives `a`'s failure.
-    let auto_repo = autopilot_parallel_fixture(&[
-        ("a", "a/", None),
-        ("b", "b/", None),
-        ("c", "b/", None),
-    ]);
+    let auto_repo =
+        autopilot_parallel_fixture(&[("a", "a/", None), ("b", "b/", None), ("c", "b/", None)]);
     let auto_mock = Mock {
         goal: true,
         acceptance_after: 3,
@@ -1160,11 +1159,8 @@ fn goal_drive_failed_parallel_call_keeps_spent_reservations_and_healthy_results(
 
     // Negative fail-closed case: foreign commit after disjoint sibling commit
     // strands `autopilot` in `inspect` and refuses `resume`.
-    let foreign_repo = autopilot_parallel_fixture(&[
-        ("a", "a/", None),
-        ("b", "b/", None),
-        ("c", "b/", None),
-    ]);
+    let foreign_repo =
+        autopilot_parallel_fixture(&[("a", "a/", None), ("b", "b/", None), ("c", "b/", None)]);
     let foreign_mock = Mock {
         goal: true,
         acceptance_after: 3,
