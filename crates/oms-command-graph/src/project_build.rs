@@ -204,6 +204,72 @@ struct Discovery {
     skipped: Vec<Value>,
     build_started_sec: i64,
 }
+fn candidate_reason(path: &str, options: &BuildOptions) -> &'static str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if excluded(path) || !safe_path(path) {
+        "excluded"
+    } else if [
+        ".env", ".env.*", "*.pem", "*.key", "id_rsa*", "*.p12", "*.pfx",
+    ]
+    .iter()
+    .any(|p| glob(p, name) || glob(p, path))
+    {
+        "secret-name"
+    } else if options.exclude.iter().any(|p| glob(p, path))
+        || (!options.include.is_empty() && !options.include.iter().any(|p| glob(p, path)))
+    {
+        "excluded"
+    } else {
+        ""
+    }
+}
+/// Compares a manifest the caller already holds with the working tree, reading
+/// nothing beyond `budget` bytes of changed sources: `None` once that runs out.
+/// New paths come from the caller's `tracked` list, so untracked files, which
+/// `check` also counts, never make the answer stale.
+pub(super) fn tree_matches(
+    repo: &Path,
+    manifest: &Value,
+    tracked: &[String],
+    budget: u64,
+    cancel: &AtomicBool,
+) -> Result<Option<bool>> {
+    let Some(files) = manifest["files"].as_object() else {
+        return Ok(Some(false));
+    };
+    let options = BuildOptions::manifest(manifest);
+    let started = manifest["build_started_sec"].as_i64().unwrap_or(i64::MIN);
+    let root =
+        Root::open(repo).map_err(|e| Error::new(format!("cannot open source root: {e:?}")))?;
+    let mut left = budget;
+    for (path, row) in files {
+        crate::util::check(cancel)?;
+        let Ok(stat) = source_stat(&root, path) else {
+            return Ok(Some(false));
+        };
+        if stat.reusable(row, started) {
+            continue;
+        }
+        if stat.bytes > left {
+            return Ok(None);
+        }
+        left -= stat.bytes;
+        match root.read(path, stat.bytes as usize, Policy::source()) {
+            Ok(data) if sha(&data) == s(row, "sha256") => {}
+            _ => return Ok(Some(false)),
+        }
+    }
+    let skipped: BTreeSet<&str> = array(manifest, "skipped")
+        .iter()
+        .map(|r| s(r, "path"))
+        .collect();
+    Ok(Some(!tracked.iter().any(|path| {
+        !files.contains_key(path)
+            && !skipped.contains(path.as_str())
+            && language(path).is_some()
+            && candidate_reason(path, &options).is_empty()
+    })))
+}
 fn discover(repo: &Path, options: &BuildOptions, cancel: &AtomicBool) -> Result<Discovery> {
     discover_cached(repo, options, cancel, None)
 }
@@ -256,23 +322,7 @@ fn discover_cached(
     let mut stats = BTreeMap::new();
     for path in candidates {
         crate::util::check(cancel)?;
-        let name = path.rsplit('/').next().unwrap_or(&path);
-        let mut reason = if excluded(&path) || !safe_path(&path) {
-            "excluded"
-        } else if [
-            ".env", ".env.*", "*.pem", "*.key", "id_rsa*", "*.p12", "*.pfx",
-        ]
-        .iter()
-        .any(|p| glob(p, name) || glob(p, &path))
-        {
-            "secret-name"
-        } else if options.exclude.iter().any(|p| glob(p, &path))
-            || (!options.include.is_empty() && !options.include.iter().any(|p| glob(p, &path)))
-        {
-            "excluded"
-        } else {
-            ""
-        };
+        let mut reason = candidate_reason(&path, options);
         let stat = if reason.is_empty() {
             source_stat(&root, &path).ok()
         } else {

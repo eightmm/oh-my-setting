@@ -25,6 +25,7 @@ pub const MAX_DEPTH: i64 = 3;
 pub const MAX_EDGES: usize = 180;
 pub const MAX_SELECTION_NEIGHBORS: usize = 32;
 pub const MAX_SCAN_PATHS: usize = 20_000;
+const MAX_FRESHNESS_READ_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TREE_ENTRIES: usize = 30_000;
 
 const MAX_GIT_STDOUT_BYTES: usize = 4 * 1024 * 1024;
@@ -458,16 +459,16 @@ fn try_read_indexed(repo: &Path, tracked: &[String], cancel: &AtomicBool) -> Res
                 && s(m, "revision") == revision
                 && m["parser_version"] == build::VERSION;
             // Matching versions only show the index is internally consistent;
-            // the same read-only check as `graph project check` decides whether
-            // it still describes the working tree. Definitions verify their own
-            // file digest, so an edit elsewhere does not withdraw them.
+            // a bounded comparison of this same manifest with the tracked tree
+            // decides whether it still describes the checkout. Definitions
+            // verify their own file digest, so an edit elsewhere keeps them.
             let freshness = if !matches_current {
                 "stale"
             } else {
-                match build::check(repo, &state, cancel) {
-                    Ok(status) if status["fresh"] == true => "cached",
-                    Ok(_) => "stale",
-                    Err(_) => "unverified",
+                match build::tree_matches(repo, m, tracked, MAX_FRESHNESS_READ_BYTES, cancel) {
+                    Ok(Some(true)) => "cached",
+                    Ok(Some(false)) => "stale",
+                    _ => "unverified",
                 }
             };
             (freshness, matches_current, indexed_at, coverage)

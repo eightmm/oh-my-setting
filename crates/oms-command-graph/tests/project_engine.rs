@@ -1399,6 +1399,16 @@ fn panel_projection_covers_unindexed_indexed_bounds_and_no_writes() {
     }
     fs::write(&graph_path, original).unwrap();
 
+    // A new tracked source moves the tree; an untracked one is outside the view.
+    fs::write(indexed.0.join("src/extra.sh"), "extra() { :; }\n").unwrap();
+    let (_, untracked, _) = run_panel(&indexed.0, &[]);
+    assert_eq!(untracked["provenance"]["indexFreshness"], "cached");
+    git(&indexed.0, &["add", "src/extra.sh"]);
+    let (_, added, _) = run_panel(&indexed.0, &[]);
+    assert_eq!(added["provenance"]["indexFreshness"], "stale");
+    git(&indexed.0, &["rm", "-q", "--cached", "src/extra.sh"]);
+    fs::remove_file(indexed.0.join("src/extra.sh")).unwrap();
+
     // Matching manifest versions cannot authorize text from an edited file.
     fs::write(indexed.0.join("src/lib.sh"), "helper() { echo changed; }\n").unwrap();
     let (_, edited, _) = run_panel(&indexed.0, &[helper_id]);
