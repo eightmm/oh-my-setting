@@ -258,14 +258,20 @@ pub(crate) fn call_row_id(call: &Value) -> (String, String) {
 }
 
 /// The compatibility task matcher is deliberately broader than decision binding.
-/// Missing or contradictory Plan/Room evidence cannot settle an Attention row.
+/// Missing or contradictory Plan/Room evidence cannot settle an Attention row,
+/// except that a planless board settles planless attempts: their decisions are
+/// kept unbound by `outcomes_cached`, and nothing else could ever clear them.
 pub(crate) fn finalized_for<'a>(report: &'a Value, call: &Value) -> Option<&'a str> {
     let plan = text(&report["plan"], "plan_id");
     let task = text(call, "task_id");
     let refs = &call["refs"];
-    if !valid_identity(plan)
+    let unset = |value: &Value| value.is_null() || value == "";
+    let planless = plan.is_empty()
+        && unset(&refs["plan_id"])
+        && unset(&call["plan_id"])
+        && unset(&report["room"]["plan_id"]);
+    if !(planless || valid_identity(plan) && refs["plan_id"] == plan)
         || !valid_identity(task)
-        || refs["plan_id"] != plan
         || call["attention_kind"].is_string()
         || call["board_activity_only"] == true
         || call["native_child"] == true
@@ -830,6 +836,20 @@ mod tests {
             let mut calls = vec![call];
             let snapshot = projected_snapshot(&report, &mut calls);
             assert_eq!(snapshot.class_for(&calls[0]), Some(AttentionClass::Decide));
+        }
+        // A planless board settles planless attempts, never Plan-bound ones.
+        let planless = json!({"room":{"id":"room-1"}, "finalized":{"task-1":"accepted"}});
+        for (refs, settled) in [
+            (json!({}), true),
+            (json!({"plan_id":null}), true),
+            (json!({"plan_id":"plan-1"}), false),
+        ] {
+            let mut call = attempt("att-1", "review");
+            call["refs"] = refs;
+            let mut calls = vec![call];
+            let snapshot = projected_snapshot(&planless, &mut calls);
+            let expected = (!settled).then_some(AttentionClass::Decide);
+            assert_eq!(snapshot.class_for(&calls[0]), expected);
         }
         for conflict in ["call", "room"] {
             let mut report = report.clone();
