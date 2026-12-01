@@ -2913,18 +2913,26 @@ is live; this guidance grants no retry, admission or acceptance authority.
 admission` and shows its wait time. Plan-task review appears as `N in review`
 in the goal box, and `in review` in Plan, the tree and the main card's `Task:`.
 
-`completed`, `accepted` and `rejected` decide the same task across the board,
-Attention, window flag, Plan fold and carried calls. `failed` keeps it in rework.
-A decision under a different plan binding does not apply to the current plan's
-task of the same id. Decisions without a binding, and decisions for tasks no
-longer held by the current plan, keep applying.
+For Board Attention, `completed` and `accepted` suppress a task's calls only
+when their task matches the finalized decision and no Plan evidence conflicts.
+`failed` and `rejected` suppress failure classes while preserving a new rework
+review, input request or stale-evidence advisory. A foreign or conflicting Plan
+or Room binding never applies another task's decision, even when task IDs
+match; a missing Plan id does not block it, because managed workers record
+only their lease.
+This changes presentation; it does not accept a result or change lifecycle state.
 
 </details>
 
 ### Attention priority
 
-The Attention queue ranks what needs the person by urgency, not recency, and every board
-surface reads the same ranked list, computed once per frame. Its classes, in rank order,
+The Board projects its rows before classifying each attempt once. Header counts,
+the Attention band, `b`, Overview repeat folding, empty-board hints and reader
+receipt matching use that same result. Different attempts sharing one participant
+count separately; duplicate projections of one attempt count once. Room messages
+and Plan tasks retain separate identities ([#756](https://github.com/eightmm/oh-my-setting/issues/756)).
+
+The Attention queue ranks what needs the person by urgency, not recency. Its classes, in rank order,
 are `answer needed` (a call or main waiting for approval or input, a question escalated
 to the person or asked of `all` by a main), `failed` (a failed, timed-out, abandoned or
 lost call whose result handoff is unread, that no later round superseded and whose task
@@ -3070,7 +3078,13 @@ and unread, so a read row that leaves the queue and returns stays quiet, while a
 that moves to another attention class is unread again. The read marks live per room in
 `.oms/artifacts/panel-attention-read.json` (under a lock; hashed row ids, the class
 word and a time, at most 100 ids per room and 8 rooms, rows no longer in the report
-dropped), so they survive a restart or room switch. Reading is presentation only: it
+dropped), so they survive a restart or room switch. Call and task receipts use
+versioned identity keys (`v2`) with Room and Plan scope; a call is keyed by its
+attempt or a proven membership generation. Old participant-only call markers and
+unscoped task markers are not inherited, so those items appear unread after the
+upgrade. A legacy member without an attempt or proven generation remains readable
+but cannot retain a read receipt. Message receipts keep their Room identity.
+Reading is presentation only: it
 never approves, answers, dismisses or changes a call, and the attention-only filter
 (`b`) still shows read rows. No color means no dimming; the counts line still shows.
 
@@ -3099,7 +3113,12 @@ Lead chat is connected) counts the calls the board draws; settled ones are count
 `N past (Tab all)` line. With none drawn, a dim row says `No active calls` or `No calls yet`. In the default Overview, a
 call whose printed row repeats an earlier one (same provider, role, label, title, state and
 model) folds into it: the kept row ends with `×N` and the rest count toward `N folded (Tab
-all)`. Identical rows that need attention fold too, keeping the oldest attempt in view; the Attention list (`b`) still lists each one. Native children never fold, since identical ones mark an ambiguous roster match. Selection walks the same folded rows; Tab All and filters list every attempt. Past rows dim the call
+all)`. Repeats must also share their Attention classification and Plan scope:
+a settled failure never folds together with an unresolved one. Identical rows
+that need attention fold too, keeping the oldest attempt in view; the Attention
+list (`b`) still lists each one and its counts remain per attempt. Native children
+never fold, since identical ones mark an ambiguous roster match. Selection walks
+the same folded rows; Tab All and filters list every attempt. Past rows dim the call
 name and keep the state tag's color.
 
 In Overview, a running provider-card row whose recorded start is more than an hour old moves to
