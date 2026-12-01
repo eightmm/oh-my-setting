@@ -2094,15 +2094,18 @@ fn packaged_remote_catalog(source: &Path, repo: &Path, home: &Path) {
         json!({"projects":["operator"],"binding":"catalog","readOnly":true,"leadChat":true})
     );
 
-    // Duplicate decoded aliases cannot silently replace a project, through
+    // Duplicate decoded aliases and unusable NUL paths are invalid maps through
     // either inline configuration or a file (including the explicit file path).
     let before = std::fs::read(source.join("last-call.json")).ok();
-    for second_alias in ["operator", r"\u006fperator"] {
-        let raw = format!(
+    let duplicates = ["operator", r"\u006fperator"].map(|second_alias| {
+        format!(
             "{{\"operator\":{},\"{second_alias}\":{}}}",
             json!(repo),
             json!(source)
-        );
+        )
+    });
+    let nul_path = json!({"operator":format!("{}\0suffix", repo.display())}).to_string();
+    for raw in duplicates.into_iter().chain([nul_path]) {
         std::fs::write(&map, &raw).unwrap();
         std::fs::set_permissions(&map, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut inline = open(generic, &[("OMS_PANEL_PROJECTS", &raw)]);
