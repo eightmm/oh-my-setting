@@ -3067,8 +3067,13 @@ fn target_update_preserves_completed_receipt() {
     assert_eq!(first.0, 0, "{first:?}");
     let receipt = f.receipt(&f.head);
     let calls = fs::read(&f.log).unwrap();
+    // The retry returns the recorded merge instead of updating the target.
     let retry = f.land(&["--merge"]);
-    assert_ne!(retry.0, 0, "{retry:?}");
+    assert_eq!(retry.0, 0, "{retry:?}");
+    assert!(
+        retry.1.contains("land: already recorded: merged PR"),
+        "{retry:?}"
+    );
     assert_eq!(f.checkout_head(), f.head);
     assert_eq!(f.receipt(&f.head), receipt);
     assert_eq!(fs::read(&f.log).unwrap(), calls);
