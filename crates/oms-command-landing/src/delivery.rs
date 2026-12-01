@@ -426,6 +426,85 @@ fn validate_expected_head(r: &Run<'_>) -> Result<()> {
     )
 }
 
+/// The saved success of this exact pull-request request once its own receipt
+/// records a confirmed merge. The merge itself moves the target, so a rerun
+/// would otherwise stop at the ancestor guard. Only a `passed` receipt from the
+/// private store qualifies, read again while the request is idle; a rerun that
+/// asks for handoff, shared sync or an update the original run disabled takes
+/// the ordinary path. Anything that does not qualify returns `None`; a lock
+/// failure other than contention is an error.
+#[allow(clippy::too_many_arguments)]
+fn recorded_merge(
+    o: &Options,
+    directory: &Path,
+    head: &str,
+    stamp: &str,
+    gate: &str,
+    repo_digest: &str,
+    remote: &str,
+    target: &str,
+    head_branch: &str,
+) -> Result<Option<Output>> {
+    if o.has("handoff-receipt-to") || o.has("sync-shared") {
+        return Ok(None);
+    }
+    let name = format!("{stamp}.json");
+    let read = || {
+        let root = oms_safe_fs::Root::open_private_workspace(directory, |_| false).ok()?;
+        let row = V::parse(&crate::reconcile::read_private(&root, &name)?).ok()?;
+        (row.get("state").text() == Some("passed")
+            && crate::reconcile::matches_checkout(&row, head, stamp, repo_digest)
+            && row.get("gate").get("command").text() == Some(gate)
+            && row.get("mode").text() == Some("pr")
+            && row.get("remote").text() == Some(remote)
+            && row.get("target").text() == Some(target)
+            && row.get("head_branch").text() == Some(head_branch)
+            && row.get("merge").get("state").text() == Some("MERGED")
+            && (o.has("no-update") || row.get("update").get("reason").text() != Some("disabled")))
+        .then_some(row)
+    };
+    if read().is_none() {
+        return Ok(None);
+    }
+    let lock_error = |e: oms_lock::Error| Error::new(e.exit_code(), e.to_string());
+    let idle = |name: &str| -> Result<Option<oms_lock::Guard>> {
+        match storage::file_lock(&directory.join(name))?.try_acquire() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(oms_lock::Error::Busy) => Ok(None),
+            Err(e) => Err(lock_error(e)),
+        }
+    };
+    let busy = || Output {
+        code: 75,
+        stdout: vec![],
+        stderr: b"error: this request's landing is busy; rerun land when it is idle\n".to_vec(),
+    };
+    // A publisher or observer of this request may still be changing the
+    // receipt. As in admission, the observer claim is taken only under active,
+    // and both are held until the receipt has been read again.
+    let Some(active) = idle("active")? else {
+        return Ok(Some(busy()));
+    };
+    let Some(observer) = idle(&pr_observation::owner_name(stamp))? else {
+        return Ok(Some(busy()));
+    };
+    let Some(row) = read() else {
+        return Ok(None);
+    };
+    observer.check().map_err(lock_error)?;
+    active.check().map_err(lock_error)?;
+    Ok(Some(Output {
+        code: 0,
+        stdout: format!(
+            "land: already recorded: {}\nreceipt: {}\n",
+            string(&row, "message"),
+            directory.join(&name).display()
+        )
+        .into_bytes(),
+        stderr: vec![],
+    }))
+}
+
 fn receipt_has_completed_or_requested_merge(row: &V) -> bool {
     row.get("state").text() == Some("passed")
         || (row.has("merge") && row.get("merge").get("state").text() != Some("not-requested"))
@@ -2228,6 +2307,34 @@ fn execute_pass(
         return Err(Error::new(2, "no default gate; pass --gate CMD"));
     };
     crate::safe(gate.as_bytes())?;
+    // Merge choices stay out of the identity: a later `--merge` resumes the
+    // awaiting-merge receipt and reuses its exact-head gate.
+    let mut request_parts = vec![destination.trim(), remote, target, &gate];
+    if mode != Mode::Direct {
+        request_parts.extend([mode.name(), head_branch.as_str(), from_sha.as_str()]);
+    }
+    let stamp = request_stamp(&snapshot.head, &request_parts)?;
+    if previous_update.is_none()
+        && mode == Mode::Pr
+        && let Some(output) = recorded_merge(
+            o,
+            directory,
+            &snapshot.head,
+            &stamp,
+            &gate,
+            &digest(repo.as_os_str().as_encoded_bytes()),
+            remote,
+            target,
+            &head_branch,
+        )?
+    {
+        // A replayed success reports its saved receipt; a busy refusal names
+        // no receipt, like any refusal before admission.
+        if output.code == 0 {
+            *c.relay_receipt.borrow_mut() = Some(directory.join(format!("{stamp}.json")));
+        }
+        return Ok(Pass::Done(output));
+    }
     let mut moved_before_gate = None;
     let base = if mode == Mode::LocalMerge {
         String::new()
@@ -2265,13 +2372,6 @@ fn execute_pass(
     {
         motivation = pr_motivation(git, o, &base, &snapshot.head)?;
     }
-    // Merge choices stay out of the identity: a later `--merge` resumes the
-    // awaiting-merge receipt and reuses its exact-head gate.
-    let mut request_parts = vec![destination.trim(), remote, target, &gate];
-    if mode != Mode::Direct {
-        request_parts.extend([mode.name(), head_branch.as_str(), from_sha.as_str()]);
-    }
-    let stamp = request_stamp(&snapshot.head, &request_parts)?;
     if let Some(previous) = previous_update {
         require(
             stamp == previous.request,

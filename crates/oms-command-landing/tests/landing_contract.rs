@@ -3067,10 +3067,43 @@ fn target_update_preserves_completed_receipt() {
     assert_eq!(first.0, 0, "{first:?}");
     let receipt = f.receipt(&f.head);
     let calls = fs::read(&f.log).unwrap();
+    // The retry returns the recorded merge instead of updating the target.
     let retry = f.land(&["--merge"]);
-    assert_ne!(retry.0, 0, "{retry:?}");
+    assert_eq!(retry.0, 0, "{retry:?}");
+    assert!(
+        retry.1.contains("land: already recorded: merged PR"),
+        "{retry:?}"
+    );
     assert_eq!(f.checkout_head(), f.head);
     assert_eq!(f.receipt(&f.head), receipt);
+    assert_eq!(fs::read(&f.log).unwrap(), calls);
+    // A completed merge that is not replayed still refuses the target update.
+    let path = fs::read_dir(f.iso.home.path().join(".local/state/oh-my-setting/land"))
+        .unwrap()
+        .flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap())
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.extension().is_some_and(|e| e == "json")
+                && p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(&f.head)
+        })
+        .unwrap();
+    let mut failed = receipt.clone();
+    failed.set("state", "failed");
+    fs::write(&path, failed.json(false).unwrap()).unwrap();
+    let declined = f.land(&["--merge"]);
+    assert_ne!(declined.0, 0, "{declined:?}");
+    assert!(
+        declined
+            .2
+            .contains("existing receipt records a completed or requested merge"),
+        "{declined:?}"
+    );
+    assert_eq!(f.checkout_head(), f.head);
+    assert_eq!(f.receipt(&f.head), failed);
     assert_eq!(fs::read(&f.log).unwrap(), calls);
 }
 
@@ -9000,6 +9033,153 @@ fn expected_head_requires_pr_branch_and_full_sha() {
     ] {
         assert_refused(&iso.run("land", &repo, &args), "--expected-head requires");
     }
+}
+
+#[test]
+fn expected_head_rerun_after_squash_returns_the_recorded_merge() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    fs::write(f.iso.home.path().join("gh.pr.squash"), "").unwrap();
+    let args = [
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--expected-head",
+        f.head.as_str(),
+        "--merge",
+        "--merge-method",
+        "squash",
+    ];
+    let first = f.land(&args);
+    assert_eq!(first.0, 0, "{first:?}");
+    // The squash moved the target and closed the PR.
+    fs::remove_file(f.iso.home.path().join("gh.pr")).unwrap();
+    let calls = fs::read_to_string(&f.log).unwrap_or_default();
+    let before = f.receipt(&f.head).json(false).unwrap();
+    // An adopted repository receives a relay card for the replay.
+    fs::create_dir(f.repo.join(".oms")).unwrap();
+    let rerun = f.land(&args);
+    assert_eq!(rerun.0, 0, "{rerun:?}");
+    assert!(
+        rerun.1.contains("already recorded: merged PR #7"),
+        "{rerun:?}"
+    );
+    assert_eq!(fs::read_to_string(&f.log).unwrap_or_default(), calls);
+    assert_eq!(f.receipt(&f.head).json(false).unwrap(), before);
+    let card = V::parse(&fs::read(f.repo.join(".oms/hooks/relay/land.json")).unwrap()).unwrap();
+    assert_eq!(card.get("state").text(), Some("passed"), "{card:?}");
+    assert_eq!(card.get("exit"), &V::from(0i64), "{card:?}");
+    let directory = fs::read_dir(f.iso.home.path().join(".local/state/oh-my-setting/land"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let refused = |result: (i32, String, String)| {
+        assert_ne!(result.0, 0, "{result:?}");
+        assert!(
+            result.2.contains("remote target is not an ancestor"),
+            "{result:?}"
+        );
+    };
+    // An explicit shared sync is not replayed silently.
+    refused(f.land(&[&args[..], &["--sync-shared", f.repo.to_str().unwrap()]].concat()));
+    let stamp = fs::read_dir(&directory)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|n| n.starts_with(&f.head) && n.ends_with(".json"))
+        .unwrap()
+        .trim_end_matches(".json")
+        .to_owned();
+    // A held landing or observer lock means the request may still be changing.
+    for name in ["active".to_owned(), format!("{stamp}.ci-owner")] {
+        let lock = oms_lock::Lock::for_file(
+            &directory.join(name),
+            // The child's isolated environment decides the lock path.
+            oms_lock::Settings {
+                mode: oms_lock::Mode::LegacyAuto,
+                timeout: std::time::Duration::from_secs(2),
+                poll_max: std::time::Duration::from_secs(1),
+                lock_dir: None,
+                home: f.iso.home.path().to_path_buf(),
+                temp_dir: f.iso.tmp.clone(),
+                cwd: f.repo.clone(),
+                search_path: f.iso.bin.clone().into_os_string(),
+                force_mkdir: false,
+            },
+        )
+        .unwrap();
+        let _held = lock.try_acquire().unwrap();
+        let busy = f.land(&args);
+        assert_eq!(busy.0, 75, "{busy:?}");
+        assert!(busy.2.contains("landing is busy"), "{busy:?}");
+    }
+    // A receipt others can write is not trusted as proof.
+    let path = fs::read_dir(&directory)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.extension().is_some_and(|e| e == "json")
+                && p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(&f.head)
+        })
+        .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    refused(f.land(&args));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(f.land(&args).0, 0);
+    let gate = r#"git rev-parse HEAD refs/remotes/origin/main >> "$HOME/land-gates""#;
+    let env = [("OMS_GH_BIN", f.gh.to_str().unwrap())];
+    // The original run disabled the update, so a rerun that wants one is new work.
+    refused(
+        f.iso.run_with_services(
+            "land",
+            &f.repo,
+            &[
+                &["--gate", gate, "--ignore-siblings", "--ci-wait", "2"][..],
+                &args[..],
+            ]
+            .concat(),
+            &env,
+        ),
+    );
+    // Only a passed receipt is replayed.
+    let saved = fs::read(&path).unwrap();
+    let mut failed = V::parse(&saved).unwrap();
+    failed.set("state", "failed");
+    fs::write(&path, failed.json(false).unwrap()).unwrap();
+    refused(f.land(&args));
+    fs::write(&path, saved).unwrap();
+    // A different gate is a different request and still meets the guard.
+    let other = f.iso.run_with_services(
+        "land",
+        &f.repo,
+        &[
+            &[
+                "--gate",
+                "true",
+                "--ignore-siblings",
+                "--no-update",
+                "--ci-wait",
+                "2",
+            ][..],
+            &args[..],
+        ]
+        .concat(),
+        &[("OMS_GH_BIN", f.gh.to_str().unwrap())],
+    );
+    assert_ne!(other.0, 0, "{other:?}");
+    assert!(
+        other.2.contains("remote target is not an ancestor"),
+        "{other:?}"
+    );
 }
 
 #[test]
