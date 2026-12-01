@@ -4191,9 +4191,8 @@ fn verified_pr_from_receipt(
         return None;
     }
     if !receipt.get("gate").get("rc").is_int(0)
-        || !(crate::product::published_expected(receipt)
-            || (receipt.get("push").get("rc").is_int(0)
-                && !receipt.get("push").get("moved").is_int(0)))
+        || !receipt.get("push").get("rc").is_int(0)
+        || receipt.get("push").get("moved").is_int(0)
         || receipt.get("ci").text("conclusion") != "success"
     {
         return None;

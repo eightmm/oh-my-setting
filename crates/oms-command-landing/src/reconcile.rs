@@ -142,9 +142,6 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         if let Some(successor) = row.get("successor_request").text() {
             text.push_str(&format!("  successor request: {successor}\n"));
         }
-        if let Some(expected) = row.get("expected_head").text() {
-            text.push_str(&format!("  expected head: {expected}\n"));
-        }
         Output::text(text)
     };
     out.code = code;
@@ -233,19 +230,11 @@ fn observe(
     // immutable pre-CI checkpoint then remains running with no final outcome.
     // The same PR, recorded push/base, merged tree and full CI proofs below
     // still apply; a gate-only or contradictory terminal receipt cannot qualify.
-    need!(
-        !row.has("expected_head") || row.get("expected_head").text() == Some(head),
-        R,
-        "expected-head-mismatch"
-    );
-    let published_expected = row.get("expected_head").text() == Some(head)
-        && row.get("published_head").get("sha").text() == Some(head)
-        && row.get("published_head").get("head_branch").text() == Some(head_branch.as_str());
     let published_running = row.get("state").text() == Some("running")
         && !row.has("finished_at")
         && !row.has("merge")
         && row.get("ci").get("conclusion").text() == Some("pending")
-        && (published_expected || row.get("push").get("moved") == &1usize.into());
+        && row.get("push").get("moved") == &1usize.into();
     let full_gate = oms_command_plan::floor::split(gate, false)
         .is_ok_and(|words| words == ["bash", "scripts/check.sh", "--parallel"]);
     need!(
@@ -261,10 +250,8 @@ fn observe(
                 || (row.get("gate").get("rc") == &0usize.into()
                     && (published_running
                         || matches!(row.get("state").text(), Some("awaiting-merge" | "passed")))
-                    && (published_expected
-                        || (row.get("push").get("rc") == &0usize.into()
-                            && row.get("push").get("head_branch").text()
-                                == Some(head_branch.as_str())))
+                    && row.get("push").get("rc") == &0usize.into()
+                    && row.get("push").get("head_branch").text() == Some(head_branch.as_str())
                     && crate::helpers::recorded_base(&row).ok().flatten().is_some()
                     && row.get("gate").get("scope").text()
                         == Some(if full_gate { "full" } else { "unknown" })))
@@ -470,7 +457,7 @@ fn observe(
             }));
         }
     };
-    let mut result = obj([
+    Ok(Ok(obj([
         ("verdict", "verified".into()),
         ("reason", "same-tree".into()),
         ("reviewed_head", head.into()),
@@ -490,9 +477,5 @@ fn observe(
         ("tree_equal", true.into()),
         ("local_gate_scope", row.get("gate").get("scope").clone()),
         ("ci", evidence),
-    ]);
-    if row.has("expected_head") {
-        result.set("expected_head", row.get("expected_head").clone());
-    }
-    Ok(Ok(result))
+    ])))
 }

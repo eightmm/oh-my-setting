@@ -170,21 +170,8 @@ fn sibling_binds(plan: &Plan<'_>, receipt: &Value, name: &str) -> Result<bool> {
         && request.ends_with(&format!("-{}", &digest[..24]))
         && name.starts_with(&format!("{}-", receipt.text("sha"))))
 }
-pub(crate) fn published_expected(receipt: &Value) -> bool {
-    let sha = receipt.text("sha");
-    !sha.is_empty()
-        && receipt.text("expected_head") == sha
-        && receipt.get("published_head").text("sha") == sha
-        && !receipt.text("head_branch").is_empty()
-        && receipt.get("published_head").text("head_branch") == receipt.text("head_branch")
-}
 fn base(receipt: &Value) -> Result<Option<&str>> {
-    let publication = if published_expected(receipt) {
-        receipt.get("published_head")
-    } else {
-        receipt.get("push")
-    };
-    let Some(base) = publication.opt("base") else {
+    let Some(base) = receipt.get("push").opt("base") else {
         return Ok(None);
     };
     require(
@@ -227,7 +214,7 @@ pub(crate) fn commit_landing(
                 continue;
             }
             if !receipt.get("gate").get("rc").is_int(0)
-                || !(published_expected(&receipt) || receipt.get("push").get("rc").is_int(0))
+                || !receipt.get("push").get("rc").is_int(0)
                 || receipt.get("ci").text("conclusion") != "success"
             {
                 continue;
@@ -248,9 +235,7 @@ pub(crate) fn commit_landing(
             let Ok(base) = base(&receipt) else {
                 continue;
             };
-            if base == Some(commit)
-                || (!published_expected(&receipt) && receipt.get("push").get("moved").is_int(0))
-            {
+            if base == Some(commit) || receipt.get("push").get("moved").is_int(0) {
                 continue;
             }
             let reference = format!("refs/remotes/{remote}/{target}");

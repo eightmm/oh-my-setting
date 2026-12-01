@@ -1258,15 +1258,6 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
                 existing.as_deref() == Some(&snapshot.head),
                 "remote head branch differs from --expected-head",
             )?;
-            row.set(
-                "published_head",
-                obj([
-                    ("sha", snapshot.head.clone().into()),
-                    ("base", base.into()),
-                    ("head_branch", head_branch.into()),
-                ]),
-            );
-            save(r.receipt, row, c.interrupted)?;
         }
         if let Some(tip) = existing.as_deref().filter(|t| *t != snapshot.head) {
             let ancestor = git.output(
@@ -1537,7 +1528,6 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
                 .map(Pass::Done);
         }
         if pr.get("isDraft") == &V::Bool(true) {
-            require(!o.has("expected-head"), "expected-head requires a ready PR")?;
             row.set(
                 "pr_ready",
                 obj([

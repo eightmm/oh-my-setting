@@ -4216,40 +4216,6 @@ fn check_read_only_reconciliation(squash_during_ci: bool) {
         "{r:?}"
     );
     assert_eq!(observed(), before);
-    if !squash_during_ci {
-        let stamp = receipt.get("request").text().unwrap();
-        let directory = fs::read_dir(home.join(".local/state/oh-my-setting/land"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let path = directory.join(format!("{stamp}.json"));
-        let raw = fs::read(&path).unwrap();
-        let mut expected = V::parse(&raw).unwrap();
-        expected.set("state", "passed");
-        expected.set("expected_head", head.as_str());
-        expected.set(
-            "published_head",
-            obj([
-                ("sha", head.as_str().into()),
-                ("base", main_before.as_str().into()),
-                ("head_branch", branch.as_str().into()),
-            ]),
-        );
-        expected.set("push", obj([("rc", "pending".into())]));
-        fs::write(&path, expected.json(false).unwrap()).unwrap();
-        let (code, result, r) = reconcile(&[]);
-        assert_eq!(code, 0, "{r:?}");
-        assert_eq!(result.get("expected_head").text(), Some(head.as_str()));
-        expected.set("expected_head", main_before.as_str());
-        fs::write(&path, expected.json(false).unwrap()).unwrap();
-        assert_eq!(
-            reconcile(&[]).1.get("reason").text(),
-            Some("expected-head-mismatch")
-        );
-        fs::write(&path, raw).unwrap();
-    }
     if squash_during_ci {
         let stamp = receipt.get("request").text().unwrap();
         let directory = fs::read_dir(home.join(".local/state/oh-my-setting/land"))
