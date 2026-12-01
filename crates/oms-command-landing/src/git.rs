@@ -312,6 +312,10 @@ impl<'a> Git<'a> {
                 None,
                 &[],
             )?;
+            check(self.interrupted)?;
+            if output.code == 130 {
+                return Err(Error::new(130, "Git transport inspection interrupted"));
+            }
             if output.code != 0 && kind == "--worktree" {
                 continue;
             }

@@ -1308,6 +1308,56 @@ fn ci_status_fails_closed_without_gh() {
         assert!(out.is_empty());
         assert!(err.contains("launch failed"), "{err}");
     }
+    fs::create_dir(repo.join(".oms")).unwrap();
+    let gh = iso.bin.join("gh");
+    fs::write(
+        &gh,
+        format!(
+            "#!{}\n{}",
+            which("bash").display(),
+            r#"if [[ -n "$OMS_CT_INTERRUPT_AT" ]]; then
+    printf x > "$OMS_CT_INTERRUPT_AT"
+    while :; do :; done
+fi
+exit "$OMS_CT_PROBE_CODE"
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+    for action in ["status", "record", "tick"] {
+        for code in ["2", "130"] {
+            let result = iso.run_env(
+                "ci-status",
+                &repo,
+                &[action],
+                &[("OMS_CT_PROBE_CODE", code), ("OMS_CI_TICK_INTERVAL", "0")],
+            );
+            let expected = if code == "130" {
+                130
+            } else if action == "tick" {
+                0
+            } else {
+                2
+            };
+            assert_eq!(result.0, expected, "{action}/{code}: {result:?}");
+            assert!(result.1.is_empty(), "{result:?}");
+            assert!(!repo.join(".oms/ci.jsonl").exists());
+        }
+    }
+    let marker = iso.home.path().join("interrupt-ci-tick");
+    let result = iso.run_env(
+        "ci-status",
+        &repo,
+        &["tick"],
+        &[
+            ("OMS_CT_PROBE_CODE", "0"),
+            ("OMS_CT_INTERRUPT_AT", marker.to_str().unwrap()),
+            ("OMS_CI_TICK_INTERVAL", "0"),
+        ],
+    );
+    assert_eq!(result.0, 130, "{result:?}");
+    assert!(!repo.join(".oms/ci.jsonl").exists());
 }
 
 #[test]
@@ -5113,6 +5163,141 @@ fn land_direct_still_gates_then_pushes_the_target() {
     let r = iso.run_with_services("land", &repo, &[&args[..], &["--direct"]].concat(), &[]);
     assert_eq!(r.0, 0, "{r:?}");
     assert_eq!(iso.git_out(&bare, &["rev-parse", "refs/heads/main"]), head);
+}
+
+#[test]
+fn land_transport_inspection_preserves_cancellation() {
+    for (kind, code, signal, expected) in [
+        ("--local", "130", false, 130),
+        ("--worktree", "130", false, 130),
+        ("--local", "2", false, 2),
+        ("--worktree", "2", false, 1),
+        ("--worktree", "0", true, 130),
+    ] {
+        let iso = Isolated::new();
+        let (repo, bare) = iso.with_remote("cancel-transport");
+        let base = iso.git_out(&bare, &["rev-parse", "main"]);
+        iso.commit_file(&repo, "next.txt");
+        let git = iso.bin.join("git");
+        fs::remove_file(&git).unwrap();
+        fs::write(
+            &git,
+            format!(
+                "#!{}\n{}\nexec '{}' \"$@\"\n",
+                which("bash").display(),
+                r#"if [[ " $*" == *" config $OMS_CT_CONFIG_KIND --no-includes --null --name-only --list" ]]; then
+    if [[ -n "$OMS_CT_INTERRUPT_AT" ]]; then
+        printf x > "$OMS_CT_INTERRUPT_AT"
+        while :; do :; done
+    fi
+    exit "$OMS_CT_PROBE_CODE"
+fi"#,
+                which("git").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = iso.home.path().join("interrupt-transport");
+        let mut env = vec![("OMS_CT_CONFIG_KIND", kind), ("OMS_CT_PROBE_CODE", code)];
+        if signal {
+            env.push(("OMS_CT_INTERRUPT_AT", marker.to_str().unwrap()));
+        }
+        let result = iso.run_with_services(
+            "land",
+            &repo,
+            &[
+                "--gate",
+                "printf x > \"$HOME/probe-gate\"; exit 1",
+                "--ignore-siblings",
+                "--ci-wait",
+                "0",
+            ],
+            &env,
+        );
+        assert_eq!(result.0, expected, "{kind}/{code}/{signal}: {result:?}");
+        assert_eq!(
+            iso.home.path().join("probe-gate").exists(),
+            kind == "--worktree" && code == "2",
+            "only the ordinary optional-config failure reaches the gate"
+        );
+        assert_eq!(iso.git_out(&bare, &["rev-parse", "main"]), base);
+    }
+}
+
+#[test]
+fn land_ci_lookup_cancellation_never_falls_back_or_becomes_failure() {
+    for phase in ["gh-list", "gh-detail", "curl-list", "curl-detail", "fallback"] {
+        let iso = Isolated::new();
+        let (repo, bare) = iso.with_remote("cancel-ci");
+        let head = iso.commit_as(&repo, "README.md", "note\n", &["docs: note"]);
+        iso.use_canonical_github_transport(
+            &repo,
+            &bare,
+            "https://github.com/eightmm/oh-my-setting.git",
+        );
+        let gh = iso.bin.join("gh");
+        fs::write(
+            &gh,
+            format!(
+                "#!{}\n{}",
+                which("bash").display(),
+                r#"case "$1 $2" in
+"run list")
+    [[ "$OMS_CT_PHASE" != gh-list ]] || exit 130
+    [[ "$OMS_CT_PHASE" != curl-list && "$OMS_CT_PHASE" != fallback ]] || exit 2
+    printf '[{"databaseId":7,"headSha":"%s","status":"completed","conclusion":"success"}]\n' "$OMS_CT_HEAD";;
+"run view")
+    [[ "$OMS_CT_PHASE" != gh-detail ]] || exit 130
+    [[ "$OMS_CT_PHASE" != curl-detail ]] || exit 2
+    exit 94;;
+*) exit 95;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        let curl = iso.bin.join("curl");
+        fs::write(
+            &curl,
+            format!(
+                "#!{}\n{}",
+                which("bash").display(),
+                r#"printf '%s\n' "$*" >> "$HOME/curl.calls"
+[[ "$OMS_CT_PHASE" == fallback ]] || exit 130
+printf '{"workflow_runs":[]}\n'
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = iso.run_with_services(
+            "land",
+            &repo,
+            &[
+                "--direct",
+                "--gate",
+                "true",
+                "--ignore-siblings",
+                "--no-update",
+                "--ci-wait",
+                "1",
+            ],
+            &[("OMS_CT_PHASE", phase), ("OMS_CT_HEAD", &head)],
+        );
+        assert_eq!(
+            result.0,
+            if phase == "fallback" { 1 } else { 130 },
+            "{phase}: {result:?}"
+        );
+        let calls = iso.home.path().join("curl.calls");
+        if phase.starts_with("gh-") {
+            assert!(!calls.exists(), "cancelled gh must not start public lookup");
+        } else {
+            assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 1);
+        }
+        assert_eq!(iso.git_out(&bare, &["rev-parse", "main"]), head);
+    }
 }
 
 /// Multi-repo manifest fixture: repo-app depends on repo-core, repo-docs is

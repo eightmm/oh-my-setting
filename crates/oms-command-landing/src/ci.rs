@@ -24,6 +24,7 @@ pub(crate) fn gh(c: &Context<'_>, args: &[&str], timeout: Duration) -> Result<V>
         c.interrupted,
         &[("GH_HOST".into(), "github.com".into())],
     )?;
+    crate::check(c.interrupted)?;
     if out.code == 130 {
         return Err(Error::new(130, "CI lookup interrupted"));
     }
@@ -411,6 +412,10 @@ fn public_json(c: &Context<'_>, endpoint: &str) -> Result<V> {
         c.interrupted,
         &[],
     )?;
+    crate::check(c.interrupted)?;
+    if result.code == 130 {
+        return Err(Error::new(130, "CI lookup interrupted"));
+    }
     require(
         result.code == 0 && result.stdout.len() <= 1024 * 1024,
         "public CI API unavailable or exceeds bound",
@@ -436,7 +441,7 @@ pub(crate) fn run_details(c: &Context<'_>, destination: &str, id: &V, sha: &str)
             conclusion(&row, sha)?;
             Ok(row)
         }
-        Err(e) if !public_destination(destination) => Err(e),
+        Err(e) if e.code == 130 || !public_destination(destination) => Err(e),
         Err(_) => {
             require(id.integer(true), "invalid CI run id")?;
             let run = public_json(c, &format!("actions/runs/{}", id.py()))?;
@@ -706,7 +711,7 @@ pub(crate) fn latest(
     );
     let rows = match queried {
         Ok(rows) => rows,
-        Err(e) if !public_destination(destination) => return Err(e),
+        Err(e) if e.code == 130 || !public_destination(destination) => return Err(e),
         Err(_) => {
             let payload = public_json(
                 c,
@@ -1106,6 +1111,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     );
     let rows = match query {
         Ok(rows) => rows,
+        Err(e) if e.code == 130 => return Err(e),
         Err(_) if action == "tick" => return Ok(Output::default()),
         Err(e) => return Err(e),
     };
