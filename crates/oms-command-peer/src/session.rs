@@ -192,7 +192,7 @@ fn discover(repo: &Path, args: &Args, context: &Context<'_>) -> Result<(Vec<Sour
             crate::check(context.interrupted)?;
             for entry in std::fs::read_dir(folder)? {
                 entries += 1;
-                if entries > 8192 || files >= 4096 {
+                if entries > providers::SESSION_TREE_ENTRIES || files >= 4096 {
                     return Ok((found, true, entries));
                 }
                 let entry = entry?;
@@ -1572,6 +1572,13 @@ mod tests {
             writeln!(file, "{reply}").unwrap();
         }
         assert!(std::fs::metadata(&path).unwrap().len() > SESSION_BYTES as u64);
+        // Codex compresses old rollouts beside their day directories; a
+        // long-lived home holds thousands of them around the live one.
+        let old = base.join("codex-home/sessions/2025/01/01");
+        std::fs::create_dir_all(&old).unwrap();
+        for i in 0..8200 {
+            std::fs::write(old.join(format!("rollout-old-{i}.jsonl.zst")), b"").unwrap();
+        }
 
         let args = Args::parse(
             &[
