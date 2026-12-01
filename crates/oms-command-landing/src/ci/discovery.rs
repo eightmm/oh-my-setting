@@ -31,14 +31,11 @@ pub fn rows(state: &Path, limit: usize, interrupted: &AtomicBool) -> Result<Rows
     let ledger = std::env::var_os("OMS_CI_LEDGER")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| state.join(".oms/ci.jsonl"));
-    require(
-        ledger.is_absolute(),
-        "CI discovery ledger must be absolute",
-    )?;
+    require(ledger.is_absolute(), "CI discovery ledger must be absolute")?;
     // Root at / so every component of an external override is checked without
     // canonicalizing a symlinked parent into apparently trusted storage.
-    let root = Root::open(Path::new("/"))
-        .map_err(|_| Error::new(2, "CI discovery root unavailable"))?;
+    let root =
+        Root::open(Path::new("/")).map_err(|_| Error::new(2, "CI discovery root unavailable"))?;
     let relative = ledger
         .strip_prefix(Path::new("/"))
         .map_err(|_| Error::new(2, "invalid CI discovery path"))?;
@@ -236,8 +233,7 @@ fn project(line: &[u8]) -> Result<(Key, V)> {
     }
     use sha2::{Digest, Sha256};
     let encoded = row.json(false)?;
-    oms_scrub::check_outbound(&encoded)
-        .map_err(|_| Error::new(3, "CI discovery row withheld"))?;
+    oms_scrub::check_outbound(&encoded).map_err(|_| Error::new(3, "CI discovery row withheld"))?;
     row.set("ref", format!("ci-{:x}", Sha256::digest(encoded)));
     Ok((key, row))
 }

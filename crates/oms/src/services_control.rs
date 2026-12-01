@@ -871,12 +871,9 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
                 .map_err(|e| autonomy_error(2, e))?;
         let roots = oms_runtime::Services::resolve_roots(&services, repo, repo.as_os_str())?;
         if section == "ci" {
-            let observed = oms_command_landing::ci::discovery::rows(
-                &roots.state_repo,
-                16,
-                interrupted,
-            )
-            .map_err(|e| autonomy_error(e.code, e.message))?;
+            let observed =
+                oms_command_landing::ci::discovery::rows(&roots.state_repo, 16, interrupted)
+                    .map_err(|e| autonomy_error(e.code, e.message))?;
             let mut rejected = observed.rejected;
             let mut complete = observed.complete;
             let mut items = Vec::new();
@@ -7909,7 +7906,12 @@ done
             .collect::<Vec<_>>();
         write(&many);
         let bounded = read().unwrap();
-        assert!(oms_command_autonomy::value::canonical(&bounded).unwrap().len() <= 4096);
+        assert!(
+            oms_command_autonomy::value::canonical(&bounded)
+                .unwrap()
+                .len()
+                <= 4096
+        );
         assert_eq!(bounded["coverage"]["complete"], false);
         assert!(!bounded["items"].as_array().unwrap().is_empty());
 
