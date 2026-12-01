@@ -2846,10 +2846,10 @@ fn usage_sessions_compare_and_routes_parity() {
                 assert_eq!(report["implementation"]["failed"], 1);
                 assert_eq!(report["implementation"]["samples"], count);
                 assert_eq!(report["implementation"]["rework_rounds"], count - 1);
-                assert_eq!(
-                    report["implementation"]["success_rate"],
-                    (count - 1) as f64 / count as f64
-                );
+                // The CLI serializes the fractional rate before this fixture reads it.
+                let rate = report["implementation"]["success_rate"].as_f64().unwrap();
+                let expected = (count - 1) as f64 / count as f64;
+                assert!((rate - expected).abs() < 1e-12, "{rate} != {expected}");
                 assert_eq!(report["incomplete"], false);
             }
             assert_eq!(
