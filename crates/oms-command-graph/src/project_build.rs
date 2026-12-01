@@ -223,10 +223,10 @@ fn candidate_reason(path: &str, options: &BuildOptions) -> &'static str {
         ""
     }
 }
-/// Compares a manifest the caller already holds with the working tree, reading
-/// nothing beyond `budget` bytes of changed sources: `None` once that runs out.
-/// New paths come from the caller's `tracked` list, so untracked files, which
-/// `check` also counts, never make the answer stale.
+/// Compares a manifest the caller already holds with the tracked part of the
+/// working tree, reading nothing beyond `budget` bytes: `None` once that runs
+/// out. Only `tracked` paths count, so untracked files, which `check` also
+/// compares, never make the answer stale.
 pub(super) fn tree_matches(
     repo: &Path,
     manifest: &Value,
@@ -237,38 +237,75 @@ pub(super) fn tree_matches(
     let Some(files) = manifest["files"].as_object() else {
         return Ok(Some(false));
     };
+    let tracked: BTreeSet<&str> = tracked.iter().map(String::as_str).collect();
     let options = BuildOptions::manifest(manifest);
     let started = manifest["build_started_sec"].as_i64().unwrap_or(i64::MIN);
     let root =
         Root::open(repo).map_err(|e| Error::new(format!("cannot open source root: {e:?}")))?;
     let mut left = budget;
+    let mut spend = |bytes: u64| {
+        let ok = bytes <= left;
+        left = left.saturating_sub(bytes);
+        ok
+    };
     for (path, row) in files {
         crate::util::check(cancel)?;
+        if !tracked.contains(path.as_str()) {
+            continue;
+        }
         let Ok(stat) = source_stat(&root, path) else {
             return Ok(Some(false));
         };
         if stat.reusable(row, started) {
             continue;
         }
-        if stat.bytes > left {
+        if row["bytes"].as_u64() != Some(stat.bytes) {
+            return Ok(Some(false));
+        }
+        if !spend(stat.bytes) {
             return Ok(None);
         }
-        left -= stat.bytes;
         match root.read(path, stat.bytes as usize, Policy::source()) {
             Ok(data) if sha(&data) == s(row, "sha256") => {}
             _ => return Ok(Some(false)),
         }
     }
-    let skipped: BTreeSet<&str> = array(manifest, "skipped")
+    let skipped: BTreeMap<&str, &Value> = array(manifest, "skipped")
         .iter()
-        .map(|r| s(r, "path"))
+        .map(|row| (s(row, "path"), row))
         .collect();
-    Ok(Some(!tracked.iter().any(|path| {
-        !files.contains_key(path)
-            && !skipped.contains(path.as_str())
-            && language(path).is_some()
-            && candidate_reason(path, &options).is_empty()
-    })))
+    for path in tracked {
+        crate::util::check(cancel)?;
+        if files.contains_key(path)
+            || language(path).is_none()
+            || !candidate_reason(path, &options).is_empty()
+        {
+            continue;
+        }
+        let Some(row) = skipped.get(path) else {
+            return Ok(Some(false));
+        };
+        // Discovery re-decides size and content skips; an unreadable path
+        // stays skipped whatever its recorded reason.
+        let holds = match source_stat(&root, path) {
+            Err(_) => true,
+            Ok(stat) if stat.reusable(row, started) => true,
+            Ok(stat) => match s(row, "reason") {
+                "too-large" => options.max_bytes < 0 || stat.bytes > options.max_bytes as u64,
+                "binary" => {
+                    if !spend(stat.bytes.min(8192)) {
+                        return Ok(None);
+                    }
+                    probe(&root, path, &stat).is_ok_and(|data| data.contains(&0))
+                }
+                _ => false,
+            },
+        };
+        if !holds {
+            return Ok(Some(false));
+        }
+    }
+    Ok(Some(true))
 }
 fn discover(repo: &Path, options: &BuildOptions, cancel: &AtomicBool) -> Result<Discovery> {
     discover_cached(repo, options, cancel, None)

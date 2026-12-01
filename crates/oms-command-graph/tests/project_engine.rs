@@ -1399,15 +1399,44 @@ fn panel_projection_covers_unindexed_indexed_bounds_and_no_writes() {
     }
     fs::write(&graph_path, original).unwrap();
 
-    // A new tracked source moves the tree; an untracked one is outside the view.
+    // An indexed untracked file is outside the tracked view.
+    let sentinel = indexed.0.join("src/untracked_sentinel.sh");
+    let freshness = || run_panel(&indexed.0, &[]).1["provenance"]["indexFreshness"].clone();
+    fs::write(&sentinel, "untracked_sentinel() { echo changed; }").unwrap();
+    assert_eq!(freshness(), "cached");
+    fs::remove_file(&sentinel).unwrap();
+    assert_eq!(freshness(), "cached");
+    fs::write(&sentinel, "untracked_sentinel() { echo ok; }").unwrap();
+    fs::write(indexed.0.join("src/loose.sh"), "loose() { :; }\n").unwrap();
+    assert_eq!(freshness(), "cached");
+    fs::remove_file(indexed.0.join("src/loose.sh")).unwrap();
+
+    // A source skipped as binary is reconsidered once it could be indexed.
+    let manifest_path = indexed.state().join("manifest.json");
+    let original_manifest = fs::read(&manifest_path).unwrap();
+    let mut skipped: Value = serde_json::from_slice(&original_manifest).unwrap();
+    skipped["skipped"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":"src/blob.sh","reason":"binary"}));
+    indexed.manifest(&skipped);
+    fs::write(indexed.0.join("src/blob.sh"), b"blob\0\n").unwrap();
+    git(&indexed.0, &["add", "src/blob.sh"]);
+    assert_eq!(freshness(), "cached");
+    fs::write(indexed.0.join("src/blob.sh"), "blob() { :; }\n").unwrap();
+    assert_eq!(freshness(), "stale");
+    git(&indexed.0, &["rm", "-q", "-f", "--cached", "src/blob.sh"]);
+    fs::remove_file(indexed.0.join("src/blob.sh")).unwrap();
+    fs::write(&manifest_path, original_manifest).unwrap();
+    assert_eq!(freshness(), "cached");
+
+    // A new tracked source moves the tree.
     fs::write(indexed.0.join("src/extra.sh"), "extra() { :; }\n").unwrap();
-    let (_, untracked, _) = run_panel(&indexed.0, &[]);
-    assert_eq!(untracked["provenance"]["indexFreshness"], "cached");
     git(&indexed.0, &["add", "src/extra.sh"]);
-    let (_, added, _) = run_panel(&indexed.0, &[]);
-    assert_eq!(added["provenance"]["indexFreshness"], "stale");
-    git(&indexed.0, &["rm", "-q", "--cached", "src/extra.sh"]);
+    assert_eq!(freshness(), "stale");
+    git(&indexed.0, &["rm", "-q", "-f", "--cached", "src/extra.sh"]);
     fs::remove_file(indexed.0.join("src/extra.sh")).unwrap();
+    assert_eq!(freshness(), "cached");
 
     // Matching manifest versions cannot authorize text from an edited file.
     fs::write(indexed.0.join("src/lib.sh"), "helper() { echo changed; }\n").unwrap();
