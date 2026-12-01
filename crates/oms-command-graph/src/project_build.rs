@@ -285,18 +285,25 @@ pub(super) fn tree_matches(
         let Some(row) = skipped.get(path) else {
             return Ok(Some(false));
         };
-        // Discovery re-decides size and content skips; an unreadable path
-        // stays skipped whatever its recorded reason.
+        // Discovery re-decides every skip and reuses stat only for content,
+        // which permissions cannot change; a path it cannot stat stays skipped.
         let holds = match source_stat(&root, path) {
             Err(_) => true,
-            Ok(stat) if stat.reusable(row, started) => true,
             Ok(stat) => match s(row, "reason") {
                 "too-large" => options.max_bytes < 0 || stat.bytes > options.max_bytes as u64,
+                "binary" if stat.reusable(row, started) => true,
                 "binary" => {
                     if !spend(stat.bytes.min(8192)) {
                         return Ok(None);
                     }
                     probe(&root, path, &stat).is_ok_and(|data| data.contains(&0))
+                }
+                "excluded" => {
+                    if !spend(stat.bytes) {
+                        return Ok(None);
+                    }
+                    root.read(path, stat.bytes as usize, Policy::source())
+                        .is_err()
                 }
                 _ => false,
             },

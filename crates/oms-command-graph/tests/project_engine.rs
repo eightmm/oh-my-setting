@@ -1427,6 +1427,27 @@ fn panel_projection_covers_unindexed_indexed_bounds_and_no_writes() {
     assert_eq!(freshness(), "stale");
     git(&indexed.0, &["rm", "-q", "-f", "--cached", "src/blob.sh"]);
     fs::remove_file(indexed.0.join("src/blob.sh")).unwrap();
+
+    // So is one skipped as unreadable once it can be read, whatever its stat.
+    let locked = indexed.0.join("src/locked.sh");
+    fs::write(&locked, "locked() { :; }\n").unwrap();
+    git(&indexed.0, &["add", "src/locked.sh"]);
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(&locked).unwrap();
+    let mut unreadable: Value = serde_json::from_slice(&original_manifest).unwrap();
+    unreadable["build_started_sec"] = json!(i64::MAX);
+    unreadable["skipped"].as_array_mut().unwrap().push(json!({
+        "path":"src/locked.sh","reason":"excluded","bytes":meta.len(),"ino":meta.ino(),
+        "mtime_sec":meta.mtime(),"mtime_nsec":meta.mtime_nsec()}));
+    indexed.manifest(&unreadable);
+    assert_eq!(freshness(), "stale");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&locked).is_err() {
+        assert_eq!(freshness(), "cached");
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    git(&indexed.0, &["rm", "-q", "-f", "--cached", "src/locked.sh"]);
+    fs::remove_file(&locked).unwrap();
     fs::write(&manifest_path, original_manifest).unwrap();
     assert_eq!(freshness(), "cached");
 
