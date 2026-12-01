@@ -307,6 +307,12 @@ impl Services for RetryServices {
             .unwrap()
             .parse::<usize>()
             .unwrap();
+        if rc == 76 || rc == 130 {
+            return Err(oms_command_landing::Error::new(
+                rc as i32,
+                "retry fixture error",
+            ));
+        }
         Ok(obj([("rc", rc.into())]))
     }
 }
@@ -4731,12 +4737,14 @@ struct RetryFixture {
     receipt: PathBuf,
     sha: String,
     log: PathBuf,
+    bare: PathBuf,
 }
 
 impl RetryFixture {
     fn new(disabled: bool) -> Self {
         let iso = Isolated::new();
         let (repo, bare) = iso.with_github_remote("retry");
+        iso.use_canonical_github_transport(&repo, &bare, "https://github.com/owner/retry.git");
         let head = iso.commit_as(
             &repo,
             "scripts/check.sh",
@@ -4784,6 +4792,7 @@ impl RetryFixture {
             receipt,
             sha,
             log,
+            bare,
         }
     }
     fn row(&self) -> V {
@@ -4827,6 +4836,18 @@ impl RetryFixture {
             ],
         );
         assert_eq!(result.0, 0, "{result:?}");
+    }
+    fn retry_with(&self, rc: &str, extra: &[(&str, &str)]) -> (i32, String, String) {
+        let mut env = vec![
+            ("OMS_GH_BIN", self.gh.to_str().unwrap()),
+            ("OMS_CT_RETRY_LOG", self.log.to_str().unwrap()),
+            ("OMS_CT_RETRY_RC", rc),
+        ];
+        env.extend_from_slice(extra);
+        self.iso.run_env("retry-install", &self.repo, &[], &env)
+    }
+    fn write_row(&self, row: &V) {
+        fs::write(&self.receipt, row.json(false).unwrap()).unwrap();
     }
     fn calls(&self) -> Vec<String> {
         fs::read_to_string(&self.log)
@@ -4879,7 +4900,7 @@ fn retry_install_defers_and_limits_failures() {
 }
 
 #[test]
-fn retry_install_ignores_disabled_and_non_ancestor_receipts() {
+fn retry_install_ignores_disabled_and_advanced_target() {
     let disabled = RetryFixture::new(true);
     assert_eq!(
         disabled.row().get("update").get("reason").text(),
@@ -4893,17 +4914,67 @@ fn retry_install_ignores_disabled_and_non_ancestor_receipts() {
 
     let f = RetryFixture::new(false);
     f.full();
-    let parent = f
+    let tree = f
         .iso
-        .git_out(&f.repo, &["rev-parse", &format!("{}^", f.sha)]);
-    f.iso.git(
-        &f.repo,
-        &["update-ref", "refs/remotes/origin/main", &parent],
+        .git_out(&f.bare, &["rev-parse", &format!("{}^{{tree}}", f.sha)]);
+    let advanced = f.iso.git_out(
+        &f.bare,
+        &[
+            "-c",
+            "user.name=retry",
+            "-c",
+            "user.email=retry@example.invalid",
+            "commit-tree",
+            &tree,
+            "-p",
+            &f.sha,
+            "-m",
+            "advance",
+        ],
     );
+    f.iso
+        .git(&f.bare, &["update-ref", "refs/heads/main", &advanced]);
     let before = fs::read(&f.receipt).unwrap();
     f.retry("0");
     assert_eq!(fs::read(&f.receipt).unwrap(), before);
     assert!(f.calls().is_empty());
+}
+
+#[test]
+fn retry_install_rejects_children_newer_receipts_and_failed_reruns() {
+    let f = RetryFixture::new(false);
+    f.full();
+    let before = fs::read(&f.receipt).unwrap();
+    assert_ne!(f.retry_with("0", &[("OMS_HARNESS_CHILD", "1")]).0, 0);
+    assert_eq!(fs::read(&f.receipt).unwrap(), before);
+    let mut newer = f.row();
+    newer.set("started_at", "9999-01-01T00:00:00Z");
+    newer.set("mode", "direct");
+    let other = f.receipt.parent().unwrap().join("newer.json");
+    fs::write(&other, newer.json(false).unwrap()).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+    f.retry("0");
+    assert_eq!(fs::read(&f.receipt).unwrap(), before);
+    // A receipt the private store refuses may be the newest: no retry at all.
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o666)).unwrap();
+    f.retry("0");
+    assert_eq!(fs::read(&f.receipt).unwrap(), before);
+    fs::remove_file(other).unwrap();
+    let mut failed = f.row();
+    failed.set("state", "failed");
+    f.write_row(&failed);
+    f.retry("0");
+    assert_eq!(f.row().get("update").get("attempts"), &V::Null);
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn retry_install_propagates_interruption() {
+    let f = RetryFixture::new(false);
+    f.full();
+    let before = fs::read(&f.receipt).unwrap();
+    assert_eq!(f.retry_with("130", &[]).0, 130);
+    assert_eq!(fs::read(&f.receipt).unwrap(), before);
 }
 
 #[test]

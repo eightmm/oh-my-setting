@@ -7,6 +7,26 @@ use crate::{
 };
 use std::{path::Path, time::Duration};
 
+pub(super) fn canonical_github(destination: &str) -> bool {
+    let Ok(slug) = ci::query_repo(destination) else {
+        return false;
+    };
+    let Some(repository) = slug.strip_prefix("github.com/") else {
+        return false;
+    };
+    [
+        "https://github.com/",
+        "ssh://git@github.com/",
+        "git@github.com:",
+    ]
+    .iter()
+    .any(|prefix| {
+        destination
+            .strip_prefix(prefix)
+            .is_some_and(|path| path == repository || path.strip_suffix(".git") == Some(repository))
+    })
+}
+
 pub(super) fn matches_request(head: &str, stamp: &str) -> bool {
     stamp
         .strip_prefix(head)
@@ -174,18 +194,7 @@ fn observe(
             reason: "destination-not-github",
         }));
     };
-    let canonical = [
-        "https://github.com/",
-        "ssh://git@github.com/",
-        "git@github.com:",
-    ]
-    .iter()
-    .any(|prefix| {
-        destination
-            .strip_prefix(prefix)
-            .is_some_and(|path| path == repository || path.strip_suffix(".git") == Some(repository))
-    });
-    need!(canonical, R, "destination-not-github");
+    need!(canonical_github(&destination), R, "destination-not-github");
     let directory = tri!(c, delivery::state_directory(git), R, "state-unavailable");
     let root = tri!(
         c,

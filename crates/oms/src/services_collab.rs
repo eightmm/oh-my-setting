@@ -3173,10 +3173,6 @@ impl CollabServices<'_> {
             json!("skipped")
         };
 
-        check()?;
-        let _ =
-            oms_command_landing::delivery::retry_pending_install(repo, source, stop, &self.control);
-
         // Idle threads: delegate to thread's locked stale closure (excludes rooms
         // and rechecks CURRENT/activity timestamps under each log lock).
         check()?;
@@ -3201,6 +3197,14 @@ impl CollabServices<'_> {
                 close_out.0
             ));
         }
+        check()?;
+        if let Err(error) =
+            oms_command_landing::delivery::retry_pending_install(repo, source, stop, &self.control)
+            && error.code == 130
+        {
+            return Err(error.message);
+        }
+
         let closed: Vec<String> = String::from_utf8_lossy(&close_out.2)
             .lines()
             .filter_map(|line| line.strip_prefix("thread: closed ").map(str::to_owned))

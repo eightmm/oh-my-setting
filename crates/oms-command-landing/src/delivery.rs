@@ -82,6 +82,7 @@ pub fn retry_pending_install(
     interrupted: &AtomicBool,
     services: &dyn crate::Services,
 ) -> Result<()> {
+    parent()?;
     let _groups = storage::with_group_resolver(
         services
             .plan()
@@ -92,23 +93,27 @@ pub fn retry_pending_install(
     if !directory.is_dir() {
         return Ok(());
     }
+    let root = oms_safe_fs::Root::open_private_workspace(&directory, |_| false)
+        .map_err(|_| Error::new(1, "receipt store unavailable or untrusted"))?;
     let _active = storage::lock(&directory.join("active"), interrupted)?;
     let mut rows = Vec::new();
     for entry in std::fs::read_dir(&directory)? {
-        let entry = entry?;
+        let Ok(entry) = entry else { continue };
         if entry.path().extension() != Some(OsStr::new("json")) {
             continue;
         }
-        let raw = storage::read_external(&entry.path(), false)?;
-        let row = V::parse(&raw)?;
-        if row
-            .get("merge")
-            .get("commit")
-            .text()
-            .is_some_and(|s| crate::hex(s, 40))
-        {
-            rows.push((string(&row, "started_at"), entry.path(), raw, row));
-        }
+        // An unreadable receipt might be the newest one: skip this sweep
+        // rather than retry an older, possibly superseded installation.
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            return Ok(());
+        };
+        let Some(raw) = crate::reconcile::read_private(&root, &name) else {
+            return Ok(());
+        };
+        let Ok(row) = V::parse(&raw) else {
+            return Ok(());
+        };
+        rows.push((string(&row, "started_at"), entry.path(), raw, row));
     }
     rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     let Some((started, path, raw, mut row)) = rows.pop() else {
@@ -118,7 +123,15 @@ pub fn retry_pending_install(
         return Ok(());
     }
     let update = row.get("update");
-    if update.get("rc").text() != Some("skipped")
+    if row.get("mode").text() != Some("pr")
+        || row.get("state").text() != Some("passed")
+        || row.get("merge").get("state").text() != Some("MERGED")
+        || !row
+            .get("merge")
+            .get("commit")
+            .text()
+            .is_some_and(|s| crate::hex(s, 40))
+        || update.get("rc").text() != Some("skipped")
         || !matches!(
             update.get("reason").text(),
             Some("merge-commit-pending-ci" | "full-ci-required")
@@ -145,19 +158,41 @@ pub fn retry_pending_install(
         || git
             .run(&["check-ref-format", &format!("refs/heads/{target}")])
             .is_err()
-        || !git
-            .succeeds(&[
-                "merge-base",
-                "--is-ancestor",
-                &sha,
-                &format!("refs/remotes/{remote}/{target}"),
-            ])
-            .unwrap_or(false)
     {
         return Ok(());
     }
+    git.transport_safe()?;
     let destination = git.text(&["remote", "get-url", "--push", "--all", &remote])?;
-    if destination.lines().count() != 1 {
+    if destination.lines().count() != 1 || !crate::reconcile::canonical_github(&destination) {
+        return Ok(());
+    }
+    let head = string(&row, "sha");
+    let stamp = string(&row, "request");
+    let gate = string(row.get("gate"), "command");
+    let branch = string(&row, "head_branch");
+    if !crate::hex(&head, 40)
+        || !crate::reconcile::matches_request(&head, &stamp)
+        || path.file_name().and_then(OsStr::to_str) != Some(format!("{stamp}.json").as_str())
+        || !crate::reconcile::matches_checkout(
+            &row,
+            &head,
+            &stamp,
+            &digest(repo.as_os_str().as_encoded_bytes()),
+        )
+        || request_stamp(
+            &head,
+            &[
+                destination.trim(),
+                &remote,
+                &target,
+                &gate,
+                "pr",
+                &branch,
+                "",
+            ],
+        )? != stamp
+        || crate::review::remote_tip(&git, &destination, &target)?.as_deref() != Some(&sha)
+    {
         return Ok(());
     }
     let c = Context {
@@ -179,12 +214,20 @@ pub fn retry_pending_install(
             }
         }
     }
-    if !full {
+    if !full || crate::review::remote_tip(&git, &destination, &target)?.as_deref() != Some(&sha) {
         return Ok(());
     }
-    let result = services
-        .after_land(repo, &row, interrupted)
-        .unwrap_or_else(|e| obj([("rc", 1usize.into()), ("stderr", e.message.into())]));
+    let result = match services.after_land(repo, &row, interrupted) {
+        Ok(result) => result,
+        Err(e) if e.code == 130 => return Err(e),
+        Err(e) => obj([
+            ("rc", (e.code as usize).into()),
+            ("stderr", e.message.into()),
+        ]),
+    };
+    if result.get("rc") == &130usize.into() {
+        return Err(Error::new(130, "installation interrupted"));
+    }
     if result.get("rc") == &0usize.into() {
         row.set("update", result);
     } else {
