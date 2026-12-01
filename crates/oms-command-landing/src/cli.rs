@@ -266,7 +266,9 @@ pub(crate) fn parse(tool: &str, args: &[OsString]) -> Result<Options> {
                     && !out.has("check-manifest")
                     && out.all("expected-head").len() == 1
                     && sha.len() == 40
-                    && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    && sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                 "--expected-head requires --pr, --head-branch and a full lowercase 40-hex SHA",
             )?;
         }
