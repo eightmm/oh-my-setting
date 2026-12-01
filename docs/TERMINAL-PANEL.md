@@ -2200,7 +2200,7 @@ sensitive-looking text and private absolute paths, and is cleaned of terminal co
 
 New result revisions are immutable artifacts registered in the existing artifact index,
 rather than a second task database. For each landed write patch, `accepted` also
-requires a passing automatic review gate. Before any side effect, `--finalize` waits up
+requires a passing explicit review gate. Before any side effect, `--finalize` waits up
 to 120 seconds for live review read passes on the same execution checkout; if they
 remain, it exits 75, so retry later. If review is missing or ends without a verdict,
 finalize `completed` (not `accepted`) and explain why in the summary. Finalization
@@ -2288,7 +2288,7 @@ oms panel --results --task-id ID
 oms panel --retry-delivery --task-id ID
 ```
 
-Accepted results also require a passing automatic reviewer gate for each landed write patch.
+Accepted results also require a passing explicit reviewer gate for each landed write patch.
 
 ### Accept and publish a patch
 
@@ -2304,7 +2304,7 @@ publication proof finishes the plan before recording its result.
 
 For reviewed patches admitted and committed together in a batch, the same finalize
 command works without a `panel_accept` record. The latest write candidate must belong
-to the current task lease and have a passing automatic review gate bound to its
+to the current task lease and have a passing explicit review gate bound to its
 `patch_sha256`. The receipt's push-base-to-landed range must introduce an exact replay
 of those patch bytes on every touched path, and the landed tree must retain those
 bytes; other tasks' paths may share that commit. A patch already present in the base

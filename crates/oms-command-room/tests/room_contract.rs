@@ -333,7 +333,7 @@ fn room_lifecycle_and_cursor() {
         let room =
             oms_command_room::Room::open(&repo.0, Default::default(), &EMPTY, &STOP, false, false)
                 .unwrap();
-        let event = oms_command_room::value::parse(br#"{"kind":"call-result","event_id":"result-fixture","task_id":"task-a","call_id":"reader","attempt_id":"attempt-a","role":"worker","access":"write","exit":0,"verify_status":"not_run","needs_review":true}"#, 4096).unwrap();
+        let event = oms_command_room::value::parse(br#"{"kind":"call-result","event_id":"result-fixture","task_id":"task-a","call_id":"reader","role":"worker","access":"write","exit":0,"verify_status":"not_run","needs_review":true}"#, 4096).unwrap();
         assert!(
             room.append("room-fixture", &event, "Call completed")
                 .unwrap()

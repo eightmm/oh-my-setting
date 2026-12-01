@@ -302,7 +302,7 @@ remain separate from shared OMS records.
   Continue reviewed work with `--continue TASK_ID --brief-file F`: role, scopes,
   verifier and workload default to the original write dispatch. First salvage
   stopped write work with `--salvage TASK_ID`.
-  A Room-joined write dispatch settles at `awaiting` with a receipt and a
+  Every Room-joined dispatch settles at `awaiting` with a receipt and a
   `call-result`. Review explicitly with `oms peer-review --gate` or
   `oms panel --dispatch reviewer`; `oms autopilot` is the unattended loop.
   Dispatch blocks until its worker ends; start each independent ready task in a
@@ -324,7 +324,7 @@ For plan-bound writes use `oms panel --accept TASK`, then after authorized land
 `oms panel --finalize --landed-commit SHA`; alternatively review and land with
 `oms patch-land --plan-task ID`. For patches admitted and committed as a batch,
 `--finalize --landed-commit SHA --verify COMMAND` also works without `panel_accept`:
-the latest candidate must match the current task lease, its automatic review gate
+the latest candidate must match the current task lease, its explicit review gate
 must pass for that exact `patch_sha256`, and the land receipt's pushed range must
 introduce an exact replay on all touched paths, retained in the final landed tree.
 Patches already present at the push base or changed later in the range do not count.

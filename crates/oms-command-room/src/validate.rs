@@ -581,9 +581,11 @@ impl Room<'_> {
                     ("event_id", "event"),
                     ("task_id", "task"),
                     ("call_id", "call"),
-                    ("attempt_id", "attempt"),
                 ] {
                     id(e, k, label)?;
+                }
+                if !e["attempt_id"].is_null() {
+                    id(e, "attempt_id", "attempt")?;
                 }
                 self.result_participant(&state, e.text("call_id"))?;
                 for k in ["artifact", "patch"] {

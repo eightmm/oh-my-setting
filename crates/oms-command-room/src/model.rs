@@ -162,7 +162,6 @@ pub fn required(kind: &str) -> Option<&'static [&'static str]> {
             "event_id",
             "task_id",
             "call_id",
-            "attempt_id",
             "role",
             "access",
             "verify_status",
