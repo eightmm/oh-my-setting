@@ -668,17 +668,13 @@ fn toml_block(
             let mut owned_end = *b;
             let mut offset = start;
             for line in raw[start..*b].split_inclusive('\n') {
+                // A header is classified by the table path it parses to, so
+                // spacing, quoting and trailing comments do not matter.
                 let header = line.trim();
                 if header.starts_with('[')
-                    && !matches!(
-                        header,
-                        "[mcp_servers.oh-my-setting]"
-                            | "[mcp_servers.\"oh-my-setting\"]"
-                            | "[mcp_servers.'oh-my-setting']"
-                            | "[mcp_servers.oh-my-setting.env]"
-                            | "[mcp_servers.\"oh-my-setting\".env]"
-                            | "[mcp_servers.'oh-my-setting'.env]"
-                    )
+                    && let Ok(table) = crate::config::toml(header.as_bytes())
+                    && table != json!({"mcp_servers":{"oh-my-setting":{}}})
+                    && table != json!({"mcp_servers":{"oh-my-setting":{"env":{}}}})
                 {
                     owned_end = offset;
                     break;
