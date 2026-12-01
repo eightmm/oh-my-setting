@@ -8859,3 +8859,224 @@ fn github_board_drift_reports_status_mismatches_missing_exclusions_and_completen
     // Strictly read-only: zero POST requests across all cases.
     assert_eq!(r.posts(), 0);
 }
+
+fn check_expected_head(scenarios: &[&str]) {
+    for &scenario in scenarios {
+        let f = TargetMoveFixture::new(1, false);
+        f.iso.git(
+            &f.repo,
+            &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+        );
+        let git_wrapper = f.iso.bin.join("git");
+        let wrapper = fs::read_to_string(&git_wrapper).unwrap().replace(
+            "for a in \"$@\"; do",
+            "if [ \"$1\" = push ]; then : > \"$HOME/expected-push\"; fi\nfor a in \"$@\"; do",
+        );
+        fs::write(git_wrapper, wrapper).unwrap();
+        if scenario != "missing" {
+            fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+        }
+        if scenario == "cross" {
+            let script = fs::read_to_string(&f.gh).unwrap().replace(
+                r#""isCrossRepository":false"#,
+                r#""isCrossRepository":true"#,
+            );
+            fs::write(&f.gh, script).unwrap();
+        }
+        if scenario == "base" {
+            fs::write(f.iso.home.path().join("gh.pr.retargeted"), "").unwrap();
+        }
+        if scenario == "target" {
+            f.advance_target();
+        }
+        if scenario == "remote" {
+            f.iso
+                .git(&f.bare, &["update-ref", "refs/heads/feature", &f.base]);
+        }
+        if scenario == "during-ci" {
+            f.advance_during_ci(1);
+        }
+        if scenario == "pr" {
+            let script = fs::read_to_string(&f.gh).unwrap();
+            let script = script.replace(
+                "draft=false\n      if",
+                &format!("tip={}\n      draft=false\n      if", f.base),
+            );
+            fs::write(&f.gh, script).unwrap();
+        }
+        let expected = if scenario == "local" {
+            &f.base
+        } else {
+            &f.head
+        };
+        let result = f.land(&[
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--expected-head",
+            expected,
+            "--merge",
+            "--merge-method",
+            "squash",
+        ]);
+        let calls = fs::read_to_string(&f.log).unwrap_or_default();
+        if scenario == "success" {
+            assert_eq!(result.0, 0, "{scenario}: {result:?}");
+            assert!(
+                calls.contains(&format!("--match-head-commit {}", f.head)),
+                "{calls}"
+            );
+            assert_eq!(
+                f.receipt(&f.head).get("expected_head").text(),
+                Some(f.head.as_str())
+            );
+            assert!(!calls.contains("--delete-branch"), "{calls}");
+        } else {
+            assert_ne!(result.0, 0, "{scenario}: {result:?}");
+            assert!(!calls.contains("pr merge"), "{scenario}: {calls}");
+            if scenario == "during-ci" {
+                assert!(result.2.contains("target moved during CI"), "{result:?}");
+            } else {
+                assert!(!f.iso.home.path().join("land-gates").exists(), "{scenario}");
+            }
+        }
+        assert!(!calls.contains("pr create"), "{scenario}: {calls}");
+        assert!(
+            !f.iso.home.path().join("expected-push").exists(),
+            "{scenario}"
+        );
+        assert_eq!(f.checkout_head(), f.head, "{scenario}");
+        assert_eq!(
+            f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/feature"]),
+            if scenario == "remote" {
+                f.base.as_str()
+            } else {
+                f.head.as_str()
+            },
+            "{scenario}"
+        );
+    }
+}
+
+#[test]
+fn expected_head_fences_before_gate() {
+    check_expected_head(&[
+        "target", "pr", "local", "remote", "missing", "cross", "base",
+    ]);
+}
+
+#[test]
+fn expected_head_fences_during_ci() {
+    check_expected_head(&["during-ci"]);
+}
+
+#[test]
+fn expected_head_merge_uses_reviewed_sha() {
+    check_expected_head(&["success"]);
+}
+
+#[test]
+fn expected_head_requires_pr_branch_and_full_sha() {
+    let iso = Isolated::new();
+    let repo = iso.repo("expected-usage");
+    let sha = "0123456789012345678901234567890123456789";
+    for args in [
+        vec!["--expected-head", sha, "--head-branch", "feature"],
+        vec!["--pr", "--expected-head", sha],
+        vec![
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--expected-head",
+            "1234",
+        ],
+        vec![
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--expected-head",
+            "ABCDEF0123456789012345678901234567890123",
+        ],
+    ] {
+        assert_refused(&iso.run("land", &repo, &args), "--expected-head requires");
+    }
+}
+
+#[test]
+fn expected_head_refusal_preserves_existing_receipt() {
+    let f = TargetMoveFixture::new(1, false);
+    let published = f.land(&["--pr", "--head-branch", "feature"]);
+    assert_eq!(published.0, 0, "{published:?}");
+    let directory = fs::read_dir(f.iso.home.path().join(".local/state/oh-my-setting/land"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = fs::read_dir(directory)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let before = fs::read(&path).unwrap();
+    f.iso
+        .git(&f.bare, &["update-ref", "refs/heads/feature", &f.base]);
+    let refused = f.land(&[
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--expected-head",
+        &f.head,
+        "--merge",
+    ]);
+    assert_ne!(refused.0, 0, "{refused:?}");
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn expected_head_pre_merge_refusal_does_not_record_request() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    let script = fs::read_to_string(&f.gh).unwrap().replace(
+        "\"pr list\")",
+        &format!(
+            r#""pr list")
+    count=0
+    if [ -f "$HOME/list-count" ]; then IFS= read -r count < "$HOME/list-count"; fi
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$HOME/list-count"
+    if [ "$count" -ge 6 ]; then git --git-dir='{}' update-ref refs/heads/feature {}; fi"#,
+            f.bare.display(),
+            f.base
+        ),
+    );
+    fs::write(&f.gh, script).unwrap();
+    let refused = f.land(&[
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--expected-head",
+        &f.head,
+        "--merge",
+    ]);
+    assert_ne!(refused.0, 0, "{refused:?}");
+    assert!(
+        refused
+            .2
+            .contains("no open pull request at --expected-head"),
+        "{refused:?}"
+    );
+    assert_ne!(
+        f.receipt(&f.head).get("merge").get("state").text(),
+        Some("requested")
+    );
+    assert!(
+        !fs::read_to_string(&f.log)
+            .unwrap_or_default()
+            .contains("pr merge")
+    );
+}
