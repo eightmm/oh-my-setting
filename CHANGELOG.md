@@ -8,6 +8,14 @@ follows [Keep a Changelog](https://keepachangelog.com/); versions track the
 
 ### Changed
 
+- Board Attention classifies projected attempts once for its counts, band,
+  `b` filter, folding and empty hints. Retries sharing a participant remain
+  distinct, and a finalized decision never settles an attempt whose Plan or
+  Room evidence conflicts (a missing Plan id does not block it, since managed
+  workers record only their lease); failed/rejected tasks keep rework reviews
+  visible. Versioned call/task read keys prevent old
+  participant or foreign-Plan markers from hiding unread work. Reading still
+  never acknowledges Room messages or accepts results ([#756](https://github.com/eightmm/oh-my-setting/issues/756)).
 - `oms land` on a GitHub remote now opens a pull request and stops at
   `awaiting-merge` after CI (exit 0); it merges only with `--merge`, and then
   installs when GitHub's squash or merge commit holds the head's tree directly
@@ -19,6 +27,10 @@ follows [Keep a Changelog](https://keepachangelog.com/); versions track the
   The command guard refuses an agent's `git commit` on main/master and
   `git push` to it outside a landing run. Global rules, templates and skills
   describe this pull-request workflow for every OMS project.
+- `oms land --merge` can mark an existing same-repository Draft PR ready after
+  CI succeeds for the reviewed head. Fresh PR checks before and after readiness
+  refuse changed or uncertain state, and the merge still matches the reviewed
+  commit. Publish-only land keeps drafts unchanged ([#752](https://github.com/eightmm/oh-my-setting/issues/752)).
 
 ### Added
 

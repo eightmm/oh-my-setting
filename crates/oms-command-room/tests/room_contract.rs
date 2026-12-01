@@ -330,6 +330,39 @@ fn room_lifecycle_and_cursor() {
                 ],
             ));
         }
+        let room =
+            oms_command_room::Room::open(&repo.0, Default::default(), &EMPTY, &STOP, false, false)
+                .unwrap();
+        let event = oms_command_room::value::parse(br#"{"kind":"call-result","event_id":"result-fixture","task_id":"task-a","call_id":"reader","role":"worker","access":"write","exit":0,"verify_status":"not_run","needs_review":true}"#, 4096).unwrap();
+        for attempt in ["null", "42", "true", "[]", "{}"] {
+            let raw = format!(
+                r#"{{"kind":"call-result","event_id":"result-fixture","task_id":"task-a","call_id":"reader","attempt_id":{attempt},"role":"worker","access":"write","exit":0,"verify_status":"not_run","needs_review":true}}"#
+            );
+            let candidate = parse(raw.as_bytes(), 4096).unwrap();
+            assert_eq!(
+                oms_command_room::event_shape(&candidate).is_ok(),
+                attempt == "null"
+            );
+            let created = parse(br#"{"room_event":{"kind":"created"}}"#, 4096).unwrap();
+            let row = parse(format!(r#"{{"room_event":{raw}}}"#).as_bytes(), 4096).unwrap();
+            assert_eq!(
+                oms_command_room::project(&[created, row]).is_ok(),
+                attempt == "null"
+            );
+        }
+        assert!(
+            room.append("room-fixture", &event, "Call completed")
+                .unwrap()
+                .0
+        );
+        assert!(
+            !room
+                .append("room-fixture", &event, "Call completed")
+                .unwrap()
+                .0
+        );
+        let review = oms_command_room::value::parse(br#"{"kind":"review-dispatch","event_id":"review-a","task_id":"task-a","call_id":"reader","patch_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","review_call_id":"reviewer-a","attempt":1}"#, 4096).unwrap();
+        assert!(room.append("room-fixture", &review, "Review").is_err());
         use sha2::{Digest, Sha256};
         let synthetic_thread = "01900000-0000-7000-8000-000000000001";
         let consumer = format!("{:x}", Sha256::digest(synthetic_thread.as_bytes()));

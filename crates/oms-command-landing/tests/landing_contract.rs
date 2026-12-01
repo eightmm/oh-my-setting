@@ -2601,13 +2601,17 @@ squash() {{
 }}
 case "$1 $2" in
   "pr list")
+    if [ -f '{state}.list-fail' ]; then exit 1; fi
     if [ -z "$head" ]; then
       if [ -f '{state}.dependents' ]; then
         IFS= read -rd '' text < '{state}.dependents'; printf '%s' "$text"
       else echo '[]'; fi
     elif [ -f '{state}' ]; then
       tip=$(git --git-dir='{bare}' rev-parse "refs/heads/$head")
-      printf '[{{"number":7,"url":"https://example.invalid/pull/7","headRefOid":"%s","baseRefName":"%s","headRefName":"%s","isCrossRepository":false}}]\n' "$tip" "$base" "$head"
+      draft=false
+      if [ -f '{state}.draft' ]; then IFS= read -r draft < '{state}.draft'; fi
+      if [ -f '{state}.retargeted' ]; then base=other; fi
+      printf '[{{"number":7,"url":"https://example.invalid/pull/7","headRefOid":"%s","baseRefName":"%s","headRefName":"%s","isCrossRepository":false,"isDraft":%s}}]\n' "$tip" "$base" "$head" "$draft"
     else echo '[]'; fi ;;
   "pr create")
     if [ -f '{state}.create-err' ]; then
@@ -2617,7 +2621,26 @@ case "$1 $2" in
     : > '{state}'; IFS= read -rd '' text < "$body"; printf '%s' "$text" > '{state}.body'
     if [ -f '{state}.create-err' ]; then exit 1; fi
     echo https://example.invalid/pull/7 ;;
+  "pr ready")
+    mode=
+    if [ -f '{state}.ready-mode' ]; then IFS= read -r mode < '{state}.ready-mode'; fi
+    case "$mode" in refused) exit 1 ;; unchanged) exit 0 ;; esac
+    printf 'false\n' > '{state}.draft'
+    if [ -f '{state}.ready-ref' ]; then
+      IFS= read -r ref < '{state}.ready-ref'
+      IFS= read -r oid < '{state}.ready-oid'
+      git --git-dir='{bare}' update-ref "$ref" "$oid" || exit 1
+    fi
+    case "$mode" in
+      applied-unknown) exit 1 ;;
+      unavailable) : > '{state}.list-fail' ;;
+      retargeted) : > '{state}.retargeted' ;;
+      rerun) : > '{state}.ready-pending' ;;
+    esac ;;
   "pr merge")
+    draft=false
+    if [ -f '{state}.draft' ]; then IFS= read -r draft < '{state}.draft'; fi
+    [ "$draft" = false ] || exit 1
     if [ -f '{state}.moved' ]; then
       git --git-dir='{bare}' update-ref refs/heads/main "$(squash 'refs/heads/main^{{tree}}')"
     fi
@@ -2642,6 +2665,10 @@ case "$1 $2" in
     else exit 1; fi ;;
   "run list")
     printf '%s\n' "$commit" > '{state}.ci-head'
+    if [ -f '{state}.ready-pending' ]; then
+      printf '[{{"databaseId":100,"status":"in_progress","conclusion":"","headSha":"%s"}}]\n' "$commit"
+      exit 0
+    fi
     if [ "$event" = pull_request ]; then
       printf '[{{"databaseId":99,"status":"completed","conclusion":"{ci}","headSha":"%s"}}]\n' "$commit"
     elif [ "$event" = push ] && [ -f '{state}.pushci' ]; then
@@ -3074,10 +3101,43 @@ fn target_update_preserves_completed_receipt() {
     assert_eq!(first.0, 0, "{first:?}");
     let receipt = f.receipt(&f.head);
     let calls = fs::read(&f.log).unwrap();
+    // The retry returns the recorded merge instead of updating the target.
     let retry = f.land(&["--merge"]);
-    assert_ne!(retry.0, 0, "{retry:?}");
+    assert_eq!(retry.0, 0, "{retry:?}");
+    assert!(
+        retry.1.contains("land: already recorded: merged PR"),
+        "{retry:?}"
+    );
     assert_eq!(f.checkout_head(), f.head);
     assert_eq!(f.receipt(&f.head), receipt);
+    assert_eq!(fs::read(&f.log).unwrap(), calls);
+    // A completed merge that is not replayed still refuses the target update.
+    let path = fs::read_dir(f.iso.home.path().join(".local/state/oh-my-setting/land"))
+        .unwrap()
+        .flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap())
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.extension().is_some_and(|e| e == "json")
+                && p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(&f.head)
+        })
+        .unwrap();
+    let mut failed = receipt.clone();
+    failed.set("state", "failed");
+    fs::write(&path, failed.json(false).unwrap()).unwrap();
+    let declined = f.land(&["--merge"]);
+    assert_ne!(declined.0, 0, "{declined:?}");
+    assert!(
+        declined
+            .2
+            .contains("existing receipt records a completed or requested merge"),
+        "{declined:?}"
+    );
+    assert_eq!(f.checkout_head(), f.head);
+    assert_eq!(f.receipt(&f.head), failed);
     assert_eq!(fs::read(&f.log).unwrap(), calls);
 }
 
@@ -4642,7 +4702,7 @@ fn land_wait_follows_only_the_exact_private_receipt_and_holder() {
 
 #[test]
 fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
-    for moved in [false, true] {
+    for (moved, draft) in [(false, false), (true, false), (false, true)] {
         let iso = Isolated::new();
         let (repo, bare) = iso.with_github_remote("prsquash");
         let head = iso.commit_as(
@@ -4652,6 +4712,10 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
             &["fix: add gate", "Fixture gate."],
         );
         let (gh, log) = iso.fake_gh(&bare, "success");
+        if draft {
+            fs::write(iso.home.path().join("gh.pr"), "").expect("existing PR");
+            fs::write(iso.home.path().join("gh.pr.draft"), "true\n").expect("draft");
+        }
         fs::write(iso.home.path().join("gh.pr.squash"), "").expect("squash flag");
         let args = [
             "--merge",
@@ -4688,7 +4752,8 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
                     .filter(|l| l.starts_with("run view 99 "))
                     .count()
                     >= 2
-                    && !first_calls.contains("pr merge"),
+                    && !first_calls.contains("pr merge")
+                    && !first_calls.contains("pr ready"),
                 "{first_calls}"
             );
             let (_, status, _) = iso.run("land", &repo, &["status", "--json"]);
@@ -4706,8 +4771,26 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
         assert_eq!(r.0, 0, "{r:?}");
         let calls = fs::read_to_string(&log).expect("gh log");
         assert!(calls.contains("--squash --delete-branch"), "{calls}");
+        assert_eq!(calls.contains("pr ready"), draft, "{calls}");
+        if draft {
+            assert!(!calls.contains("pr create"), "{calls}");
+            let ready = calls
+                .find("pr ready 7 --repo github.com/owner/prsquash")
+                .unwrap();
+            let merge = calls.find("pr merge 7 ").unwrap();
+            assert!(ready < merge, "{calls}");
+            assert!(
+                calls[ready..merge].contains(&format!("--commit {head}")),
+                "{calls}"
+            );
+            assert!(calls[ready..merge].contains("pr list "), "{calls}");
+        }
         let (_, status, _) = iso.run("land", &repo, &["status", "--json"]);
         let row = V::parse(status.as_bytes()).expect("status json");
+        if draft {
+            assert_eq!(row.get("pr_ready").get("state").text(), Some("confirmed"));
+            assert_eq!(row.get("pr_ready").get("head").text(), Some(head.as_str()));
+        }
         assert_eq!(
             row.get("merge").get("tree_equal"),
             &V::Bool(true),
@@ -4992,6 +5075,197 @@ fn retry_install_from_linked_worktree() {
     f.retry("0");
     assert_eq!(f.calls(), vec![f.sha.clone()]);
     assert!(!f.receipt.exists());
+}
+
+#[test]
+fn land_pr_draft_readiness_refuses_uncertainty_and_resumes_by_observation() {
+    for mode in [
+        "publish-only",
+        "refused",
+        "unchanged",
+        "applied-unknown",
+        "head-moved",
+        "target-moved",
+        "unavailable",
+        "retargeted",
+        "rerun",
+        "missing",
+        "malformed",
+    ] {
+        let iso = Isolated::new();
+        let (repo, bare) = iso.with_github_remote("prdraft");
+        let base = iso.git_out(&bare, &["rev-parse", "refs/heads/main"]);
+        iso.git(&repo, &["checkout", "-qb", "oms/candidate"]);
+        let head = iso.commit_as(
+            &repo,
+            "change.txt",
+            "candidate\n",
+            &["fix: candidate", "Fixture request."],
+        );
+        let (gh, log) = iso.fake_gh(&bare, "success");
+        let state = |suffix: &str| iso.home.path().join(format!("gh.pr{suffix}"));
+        fs::write(state(""), "").unwrap();
+        fs::write(state(".draft"), "true\n").unwrap();
+        fs::write(state(".squash"), "").unwrap();
+        fs::write(state(".ready-mode"), format!("{mode}\n")).unwrap();
+        if matches!(mode, "head-moved" | "target-moved") {
+            let moved = iso.git_out(
+                &bare,
+                &[
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit-tree",
+                    "refs/heads/main^{tree}",
+                    "-p",
+                    "refs/heads/main",
+                    "-m",
+                    "independent",
+                ],
+            );
+            let name = if mode == "head-moved" {
+                "oms/candidate"
+            } else {
+                "main"
+            };
+            fs::write(state(".ready-ref"), format!("refs/heads/{name}\n")).unwrap();
+            fs::write(state(".ready-oid"), format!("{moved}\n")).unwrap();
+        } else if mode == "missing" {
+            let script = fs::read_to_string(&gh).unwrap();
+            fs::write(
+                &gh,
+                script.replace("\"isDraft\":%s", "\"unrelatedDraft\":%s"),
+            )
+            .unwrap();
+        } else if mode == "malformed" {
+            fs::write(state(".draft"), "\"true\"\n").unwrap();
+        }
+        let mut args = vec![
+            "--ci-wait",
+            "1",
+            "--gate",
+            "true",
+            "--ignore-siblings",
+            "--no-update",
+            "--head-branch",
+            "oms/candidate",
+            "--why",
+            "fixture",
+        ];
+        if mode != "publish-only" {
+            args.push("--merge");
+        }
+        if mode == "target-moved" {
+            // Rebase mode leaves target movement to the caller instead of
+            // merging the new target locally and starting a new gated pass.
+            args.extend(["--merge-method", "rebase"]);
+        }
+        let env = [("OMS_GH_BIN", gh.to_str().unwrap())];
+        let result = iso.run_with_services("land", &repo, &args, &env);
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(!calls.contains("pr merge"), "{mode}: {result:?}\n{calls}");
+        assert!(!calls.contains("pr create"), "{mode}: {calls}");
+        let requested = !matches!(mode, "publish-only" | "missing" | "malformed");
+        assert_eq!(
+            calls.contains("pr ready"),
+            requested,
+            "{mode}: {result:?}\n{calls}"
+        );
+        if requested {
+            let ready = calls
+                .find("pr ready 7 --repo github.com/owner/prdraft")
+                .unwrap();
+            assert!(
+                calls[..ready].contains(&format!("--commit {head}")),
+                "{mode}: {calls}"
+            );
+            assert!(calls[ready..].contains("pr list "), "{mode}: {calls}");
+        }
+        if mode != "target-moved" {
+            assert_eq!(
+                iso.git_out(&bare, &["rev-parse", "refs/heads/main"]),
+                base,
+                "{mode}"
+            );
+        }
+        let (_, status, _) = iso.run("land", &repo, &["status", "--json"]);
+        let row = V::parse(status.as_bytes()).unwrap();
+        if mode == "publish-only" {
+            assert_eq!(result.0, 0, "{result:?}");
+            assert_eq!(row.get("state").text(), Some("awaiting-merge"));
+            assert_eq!(fs::read_to_string(state(".draft")).unwrap(), "true\n");
+            assert_eq!(row.get("pr_ready"), &V::Null);
+        } else {
+            assert_ne!(result.0, 0, "{mode}: {result:?}");
+        }
+        if matches!(
+            mode,
+            "refused"
+                | "unchanged"
+                | "applied-unknown"
+                | "unavailable"
+                | "retargeted"
+                | "head-moved"
+        ) {
+            assert_eq!(
+                row.get("pr_ready").get("state").text(),
+                Some("unconfirmed"),
+                "{mode}: {status}"
+            );
+        }
+        if mode == "rerun" {
+            assert_eq!(row.get("pr_ready").get("state").text(), Some("confirmed"));
+        }
+        if mode == "applied-unknown" {
+            assert_eq!(fs::read_to_string(state(".draft")).unwrap(), "false\n");
+            assert_eq!(row.get("pr_ready").get("rc"), &1usize.into());
+            // An uncertain command is never merge authority. Even after its
+            // transition is visible, a retry must reprove the exact head's CI.
+            fs::remove_file(state(".ready-mode")).unwrap();
+            let failed_ci = format!(
+                r#"{{"status":"completed","conclusion":"failure","headSha":"{head}","jobs":[{{"name":"project tests","status":"completed","conclusion":"failure"}}]}}"#
+            );
+            fs::write(state(".jobs99"), failed_ci).unwrap();
+            let blocked = iso.run_with_services("land", &repo, &args, &env);
+            assert_ne!(blocked.0, 0, "{blocked:?}");
+            let before_resume = fs::read_to_string(&log).unwrap();
+            assert!(!before_resume.contains("pr merge"), "{before_resume}");
+            assert_eq!(
+                before_resume.matches("pr ready ").count(),
+                1,
+                "{before_resume}"
+            );
+            fs::remove_file(state(".jobs99")).unwrap();
+            let resumed = iso.run_with_services("land", &repo, &args, &env);
+            assert_eq!(resumed.0, 0, "{resumed:?}");
+            let calls = fs::read_to_string(&log).unwrap();
+            assert_eq!(calls.matches("pr ready ").count(), 1, "{calls}");
+            let resumed_calls = &calls[before_resume.len()..];
+            let merge = resumed_calls.find("pr merge ").unwrap();
+            assert!(
+                resumed_calls[..merge].contains(&format!("--commit {head}")),
+                "{resumed_calls}"
+            );
+            assert!(
+                resumed_calls[..merge].contains("pr list "),
+                "{resumed_calls}"
+            );
+            assert!(
+                resumed_calls[merge..].contains(&format!("--match-head-commit {head}")),
+                "{resumed_calls}"
+            );
+            let (_, status, _) = iso.run("land", &repo, &["status", "--json"]);
+            let row = V::parse(status.as_bytes()).unwrap();
+            assert_eq!(
+                row.get("pr_ready").get("state").text(),
+                Some("observed-ready"),
+                "{status}"
+            );
+            assert_eq!(row.get("pr_ready").get("head").text(), Some(head.as_str()));
+            assert_eq!(row.get("pr_ready").get("rc"), &1usize.into());
+        }
+    }
 }
 
 #[test]
@@ -8912,4 +9186,372 @@ fn github_board_drift_reports_status_mismatches_missing_exclusions_and_completen
 
     // Strictly read-only: zero POST requests across all cases.
     assert_eq!(r.posts(), 0);
+}
+
+fn check_expected_head(scenarios: &[&str]) {
+    for &scenario in scenarios {
+        let f = TargetMoveFixture::new(1, false);
+        f.iso.git(
+            &f.repo,
+            &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+        );
+        let git_wrapper = f.iso.bin.join("git");
+        let wrapper = fs::read_to_string(&git_wrapper).unwrap().replace(
+            "for a in \"$@\"; do",
+            "if [ \"$1\" = push ]; then : > \"$HOME/expected-push\"; fi\nfor a in \"$@\"; do",
+        );
+        fs::write(git_wrapper, wrapper).unwrap();
+        if scenario != "missing" {
+            fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+        }
+        if scenario == "cross" {
+            let script = fs::read_to_string(&f.gh).unwrap().replace(
+                r#""isCrossRepository":false"#,
+                r#""isCrossRepository":true"#,
+            );
+            fs::write(&f.gh, script).unwrap();
+        }
+        if scenario == "base" {
+            fs::write(f.iso.home.path().join("gh.pr.retargeted"), "").unwrap();
+        }
+        if scenario == "target" {
+            f.advance_target();
+        }
+        if scenario == "remote" {
+            f.iso
+                .git(&f.bare, &["update-ref", "refs/heads/feature", &f.base]);
+        }
+        if scenario == "during-ci" {
+            f.advance_during_ci(1);
+        }
+        if scenario == "pr" {
+            let script = fs::read_to_string(&f.gh).unwrap();
+            let script = script.replace(
+                "draft=false\n      if",
+                &format!("tip={}\n      draft=false\n      if", f.base),
+            );
+            fs::write(&f.gh, script).unwrap();
+        }
+        let expected = if scenario == "local" {
+            &f.base
+        } else {
+            &f.head
+        };
+        let result = f.land(&[
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--expected-head",
+            expected,
+            "--merge",
+            "--merge-method",
+            "squash",
+        ]);
+        let calls = fs::read_to_string(&f.log).unwrap_or_default();
+        if scenario == "success" {
+            assert_eq!(result.0, 0, "{scenario}: {result:?}");
+            assert!(
+                calls.contains(&format!("--match-head-commit {}", f.head)),
+                "{calls}"
+            );
+            assert_eq!(
+                f.receipt(&f.head).get("expected_head").text(),
+                Some(f.head.as_str())
+            );
+            assert!(!calls.contains("--delete-branch"), "{calls}");
+        } else {
+            assert_ne!(result.0, 0, "{scenario}: {result:?}");
+            assert!(!calls.contains("pr merge"), "{scenario}: {calls}");
+            if scenario == "during-ci" {
+                assert!(result.2.contains("target moved during CI"), "{result:?}");
+            } else {
+                assert!(!f.iso.home.path().join("land-gates").exists(), "{scenario}");
+            }
+        }
+        assert!(!calls.contains("pr create"), "{scenario}: {calls}");
+        assert!(
+            !f.iso.home.path().join("expected-push").exists(),
+            "{scenario}"
+        );
+        assert_eq!(f.checkout_head(), f.head, "{scenario}");
+        assert_eq!(
+            f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/feature"]),
+            if scenario == "remote" {
+                f.base.as_str()
+            } else {
+                f.head.as_str()
+            },
+            "{scenario}"
+        );
+    }
+}
+
+#[test]
+fn expected_head_fences_before_gate() {
+    check_expected_head(&[
+        "target", "pr", "local", "remote", "missing", "cross", "base",
+    ]);
+}
+
+#[test]
+fn expected_head_fences_during_ci() {
+    check_expected_head(&["during-ci"]);
+}
+
+#[test]
+fn expected_head_merge_uses_reviewed_sha() {
+    check_expected_head(&["success"]);
+}
+
+#[test]
+fn expected_head_requires_pr_branch_and_full_sha() {
+    let iso = Isolated::new();
+    let repo = iso.repo("expected-usage");
+    let sha = "0123456789012345678901234567890123456789";
+    for args in [
+        vec!["--expected-head", sha, "--head-branch", "feature"],
+        vec!["--pr", "--expected-head", sha],
+        vec![
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--expected-head",
+            "1234",
+        ],
+        vec![
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--expected-head",
+            "ABCDEF0123456789012345678901234567890123",
+        ],
+    ] {
+        assert_refused(&iso.run("land", &repo, &args), "--expected-head requires");
+    }
+}
+
+#[test]
+fn expected_head_rerun_after_squash_returns_the_recorded_merge() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    fs::write(f.iso.home.path().join("gh.pr.squash"), "").unwrap();
+    let args = [
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--expected-head",
+        f.head.as_str(),
+        "--merge",
+        "--merge-method",
+        "squash",
+    ];
+    let first = f.land(&args);
+    assert_eq!(first.0, 0, "{first:?}");
+    // The squash moved the target and closed the PR.
+    fs::remove_file(f.iso.home.path().join("gh.pr")).unwrap();
+    let calls = fs::read_to_string(&f.log).unwrap_or_default();
+    let before = f.receipt(&f.head).json(false).unwrap();
+    // An adopted repository receives a relay card for the replay.
+    fs::create_dir(f.repo.join(".oms")).unwrap();
+    let rerun = f.land(&args);
+    assert_eq!(rerun.0, 0, "{rerun:?}");
+    assert!(
+        rerun.1.contains("already recorded: merged PR #7"),
+        "{rerun:?}"
+    );
+    assert_eq!(fs::read_to_string(&f.log).unwrap_or_default(), calls);
+    assert_eq!(f.receipt(&f.head).json(false).unwrap(), before);
+    let card = V::parse(&fs::read(f.repo.join(".oms/hooks/relay/land.json")).unwrap()).unwrap();
+    assert_eq!(card.get("state").text(), Some("passed"), "{card:?}");
+    assert_eq!(card.get("exit"), &V::from(0i64), "{card:?}");
+    let directory = fs::read_dir(f.iso.home.path().join(".local/state/oh-my-setting/land"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let refused = |result: (i32, String, String)| {
+        assert_ne!(result.0, 0, "{result:?}");
+        assert!(
+            result.2.contains("remote target is not an ancestor"),
+            "{result:?}"
+        );
+    };
+    // An explicit shared sync is not replayed silently.
+    refused(f.land(&[&args[..], &["--sync-shared", f.repo.to_str().unwrap()]].concat()));
+    let stamp = fs::read_dir(&directory)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|n| n.starts_with(&f.head) && n.ends_with(".json"))
+        .unwrap()
+        .trim_end_matches(".json")
+        .to_owned();
+    // A held landing or observer lock means the request may still be changing.
+    for name in ["active".to_owned(), format!("{stamp}.ci-owner")] {
+        let lock = oms_lock::Lock::for_file(
+            &directory.join(name),
+            // The child's isolated environment decides the lock path.
+            oms_lock::Settings {
+                mode: oms_lock::Mode::LegacyAuto,
+                timeout: std::time::Duration::from_secs(2),
+                poll_max: std::time::Duration::from_secs(1),
+                lock_dir: None,
+                home: f.iso.home.path().to_path_buf(),
+                temp_dir: f.iso.tmp.clone(),
+                cwd: f.repo.clone(),
+                search_path: f.iso.bin.clone().into_os_string(),
+                force_mkdir: false,
+            },
+        )
+        .unwrap();
+        let _held = lock.try_acquire().unwrap();
+        let busy = f.land(&args);
+        assert_eq!(busy.0, 75, "{busy:?}");
+        assert!(busy.2.contains("landing is busy"), "{busy:?}");
+    }
+    // A receipt others can write is not trusted as proof.
+    let path = fs::read_dir(&directory)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.extension().is_some_and(|e| e == "json")
+                && p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(&f.head)
+        })
+        .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    refused(f.land(&args));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(f.land(&args).0, 0);
+    let gate = r#"git rev-parse HEAD refs/remotes/origin/main >> "$HOME/land-gates""#;
+    let env = [("OMS_GH_BIN", f.gh.to_str().unwrap())];
+    // The original run disabled the update, so a rerun that wants one is new work.
+    refused(
+        f.iso.run_with_services(
+            "land",
+            &f.repo,
+            &[
+                &["--gate", gate, "--ignore-siblings", "--ci-wait", "2"][..],
+                &args[..],
+            ]
+            .concat(),
+            &env,
+        ),
+    );
+    // Only a passed receipt is replayed.
+    let saved = fs::read(&path).unwrap();
+    let mut failed = V::parse(&saved).unwrap();
+    failed.set("state", "failed");
+    fs::write(&path, failed.json(false).unwrap()).unwrap();
+    refused(f.land(&args));
+    fs::write(&path, saved).unwrap();
+    // A different gate is a different request and still meets the guard.
+    let other = f.iso.run_with_services(
+        "land",
+        &f.repo,
+        &[
+            &[
+                "--gate",
+                "true",
+                "--ignore-siblings",
+                "--no-update",
+                "--ci-wait",
+                "2",
+            ][..],
+            &args[..],
+        ]
+        .concat(),
+        &[("OMS_GH_BIN", f.gh.to_str().unwrap())],
+    );
+    assert_ne!(other.0, 0, "{other:?}");
+    assert!(
+        other.2.contains("remote target is not an ancestor"),
+        "{other:?}"
+    );
+}
+
+#[test]
+fn expected_head_refusal_preserves_existing_receipt() {
+    let f = TargetMoveFixture::new(1, false);
+    let published = f.land(&["--pr", "--head-branch", "feature"]);
+    assert_eq!(published.0, 0, "{published:?}");
+    let directory = fs::read_dir(f.iso.home.path().join(".local/state/oh-my-setting/land"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = fs::read_dir(directory)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let before = fs::read(&path).unwrap();
+    f.iso
+        .git(&f.bare, &["update-ref", "refs/heads/feature", &f.base]);
+    let refused = f.land(&[
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--expected-head",
+        &f.head,
+        "--merge",
+    ]);
+    assert_ne!(refused.0, 0, "{refused:?}");
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn expected_head_pre_merge_refusal_does_not_record_request() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    let script = fs::read_to_string(&f.gh).unwrap().replace(
+        "\"pr list\")",
+        &format!(
+            r#""pr list")
+    count=0
+    if [ -f "$HOME/list-count" ]; then IFS= read -r count < "$HOME/list-count"; fi
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$HOME/list-count"
+    if [ "$count" -ge 6 ]; then git --git-dir='{}' update-ref refs/heads/feature {}; fi"#,
+            f.bare.display(),
+            f.base
+        ),
+    );
+    fs::write(&f.gh, script).unwrap();
+    let refused = f.land(&[
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--expected-head",
+        &f.head,
+        "--merge",
+    ]);
+    assert_ne!(refused.0, 0, "{refused:?}");
+    assert!(
+        refused
+            .2
+            .contains("no open pull request at --expected-head"),
+        "{refused:?}"
+    );
+    assert_ne!(
+        f.receipt(&f.head).get("merge").get("state").text(),
+        Some("requested")
+    );
+    assert!(
+        !fs::read_to_string(&f.log)
+            .unwrap_or_default()
+            .contains("pr merge")
+    );
 }

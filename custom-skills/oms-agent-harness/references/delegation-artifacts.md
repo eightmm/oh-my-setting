@@ -302,18 +302,10 @@ remain separate from shared OMS records.
   Continue reviewed work with `--continue TASK_ID --brief-file F`: role, scopes,
   verifier and workload default to the original write dispatch. First salvage
   stopped write work with `--salvage TASK_ID`.
-  A completed automatic FAIL review with findings retains a fix brief and manual
-  command. After reviewer settlement is released, the controller reserves one
-  automatic `--continue` in the writer attempt's `panel_auto_rework` ref and posts
-  the task, review artifact and brief to the owner. The reservation names the
-  reviewer run and is consumed across the task's main lineage, even if the
-  controller exits before launch. Replay cannot launch again; a second blocking
-  review needs owner judgment. A refused or failed launch leaves the manual
-  notice available. Gate crashes, failed verification and reviews without
-  findings never launch rework. Continuation retains the task's existing WIP slot.
-  It uses the writer's recorded execution repository for `--repo` and its working
-  directory, retaining the room's state repository and passing the fix brief by
-  absolute path from that state repository.
+  A Room-joined read or write dispatch settling at `awaiting` publishes a
+  `call-result` best effort, retried while `room_result_pending` is set; a
+  dispatch settling at `unknown` publishes none. Review explicitly with `oms peer-review --gate` or
+  `oms panel --dispatch reviewer`; `oms autopilot` is the unattended loop.
   Dispatch blocks until its worker ends; start each independent ready task in a
   separate concurrent/background call before waiting, then review and refill
   as each completes without a wave barrier. A new write dispatch is refused
@@ -333,7 +325,7 @@ For plan-bound writes use `oms panel --accept TASK`, then after authorized land
 `oms panel --finalize --landed-commit SHA`; alternatively review and land with
 `oms patch-land --plan-task ID`. For patches admitted and committed as a batch,
 `--finalize --landed-commit SHA --verify COMMAND` also works without `panel_accept`:
-the latest candidate must match the current task lease, its automatic review gate
+the latest candidate must match the current task lease, its explicit review gate
 must pass for that exact `patch_sha256`, and the land receipt's pushed range must
 introduce an exact replay on all touched paths, retained in the final landed tree.
 Patches already present at the push base or changed later in the range do not count.
@@ -372,8 +364,8 @@ Authorized campaign publication uses a Draft PR or `oms land` from its work bran
 Record the owner decision with `oms panel --finalize --owner OWNER --task-id ID
 --summary-file PATH --outcome completed|accepted|failed|rejected`.
 `accepted` requires `--verify`, matching landed patches for that task's write
-workers and current-main writes without a task ID, and a passing automatic
-review gate. Missing review or verdict means `completed`, with the reason.
+workers and current-main writes without a task ID, and a passing explicit
+review gate for that candidate patch. Missing review or verdict means `completed`, with the reason.
 Local completion uses `--finalize --outcome completed --verify COMMAND`, retaining
 pending acceptance. `--evidence` supplies relative proof references and is
 optional when every landed patch has one admission report.

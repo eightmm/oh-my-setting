@@ -66,13 +66,10 @@ pub(crate) fn load(root: &Path) -> Result<Value, String> {
     if !allowed(
         &value,
         &["schema", "main", "tiers", "roles"],
-        &["tie_band", "auto_review", "council"],
+        &["tie_band", "council"],
     ) || value["schema"].as_f64() != Some(2.0)
     {
         return Err("unsupported panel routing policy".into());
-    }
-    if value.get("auto_review").is_some_and(|v| !v.is_boolean()) {
-        return Err("panel auto-review setting must be boolean".into());
     }
     if let Some(band) = value.get("tie_band")
         && (!allowed(band, &[], &["gap"])

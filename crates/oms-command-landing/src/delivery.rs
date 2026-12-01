@@ -305,6 +305,9 @@ fn status(c: &Context<'_>, o: &Options, git: &Git<'_>, directory: &Path) -> Resu
             },
             observed.as_str()
         ));
+        if let Some(expected) = row.get("expected_head").text() {
+            writeln!(out.stdout, "  expected head: {expected}")?;
+        }
         if state == "superseded" {
             writeln!(
                 out.stdout,
@@ -520,10 +523,116 @@ enum Pass {
 }
 
 fn requests_target_update(o: &Options, mode: Mode, ci_wait: u64) -> bool {
-    mode == Mode::Pr
+    !o.has("expected-head")
+        && mode == Mode::Pr
         && o.has("merge")
         && ci_wait > 0
         && matches!(o.value("merge-method", "squash"), "squash" | "merge")
+}
+
+fn validate_expected_head(r: &Run<'_>) -> Result<()> {
+    if !r.o.has("expected-head") {
+        return Ok(());
+    }
+    let expected = r.o.get("expected-head");
+    require(
+        r.git.snapshot()?.head.eq_ignore_ascii_case(expected),
+        "local HEAD differs from --expected-head",
+    )?;
+    require(
+        crate::review::remote_tip(r.git, r.destination, r.head_branch)?
+            .is_some_and(|tip| tip.eq_ignore_ascii_case(expected)),
+        "remote head branch differs from --expected-head",
+    )?;
+    let pr = open_pr(r, &ci::query_repo(r.destination)?)?;
+    require(
+        pr.as_ref().is_some_and(|p| {
+            p.get("headRefOid")
+                .text()
+                .is_some_and(|head| head.eq_ignore_ascii_case(expected))
+                && p.get("number").integer(true)
+        }),
+        "no open pull request at --expected-head",
+    )
+}
+
+/// The saved success of this exact pull-request request once its own receipt
+/// records a confirmed merge. The merge itself moves the target, so a rerun
+/// would otherwise stop at the ancestor guard. Only a `passed` receipt from the
+/// private store qualifies, read again while the request is idle; a rerun that
+/// asks for handoff, shared sync or an update the original run disabled takes
+/// the ordinary path. Anything that does not qualify returns `None`; a lock
+/// failure other than contention is an error.
+#[allow(clippy::too_many_arguments)]
+fn recorded_merge(
+    o: &Options,
+    directory: &Path,
+    head: &str,
+    stamp: &str,
+    gate: &str,
+    repo_digest: &str,
+    remote: &str,
+    target: &str,
+    head_branch: &str,
+) -> Result<Option<Output>> {
+    if o.has("handoff-receipt-to") || o.has("sync-shared") {
+        return Ok(None);
+    }
+    let name = format!("{stamp}.json");
+    let read = || {
+        let root = oms_safe_fs::Root::open_private_workspace(directory, |_| false).ok()?;
+        let row = V::parse(&crate::reconcile::read_private(&root, &name)?).ok()?;
+        (row.get("state").text() == Some("passed")
+            && crate::reconcile::matches_checkout(&row, head, stamp, repo_digest)
+            && row.get("gate").get("command").text() == Some(gate)
+            && row.get("mode").text() == Some("pr")
+            && row.get("remote").text() == Some(remote)
+            && row.get("target").text() == Some(target)
+            && row.get("head_branch").text() == Some(head_branch)
+            && row.get("merge").get("state").text() == Some("MERGED")
+            && (o.has("no-update") || row.get("update").get("reason").text() != Some("disabled")))
+        .then_some(row)
+    };
+    if read().is_none() {
+        return Ok(None);
+    }
+    let lock_error = |e: oms_lock::Error| Error::new(e.exit_code(), e.to_string());
+    let idle = |name: &str| -> Result<Option<oms_lock::Guard>> {
+        match storage::file_lock(&directory.join(name))?.try_acquire() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(oms_lock::Error::Busy) => Ok(None),
+            Err(e) => Err(lock_error(e)),
+        }
+    };
+    let busy = || Output {
+        code: 75,
+        stdout: vec![],
+        stderr: b"error: this request's landing is busy; rerun land when it is idle\n".to_vec(),
+    };
+    // A publisher or observer of this request may still be changing the
+    // receipt. As in admission, the observer claim is taken only under active,
+    // and both are held until the receipt has been read again.
+    let Some(active) = idle("active")? else {
+        return Ok(Some(busy()));
+    };
+    let Some(observer) = idle(&pr_observation::owner_name(stamp))? else {
+        return Ok(Some(busy()));
+    };
+    let Some(row) = read() else {
+        return Ok(None);
+    };
+    observer.check().map_err(lock_error)?;
+    active.check().map_err(lock_error)?;
+    Ok(Some(Output {
+        code: 0,
+        stdout: format!(
+            "land: already recorded: {}\nreceipt: {}\n",
+            string(&row, "message"),
+            directory.join(&name).display()
+        )
+        .into_bytes(),
+        stderr: vec![],
+    }))
 }
 
 fn receipt_has_completed_or_requested_merge(row: &V) -> bool {
@@ -1071,8 +1180,8 @@ fn open_pr(r: &Run<'_>, repo_arg: &str) -> Result<Option<V>> {
             "--state",
             "open",
             "--json",
-            if r.ci_wait > 0 {
-                "number,url,headRefOid,headRefName,baseRefName,isCrossRepository"
+            if r.ci_wait > 0 || r.o.has("expected-head") {
+                "number,url,headRefOid,headRefName,baseRefName,isCrossRepository,isDraft"
             } else {
                 "number,url,headRefOid"
             },
@@ -1086,7 +1195,7 @@ fn open_pr(r: &Run<'_>, repo_arg: &str) -> Result<Option<V>> {
         "ambiguous or invalid pull request list",
     )?;
     let pr = rows.array().first();
-    if r.ci_wait > 0
+    if (r.ci_wait > 0 || r.o.has("expected-head"))
         && let Some(pr) = pr
     {
         require(
@@ -1103,6 +1212,7 @@ enum BranchDelete {
     Allow,
     SkipDependentPr,
     SkipUnverified,
+    SkipExpectedHead,
 }
 impl BranchDelete {
     fn allowed(self) -> bool {
@@ -1113,6 +1223,7 @@ impl BranchDelete {
             Self::Allow => None,
             Self::SkipDependentPr => Some("open-dependent-pr"),
             Self::SkipUnverified => Some("dependent-pr-check-unverified"),
+            Self::SkipExpectedHead => Some("expected-head"),
         }
     }
     fn notice(self) -> Option<&'static str> {
@@ -1120,6 +1231,9 @@ impl BranchDelete {
             Self::Allow => None,
             Self::SkipDependentPr => Some("branch kept: open dependent PR targets head branch"),
             Self::SkipUnverified => Some("branch kept: dependent PR check unverified"),
+            Self::SkipExpectedHead => {
+                Some("branch kept: expected-head preserves the reviewed branch")
+            }
         }
     }
 }
@@ -1326,7 +1440,11 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
     }
     let repo_arg = ci::query_repo(r.destination)?;
     let method = o.value("merge-method", "squash");
-    let (title, body) = pr_text(base, r, &string(row.get("gate"), "scope"))?;
+    let (title, body) = if o.has("expected-head") {
+        (String::new(), String::new())
+    } else {
+        pr_text(base, r, &string(row.get("gate"), "scope"))?
+    };
     row.set("head_branch", head_branch);
     save(r.receipt, row, c.interrupted)?;
     {
@@ -1342,7 +1460,14 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             return update_target(r, row, moved, None, false);
         }
         git.transport_safe()?;
+        validate_expected_head(r)?;
         let existing = crate::review::remote_tip(git, r.destination, head_branch)?;
+        if o.has("expected-head") {
+            require(
+                existing.as_deref() == Some(&snapshot.head),
+                "remote head branch differs from --expected-head",
+            )?;
+        }
         if let Some(tip) = existing.as_deref().filter(|t| *t != snapshot.head) {
             let ancestor = git.output(
                 &[
@@ -1398,6 +1523,10 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
     let scratch = storage::Temp::new("oh-my-setting-land-pr")?;
     let mut pr = open_pr(r, &repo_arg)?;
     if pr.is_none() {
+        require(
+            !o.has("expected-head"),
+            "no open pull request at --expected-head",
+        )?;
         let body_path = scratch.path.join("body.md");
         std::fs::write(&body_path, &body)?;
         let created = gh_exec(
@@ -1480,7 +1609,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         std::thread::park_timeout(Duration::from_secs(2));
         pr = open_pr(r, &repo_arg)?;
     }
-    let Some(pr) = pr.filter(|p| {
+    let Some(mut pr) = pr.filter(|p| {
         p.get("headRefOid").text() == Some(&snapshot.head) && p.get("number").integer(true)
     }) else {
         return finish(
@@ -1553,8 +1682,12 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         )
         .map(Pass::Done);
     }
-    let checkpoint = prior.ok_or_else(|| Error::new(2, "merge requires a CI checkpoint"))?;
-    let delete_branch = dependent_pr_delete_guard(r, &repo_arg)?;
+    let mut checkpoint = prior.ok_or_else(|| Error::new(2, "merge requires a CI checkpoint"))?;
+    let delete_branch = if o.has("expected-head") {
+        BranchDelete::SkipExpectedHead
+    } else {
+        dependent_pr_delete_guard(r, &repo_arg)?
+    };
     let flag = format!("--{method}");
     let mut merge_state = obj([
         ("method", method.into()),
@@ -1569,7 +1702,10 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
     if delete_branch.allowed() {
         merge_args.push("--delete-branch");
     }
-    merge_args.extend(["--match-head-commit", &snapshot.head]);
+    merge_args.extend([
+        "--match-head-commit",
+        o.value("expected-head", &snapshot.head),
+    ]);
     let ci_scope;
     let merged = {
         // Same writer -> publication lock order as the initial push. A sibling
@@ -1585,7 +1721,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             }
         }
         // The observed verdict predates writer reentry; a rerun may have replaced it.
-        let fresh = observe_pr_ci(r, row, Duration::ZERO, None)?;
+        let mut fresh = observe_pr_ci(r, row, Duration::ZERO, None)?;
         let moved = pr_observation::validate_destination(r, &pr, base)?;
         let writer = active
             .as_ref()
@@ -1596,6 +1732,104 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         if let Some(moved) = moved {
             return update_target(r, row, moved, Some(&checkpoint), false);
         }
+        if let PrCi::Failed(reason) = &fresh {
+            return finish_checked(r.receipt, row, "failed", reason, c, Some(&checkpoint))
+                .map(Pass::Done);
+        }
+        if pr.get("isDraft") == &V::Bool(true) {
+            row.set(
+                "pr_ready",
+                obj([
+                    ("state", "requested".into()),
+                    ("head", snapshot.head.clone().into()),
+                ]),
+            );
+            let intent = row.json(false)?;
+            storage::write_external(r.receipt, Some(&checkpoint), &intent, c.interrupted)?;
+            checkpoint = intent;
+            crate::check(c.interrupted)?;
+            writer
+                .check()
+                .map_err(|e| Error::new(e.exit_code(), e.to_string()))?;
+            let ready = gh_exec(
+                r,
+                &scratch.path,
+                &["pr", "ready", &number, "--repo", &repo_arg],
+            );
+            crate::check(c.interrupted)?;
+            let code = ready.as_ref().ok().map(|result| result.code);
+            row.set(
+                "pr_ready",
+                obj([
+                    ("state", "unconfirmed".into()),
+                    ("head", snapshot.head.clone().into()),
+                    ("rc", code.map_or(V::Null, |code| V::Num(code.to_string()))),
+                ]),
+            );
+            // GitHub readiness has no expected-head precondition. Observe the
+            // entire identity again; only our intended draft transition may differ.
+            let mut expected = pr.clone();
+            expected.set("isDraft", false);
+            let observed = pr_observation::validate_destination(r, &expected, base);
+            crate::check(c.interrupted)?;
+            if code != Some(0) {
+                return finish_checked(
+                    r.receipt,
+                    row,
+                    "failed",
+                    "draft readiness failed or outcome unknown; nothing merged; retry observes the current PR",
+                    c,
+                    Some(&checkpoint),
+                )
+                .map(Pass::Done);
+            }
+            match observed {
+                Ok(Some(moved)) => {
+                    return update_target(r, row, moved, Some(&checkpoint), false);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    return finish_checked(
+                        r.receipt,
+                        row,
+                        "failed",
+                        "draft readiness not confirmed for the exact reviewed PR; nothing merged",
+                        c,
+                        Some(&checkpoint),
+                    )
+                    .map(Pass::Done);
+                }
+            }
+            pr = expected;
+            let mut confirmed = row.get("pr_ready").clone();
+            confirmed.set("state", "confirmed");
+            row.set("pr_ready", confirmed);
+            // Readiness can trigger new checks. A formerly green head is not
+            // enough if those checks or the destination changed after the request.
+            fresh = observe_pr_ci(r, row, Duration::ZERO, None)?;
+            if let Some(moved) = pr_observation::validate_destination(r, &pr, base)? {
+                return update_target(r, row, moved, Some(&checkpoint), false);
+            }
+            writer
+                .check()
+                .map_err(|e| Error::new(e.exit_code(), e.to_string()))?;
+        } else if pr.get("isDraft") != &V::Bool(false) {
+            return finish_checked(
+                r.receipt,
+                row,
+                "failed",
+                "PR draft status unavailable; nothing readied or merged",
+                c,
+                Some(&checkpoint),
+            )
+            .map(Pass::Done);
+        } else if row.get("pr_ready").get("head").text() == Some(snapshot.head.as_str()) {
+            // A prior request may have applied despite an uncertain response.
+            // Only the fresh observation establishes readiness on this retry.
+            let mut observed = row.get("pr_ready").clone();
+            observed.set("state", "observed-ready");
+            row.set("pr_ready", observed);
+        }
         ci_scope = match fresh {
             PrCi::Passed(scope) => scope,
             PrCi::Failed(reason) => {
@@ -1603,6 +1837,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
                     .map(Pass::Done);
             }
         };
+        validate_expected_head(r)?;
         row.set("merge", merge_state);
         storage::write_external(
             r.receipt,
@@ -2126,6 +2361,12 @@ fn execute_pass(
     }
     git.tracked_clean()?;
     let snapshot = git.snapshot()?;
+    if o.has("expected-head") {
+        require(
+            snapshot.head.eq_ignore_ascii_case(o.get("expected-head")),
+            "local HEAD differs from --expected-head",
+        )?;
+    }
     let branch = git.text(&["rev-parse", "--abbrev-ref", "HEAD"])?;
     require(
         mode == Mode::Pr || !(o.has("head-branch") || o.has("merge") || o.has("why")),
@@ -2158,7 +2399,7 @@ fn execute_pass(
             "target update checkout or destination changed before the new gate",
         )?;
     }
-    if observes_pr_ci {
+    if observes_pr_ci || o.has("expected-head") {
         require(
             git.text(&["remote", "get-url", "--push", "--all", remote])? == destination,
             "PR observation requires one exact push destination",
@@ -2222,6 +2463,34 @@ fn execute_pass(
         return Err(Error::new(2, "no default gate; pass --gate CMD"));
     };
     crate::safe(gate.as_bytes())?;
+    // Merge choices stay out of the identity: a later `--merge` resumes the
+    // awaiting-merge receipt and reuses its exact-head gate.
+    let mut request_parts = vec![destination.trim(), remote, target, &gate];
+    if mode != Mode::Direct {
+        request_parts.extend([mode.name(), head_branch.as_str(), from_sha.as_str()]);
+    }
+    let stamp = request_stamp(&snapshot.head, &request_parts)?;
+    if previous_update.is_none()
+        && mode == Mode::Pr
+        && let Some(output) = recorded_merge(
+            o,
+            directory,
+            &snapshot.head,
+            &stamp,
+            &gate,
+            &digest(repo.as_os_str().as_encoded_bytes()),
+            remote,
+            target,
+            &head_branch,
+        )?
+    {
+        // A replayed success reports its saved receipt; a busy refusal names
+        // no receipt, like any refusal before admission.
+        if output.code == 0 {
+            *c.relay_receipt.borrow_mut() = Some(directory.join(format!("{stamp}.json")));
+        }
+        return Ok(Pass::Done(output));
+    }
     let mut moved_before_gate = None;
     let base = if mode == Mode::LocalMerge {
         String::new()
@@ -2252,16 +2521,13 @@ fn execute_pass(
                 "direct land to {target} is limited to a docs-only change of at most 2 lines; land without --direct to open a pull request"
             ),
         )?;
-    } else if base != snapshot.head && mode == Mode::Pr && moved_before_gate.is_none() {
+    } else if base != snapshot.head
+        && mode == Mode::Pr
+        && moved_before_gate.is_none()
+        && !o.has("expected-head")
+    {
         motivation = pr_motivation(git, o, &base, &snapshot.head)?;
     }
-    // Merge choices stay out of the identity: a later `--merge` resumes the
-    // awaiting-merge receipt and reuses its exact-head gate.
-    let mut request_parts = vec![destination.trim(), remote, target, &gate];
-    if mode != Mode::Direct {
-        request_parts.extend([mode.name(), head_branch.as_str(), from_sha.as_str()]);
-    }
-    let stamp = request_stamp(&snapshot.head, &request_parts)?;
     if let Some(previous) = previous_update {
         require(
             stamp == previous.request,
@@ -2369,17 +2635,6 @@ fn execute_pass(
         row.set("target_update", previous.evidence.clone());
         row.set("gate", gate_pending());
     }
-    if moved_before_gate.is_some() {
-        row.set("head_branch", head_branch.as_str());
-    }
-    // A moved target defers the save to update_target; until then only the
-    // receipt already on disk, validated above, may name the card's head.
-    if moved_before_gate.is_none() {
-        save(&receipt, &row, c.interrupted)?;
-    }
-    if moved_before_gate.is_none() || !previous.is_empty() {
-        *c.relay_receipt.borrow_mut() = Some(receipt.clone());
-    }
     let ctx = Run {
         c,
         o,
@@ -2402,6 +2657,21 @@ fn execute_pass(
         auto_update,
         updates,
     };
+    validate_expected_head(&ctx)?;
+    if o.has("expected-head") {
+        row.set("expected_head", o.get("expected-head"));
+    }
+    if moved_before_gate.is_some() {
+        row.set("head_branch", head_branch.as_str());
+    }
+    // A moved target defers the save to update_target; until then only the
+    // receipt already on disk, validated above, may name the card's head.
+    if moved_before_gate.is_none() {
+        save(&receipt, &row, c.interrupted)?;
+    }
+    if moved_before_gate.is_none() || !previous.is_empty() {
+        *c.relay_receipt.borrow_mut() = Some(receipt.clone());
+    }
     if let Some(moved) = moved_before_gate {
         return update_target(&ctx, &mut row, moved, Some(&previous), true);
     }

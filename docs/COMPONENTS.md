@@ -3772,6 +3772,18 @@ merge and preserve the checkpoint. GitHub checks the source SHA in the merge req
 change after the last observation still requires the post-merge tree/base checks.
 PRs observed with a nonzero `--ci-wait` require one exact push URL.
 
+With `--pr --head-branch NAME --expected-head SHA`, land requires a full 40-hex reviewed SHA matching local HEAD, the destination branch and an existing open PR before the gate and again during CI and before merging. It does not push, create or delete the branch, or update it when the target moves; a Draft PR at that head is marked ready as usual. The receipt records `expected_head` and, like a land whose branch was already published, no `push` record, so plan completion from `--landed-commit` does not accept it.
+
+A pull-request land rerun after its own merge returns the saved success (`land: already recorded: ...`, exit 0) without contacting GitHub or rewriting the receipt; otherwise the merge, which moved the target, would stop it at the ancestor guard. This applies only when the private receipt of the identical request is `passed` with a confirmed `MERGED` state, the rerun asks for no handoff, shared sync or an update the original run disabled, and no publisher or observer of the request is active (busy exits 75). Every other rerun takes the ordinary path.
+
+When `--merge` reuses a same-repository Draft PR, land checks the PR's current
+identity and reviewed head after CI, marks it ready, then reads it again before
+merging. A changed head, missing required state, or uncertain readiness stops the
+merge. GitHub's `gh pr ready` operation does not accept an expected head SHA;
+fresh observations surround that request, and the final merge still uses
+`--match-head-commit` to require the reviewed commit. Publish-only land leaves an
+existing draft unchanged.
+
 On GitHub, `oms land --pr --merge` with a positive `--ci-wait` and the `squash`
 or `merge` method can absorb a target move before push or during CI. Land merges
 the observed target tip into the checked-out branch, then runs the gate and
