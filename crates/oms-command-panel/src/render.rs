@@ -8968,7 +8968,7 @@ mod tests {
             .map(|item| item.row_id.clone())
             .collect::<BTreeSet<_>>();
         let filtered = visible(&report, &nav);
-        assert_eq!(keys.len(), 5, "{:?}", snapshot.attention.items());
+        assert_eq!(keys.len(), 4, "{:?}", snapshot.attention.items());
         assert_eq!(filtered.len(), keys.len());
         assert_eq!(
             filtered
@@ -8977,11 +8977,10 @@ mod tests {
                 .collect::<BTreeSet<_>>(),
             keys
         );
-        assert!(
-            !filtered
-                .iter()
-                .any(|call| matches!(text(call, "attempt"), "a-settled" | "a-accepted"))
-        );
+        assert!(!filtered.iter().any(|call| matches!(
+            text(call, "attempt"),
+            "a-settled" | "a-accepted" | "a-unknown"
+        )));
         assert!(filtered.iter().any(|call| call["attempt"] == "a-rework"));
         let overview = visible(&report, &Default::default());
         let old = overview
@@ -8995,11 +8994,11 @@ mod tests {
         assert!(overview.iter().any(|call| call["attempt"] == "a-unknown"));
         let board = frame(&report, &Default::default(), 160, 32, &BTreeMap::new()).join("\n");
         assert!(
-            board.lines().next().unwrap().contains("5 attention"),
+            board.lines().next().unwrap().contains("4 attention"),
             "{board}"
         );
         assert!(
-            board.contains("4 failed") && board.contains("1 decide"),
+            board.contains("3 failed") && board.contains("1 decide"),
             "{board}"
         );
         // The same exclusion pass supplies both the rows and the empty hint.
@@ -9023,18 +9022,19 @@ mod tests {
                 trace.attention,
                 trace.text
             ),
-            (7, 0, 0, 2, 5)
+            (7, 0, 0, 3, 4)
         );
         assert_eq!(
             trace.total,
             trace.rows.len() + trace.history + trace.inactive + trace.attention + trace.text
         );
-        // Settling current-plan failures leaves foreign-plan and rework attention intact.
+        // Settling current-plan failures leaves foreign-plan and rework attention intact;
+        // an attempt without a Plan id is settled by its task decision.
         report["finalized"]["open"] = json!("rejected");
         let settled = visible(&report, &search);
         assert!(settled.is_empty());
         let new_snapshot = BoardSnapshot::build(&report, &BTreeMap::new());
-        assert_eq!(new_snapshot.attention.items().len(), 3);
+        assert_eq!(new_snapshot.attention.items().len(), 2);
         assert!(
             new_snapshot
                 .calls

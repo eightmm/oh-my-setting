@@ -2914,10 +2914,12 @@ admission` and shows its wait time. Plan-task review appears as `N in review`
 in the goal box, and `in review` in Plan, the tree and the main card's `Task:`.
 
 For Board Attention, `completed` and `accepted` suppress a task's calls only
-when their Plan and task binding matches the finalized decision. `failed` and
-`rejected` suppress failure classes while preserving a new rework review,
-input request or stale-evidence advisory. A foreign, missing or conflicting
-Plan binding never applies another task's decision, even when task IDs match.
+when their task matches the finalized decision and no Plan evidence conflicts.
+`failed` and `rejected` suppress failure classes while preserving a new rework
+review, input request or stale-evidence advisory. A foreign or conflicting Plan
+or Room binding never applies another task's decision, even when task IDs
+match; a missing Plan id does not block it, because managed workers record
+only their lease.
 This changes presentation; it does not accept a result or change lifecycle state.
 
 </details>

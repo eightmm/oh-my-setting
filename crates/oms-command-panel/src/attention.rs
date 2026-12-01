@@ -257,20 +257,13 @@ pub(crate) fn call_row_id(call: &Value) -> (String, String) {
     ("call".into(), key)
 }
 
-/// The compatibility task matcher is deliberately broader than decision binding.
-/// Missing or contradictory Plan/Room evidence cannot settle an Attention row,
-/// except that a planless board settles planless attempts: their decisions are
-/// kept unbound by `outcomes_cached`, and nothing else could ever clear them.
+/// Managed workers record only their lease, so a missing Plan id is not
+/// evidence against a finalized decision; a foreign or conflicting Plan id is.
 pub(crate) fn finalized_for<'a>(report: &'a Value, call: &Value) -> Option<&'a str> {
     let plan = text(&report["plan"], "plan_id");
     let task = text(call, "task_id");
     let refs = &call["refs"];
-    let unset = |value: &Value| value.is_null() || value == "";
-    let planless = plan.is_empty()
-        && unset(&refs["plan_id"])
-        && unset(&call["plan_id"])
-        && unset(&report["room"]["plan_id"]);
-    if !(planless || valid_identity(plan) && refs["plan_id"] == plan)
+    if (!plan.is_empty() && !valid_identity(plan))
         || !valid_identity(task)
         || call["attention_kind"].is_string()
         || call["board_activity_only"] == true
@@ -278,7 +271,11 @@ pub(crate) fn finalized_for<'a>(report: &'a Value, call: &Value) -> Option<&'a s
     {
         return None;
     }
-    for value in [&call["plan_id"], &report["room"]["plan_id"]] {
+    for value in [
+        &refs["plan_id"],
+        &call["plan_id"],
+        &report["room"]["plan_id"],
+    ] {
         if !value.is_null() && value != "" && value != plan {
             return None;
         }
@@ -825,17 +822,23 @@ mod tests {
         }
         let report = json!({"room":{"id":"room-1"},
             "plan":{"plan_id":"plan-1"}, "finalized":{"task-1":"accepted"}});
-        for refs in [
-            json!({}),
-            json!({"plan_id":"foreign"}),
-            json!({"plan_id":null}),
-            json!({"plan_id":"plan-1", "panel_room_id":"room-1", "panel_room":"foreign"}),
+        // Managed workers carry only a lease: missing Plan evidence settles,
+        // a foreign Plan or conflicting Room never does.
+        for (refs, settled) in [
+            (json!({}), true),
+            (json!({"plan_id":null, "panel_lease_id":"lease-1"}), true),
+            (json!({"plan_id":"foreign"}), false),
+            (
+                json!({"plan_id":"plan-1", "panel_room_id":"room-1", "panel_room":"foreign"}),
+                false,
+            ),
         ] {
             let mut call = attempt("att-1", "review");
             call["refs"] = refs;
             let mut calls = vec![call];
             let snapshot = projected_snapshot(&report, &mut calls);
-            assert_eq!(snapshot.class_for(&calls[0]), Some(AttentionClass::Decide));
+            let expected = (!settled).then_some(AttentionClass::Decide);
+            assert_eq!(snapshot.class_for(&calls[0]), expected);
         }
         // A planless board settles planless attempts, never Plan-bound ones.
         let planless = json!({"room":{"id":"room-1"}, "finalized":{"task-1":"accepted"}});
