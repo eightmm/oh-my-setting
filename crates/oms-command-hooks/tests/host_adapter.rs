@@ -2255,9 +2255,19 @@ fn agy_statusline_reads_head_and_live_state_without_spawning_git() {
     assert_eq!(render(&input), legacy);
     // A ledger that outgrew the read cap still shows its newest open failure.
     let ledger = repo.join(".oms/failures.jsonl");
-    let mut grown = "{\"event\":\"resolved\",\"fingerprint\":\"zz\"}\n".repeat(40_000);
-    grown.push_str(&fs::read_to_string(&ledger).expect("read ledger"));
-    fs::write(&ledger, grown).expect("grow ledger");
+    let rows = fs::read_to_string(&ledger).expect("read ledger");
+    let filler = "{\"event\":\"resolved\",\"fingerprint\":\"zz\"}\n";
+    fs::write(&ledger, filler.repeat(40_000) + &rows).expect("grow ledger");
+    assert_eq!(render(&input), legacy);
+    // The open failure stays counted when the window starts exactly on its row.
+    let mut after = filler.repeat(((1 << 20) - rows.len()) / filler.len() - 1);
+    let pad = (1 << 20) - rows.len() - after.len() - filler.len() + 2;
+    after.push_str(&format!(
+        "{{\"event\":\"resolved\",\"fingerprint\":\"{}\"}}\n",
+        "z".repeat(pad)
+    ));
+    assert_eq!(rows.len() + after.len(), 1 << 20);
+    fs::write(&ledger, filler.repeat(100) + &rows + &after).expect("align ledger");
     assert_eq!(render(&input), legacy);
     let now = DateTime::<Utc>::from(std::time::SystemTime::now());
     let future = now + TimeDelta::hours(2);
