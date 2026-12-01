@@ -9047,6 +9047,20 @@ fn claude_binding_refuses_credential_overrides_and_resume_guesses() {
 }
 
 #[test]
+fn unpinned_claude_selection_skips_homes_a_credential_environment_overrides() {
+    let key = format!("ANTHROPIC_{}", "API_KEY");
+    account_isolated(
+        "unpinned_claude_selection_skips_homes_a_credential_environment_overrides",
+        &[(key, "fixture".into())],
+        |home| {
+            let out = account_delegate(&account_repo(), &["--to", "claude"]);
+            assert_eq!(out.0, 0, "{}", message(&out));
+            assert_eq!(account_log(home), ["claude|$HOME/.claude"]);
+        },
+    );
+}
+
+#[test]
 fn caller_home_variable_wins_unless_an_account_is_requested() {
     if let Some(repo_dir) = std::env::var_os("OMS_RESUME_HOME_REPO") {
         let values = [

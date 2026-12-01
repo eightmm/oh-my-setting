@@ -1139,6 +1139,16 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
     } else {
         std::collections::BTreeMap::new()
     };
+    // A credential environment overrides every Claude home but the default, so
+    // an unpinned call ranks only the accounts `bind` would accept.
+    let overridden = |entry_home: &Path| {
+        !pinned
+            && spec.name == "claude"
+            && CLAUDE_CREDENTIAL_ENV
+                .iter()
+                .any(|name| nonempty_env(name).is_some())
+            && canonical(entry_home) != canonical(&home.join(spec.home_sub))
+    };
     let accounts = listed
         .entries
         .iter()
@@ -1154,7 +1164,9 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
                     .get(&seat_key(spec.name, &entry.id))
                     .copied()
                     .unwrap_or(0),
-                usable: owned_private(&entry.home) && !excluded.contains(&entry.id),
+                usable: owned_private(&entry.home)
+                    && !excluded.contains(&entry.id)
+                    && !overridden(&entry.home),
                 home: entry.home.clone(),
                 models,
             }
