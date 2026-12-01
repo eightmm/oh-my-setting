@@ -364,8 +364,8 @@ Authorized campaign publication uses a Draft PR or `oms land` from its work bran
 Record the owner decision with `oms panel --finalize --owner OWNER --task-id ID
 --summary-file PATH --outcome completed|accepted|failed|rejected`.
 `accepted` requires `--verify`, matching landed patches for that task's write
-workers and current-main writes without a task ID, and a passing automatic
-review gate. Missing review or verdict means `completed`, with the reason.
+workers and current-main writes without a task ID, and a passing explicit
+review gate for that candidate patch. Missing review or verdict means `completed`, with the reason.
 Local completion uses `--finalize --outcome completed --verify COMMAND`, retaining
 pending acceptance. `--evidence` supplies relative proof references and is
 optional when every landed patch has one admission report.
