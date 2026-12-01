@@ -776,10 +776,6 @@ fn panel_interrupt_during_selected_python_request_returns_no_output() {
     nodes.push(json!({"id":"symbol:focus.py::focus","kind":"function","name":"focus","path":path,
         "language":"python","source_digest":digest,"metadata":{"signature":"def focus()","line":1,"end_line":2}}));
     fs::write(repo.state().join("graph.json"), graph.to_string()).unwrap();
-    let mut manifest: Value =
-        serde_json::from_slice(&fs::read(repo.state().join("manifest.json")).unwrap()).unwrap();
-    manifest["files"][path] = json!({"sha256":digest,"bytes":source.len(),"parser":"python"});
-    repo.manifest(&manifest);
 
     let private = Fixture::empty();
     let helper = private.0.join("parser");
@@ -1411,6 +1407,9 @@ fn panel_projection_covers_unindexed_indexed_bounds_and_no_writes() {
     // An internally consistent index still describes an older tree.
     assert_eq!(edited["provenance"]["indexFreshness"], "stale");
     assert_eq!(edited["status"], "partial");
+    // Each definition verifies its own file, so an unedited one stays shown.
+    let (_, other, _) = run_panel(&indexed.0, &[rust_id]);
+    assert!(other["selection"]["definition"].is_object(), "{other}");
 
     let mut stale: Value =
         serde_json::from_slice(&fs::read(indexed.state().join("manifest.json")).unwrap()).unwrap();

@@ -305,6 +305,7 @@ enum IndexAttempt {
         graph: Box<Graph>,
         revision: String,
         freshness: &'static str,
+        consistent: bool,
         indexed_at: Option<String>,
         coverage: Value,
     },
@@ -438,7 +439,7 @@ fn try_read_indexed(repo: &Path, tracked: &[String], cancel: &AtomicBool) -> Res
         .ok()
         .flatten()
         .filter(Value::is_object);
-    let (freshness, indexed_at, coverage) = match manifest.as_ref() {
+    let (freshness, consistent, indexed_at, coverage) = match manifest.as_ref() {
         Some(m) => {
             let indexed_at = m["generated_at"]
                 .as_str()
@@ -458,7 +459,8 @@ fn try_read_indexed(repo: &Path, tracked: &[String], cancel: &AtomicBool) -> Res
                 && m["parser_version"] == build::VERSION;
             // Matching versions only show the index is internally consistent;
             // the same read-only check as `graph project check` decides whether
-            // it still describes the working tree.
+            // it still describes the working tree. Definitions verify their own
+            // file digest, so an edit elsewhere does not withdraw them.
             let freshness = if !matches_current {
                 "stale"
             } else {
@@ -468,9 +470,9 @@ fn try_read_indexed(repo: &Path, tracked: &[String], cancel: &AtomicBool) -> Res
                     Err(_) => "unverified",
                 }
             };
-            (freshness, indexed_at, coverage)
+            (freshness, matches_current, indexed_at, coverage)
         }
-        None => ("unverified", None, json!({})),
+        None => ("unverified", false, None, json!({})),
     };
     check(cancel)?;
     if array(&raw_graph, "nodes").is_empty() {
@@ -484,6 +486,7 @@ fn try_read_indexed(repo: &Path, tracked: &[String], cancel: &AtomicBool) -> Res
             graph: Box::new(graph),
             revision,
             freshness,
+            consistent,
             indexed_at,
             coverage,
         }),
@@ -521,6 +524,7 @@ fn build_projection(
             graph,
             revision,
             freshness,
+            consistent,
             indexed_at,
             coverage,
         } => {
@@ -547,6 +551,7 @@ fn build_projection(
                 &graph,
                 &revision,
                 freshness,
+                consistent,
                 indexed_at,
                 &coverage,
                 node,
@@ -668,13 +673,13 @@ fn selected_definition(
     repo: &Path,
     graph: &Graph,
     symbol: &Value,
-    freshness: &str,
+    consistent: bool,
     cancel: &AtomicBool,
     packaged_helper: Option<&Path>,
 ) -> Option<Value> {
     let path = s(symbol, "path");
     let metadata = &symbol["metadata"];
-    if freshness != "cached"
+    if !consistent
         || !s(symbol, "id").starts_with("symbol:")
         || is_excluded_path(path)
         || metadata["span_complete"] == false
@@ -818,6 +823,7 @@ fn build_indexed_projection(
     graph: &Graph,
     revision: &str,
     freshness: &'static str,
+    consistent: bool,
     indexed_at: Option<String>,
     coverage: &Value,
     node: &str,
@@ -871,7 +877,7 @@ fn build_indexed_projection(
             selection = json!({"status":"found","node":selected,"breadcrumbs":crumbs,"neighbors":neighbors,"omittedNeighbors":rows.len().saturating_sub(neighbors.len())});
             if node.starts_with("symbol:")
                 && let Some(detail) =
-                    selected_definition(repo, graph, record, freshness, cancel, packaged_helper)
+                    selected_definition(repo, graph, record, consistent, cancel, packaged_helper)
             {
                 selection["definition"] = detail;
             }
