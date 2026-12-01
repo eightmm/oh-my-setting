@@ -1569,6 +1569,43 @@ impl Fixture {
         fs::read_to_string(self.log()).unwrap().lines().count()
     }
 }
+#[test]
+fn room_call_result_optional_attempt_shape() {
+    for attempt in [
+        None,
+        Some("null"),
+        Some("\"attempt-a\""),
+        Some("42"),
+        Some("true"),
+        Some("[]"),
+        Some("{}"),
+        Some("\"bad/id\""),
+    ] {
+        let f = Fixture::new();
+        f.room();
+        let field = attempt
+            .map(|v| format!(r#", "attempt_id": {v}"#))
+            .unwrap_or_default();
+        f.push_row(&format!(r#"{{"kind":"call-result","event_id":"result-a","task_id":"task-a","call_id":"worker","role":"worker","access":"read","exit":0,"verify_status":"not_run","needs_review":false{field}}}"#));
+        let args = [
+            "add",
+            "--room",
+            "input-room",
+            "--from",
+            "main",
+            "--to",
+            "worker",
+            "--text",
+            "x",
+        ];
+        let (code, _, _) = f.with(&args, &[]);
+        assert_eq!(
+            code == 0,
+            matches!(attempt, None | Some("null") | Some("\"attempt-a\"")),
+            "{attempt:?}"
+        );
+    }
+}
 fn text_of<'a>(v: &'a J, key: &str) -> &'a str {
     value(v, key)
 }

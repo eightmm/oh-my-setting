@@ -302,8 +302,9 @@ remain separate from shared OMS records.
   Continue reviewed work with `--continue TASK_ID --brief-file F`: role, scopes,
   verifier and workload default to the original write dispatch. First salvage
   stopped write work with `--salvage TASK_ID`.
-  Every Room-joined dispatch settles at `awaiting` with a receipt and a
-  `call-result`. Review explicitly with `oms peer-review --gate` or
+  A Room-joined read or write dispatch settling at `awaiting` publishes a
+  `call-result` best effort, retried while `room_result_pending` is set; a
+  dispatch settling at `unknown` publishes none. Review explicitly with `oms peer-review --gate` or
   `oms panel --dispatch reviewer`; `oms autopilot` is the unattended loop.
   Dispatch blocks until its worker ends; start each independent ready task in a
   separate concurrent/background call before waiting, then review and refill

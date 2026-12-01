@@ -301,8 +301,9 @@ not presented as a completed drive.
 Use the shared `OMS_ROOM_REPO` for plan and result records when editing elsewhere.
 For `--dispatch`, it selects the state repository for the room, main attempt,
 and call results; `--repo` still selects the source and execution repository
-for workers, researchers, advisors and reviewers. Explicit reviews inspect and verify that source repository. A Room-joined write
-dispatch settles at `awaiting` with a process receipt and a `call-result`.
+for workers, researchers, advisors and reviewers. Explicit reviews inspect and verify that source repository. A Room-joined read or write dispatch settling at `awaiting` publishes a
+`call-result` best effort, retried while `room_result_pending` is set; a
+dispatch settling at `unknown` publishes none.
 Review is explicit: use `oms peer-review --gate` or `oms panel --dispatch reviewer`.
 Use `oms autopilot` for the unattended loop.
 
@@ -2665,8 +2666,9 @@ and send a numeric result handoff. Sensitive summaries are withheld with an `oms
 --results --task-id` pointer; room races can still prevent delivery, while the indexed
 evidence remains available. Each finished call sends one result handoff containing its
 outcome, verification or review judgment, retained artifact path and next command.
-Failures combine the judgment and result in that handoff. A Room-joined write
-dispatch also publishes a `call-result` when its receipt reaches `awaiting`.
+Failures combine the judgment and result in that handoff. A Room-joined read or write dispatch settling at `awaiting` also publishes a
+`call-result` best effort, retried while `room_result_pending` is set; a
+dispatch settling at `unknown` publishes none.
 Review is explicit; `oms autopilot` provides an unattended loop. Room hooks render one
 line per message: exact message ID, sender role and ID, the first 300 characters of text
 and the artifact path when present, including paths beyond the excerpt. The untrusted
