@@ -10,8 +10,10 @@ follows [Keep a Changelog](https://keepachangelog.com/); versions track the
 
 - Board Attention classifies projected attempts once for its counts, band,
   `b` filter, folding and empty hints. Retries sharing a participant remain
-  distinct, and finalized decisions require a matching Plan; failed/rejected
-  tasks keep rework reviews visible. Versioned call/task read keys prevent old
+  distinct, and a finalized decision never settles an attempt whose Plan or
+  Room evidence conflicts (a missing Plan id does not block it, since managed
+  workers record only their lease); failed/rejected tasks keep rework reviews
+  visible. Versioned call/task read keys prevent old
   participant or foreign-Plan markers from hiding unread work. Reading still
   never acknowledges Room messages or accepts results ([#756](https://github.com/eightmm/oh-my-setting/issues/756)).
 - `oms land` on a GitHub remote now opens a pull request and stops at
