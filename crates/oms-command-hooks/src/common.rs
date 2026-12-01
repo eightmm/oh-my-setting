@@ -492,6 +492,41 @@ pub fn read(path: &Path, max: usize) -> Result<Vec<u8>, String> {
     }
     Ok(raw)
 }
+/// The last `max` bytes of an append-only log, starting at a line boundary:
+/// a log that outgrew the bound still shows its newest rows.
+pub fn read_tail(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| "cannot open regular file")?;
+    let info = rustix::fs::fstat(&fd).map_err(|_| "cannot inspect regular file")?;
+    if rustix::fs::FileType::from_raw_mode(info.st_mode) != rustix::fs::FileType::RegularFile
+        || info.st_size < 0
+    {
+        return Err("file is unsafe".into());
+    }
+    let skip = (info.st_size as u64).saturating_sub(max as u64);
+    let mut file = fs::File::from(fd);
+    file.seek(SeekFrom::Start(skip))
+        .map_err(|_| "cannot read file")?;
+    let mut raw = Vec::new();
+    file.take(max as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| "cannot read file")?;
+    if skip > 0 {
+        let start = raw
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(raw.len(), |i| i + 1);
+        raw.drain(..start);
+    }
+    Ok(raw)
+}
 pub fn load(path: &Path) -> Value {
     read(path, STATE_MAX)
         .ok()

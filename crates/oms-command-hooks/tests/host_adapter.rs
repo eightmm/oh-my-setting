@@ -2253,6 +2253,12 @@ fn agy_statusline_reads_head_and_live_state_without_spawning_git() {
     let legacy =
         "Gemini 3 (pro) | ctx 42% | feat-x | NORMAL/idle | oms T1 Fix #(x) 100% | F1 | A1\n";
     assert_eq!(render(&input), legacy);
+    // A ledger that outgrew the read cap still shows its newest open failure.
+    let ledger = repo.join(".oms/failures.jsonl");
+    let mut grown = "{\"event\":\"resolved\",\"fingerprint\":\"zz\"}\n".repeat(40_000);
+    grown.push_str(&fs::read_to_string(&ledger).expect("read ledger"));
+    fs::write(&ledger, grown).expect("grow ledger");
+    assert_eq!(render(&input), legacy);
     let now = DateTime::<Utc>::from(std::time::SystemTime::now());
     let future = now + TimeDelta::hours(2);
     let rfc3339 = |time: DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Secs, true);
