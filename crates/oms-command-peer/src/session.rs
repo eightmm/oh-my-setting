@@ -37,6 +37,9 @@ struct Message {
     role: String,
     text: String,
     hash: String,
+    /// Written by the harness (notifications, skill bodies, AGENTS.md), not
+    /// typed by a person; kept so bookmarks and search still address it.
+    machine: bool,
 }
 fn plain(path: &Path, directory: bool) -> Result<()> {
     let mut current = PathBuf::new();
@@ -415,6 +418,7 @@ fn parse_messages(provider: &str, ident: &str, repo: &Path, raw: &[u8]) -> Vec<M
                     role: "user".into(),
                     text: text.into(),
                     hash: storage::hash(bytes),
+                    machine: false,
                 });
                 continue;
             }
@@ -437,12 +441,9 @@ fn parse_messages(provider: &str, ident: &str, repo: &Path, raw: &[u8]) -> Vec<M
         if provider == "claude" && row.get("sessionId").text().is_some_and(|id| id != ident) {
             continue;
         }
-        if provider == "claude"
+        let machine = provider == "claude"
             && role == "user"
-            && serde_json::from_slice(bytes).is_ok_and(|row| claude_machine_entry(&row))
-        {
-            continue;
-        }
+            && serde_json::from_slice(bytes).is_ok_and(|row| claude_machine_entry(&row));
         // Codex labels where each item came from; AGENTS.md and harness context
         // ride in user messages but are no turn a person typed.
         let sources = message
@@ -458,15 +459,10 @@ fn parse_messages(provider: &str, ident: &str, repo: &Path, raw: &[u8]) -> Vec<M
                 role: role.into(),
                 text: text.into(),
                 hash: storage::hash(bytes),
+                machine,
             });
         } else {
             for (part, item) in content.array().iter().enumerate() {
-                if sources
-                    .get(part)
-                    .is_some_and(|s| !matches!(text(s.get("provenance"), "type"), "" | "user"))
-                {
-                    continue;
-                }
                 if ["text", "input_text", "output_text"].contains(&text(item, "type"))
                     && item.get("text").text().is_some()
                 {
@@ -477,6 +473,10 @@ fn parse_messages(provider: &str, ident: &str, repo: &Path, raw: &[u8]) -> Vec<M
                         role: role.into(),
                         text: text(item, "text").into(),
                         hash: storage::hash(bytes),
+                        machine: machine
+                            || sources.get(part).is_some_and(|s| {
+                                !matches!(text(s.get("provenance"), "type"), "" | "user")
+                            }),
                     });
                 }
             }
@@ -548,7 +548,7 @@ pub(crate) fn advice_digest(
     let mut selected = items
         .iter()
         .rev()
-        .filter(|m| m.role == "user")
+        .filter(|m| m.role == "user" && !m.machine)
         .take(6)
         .collect::<Vec<_>>();
     selected.reverse();
@@ -1241,7 +1241,7 @@ pub(crate) fn handoff(
             let messages = parse_messages(provider, &ident, &repo, &raw);
             let users = messages
                 .iter()
-                .filter(|m| m.role == "user")
+                .filter(|m| m.role == "user" && !m.machine)
                 .collect::<Vec<_>>();
             if users.len() < args.limit("min-user-turns", 2, 0, usize::MAX)? {
                 return Ok((
@@ -1475,16 +1475,21 @@ mod tests {
             user(human, serde_json::json!([{ "type": "text", "text": "now land it" }])),
         ]
         .join("\n");
+        // Every row stays addressable (bookmarks, search); only typed ones count.
         let users = |provider, ident, raw: &str| {
-            parse_messages(provider, ident, &repo, raw.as_bytes())
-                .into_iter()
-                .filter(|m| m.role == "user")
-                .map(|m| m.text)
-                .collect::<Vec<_>>()
+            let (typed, machine): (Vec<_>, Vec<_>) =
+                parse_messages(provider, ident, &repo, raw.as_bytes())
+                    .into_iter()
+                    .filter(|m| m.role == "user")
+                    .partition(|m| !m.machine);
+            (
+                typed.into_iter().map(|m| m.text).collect::<Vec<_>>(),
+                machine.len(),
+            )
         };
         assert_eq!(
             users("claude", sid, &claude),
-            ["fix the parser", "now land it"]
+            (vec!["fix the parser".to_owned(), "now land it".into()], 3)
         );
 
         let item = |text: &str| serde_json::json!({ "type": "input_text", "text": text });
@@ -1512,7 +1517,10 @@ mod tests {
         .join("\n");
         assert_eq!(
             users("codex", "s", &codex),
-            ["review the diff", "older build turn"]
+            (
+                vec!["review the diff".to_owned(), "older build turn".into()],
+                2
+            )
         );
     }
 
