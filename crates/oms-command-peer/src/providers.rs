@@ -431,7 +431,8 @@ pub fn seat_key(provider: &str, account: &str) -> String {
 }
 
 /// Ranks eligible accounts by `(cooling down, penalty, 10% quota bucket, running
-/// count when `spread`, registry order)`. `explicit` waives the weekly-quota cap.
+/// count when `spread`, registry order)`. `explicit` waives the quota cap, which a
+/// fresh full Codex 5-hour window also reaches.
 pub fn select_account_adaptive(
     accounts: &[Account],
     spread: bool,
@@ -606,27 +607,38 @@ fn quota(home: &Path) -> Option<f64> {
         if matches!(limits, V::Null) {
             continue;
         }
-        if let Ok(observed) = chrono::DateTime::parse_from_rfc3339(text(&row, "timestamp")) {
-            let age = crate::seconds() as i64 - observed.timestamp();
-            if !(0..=604800).contains(&age) {
-                return None;
-            }
-        } else {
+        let observed = chrono::DateTime::parse_from_rfc3339(text(&row, "timestamp"))
+            .ok()?
+            .timestamp() as f64;
+        let now = crate::seconds() as f64;
+        if !(0.0..=604800.0).contains(&(now - observed)) {
             return None;
         }
+        let mut weekly = None;
+        let mut full = false;
         for key in ["primary", "secondary"] {
             let window = limits.get(key);
-            if number(window.get("window_minutes")) != Some(10080.0) {
-                continue;
+            let used = number(window.get("used_percent"));
+            let reset = number(window.get("resets_at"));
+            match number(window.get("window_minutes")) {
+                Some(10080.0) if weekly.is_none() => {
+                    let (used, reset) = (used?, reset?);
+                    if !(0.0..=100.0).contains(&used) || reset <= now {
+                        return None;
+                    }
+                    weekly = Some(used);
+                }
+                // A full 5-hour window counts only from this same row, observed
+                // within one window and resetting inside it.
+                Some(300.0) => {
+                    full |= now - observed <= 18000.0
+                        && used.is_some_and(|u| u >= 100.0)
+                        && reset.is_some_and(|r| r > now && r <= observed + 18000.0);
+                }
+                _ => {}
             }
-            let used = number(window.get("used_percent"))?;
-            let reset = number(window.get("resets_at"))?;
-            if !(0.0..=100.0).contains(&used) || reset <= crate::seconds() as f64 {
-                return None;
-            }
-            return Some(used);
         }
-        return None;
+        return if full { Some(100.0) } else { weekly };
     }
     None
 }
@@ -5399,5 +5411,91 @@ mod bridge_route_tests {
             );
         }
         let _ = fs::remove_dir_all(&probe_bin);
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::quota;
+
+    /// One rollout row: a weekly window at 10% and a 5-hour window as given.
+    fn read(age: i64, short: &str) -> Option<f64> {
+        let now = crate::seconds() as i64;
+        let home = std::env::temp_dir().join(format!(
+            "oms-quota-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let ts = chrono::DateTime::from_timestamp(now - age, 0)
+            .unwrap()
+            .to_rfc3339();
+        let weekly = format!(
+            r#"{{"window_minutes":10080,"used_percent":10,"resets_at":{}}}"#,
+            now + 86400
+        );
+        let limits = if short.is_empty() {
+            format!(r#"{{"secondary":{weekly}}}"#)
+        } else {
+            format!(r#"{{"primary":{short},"secondary":{weekly}}}"#)
+        };
+        std::fs::write(
+            home.join("sessions/rollout.jsonl"),
+            format!(r#"{{"timestamp":"{ts}","rate_limits":{limits}}}"#),
+        )
+        .unwrap();
+        let used = quota(&home);
+        std::fs::remove_dir_all(&home).unwrap();
+        used
+    }
+    fn short(used: &str, reset_in: i64) -> String {
+        let now = crate::seconds() as i64;
+        format!(
+            r#"{{"window_minutes":300,"used_percent":{used},"resets_at":{}}}"#,
+            now + reset_in
+        )
+    }
+
+    #[test]
+    fn a_fresh_full_five_hour_window_reads_as_full() {
+        assert_eq!(read(60, &short("100", 600)), Some(100.0));
+        assert_eq!(read(60, &short("100.0", 600)), Some(100.0));
+        for eligible in [
+            short("99", 600),
+            short("99.5", 600),
+            short("null", 600),
+            short("100", -60),
+            short("100", 3 * 86400),
+            r#"{"window_minutes":300,"used_percent":100,"resets_at":null}"#.into(),
+            String::new(),
+        ] {
+            assert_eq!(read(60, &eligible), Some(10.0), "{eligible}");
+        }
+        // Older than one window: the reading no longer proves the window is full.
+        assert_eq!(read(18_001, &short("100", 600)), Some(10.0));
+    }
+
+    #[test]
+    fn a_full_five_hour_window_holds_without_a_weekly_window() {
+        let now = crate::seconds() as i64;
+        let home = std::env::temp_dir().join(format!("oms-quota-only-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let ts = chrono::DateTime::from_timestamp(now - 60, 0)
+            .unwrap()
+            .to_rfc3339();
+        std::fs::write(
+            home.join("sessions/rollout.jsonl"),
+            format!(
+                r#"{{"timestamp":"{ts}","rate_limits":{{"primary":{}}}}}"#,
+                short("100", 600)
+            ),
+        )
+        .unwrap();
+        let used = quota(&home);
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(used, Some(100.0));
     }
 }

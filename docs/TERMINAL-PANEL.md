@@ -1453,8 +1453,10 @@ accounts by active `provider:id` cooldown, decayed error penalty, 10-point weekl
 buckets (unknown readings placed after measured ones), `spread` running worker counts
 (`panel_account`) in the current repository, and registry order (`policy: spread` applies
 even when `--to PROVIDER` is given as long as no account is pinned). Accounts at 90% weekly
-usage are ineligible during implicit/tier selection (explicit `--to` / `--account`
-waives the 90% quota cap); missing, stale or malformed readings remain eligible. Pass
+usage are ineligible during implicit/tier selection, and so is a Codex account whose newest
+rollout row shows its 5-hour window at 100% or more, observed within the last 5 hours and
+resetting inside that window (explicit `--to` / `--account` waives both caps); missing,
+stale or malformed readings remain eligible. Pass
 `--account ID` (with `--to PROVIDER` or `--continue`) or `--to PROVIDER:account=ID` on
 `panel --dispatch`, `peer-ask`, `peer-review`, `peer-delegate`, `consult`, `advise`, or
 `agent-call` to pin a registered account (`antigravity` rejects account selectors with
