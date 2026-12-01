@@ -1002,6 +1002,22 @@ fn health_distinguishes_syncable_lag_from_duplicate_ids_and_unwritable_store() {
     assert_eq!(after_sync["status"], "healthy");
     assert_eq!(after_sync["index"]["current"], true);
 
+    // An external-content FTS index that lost its rows reads empty to recall;
+    // health reports it, and an explicit rebuild restores it.
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute(
+        "insert into memory_fts(memory_fts) values('delete-all')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let (code, lost) = health(false);
+    assert_eq!(code, 1, "{lost}");
+    assert_eq!(lost["status"], "degraded");
+    assert_eq!(lost["index"]["fts_current"], false);
+    assert_eq!(call(&["rebuild"]).0, 0);
+    assert_eq!(health(false).0, 0);
+
     // Malformed failure rows surface as failure-ledger-invalid / degraded, never stale.
     std::fs::write(&ledger, format!("{failure_one}not-json\n")).unwrap();
     for sync_flag in [false, true] {
