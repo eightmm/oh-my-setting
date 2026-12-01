@@ -581,7 +581,10 @@ fn quota(home: &Path) -> Option<f64> {
         for entry in entries {
             let entry = entry.ok()?;
             seen += 1;
-            if seen > 8192 {
+            // A resumed rollout keeps its start day's directory, so only a
+            // whole walk finds the newest reading; past this bound (years of
+            // daily use) the reading is unknown, never a partial sample.
+            if seen > 65536 {
                 return None;
             }
             let kind = entry.file_type().ok()?;
@@ -1134,6 +1137,16 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
     } else {
         std::collections::BTreeMap::new()
     };
+    // A credential environment overrides every Claude home but the default, so
+    // an unpinned call ranks only the accounts `bind` would accept.
+    let overridden = |entry_home: &Path| {
+        !pinned
+            && spec.name == "claude"
+            && CLAUDE_CREDENTIAL_ENV
+                .iter()
+                .any(|name| nonempty_env(name).is_some())
+            && canonical(entry_home) != canonical(&home.join(spec.home_sub))
+    };
     let accounts = listed
         .entries
         .iter()
@@ -1149,7 +1162,9 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
                     .get(&seat_key(spec.name, &entry.id))
                     .copied()
                     .unwrap_or(0),
-                usable: owned_private(&entry.home) && !excluded.contains(&entry.id),
+                usable: owned_private(&entry.home)
+                    && !excluded.contains(&entry.id)
+                    && !overridden(&entry.home),
                 home: entry.home.clone(),
                 models,
             }
@@ -5468,6 +5483,7 @@ mod quota_tests {
         std::fs::create_dir_all(home.join("sessions")).unwrap();
         for (name, ago, body) in files {
             let path = home.join("sessions").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, body).unwrap();
             std::fs::File::options()
                 .append(true)
@@ -5482,6 +5498,29 @@ mod quota_tests {
     }
     fn one(age: i64, primary: &str, secondary: &str) -> Option<f64> {
         read(&[("rollout.jsonl", 0, row(age, primary, secondary))])
+    }
+
+    #[test]
+    fn a_long_lived_session_tree_still_reads_its_newest_rollout() {
+        let mut files: Vec<(String, u64, String)> = (0..8200)
+            .map(|i| {
+                (
+                    format!("2025/01/{:02}/old-{i}.jsonl", i % 28 + 1),
+                    86_400,
+                    String::new(),
+                )
+            })
+            .collect();
+        files.push((
+            "2026/12/02/new.jsonl".into(),
+            0,
+            row(60, &short("40", 600), &weekly()),
+        ));
+        let files: Vec<_> = files
+            .iter()
+            .map(|(n, a, b)| (n.as_str(), *a, b.clone()))
+            .collect();
+        assert_eq!(read(&files), Some(10.0));
     }
 
     #[test]
