@@ -331,26 +331,36 @@ pub(crate) fn ranked(db: &Connection, query: &str, agent: &str) -> Result<Vec<En
             .join(", ");
         let mut q=db.prepare(&format!("select {fields} from memory_fts join memory_entries entries on entries.id=memory_fts.rowid where memory_fts match ? and (?='' or entries.agent=?) order by bm25(memory_fts),entries.occurred_at desc,entries.id desc"))?;
         // unicode61 keeps a word glued to Hangul particles (`scratch에서`) as
-        // one token and does not expand `ß`, so each word goes raw and folded,
-        // and as a prefix once it is long enough to mean something alone.
-        let mut terms = Vec::new();
+        // one token and does not expand `ß`, so each word goes raw and folded.
+        // Whole-token matches rank first; prefixes of words long enough to
+        // mean something alone only extend the list, so a flood of longer
+        // words never pushes an exact match past the caller's limit.
+        let (mut exact, mut prefix) = (Vec::new(), Vec::new());
         for word in regex::Regex::new(r"[^\W_]+").unwrap().find_iter(query) {
             for form in [word.as_str().to_owned(), fold(word.as_str())] {
                 let quoted = format!("\"{}\"", form.replace('"', "\"\""));
-                let chars = form.chars().count();
-                let term = if chars >= 3 || (chars >= 2 && !form.is_ascii()) {
-                    format!("{quoted}*")
-                } else {
-                    quoted
-                };
-                if !terms.contains(&term) {
-                    terms.push(term);
+                let letters = form.chars().filter(|c| c.is_alphanumeric()).count();
+                if letters >= 3 || (letters >= 2 && !form.is_ascii()) {
+                    prefix.push(format!("{quoted}*"));
+                }
+                exact.push(quoted);
+            }
+        }
+        let (mut found, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        for terms in [exact, prefix] {
+            if terms.is_empty() {
+                continue;
+            }
+            for e in q
+                .query_map(params![terms.join(" OR "), agent, agent], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            {
+                if seen.insert(e.event_id.clone()) {
+                    found.push(e);
                 }
             }
         }
-        let query = terms.join(" OR ");
-        q.query_map(params![query, agent, agent], row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+        found
     } else {
         let repeated: Vec<_> = regex::Regex::new(r"[^\W_]+")
             .unwrap()

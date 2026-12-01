@@ -463,6 +463,14 @@ fn review_controls_context_without_hiding_source_notes() {
             assert!(found.contains("scratch에서"), "{command} {query}: {found}");
         }
     }
+    // Prefixes only extend whole-token matches: a flood of longer words
+    // never pushes the exact note past the default recall limit.
+    run(&["append", "--text", "git exact note"]);
+    for n in 0..25 {
+        run(&["append", "--text", &format!("github distractor {n}")]);
+    }
+    let found = run(&["recall", "git"]);
+    assert!(found.contains("git exact note"), "{found}");
 }
 
 #[test]
