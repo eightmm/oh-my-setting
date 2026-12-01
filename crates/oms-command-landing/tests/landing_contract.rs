@@ -5226,7 +5226,13 @@ fi"#,
 
 #[test]
 fn land_ci_lookup_cancellation_never_falls_back_or_becomes_failure() {
-    for phase in ["gh-list", "gh-detail", "curl-list", "curl-detail", "fallback"] {
+    for phase in [
+        "gh-list",
+        "gh-detail",
+        "curl-list",
+        "curl-detail",
+        "fallback",
+    ] {
         let iso = Isolated::new();
         let (repo, bare) = iso.with_remote("cancel-ci");
         let head = iso.commit_as(&repo, "README.md", "note\n", &["docs: note"]);
