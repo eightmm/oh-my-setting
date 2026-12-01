@@ -2822,14 +2822,8 @@ fn usage_sessions_compare_and_routes_parity() {
             } else {
                 os(&["--metrics"])
             });
-            let (code, out, err) = run_with_services(
-                "panel",
-                &args,
-                repo.path(),
-                repo.path(),
-                &STOP,
-                &services,
-            );
+            let (code, out, err) =
+                run_with_services("panel", &args, repo.path(), repo.path(), &STOP, &services);
             assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
             let report: Value = serde_json::from_slice(&out).unwrap();
             if desktop {
