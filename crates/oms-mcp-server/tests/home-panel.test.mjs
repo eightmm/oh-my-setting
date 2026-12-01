@@ -40,17 +40,20 @@ const home = load();
 const plain = value => JSON.parse(JSON.stringify(value));
 
 // Exercise the actual bridge, including async completions, without a browser or live host.
-function hosted() {
-  const elements = new Map(), messages = [], listeners = new Map(), timers = new Map(), intervals = new Map();
+function hosted(options = {}) {
+  const elements = new Map(), messages = [], listeners = new Map(), documentListeners = new Map(), timers = new Map(), intervals = new Map();
+  const storage = new Map(options.language ? [['oms.panel.language', options.language]] : []);
   let nextTimer = 0, resize, disconnected = false;
   const element = id => { if (!elements.has(id)) elements.set(id, inert()); return elements.get(id); };
   const document = inert();
   document.getElementById = element;
   document.querySelector = () => ({ getBoundingClientRect: () => ({ width: 640, height: 480 }) });
   document.visibilityState = 'visible';
+  document.addEventListener = (name, fn) => documentListeners.set(name, fn);
   const parent = { postMessage: (message, origin) => messages.push({ ...plain(message), origin }) };
   const ctx = {
     document, navigator: { language: 'en-US' }, console, performance, parent,
+    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
     setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; }, clearTimeout: id => timers.delete(id),
     setInterval: fn => { intervals.set(++nextTimer, fn); return nextTimer; }, clearInterval: id => intervals.delete(id),
     requestAnimationFrame: () => 0, cancelAnimationFrame() {},
@@ -62,10 +65,11 @@ function hosted() {
   const deliver = (message, extra = {}) => listeners.get('message')({ source: parent, origin: 'https://host.example', data: { jsonrpc: '2.0', ...message }, ...extra });
   const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
   return { ctx, messages, element, intervals, timers, deliver, flush,
+    visibility(value) { document.visibilityState = value; documentListeners.get('visibilitychange')?.(); },
     resize: () => resize?.(), disconnected: () => disconnected,
     state: () => plain(runInContext('({cards,disposed,loading,failed,hostMode,pending:pending.size})', ctx)),
-    async initialize(capabilities = { serverTools: {} }) {
-      deliver({ id: messages.find(m => m.method === 'ui/initialize').id, result: { protocolVersion: '2026-01-26', hostCapabilities: capabilities, hostContext: {} } });
+    async initialize(capabilities = { serverTools: {} }, hostContext = {}) {
+      deliver({ id: messages.find(m => m.method === 'ui/initialize').id, result: { protocolVersion: '2026-01-26', hostCapabilities: capabilities, hostContext } });
       await flush();
     },
     async finish(cards) {
@@ -98,6 +102,54 @@ test('home bridge ignores malformed and foreign RPC replies until a valid respon
   assert.deepEqual(view.messages.at(-1).params, { width: 640, height: 480 });
 });
 
+test('home keeps the chosen language through host updates and translates an active refresh', async () => {
+  const saved = hosted({ language: 'en' });
+  await saved.initialize(undefined, { locale: 'ko' });
+  assert.equal(saved.element('title').textContent, 'OMS Home');
+  await saved.finish([]);
+  saved.deliver({ method: 'ui/notifications/host-context-changed', params: { locale: 'ko-KR' } });
+  assert.equal(saved.element('title').textContent, 'OMS Home');
+
+  const view = hosted();
+  await view.initialize(undefined, { locale: 'ko' });
+  assert.equal(view.element('title').textContent, 'OMS 홈', 'host locale applies without a saved choice');
+  assert.equal(view.element('refresh').textContent, '갱신 중…');
+  assert.equal(view.element('status').textContent, '불러오는 중…');
+  view.ctx.OMSHome.setLang('en', true);
+  assert.equal(view.element('refresh').textContent, 'Refreshing…');
+  assert.equal(view.element('status').textContent, 'Loading…');
+  view.deliver({ method: 'ui/notifications/host-context-changed', params: { locale: 'ko' } });
+  assert.equal(view.element('title').textContent, 'OMS Home');
+  assert.equal(view.element('refresh').textContent, 'Refreshing…');
+  await view.finish([]);
+  assert.equal(view.element('refresh').textContent, 'Refresh');
+});
+
+test('home leaves hidden row ages untouched and catches up when visible', async () => {
+  const view = hosted();
+  await view.initialize();
+  await view.finish([{ alias: 'current', state: 'fresh', observedAt: '2026-12-01T12:00:00Z' }]);
+  const rowAge = { dataset: { at: '2026-12-01T12:00:00Z' }, textContent: 'before hide' };
+  let traversals = 0;
+  view.element('list').querySelectorAll = selector => {
+    traversals++;
+    return selector === '[data-at]' ? [rowAge] : [];
+  };
+  view.visibility('hidden');
+  const age = view.element('age').textContent, requests = view.messages.length;
+  runInContext("Date.now=()=>Date.parse('2026-12-01T12:02:00Z');lastLoad=lastTry=Date.now()-120000", view.ctx);
+  for (const tick of view.intervals.values()) tick();
+  assert.equal(traversals, 0);
+  assert.equal(rowAge.textContent, 'before hide');
+  assert.equal(view.element('age').textContent, age);
+  assert.equal(view.messages.length, requests, 'hidden views make no scheduled tool calls');
+  view.visibility('visible'); await view.flush();
+  assert.equal(rowAge.textContent, '2 min ago');
+  assert.equal(view.element('age').textContent, 'Updated 2 min ago');
+  assert.equal(view.messages.filter(m => m.method === 'tools/call').length, 2, 'visibility resumes one due refresh');
+  await view.finish([{ alias: 'current', state: 'fresh', observedAt: '2026-12-01T12:00:00Z' }]);
+});
+
 test('home teardown stops polling, pending completions, size updates and late notifications', async () => {
   const view = hosted();
   await view.initialize();
@@ -110,6 +162,8 @@ test('home teardown stops polling, pending completions, size updates and late no
   view.deliver({ id: pendingCall.id, result: { structuredContent: { cards: [{ alias: 'late-response' }] } } });
   view.deliver({ method: 'ui/notifications/tool-result', params: { structuredContent: { cards: [{ alias: 'late-notification' }] } } });
   view.deliver({ method: 'ui/notifications/host-context-changed', params: { locale: 'ko' } });
+  view.element('list').querySelectorAll = () => { throw new Error('closed view traversed'); };
+  view.visibility('hidden'); view.visibility('visible');
   view.element('refresh').onclick(); view.resize(); await view.flush();
   assert.equal(view.state().disposed, true);
   assert.equal(view.state().cards[0].alias, 'before');
