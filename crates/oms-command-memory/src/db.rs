@@ -330,11 +330,25 @@ pub(crate) fn ranked(db: &Connection, query: &str, agent: &str) -> Result<Vec<En
             .collect::<Vec<_>>()
             .join(", ");
         let mut q=db.prepare(&format!("select {fields} from memory_fts join memory_entries entries on entries.id=memory_fts.rowid where memory_fts match ? and (?='' or entries.agent=?) order by bm25(memory_fts),entries.occurred_at desc,entries.id desc"))?;
-        let query = tokens
-            .iter()
-            .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" OR ");
+        // unicode61 keeps a word glued to Hangul particles (`scratch에서`) as
+        // one token and does not expand `ß`, so each word goes raw and folded,
+        // and as a prefix once it is long enough to mean something alone.
+        let mut terms = Vec::new();
+        for word in regex::Regex::new(r"[^\W_]+").unwrap().find_iter(query) {
+            for form in [word.as_str().to_owned(), fold(word.as_str())] {
+                let quoted = format!("\"{}\"", form.replace('"', "\"\""));
+                let chars = form.chars().count();
+                let term = if chars >= 3 || (chars >= 2 && !form.is_ascii()) {
+                    format!("{quoted}*")
+                } else {
+                    quoted
+                };
+                if !terms.contains(&term) {
+                    terms.push(term);
+                }
+            }
+        }
+        let query = terms.join(" OR ");
         q.query_map(params![query, agent, agent], row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
