@@ -75,8 +75,26 @@ pub(crate) fn state_directory(git: &Git<'_>) -> Result<PathBuf> {
         .join(format!("{name}-{crc}-{size}")))
 }
 
+/// The deferred-install record. Not `.json`, so receipt scans never read it.
+const PENDING_INSTALL: &str = "pending-install.record";
+
 /// Retry the latest merged landing's deferred installation when its own CI is full.
 pub fn retry_pending_install(
+    repo: &Path,
+    source: &Path,
+    interrupted: &AtomicBool,
+    services: &dyn crate::Services,
+) -> Result<()> {
+    // Shared helpers report a cancelled subprocess with their own codes.
+    retry_install(repo, source, interrupted, services).map_err(|e| {
+        if interrupted.load(std::sync::atomic::Ordering::Acquire) {
+            Error::new(130, "installation interrupted")
+        } else {
+            e
+        }
+    })
+}
+fn retry_install(
     repo: &Path,
     source: &Path,
     interrupted: &AtomicBool,
@@ -102,8 +120,8 @@ pub fn retry_pending_install(
             e
         }
     })?;
-    let path = directory.join("pending-install.json");
-    let Some(raw) = crate::reconcile::read_private(&root, "pending-install.json") else {
+    let path = directory.join(PENDING_INSTALL);
+    let Some(raw) = crate::reconcile::read_private(&root, PENDING_INSTALL) else {
         return Ok(());
     };
     let Ok(mut record) = V::parse(&raw) else {
@@ -241,9 +259,7 @@ fn status(c: &Context<'_>, o: &Options, git: &Git<'_>, directory: &Path) -> Resu
     let mut receipts = vec![];
     if directory.exists() {
         for entry in std::fs::read_dir(directory)?.flatten() {
-            if entry.file_name() == OsStr::new("pending-install.json")
-                || entry.path().extension() != Some(OsStr::new("json"))
-            {
+            if entry.path().extension() != Some(OsStr::new("json")) {
                 continue;
             }
             if let Ok(raw) = storage::read_external(&entry.path(), false)
@@ -1986,13 +2002,14 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
     }
     // The merge already happened: an unsupported commit form only forgoes the
     // automatic retry, it must not fail the land.
+    let mut unrecorded = None;
     if crate::hex(&merge_commit, 40)
         && matches!(
             row.get("update").get("reason").text(),
             Some("merge-commit-pending-ci" | "full-ci-required")
         )
     {
-        let path = r.directory.join("pending-install.json");
+        let path = r.directory.join(PENDING_INSTALL);
         let record = obj([
             ("schema", 1usize.into()),
             ("sha", merge_commit.into()),
@@ -2002,13 +2019,16 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             ("reason", row.get("update").get("reason").clone()),
             ("attempts", 0usize.into()),
         ]);
-        let old = storage::read_external(&path, true)?;
-        storage::write_external(
-            &path,
-            if path.exists() { Some(&old) } else { None },
-            &record.json(false)?,
-            c.interrupted,
-        )?;
+        // Best effort: failing here would strand a merged land as running.
+        let written = storage::read_external(&path, true).and_then(|old| {
+            storage::write_external(
+                &path,
+                if path.exists() { Some(&old) } else { None },
+                &record.json(false)?,
+                c.interrupted,
+            )
+        });
+        unrecorded = written.err();
     }
     save(r.receipt, row, c.interrupted)?;
     let message = match delete_branch.notice() {
@@ -2016,6 +2036,15 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         None => format!("merged PR #{number} ({method}) after exact-SHA CI"),
     };
     let mut output = finish(r.receipt, row, "passed", &message, c)?;
+    if let Some(e) = unrecorded {
+        output.stderr.extend_from_slice(
+            format!(
+                "land: deferred installation will not be retried: {}\n",
+                e.message
+            )
+            .as_bytes(),
+        );
+    }
     tail(r, &mut output)?;
     Ok(Pass::Done(output))
 }

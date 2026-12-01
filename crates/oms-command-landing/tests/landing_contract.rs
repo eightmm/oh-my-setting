@@ -300,9 +300,17 @@ impl Services for RetryServices {
     fn plan(&self) -> Option<&dyn oms_command_plan::Services> {
         Some(&TestPlanServices)
     }
-    fn after_land(&self, _: &Path, row: &V, _: &AtomicBool) -> oms_command_landing::Result<V> {
+    fn after_land(
+        &self,
+        _: &Path,
+        row: &V,
+        interrupted: &AtomicBool,
+    ) -> oms_command_landing::Result<V> {
         RecordingServices(PathBuf::from(std::env::var_os("OMS_CT_RETRY_LOG").unwrap()))
             .log(row.get("merge").get("commit").text().unwrap().to_owned());
+        if std::env::var_os("OMS_CT_RETRY_CANCEL").is_some() {
+            interrupted.store(true, Ordering::Release);
+        }
         let rc = std::env::var("OMS_CT_RETRY_RC")
             .unwrap()
             .parse::<usize>()
@@ -4890,7 +4898,7 @@ impl RetryFixture {
             .unwrap();
         let row = V::parse(&fs::read(&receipt).unwrap()).unwrap();
         let sha = row.get("merge").get("commit").text().unwrap().to_owned();
-        let receipt = receipt.parent().unwrap().join("pending-install.json");
+        let receipt = receipt.parent().unwrap().join("pending-install.record");
         let log = iso.home.path().join("retry.log");
         Self {
             iso,
@@ -5055,6 +5063,47 @@ fn retry_install_propagates_interruption() {
     let before = fs::read(&f.receipt).unwrap();
     assert_eq!(f.retry_with("130", &[]).0, 130);
     assert_eq!(fs::read(&f.receipt).unwrap(), before);
+    // Cancellation after the install attempt reaches the record update.
+    assert_eq!(f.retry_with("1", &[("OMS_CT_RETRY_CANCEL", "1")]).0, 130);
+    assert_eq!(fs::read(&f.receipt).unwrap(), before);
+    // A lookup that fails once cancellation lands reports 130, not its own code.
+    let marker = f.iso.home.path().join("cancel-at");
+    let gh = f.iso.home.path().join("gh-cancel");
+    fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\n: > \"{}\"\nsleep 0.3\nexit 1\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let cancelled = f.retry_with(
+        "0",
+        &[
+            ("OMS_GH_BIN", gh.to_str().unwrap()),
+            ("OMS_CT_INTERRUPT_AT", marker.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(cancelled.0, 130, "{cancelled:?}");
+    assert_eq!(fs::read(&f.receipt).unwrap(), before);
+}
+
+#[test]
+fn retry_install_record_is_not_a_land_receipt() {
+    let f = RetryFixture::new(false);
+    f.iso.git(&f.repo, &["fetch", "-q", "origin"]);
+    let base = f
+        .iso
+        .git_out(&f.repo, &["rev-parse", &format!("{}^", f.sha)]);
+    let notes = f.iso.run_with_services(
+        "land",
+        &f.repo,
+        &["notes", "--from", &base, "--to", &f.sha],
+        &[],
+    );
+    assert_eq!(notes.0, 0, "{notes:?}");
+    assert!(!format!("{notes:?}").contains("[land: ]"), "{notes:?}");
 }
 
 #[test]
