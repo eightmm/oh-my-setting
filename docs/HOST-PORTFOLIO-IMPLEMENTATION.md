@@ -1,8 +1,8 @@
 # 한 컴퓨터의 여러 OMS 프로젝트: 통합 패널 구현 인계
 
 > **설계·구현 인계 문서. 문서 병합은 runtime 구현·설치·배포 완료가 아니다.**
-> 작성: 2026-11-27 KST. 소스 기준: main
-> [`0e9b93cabdaa6b7c8d4abbb18a424a701a285574`](https://github.com/eightmm/oh-my-setting/commit/0e9b93cabdaa6b7c8d4abbb18a424a701a285574).
+> 갱신: 2026-12-01. 소스 기준: main
+> [`1d81f5f87b2501da502d3c66c807fdd6b2b8f17d`](https://github.com/eightmm/oh-my-setting/commit/1d81f5f87b2501da502d3c66c807fdd6b2b8f17d).
 > 추적: [#668](https://github.com/eightmm/oh-my-setting/issues/668), 상위
 > [#431](https://github.com/eightmm/oh-my-setting/issues/431), 재사용 계약
 > [#619](https://github.com/eightmm/oh-my-setting/issues/619). 아래 새 DTO·tool·action 이름은 제안이다.
@@ -15,7 +15,7 @@
 Runner와 새 daemon은 첫 화면의 선행 조건이 아니다. 기존 연동 코드를 제거하는 뜻도 아니다.
 
 첫 milestone은 **등록된 프로젝트 3개를 읽고, 한 프로젝트가 응답하지 않아도 나머지를 표시하며,
-선택한 프로젝트의 기존 v38 상세로 정확히 들어갔다 돌아오는 것**이다. 이 단계에서 등급은
+선택한 프로젝트의 현행 상세로 정확히 들어갔다 돌아오는 것**이다. 이 단계에서 등급은
 표시·정렬에만 사용한다. 프로젝트를 읽는 행위로 Main 실행, tick, 유료 provider 호출을 시작하지 않는다.
 
 v1의 운영 단위는 논리 프로젝트마다 활성 목표 1개와 대표 Main 1개다. 다른 Room·과거 목표·
@@ -25,24 +25,42 @@ provider마다 resume·관측·취소를 실증하기 전에는 동등한 지원
 
 ## 2. 현재 구현과 기존 PR의 재사용
 
-아래 상태는 위 기준 SHA와 2026-11-27 조사 시점의 기록이다. 착수 직전 main과 open PR을 다시 읽는다.
+아래 상태는 위 기준 SHA의 source와 병합 기록을 대조한 결과다. 이번 갱신은 문서 변경이며,
+기존 fixture나 실제 host 검증을 새로 통과했다는 기록이 아니다. 착수 직전 main과 open PR을 다시 읽는다.
 [기존 인계서](RESIDENT-PROJECT-IMPLEMENTATION.md)와 #619 본문의 과거 open 표는 당시 기록으로 보존한다.
 
 | 기존 항목 | 확인한 상태와 의미 | 이번 작업에서의 처리 |
 |---|---|---|
 | [#666](https://github.com/eightmm/oh-my-setting/pull/666) | host 전용 프로젝트 등록·해제·목록 CLI 병합 | 새 register 명령을 만들지 않고 같은 map을 소비 |
-| [#600](https://github.com/eightmm/oh-my-setting/pull/600), [#613](https://github.com/eightmm/oh-my-setting/pull/613), [#616](https://github.com/eightmm/oh-my-setting/pull/616) | 모두 병합됨; 상세 UX·명시적 발췌 공유·관리형 Plan context 연결 | 기존 v38 상세와 binding·receipt 경계를 재사용 |
+| [#600](https://github.com/eightmm/oh-my-setting/pull/600), [#613](https://github.com/eightmm/oh-my-setting/pull/613), [#616](https://github.com/eightmm/oh-my-setting/pull/616) | 모두 병합됨; 상세 UX·명시적 발췌 공유·관리형 Plan context 연결 | 현행 상세와 binding·receipt 경계를 재사용 |
 | [#608](https://github.com/eightmm/oh-my-setting/pull/608), [#627](https://github.com/eightmm/oh-my-setting/pull/627) | 병합된 설계 문서 | runtime 완성 근거가 아니라 PIPE·상주 설계의 출처 |
 | [#659](https://github.com/eightmm/oh-my-setting/pull/659) | 기존 Linear intake 구현 병합 | 보존하되 외부 adapter 확대는 현재 범위에서 보류 |
 | [#661](https://github.com/eightmm/oh-my-setting/pull/661) | 로컬 Claude quota fallback 표시 구현 | display-only/never-routing 경계 유지; 실행 배정 권한으로 사용하지 않음 |
 | [#665](https://github.com/eightmm/oh-my-setting/pull/665) | 병합됨; state와 services의 group proof | 기존 group-proof 구현을 재사용하고 중복 구현하지 않음 |
-| [#667](https://github.com/eightmm/oh-my-setting/pull/667) | 조사 시점 open; panel Claude wake/chat | 대표 Main 재개·대화 작업과 겹치면 기존 owner와 먼저 조율 |
+| [#667](https://github.com/eightmm/oh-my-setting/pull/667) | 병합; Claude session proof와 lazy directory 관측 공유 | 이미 있는 wake/chat proof를 재사용 |
+| [#715](https://github.com/eightmm/oh-my-setting/pull/715) | 병합; HP-04 portfolio cards·검색·상세 왕복 | 아래 현행 card 경로를 재사용; 전체 HP-01~07 완료로 확대하지 않음 |
+| [#762](https://github.com/eightmm/oh-my-setting/pull/762) | 병합; native Main이 provider Lead 하나를 맡고 모호한 custody는 거부 | 별도 같은-provider Main proxy나 전역 Main을 만들지 않음 |
 
 기존 공개 진입점은 `oms panel --register-project [PATH] [--alias NAME]`,
 `oms panel --unregister-project NAME`, `oms panel --projects [--json]`이다.
 map은 alias→절대 checkout 경로의 JSON이며 최대 128개·16 KiB다. 등록은 실행 허가가 아니다.
 CLI의 `StrictProjectMap`은 중복 alias key를 거부하지만 MCP `configured_projects`는 현재
-`serde_json`의 `BTreeMap` 역직렬화를 사용하므로 중복 key가 덮어써질 수 있다. 첫 slice에서 이 차이를 좁힌다.
+`serde_json`의 `BTreeMap` 역직렬화를 사용하므로 중복 key가 덮어써질 수 있다. HP-01의 남은 차이로 이 입력 검증을 좁힌다.
+
+### 병합 이후 남은 범위
+
+| 패킷 | 현행 source에서 확인한 것 | 남은 완료 조건 |
+|---|---|---|
+| HP-01 | CLI는 `StrictProjectMap`, MCP는 `BTreeMap` 역직렬화 | 중복 alias key 거부 일치; caller별 pinned/inline/delegated 정책 유지 |
+| HP-02 | `oms_list_projects`의 `cards: true`가 cache를 읽고 제한된 background refresh를 예약 | 원래 제안의 paging·source별 시각·완전성·omitted·catalog revision 계약과의 차이를 검증. 새 aggregate tool은 필수 아님 |
+| HP-03 | `desktop-project-areas.json` sidecar의 영역 label을 card에 사용 | logical ID·S/A/B/C·binding generation·명시적 rebind는 별도 구현. area label에 권한 의미를 추가하지 않음 |
+| HP-04 | cards·검색·프로젝트 전환·복귀 상태를 Node fixture가 검사 | 통합 판단함의 actionable target, 등급 편집, 실제 host의 키보드·좁은 화면 근거 |
+| HP-05 | 단일 프로젝트의 기존 질문 응답·typed writer 존재 | 전역 선택을 정확한 project/Room/question에 결속한 첫 동작과 재시도·rebind 검증 |
+| HP-06 | repository 범위 resource policy·reservation·settlement 존재 | 독립 state root 사이에서 실제 dispatch를 강제하는 공유 host admission |
+| HP-07 | card cache와 UI polling 존재 | opt-in 상주 관측 수명·비용·권한 철회·요약 범위; UI polling을 daemon으로 간주하지 않음 |
+
+HP-04를 다시 만드는 작업은 남은 범위가 아니다. 아래 예시 DTO·등급·상주 관측은 목표 계약이고,
+현행 API와 일치하지 않는 필드는 이 표의 후속 구현과 fixture가 있어야 지원으로 표시한다.
 
 ### 현재 source와 fixture 소유권
 
@@ -54,7 +72,7 @@ CLI의 `StrictProjectMap`은 중복 alias key를 거부하지만 MCP `configured
 | 실행 root와 state root | [services.rs](../crates/oms-runtime/src/services.rs)의 `RuntimeRoots` | [runtime_contract.rs](../crates/oms-runtime/tests/runtime_contract.rs); 둘의 동일성 추정 금지 |
 | project snapshot·관측 | [state_projection.rs](../crates/oms-command-state/src/state_projection.rs), [MCP panel](../crates/oms-mcp-server/src/panel.rs)의 `panel_snapshot_projection` | projection 내부 fixture와 MCP native; 병합된 #665의 state/services group proof 재사용 |
 | Main·Room의 실제 소유권 | [panel control](../crates/oms-panel-core/src/control.rs), [native panel](../crates/oms-command-panel/src/native_panel.rs) | [panel-core parity](../crates/oms-panel-core/tests/parity.rs), [panel parity](../crates/oms-command-panel/tests/panel_parity.rs) |
-| v38 상세·late response 처리 | [conversation-panel.html](../crates/oms-mcp-server/src/conversation-panel.html) | [conversation-panel.test.mjs](../crates/oms-mcp-server/tests/conversation-panel.test.mjs); #667과 겹침 확인 |
+| 단일 프로젝트 상세·late response 처리 | [conversation-panel.html](../crates/oms-mcp-server/src/conversation-panel.html) | [conversation-panel.test.mjs](../crates/oms-mcp-server/tests/conversation-panel.test.mjs); 병합된 #667/#715/#762 경계 보존 |
 | 프로젝트 내부 배정·병렬 실행 | [parallel.rs](../crates/oms-command-autonomy/src/parallel.rs), [Plan engine](../crates/oms-command-plan/src/engine.rs) | [parallel_run.rs](../crates/oms-command-autonomy/tests/parallel_run.rs); host-wide admission은 별도 후속 |
 | 기존 자원 정책·reservation·정산 | [services_resources.rs](../crates/oms/src/services_resources.rs), [telemetry resource store](../crates/oms-command-telemetry/src/store/resources.rs) | services 내부 `native_resource_cli_pins_host_policy_and_shared_state_without_main`; 현재 scope는 `repository-host-local-observed` |
 | 요청·취소·결과 | [MCP peer](../crates/oms-mcp-server/src/peer.rs), [lead_turns.rs](../crates/oms-mcp-server/src/lead_turns.rs), [supervisor lifecycle](../crates/oms-supervisor/src/lifecycle.rs) | 기존 MCP native·panel parity와 해당 owner의 receipt; 새 전역 task DB 없음 |
@@ -173,8 +191,17 @@ UI의 운영 정책 선택은 지원 여부와 적용 결과를 함께 보여준
 
 ## 6. 여러 프로젝트의 읽기 계약
 
-새 읽기 tool의 후보 이름은 `oms_host_portfolio_snapshot`이다. **아직 구현된 API가 아니다.**
-별도 tool에서 명시적으로 등록 프로젝트 범위를 요청한다. `oms_panel_snapshot`의 `project` 생략을
+`oms_host_portfolio_snapshot`은 원 설계의 후보 이름이며 **구현된 API가 아니다.**
+현행 진입점은 `oms_list_projects`의 `cards: true`다. `panel.rs`의
+`list_projects_with_cards`는 stat-only binding 확인과 cache 조회 뒤 refresh를 예약하며,
+card는 `fresh/stale/missing/unavailable`을 구분한다. 현재 상한은 refresh 동시 2개,
+개별 deadline 15초, 최소 간격 60초, 실패 backoff 5분, freshness window 10분이다.
+`StoredProjectCard`의 제한된 표시 필드와 area sidecar를 소비하므로 이를 원래 aggregate DTO나
+전역 판단 원장으로 해석하지 않는다. 후속은 이 경로를 먼저 확장하고, 별도 tool은 호환성을
+유지할 수 없다는 실제 근거가 있을 때만 제안한다.
+
+아래 paging·budget·DTO는 **잔여 목표 계약**이다. 현행 수치를 바꾸는 지시나 구현 완료 기록이 아니다.
+등록 프로젝트의 전체 범위를 요청하는 동작은 명시적이어야 한다. `oms_panel_snapshot`의 `project` 생략을
 전체 프로젝트 조회로 재해석하지 않는다. 기존 single-project tools와 read-only profile을 보존한다.
 pinned/cwd 문맥에는 기존 단일 프로젝트 상세를 제공하고, catalog 전체 읽기를 묵시적으로 열지 않는다.
 
@@ -245,12 +272,12 @@ repository `main`과 대화에 결속된 `conversationMain`을 합치지 않는�
 
 | 화면 | 기본 내용 | 이동과 동작 |
 |---|---|---|
-| 전체 프로젝트 | 등급·목표·현재 Main·실행 단계·판단 수·다음 행동·마지막 확인 | 행 선택 → 해당 binding을 재확인한 기존 v38 상세 |
+| 전체 프로젝트 | 등급·목표·현재 Main·실행 단계·판단 수·다음 행동·마지막 확인 | 행 선택 → 해당 binding을 재확인한 현행 상세 |
 | 통합 판단함 | 장애·질문·검증 실패·권한 필요·자원 대기 원인 | 정확한 project/Room/object/version의 기존 owner 화면으로 이동 |
 | 자원 | 확인된 실행 수·프로젝트별 슬롯·대기 이유·관측 범위 | 초기에는 읽기; 실제 admission 구현 전 제한 적용 버튼 없음 |
-| 프로젝트 상세 | 현재 v38의 Main·Lead·목표·결과·Inspect·대화 흐름 | 전체 목록의 검색·정렬·선택·스크롤을 보존하고 돌아오기 |
+| 프로젝트 상세 | 현행 패널의 Main·Lead·목표·결과·Inspect·대화 흐름 | 전체 목록의 검색·정렬·선택·스크롤을 보존하고 돌아오기 |
 
-과거 시안의 여러 탭 화면을 복원하지 않는다. v38의 단일 프로젝트 흐름을 상세로 재사용하고
+과거 시안의 여러 탭 화면을 복원하지 않는다. 현행 단일 프로젝트 흐름을 상세로 재사용하고
 그 위에 전역 탐색을 추가한다. 작은 화면은 목록과 상세를 한 번에 하나씩 보여주며 뒤로 가기를
 명시한다. 키보드 focus를 복원하고 색만으로 등급·오류를 구분하지 않으며 긴 CJK 이름을 시험한다.
 캐릭터나 작은 아이콘은 상태를 보조한다. 관측 근거 없이 “생각 중”·“완료”를 연출하지 않는다.
@@ -334,7 +361,7 @@ HP ID는 [#668](https://github.com/eightmm/oh-my-setting/issues/668)의 구현 �
 기존 #433/#434/#441/#442/#443 owner와 #619의 PIPE-01/04/07을 재사용한다.
 [#444](https://github.com/eightmm/oh-my-setting/issues/444)의 multi-host는 보류하며 첫 완료의 선행이 아니다.
 
-### HP-01 — catalog 읽기 규칙 대조와 중복 key 차이 해소
+### HP-01 — catalog 읽기 규칙 대조와 중복 key 차이 해소 (잔여)
 
 - owner: #434/#441, PIPE-01. 선행: #666 source와 open PR/claim 재확인.
 - source: 위 표의 `desktop_projects.rs`와 MCP `panel.rs`; caller별 정책은 보존한다.
@@ -343,14 +370,14 @@ HP ID는 [#668](https://github.com/eightmm/oh-my-setting/issues/668)의 구현 �
 - 완료: 정상 map, duplicate, 128/129 entries, 16 KiB 경계, inline/pinned/delegated/명시적 빈 map이 계약대로 동작한다.
 - 검증: 기존 panel parity와 native의 catalog/binding fixture 확장; registration writer의 원자적 갱신·거부 의미 보존.
 
-### HP-02 — 3개 프로젝트의 제한된 aggregate read
+### HP-02 — 기존 card read와 aggregate 목표 계약의 차이 해소
 
 - owner: #433/#434, PIPE-01/07. 선행: HP-01; stable logical ID·metadata migration은 선행이 아니다.
-- source: MCP `panel.rs`의 독립 aggregate 진입점과 기존 snapshot projection을 소비한다.
+- source: MCP `panel.rs`의 `list_projects_with_cards`·`ProjectCardRefresher`·기존 snapshot projection을 재사용한다. 새 tool을 무조건 추가하지 않는다.
 - 병합된 #665의 state/services group proof를 재사용한다. 필요한 projection 계약 변경은 owner와 claim한 뒤 별도 slice로 한다.
 - 완료: 정상 2개+timeout 1개, paging·byte 상한·partial·atomic=false·source timestamp·호출자별 cache 격리가 보인다.
 - 검증: 기존 native fixture에 3-project 집계, malformed catalog, rebind, read side-effect 부재를 추가한다.
-- 첫 coding milestone: HP-01 다음 이 패킷까지. provider 호출·tick·외부 통신 없이 끝나야 한다.
+- 남은 coding milestone: HP-01 차이를 고친 뒤 현행 cards와 이 목표 계약을 fixture로 대조한다. 이미 있는 cache·refresh를 복제하지 않고 provider 호출·tick 없이 끝낸다.
 
 ### HP-03 — 표시 metadata와 중요도
 
@@ -360,10 +387,10 @@ HP ID는 [#668](https://github.com/eightmm/oh-my-setting/issues/668)의 구현 �
 - 등급 변경은 정렬만 바꾼다. rebind·alias reuse·orphan·concurrent edit를 처리하고 기존 inline/pinned 사용을 보존한다.
 - 검증: 기존 panel parity/native에서 표시 metadata가 실행 권한·Main 실행·scope를 바꾸지 않음을 확인한다.
 
-### HP-04 — 전역 목록·판단함과 v38 상세 이동
+### HP-04 — 병합된 전역 목록을 보존하고 판단함을 연결
 
 - owner: #433/#441/#442/#443, PIPE-07. 선행: HP-02; 등급 편집 표시는 HP-03 후 연결한다.
-- source: 기존 `conversation-panel.html`; aggregate UI와 현재 상세 사이 전환만 추가한다.
+- source: 기존 `conversation-panel.html`; #715의 cards·검색·상세 왕복을 보존한다. 미구현 판단함·등급 연결만 별도 diff로 작성한다.
 - 완료: 목록·통합 판단함·읽기 자원 화면에서 정확한 상세로 이동하고 검색·스크롤·focus를 복원한다.
 - 검증: 기존 Node panel fixture에 late response, dialog 중 프로젝트 전환, rebind, 권한 철회, 빈/partial 상태를 추가한다.
 - UI 닫힘·숨김에는 불필요한 polling을 멈춘다. 좁은 화면·키보드·긴 CJK 표시의 live 확인은 별도 기록한다.
@@ -371,10 +398,20 @@ HP ID는 [#668](https://github.com/eightmm/oh-my-setting/issues/668)의 구현 �
 ### HP-05 — owner에 결속된 작은 제어 slice
 
 - owner: 기존 #437/#442와 PIPE-04/07; 선행: HP-02/04와 해당 동작 owner의 실제 capability.
-- source: 기존 panel control·MCP peer/lead turn·원래 receipt 경로. 첫 동작 하나를 선정하고 PR에 범위를 적는다.
+- 첫 동작은 **통합 판단함에서 기존 Main 질문에 답하기**로 좁힌다. 현재 `oms_decide_approval` →
+  `room desktop-decide`를 재사용한다. 이 이름의 현재 의미는 질문 응답이며 별도 action grant가 아니다.
+- source: `panel.rs`의 `APPROVALS`/`DECIDE`, Room의 `desktop_decide`, 기존 Node approval fixture.
+  공개 card의 요약만으로 질문 ID를 만들지 않는다. 선택한 프로젝트의 authorized owner reader가 돌려준
+  `Room/question id + version + digest`와 physical key를 받아 표시한다.
+- 제출 직전 MCP가 catalog/physical key/caller binding을 다시 확인하고, Room writer가 질문의
+  version/digest·답변 상태를 원래 lock 아래 검사한다. 새 generic request DB를 두지 않는다.
+  이 동작의 replay identity는 기존 질문·답변 receipt다. §8의 제안 requestId를 억지로 추가하지 않는다.
 - 완료: 현재 binding/Room/owner 확인 → 접수 receipt → 실제 효과 재조회까지 이어진다. global pause는 hold/drain 의미다.
 - 검증: 기존 native/panel parity에서 stale version, rebind, 중복 요청, 같은 key의 다른 action/대상/fence/payload, 응답 유실을 시험한다.
-- batch는 child별 결과를 표시한다. 재개·취소 parity를 가정하지 않으며 #667 wake/chat scope를 선점하지 않는다.
+- exact retry는 같은 질문의 같은 답변 근거를 재조회한다. 반대 답변·다른 digest·owner 교체는
+  기존 writer의 거부 의미를 보존하고, 응답 유실 뒤 새 질문이나 새 Main을 만들지 않는다.
+- 전체 hold/drain·재개·process 취소·batch는 후속이다. 질문 응답을 이 동작들의 허가로 사용하지 않는다.
+  Main-as-Lead의 send/stop/settings 거부 경계를 global UI에서 우회하지 않는다.
 
 ### HP-06 — host 전체 admission과 공정 배정
 
@@ -383,7 +420,15 @@ HP ID는 [#668](https://github.com/eightmm/oh-my-setting/issues/668)의 구현 �
 - `parallel.rs`·Plan engine의 실제 dispatch caller까지 추적해 최소 cross-project 조정 지점을 claim한다. 같은 account quota를 중복 합산하지 않는다.
 - 완료: 독립 프로젝트 controller 두 개가 동시에 실행해도 전역 상한을 넘지 않고 등급·대기 시간 정책이 적용된다.
 - 검증: 기존 resource policy/settlement fixture, `parallel_run.rs`와 해당 dispatch fixture에 동시 경쟁, crash, 응답 유실, 점유 복구를 추가한다.
-- UI 한도만 구현한 상태는 완료가 아니다. 미적용 caller·확인할 수 없는 account quota를 명시한다.
+- 구현을 세 책임 경계로 나눈다: (a) host domain/공유 reservation의 identity·lock·기존
+  repository policy와의 결합, (b) 실제 launch 직전 acquire 및 기존 physical call/settlement 연결,
+  (c) waiting reason과 공정 배정. 저장 위치·schema migration은 (a)의 리뷰 대상이며 이 문서가 확정하지 않는다.
+- 예약 identity는 host boot generation·project physical key·owner generation·기존 call/attempt를
+  참조한다. 동일 호출 retry는 같은 예약을 읽고, 충돌 payload는 거부한다. dispatch 여부 불명은 점유를 유지한다.
+- 프로젝트 내부 claim과 host reservation의 획득 순서를 고정하고, 뒤 단계 실패 때 실행이 없다는
+  근거를 확인한 예약만 회수한다. provider/account가 관측되지 않으면 account-wide 보장을 광고하지 않는다.
+- UI 한도만 구현한 상태는 완료가 아니다. MCP peer, native Main/Lead, Plan/autonomy의 실제 provider
+  launch caller별 `enforced/partial/unsupported` 표와 독립 프로세스 경쟁 fixture를 PR에 남긴다.
 
 ### HP-07 — 선택형 상주 관측·전역 요약
 
@@ -392,6 +437,10 @@ HP ID는 [#668](https://github.com/eightmm/oh-my-setting/issues/668)의 구현 �
 - 완료: UI가 닫혀도 필요한 public 상태를 관측하는 선택 기능과, 허용된 요약의 출처·시각을 제공한다.
 - assistant는 구조화한 변경·질문을 on-demand로 읽는다. 원시 대화의 상시 replay·두 번째 Main을 만들지 않는다.
 - 검증: sleep/restart·stale cache·권한 철회·닫힌 UI·관측 실패를 시험하고 idle 비용과 호출 수를 측정한다.
+- 수명은 명시적 opt-in 시작 → bounded 관측 → 절전/연결 상실 시 stale → 재개 후 binding 재검증 →
+  해제 시 collector 종료다. 관측 실패는 project Main의 실패나 restart 권한이 아니다.
+- source-linked public 변경만 저장하고 cache TTL/용량·caller scope·권한 철회 시 폐기 조건을 정한다.
+  모델 요약은 별도 on-demand 요청이며 요약마다 source revision/시각·누락을 남긴다.
 - 상주 서비스·모델 호출은 첫 읽기 UI 출시와 별도 채택한다. 외부 연동·multi-host·상용 배포는 이 패킷에 포함하지 않는다.
 
 ## 11. 수용 시나리오와 증거 수준
@@ -417,17 +466,16 @@ HP ID는 [#668](https://github.com/eightmm/oh-my-setting/issues/668)의 구현 �
 ## 12. 구현 에이전트에 전달할 시작 지시
 
 ```text
-목표: #668의 첫 milestone인 host catalog parity와 3-project aggregate read를 구현한다.
-1. 최신 main, #668/#619와 open PR/claim을 확인한다. 병합된 #665를 재사용하고 open #667의 활성 scope를 선점하지 않는다.
-2. 기존 owner에게 변경 파일·계약·fixture 범위를 claim한 뒤 HP-01부터 시작한다.
-3. #666의 등록 map과 CLI를 재사용한다. 새 register 명령·독립 path registry·task DB를 만들지 않는다.
-4. 중복 alias와 caller별 정책을 기존 fixture로 대조하고 필요한 parser 차이만 수정한다.
-5. HP-02의 explicit aggregate tool을 작은 후속 PR로 연결한다. omitted project 의미는 유지한다.
-6. 정상/오류/stale/rebind/read side-effect를 확인한다. logical ID migration과 daemon은 선행이 아니다.
-7. UI 변경은 Claude의 현재 v38 작업과 claim을 맞추고 기존 상세·private binding 경계를 보존한다.
-8. 각 PR에 source/fixture/live 증거, 미지원 경로, 재개 지점을 남긴다. 구현·설치·배포를 구분한다.
-9. metadata+UI, typed control, 실제 admission, 선택형 관측은 HP-03~07의 의존성 순서로 진행한다.
-10. 코드·검증·PR 진행은 #668과 기존 작업 큐에 연결한다. 외부 연동 확대는 현재 보류한다.
+목표: #668에서 병합된 portfolio를 재사용하고 남은 owner-bound control을 작은 PR로 연결한다.
+1. 최신 main/PR/claim을 확인한다. #715의 card read/UI, #667 proof, #762 Main-as-Lead를 재사용한다.
+2. HP-01의 duplicate-key 차이를 먼저 별도 PR로 좁히고, HP-02의 현행 cards와 목표 계약 차이를 기록한다.
+3. HP-05 첫 동작은 현재 질문 응답 owner를 사용한다. card 알림을 질문으로 만들거나 새 task DB를 만들지 않는다.
+4. caller/project/Room/question version/digest를 제출 직전 재검증하고 exact retry·반대 답변·rebind·응답 유실을 시험한다.
+5. HP-03 logical identity/tiers는 area sidecar와 구분하고 표시·정렬부터 별도 구현한다.
+6. HP-06은 실제 launch caller의 shared reservation과 crash reconciliation이 있어야 enforced로 표시한다.
+7. HP-07은 opt-in public 관측부터 시작하고 Main wake·tick·모델 호출을 읽기에 섞지 않는다.
+8. 각 PR에 source/fixture/live 근거, 검사한 SHA/tree, 미지원 경로와 재개 지점을 남긴다.
+9. 코드는 #668과 기존 작업 큐에 연결한다. 단일 프로젝트 자율 실행 → UI → 전역 관리 순서와 외부 확장 보류를 유지한다.
 ```
 
 이 인계의 첫 결과는 독립 프로젝트를 정확히 관측하는 작동 가능한 화면이다. 실제 자율 수행은
