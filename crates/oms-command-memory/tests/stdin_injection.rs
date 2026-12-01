@@ -417,6 +417,12 @@ fn review_controls_context_without_hiding_source_notes() {
     };
     assert_context(&[]);
     run(&["review", "--accept", &ids[0]]);
+    // A ledger whose last row ends in a bare CR still keeps both decisions.
+    let ledger = repo.join(".oms/memory/reviews.jsonl");
+    let mut row = std::fs::read(&ledger).unwrap();
+    assert_eq!(row.pop(), Some(b'\n'));
+    row.push(b'\r');
+    std::fs::write(&ledger, row).unwrap();
     run(&["review", "--accept", &ids[3]]);
     run(&["review", "--accept", "pend-interrupted"]);
     assert_eq!(std::fs::read(&shared).unwrap(), original);

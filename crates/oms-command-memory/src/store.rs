@@ -1063,9 +1063,10 @@ impl Store {
 }
 use records::{COMPLETE, START};
 /// A hand edit may drop a source's final newline; a record glued to that last
-/// line would lose its metadata marker, so it starts on a fresh line.
+/// line would lose its metadata marker or join a JSONL row, so it starts after
+/// an LF (the ledger reader splits on LF alone).
 pub(crate) fn appended(mut source: Vec<u8>, record: &[u8]) -> Vec<u8> {
-    if source.last().is_some_and(|b| !matches!(b, b'\n' | b'\r')) {
+    if source.last().is_some_and(|b| *b != b'\n') {
         source.push(b'\n');
     }
     source.extend_from_slice(record);
