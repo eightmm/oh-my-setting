@@ -305,9 +305,7 @@ pub(crate) fn review(s: &Store, o: &Options, author: &str, flag: &AtomicBool) ->
     }
     let bytes = json_line(&receipt)?;
     store::mutate(&receipt_path, flag, |old| {
-        let mut out = old.to_vec();
-        out.extend(&bytes);
-        Ok(out)
+        Ok(store::appended(old.to_vec(), &bytes))
     })?;
     if let Err(Error(_, message)) = s.compact(flag) {
         s.warning(&format!("warning: {message}"));
@@ -708,11 +706,7 @@ pub(crate) fn capture(s: &Store, stdin: Option<&[u8]>, flag: &AtomicBool) -> Res
         }
         s.ignore(flag)?;
         let data = json_line(&json!({"schema":1,"ts":now(),"id":id,"text":sentence}))?;
-        store::mutate(&path, flag, |old| {
-            let mut out = old.to_vec();
-            out.extend(data);
-            Ok(out)
-        })?;
+        store::mutate(&path, flag, |old| Ok(store::appended(old.to_vec(), &data)))?;
         Ok(())
     })();
     let _ = result;
