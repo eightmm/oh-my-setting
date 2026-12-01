@@ -634,6 +634,11 @@ fn codex_handoff_rollout(path: &Path, repo: &Path, sid: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let rows = [
         json!({"type":"session_meta","payload":{"id":sid,"cwd":repo}}),
+        // Codex injects AGENTS.md as a user message; its provenance marks it.
+        json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"# AGENTS.md instructions"}],
+            "internal_chat_message_metadata_passthrough":{
+                "content_item_metadata":[{"provenance":{"type":"agents_md"}}]}}}),
         json!({"type":"event_msg","payload":{"type":"user_message","message":"first exact user turn"}}),
         json!({"type":"event_msg","payload":{"type":"user_message","message":"second exact user turn"}}),
     ];
@@ -866,6 +871,11 @@ fn codex_precompact_captures_exact_transcript_beyond_discovery_limit() {
     );
     let capture = fs::read_to_string(&captures[0]).unwrap();
     assert!(capture.contains(&format!("- session: {sid}")));
+    assert!(
+        capture.contains("## Goal\nfirst exact user turn\n"),
+        "{capture}"
+    );
+    assert!(!capture.contains("AGENTS.md"), "{capture}");
     assert!(capture.contains("second exact user turn"));
     assert!(capture.contains("open ~/proj/notes.md"), "{capture}");
     assert!(capture.contains("see ~/proj/lib.rs"), "{capture}");
