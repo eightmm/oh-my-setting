@@ -3860,7 +3860,7 @@ fn row_dock(
 
 /// Map a visible board row (worker call, synthetic room message, or synthetic
 /// held task) to its `attention::Item::row_id` pair.
-fn row_attention_id(call: &Value) -> (&str, &str) {
+fn row_attention_id(call: &Value) -> (String, String) {
     let kind = crate::text(call, "attention_kind");
     if matches!(kind, "message" | "task") {
         let id = crate::text(call, "attention_id");
@@ -3869,9 +3869,9 @@ fn row_attention_id(call: &Value) -> (&str, &str) {
         } else {
             id
         };
-        (kind, id)
+        (kind.to_owned(), id.to_owned())
     } else {
-        ("call", crate::text(call, "participant"))
+        attention::call_row_id(call)
     }
 }
 
@@ -3884,13 +3884,13 @@ fn mark_opened_row_read(
     read: &mut std::collections::BTreeMap<String, String>,
     nav: &mut navigation::Navigation,
 ) {
-    let (kind, id) = row_attention_id(call);
-    let items: Vec<_> = if id.is_empty() {
+    let row_id = row_attention_id(call);
+    let items: Vec<_> = if row_id.1.is_empty() {
         Vec::new()
     } else {
         attention::items(report, read)
             .into_iter()
-            .filter(|item| item.row_id.0 == kind && item.row_id.1 == id)
+            .filter(|item| item.row_id == row_id)
             .collect()
     };
     if let Err(e) = attention::mark(repo, room, report, &items) {
@@ -13145,7 +13145,6 @@ fi
                 "owner": "main-1",
                 "participants": [
                     {"participant": "main-1", "role": "main", "provider": "codex", "state": "working", "joined": true},
-                    {"participant": "w-fail", "role": "worker", "provider": "claude", "state": "failed", "joined": true, "task_id": "t-fail", "updated_at": now - 300},
                     {"participant": "w-ended", "role": "worker", "provider": "codex", "state": "done", "joined": true, "task_id": "t-held", "updated_at": now - 400, "refs": {"plan_id": "plan-r"}}
                 ],
                 "messages": [
@@ -13160,6 +13159,12 @@ fi
                     }
                 ]
             },
+            "attempts": {"recent": [
+                {"attempt_id": "att-fail-1", "tool": "peer-delegate", "role": "worker", "provider": "claude", "state": "failed", "task_id": "t-fail", "updated_at": now - 300,
+                 "refs": {"panel_room_id": "room-attn-read", "panel_room_participant": "w-fail", "plan_id": "plan-r"}},
+                {"attempt_id": "att-fail-2", "tool": "peer-delegate", "role": "worker", "provider": "claude", "state": "failed", "task_id": "t-fail", "updated_at": now - 300,
+                 "refs": {"panel_room_id": "room-attn-read", "panel_room_participant": "w-fail", "plan_id": "plan-r"}}
+            ]},
             "plan": {
                 "plan_id": "plan-r",
                 "goal": "Mark opened attention rows read",
@@ -13183,10 +13188,22 @@ fi
             .expect("synthetic task row");
         let c_row = rows
             .iter()
-            .find(|r| r["participant"] == "w-fail")
+            .find(|r| r["attempt"] == "att-fail-1")
             .expect("worker call row");
+        let other_row = rows
+            .iter()
+            .find(|r| r["attempt"] == "att-fail-2")
+            .expect("second attempt from the same participant");
+        assert_eq!(c_row["participant"], other_row["participant"]);
+        let call_id = crate::attention::call_row_id(c_row);
+        let other_id = crate::attention::call_row_id(other_row);
+        assert_ne!(call_id, other_id);
 
         let mut read = crate::attention::load(&repo.0, "room-attn-read");
+        read.insert(
+            crate::attention::row_key(&("call".to_owned(), "w-fail".to_owned())),
+            "failed".to_owned(),
+        );
         let unread_for =
             |read: &std::collections::BTreeMap<String, String>, kind: &str, id: &str| {
                 crate::attention::items(&report, read)
@@ -13197,7 +13214,8 @@ fi
             };
         assert!(unread_for(&read, "message", "msg-q1"));
         assert!(unread_for(&read, "task", "t-held"));
-        assert!(unread_for(&read, "call", "w-fail"));
+        assert!(unread_for(&read, "call", &call_id.1));
+        assert!(unread_for(&read, "call", &other_id.1));
 
         super::mark_opened_row_read(
             &repo.0,
@@ -13210,7 +13228,7 @@ fi
         assert!(nav.notice.is_none(), "{:?}", nav.notice);
         assert!(!unread_for(&read, "message", "msg-q1"));
         assert!(unread_for(&read, "task", "t-held"));
-        assert!(unread_for(&read, "call", "w-fail"));
+        assert!(unread_for(&read, "call", &call_id.1));
 
         super::mark_opened_row_read(
             &repo.0,
@@ -13223,7 +13241,7 @@ fi
         assert!(nav.notice.is_none(), "{:?}", nav.notice);
         assert!(!unread_for(&read, "message", "msg-q1"));
         assert!(!unread_for(&read, "task", "t-held"));
-        assert!(unread_for(&read, "call", "w-fail"));
+        assert!(unread_for(&read, "call", &call_id.1));
 
         super::mark_opened_row_read(
             &repo.0,
@@ -13236,7 +13254,83 @@ fi
         assert!(nav.notice.is_none(), "{:?}", nav.notice);
         assert!(!unread_for(&read, "message", "msg-q1"));
         assert!(!unread_for(&read, "task", "t-held"));
-        assert!(!unread_for(&read, "call", "w-fail"));
+        assert!(!unread_for(&read, "call", &call_id.1));
+        assert!(unread_for(&read, "call", &other_id.1));
+
+        // Opening one retry never marks another attempt of that participant read.
+        super::mark_opened_row_read(
+            &repo.0,
+            "room-attn-read",
+            &report,
+            other_row,
+            &mut read,
+            &mut nav,
+        );
+        assert!(nav.notice.is_none(), "{:?}", nav.notice);
+        assert!(!unread_for(&read, "call", &call_id.1));
+        assert!(!unread_for(&read, "call", &other_id.1));
+
+        // A new Plan may reuse task IDs and participant aliases, but not read receipts.
+        let mut next_plan = report.clone();
+        next_plan["plan"]["plan_id"] = serde_json::json!("plan-next");
+        next_plan["room"]["participants"][1]["refs"]["plan_id"] = serde_json::json!("plan-next");
+        next_plan["attempts"]["recent"][0]["refs"]["plan_id"] = serde_json::json!("plan-next");
+        let next_items = crate::attention::items(&next_plan, &read);
+        for row_id in [call_id, ("task".to_owned(), "t-held".to_owned())] {
+            assert!(
+                next_items
+                    .iter()
+                    .find(|item| item.row_id == row_id)
+                    .expect("same display identity in the next Plan")
+                    .unread
+            );
+        }
+        assert!(
+            !next_items
+                .iter()
+                .find(|item| item.row_id == ("message".to_owned(), "msg-q1".to_owned()))
+                .unwrap()
+                .unread,
+            "Room message receipts are independent of the active Plan"
+        );
+
+        // An unversioned legacy member remains readable without a persistent receipt.
+        let mut legacy = report.clone();
+        legacy["room"]["participants"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "participant": "w-legacy", "role": "worker", "provider": "claude",
+                "state": "failed", "joined": true, "updated_at": now - 300
+            }));
+        let legacy_rows = crate::render::visible(&legacy, &nav);
+        let legacy_row = legacy_rows
+            .iter()
+            .find(|row| row["participant"] == "w-legacy")
+            .expect("legacy failure remains visible");
+        let before_read = read.clone();
+        super::mark_opened_row_read(
+            &repo.0,
+            "room-attn-read",
+            &legacy,
+            legacy_row,
+            &mut read,
+            &mut nav,
+        );
+        assert!(nav.notice.is_none(), "{:?}", nav.notice);
+        assert_eq!(read, before_read);
+        assert!(
+            crate::attention::items(&legacy, &read)
+                .into_iter()
+                .find(|item| item.row_id == super::row_attention_id(legacy_row))
+                .unwrap()
+                .unread
+        );
+        assert_eq!(report["room"]["messages"][0]["answered"], false);
+        assert_eq!(
+            report["room"]["messages"][0]["pending_for"],
+            serde_json::json!(["user"])
+        );
     }
 
     #[test]

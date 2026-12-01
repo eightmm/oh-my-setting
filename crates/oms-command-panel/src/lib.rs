@@ -6,6 +6,7 @@ mod agy_child_records;
 mod agy_lead_custody;
 pub mod attention;
 mod board_refresh;
+mod board_snapshot;
 mod claude_child_chat;
 mod claude_lead_usage;
 pub mod cli;
