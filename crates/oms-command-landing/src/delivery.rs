@@ -428,17 +428,37 @@ fn validate_expected_head(r: &Run<'_>) -> Result<()> {
 
 /// The saved outcome of this exact pull-request request once its own receipt
 /// records a confirmed merge. The merge itself moves the target, so a rerun
-/// would otherwise stop at the ancestor guard.
+/// would otherwise stop at the ancestor guard. Only an idle request read from
+/// the private store qualifies; a run that asks for handoff or shared sync takes
+/// the ordinary path.
+#[allow(clippy::too_many_arguments)]
 fn recorded_merge(
-    path: &Path,
+    o: &Options,
+    directory: &Path,
     head: &str,
     stamp: &str,
     gate: &str,
     repo_digest: &str,
     remote: &str,
     target: &str,
+    head_branch: &str,
 ) -> Option<Output> {
-    let row = V::parse(&storage::read_external(path, true).ok()?).ok()?;
+    if o.has("handoff-receipt-to") || o.has("sync-shared") {
+        return None;
+    }
+    let idle = |name: &str| {
+        storage::file_lock(&directory.join(name))
+            .ok()?
+            .try_acquire()
+            .ok()
+    };
+    // Held until the outcome is read: a publisher or observer of this request
+    // may still change the receipt it shares with an earlier attempt.
+    let _active = idle("active")?;
+    let _observer = idle(&pr_observation::owner_name(stamp))?;
+    let root = oms_safe_fs::Root::open_private_workspace(directory, |_| false).ok()?;
+    let name = format!("{stamp}.json");
+    let row = V::parse(&crate::reconcile::read_private(&root, &name)?).ok()?;
     let state = row.get("state").text()?;
     (matches!(state, "passed" | "failed")
         && crate::reconcile::matches_checkout(&row, head, stamp, repo_digest)
@@ -446,13 +466,14 @@ fn recorded_merge(
         && row.get("mode").text() == Some("pr")
         && row.get("remote").text() == Some(remote)
         && row.get("target").text() == Some(target)
+        && row.get("head_branch").text() == Some(head_branch)
         && row.get("merge").get("state").text() == Some("MERGED"))
     .then(|| Output {
         code: i32::from(state != "passed"),
         stdout: format!(
             "land: already recorded: {}\nreceipt: {}\n",
             string(&row, "message"),
-            path.display()
+            directory.join(&name).display()
         )
         .into_bytes(),
         stderr: vec![],
@@ -2271,15 +2292,19 @@ fn execute_pass(
     if previous_update.is_none()
         && mode == Mode::Pr
         && let Some(output) = recorded_merge(
-            &directory.join(format!("{stamp}.json")),
+            o,
+            directory,
             &snapshot.head,
             &stamp,
             &gate,
             &digest(repo.as_os_str().as_encoded_bytes()),
             remote,
             target,
+            &head_branch,
         )
     {
+        // The relay card reports the saved outcome, not a missing receipt.
+        *c.relay_receipt.borrow_mut() = Some(directory.join(format!("{stamp}.json")));
         return Ok(Pass::Done(output));
     }
     let mut moved_before_gate = None;

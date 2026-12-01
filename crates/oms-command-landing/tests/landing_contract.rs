@@ -9040,6 +9040,61 @@ fn expected_head_rerun_after_squash_returns_the_recorded_merge() {
     );
     assert_eq!(fs::read_to_string(&f.log).unwrap_or_default(), calls);
     assert_eq!(f.receipt(&f.head).json(false).unwrap(), before);
+    let directory = fs::read_dir(f.iso.home.path().join(".local/state/oh-my-setting/land"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let refused = |result: (i32, String, String)| {
+        assert_ne!(result.0, 0, "{result:?}");
+        assert!(
+            result.2.contains("remote target is not an ancestor"),
+            "{result:?}"
+        );
+    };
+    // An explicit shared sync is not replayed silently.
+    refused(f.land(&[&args[..], &["--sync-shared", f.repo.to_str().unwrap()]].concat()));
+    // A held landing lock means the request may still be changing.
+    {
+        let lock = oms_lock::Lock::for_file(
+            &directory.join("active"),
+            // The child's isolated environment decides the lock path.
+            oms_lock::Settings {
+                mode: oms_lock::Mode::LegacyAuto,
+                timeout: std::time::Duration::from_secs(2),
+                poll_max: std::time::Duration::from_secs(1),
+                lock_dir: None,
+                home: f.iso.home.path().to_path_buf(),
+                temp_dir: f.iso.tmp.clone(),
+                cwd: f.repo.clone(),
+                search_path: f.iso.bin.clone().into_os_string(),
+                force_mkdir: false,
+            },
+        )
+        .unwrap();
+        let _held = lock.try_acquire().unwrap();
+        let busy = f.land(&args);
+        assert!(!busy.1.contains("already recorded"), "{busy:?}");
+        assert_ne!(busy.0, 0, "{busy:?}");
+    }
+    // A receipt others can write is not trusted as proof.
+    let path = fs::read_dir(&directory)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.extension().is_some_and(|e| e == "json")
+                && p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(&f.head)
+        })
+        .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    refused(f.land(&args));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(f.land(&args).0, 0);
     // A different gate is a different request and still meets the guard.
     let other = f.iso.run_with_services(
         "land",
