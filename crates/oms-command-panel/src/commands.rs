@@ -504,24 +504,6 @@ fn codex_registry_stamp() -> String {
         )
 }
 
-pub(crate) fn snapshot(
-    repo: &Path,
-    options: &Options,
-    services: &dyn Services,
-    stop: &AtomicBool,
-) -> Result<state::Snapshot> {
-    clear_codex_quota_receipt();
-    snapshot_for(
-        &Session::new(),
-        repo,
-        room(options).as_deref(),
-        options.get("owner-attempt"),
-        services,
-        stop,
-        false,
-    )
-    .map(|(snapshot, _, _)| snapshot)
-}
 pub(crate) fn snapshot_with(
     session: &Session,
     repo: &Path,
@@ -1224,7 +1206,8 @@ pub(crate) fn run_mode(
             stop,
         ));
     }
-    let state = snapshot(&repo, options, services, stop)?;
+    let session = Session::new();
+    let state = snapshot_with(&session, &repo, options, services, stop)?;
     if options.has("health") {
         let mut health =
             oms_panel_core::health::project(&state.report, oms_panel_core::timestamp() as f64);
@@ -1236,7 +1219,8 @@ pub(crate) fn run_mode(
         };
     }
     if options.has("metrics") {
-        let attempts: Vec<_> = rows(&state.report["attempts"]["recent"]).to_vec();
+        // The display's recent window is not the lifecycle acquisition boundary.
+        let attempts = session.attempt_cache().attempts(&repo, services, stop)?;
         let artifacts = query(
             services,
             NativeCommand::Telemetry,
@@ -1249,7 +1233,7 @@ pub(crate) fn run_mode(
             .map(|v| v.values().cloned().collect())
             .unwrap_or_else(|| rows(&state.report["plan"]["tasks"]).to_vec());
         let metrics = oms_panel_core::metrics::aggregate(&oms_panel_core::metrics::MetricInputs {
-            attempts: &attempts,
+            attempts: rows(&attempts),
             artifacts: artifact_rows(&artifacts)?,
             tasks: &tasks,
             since: options.get("since"),
