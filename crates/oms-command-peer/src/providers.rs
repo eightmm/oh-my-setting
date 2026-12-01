@@ -400,9 +400,9 @@ pub struct SeatHealth {
     pub last_error_ts: u64,
 }
 
-/// Directory entries one walk of a provider's session tree may visit. Codex
-/// keeps every day's directory and compresses old rollouts beside the live
-/// ones, so years of daily use stay under this; past it a walk is incomplete.
+/// Directory entries one session walk may visit across every root it scans.
+/// Codex keeps every day's directory and compresses old rollouts beside the
+/// live ones, so years of daily use stay under this; past it a walk is incomplete.
 pub(crate) const SESSION_TREE_ENTRIES: usize = 65536;
 
 const ERROR_DECAY_SECS: u64 = 1800;
