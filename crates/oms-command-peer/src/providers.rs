@@ -571,7 +571,7 @@ fn keys_are(value: &V, allowed: &[&str]) -> bool {
 }
 fn quota(home: &Path) -> Option<f64> {
     let mut pending = vec![(home.join("sessions"), 0)];
-    let mut newest = None;
+    let mut files = vec![];
     let mut seen = 0;
     while let Some((dir, depth)) = pending.pop() {
         if depth > 3 {
@@ -588,15 +588,45 @@ fn quota(home: &Path) -> Option<f64> {
             if kind.is_dir() {
                 pending.push((entry.path(), depth + 1));
             } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(".jsonl") {
-                let modified = entry.metadata().ok()?.modified().ok()?;
-                if newest.as_ref().is_none_or(|(stamp, _)| modified > *stamp) {
-                    newest = Some((modified, entry.path()));
-                }
+                files.push((entry.metadata().ok()?.modified().ok()?, entry.path()));
             }
         }
     }
-    let (_, path) = newest?;
-    let bytes = storage::file(&path).ok()?;
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    // A later non-quota append can make an older reading's file the newest, so
+    // the latest observation among the most recently written rollouts decides.
+    let (observed, limits) = files
+        .iter()
+        .take(4)
+        .filter_map(|(_, path)| latest_limits(path))
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let now = crate::seconds() as f64;
+    if !(0.0..=604800.0).contains(&(now - observed)) {
+        return None;
+    }
+    let window = |minutes| {
+        ["primary", "secondary"]
+            .into_iter()
+            .map(|key| limits.get(key))
+            .find(|w| number(w.get("window_minutes")) == Some(minutes))
+    };
+    // A full 5-hour window counts only from this row, observed within one
+    // window and resetting inside it; it holds whatever the weekly reading says.
+    if window(300.0).is_some_and(|w| {
+        now - observed <= 18000.0
+            && number(w.get("used_percent")).is_some_and(|u| u >= 100.0)
+            && number(w.get("resets_at")).is_some_and(|r| r > now && r <= observed + 18000.0)
+    }) {
+        return Some(100.0);
+    }
+    let weekly = window(10080.0)?;
+    let used = number(weekly.get("used_percent"))?;
+    let reset = number(weekly.get("resets_at"))?;
+    ((0.0..=100.0).contains(&used) && reset > now).then_some(used)
+}
+/// The last rate-limit row of one rollout with its observation time.
+fn latest_limits(path: &Path) -> Option<(f64, V)> {
+    let bytes = storage::file(path).ok()?;
     for line in bytes.split(|b| *b == b'\n').rev() {
         let Ok(row) = V::parse(line) else { continue };
         let limits = if row.has("rate_limits") {
@@ -607,38 +637,8 @@ fn quota(home: &Path) -> Option<f64> {
         if matches!(limits, V::Null) {
             continue;
         }
-        let observed = chrono::DateTime::parse_from_rfc3339(text(&row, "timestamp"))
-            .ok()?
-            .timestamp() as f64;
-        let now = crate::seconds() as f64;
-        if !(0.0..=604800.0).contains(&(now - observed)) {
-            return None;
-        }
-        let mut weekly = None;
-        let mut full = false;
-        for key in ["primary", "secondary"] {
-            let window = limits.get(key);
-            let used = number(window.get("used_percent"));
-            let reset = number(window.get("resets_at"));
-            match number(window.get("window_minutes")) {
-                Some(10080.0) if weekly.is_none() => {
-                    let (used, reset) = (used?, reset?);
-                    if !(0.0..=100.0).contains(&used) || reset <= now {
-                        return None;
-                    }
-                    weekly = Some(used);
-                }
-                // A full 5-hour window counts only from this same row, observed
-                // within one window and resetting inside it.
-                Some(300.0) => {
-                    full |= now - observed <= 18000.0
-                        && used.is_some_and(|u| u >= 100.0)
-                        && reset.is_some_and(|r| r > now && r <= observed + 18000.0);
-                }
-                _ => {}
-            }
-        }
-        return if full { Some(100.0) } else { weekly };
+        let observed = chrono::DateTime::parse_from_rfc3339(text(&row, "timestamp")).ok()?;
+        return Some((observed.timestamp() as f64, limits.clone()));
     }
     None
 }
@@ -5418,9 +5418,38 @@ mod bridge_route_tests {
 mod quota_tests {
     use super::quota;
 
-    /// One rollout row: a weekly window at 10% and a 5-hour window as given.
-    fn read(age: i64, short: &str) -> Option<f64> {
-        let now = crate::seconds() as i64;
+    fn now() -> i64 {
+        crate::seconds() as i64
+    }
+    fn window(minutes: u32, used: &str, reset_in: i64) -> String {
+        format!(
+            r#"{{"window_minutes":{minutes},"used_percent":{used},"resets_at":{}}}"#,
+            now() + reset_in
+        )
+    }
+    fn short(used: &str, reset_in: i64) -> String {
+        window(300, used, reset_in)
+    }
+    fn weekly() -> String {
+        window(10080, "10", 86400)
+    }
+    fn row(age: i64, primary: &str, secondary: &str) -> String {
+        let ts = chrono::DateTime::from_timestamp(now() - age, 0)
+            .unwrap()
+            .to_rfc3339();
+        let mut limits = vec![];
+        for (key, value) in [("primary", primary), ("secondary", secondary)] {
+            if !value.is_empty() {
+                limits.push(format!(r#""{key}":{value}"#));
+            }
+        }
+        format!(
+            r#"{{"timestamp":"{ts}","rate_limits":{{{}}}}}"#,
+            limits.join(",")
+        )
+    }
+    /// Rollout files as `(name, seconds since modified, contents)`.
+    fn read(files: &[(&str, u64, String)]) -> Option<f64> {
         let home = std::env::temp_dir().join(format!(
             "oms-quota-{}-{}",
             std::process::id(),
@@ -5430,39 +5459,29 @@ mod quota_tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(home.join("sessions")).unwrap();
-        let ts = chrono::DateTime::from_timestamp(now - age, 0)
-            .unwrap()
-            .to_rfc3339();
-        let weekly = format!(
-            r#"{{"window_minutes":10080,"used_percent":10,"resets_at":{}}}"#,
-            now + 86400
-        );
-        let limits = if short.is_empty() {
-            format!(r#"{{"secondary":{weekly}}}"#)
-        } else {
-            format!(r#"{{"primary":{short},"secondary":{weekly}}}"#)
-        };
-        std::fs::write(
-            home.join("sessions/rollout.jsonl"),
-            format!(r#"{{"timestamp":"{ts}","rate_limits":{limits}}}"#),
-        )
-        .unwrap();
+        for (name, ago, body) in files {
+            let path = home.join("sessions").join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(*ago))
+                .unwrap();
+        }
         let used = quota(&home);
         std::fs::remove_dir_all(&home).unwrap();
         used
     }
-    fn short(used: &str, reset_in: i64) -> String {
-        let now = crate::seconds() as i64;
-        format!(
-            r#"{{"window_minutes":300,"used_percent":{used},"resets_at":{}}}"#,
-            now + reset_in
-        )
+    fn one(age: i64, primary: &str, secondary: &str) -> Option<f64> {
+        read(&[("rollout.jsonl", 0, row(age, primary, secondary))])
     }
 
     #[test]
     fn a_fresh_full_five_hour_window_reads_as_full() {
-        assert_eq!(read(60, &short("100", 600)), Some(100.0));
-        assert_eq!(read(60, &short("100.0", 600)), Some(100.0));
+        assert_eq!(one(60, &short("100", 600), &weekly()), Some(100.0));
+        assert_eq!(one(60, &weekly(), &short("100.0", 600)), Some(100.0));
+        assert_eq!(one(60, &short("100", 600), ""), Some(100.0));
         for eligible in [
             short("99", 600),
             short("99.5", 600),
@@ -5472,30 +5491,41 @@ mod quota_tests {
             r#"{"window_minutes":300,"used_percent":100,"resets_at":null}"#.into(),
             String::new(),
         ] {
-            assert_eq!(read(60, &eligible), Some(10.0), "{eligible}");
+            assert_eq!(one(60, &eligible, &weekly()), Some(10.0), "{eligible}");
         }
         // Older than one window: the reading no longer proves the window is full.
-        assert_eq!(read(18_001, &short("100", 600)), Some(10.0));
+        assert_eq!(one(18_001, &short("100", 600), &weekly()), Some(10.0));
     }
 
     #[test]
-    fn a_full_five_hour_window_holds_without_a_weekly_window() {
-        let now = crate::seconds() as i64;
-        let home = std::env::temp_dir().join(format!("oms-quota-only-{}", std::process::id()));
-        std::fs::create_dir_all(home.join("sessions")).unwrap();
-        let ts = chrono::DateTime::from_timestamp(now - 60, 0)
-            .unwrap()
-            .to_rfc3339();
-        std::fs::write(
-            home.join("sessions/rollout.jsonl"),
-            format!(
-                r#"{{"timestamp":"{ts}","rate_limits":{{"primary":{}}}}}"#,
-                short("100", 600)
-            ),
-        )
-        .unwrap();
-        let used = quota(&home);
-        std::fs::remove_dir_all(&home).unwrap();
-        assert_eq!(used, Some(100.0));
+    fn a_full_five_hour_window_holds_past_an_unusable_weekly_reading() {
+        for broken in [window(10080, "10", -1), window(10080, "null", 86400)] {
+            assert_eq!(one(60, &short("100", 600), &broken), Some(100.0));
+            assert_eq!(one(60, &broken, &short("100", 600)), Some(100.0));
+            assert_eq!(one(60, &short("99", 600), &broken), None);
+        }
+    }
+
+    #[test]
+    fn the_newest_observation_wins_over_the_newest_file() {
+        // The full reading's file was touched last by a non-quota row.
+        let older_full = format!(
+            "{}\n{{\"type\":\"note\"}}\n",
+            row(900, &short("100", 600), &weekly())
+        );
+        let newer_open = row(60, &short("40", 600), &weekly());
+        assert_eq!(
+            read(&[
+                ("a.jsonl", 0, older_full.clone()),
+                ("b.jsonl", 30, newer_open)
+            ]),
+            Some(10.0)
+        );
+        let older_open = row(900, &short("40", 600), &weekly());
+        let newer_full = row(60, &short("100", 600), &weekly());
+        assert_eq!(
+            read(&[("a.jsonl", 0, older_open), ("b.jsonl", 30, newer_full)]),
+            Some(100.0)
+        );
     }
 }
