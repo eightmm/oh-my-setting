@@ -570,32 +570,30 @@ fn keys_are(value: &V, allowed: &[&str]) -> bool {
     matches!(value,V::Obj(fields) if fields.keys().all(|k|allowed.iter().any(|s|k==s.as_bytes())))
 }
 fn quota(home: &Path) -> Option<f64> {
-    // Rollouts live under sessions/YYYY/MM/DD: directories are walked newest
-    // name first, so the entry bound ends the walk among the oldest days
-    // instead of hiding a long-lived home's current reading.
     let mut pending = vec![(home.join("sessions"), 0)];
     let mut files = vec![];
     let mut seen = 0;
-    'walk: while let Some((dir, depth)) = pending.pop() {
+    while let Some((dir, depth)) = pending.pop() {
         if depth > 3 {
             continue;
         }
-        let mut dirs = vec![];
-        for entry in std::fs::read_dir(dir).ok()? {
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries {
             let entry = entry.ok()?;
             seen += 1;
-            if seen > 8192 {
-                break 'walk;
+            // A resumed rollout keeps its start day's directory, so only a
+            // whole walk finds the newest reading; past this bound (years of
+            // daily use) the reading is unknown, never a partial sample.
+            if seen > 65536 {
+                return None;
             }
             let kind = entry.file_type().ok()?;
             if kind.is_dir() {
-                dirs.push(entry.path());
+                pending.push((entry.path(), depth + 1));
             } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(".jsonl") {
                 files.push((entry.metadata().ok()?.modified().ok()?, entry.path()));
             }
         }
-        dirs.sort();
-        pending.extend(dirs.into_iter().map(|dir| (dir, depth + 1)));
     }
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
     // A later non-quota append can make an older reading's file the newest, so
@@ -5503,7 +5501,7 @@ mod quota_tests {
     }
 
     #[test]
-    fn a_long_lived_session_tree_still_reads_the_newest_day() {
+    fn a_long_lived_session_tree_still_reads_its_newest_rollout() {
         let mut files: Vec<(String, u64, String)> = (0..8200)
             .map(|i| {
                 (
