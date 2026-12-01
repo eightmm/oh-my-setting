@@ -346,6 +346,37 @@ fn read_hook_transcript(hint: CodexHookTranscript<'_>, repo: &Path) -> Option<Ve
     })
 }
 
+/// A Claude Code `user` row that provably did not come from a person: only the
+/// machine shapes Claude Code writes pass (a human origin of any `promptSource`,
+/// unknown origin kinds and mixed arrays all stay people).
+pub fn claude_machine_entry(entry: &serde_json::Value) -> bool {
+    let system = entry["promptSource"] == "system";
+    let meta = entry["isMeta"] == true;
+    let content = &entry["message"]["content"];
+    match entry.get("origin") {
+        None => {
+            (meta && (system || entry.get("promptSource").is_none()))
+                || entry["isCompactSummary"] == true
+                || (entry.get("promptSource").is_none()
+                    && content.as_array().is_some_and(|blocks| {
+                        !blocks.is_empty()
+                            && blocks.iter().all(|block| block["type"] == "tool_result")
+                    }))
+        }
+        Some(origin) => match origin["kind"].as_str() {
+            Some("task-notification") => {
+                system
+                    && !meta
+                    && content
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("<task-notification>\n"))
+            }
+            Some("peer" | "auto-continuation") => system && meta,
+            _ => false,
+        },
+    }
+}
+
 fn messages(source: &Source, raw: &[u8]) -> Vec<Message> {
     parse_messages(&source.provider, &source.ident, &source.repo, raw)
 }
@@ -406,6 +437,18 @@ fn parse_messages(provider: &str, ident: &str, repo: &Path, raw: &[u8]) -> Vec<M
         if provider == "claude" && row.get("sessionId").text().is_some_and(|id| id != ident) {
             continue;
         }
+        if provider == "claude"
+            && role == "user"
+            && serde_json::from_slice(bytes).is_ok_and(|row| claude_machine_entry(&row))
+        {
+            continue;
+        }
+        // Codex labels where each item came from; AGENTS.md and harness context
+        // ride in user messages but are no turn a person typed.
+        let sources = message
+            .get("internal_chat_message_metadata_passthrough")
+            .get("content_item_metadata")
+            .array();
         let content = message.get("content");
         if let Some(text) = content.text() {
             result.push(Message {
@@ -418,6 +461,12 @@ fn parse_messages(provider: &str, ident: &str, repo: &Path, raw: &[u8]) -> Vec<M
             });
         } else {
             for (part, item) in content.array().iter().enumerate() {
+                if sources
+                    .get(part)
+                    .is_some_and(|s| !matches!(text(s.get("provenance"), "type"), "" | "user"))
+                {
+                    continue;
+                }
                 if ["text", "input_text", "output_text"].contains(&text(item, "type"))
                     && item.get("text").text().is_some()
                 {
@@ -1210,7 +1259,7 @@ pub(crate) fn handoff(
                 "# Session handoff\n\n- agent: {provider}\n- session: {ident}\n- captured: {}\n\n{}\n\n## Goal\n{}\n\n## Recent user turns\n",
                 now(),
                 args.get("note"),
-                users.first().map_or("", |m| m.text.as_str())
+                safety::truncate(users.first().map_or("", |m| m.text.as_str()), 2000)
             );
             for message in users.iter().rev().take(turns).rev() {
                 body.push_str(&format!("\n{}\n", safety::truncate(&message.text, 2000)));
@@ -1395,6 +1444,76 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn handoff_turns_keep_only_what_a_person_typed() {
+        let base = std::env::temp_dir().join(format!("oms-human-turns-{}", std::process::id()));
+        let _cleanup = Cleanup(base.clone());
+        std::fs::create_dir_all(&base).unwrap();
+        let repo = base.canonicalize().unwrap();
+        let sid = "claude-human-turns";
+        let user = |extra: serde_json::Value, content: serde_json::Value| {
+            let mut row = serde_json::json!({
+                "type": "user", "cwd": repo, "sessionId": sid,
+                "message": { "role": "user", "content": content }
+            });
+            row.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            row.to_string()
+        };
+        let human = serde_json::json!({ "origin": { "kind": "human" }, "promptSource": "sdk" });
+        let claude = [
+            user(human.clone(), "fix the parser".into()),
+            user(
+                serde_json::json!({ "origin": { "kind": "task-notification" }, "promptSource": "system" }),
+                "<task-notification>\n<status>completed</status>".into(),
+            ),
+            user(serde_json::json!({ "isMeta": true }), "skill body".into()),
+            user(serde_json::json!({ "isCompactSummary": true }), "summary of earlier".into()),
+            user(human, serde_json::json!([{ "type": "text", "text": "now land it" }])),
+        ]
+        .join("\n");
+        let users = |provider, ident, raw: &str| {
+            parse_messages(provider, ident, &repo, raw.as_bytes())
+                .into_iter()
+                .filter(|m| m.role == "user")
+                .map(|m| m.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            users("claude", sid, &claude),
+            ["fix the parser", "now land it"]
+        );
+
+        let item = |text: &str| serde_json::json!({ "type": "input_text", "text": text });
+        let source = |kind: &str| serde_json::json!({ "provenance": { "type": kind } });
+        let codex = [
+            serde_json::json!({ "type": "response_item", "payload": {
+                "type": "message", "role": "user",
+                "content": [item("# AGENTS.md instructions"), item("<environment_context>")],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_metadata": [source("agents_md"), source("harness")]
+                }
+            }}),
+            serde_json::json!({ "type": "response_item", "payload": {
+                "type": "message", "role": "user",
+                "content": [item("review the diff")],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_metadata": [source("user")]
+                }
+            }}),
+            serde_json::json!({ "type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [item("older build turn")]
+            }}),
+        ]
+        .map(|row| row.to_string())
+        .join("\n");
+        assert_eq!(
+            users("codex", "s", &codex),
+            ["review the diff", "older build turn"]
+        );
     }
 
     #[test]
