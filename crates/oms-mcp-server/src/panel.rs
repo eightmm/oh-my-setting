@@ -1391,6 +1391,9 @@ fn configured_projects_with_map_path() -> PanelResult<(BTreeMap<String, PathBuf>
     if raw.len() > 16384 {
         return Err(invalid.into());
     }
+    // Reject duplicate decoded aliases before BTreeMap deserialization can
+    // replace their earlier target, matching the desktop registry writer.
+    oms_context::parse_json_bounded(raw.as_bytes(), 16384).map_err(|_| invalid)?;
     let map: BTreeMap<String, PathBuf> = serde_json::from_str(&raw).map_err(|_| invalid)?;
     if map.is_empty() || map.len() > 128 || map.iter().any(|(id, p)| !alias(id) || !p.is_absolute())
     {

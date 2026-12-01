@@ -2093,6 +2093,33 @@ fn packaged_remote_catalog(source: &Path, repo: &Path, home: &Path) {
         registry_summary(&projects(&mut catalog)),
         json!({"projects":["operator"],"binding":"catalog","readOnly":true,"leadChat":true})
     );
+
+    // Duplicate decoded aliases cannot silently replace a project, through
+    // either inline configuration or a file (including the explicit file path).
+    let before = std::fs::read(source.join("last-call.json")).ok();
+    for second_alias in ["operator", r"\u006fperator"] {
+        let raw = format!(
+            "{{\"operator\":{},\"{second_alias}\":{}}}",
+            json!(repo),
+            json!(source)
+        );
+        std::fs::write(&map, &raw).unwrap();
+        std::fs::set_permissions(&map, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut inline = open(generic, &[("OMS_PANEL_PROJECTS", &raw)]);
+        for client in [&mut desktop, &mut readonly, &mut inline] {
+            for args in [json!({}), json!({"cards":true})] {
+                bad(
+                    &client.tool("oms_list_projects", args),
+                    "Invalid OMS project map",
+                );
+            }
+            bad(
+                &client.tool("oms_panel_snapshot", json!({"project":"operator"})),
+                "Invalid OMS project map",
+            );
+        }
+        assert_eq!(std::fs::read(source.join("last-call.json")).ok(), before);
+    }
 }
 
 fn mcp_app_binding_boundaries() {
