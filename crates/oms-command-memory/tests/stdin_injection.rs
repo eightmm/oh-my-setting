@@ -142,12 +142,32 @@ fn review_controls_context_without_hiding_source_notes() {
     };
     run(&["init"]);
     let shared = repo.join(".oms/memory/shared.md");
-    // Existing metadata-free records remain distinct before native appends.
+    // Existing metadata-free records remain distinct before native appends,
+    // even when a hand edit dropped the final newline of either source.
     let mut legacy = std::fs::read(&shared).unwrap();
-    legacy.extend_from_slice(b"\n## 2025-01-01T00:00:00Z agent\n\nlegacyframe first note\n\n## 2025-01-02T00:00:00Z agent\n\nlegacyframe second note\n");
+    legacy.extend_from_slice(b"\n## 2025-01-01T00:00:00Z agent\n\nlegacyframe first note\n\n## 2025-01-02T00:00:00Z agent\n\nlegacyframe second note");
     std::fs::write(&shared, legacy).unwrap();
     run(&["append", "--text", "curationtopic manual note"]);
     run(&["pin", "--text", "curationtopic explicit pin"]);
+    let pins = repo.join(".oms/memory/pins.md");
+    let mut unterminated = std::fs::read(&pins).unwrap();
+    while unterminated.pop_if(|b| *b == b'\n').is_some() {}
+    std::fs::write(&pins, unterminated).unwrap();
+    run(&["pin", "--text", "newlinetopic second pin"]);
+    for (query, kind) in [
+        ("manual", "note"),
+        ("explicit", "pin"),
+        ("newlinetopic", "pin"),
+    ] {
+        let found: serde_json::Value =
+            serde_json::from_str(run(&["search", query, "--json"]).trim()).unwrap();
+        assert!(
+            found["kind"] == kind
+                && !found["event_id"].as_str().unwrap().starts_with("legacy:")
+                && !found["body"].as_str().unwrap().contains("oms-memory"),
+            "{query}: {found}"
+        );
+    }
     let legacy = run(&["search", "legacyframe", "--json"]);
     let legacy: Vec<serde_json::Value> = legacy
         .lines()
@@ -397,6 +417,12 @@ fn review_controls_context_without_hiding_source_notes() {
     };
     assert_context(&[]);
     run(&["review", "--accept", &ids[0]]);
+    // A ledger whose last row ends in a bare CR still keeps both decisions.
+    let ledger = repo.join(".oms/memory/reviews.jsonl");
+    let mut row = std::fs::read(&ledger).unwrap();
+    assert_eq!(row.pop(), Some(b'\n'));
+    row.push(b'\r');
+    std::fs::write(&ledger, row).unwrap();
     run(&["review", "--accept", &ids[3]]);
     run(&["review", "--accept", "pend-interrupted"]);
     assert_eq!(std::fs::read(&shared).unwrap(), original);
