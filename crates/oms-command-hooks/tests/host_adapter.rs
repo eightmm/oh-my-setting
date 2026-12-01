@@ -822,8 +822,10 @@ fn codex_precompact_captures_exact_transcript_beyond_discovery_limit() {
         .unwrap()
         .write_all(extra.as_bytes())
         .unwrap();
-    for i in 0..8192 {
-        fs::write(sessions.join(format!("sibling-{i}.txt")), b"").unwrap();
+    // Each transcript-shaped sibling costs a header read; past that bound a
+    // walk without the exact callback stays incomplete.
+    for i in 0..4096 {
+        fs::write(sessions.join(format!("sibling-{i}.jsonl")), b"").unwrap();
     }
     let standalone = oms_command_peer::run_with_source(
         "session-handoff",

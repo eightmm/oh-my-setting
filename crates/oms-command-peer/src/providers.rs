@@ -400,6 +400,11 @@ pub struct SeatHealth {
     pub last_error_ts: u64,
 }
 
+/// Directory entries one walk of a provider's session tree may visit. Codex
+/// keeps every day's directory and compresses old rollouts beside the live
+/// ones, so years of daily use stay under this; past it a walk is incomplete.
+pub(crate) const SESSION_TREE_ENTRIES: usize = 65536;
+
 const ERROR_DECAY_SECS: u64 = 1800;
 fn penalty(h: Option<&SeatHealth>, now: u64) -> u64 {
     h.map_or(0, |h| {
@@ -582,9 +587,9 @@ fn quota(home: &Path) -> Option<f64> {
             let entry = entry.ok()?;
             seen += 1;
             // A resumed rollout keeps its start day's directory, so only a
-            // whole walk finds the newest reading; past this bound (years of
-            // daily use) the reading is unknown, never a partial sample.
-            if seen > 65536 {
+            // whole walk finds the newest reading; past the bound the reading
+            // is unknown, never a partial sample.
+            if seen > SESSION_TREE_ENTRIES {
                 return None;
             }
             let kind = entry.file_type().ok()?;
