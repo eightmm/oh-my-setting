@@ -95,105 +95,59 @@ pub fn retry_pending_install(
     }
     let root = oms_safe_fs::Root::open_private_workspace(&directory, |_| false)
         .map_err(|_| Error::new(1, "receipt store unavailable or untrusted"))?;
-    let _active = storage::lock(&directory.join("active"), interrupted)?;
-    let mut rows = Vec::new();
-    for entry in std::fs::read_dir(&directory)? {
-        let Ok(entry) = entry else { continue };
-        if entry.path().extension() != Some(OsStr::new("json")) {
-            continue;
+    let _active = storage::lock(&directory.join("active"), interrupted).map_err(|e| {
+        if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+            Error::new(130, "installation interrupted")
+        } else {
+            e
         }
-        // An unreadable receipt might be the newest one: skip this sweep
-        // rather than retry an older, possibly superseded installation.
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            return Ok(());
-        };
-        let Some(raw) = crate::reconcile::read_private(&root, &name) else {
-            return Ok(());
-        };
-        let Ok(row) = V::parse(&raw) else {
-            return Ok(());
-        };
-        rows.push((string(&row, "started_at"), entry.path(), raw, row));
-    }
-    rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    let Some((started, path, raw, mut row)) = rows.pop() else {
+    })?;
+    let path = directory.join("pending-install.json");
+    let Some(raw) = crate::reconcile::read_private(&root, "pending-install.json") else {
         return Ok(());
     };
-    if started.is_empty() || rows.last().is_some_and(|prior| prior.0 == started) {
+    let Ok(mut record) = V::parse(&raw) else {
         return Ok(());
-    }
-    let update = row.get("update");
-    if row.get("mode").text() != Some("pr")
-        || row.get("state").text() != Some("passed")
-        || row.get("merge").get("state").text() != Some("MERGED")
-        || !row
-            .get("merge")
-            .get("commit")
-            .text()
-            .is_some_and(|s| crate::hex(s, 40))
-        || update.get("rc").text() != Some("skipped")
-        || !matches!(
-            update.get("reason").text(),
-            Some("merge-commit-pending-ci" | "full-ci-required")
-        )
-    {
-        return Ok(());
-    }
-    let attempts = match update.get("attempts") {
+    };
+    let sha = string(&record, "sha");
+    let remote = string(&record, "remote");
+    let target = string(&record, "target");
+    let attempts = match record.get("attempts") {
         V::Num(n) => n.parse::<usize>().unwrap_or(3),
-        V::Null => 0,
         _ => 3,
     };
-    if attempts >= 3 {
-        return Ok(());
-    }
-    let sha = string(row.get("merge"), "commit");
-    let remote = string(&row, "remote");
-    let target = string(&row, "target");
-    if remote.is_empty()
+    if record.get("schema") != &1usize.into()
+        || !crate::hex(&sha, 40)
+        || remote.is_empty()
         || remote.starts_with('-')
         || !remote
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        || git
-            .run(&["check-ref-format", &format!("refs/heads/{target}")])
-            .is_err()
+        || attempts >= 3
     {
+        return Ok(());
+    }
+    if let Err(e) = git.run(&["check-ref-format", &format!("refs/heads/{target}")]) {
+        if e.code == 130 {
+            return Err(e);
+        }
         return Ok(());
     }
     git.transport_safe()?;
     let destination = git.text(&["remote", "get-url", "--push", "--all", &remote])?;
-    if destination.lines().count() != 1 || !crate::reconcile::canonical_github(&destination) {
-        return Ok(());
-    }
-    let head = string(&row, "sha");
-    let stamp = string(&row, "request");
-    let gate = string(row.get("gate"), "command");
-    let branch = string(&row, "head_branch");
-    if !crate::hex(&head, 40)
-        || !crate::reconcile::matches_request(&head, &stamp)
-        || path.file_name().and_then(OsStr::to_str) != Some(format!("{stamp}.json").as_str())
-        || !crate::reconcile::matches_checkout(
-            &row,
-            &head,
-            &stamp,
-            &digest(repo.as_os_str().as_encoded_bytes()),
-        )
-        || request_stamp(
-            &head,
-            &[
-                destination.trim(),
-                &remote,
-                &target,
-                &gate,
-                "pr",
-                &branch,
-                "",
-            ],
-        )? != stamp
-        || crate::review::remote_tip(&git, &destination, &target)?.as_deref() != Some(&sha)
+    if destination.lines().count() != 1
+        || !crate::reconcile::canonical_github(&destination)
+        || destination != string(&record, "destination")
     {
         return Ok(());
+    }
+    match crate::review::remote_tip(&git, &destination, &target)? {
+        Some(tip) if tip != sha => {
+            std::fs::remove_file(&path)?;
+            return Ok(());
+        }
+        None => return Ok(()),
+        _ => {}
     }
     let c = Context {
         cwd: repo,
@@ -217,28 +171,36 @@ pub fn retry_pending_install(
     if !full || crate::review::remote_tip(&git, &destination, &target)?.as_deref() != Some(&sha) {
         return Ok(());
     }
-    let result = match services.after_land(repo, &row, interrupted) {
-        Ok(result) => result,
+    let row = obj([
+        ("sha", sha.clone().into()),
+        ("merge", obj([("commit", sha.into())])),
+    ]);
+    let rc = match services.after_land(repo, &row, interrupted) {
+        Ok(result) => match result.get("rc") {
+            V::Num(n) => n.parse::<i32>().unwrap_or(1),
+            _ => 1,
+        },
         Err(e) if e.code == 130 => return Err(e),
-        Err(e) => obj([
-            ("rc", (e.code as usize).into()),
-            ("stderr", e.message.into()),
-        ]),
+        Err(e) => {
+            if e.code == 0 {
+                1
+            } else {
+                e.code
+            }
+        }
     };
-    if result.get("rc") == &130usize.into() {
+    if rc == 130 {
         return Err(Error::new(130, "installation interrupted"));
     }
-    if result.get("rc") == &0usize.into() {
-        row.set("update", result);
-    } else {
-        let mut update = row.get("update").clone();
-        if result.get("rc") != &76usize.into() {
-            update.set("attempts", attempts + 1);
-        }
-        update.set("last_attempt", result);
-        row.set("update", update);
+    if rc == 0 {
+        std::fs::remove_file(&path)?;
+        return Ok(());
     }
-    storage::write_external(&path, Some(&raw), &row.json(false)?, interrupted)
+    if rc != 76 {
+        record.set("attempts", attempts + 1);
+    }
+    record.set("last_rc", V::Num(rc.to_string()));
+    storage::write_external(&path, Some(&raw), &record.json(false)?, interrupted)
 }
 pub(crate) fn request_stamp(head: &str, parts: &[&str]) -> Result<String> {
     let request = V::Arr(parts.iter().map(|s| V::from(*s)).collect());
@@ -279,7 +241,9 @@ fn status(c: &Context<'_>, o: &Options, git: &Git<'_>, directory: &Path) -> Resu
     let mut receipts = vec![];
     if directory.exists() {
         for entry in std::fs::read_dir(directory)?.flatten() {
-            if entry.path().extension() != Some(OsStr::new("json")) {
+            if entry.file_name() == OsStr::new("pending-install.json")
+                || entry.path().extension() != Some(OsStr::new("json"))
+            {
                 continue;
             }
             if let Ok(raw) = storage::read_external(&entry.path(), false)
@@ -1784,6 +1748,32 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
                 ("reason", "full-ci-required".into()),
             ]),
         );
+    }
+    // The merge already happened: an unsupported commit form only forgoes the
+    // automatic retry, it must not fail the land.
+    if crate::hex(&merge_commit, 40)
+        && matches!(
+            row.get("update").get("reason").text(),
+            Some("merge-commit-pending-ci" | "full-ci-required")
+        )
+    {
+        let path = r.directory.join("pending-install.json");
+        let record = obj([
+            ("schema", 1usize.into()),
+            ("sha", merge_commit.into()),
+            ("remote", r.remote.into()),
+            ("target", target.into()),
+            ("destination", r.destination.into()),
+            ("reason", row.get("update").get("reason").clone()),
+            ("attempts", 0usize.into()),
+        ]);
+        let old = storage::read_external(&path, true)?;
+        storage::write_external(
+            &path,
+            if path.exists() { Some(&old) } else { None },
+            &record.json(false)?,
+            c.interrupted,
+        )?;
     }
     save(r.receipt, row, c.interrupted)?;
     let message = match delete_branch.notice() {

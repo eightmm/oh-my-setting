@@ -307,6 +307,9 @@ impl Services for RetryServices {
             .unwrap()
             .parse::<usize>()
             .unwrap();
+        if std::env::var_os("OMS_CT_RETRY_LARGE").is_some() {
+            return Err(oms_command_landing::Error::new(1, "x".repeat(100_000)));
+        }
         if rc == 76 || rc == 130 {
             return Err(oms_command_landing::Error::new(
                 rc as i32,
@@ -4742,6 +4745,9 @@ struct RetryFixture {
 
 impl RetryFixture {
     fn new(disabled: bool) -> Self {
+        Self::with_worktree(disabled, false)
+    }
+    fn with_worktree(disabled: bool, linked: bool) -> Self {
         let iso = Isolated::new();
         let (repo, bare) = iso.with_github_remote("retry");
         iso.use_canonical_github_transport(&repo, &bare, "https://github.com/owner/retry.git");
@@ -4765,9 +4771,26 @@ impl RetryFixture {
         if disabled {
             args.push("--no-update");
         }
+        let land_repo = if linked {
+            let path = iso.home.path().join("linked");
+            iso.git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "retry-linked",
+                    path.to_str().unwrap(),
+                    "HEAD",
+                ],
+            );
+            path
+        } else {
+            repo.clone()
+        };
         let result = iso.run_with_services(
             "land",
-            &repo,
+            &land_repo,
             &args,
             &[("OMS_GH_BIN", gh.to_str().unwrap())],
         );
@@ -4784,6 +4807,7 @@ impl RetryFixture {
             .unwrap();
         let row = V::parse(&fs::read(&receipt).unwrap()).unwrap();
         let sha = row.get("merge").get("commit").text().unwrap().to_owned();
+        let receipt = receipt.parent().unwrap().join("pending-install.json");
         let log = iso.home.path().join("retry.log");
         Self {
             iso,
@@ -4846,9 +4870,6 @@ impl RetryFixture {
         env.extend_from_slice(extra);
         self.iso.run_env("retry-install", &self.repo, &[], &env)
     }
-    fn write_row(&self, row: &V) {
-        fs::write(&self.receipt, row.json(false).unwrap()).unwrap();
-    }
     fn calls(&self) -> Vec<String> {
         fs::read_to_string(&self.log)
             .unwrap_or_default()
@@ -4862,7 +4883,7 @@ impl RetryFixture {
 fn retry_install_waits_for_full_ci_and_installs_once() {
     let f = RetryFixture::new(false);
     assert_eq!(
-        f.row().get("update").get("reason").text(),
+        f.row().get("reason").text(),
         Some("merge-commit-pending-ci")
     );
     let before = fs::read(&f.receipt).unwrap();
@@ -4879,7 +4900,7 @@ fn retry_install_waits_for_full_ci_and_installs_once() {
     f.full();
     f.retry("0");
     assert_eq!(f.calls(), vec![f.sha.clone()]);
-    assert_eq!(f.row().get("update").get("rc"), &0usize.into());
+    assert!(!f.receipt.exists());
     f.retry("0");
     assert_eq!(f.calls().len(), 1);
 }
@@ -4889,11 +4910,10 @@ fn retry_install_defers_and_limits_failures() {
     let f = RetryFixture::new(false);
     f.full();
     f.retry("76");
-    assert_eq!(f.row().get("update").get("rc").text(), Some("skipped"));
-    assert_eq!(f.row().get("update").get("attempts"), &V::Null);
+    assert_eq!(f.row().get("attempts"), &0usize.into());
     for attempt in 1usize..=3 {
         f.retry("1");
-        assert_eq!(f.row().get("update").get("attempts"), &attempt.into());
+        assert_eq!(f.row().get("attempts"), &attempt.into());
     }
     f.retry("1");
     assert_eq!(f.calls().len(), 4);
@@ -4902,14 +4922,10 @@ fn retry_install_defers_and_limits_failures() {
 #[test]
 fn retry_install_ignores_disabled_and_advanced_target() {
     let disabled = RetryFixture::new(true);
-    assert_eq!(
-        disabled.row().get("update").get("reason").text(),
-        Some("disabled")
-    );
+    assert!(!disabled.receipt.exists());
     disabled.full();
-    let before = fs::read(&disabled.receipt).unwrap();
     disabled.retry("0");
-    assert_eq!(fs::read(&disabled.receipt).unwrap(), before);
+    assert!(!disabled.receipt.exists());
     assert!(disabled.calls().is_empty());
 
     let f = RetryFixture::new(false);
@@ -4934,37 +4950,18 @@ fn retry_install_ignores_disabled_and_advanced_target() {
     );
     f.iso
         .git(&f.bare, &["update-ref", "refs/heads/main", &advanced]);
-    let before = fs::read(&f.receipt).unwrap();
     f.retry("0");
-    assert_eq!(fs::read(&f.receipt).unwrap(), before);
+    assert!(!f.receipt.exists());
     assert!(f.calls().is_empty());
 }
 
 #[test]
-fn retry_install_rejects_children_newer_receipts_and_failed_reruns() {
+fn retry_install_rejects_children() {
     let f = RetryFixture::new(false);
     f.full();
     let before = fs::read(&f.receipt).unwrap();
     assert_ne!(f.retry_with("0", &[("OMS_HARNESS_CHILD", "1")]).0, 0);
     assert_eq!(fs::read(&f.receipt).unwrap(), before);
-    let mut newer = f.row();
-    newer.set("started_at", "9999-01-01T00:00:00Z");
-    newer.set("mode", "direct");
-    let other = f.receipt.parent().unwrap().join("newer.json");
-    fs::write(&other, newer.json(false).unwrap()).unwrap();
-    fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
-    f.retry("0");
-    assert_eq!(fs::read(&f.receipt).unwrap(), before);
-    // A receipt the private store refuses may be the newest: no retry at all.
-    fs::set_permissions(&other, fs::Permissions::from_mode(0o666)).unwrap();
-    f.retry("0");
-    assert_eq!(fs::read(&f.receipt).unwrap(), before);
-    fs::remove_file(other).unwrap();
-    let mut failed = f.row();
-    failed.set("state", "failed");
-    f.write_row(&failed);
-    f.retry("0");
-    assert_eq!(f.row().get("update").get("attempts"), &V::Null);
     assert!(f.calls().is_empty());
 }
 
@@ -4975,6 +4972,26 @@ fn retry_install_propagates_interruption() {
     let before = fs::read(&f.receipt).unwrap();
     assert_eq!(f.retry_with("130", &[]).0, 130);
     assert_eq!(fs::read(&f.receipt).unwrap(), before);
+}
+
+#[test]
+fn retry_install_does_not_store_large_errors() {
+    let f = RetryFixture::new(false);
+    f.full();
+    assert_eq!(f.retry_with("1", &[("OMS_CT_RETRY_LARGE", "1")]).0, 0);
+    assert!(fs::metadata(&f.receipt).unwrap().len() < 1024);
+    f.retry("0");
+    assert_eq!(f.calls().len(), 2);
+    assert!(!f.receipt.exists());
+}
+
+#[test]
+fn retry_install_from_linked_worktree() {
+    let f = RetryFixture::with_worktree(false, true);
+    f.full();
+    f.retry("0");
+    assert_eq!(f.calls(), vec![f.sha.clone()]);
+    assert!(!f.receipt.exists());
 }
 
 #[test]
