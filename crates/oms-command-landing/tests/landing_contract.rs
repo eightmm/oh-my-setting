@@ -226,6 +226,7 @@ fn child_entry() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             cancelled.store(true, Ordering::Release);
+            let _ = fs::write(marker.with_extension("ack"), "");
         });
     }
     let (code, out, err) = if tool == "retry-install" {
@@ -5067,13 +5068,15 @@ fn retry_install_propagates_interruption() {
     assert_eq!(f.retry_with("1", &[("OMS_CT_RETRY_CANCEL", "1")]).0, 130);
     assert_eq!(fs::read(&f.receipt).unwrap(), before);
     // A lookup that fails once cancellation lands reports 130, not its own code.
+    // Builtins only: the fixture PATH has no `sleep`.
     let marker = f.iso.home.path().join("cancel-at");
     let gh = f.iso.home.path().join("gh-cancel");
     fs::write(
         &gh,
         format!(
-            "#!/bin/sh\n: > \"{}\"\nsleep 0.3\nexit 1\n",
-            marker.display()
+            "#!/bin/sh\n: > \"{}\"\nwhile [ ! -e \"{}\" ]; do :; done\nexit 1\n",
+            marker.display(),
+            marker.with_extension("ack").display()
         ),
     )
     .unwrap();
