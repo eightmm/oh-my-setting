@@ -57,7 +57,10 @@ pub(crate) fn alive(pid: u32) -> bool {
         Err(rustix::io::Errno::SRCH)
     )
 }
-fn stale(row: &[String], timeout: u64, paths: &Paths, flag: &AtomicBool) -> bool {
+/// A live pid is never stale. Without one, the row is stale once it started a
+/// full timeout ago or, when a crash left no start time, once this waiter has
+/// itself waited that long (the Bash lock's rule).
+fn stale(row: &[String], timeout: u64, waited: bool, paths: &Paths, flag: &AtomicBool) -> bool {
     match row[0].parse::<u32>().ok().filter(|n| *n > 0) {
         Some(pid) => {
             !alive(pid)
@@ -65,9 +68,12 @@ fn stale(row: &[String], timeout: u64, paths: &Paths, flag: &AtomicBool) -> bool
                     && crate::update::process(pid, flag, &paths.cwd)
                         .is_some_and(|(s, _)| s != row[1])
         }
-        None => row[2]
-            .parse::<u64>()
-            .is_ok_and(|s| clock().saturating_sub(s) >= timeout),
+        None => {
+            waited
+                || row[2]
+                    .parse::<u64>()
+                    .is_ok_and(|s| clock().saturating_sub(s) >= timeout)
+        }
     }
 }
 fn remove_owned(path: &Path, expected: &[String]) -> Result<()> {
@@ -151,6 +157,15 @@ pub(crate) fn acquire(paths: &Paths, flag: &AtomicBool) -> Result<Guard> {
     {
         return r::fail("invalid lifecycle lock basename");
     }
+    let timeout = oms_lock::legacy_seconds(
+        std::env::var_os("OMS_INSTALL_LIFECYCLE_LOCK_TIMEOUT")
+            .or_else(|| std::env::var_os("OMS_LOCK_TIMEOUT"))
+            .as_deref(),
+        300,
+    );
+    acquire_at(path, timeout, paths, flag)
+}
+fn acquire_at(path: PathBuf, timeout: u64, paths: &Paths, flag: &AtomicBool) -> Result<Guard> {
     private_dirs(path.parent().unwrap())?;
     let pid = std::process::id();
     let generation = crate::update::process(pid, flag, &paths.cwd)
@@ -205,12 +220,6 @@ pub(crate) fn acquire(paths: &Paths, flag: &AtomicBool) -> Result<Guard> {
         clock().to_string(),
         owner.clone(),
     ];
-    let timeout = oms_lock::legacy_seconds(
-        std::env::var_os("OMS_INSTALL_LIFECYCLE_LOCK_TIMEOUT")
-            .or_else(|| std::env::var_os("OMS_LOCK_TIMEOUT"))
-            .as_deref(),
-        300,
-    );
     let start = Instant::now();
     let claims = path.with_file_name("install-lifecycle.lock.d.recovery-claims.d");
     if claims.is_symlink() {
@@ -231,7 +240,19 @@ pub(crate) fn acquire(paths: &Paths, flag: &AtomicBool) -> Result<Guard> {
             let entry = entry?;
             let path = entry.path();
             let state = snapshot(&path)?;
-            if path != claim.path && stale(&state, timeout, paths, flag) {
+            // A claim's name begins with its creation time, which ages one whose
+            // creator died before writing `started` (as the Bash queue does).
+            let mut aged = state.clone();
+            if aged[2].parse::<u64>().is_err() {
+                let name = entry.file_name();
+                aged[2] = name
+                    .to_string_lossy()
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .into();
+            }
+            if path != claim.path && stale(&aged, timeout, false, paths, flag) {
                 remove_owned(&path, &state)?;
                 continue;
             }
@@ -262,7 +283,8 @@ pub(crate) fn acquire(paths: &Paths, flag: &AtomicBool) -> Result<Guard> {
             Err(e) => return Err(e.into()),
         }
         let previous = snapshot(&path)?;
-        if stale(&previous, timeout, paths, flag) {
+        let waited = start.elapsed() >= Duration::from_secs(timeout);
+        if stale(&previous, timeout, waited, paths, flag) {
             let before = fs::symlink_metadata(&path)?;
             if snapshot(&path)? == previous {
                 let retired =
@@ -307,5 +329,43 @@ mod tests {
         }
         assert_eq!(fs::metadata(&existing).unwrap().mode() & 0o777, 0o755);
         private_dirs(&locks).unwrap();
+    }
+
+    #[test]
+    fn incomplete_locks_and_claims_recover_after_the_timeout() {
+        let root = r::Scratch::new().unwrap();
+        let paths = Paths {
+            home: root.0.clone(),
+            source: root.0.clone(),
+            receipt: root.0.join("receipt"),
+            config: root.0.join("config"),
+            state: root.0.join("state"),
+            data: root.0.join("data"),
+            cwd: root.0.clone(),
+            groups: None,
+        };
+        let flag = AtomicBool::new(false);
+        let lock = root.0.join("locks/install-lifecycle.lock.d");
+        let claims = lock.with_file_name("install-lifecycle.lock.d.recovery-claims.d");
+        // A crash between creating the directory and writing its first field
+        // leaves no pid and no start time behind. The lock is retired once this
+        // waiter has waited the timeout; a claim ages from its name, so an old
+        // one goes at once and a fresh one is kept until it is a timeout old.
+        // (claim created just now, timeout, minimum wait); None is the lock.
+        for (fresh, timeout, kept) in [(None, 1, 1), (Some(false), 1, 0), (Some(true), 2, 1)] {
+            let left = fresh.map_or(lock.clone(), |fresh| {
+                claims.join(format!("{}.0", if fresh { clock() } else { 0 }))
+            });
+            private_dirs(&left).unwrap();
+            let started = Instant::now();
+            let guard = acquire_at(lock.clone(), timeout, &paths, &flag).unwrap();
+            let took = started.elapsed();
+            assert!(
+                took >= Duration::from_secs(kept) && (kept > 0 || took < Duration::from_secs(1))
+            );
+            assert!(left == lock || !left.exists());
+            drop(guard);
+            assert!(!lock.exists() && !claims.exists());
+        }
     }
 }
