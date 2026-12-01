@@ -3177,6 +3177,29 @@ fn doctor_integration_diagnostics(source: &Path, root: &Path, host: &NativeServi
             saved
         );
     }
+    // Codex may add its own servers inside the marker span; the registration
+    // still converges, however its header is spelled, and nothing is written.
+    write(&claude, &managed);
+    for header in [
+        "[mcp_servers.oh-my-setting]",
+        "[mcp_servers . \"oh-my-setting\"] # registered by oms",
+    ] {
+        fs::write(
+            &codex,
+            format!(
+                "# BEGIN oh-my-setting native\n{header}\ncommand = {}\nargs = [\"mcp-server\"]\n\n[mcp_servers.node_repl]\ncommand = \"node\"\n# END oh-my-setting native\n",
+                json!(executable)
+            ),
+        )
+        .unwrap();
+        let saved = (fs::read(&claude).unwrap(), fs::read(&codex).unwrap());
+        let report = inspect(json!({"mcp":true}));
+        assert_eq!(report["exit"], 0, "{report}");
+        assert_eq!(
+            (fs::read(&claude).unwrap(), fs::read(&codex).unwrap()),
+            saved
+        );
+    }
     for bad_codex in [
         format!(
             "# BEGIN oh-my-setting native\n[mcp_servers.oh-my-setting]\ncommand = {}\nargs = [\"mcp-server\"]\n# END oh-my-setting native\n[mcp_servers.oh-my-setting.env]\n# user comment inside env\nOMS_MCP_TOOL_PROFILE = \"full\"\n",
@@ -4653,6 +4676,36 @@ esac
             assert!(cleaned.contains(custom));
             assert!(!cleaned.contains("mcp_servers"));
         }
+    }
+    // Codex itself may append servers right before the end marker; removing
+    // the managed registration keeps them.
+    let foreign =
+        "[mcp_servers.node_repl]\ncommand = \"node\"\n\n[mcp_servers.node_repl.env]\nA = \"1\"\n";
+    for header in [
+        "[mcp_servers.oh-my-setting]",
+        "[mcp_servers . \"oh-my-setting\"] # registered by oms",
+    ] {
+        write(
+            &claude_config,
+            &json!({"custom":true,"mcpServers":{"oh-my-setting":{
+                "type":"stdio","command":home.join(".local/bin/oms"),"args":["mcp-server"]
+            }}}),
+        );
+        fs::write(
+            &codex_config,
+            format!(
+                "{custom}\n# BEGIN oh-my-setting native\n{header}\ncommand = {}\nargs = [\"mcp-server\"]\n\n{foreign}# END oh-my-setting native\n",
+                json!(home.join(".local/bin/oms"))
+            ),
+        )
+        .unwrap();
+        success(call("install-mcp", &["--remove"], &source, &host));
+        let kept = fs::read_to_string(&codex_config).unwrap();
+        assert!(kept.contains(custom) && kept.contains(foreign), "{kept}");
+        assert!(
+            !kept.contains("oh-my-setting") && !kept.contains("BEGIN"),
+            "{kept}"
+        );
     }
     for refused_toml in [
         format!(
