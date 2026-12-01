@@ -661,7 +661,31 @@ fn toml_block(
     let (mut base, managed_without_env) = match (a.as_slice(), b.as_slice()) {
         ([], []) => (raw.to_owned(), false),
         ([(a, _)], [(b, _)]) if a < b => {
-            let inner = crate::config::toml(&raw.as_bytes()[*a + begin.len()..*b])?;
+            // Codex appends its own servers right before the end marker. A
+            // header that is not ours ends the owned span, and TOML scoping
+            // keeps every later line with that table, so those bytes stay.
+            let start = *a + begin.len();
+            let mut owned_end = *b;
+            let mut offset = start;
+            for line in raw[start..*b].split_inclusive('\n') {
+                let header = line.trim();
+                if header.starts_with('[')
+                    && !matches!(
+                        header,
+                        "[mcp_servers.oh-my-setting]"
+                            | "[mcp_servers.\"oh-my-setting\"]"
+                            | "[mcp_servers.'oh-my-setting']"
+                            | "[mcp_servers.oh-my-setting.env]"
+                            | "[mcp_servers.\"oh-my-setting\".env]"
+                            | "[mcp_servers.'oh-my-setting'.env]"
+                    )
+                {
+                    owned_end = offset;
+                    break;
+                }
+                offset += line.len();
+            }
+            let inner = crate::config::toml(&raw.as_bytes()[start..owned_end])?;
             let owned_without_env = if inner.as_object().is_some_and(|o| o.len() == 1)
                 && inner["mcp_servers"]
                     .as_object()
@@ -675,7 +699,7 @@ fn toml_block(
             };
             let finish = b + end.len();
             (
-                format!("{}{}", &raw[..*a], &raw[finish..]),
+                format!("{}{}{}", &raw[..*a], &raw[owned_end..*b], &raw[finish..]),
                 owned_without_env,
             )
         }
