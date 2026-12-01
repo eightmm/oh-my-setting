@@ -263,6 +263,22 @@ fn read_header(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn read(source: &Source) -> Result<Vec<u8>> {
+    read_with_head(source).map(|(body, _)| body)
+}
+
+/// The transcript within the read window, plus its head when the window cut
+/// off the start: a long session's opening request lives only there.
+type Window = (Vec<u8>, Option<Vec<u8>>);
+
+fn window(ht: oms_safe_fs::HeadTail) -> Window {
+    if ht.truncated {
+        (trim_leading_partial_line(ht.tail), Some(ht.head))
+    } else {
+        (ht.tail, None)
+    }
+}
+
+fn read_with_head(source: &Source) -> Result<Window> {
     plain(&source.path, false)?;
     plain(&source.root, true)?;
     if !source.path.starts_with(&source.root) {
@@ -287,11 +303,7 @@ fn read(source: &Source) -> Result<Vec<u8>> {
     {
         return fail("transcript identity or repository binding changed");
     }
-    Ok(if ht.truncated {
-        trim_leading_partial_line(ht.tail)
-    } else {
-        ht.tail
-    })
+    Ok(window(ht))
 }
 
 fn absolute_label(path: &Path) -> Option<&OsStr> {
@@ -308,7 +320,7 @@ fn absolute_label(path: &Path) -> Option<&OsStr> {
     Some(OsStr::from_bytes(label))
 }
 
-fn read_hook_transcript(hint: CodexHookTranscript<'_>, repo: &Path) -> Option<Vec<u8>> {
+fn read_hook_transcript(hint: CodexHookTranscript<'_>, repo: &Path) -> Option<Window> {
     let codex_home = match std::env::var_os("CODEX_HOME") {
         Some(value) => PathBuf::from(value),
         None => {
@@ -342,11 +354,7 @@ fn read_hook_transcript(hint: CodexHookTranscript<'_>, repo: &Path) -> Option<Ve
     if id != hint.session || cwd != repo {
         return None;
     }
-    Some(if ht.truncated {
-        trim_leading_partial_line(ht.tail)
-    } else {
-        ht.tail
-    })
+    Some(window(ht))
 }
 
 /// A Claude Code `user` row that provably did not come from a person: only the
@@ -1235,9 +1243,10 @@ pub(crate) fn handoff(
                     }
                     return fail("native session transcript is absent");
                 };
-                let raw = read(&source)?;
-                (source.ident, raw)
+                let window = read_with_head(&source)?;
+                (source.ident, window)
             };
+            let (raw, head) = raw;
             let messages = parse_messages(provider, &ident, &repo, &raw);
             let users = messages
                 .iter()
@@ -1255,11 +1264,20 @@ pub(crate) fn handoff(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(6)
                 .min(50);
+            let opening = head.and_then(|head| {
+                parse_messages(provider, &ident, &repo, &head)
+                    .into_iter()
+                    .find(|m| m.role == "user" && !m.machine)
+            });
+            let goal = opening
+                .as_ref()
+                .or(users.first().copied())
+                .map_or("", |m| m.text.as_str());
             let mut body = format!(
                 "# Session handoff\n\n- agent: {provider}\n- session: {ident}\n- captured: {}\n\n{}\n\n## Goal\n{}\n\n## Recent user turns\n",
                 now(),
                 args.get("note"),
-                safety::truncate(users.first().map_or("", |m| m.text.as_str()), 2000)
+                safety::truncate(goal, 2000)
             );
             for message in users.iter().rev().take(turns).rev() {
                 body.push_str(&format!("\n{}\n", safety::truncate(&message.text, 2000)));

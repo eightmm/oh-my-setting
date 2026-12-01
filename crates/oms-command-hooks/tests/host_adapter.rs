@@ -816,11 +816,16 @@ fn codex_precompact_captures_exact_transcript_beyond_discovery_limit() {
                 + "\n"
         })
         .collect::<String>();
+    // Past the read window the opening request survives only in the head.
+    let pad =
+        json!({"type":"event_msg","payload":{"type":"agent_reasoning","text":"x".repeat(1024)}})
+            .to_string()
+            + "\n";
     fs::OpenOptions::new()
         .append(true)
         .open(&transcript)
         .unwrap()
-        .write_all(extra.as_bytes())
+        .write_all((pad.repeat(33 * 1024) + &extra).as_bytes())
         .unwrap();
     // Each transcript-shaped sibling costs a header read; past that bound a
     // walk without the exact callback stays incomplete.
@@ -878,7 +883,8 @@ fn codex_precompact_captures_exact_transcript_beyond_discovery_limit() {
         "{capture}"
     );
     assert!(!capture.contains("AGENTS.md"), "{capture}");
-    assert!(capture.contains("second exact user turn"));
+    // Recent turns come from the read window; the head lends only the Goal.
+    assert!(!capture.contains("second exact user turn"), "{capture}");
     assert!(capture.contains("open ~/proj/notes.md"), "{capture}");
     assert!(capture.contains("see ~/proj/lib.rs"), "{capture}");
     assert!(!capture.contains(&home), "{capture}");
