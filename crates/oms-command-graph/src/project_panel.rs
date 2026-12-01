@@ -456,11 +456,23 @@ fn try_read_indexed(repo: &Path, tracked: &[String], cancel: &AtomicBool) -> Res
             let matches_current = m["schema"] == build::SCHEMA
                 && s(m, "revision") == revision
                 && m["parser_version"] == build::VERSION;
-            let freshness = if matches_current { "cached" } else { "stale" };
+            // Matching versions only show the index is internally consistent;
+            // the same read-only check as `graph project check` decides whether
+            // it still describes the working tree.
+            let freshness = if !matches_current {
+                "stale"
+            } else {
+                match build::check(repo, &state, cancel) {
+                    Ok(status) if status["fresh"] == true => "cached",
+                    Ok(_) => "stale",
+                    Err(_) => "unverified",
+                }
+            };
             (freshness, indexed_at, coverage)
         }
         None => ("unverified", None, json!({})),
     };
+    check(cancel)?;
     if array(&raw_graph, "nodes").is_empty() {
         return Ok(IndexAttempt::Empty {
             indexed_at,
