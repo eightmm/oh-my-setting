@@ -1,5 +1,10 @@
 # 단일 프로젝트 자율 실행 엔진
 
+> 상태 대조: 2026-12-01, main
+> [`1d81f5f87b2501da502d3c66c807fdd6b2b8f17d`](https://github.com/eightmm/oh-my-setting/commit/1d81f5f87b2501da502d3c66c807fdd6b2b8f17d).
+> [#768](https://github.com/eightmm/oh-my-setting/issues/768)의 후보별 semantic review는 아래 잔여 설계다.
+> 이 문서 갱신은 runtime 구현·독립 review gate·live 자율 실행의 완료 기록이 아니다.
+
 이 문서는 **승인된 한 프로젝트의 목표를 계획·실행·검증·교정·종료까지 이어가는
 기존 OMS 실행 경로**와 그 완료 기준을 설명한다. 구현 경로는 `autopilot →
 goal-drive → plan-run → peer-delegate → patch-land`이며, canonical Plan이
@@ -10,9 +15,10 @@ task·lease·완료를 소유한다. UI와 상주 서비스는 이 엔진의 별
 확인을 요구하지 않는다. 새 목표, 권한 확대, 별도로 승인하지 않은 외부 게시가
 필요할 때만 사용자 판단으로 돌아간다.
 
-아래 표는 **소스에 구현된 계약과 이를 검사하는 테스트**를 연결한다. 테스트가
-정의되어 있다는 사실과 해당 변경의 검증 통과는 다르므로, 통과 여부는 그
-commit의 `./verify`와 CI 기록으로 확인한다.
+현재 실행 경로에는 verifier repair와 goal/milestone의 semantic review가 있다.
+**각 delegate 후보를 land 전에 semantic review하고 재작업하는 경로는 아직 완성되지 않았다.**
+아래 표는 현재 source·fixture와 목표를 구분한다. 테스트 정의와 해당 변경의 검증 통과는
+다르므로 실제 통과 여부는 그 commit의 `./verify`와 CI 기록으로 확인한다.
 
 ## 실행 흐름과 책임
 
@@ -61,16 +67,116 @@ goal-drive는 그 실행기를 재사용하면서 review를 먼저 통합하는 
 
 | 능력 | 구현과 완료 판정 | 대표 소스·회귀 근거 |
 |---|---|---|
-| Autonomous Main | 확인된 계약에서 제안하고, Main이 검토한 digest만 적용한다. 초기·교정 작업, acceptance, 최종 review가 동일 owner 아래 이어져야 한다. | [receipt][receipt], [native fixture][native-tests]의 `native_autopilot_review_repair_calls_the_worker_after_acceptance_passes` |
+| Autonomous Main | 확인된 계약의 검토한 digest, 초기·교정 작업, acceptance와 최종 review를 연결한다. 아래 fixture는 최종 FAIL 뒤 Main의 revision 경로이며 후보별 pre-land gate의 증거는 아니다. | [receipt][receipt], [native fixture][native-tests]의 `native_autopilot_review_repair_calls_the_worker_after_acceptance_passes` |
 | Lead Council | 선택한 seat·round의 native artifact와 synthesis를 검증하고 대안·반론·불일치를 보존한다. 미완성 Council은 계획 실행을 승인하지 못한다. | [planning][planning], [autonomy contract][autonomy-tests]의 `council_evidence_requires_exact_rounds_and_native_output_bindings`, `reviewed_lead_context_is_pinned_before_claim_and_again_before_dispatch` |
 | Dynamic Swarm | 준비된 독립 작업을 정해진 slot 상한 안에서 수행하고 scope·resource 충돌을 배제한다. review 중인 결과도 충돌 영역을 점유한다. | [parallel][parallel], [parallel fixture][parallel-tests]의 `goal_drive_parallel_windows_hold_review_scopes_until_serial_integration`, `overlapping_resources_never_run_together` |
-| Task Lifecycle | Plan의 의존성·claim·lease·review·landing·완료 전이를 사용한다. acceptance 통과만으로 남은 task를 건너뛰지 못한다. | [Plan engine][plan], [parallel fixture][parallel-tests]의 `goal_drive_closes_reviewed_work_before_success_and_preserves_lifetime_budget` |
+| Task Lifecycle | Plan의 의존성·claim·lease·review·landing·완료 전이를 사용한다. Plan의 `review` 상태 자체는 semantic PASS가 아니다. acceptance 통과만으로 남은 task를 건너뛰지 못한다. | [Plan engine][plan], [parallel fixture][parallel-tests]의 `goal_drive_closes_reviewed_work_before_success_and_preserves_lifetime_budget` |
 | Execution Contract | task·lease·frozen base·scope·검증 증거를 재확인한다. 오래된 결과나 다른 작업의 근거를 현재 완료로 바꾸지 못한다. | [runner][runner], [autonomy contract][autonomy-tests]의 `plan_run_never_rebinds_a_selected_review_or_worker_operation`, [combined verification][combined-tests] |
 | Persistent Memory | goal/Plan/progress/receipt가 실행 상태를 보존한다. journal·eligible memory는 출처와 현재 적용 가능성을 검사한 계획 참고 자료다. | [adaptive][adaptive], [native fixture][native-tests]의 위 review-repair 시나리오가 source-checked experience 전달과 stale 문맥 배제를 확인한다. |
 | Self-recovery | 같은 owner·lease·commit intent를 재조정한다. 전송 결과가 불명확하면 재전송하지 않고, 재시작해도 예약·교정 한도를 보존한다. | [receipt tests][receipt]의 `adaptive_revision_reservation_crash_replays_without_refund_or_provider_resend`, [autonomy contract][autonomy-tests]의 `plan_run_retains_exact_running_lease_on_unknown_worker_outcome` |
 | Adaptive Reasoning | Main은 계획 Council 필요성을 선택한다. 지원되는 writer route에서는 기존 risk 기반 adaptive review를 사용하되 gate의 독립 reviewer와 기계 검증을 유지한다. | [peer review][peer-review], [peer contract][peer-tests]의 `adaptive_review_bounds_calls_and_keeps_gate_requirements` |
 | Budget Management | goal attempt, 동시 writer, provider wall, campaign call/deadline과 선택적 usage admission을 각각 검사한다. 한도의 종류를 혼동하지 않는다. | [goal][goal], [campaign usage fixture][campaign-tests]의 `campaign_deadline_bounds_verifiers_and_keeps_cleanup_after_expiry`, `timeout_abandonment_and_unpriced_calls_keep_liabilities_across_restart` |
 | Human Escalation | Main이 최신 decision digest의 허용 행동을 선택한다. 권한 밖의 판단은 사용자에게 돌리고, 명시한 stop은 자동으로 깨우지 않는다. | [receipt tests][receipt]의 `adaptive_decision_cas_stop_and_consumed_experiment_keep_existing_authority`, `reentry_refusal_orders_stage_digest_gate_and_controller_lock` |
+
+## 남은 핵심: 정확한 후보 review와 bounded semantic rework
+
+이 절은 [#768](https://github.com/eightmm/oh-my-setting/issues/768)의 **구현 설계**다.
+후보 review producer, 소비자 검사, autonomy 연결을 각각 검증 가능한 작은 PR로 분리한다.
+[#769](https://github.com/eightmm/oh-my-setting/pull/769)의 settlement `call-result`와 죽은
+자동-review controller 정리는 재사용하지만, 이를 후보 검토 구현으로 계산하지 않는다.
+
+### 현재 호출 경로에서 확인한 차이
+
+| 경계 | 기준 SHA의 동작 | 남은 작업 |
+|---|---|---|
+| [panel dispatch](../crates/oms-panel-core/src/dispatch.rs) → [peer review][peer-review] | panel은 `--candidate-patch/--candidate-sha256/--candidate-base`를 구성하지만 peer review는 candidate 요청을 reviewer 시작 전에 명시 거부 | indexed delegate patch를 admit하고 private checkout에서 검토하는 producer |
+| [panel control](../crates/oms-panel-core/src/control.rs) `review_gate`·[results](../crates/oms-panel-core/src/results.rs) | write-worker acceptance는 task와 `review.candidate.patch_sha256`가 맞는 `review-outcome`·passing seats·verify exit 0을 요구 | 실제 candidate-bound outcome 생성과 전체 provenance의 소비자 대조 |
+| [delegate](../crates/oms-command-peer/src/delegate.rs)·[runner][runner] | `--repair`는 verifier 실패를 교정한다. runner에는 별도 landing 실패/feedback repair도 있다 | tests가 이미 통과한 후보의 semantic FAIL → rework → 새 review → land |
+| [receipt][receipt] `review_once` | goal 완료와 `advance_milestone`에서 통합 변경을 review한다. intent를 저장하고 gate FAIL이나 unknown은 park한다 | 후보별 pre-land gate. 기존 최종 review·milestone review·Main의 propose-revision은 유지 |
+
+기존 `native_autopilot_review_repair_calls_the_worker_after_acceptance_passes` fixture는
+acceptance 뒤 최종 semantic FAIL로 park한 후 Main이 검토한 revision을 이어가는 경로다.
+이를 아래의 **worker → tests PASS → semantic FAIL → rework → semantic PASS → land**
+자동 후보 경로가 구현됐다는 근거로 쓰지 않는다.
+
+### Slice 1 — indexed 후보 admission과 private 검토
+
+입력은 원래 repository/state owner의 indexed `delegate` row와 그 row가 지칭하는 patch다.
+caller가 준 경로·digest·base만 맞는 임의 파일은 후보가 아니다. 최초에는 기존 panel이 넘기는
+후보 옵션을 엄격히 지원하고, 일반 checkout review의 기존 의미는 보존한다.
+
+1. 기존 안전한 artifact reader로 한계 내 patch bytes를 읽는다. delegate event, task/attempt,
+   Plan/lease가 있으면 그 binding, writer route, frozen base, patch digest와 scope를 함께 검증한다.
+   중복·모호한 index row, source bytes 변경, base 부재·변경, symlink/외부 경로는 reviewer 호출 전에 거부한다.
+2. `delegate::Worktree`의 생성·owner·Git admin lock·정리 계약을 재사용해 정확한 base의 private
+   detached checkout을 만든다. admit한 bytes를 적용하고 candidate tree와 검토 대상 diff를 고정한다.
+   부모 checkout의 현재 diff나 다른 sibling의 변경으로 검토 대상을 대체하지 않는다.
+3. 같은 scratch에서 필수 verifier와 gate를 실행한다. 검사 전후 HEAD·index·tracked bytes/mode와
+   후보에 속하는 nonignored 파일 identity를 대조한다. verifier/reviewer가 검토 tree를 바꾸면
+   exit 0이어도 PASS를 발행하지 않는다. 검토 artifact는 reviewed tree 밖의 기존 owner 경로에 둔다.
+4. 현재 routing의 독립 model-family reviewer와 frozen verifier를 사용한다. writer와 같은 family,
+   미확인 reviewer identity, reviewer 없음, verifier 생략·비정상 종료는 candidate PASS가 아니다.
+   사용 가능한 독립 reviewer가 없으면 근거를 보존하고 park한다. 승인되지 않은 계정·모델로 바꾸지 않는다.
+5. 기존 `review-outcome`에 `review.candidate.patch_sha256`를 포함한 후보 근거를 기록한다.
+   추가 provenance 필드는 producer와 consumer가 함께 검토할 계약이다. 최소한 delegate event,
+   task/attempt/Plan/lease, exact base와 candidate tree, writer/reviewer route, verifier digest/exit,
+   verdict artifact digest가 같은 검토를 가리켜야 한다. 값만 복사한 unrelated row는 거부한다.
+
+private worktree는 Git 작업 분리이며 OS sandbox 보장을 뜻하지 않는다. reviewer의 실제 child
+권한과 verifier 실행 범위는 기존 host capability를 따른다. 정리 실패·취소·deadline은 원래
+owner의 receipt로 남기고, 불명확한 worktree를 성공으로 표시하거나 사용자 tree에서 재시도하지 않는다.
+기존 checkout review rows는 계속 읽을 수 있지만 후보 provenance가 없는 row를 새 후보 PASS로 승격하지 않는다.
+
+### Slice 2 — panel acceptance 소비자와 변하지 않은 후보의 결속
+
+`control::review_gate`가 현재 찾는 task+patch digest 외에 Slice 1의 같은 base/tree/attempt와
+verifier·route를 대조하도록 producer와 함께 확장한다. `results`는 source bytes와 현재 owner,
+scope·admission·landing 근거를 원래 경계에서 다시 읽는다. reviewer 자연어 보고는 receipt가 아니다.
+
+병렬 sibling을 먼저 통합해 landing base가 움직이거나 patch를 다시 적용한 tree가 달라지면
+이전 PASS를 재사용하지 않는다. 새 통합 후보를 고정하고 필요한 review를 다시 받는다.
+같은 patch digest만으로 다른 base의 의미를 보장하지 않으며, 기존 final combined verification도 유지한다.
+
+### Slice 3 — autonomy의 후보별 review/rework 전이
+
+첫 지원 경로는 canonical Plan의 write task 하나다. 후보 gate를 사용한다는 실행 계약에 reviewer,
+verifier, semantic review/rework 상한과 원래 scope를 기록한다. 공개 옵션·schema 이름은 코드 PR에서
+확정한다. 기존 `review_mode=off`나 독립 verifier repair를 조용히 이 기능으로 광고하지 않는다.
+
+| 전이 | 영속 근거와 허용되는 다음 행동 |
+|---|---|
+| delegate 성공 → review 예약 | 원래 task/lease·delegate event·candidate/base/tree·verifier·route·예산을 결속한 intent를 **provider 호출 전** 저장 |
+| review 예약 → 실행 또는 재조회 | 같은 intent면 기존 operation/artifact를 확인. launch 여부 불명은 hold하고 새 reviewer 호출로 덮지 않음 |
+| review PASS → land 가능 | 기계 검증과 독립 reviewer 모두 PASS, 원래 후보·owner·scope가 그대로이고 land가 이미 허용됐을 때만 기존 land owner 호출 |
+| blocking FAIL → rework 예약 | 정확한 source와 candidate에 결속된 blocking finding을 untrusted 입력으로 정리. 원래 scope·verifier·권한 안에서만 교정 |
+| rework 성공 → 새 후보 review | 새 delegate event·patch/tree를 고정. 이전 candidate의 PASS나 FAIL을 새 후보 verdict로 복제하지 않음 |
+| 한도 소진·취소·증거 부정합 | 새 dispatch와 land를 중단하고 원래 receipt·후보·finding·재개 이유 보존 |
+
+semantic review와 rework의 예약은 run lifetime에 누적한다. 재시작·새 request ID·provider timeout으로
+차감 기록을 환불하거나 parent의 cycle/deadline을 늘리지 않는다. 기존 verifier repair 예산과 구분해
+기록하되 둘 다 원래 run의 총 한도를 따라야 한다. 같은 실패의 무제한 수정·재검토를 허용하지 않는다.
+
+rework가 원래 scope나 verifier surface 변경을 요구하면 기존 Main의 검토된 revision 경로로 돌아간다.
+findings의 텍스트를 shell·권한·새 목표로 실행하지 않는다. `review_once`의 intent/replay,
+`runner`의 exact lease·selected review·unknown worker 보존 계약을 재사용한다. 새 scheduler나 task 원장을 만들지 않는다.
+
+여기서 land는 우선 canonical task의 patch admission/commit 경계다. 외부 `oms land`의 Draft PR,
+ready, merge, install은 별도 권한과 exact-head/CI 계약을 따른다. 후보 PASS가 이를 새로 허가하지 않는다.
+
+### 구현 수용 조건과 실패 주입
+
+| 기존 fixture 확장 위치 | 꼭 확인할 실패와 결과 |
+|---|---|
+| [peer contract][peer-tests] | 미indexed patch, digest/base mismatch, source 교체를 provider 시작 전 거부; reviewer CWD는 private 후보이며 부모 tree는 불변 |
+| peer contract·delegate Worktree fixture | verifier/reviewer가 tree·index를 변경한 exit 0, timeout·취소·정리 실패에서 PASS 없음; 독립 family·원래 route 보존 |
+| [panel-core parity](../crates/oms-panel-core/tests/parity.rs)·results fixture | 실제 producer의 outcome만 acceptance에 사용; 다른 task/attempt/base/verifier, forged PASS, sibling base 이동 거부 |
+| [autonomy contract][autonomy-tests]·[native entry][native-tests] | tests PASS → semantic FAIL → rework → tests PASS → semantic PASS → 허용된 land의 호출 순서. semantic PASS 전 land 호출 수 0 |
+| receipt/runner의 기존 recovery fixture | review intent 저장 직전/직후, dispatch 후 응답 유실, rework 예약 후 crash를 재개해 중복 launch·budget 환불·stale PASS 재사용 없음 |
+| [parallel fixture][parallel-tests]·[combined verification][combined-tests] | review 중 scope 점유 유지, base drift 시 재검토, 충돌 sibling 재배정 없음; 최종 acceptance와 필요한 전체 review 유지 |
+
+이 표는 추가할 수용 검증이며 이번 문서 변경에서 실행한 runtime test가 아니다. 구현 PR은
+변경한 기존 fixture부터 실행하고 root `./verify`, exact SHA의 CI, 독립 reviewer 근거를 각각 남긴다.
+대역 provider의 E2E가 통과해도 실제 provider·host의 unattended 실행 성공으로 확대하지 않는다.
 
 ## Main 내부 운영 예시
 
