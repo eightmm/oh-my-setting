@@ -1108,10 +1108,14 @@ fn goal_drive_failed_parallel_call_keeps_spent_reservations_and_healthy_results(
     assert_eq!(mock.started.lock().unwrap().len(), 2);
 
     // Positive end-to-end autopilot case (`max_cycles=5`, `retry_known=true`):
-    // sibling `a` fails retryably, sibling `b` finishes later and commits
-    // disjointly (`HEAD` advances), and `autopilot` resumes `a` then finishes `c`.
-    let auto_repo =
-        autopilot_parallel_fixture(&[("a", "a/", None), ("b", "b/", None), ("c", "c/", None)]);
+    // Sibling `a` fails retryably; `b` commits disjointly before `a` resumes.
+    // Keep `c` out of the initial window even if `b` returns before the
+    // controller receives `a`'s failure.
+    let auto_repo = autopilot_parallel_fixture(&[
+        ("a", "a/", None),
+        ("b", "b/", None),
+        ("c", "b/", None),
+    ]);
     let auto_mock = Mock {
         goal: true,
         acceptance_after: 3,
@@ -1156,8 +1160,11 @@ fn goal_drive_failed_parallel_call_keeps_spent_reservations_and_healthy_results(
 
     // Negative fail-closed case: foreign commit after disjoint sibling commit
     // strands `autopilot` in `inspect` and refuses `resume`.
-    let foreign_repo =
-        autopilot_parallel_fixture(&[("a", "a/", None), ("b", "b/", None), ("c", "c/", None)]);
+    let foreign_repo = autopilot_parallel_fixture(&[
+        ("a", "a/", None),
+        ("b", "b/", None),
+        ("c", "b/", None),
+    ]);
     let foreign_mock = Mock {
         goal: true,
         acceptance_after: 3,
