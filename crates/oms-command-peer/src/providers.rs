@@ -595,9 +595,11 @@ fn quota(home: &Path) -> Option<f64> {
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
     // A later non-quota append can make an older reading's file the newest, so
     // the latest observation among the most recently written rollouts decides.
+    // `max_by` keeps the last of equal observations: the most recently written file.
     let (observed, limits) = files
         .iter()
         .take(4)
+        .rev()
         .filter_map(|(_, path)| latest_limits(path))
         .max_by(|a, b| a.0.total_cmp(&b.0))?;
     let now = crate::seconds() as f64;
@@ -638,7 +640,7 @@ fn latest_limits(path: &Path) -> Option<(f64, V)> {
             continue;
         }
         let observed = chrono::DateTime::parse_from_rfc3339(text(&row, "timestamp")).ok()?;
-        return Some((observed.timestamp() as f64, limits.clone()));
+        return Some((observed.timestamp_millis() as f64 / 1000.0, limits.clone()));
     }
     None
 }
@@ -5437,6 +5439,9 @@ mod quota_tests {
         let ts = chrono::DateTime::from_timestamp(now() - age, 0)
             .unwrap()
             .to_rfc3339();
+        row_at(&ts, primary, secondary)
+    }
+    fn row_at(ts: &str, primary: &str, secondary: &str) -> String {
         let mut limits = vec![];
         for (key, value) in [("primary", primary), ("secondary", secondary)] {
             if !value.is_empty() {
@@ -5527,5 +5532,23 @@ mod quota_tests {
             read(&[("a.jsonl", 0, older_open), ("b.jsonl", 30, newer_full)]),
             Some(100.0)
         );
+        // Within one second the fraction still orders the observations.
+        let second = chrono::DateTime::from_timestamp(now() - 60, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        let at = |fraction: &str, short: String| {
+            row_at(&format!("{second}.{fraction}Z"), &short, &weekly())
+        };
+        for (newest, early, late) in [(100.0, "40", "100"), (10.0, "100", "40")] {
+            assert_eq!(
+                read(&[
+                    ("a.jsonl", 0, at("100", short(early, 600))),
+                    ("b.jsonl", 30, at("900", short(late, 600))),
+                ]),
+                Some(newest),
+                "{early} then {late}"
+            );
+        }
     }
 }
