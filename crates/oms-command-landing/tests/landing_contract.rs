@@ -3077,6 +3077,34 @@ fn target_update_preserves_completed_receipt() {
     assert_eq!(f.checkout_head(), f.head);
     assert_eq!(f.receipt(&f.head), receipt);
     assert_eq!(fs::read(&f.log).unwrap(), calls);
+    // A completed merge that is not replayed still refuses the target update.
+    let path = fs::read_dir(f.iso.home.path().join(".local/state/oh-my-setting/land"))
+        .unwrap()
+        .flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap())
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.extension().is_some_and(|e| e == "json")
+                && p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(&f.head)
+        })
+        .unwrap();
+    let mut failed = receipt.clone();
+    failed.set("state", "failed");
+    fs::write(&path, failed.json(false).unwrap()).unwrap();
+    let declined = f.land(&["--merge"]);
+    assert_ne!(declined.0, 0, "{declined:?}");
+    assert!(
+        declined
+            .2
+            .contains("existing receipt records a completed or requested merge"),
+        "{declined:?}"
+    );
+    assert_eq!(f.checkout_head(), f.head);
+    assert_eq!(f.receipt(&f.head), failed);
+    assert_eq!(fs::read(&f.log).unwrap(), calls);
 }
 
 #[test]
@@ -9060,10 +9088,17 @@ fn expected_head_rerun_after_squash_returns_the_recorded_merge() {
     };
     // An explicit shared sync is not replayed silently.
     refused(f.land(&[&args[..], &["--sync-shared", f.repo.to_str().unwrap()]].concat()));
-    // A held landing lock means the request may still be changing.
-    {
+    let stamp = fs::read_dir(&directory)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|n| n.starts_with(&f.head) && n.ends_with(".json"))
+        .unwrap()
+        .trim_end_matches(".json")
+        .to_owned();
+    // A held landing or observer lock means the request may still be changing.
+    for name in ["active".to_owned(), format!("{stamp}.ci-owner")] {
         let lock = oms_lock::Lock::for_file(
-            &directory.join("active"),
+            &directory.join(name),
             // The child's isolated environment decides the lock path.
             oms_lock::Settings {
                 mode: oms_lock::Mode::LegacyAuto,

@@ -431,7 +431,8 @@ fn validate_expected_head(r: &Run<'_>) -> Result<()> {
 /// would otherwise stop at the ancestor guard. Only a `passed` receipt from the
 /// private store qualifies, read again while the request is idle; a rerun that
 /// asks for handoff, shared sync or an update the original run disabled takes
-/// the ordinary path. Anything that does not qualify returns `None`.
+/// the ordinary path. Anything that does not qualify returns `None`; a lock
+/// failure other than contention is an error.
 #[allow(clippy::too_many_arguments)]
 fn recorded_merge(
     o: &Options,
@@ -443,9 +444,9 @@ fn recorded_merge(
     remote: &str,
     target: &str,
     head_branch: &str,
-) -> Option<Output> {
+) -> Result<Option<Output>> {
     if o.has("handoff-receipt-to") || o.has("sync-shared") {
-        return None;
+        return Ok(None);
     }
     let name = format!("{stamp}.json");
     let read = || {
@@ -462,26 +463,37 @@ fn recorded_merge(
             && (o.has("no-update") || row.get("update").get("reason").text() != Some("disabled")))
         .then_some(row)
     };
-    read()?;
-    let idle = |name: &str| {
-        storage::file_lock(&directory.join(name))
-            .ok()?
-            .try_acquire()
-            .ok()
+    if read().is_none() {
+        return Ok(None);
+    }
+    let lock_error = |e: oms_lock::Error| Error::new(e.exit_code(), e.to_string());
+    let idle = |name: &str| -> Result<Option<oms_lock::Guard>> {
+        match storage::file_lock(&directory.join(name))?.try_acquire() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(oms_lock::Error::Busy) => Ok(None),
+            Err(e) => Err(lock_error(e)),
+        }
+    };
+    let busy = || Output {
+        code: 75,
+        stdout: vec![],
+        stderr: b"error: this request's landing is busy; rerun land when it is idle\n".to_vec(),
     };
     // A publisher or observer of this request may still be changing the
-    // receipt; the locks are held until it has been read again.
-    let (Some(_active), Some(_observer)) =
-        (idle("active"), idle(&pr_observation::owner_name(stamp)))
-    else {
-        return Some(Output {
-            code: 75,
-            stdout: vec![],
-            stderr: b"error: this request's landing is busy; rerun land when it is idle\n".to_vec(),
-        });
+    // receipt. As in admission, the observer claim is taken only under active,
+    // and both are held until the receipt has been read again.
+    let Some(active) = idle("active")? else {
+        return Ok(Some(busy()));
     };
-    let row = read()?;
-    Some(Output {
+    let Some(observer) = idle(&pr_observation::owner_name(stamp))? else {
+        return Ok(Some(busy()));
+    };
+    let Some(row) = read() else {
+        return Ok(None);
+    };
+    observer.check().map_err(lock_error)?;
+    active.check().map_err(lock_error)?;
+    Ok(Some(Output {
         code: 0,
         stdout: format!(
             "land: already recorded: {}\nreceipt: {}\n",
@@ -490,7 +502,7 @@ fn recorded_merge(
         )
         .into_bytes(),
         stderr: vec![],
-    })
+    }))
 }
 
 fn receipt_has_completed_or_requested_merge(row: &V) -> bool {
@@ -2314,7 +2326,7 @@ fn execute_pass(
             remote,
             target,
             &head_branch,
-        )
+        )?
     {
         // A replayed success reports its saved receipt; a busy refusal names
         // no receipt, like any refusal before admission.
