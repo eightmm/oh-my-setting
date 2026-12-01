@@ -323,7 +323,9 @@ pub(crate) fn ranked(db: &Connection, query: &str, agent: &str) -> Result<Vec<En
         [],
         |r| r.get(0),
     )?;
-    let mut found = if !tokens.is_empty() && fts > 0 {
+    // `whole` counts the leading whole-token tier; access history reorders
+    // entries only within a tier.
+    let (mut found, whole) = if !tokens.is_empty() && fts > 0 {
         let fields = FIELDS
             .split(", ")
             .map(|s| format!("entries.{s}"))
@@ -346,8 +348,8 @@ pub(crate) fn ranked(db: &Connection, query: &str, agent: &str) -> Result<Vec<En
                 exact.push(quoted);
             }
         }
-        let (mut found, mut seen) = (Vec::new(), std::collections::HashSet::new());
-        for terms in [exact, prefix] {
+        let (mut found, mut seen, mut whole) = (Vec::new(), std::collections::HashSet::new(), 0);
+        for (tier, terms) in [exact, prefix].into_iter().enumerate() {
             if terms.is_empty() {
                 continue;
             }
@@ -359,8 +361,11 @@ pub(crate) fn ranked(db: &Connection, query: &str, agent: &str) -> Result<Vec<En
                     found.push(e);
                 }
             }
+            if tier == 0 {
+                whole = found.len();
+            }
         }
-        found
+        (found, whole)
     } else {
         let repeated: Vec<_> = regex::Regex::new(r"[^\W_]+")
             .unwrap()
@@ -380,7 +385,7 @@ pub(crate) fn ranked(db: &Connection, query: &str, agent: &str) -> Result<Vec<En
                 .then(b.1.occurred_at.cmp(&a.1.occurred_at))
                 .then(b.1.ordinal.cmp(&a.1.ordinal))
         });
-        found.into_iter().map(|(_, e)| e).collect()
+        (found.into_iter().map(|(_, e)| e).collect(), usize::MAX)
     };
     let access = receipts(db).unwrap_or_default();
     let span = found.len() as f64;
@@ -402,7 +407,9 @@ pub(crate) fn ranked(db: &Connection, query: &str, agent: &str) -> Result<Vec<En
         adjusted.push((score, pos, e));
     }
     adjusted.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
+        (a.1 >= whole)
+            .cmp(&(b.1 >= whole))
+            .then(b.0.total_cmp(&a.0))
             .then(a.2.occurred_at.cmp(&b.2.occurred_at))
             .then(a.1.cmp(&b.1))
     });
