@@ -5054,17 +5054,31 @@ esac
         fs::remove_file(&ledger).unwrap();
         let _ = fs::remove_file(source.join(".oms/.gitignore"));
     }
-    // An invalid previous-day wake row refuses the sweep and keeps .oms/tick/last.json unchanged.
+    // An invalid previous-day wake row refuses that repo's sweep and keeps its
+    // .oms/tick/last.json unchanged; a repo sorted after it is still swept.
     fs::create_dir_all(source.join(".oms/tick")).unwrap();
     let bad_prev = "{\"wakes\":[{\"day\":\"2026-11-09\",\"main\":\"m\"}]}";
     fs::write(source.join(".oms/tick/last.json"), bad_prev).unwrap();
+    let later = PathBuf::from(format!("{}z", source.display()));
+    fs::create_dir_all(later.join(".oms")).unwrap();
     let bad_sweep = call(
         "tick",
-        &["run", "--repo", source.to_str().unwrap()],
+        &[
+            "run",
+            "--repo",
+            source.to_str().unwrap(),
+            "--repo",
+            later.to_str().unwrap(),
+        ],
         &source,
         &host,
     );
     assert_ne!(bad_sweep.0, 0);
+    let bad_body: Value = serde_json::from_slice(&bad_sweep.1).unwrap();
+    assert_eq!(bad_body["sweeps"][0]["status"], "failed", "{bad_body}");
+    assert_eq!(bad_body["sweeps"][1]["repo"], json!(later), "{bad_body}");
+    assert!(later.join(".oms/tick/last.json").is_file());
+    fs::remove_dir_all(&later).unwrap();
     assert!(
         String::from_utf8_lossy(&bad_sweep.2).contains("malformed; prior receipt retained"),
         "{:?}",
