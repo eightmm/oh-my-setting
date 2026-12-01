@@ -9003,6 +9003,64 @@ fn expected_head_requires_pr_branch_and_full_sha() {
 }
 
 #[test]
+fn expected_head_rerun_after_squash_returns_the_recorded_merge() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    fs::write(f.iso.home.path().join("gh.pr.squash"), "").unwrap();
+    let args = [
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--expected-head",
+        f.head.as_str(),
+        "--merge",
+        "--merge-method",
+        "squash",
+    ];
+    let first = f.land(&args);
+    assert_eq!(first.0, 0, "{first:?}");
+    // The squash moved the target and closed the PR.
+    fs::remove_file(f.iso.home.path().join("gh.pr")).unwrap();
+    let calls = fs::read_to_string(&f.log).unwrap_or_default();
+    let before = f.receipt(&f.head).json(false).unwrap();
+    let rerun = f.land(&args);
+    assert_eq!(rerun.0, 0, "{rerun:?}");
+    assert!(
+        rerun.1.contains("already recorded: merged PR #7"),
+        "{rerun:?}"
+    );
+    assert_eq!(fs::read_to_string(&f.log).unwrap_or_default(), calls);
+    assert_eq!(f.receipt(&f.head).json(false).unwrap(), before);
+    // A different gate is a different request and still meets the guard.
+    let other = f.iso.run_with_services(
+        "land",
+        &f.repo,
+        &[
+            &[
+                "--gate",
+                "true",
+                "--ignore-siblings",
+                "--no-update",
+                "--ci-wait",
+                "2",
+            ][..],
+            &args[..],
+        ]
+        .concat(),
+        &[("OMS_GH_BIN", f.gh.to_str().unwrap())],
+    );
+    assert_ne!(other.0, 0, "{other:?}");
+    assert!(
+        other.2.contains("remote target is not an ancestor"),
+        "{other:?}"
+    );
+}
+
+#[test]
 fn expected_head_refusal_preserves_existing_receipt() {
     let f = TargetMoveFixture::new(1, false);
     let published = f.land(&["--pr", "--head-branch", "feature"]);

@@ -426,6 +426,39 @@ fn validate_expected_head(r: &Run<'_>) -> Result<()> {
     )
 }
 
+/// The saved outcome of this exact pull-request request once its own receipt
+/// records a confirmed merge. The merge itself moves the target, so a rerun
+/// would otherwise stop at the ancestor guard.
+fn recorded_merge(
+    path: &Path,
+    head: &str,
+    stamp: &str,
+    gate: &str,
+    repo_digest: &str,
+    remote: &str,
+    target: &str,
+) -> Option<Output> {
+    let row = V::parse(&storage::read_external(path, true).ok()?).ok()?;
+    let state = row.get("state").text()?;
+    (matches!(state, "passed" | "failed")
+        && crate::reconcile::matches_checkout(&row, head, stamp, repo_digest)
+        && row.get("gate").get("command").text() == Some(gate)
+        && row.get("mode").text() == Some("pr")
+        && row.get("remote").text() == Some(remote)
+        && row.get("target").text() == Some(target)
+        && row.get("merge").get("state").text() == Some("MERGED"))
+    .then(|| Output {
+        code: i32::from(state != "passed"),
+        stdout: format!(
+            "land: already recorded: {}\nreceipt: {}\n",
+            string(&row, "message"),
+            path.display()
+        )
+        .into_bytes(),
+        stderr: vec![],
+    })
+}
+
 fn receipt_has_completed_or_requested_merge(row: &V) -> bool {
     row.get("state").text() == Some("passed")
         || (row.has("merge") && row.get("merge").get("state").text() != Some("not-requested"))
@@ -2228,6 +2261,27 @@ fn execute_pass(
         return Err(Error::new(2, "no default gate; pass --gate CMD"));
     };
     crate::safe(gate.as_bytes())?;
+    // Merge choices stay out of the identity: a later `--merge` resumes the
+    // awaiting-merge receipt and reuses its exact-head gate.
+    let mut request_parts = vec![destination.trim(), remote, target, &gate];
+    if mode != Mode::Direct {
+        request_parts.extend([mode.name(), head_branch.as_str(), from_sha.as_str()]);
+    }
+    let stamp = request_stamp(&snapshot.head, &request_parts)?;
+    if previous_update.is_none()
+        && mode == Mode::Pr
+        && let Some(output) = recorded_merge(
+            &directory.join(format!("{stamp}.json")),
+            &snapshot.head,
+            &stamp,
+            &gate,
+            &digest(repo.as_os_str().as_encoded_bytes()),
+            remote,
+            target,
+        )
+    {
+        return Ok(Pass::Done(output));
+    }
     let mut moved_before_gate = None;
     let base = if mode == Mode::LocalMerge {
         String::new()
@@ -2265,13 +2319,6 @@ fn execute_pass(
     {
         motivation = pr_motivation(git, o, &base, &snapshot.head)?;
     }
-    // Merge choices stay out of the identity: a later `--merge` resumes the
-    // awaiting-merge receipt and reuses its exact-head gate.
-    let mut request_parts = vec![destination.trim(), remote, target, &gate];
-    if mode != Mode::Direct {
-        request_parts.extend([mode.name(), head_branch.as_str(), from_sha.as_str()]);
-    }
-    let stamp = request_stamp(&snapshot.head, &request_parts)?;
     if let Some(previous) = previous_update {
         require(
             stamp == previous.request,
