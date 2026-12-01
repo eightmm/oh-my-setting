@@ -439,8 +439,12 @@ mod tests {
                 "state": state,
             })
         };
-        let mut searchable =
-            make_call("call-query", "att-query", "Release_Build", "waiting_approval");
+        let mut searchable = make_call(
+            "call-query",
+            "att-query",
+            "Release_Build",
+            "waiting_approval",
+        );
         searchable["model"] = serde_json::json!("Model_V2");
         let search_report = serde_json::json!({"room": {
             "id": "R1",
