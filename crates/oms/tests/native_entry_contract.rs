@@ -5261,7 +5261,7 @@ fn landing_report_from_failure_drafts_only_allowlisted_fields() {
         "fail-ledger",
         "record",
         "--cmd",
-        "bash -c thing",
+        "bash -c 'timeout 60 cas-check'",
         "--exit",
         "7",
     ]);
@@ -5297,7 +5297,11 @@ fn landing_report_from_failure_drafts_only_allowlisted_fields() {
     let (code, out, _) = draft(&fp("bash "));
     assert_eq!(code, 0);
     assert!(
-        out.contains("Verb: unavailable\n") && out.contains("Exit: 7\n"),
+        // The label comes from the failure's text, never from words in the
+        // command (a `timeout` wrapper that exited 7 did not time out).
+        out.contains("Verb: unavailable\n")
+            && out.contains("Exit: 7\n")
+            && out.contains("Failure code: unknown_failure\n"),
         "{out}"
     );
     for (fp, message) in [
