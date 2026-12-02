@@ -1435,8 +1435,8 @@ pub const DORMANT_PLAN_SECONDS: i128 = 72 * 3600;
 /// Idle seconds of a plan whose open work has gone untouched: no task is
 /// claimed, running or landing, one is ready, in review or blocked, and the
 /// newest plan or task stamp is at least 72h old. Inactivity, not obsolescence:
-/// it only changes what is suggested. A missing, unparseable or future stamp is
-/// never dormant.
+/// it only changes what is suggested. Every present stamp counts; a non-text,
+/// unparseable or future one, or none at all, is never dormant.
 fn dormant_idle(plan: &Value, tasks: &[Value], now: &str) -> Option<i128> {
     let now = parse_ts(now)?;
     let states = || tasks.iter().map(|t| t.text("state"));
@@ -1446,14 +1446,18 @@ fn dormant_idle(plan: &Value, tasks: &[Value], now: &str) -> Option<i128> {
         return None;
     }
     let mut latest = None;
-    for stamp in [plan.text("updated_at"), plan.text("updated")]
+    let stamps = [(plan, "updated_at"), (plan, "updated")]
         .into_iter()
-        .chain(tasks.iter().map(|t| match t.text("updated") {
-            "" => t.text("created"),
-            updated => updated,
-        }))
-        .filter(|stamp| !stamp.is_empty())
-    {
+        .chain(tasks.iter().flat_map(|t| [(t, "created"), (t, "updated")]));
+    for stamp in stamps.map(|(owner, field)| owner.get(field)) {
+        let stamp = match stamp {
+            Value::Null => continue,
+            Value::String(_) => stamp.str().ok()?,
+            _ => return None,
+        };
+        if stamp.is_empty() {
+            continue;
+        }
         latest = latest.max(Some(parse_ts(stamp).filter(|t| *t <= now)?));
     }
     Some(now - latest?).filter(|idle| *idle >= DORMANT_PLAN_SECONDS)
@@ -1511,5 +1515,24 @@ mod dormant_tests {
             "no stamp"
         );
         assert_eq!(dormant_idle(&empty(), &old, "never"), None);
+        for live in ["claimed", "running", "landing"] {
+            let mixed = [old[0].clone(), task(live, "2026-11-01T00:00:00Z")];
+            assert_eq!(dormant_idle(&empty(), &mixed, now), None, "{live} vetoes");
+        }
+        let created = |stamp: Value| {
+            let task = object([
+                ("state", string("ready")),
+                ("created", stamp),
+                ("updated", string("2026-11-01T00:00:00Z")),
+            ]);
+            dormant_idle(&empty(), &[task], now)
+        };
+        assert_eq!(created(string("2026-10-01T00:00:00Z")), Some(33 * 86400));
+        for bad in ["2026-12-03T23:00:00Z", "2026-12-05T00:00:00Z", "later"] {
+            assert_eq!(created(string(bad)), None, "created {bad}");
+        }
+        assert_eq!(created(number(1)), None, "non-text created");
+        let numeric = object([("updated_at", number(1))]);
+        assert_eq!(dormant_idle(&numeric, &old, now), None, "non-text plan");
     }
 }

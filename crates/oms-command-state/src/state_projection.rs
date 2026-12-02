@@ -2653,7 +2653,9 @@ fn dashboard_text(report: &Value) -> Result<String> {
             "plan: {} task(s)  {}{}",
             shown(plan.get("task_count")),
             counts(plan.get("by_state")),
-            if plan.get("actionable").array().unwrap_or(&[]).is_empty() {
+            if plan.get("dormant").truth() {
+                "  DORMANT".into()
+            } else if plan.get("actionable").array().unwrap_or(&[]).is_empty() {
                 String::new()
             } else {
                 format!(
