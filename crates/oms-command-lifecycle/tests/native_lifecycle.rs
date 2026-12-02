@@ -74,7 +74,7 @@ impl Services for NativeServices {
         (
             0,
             serde_json::to_vec(&json!({
-                "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,
+                "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,"task_close_rc":0,
                 "artifact_resolve_rc":0,"artifact_supersede_rc":0,"threads_closed":[],
                 "tasks_closed":0,"plans_retired":0,"artifacts_resolved":0,
                 "artifacts_superseded":0,"failures_retired":0
@@ -4946,7 +4946,7 @@ esac
                 (
                     0,
                     serde_json::to_vec(&json!({
-                        "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,
+                        "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,"task_close_rc":0,
                         "artifact_resolve_rc":0,"artifact_supersede_rc":0,"threads_closed":[],
                         "tasks_closed":0,"plans_retired":0,"artifacts_resolved":0,
                         "artifacts_superseded":0,"failures_retired":1
@@ -4987,6 +4987,50 @@ esac
         assert_eq!(after_retire_json["status"], "healthy");
         assert_eq!(after_retire_json["index"]["current"], true);
         assert_eq!(after_retire_json["failures"]["resolved_fingerprints"], 1);
+
+        // A failed idle task close fails the sweep instead of reporting ok.
+        struct FailedCloseHost<'a>(&'a NativeServices);
+        impl Services for FailedCloseHost<'_> {
+            fn tick_maintenance(&self, _: &Path, _: &Path, _: &AtomicBool) -> Output {
+                (
+                    0,
+                    serde_json::to_vec(&json!({
+                        "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,"task_close_rc":1,
+                        "artifact_resolve_rc":0,"artifact_supersede_rc":0,"threads_closed":[],
+                        "tasks_closed":0,"plans_retired":0,"artifacts_resolved":0,
+                        "artifacts_superseded":0,"failures_retired":0
+                    }))
+                    .unwrap(),
+                    Vec::new(),
+                )
+            }
+            fn refresh_catalogs(&self, preview: bool, source: &Path, stop: &AtomicBool) -> Output {
+                self.0.refresh_catalogs(preview, source, stop)
+            }
+            fn garbage_collect(&self, repo: &Path, stop: &AtomicBool) -> Output {
+                self.0.garbage_collect(repo, stop)
+            }
+            fn wake_idle_main(&self, scheduled: bool, repo: &Path, stop: &AtomicBool) -> Output {
+                self.0.wake_idle_main(scheduled, repo, stop)
+            }
+        }
+        let failed_close = call(
+            "tick",
+            &["run", "--repo", source.to_str().unwrap()],
+            &source,
+            &FailedCloseHost(&host),
+        );
+        assert_eq!(
+            failed_close.0,
+            1,
+            "{}",
+            String::from_utf8_lossy(&failed_close.2)
+        );
+        let failed_body: Value = serde_json::from_slice(&failed_close.1).unwrap();
+        assert_eq!(
+            failed_body["sweeps"][0]["status"], "failed",
+            "{failed_body}"
+        );
 
         // Duplicate event_id in shared.md fails the sweep.
         let shared = source.join(".oms/memory/shared.md");
