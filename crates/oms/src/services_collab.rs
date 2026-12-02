@@ -2968,7 +2968,7 @@ impl oms_command_lifecycle::Services for CollabServices<'_> {
         }
     }
 
-    /// The twelve-field maintenance receipt, produced by the native journal,
+    /// The thirteen-field maintenance receipt, produced by the native journal,
     /// CI, thread, task, plan, artifact and failure producers. The receipt
     /// mutex is not touched. Each step runs once; a step that did not run is
     /// `skipped`, never zero. The Codex plugin cache has no native refresh
