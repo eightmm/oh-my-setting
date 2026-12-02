@@ -315,7 +315,184 @@ pub fn parse_experiment_json_with_depth(
 fn parse_mode(input: &[u8], session: bool, max_bytes: usize) -> Result<Json, &'static str> {
     parse_mode_depth(input, session, max_bytes, 1024)
 }
+// The common ledger shape needs neither escape decoding nor error recovery. If
+// anything needs the full dialect or validation, leave it to the original parser.
+struct Fast<'a> {
+    input: &'a [u8],
+    pos: usize,
+    session: bool,
+    depth_limit: usize,
+}
+impl Fast<'_> {
+    fn whitespace(&mut self) {
+        while matches!(self.input.get(self.pos), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+    fn string(&mut self) -> Option<Vec<u8>> {
+        if self.input.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let start = self.pos;
+        loop {
+            match *self.input.get(self.pos)? {
+                b'"' => {
+                    let value = self.input[start..self.pos].to_vec();
+                    self.pos += 1;
+                    return Some(value);
+                }
+                b'\\' | 0..=31 | 128..=255 => return None,
+                _ => self.pos += 1,
+            }
+        }
+    }
+    fn value(&mut self, depth: usize) -> Option<Json> {
+        self.whitespace();
+        match *self.input.get(self.pos)? {
+            b'"' => Some(Json::String(self.string()?)),
+            b'[' | b'{' if depth < self.depth_limit && depth < 128 => {
+                let object = self.input[self.pos] == b'{';
+                self.pos += 1;
+                self.whitespace();
+                let close = if object { b'}' } else { b']' };
+                let mut values = Vec::new();
+                let mut fields: Vec<(Vec<u8>, Json)> = Vec::new();
+                if self.input.get(self.pos) != Some(&close) {
+                    loop {
+                        if object {
+                            if fields.len() >= 32 {
+                                return None;
+                            }
+                            self.whitespace();
+                            let key = self.string()?;
+                            self.whitespace();
+                            if self.input.get(self.pos) != Some(&b':') {
+                                return None;
+                            }
+                            self.pos += 1;
+                            let value = self.value(depth + 1)?;
+                            if let Some((_, old)) = fields.iter_mut().find(|(k, _)| *k == key) {
+                                if !self.session {
+                                    return None;
+                                }
+                                *old = value;
+                            } else {
+                                fields.push((key, value));
+                            }
+                        } else {
+                            values.push(self.value(depth + 1)?);
+                        }
+                        self.whitespace();
+                        if self.input.get(self.pos) == Some(&close) {
+                            break;
+                        }
+                        if self.input.get(self.pos) != Some(&b',') {
+                            return None;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                self.pos += 1;
+                Some(if object {
+                    Json::Object(fields)
+                } else {
+                    Json::Array(values)
+                })
+            }
+            b't' if self.input[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Some(Json::Bool(true))
+            }
+            b'f' if self.input[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Some(Json::Bool(false))
+            }
+            b'n' if self.input[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Some(Json::Null)
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = self.pos;
+                if self.input[self.pos] == b'-' {
+                    self.pos += 1;
+                }
+                match *self.input.get(self.pos)? {
+                    b'0' => self.pos += 1,
+                    b'1'..=b'9' => {
+                        self.pos += 1;
+                        while matches!(self.input.get(self.pos), Some(b'0'..=b'9')) {
+                            self.pos += 1;
+                        }
+                    }
+                    _ => return None,
+                }
+                let integer_end = self.pos;
+                if self.input.get(self.pos) == Some(&b'.') {
+                    self.pos += 1;
+                    let before = self.pos;
+                    while matches!(self.input.get(self.pos), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                    if self.pos == before {
+                        return None;
+                    }
+                }
+                if matches!(self.input.get(self.pos), Some(b'e' | b'E')) {
+                    self.pos += 1;
+                    if matches!(self.input.get(self.pos), Some(b'+' | b'-')) {
+                        self.pos += 1;
+                    }
+                    let before = self.pos;
+                    while matches!(self.input.get(self.pos), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                    if self.pos == before {
+                        return None;
+                    }
+                }
+                if self.session
+                    && integer_end == self.pos
+                    && integer_end - start - usize::from(self.input[start] == b'-') > 4300
+                {
+                    return None;
+                }
+                Some(Json::Number(
+                    std::str::from_utf8(&self.input[start..self.pos])
+                        .ok()?
+                        .to_owned(),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+fn fast_parse(input: &[u8], session: bool, depth_limit: usize) -> Option<Json> {
+    let mut parser = Fast {
+        input,
+        pos: 0,
+        session,
+        depth_limit,
+    };
+    let value = parser.value(0)?;
+    parser.whitespace();
+    (parser.pos == input.len()).then_some(value)
+}
 fn parse_mode_depth(
+    input: &[u8],
+    session: bool,
+    max_bytes: usize,
+    depth_limit: usize,
+) -> Result<Json, &'static str> {
+    if input.len() <= max_bytes
+        && let Some(value) = fast_parse(input, session, depth_limit)
+    {
+        return Ok(value);
+    }
+    parse_full(input, session, max_bytes, depth_limit)
+}
+
+fn parse_full(
     input: &[u8],
     session: bool,
     max_bytes: usize,
@@ -342,3 +519,114 @@ mod manifest;
 mod session_json;
 pub use manifest::{compare_manifests, inspect_manifest, inspection_limit_value};
 pub use session_json::{SessionJsonError, parse_session_json};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_parser_matches_full_parser_corpus() {
+        let mut cases: Vec<Vec<u8>> = [
+        &b"null"[..],
+        b"true",
+        b"false",
+        b"-0",
+        b"1e400",
+        b"1E-7",
+        b"01",
+        b"-",
+        b"NaN",
+        b"Infinity",
+        b"-Infinity",
+        b"\xef\xbb\xbf{}",
+        b"[1,",
+        b"{} trailing",
+        b"{\"a\":1,\"a\":2}",
+        b"\"literal\x01control\"",
+        b"\"\xff\"",
+        br#"["\"","\\","\/","\b","\f","\n","\r","\t","\u0041","\ud83d\ude00","\ud800","\udc00"]"#,
+    ]
+    .iter()
+    .map(|v| v.to_vec())
+    .collect();
+        for n in [4299, 4300, 4301] {
+            cases.push(vec![b'1'; n]);
+        }
+        for depth in [0, 1, 127, 128, 129, 130] {
+            cases.push(format!("{}0{}", "[".repeat(depth), "]".repeat(depth)).into_bytes());
+        }
+        let generated_start = cases.len();
+        for i in 0..200 {
+            cases.push(
+                format!(
+                    r#"{{"id":{i},"nested":[true,null,{{"x":-{i},"value":"text {i}"}}],"id":{}}}"#,
+                    i + 1
+                )
+                .into_bytes(),
+            );
+            cases.push(
+                format!(r#"[{{"n":{i}.25e-7,"s":"item {i}"}},[false,{{"k":"v"}}]]"#).into_bytes(),
+            );
+        }
+        for (index, input) in cases.iter().enumerate() {
+            for session in [false, true] {
+                for depth in [0, 1, 128, 129, 130] {
+                    let fast = fast_parse(input, session, depth);
+                    if index >= generated_start
+                        && depth >= 3
+                        && (session || (index - generated_start) % 2 == 1)
+                    {
+                        assert!(
+                            fast.is_some(),
+                            "generated input {input:?}, session {session}, depth {depth}"
+                        );
+                    }
+                    if let Some(value) = fast {
+                        let full = parse_full(input, session, input.len(), depth);
+                        assert_eq!(
+                            full.map(|v| format!("{v:?}")),
+                            Ok(format!("{value:?}")),
+                            "input {input:?}, session {session}, depth {depth}"
+                        );
+                    }
+                    for limit in [input.len(), input.len().saturating_sub(1)] {
+                        let full =
+                            parse_full(input, session, limit, depth).map(|v| format!("{v:?}"));
+                        let actual = parse_mode_depth(input, session, limit, depth)
+                            .map(|v| format!("{v:?}"));
+                        assert_eq!(
+                            actual, full,
+                            "input {input:?}, session {session}, limit {limit}, depth {depth}"
+                        );
+                        if session {
+                            let public = parse_experiment_json_with_depth(input, limit, depth)
+                                .map(|v| format!("{v:?}"));
+                            assert_eq!(
+                                public, full,
+                                "session input {input:?}, limit {limit}, depth {depth}"
+                            );
+                        }
+                    }
+                }
+                if !session {
+                    for limit in [input.len(), input.len().saturating_sub(1)] {
+                        let full = parse_full(input, false, limit, 1024)
+                            .map_err(|e| {
+                                if e == "parser infrastructure failure" {
+                                    INVALID
+                                } else {
+                                    e
+                                }
+                            })
+                            .map(|v| format!("{v:?}"));
+                        assert_eq!(
+                            parse_json_bounded(input, limit).map(|v| format!("{v:?}")),
+                            full,
+                            "input {input:?}, limit {limit}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
