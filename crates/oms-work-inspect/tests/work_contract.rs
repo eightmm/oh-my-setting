@@ -1017,7 +1017,7 @@ fn envelope_completion_actions() {
             .map(|(i, state)| json!({"id": format!("t{i}"), "state": state}))
             .collect();
         completion_projection(
-            json!({"sources": [{"path": "PROJECT.md"}], "plan": {"present": true,
+            json!({"sources": [{"path": "PROJECT.md"}], "plan": {"present": true, "nonempty": true,
             "tasks": tasks, "actionable": ["t1"], "dormant": true, "idle_seconds": 432000}}),
             json!({}),
         )
