@@ -107,7 +107,10 @@ fn aged(items: &[Value], now: i64) -> usize {
         .iter()
         .filter(|r| matches!(r["origin"].as_str(), Some("task-close" | "distill")))
         .filter_map(|r| chrono::DateTime::parse_from_rfc3339(r["recorded"].as_str()?).ok())
-        .filter(|t| now - t.timestamp() >= AGED_PROPOSAL_SECONDS)
+        // A fractional stamp rounds up so a proposal never ages early.
+        .filter(|t| {
+            now - t.timestamp() - i64::from(t.timestamp_subsec_nanos() > 0) >= AGED_PROPOSAL_SECONDS
+        })
         .count()
 }
 
@@ -730,4 +733,24 @@ pub(crate) fn capture(s: &Store, stdin: Option<&[u8]>, flag: &AtomicBool) -> Res
     })();
     let _ = result;
     silent()
+}
+
+#[cfg(test)]
+mod aged_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_proposals_age_at_exactly_seven_days() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T12:00:00Z")
+            .unwrap()
+            .timestamp();
+        let row = |origin: &str, recorded: &str| json!({"origin": origin, "recorded": recorded});
+        assert_eq!(aged(&[row("distill", "2026-11-25T12:00:00Z")], now), 1);
+        assert_eq!(aged(&[row("task-close", "2026-11-25T12:00:01Z")], now), 0);
+        assert_eq!(aged(&[row("distill", "2026-11-25T11:59:59.900Z")], now), 0);
+        assert_eq!(aged(&[row("correction", "2026-01-01T00:00:00Z")], now), 0);
+        assert_eq!(aged(&[row("imported", "2026-01-01T00:00:00Z")], now), 0);
+        assert_eq!(aged(&[row("distill", "not-a-stamp")], now), 0);
+        assert_eq!(aged(&[row("distill", "2999-01-01T00:00:00Z")], now), 0);
+    }
 }
