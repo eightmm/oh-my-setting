@@ -1769,6 +1769,97 @@ impl<'a> Room<'a> {
         found.sort_by(|a, b| a.text("id").cmp(b.text("id")));
         Ok((found, incomplete))
     }
+    fn selection_scan(&self, byte_limit: usize) -> Result<(Vec<Value>, bool, bool)> {
+        let Some(store) = &self.store else {
+            return Ok((vec![], false, false));
+        };
+        store.check()?;
+        let (names, mut incomplete) = store.threads.names(MAX_SCAN_ENTRIES)?;
+        let mut states = Vec::new();
+        let mut bytes = 0usize;
+        let mut active = 0usize;
+        let mut possibly_enrolled = false;
+        for name in names {
+            self.checkpoint()?;
+            let Some(name) = name.to_str() else {
+                incomplete = true;
+                continue;
+            };
+            let Some(id) = name.strip_suffix(".jsonl") else {
+                continue;
+            };
+            let result = (|| -> Result<()> {
+                identifier(id, "room")?;
+                store.check()?;
+                let (mut reader, opened) =
+                    crate::storage::LogReader::open_pinned(&store.threads, Store::name(id))?;
+                let remaining = byte_limit.saturating_sub(bytes);
+                if remaining == 0 {
+                    return Err(Error::new("room discovery byte limit"));
+                }
+                let first = reader.read_prefix(&opened, remaining.min(2 * crate::MAX_ROW))?;
+                bytes += first.len();
+                store.check()?;
+                let header = parse_header_lines(id, &first)?;
+                let Some((created, event)) = classify_room_header(id, &header)? else {
+                    return Ok(());
+                };
+                let tail_len = (opened.st_size as usize).min(TAIL_BYTES);
+                if tail_len > byte_limit.saturating_sub(bytes) {
+                    return Err(Error::new("room discovery byte limit"));
+                }
+                let tail = reader.read_tail(&opened, TAIL_BYTES)?;
+                bytes += tail.len();
+                store.check()?;
+                if let Some(next) = parse_tail_successor(id, &tail, opened.st_size as usize) {
+                    states.push(sealed_room_summary(id, created, event, next));
+                    return Ok(());
+                }
+                for row in &header {
+                    event_shape(row.get("room_event").unwrap_or(&obj([])))?;
+                    if row.get("text").is_some_and(|v| !v.is_string()) {
+                        return Err(Error::new("invalid room text"));
+                    }
+                }
+                if event["predecessor"].is_null()
+                    && parse_tail_closed(id, &tail, opened.st_size as usize)
+                {
+                    possibly_enrolled = true;
+                    return Ok(());
+                }
+                if active >= MAX_ROOMS {
+                    return Err(Error::new("room discovery count limit"));
+                }
+                let size = opened.st_size as usize;
+                if size > byte_limit.saturating_sub(bytes) {
+                    return Err(Error::new("room discovery byte limit"));
+                }
+                self.checkpoint()?;
+                let raw = reader.read_all(&opened)?;
+                bytes += raw.len();
+                store.check()?;
+                let snapshot = Snapshot::decode(id, raw, opened)?;
+                let state = project(&snapshot.rows)?;
+                if !state["predecessor"].is_null() && !state.flag("carried") {
+                    if TAIL_BYTES > byte_limit.saturating_sub(bytes) {
+                        return Err(Error::new("room discovery byte limit"));
+                    }
+                    bytes += TAIL_BYTES;
+                }
+                if self.published_room(&state)? {
+                    active += 1;
+                    states.push(state);
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                incomplete = true;
+                break;
+            }
+        }
+        Ok((states, incomplete, possibly_enrolled))
+    }
+
     pub fn list(&self) -> Result<Value> {
         let (states, incomplete) = self.discover()?;
         let mut rooms = Vec::new();
@@ -1820,11 +1911,19 @@ impl<'a> Room<'a> {
         let Some(consumer) = consumer else {
             return Ok((Selection::None, None));
         };
-        let (states, incomplete) = self.discover()?;
+        self.selected_with_byte_limit(consumer, MAX_SCAN_BYTES)
+    }
+
+    fn selected_with_byte_limit(
+        &self,
+        consumer: &str,
+        byte_limit: usize,
+    ) -> Result<(Selection, Option<Value>)> {
+        let (states, incomplete, possibly_enrolled) = self.selection_scan(byte_limit)?;
         if incomplete {
             return Ok((Selection::Ambiguous, None));
         }
-        let mut enrolled = false;
+        let mut enrolled = possibly_enrolled;
         let mut candidates = Vec::new();
         for s in states {
             enrolled |= s
@@ -2029,6 +2128,37 @@ fn parse_tail_successor(id: &str, tail: &[u8], file_size: usize) -> Option<Strin
     }
 }
 
+fn parse_tail_closed(id: &str, tail: &[u8], file_size: usize) -> bool {
+    if tail.is_empty() || !tail.ends_with(b"\n") {
+        return false;
+    }
+    let mut lines = tail.split_inclusive(|b| *b == b'\n');
+    if file_size > tail.len() {
+        lines.next();
+    }
+    let mut closed = false;
+    for line in lines {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(row) = crate::value::parse(line, TAIL_BYTES) else {
+            return false;
+        };
+        if row.as_object().is_none()
+            || row.text("thread") != id
+            || row["seq"].as_i64().is_none()
+            || row
+                .get("room_event")
+                .is_some_and(|e| event_shape(e).is_err())
+            || row.get("text").is_some_and(|v| !v.is_string())
+        {
+            return false;
+        }
+        closed |= row.text("role") == "closed" || row["room_event"].text("kind") == "closed";
+    }
+    closed
+}
+
 fn sealed_room_summary(id: &str, created: &Value, event: &Value, next: String) -> Value {
     obj([
         ("schema", 1u64.into()),
@@ -2107,6 +2237,140 @@ fn turn_text(text: &str) -> String {
 #[cfg(test)]
 mod optimization_tests {
     use super::*;
+
+    #[test]
+    fn selection_skips_closed_rooms_conservatively() {
+        struct Fixture;
+        impl Services for Fixture {
+            fn canonical_provider(&self, value: &str) -> Result<String> {
+                Ok(value.to_owned())
+            }
+            fn state_repository(&self, path: &Path) -> Result<PathBuf> {
+                Ok(path.to_owned())
+            }
+        }
+        let root = std::env::temp_dir().join(format!("oms-selection-{}", unique().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let stop = AtomicBool::new(false);
+        let room = Room::open(&root, Session::default(), &Fixture, &stop, true, false).unwrap();
+        let make = |id: &str, closed: bool| {
+            room.create(Some(id), "Room", None, Some("owner"), None)
+                .unwrap();
+            let mut join = Join::new("owner", "codex");
+            join.native_session = Some("consumer-session".into());
+            room.join(id, join).unwrap();
+            if closed {
+                room.close(id, "owner").unwrap();
+            }
+        };
+        for n in 0..65 {
+            make(&format!("closed-{n:03}"), true);
+        }
+        make("open", false);
+        let consumer = &digest(b"consumer-session")[..32];
+        let expected = Selection::Bound {
+            room: "open".into(),
+            participant: "owner".into(),
+        };
+        assert_eq!(
+            room.selected(Some(consumer), None, None).unwrap().0,
+            expected
+        );
+        let before = room.list().unwrap();
+        assert!(before.flag("incomplete"));
+        assert_eq!(room.list().unwrap(), before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn selection_budget_and_tail_validation() {
+        struct Fixture;
+        impl Services for Fixture {
+            fn canonical_provider(&self, value: &str) -> Result<String> {
+                Ok(value.to_owned())
+            }
+            fn state_repository(&self, path: &Path) -> Result<PathBuf> {
+                Ok(path.to_owned())
+            }
+        }
+        let root = std::env::temp_dir().join(format!("oms-selection-budget-{}", unique().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let stop = AtomicBool::new(false);
+        let room = Room::open(&root, Session::default(), &Fixture, &stop, true, false).unwrap();
+        for id in ["closed-a", "closed-b", "open"] {
+            room.create(Some(id), "Room", None, Some("owner"), None)
+                .unwrap();
+            let mut join = Join::new("owner", "codex");
+            join.native_session = Some("consumer-session".into());
+            room.join(id, join).unwrap();
+            if id != "open" {
+                let path = root.join(format!(".oms/threads/{id}.jsonl"));
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+                for _ in 0..20 {
+                    writeln!(file, "{}", " ".repeat(1023)).unwrap();
+                }
+                drop(file);
+                room.close(id, "owner").unwrap();
+            }
+        }
+        let consumer = &digest(b"consumer-session")[..32];
+        let bound = Selection::Bound {
+            room: "open".into(),
+            participant: "owner".into(),
+        };
+        let limit = 30_000;
+        assert!(room.discover_with_byte_limit(limit).unwrap().1);
+        assert_eq!(
+            room.selected_with_byte_limit(consumer, limit).unwrap().0,
+            bound
+        );
+        room.create(Some("open-two"), "Second", None, Some("owner"), None)
+            .unwrap();
+        let mut second = Join::new("owner", "codex");
+        second.native_session = Some("consumer-session".into());
+        room.join("open-two", second).unwrap();
+        assert_eq!(
+            room.selected_with_byte_limit(consumer, 50_000).unwrap().0,
+            Selection::Ambiguous
+        );
+        let only_closed = room.selected_with_byte_limit("absent", 50_000).unwrap().0;
+        assert_eq!(only_closed, Selection::Ambiguous);
+        let closed_path = root.join(".oms/threads/closed-a.jsonl");
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&closed_path)
+            .unwrap();
+        for seq in 0..100 {
+            writeln!(file, "{{\"thread\":\"closed-a\",\"seq\":{},\"text\":\"{}\",\"room_event\":{{\"kind\":\"received\",\"participant\":\"owner\"}}}}", seq + 100, "x".repeat(100)).unwrap();
+        }
+        drop(file);
+        assert_eq!(
+            room.selected_with_byte_limit("absent", 100_000).unwrap().0,
+            Selection::Ambiguous
+        );
+        let bytes = std::fs::read(&closed_path).unwrap();
+        assert!(!parse_tail_closed(
+            "closed-a",
+            &bytes[bytes.len() - TAIL_BYTES..],
+            bytes.len()
+        ));
+        let row = |text: &str| format!("{{\"thread\":\"room\",\"seq\":1,\"text\":\"{text}\"}}\n");
+        assert!(!parse_tail_closed(
+            "room",
+            row("closed").as_bytes(),
+            row("closed").len()
+        ));
+        let valid = b"{\"thread\":\"room\",\"seq\":1,\"role\":\"closed\"}\n";
+        assert!(parse_tail_closed("room", valid, valid.len()));
+        let mut corrupt = valid.to_vec();
+        corrupt.extend_from_slice(b"{broken}\n");
+        assert!(!parse_tail_closed("room", &corrupt, corrupt.len()));
+        corrupt.pop();
+        assert!(!parse_tail_closed("room", &corrupt, corrupt.len()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn historical_review_events_still_project() {
