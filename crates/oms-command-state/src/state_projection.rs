@@ -2804,6 +2804,7 @@ fn dashboard_text(report: &Value) -> Result<String> {
         + "\n")
 }
 
+const ATTENTION_SHOWN: usize = 8;
 fn state_text(state: &Value) -> Result<String> {
     fn n(v: &Value, key: &str) -> i128 {
         v.get(key).int().unwrap_or(0)
@@ -3095,13 +3096,22 @@ fn state_text(state: &Value) -> Result<String> {
         if ops.get("by_state").object().is_ok_and(|o| !o.is_empty()) {
             out.push_str(&format!("  by state: {}\n", counts(ops.get("by_state"))));
         }
-        for row in ops.get("needs_attention").array().unwrap_or(&[]) {
+        // Newest first and bounded: the full list belongs to agent-events.
+        let attention = ops.get("needs_attention").array().unwrap_or(&[]);
+        for row in attention.iter().rev().take(ATTENTION_SHOWN) {
             out.push_str(&format!(
                 "  ATTENTION {} {} {}/{}\n",
                 row.text("attempt_id"),
                 row.text("state"),
                 row.text("tool"),
                 row.text("provider")
+            ));
+        }
+        if attention.len() > ATTENTION_SHOWN {
+            out.push_str(&format!(
+                "  +{} more: oms agent-events --repo {} list --json\n",
+                attention.len() - ATTENTION_SHOWN,
+                super::quote(state.text("repo"))
             ));
         }
     }
@@ -4130,5 +4140,36 @@ mod panel_snapshot_tests {
         assert_eq!(unknown_obs.text("completeness"), "unknown");
         assert_eq!(unknown_obs.get("revision"), &Value::Null);
         assert_eq!(unknown_obs.get("atomic"), &Value::Bool(false));
+    }
+}
+
+#[cfg(test)]
+mod state_text_tests {
+    use super::*;
+
+    #[test]
+    fn attention_lists_the_newest_attempts_and_points_at_the_rest() {
+        let rows = (0..20)
+            .map(|i| format!(r#"{{"attempt_id":"att_{i:02}","state":"blocked","tool":"patch-admit","provider":"local"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let state = json::parse(
+            format!(r#"{{"repo":"/r","agent_operations":{{"healthy":true,"total":20,"needs_attention":[{rows}]}}}}"#).as_bytes(),
+        )
+        .unwrap();
+        let text = state_text(&state).unwrap();
+        let shown = text
+            .lines()
+            .filter(|l| l.starts_with("  ATTENTION "))
+            .collect::<Vec<_>>();
+        assert_eq!(shown.len(), 8, "{text}");
+        assert!(
+            shown[0].contains("att_19") && shown[7].contains("att_12"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  +12 more: oms agent-events --repo '/r' list --json\n"),
+            "{text}"
+        );
     }
 }
