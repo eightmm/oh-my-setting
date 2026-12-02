@@ -1127,8 +1127,18 @@ pub(crate) fn resume(v: &Value, ctx: &Context<'_>) -> Output {
                         .map(|(s, n)| format!("{s}={n}"))
                         .collect::<Vec<_>>()
                         .join(" ");
+                    let dormant = matches!(
+                        plan_state.get("dormant"),
+                        oms_command_state::Value::Bool(true)
+                    );
                     lines.push(format!(
-                        "- plan: {}{}",
+                        "- plan{}: {}{}",
+                        if dormant {
+                            let idle = plan_state.get("idle_seconds").int().unwrap_or(0);
+                            format!(" [dormant (idle {}d)]", idle / 86400)
+                        } else {
+                            String::new()
+                        },
                         clip(&flat(plan_goal), 160),
                         if summary.is_empty() {
                             String::new()
@@ -1155,7 +1165,12 @@ pub(crate) fn resume(v: &Value, ctx: &Context<'_>) -> Output {
                         .array()
                         .map(|rows| rows.iter().filter_map(|row| row.str().ok()).collect())
                         .unwrap_or_default();
-                    if !actionable_ids.is_empty() {
+                    // Like a dormant task's next step, an idle plan's ids are not live work.
+                    if dormant {
+                        lines.push(
+                            "  hint: idle plan; confirm it is wanted (oms agent-plan retire --check)".into(),
+                        );
+                    } else if !actionable_ids.is_empty() {
                         lines.push(format!(
                             "  actionable: {}",
                             format_actionable(&actionable_ids)
@@ -2459,6 +2474,34 @@ mod tests {
             "{stale_out}"
         );
         assert_hint_lines_fit_80_cols(&stale_out);
+
+        // A plan with open work and no activity for 72h is dormant: its ids are
+        // not offered as live work, matching `oms state`.
+        write_plan(
+            &repo,
+            "Idle plan goal",
+            &["t1", "t2"],
+            &rfc3339_secs_ago(4 * 86400 + 60),
+        );
+        let (code, stdout, _) = resume(&json!({"cwd": repo}), &ctx);
+        assert_eq!(code, 0);
+        let idle_out = String::from_utf8(stdout).expect("utf8");
+        assert!(
+            idle_out.contains("- plan [dormant (idle 4d)]: Idle plan goal [ready=2]"),
+            "{idle_out}"
+        );
+        assert!(!idle_out.contains("actionable:"), "{idle_out}");
+        assert!(
+            idle_out.contains("oms agent-plan retire --check"),
+            "{idle_out}"
+        );
+        assert_hint_lines_fit_80_cols(&idle_out);
+        write_plan(
+            &repo,
+            "Current live plan goal",
+            &["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"],
+            &fresh_ts,
+        );
 
         // Bind a PROJECT.md contract that blocks new work (draft spec):
         // resume must report 0 actionable tasks, matching `oms state`.

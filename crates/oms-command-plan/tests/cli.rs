@@ -5101,6 +5101,16 @@ fn github_issue_links_stay_local_same_repo_and_mode_gated() {
     // link: idempotent, conflicting refs need --reason, active tasks refuse.
     let (c, _, e) = at(&r, &["link", "--task", "plain", "--issue", "11"]);
     assert_eq!(c, 0, "{e}");
+    let first = task(&r, "plain");
+    let first = first.get("history").array().unwrap().last().unwrap();
+    assert_eq!(
+        (
+            first.text("kind"),
+            first.text("after"),
+            first.text("ts").len()
+        ),
+        ("issue-linked", format!("{REPO}#11").as_str(), 20)
+    );
     let linked = plan(&r);
     let (c, o, e) = at(
         &r,

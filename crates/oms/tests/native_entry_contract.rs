@@ -370,6 +370,27 @@ fn native_state_views_use_fresh_canonical_runtime_evidence() {
         assert_eq!(std::fs::read_to_string(&packet).unwrap(), raw);
         assert_eq!(std::fs::read_to_string(&plan).unwrap(), active_plan);
     }
+    // An untouched open plan is dormant through the canonical runtime; a fresh
+    // history entry (amend leaves `updated` alone) is activity.
+    let actions = |history: &str| {
+        let raw = format!(
+            r#"{{"schema":3,"goal":"Plan objective","tasks":{{"one":{{"id":"one","title":"Task one","state":"ready","depends":[],"created":"2000-01-01T00:00:00Z","updated":"2000-01-01T00:00:00Z","history":[{history}]}}}}}}"#
+        );
+        std::fs::write(&plan, raw).unwrap();
+        let envelope = run(&["runtime", "envelope", "show", "--repo", path]);
+        envelope["next_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(actions("").contains(&"inspect_dormant_plan".to_owned()));
+    let amended = actions(&format!(r#"{{"kind":"amended","ts":"{recent}"}}"#));
+    assert!(
+        !amended.contains(&"inspect_dormant_plan".to_owned()),
+        "{amended:?}"
+    );
     let empty_plan = r#"{"schema":3,"goal":"Original plan objective","tasks":{}}"#;
     std::fs::write(&plan, empty_plan).unwrap();
     let envelope = run(&["runtime", "envelope", "show", "--repo", path]);
