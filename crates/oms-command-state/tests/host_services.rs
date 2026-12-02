@@ -2205,6 +2205,32 @@ fn state_projects_stale_task_packet_and_bounded_dated_plan() {
         "{rendered}"
     );
     assert!(!rendered.contains("t6"), "{rendered}");
+    // The same plan untouched for 72h is dormant: no actionable ids, and the
+    // runtime next action is a read, not a landing or dispatch.
+    let idle_json = plan_json.replace(&plan_updated, &stamp(4 * 86400 + 60));
+    fs::write(repo.path().join(".oms/plan/tasks.json"), &idle_json).unwrap();
+    let idle_state = state(repo.path(), &host);
+    assert_eq!(
+        idle_state.get("plan").get("dormant"),
+        &json::Value::Bool(true)
+    );
+    let (code, out, err) = run_with_host(
+        "state",
+        &args(&["--repo", &repo.path().to_string_lossy()]),
+        repo.path(),
+        &flag,
+        &mut Dummy,
+        &host,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let idle_rendered = String::from_utf8(out).unwrap();
+    assert!(
+        idle_rendered.contains("dormant: no activity for 4d;")
+            && !idle_rendered.contains("actionable now:")
+            && !idle_rendered.contains("next: oms plan-run"),
+        "{idle_rendered}"
+    );
+    fs::write(repo.path().join(".oms/plan/tasks.json"), &plan_json).unwrap();
     assert_eq!(
         fs::read_to_string(&packet_path).unwrap(),
         dormant_packet,

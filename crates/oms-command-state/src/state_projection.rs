@@ -3012,7 +3012,12 @@ fn state_text(state: &Value) -> Result<String> {
         if contract.get("bound").truth() && !contract.get("satisfied").truth() {
             out.push_str(&format!("  PROJECT contract: BLOCKED ({}; inspect: oms agent-plan --repo . status --json)\n",contract.text("blocker")));
         }
-        if let Ok(actionable) = plan.get("actionable").strings()
+        if plan.get("dormant").truth() {
+            out.push_str(&format!(
+                "  dormant: no activity for {}d; confirm the plan is still wanted before dispatching or landing (oms agent-plan retire --check)\n",
+                plan.get("idle_seconds").int().unwrap_or(0) / 86400
+            ));
+        } else if let Ok(actionable) = plan.get("actionable").strings()
             && !actionable.is_empty()
         {
             out.push_str(&format!(
