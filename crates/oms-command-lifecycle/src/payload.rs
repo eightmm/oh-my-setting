@@ -260,7 +260,16 @@ fn identity_for_digest(path: &Path, digest: &str) -> Option<(PathBuf, String)> {
     }
     let before = file.metadata().ok()?;
     let identity = stat_identity(&before)?;
-    if !before.is_file() || before.len() > 1024 * 1024 * 1024 {
+    // Judge age before reading: a same-tick rewrite during the read would keep
+    // ctime, so the clock must already be past that tick when the bytes are read.
+    if !before.is_file()
+        || before.len() > 1024 * 1024 * 1024
+        || !old_enough(
+            before.ctime(),
+            before.ctime_nsec(),
+            std::time::SystemTime::now(),
+        )
+    {
         return None;
     }
     let mut bytes = Vec::new();
@@ -272,11 +281,6 @@ fn identity_for_digest(path: &Path, digest: &str) -> Option<(PathBuf, String)> {
     if stat_identity(&after).as_ref() != Some(&identity)
         || stat_identity(&fs::symlink_metadata(path).ok()?).as_ref() != Some(&identity)
         || r::hash(&bytes) != digest
-        || !old_enough(
-            after.ctime(),
-            after.ctime_nsec(),
-            std::time::SystemTime::now(),
-        )
     {
         return None;
     }
