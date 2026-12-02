@@ -2994,7 +2994,12 @@ mod tests {
 
         run_git(
             &repo,
-            &["remote", "add", "origin", "https://example.invalid/repo.git"],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ],
         );
         run_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
 
