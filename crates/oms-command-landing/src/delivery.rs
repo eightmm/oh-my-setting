@@ -268,8 +268,11 @@ fn relay_card(c: &Context<'_>, o: &Options, result: &Result<Output>) -> Result<(
         Ok(output) => output.code,
         Err(error) => error.code,
     };
-    let state = if matches!(result, Ok(output) if output.code == 0)
-        && matches!(string(row, "state").as_str(), "passed" | "awaiting-merge")
+    let state = if (matches!(result, Ok(output) if output.code == 0)
+        && matches!(string(row, "state").as_str(), "passed" | "awaiting-merge"))
+        || (matches!(result, Ok(output) if output.code == 75)
+            && string(row, "state") == "awaiting-merge"
+            && string(row.get("update"), "reason") == "sibling-busy")
     {
         string(row, "state")
     } else {
@@ -290,10 +293,16 @@ fn relay_card(c: &Context<'_>, o: &Options, result: &Result<Output>) -> Result<(
                         .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             })
     });
+    let reason =
+        if state == "awaiting-merge" && string(row.get("update"), "reason") == "sibling-busy" {
+            " sibling-busy"
+        } else {
+            ""
+        };
     let message = if sha.is_empty() {
-        format!("land {state} (exit {code}); run oms land status")
+        format!("land {state}{reason} (exit {code}); run oms land status")
     } else {
-        format!("land {sha} {state} (exit {code}); run oms land status")
+        format!("land {sha} {state}{reason} (exit {code}); run oms land status")
     };
     let card = obj([
         ("schema", 1usize.into()),
@@ -346,6 +355,7 @@ struct Run<'a> {
     remote: &'a str,
     target: &'a str,
     ci_wait: u64,
+    sibling_wait: u64,
     head_branch: &'a str,
     local_ref: Option<&'a str>,
     from_sha: &'a str,
@@ -508,6 +518,26 @@ fn recorded_merge(
 fn receipt_has_completed_or_requested_merge(row: &V) -> bool {
     row.get("state").text() == Some("passed")
         || (row.has("merge") && row.get("merge").get("state").text() != Some("not-requested"))
+}
+
+fn has_recorded_pr_binding(r: &Run<'_>, row: &V) -> bool {
+    (row.has("merge") && row.get("merge").get("state").text() != Some("not-requested"))
+        || string(row.get("update"), "reason") == "sibling-busy"
+        || (r.o.has("expected-head") && (row.has("pr_number") || row.has("pr_url")))
+}
+
+fn validate_recorded_pr(r: &Run<'_>, row: &V, pr: Option<&V>) -> Result<()> {
+    if has_recorded_pr_binding(r, row) {
+        require(
+            row.get("pr_number").integer(true)
+                && row.get("pr_url").text().is_some_and(|url| !url.is_empty())
+                && pr.is_some_and(|pr| {
+                    pr.get("number") == row.get("pr_number") && pr.get("url") == row.get("pr_url")
+                }),
+            "open pull request differs from the recorded request identity",
+        )?;
+    }
+    Ok(())
 }
 
 fn merge_in_progress(git: &Git<'_>) -> Result<bool> {
@@ -1331,6 +1361,10 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         }
         git.transport_safe()?;
         validate_expected_head(r)?;
+        if has_recorded_pr_binding(r, row) {
+            let current = open_pr(r, &repo_arg)?;
+            validate_recorded_pr(r, row, current.as_ref())?;
+        }
         let existing = crate::review::remote_tip(git, r.destination, head_branch)?;
         if o.has("expected-head") {
             require(
@@ -1392,6 +1426,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
     }
     let scratch = storage::Temp::new("oh-my-setting-land-pr")?;
     let mut pr = open_pr(r, &repo_arg)?;
+    validate_recorded_pr(r, row, pr.as_ref())?;
     if pr.is_none() {
         require(
             !o.has("expected-head"),
@@ -1491,12 +1526,14 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         )
         .map(Pass::Done);
     };
+    validate_recorded_pr(r, row, Some(&pr))?;
     let number = pr.get("number").py();
     row.set("pr_number", pr.get("number").clone());
     row.set("pr_url", pr.get("url").clone());
     save(r.receipt, row, c.interrupted)?;
     let mut active = Some(active);
     let mut prior = None;
+    let mut sibling_busy = false;
     if r.ci_wait == 0 {
         row.set(
             "ci",
@@ -1509,6 +1546,30 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         let checkpoint = pr_observation::Checkpoint::begin(r, row, &mut active)?;
         let observed = observe_pr_ci(r, row, Duration::from_secs(r.ci_wait), Some(&checkpoint))?;
         crate::check(c.interrupted)?;
+        if matches!(observed, PrCi::Passed(_)) && o.has("merge") && !o.has("ignore-siblings") {
+            let state = c.state(r.repo)?;
+            let start = Instant::now();
+            let budget = Duration::from_secs(r.sibling_wait);
+            for root in [Some(r.repo), (state != r.repo).then_some(state.as_path())]
+                .into_iter()
+                .flatten()
+            {
+                crate::check(c.interrupted)?;
+                match c.services.wait_siblings(
+                    root,
+                    budget.saturating_sub(start.elapsed()),
+                    c.interrupted,
+                ) {
+                    Ok(()) => {}
+                    Err(e) if e.code == 75 => sibling_busy = true,
+                    Err(e) => return Err(e),
+                }
+                crate::check(c.interrupted)?;
+                if sibling_busy {
+                    break;
+                }
+            }
+        }
         let pr_observation::Reentry {
             guard,
             receipt: bytes,
@@ -1583,11 +1644,19 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         let state = c.state(r.repo)?;
         let _publication = c.services.publication_guard(&state, c.interrupted)?;
         if !o.has("ignore-siblings") {
-            c.services
-                .wait_siblings(r.repo, Duration::ZERO, c.interrupted)?;
-            if state != r.repo {
-                c.services
-                    .wait_siblings(&state, Duration::ZERO, c.interrupted)?;
+            for root in [Some(r.repo), (state != r.repo).then_some(state.as_path())]
+                .into_iter()
+                .flatten()
+            {
+                match c
+                    .services
+                    .wait_siblings(root, Duration::ZERO, c.interrupted)
+                {
+                    Ok(()) => {}
+                    Err(e) if e.code == 75 => sibling_busy = true,
+                    Err(e) => return Err(e),
+                }
+                crate::check(c.interrupted)?;
             }
         }
         // The observed verdict predates writer reentry; a rerun may have replaced it.
@@ -1605,6 +1674,25 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         if let PrCi::Failed(reason) = &fresh {
             return finish_checked(r.receipt, row, "failed", reason, c, Some(&checkpoint))
                 .map(Pass::Done);
+        }
+        if sibling_busy {
+            if !receipt_has_completed_or_requested_merge(row) {
+                row.set("merge", obj([("state", "not-requested".into())]));
+            }
+            row.set(
+                "update",
+                obj([("rc", "skipped".into()), ("reason", "sibling-busy".into())]),
+            );
+            let mut output = finish_checked(
+                r.receipt,
+                row,
+                "awaiting-merge",
+                "CI passed; sibling worktree busy; merge deferred; rerun the same command",
+                c,
+                Some(&checkpoint),
+            )?;
+            output.code = 75;
+            return Ok(Pass::Done(output));
         }
         if pr.get("isDraft") == &V::Bool(true) {
             row.set(
@@ -2494,6 +2582,7 @@ fn execute_pass(
         remote,
         target,
         ci_wait,
+        sibling_wait,
         head_branch: &head_branch,
         local_ref: local_ref.as_deref(),
         from_sha: &from_sha,
@@ -2501,6 +2590,10 @@ fn execute_pass(
         auto_update,
         updates,
     };
+    if mode == Mode::Pr && !previous.is_empty() && has_recorded_pr_binding(&ctx, &row) {
+        let pr = open_pr(&ctx, &ci::query_repo(&destination)?)?;
+        validate_recorded_pr(&ctx, &row, pr.as_ref())?;
+    }
     validate_expected_head(&ctx)?;
     if o.has("expected-head") {
         row.set("expected_head", o.get("expected-head"));

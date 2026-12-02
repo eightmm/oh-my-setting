@@ -475,6 +475,18 @@ impl Services for TestServices {
         budget: std::time::Duration,
         _: &AtomicBool,
     ) -> oms_command_landing::Result<()> {
+        if !budget.is_zero()
+            && let Some(marker) = std::env::var_os("OMS_CT_WAIT_BUSY")
+        {
+            let marker = PathBuf::from(marker);
+            if marker.exists() {
+                return Err(oms_command_landing::Error::new(
+                    75,
+                    "fixture sibling timeout",
+                ));
+            }
+            fs::write(marker, b"seen").unwrap();
+        }
         if budget.is_zero()
             && let Some(log) = std::env::var_os("OMS_CT_SIBLING_CHECKS")
         {
@@ -3431,6 +3443,7 @@ fn pr_ci_yields_to_an_independent_land_and_fences_its_receipt() {
                 "detail-malformed",
                 "late-target",
                 "late-sibling",
+                "wait-busy",
                 "late-receipt",
             ]
             .map(|s| (true, s)),
@@ -3443,7 +3456,7 @@ fn pr_ci_yields_to_an_independent_land_and_fences_its_receipt() {
             std::os::unix::fs::symlink(which("flock"), iso.bin.join("flock")).unwrap();
         }
         let (state, bare) = iso.with_remote("ci-concurrent");
-        let a = if scenario == "late-sibling" {
+        let a = if matches!(scenario, "late-sibling" | "wait-busy") {
             let pid = std::process::id().to_string();
             let (code, out, err) =
                 iso.run("scratch-worktree", &state, &["add", "--owner-pid", &pid]);
@@ -3541,7 +3554,7 @@ fn pr_ci_yields_to_an_independent_land_and_fences_its_receipt() {
             .copied()
             .filter(|s| *s != "--ignore-siblings")
             .collect::<Vec<_>>();
-        let args = if matches!(scenario, "late-sibling" | "late-receipt") {
+        let args = if matches!(scenario, "late-sibling" | "wait-busy" | "late-receipt") {
             guarded.as_slice()
         } else if merge {
             merging.as_slice()
@@ -3563,6 +3576,10 @@ fn pr_ci_yields_to_an_independent_land_and_fences_its_receipt() {
             if scenario != "late-receipt" {
                 env.push(("OMS_CT_LATE_SIBLING", state.to_str().unwrap()));
             }
+        }
+        let wait_marker = iso.home.path().join("sibling-wait-marker");
+        if scenario == "wait-busy" {
+            env.push(("OMS_CT_WAIT_BUSY", wait_marker.to_str().unwrap()));
         }
         if interrupted {
             env.push(("OMS_CT_INTERRUPT_AT", cancel.to_str().unwrap()));
@@ -3743,44 +3760,35 @@ fn pr_ci_yields_to_an_independent_land_and_fences_its_receipt() {
                 );
 
                 assert_eq!(merges(), usize::from(merge), "{context}");
-            } else if merge && scenario == "late-sibling" {
-                let bytes = fs::read(&receipt).unwrap();
-                // The legacy guard refusal leaves the original receipt byte-for-byte intact.
-                if final_result.2.contains("fixture sibling active") {
-                    assert_eq!(bytes, expected, "{context}");
-                } else {
-                    let before = V::parse(&expected).unwrap();
-                    let deferred = V::parse(&bytes).unwrap();
-                    assert_eq!(deferred.get("request").text(), Some(stamp), "{context}");
-                    assert_eq!(deferred.get("pr_number"), &7usize.into(), "{context}");
-                    assert_eq!(deferred.get("head_branch").text(), Some("a"), "{context}");
-                    assert_eq!(deferred.get("sha").text(), Some(head.as_str()), "{context}");
-                    for field in ["pr_url", "gate", "push"] {
-                        assert!(before.has(field), "missing {field} in {context}");
-                        assert_eq!(deferred.get(field), before.get(field), "{field} {context}");
-                    }
-                    assert_eq!(
-                        deferred.get("state").text(),
-                        Some("awaiting-merge"),
-                        "{context}"
-                    );
-                    let ci = deferred.get("ci");
-                    assert_eq!(ci.get("conclusion").text(), Some("success"), "{context}");
-                    assert_eq!(ci.get("run_id"), &99usize.into(), "{context}");
-                    assert_eq!(
-                        deferred.get("merge").get("state").text(),
-                        Some("not-requested"),
-                        "{context}"
-                    );
-                    let update = deferred.get("update");
-                    assert_eq!(update.get("rc").text(), Some("skipped"), "{context}");
-                    assert_eq!(
-                        update.get("reason").text(),
-                        Some("sibling-busy"),
-                        "{context}"
-                    );
-                    assert!(final_result.1.contains("merge deferred"), "{context}");
+            } else if matches!(scenario, "late-sibling" | "wait-busy") {
+                assert_eq!(final_result.0, 75, "{context}");
+                let before = V::parse(&expected).unwrap();
+                let row = V::parse(&fs::read(&receipt).unwrap()).unwrap();
+                assert_eq!(row.get("request").text(), Some(stamp), "{context}");
+                assert_eq!(row.get("pr_number"), &7usize.into(), "{context}");
+                assert_eq!(row.get("head_branch").text(), Some("a"), "{context}");
+                assert_eq!(row.get("sha").text(), Some(head.as_str()), "{context}");
+                for field in ["pr_url", "gate", "push"] {
+                    assert!(before.has(field), "missing {field} in {context}");
+                    assert_eq!(row.get(field), before.get(field), "{field} {context}");
                 }
+                assert_eq!(row.get("state").text(), Some("awaiting-merge"), "{context}");
+                let ci = row.get("ci");
+                assert_eq!(ci.get("conclusion").text(), Some("success"), "{context}");
+                assert_eq!(ci.get("run_id"), &99usize.into(), "{context}");
+                assert_eq!(
+                    row.get("merge").get("state").text(),
+                    Some("not-requested"),
+                    "{context}"
+                );
+                let update = row.get("update");
+                assert_eq!(update.get("rc").text(), Some("skipped"), "{context}");
+                assert_eq!(
+                    update.get("reason").text(),
+                    Some("sibling-busy"),
+                    "{context}"
+                );
+                assert!(final_result.1.contains("merge deferred"), "{context}");
                 assert_eq!(merges(), 0, "{context}");
                 assert_eq!(
                     iso.git_out(&bare, &["rev-parse", "refs/heads/a"]),
@@ -9296,5 +9304,146 @@ fn expected_head_pre_merge_refusal_does_not_record_request() {
         !fs::read_to_string(&f.log)
             .unwrap_or_default()
             .contains("pr merge")
+    );
+}
+
+#[test]
+fn pr_nothing_to_land_replays_without_pr_effects() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(&f.repo, &["reset", "--hard", &f.base]);
+    let args = ["--pr", "--head-branch", "feature"];
+    let first = f.land(&args);
+    assert_eq!(first.0, 0, "{first:?}");
+    let gates = fs::read(f.iso.home.path().join("land-gates")).unwrap();
+    let before = fs::read_to_string(&f.log).unwrap_or_default();
+    let second = f.land(&args);
+    assert_eq!(second.0, 0, "{second:?}");
+    assert_eq!(
+        fs::read(f.iso.home.path().join("land-gates")).unwrap(),
+        gates
+    );
+    let after = fs::read_to_string(&f.log).unwrap_or_default();
+    for command in ["pr create", "pr merge"] {
+        assert_eq!(before.matches(command).count(), 0);
+        assert_eq!(after.matches(command).count(), 0);
+    }
+}
+
+#[test]
+fn pr_replacement_cannot_inherit_requested_merge() {
+    let f = TargetMoveFixture::new(1, false);
+    let script = fs::read_to_string(&f.gh)
+        .unwrap()
+        .replace("\"pr merge\")", "\"pr merge\")\n    exit 1");
+    fs::write(&f.gh, script).unwrap();
+    let first = f.land(&["--pr", "--head-branch", "feature", "--merge"]);
+    assert_ne!(first.0, 0, "{first:?}");
+    let original = f.receipt(&f.head);
+    assert_eq!(original.get("merge").get("state").text(), Some("requested"));
+    let gates = fs::read(f.iso.home.path().join("land-gates")).unwrap();
+    let before = fs::read_to_string(&f.log).unwrap();
+    let script = fs::read_to_string(&f.gh)
+        .unwrap()
+        .replace("number\":7", "number\":8")
+        .replace("pull/7", "pull/8");
+    fs::write(&f.gh, script).unwrap();
+    let retry = f.land(&[
+        "--pr",
+        "--merge",
+        "--head-branch",
+        "feature",
+        "--expected-head",
+        &f.head,
+    ]);
+    assert_ne!(retry.0, 0, "{retry:?}");
+    assert_eq!(f.receipt(&f.head), original);
+    assert_eq!(
+        fs::read(f.iso.home.path().join("land-gates")).unwrap(),
+        gates
+    );
+    let after = fs::read_to_string(&f.log).unwrap();
+    for command in ["pr create", "pr merge"] {
+        assert_eq!(
+            after.matches(command).count(),
+            before.matches(command).count(),
+            "{after}"
+        );
+    }
+}
+
+#[test]
+fn pr_busy_retry_preserves_requested_merge_and_resumes_exact_head() {
+    let f = TargetMoveFixture::new(1, false);
+    let script = fs::read_to_string(&f.gh).unwrap().replace(
+        "\"pr merge\")",
+        "\"pr merge\")\n    if [ -f \"$HOME/merge-unknown\" ]; then exit 1; fi",
+    );
+    fs::write(&f.gh, script).unwrap();
+    let unknown = f.iso.home.path().join("merge-unknown");
+    fs::write(&unknown, "").unwrap();
+    let first = f.land(&["--pr", "--head-branch", "feature", "--merge"]);
+    assert_ne!(first.0, 0, "{first:?}");
+    let original_row = f.receipt(&f.head);
+    let original = original_row.get("merge").clone();
+    let push = original_row.get("push").clone();
+    assert_eq!(original.get("state").text(), Some("requested"));
+    let gates = fs::read(f.iso.home.path().join("land-gates")).unwrap();
+    let before = fs::read_to_string(&f.log).unwrap();
+    let marker = f.iso.home.path().join("busy-marker");
+    let args = [
+        "--gate",
+        r#"git rev-parse HEAD refs/remotes/origin/main >> "$HOME/land-gates""#,
+        "--no-update",
+        "--ci-wait",
+        "2",
+        "--pr",
+        "--merge",
+        "--head-branch",
+        "feature",
+        "--expected-head",
+        &f.head,
+    ];
+    let env = [
+        ("OMS_GH_BIN", f.gh.to_str().unwrap()),
+        ("OMS_CT_WAIT_BUSY", marker.to_str().unwrap()),
+    ];
+    let busy = f.iso.run_with_services("land", &f.repo, &args, &env);
+    assert_eq!(busy.0, 75, "{busy:?}");
+    let row = f.receipt(&f.head);
+    assert_eq!(row.get("merge"), &original);
+    assert_eq!(row.get("push"), &push);
+    assert_eq!(row.get("ci").get("conclusion").text(), Some("success"));
+    assert_eq!(row.get("state").text(), Some("awaiting-merge"));
+    assert_eq!(row.get("update").get("reason").text(), Some("sibling-busy"));
+    let after = fs::read_to_string(&f.log).unwrap();
+    assert_eq!(
+        before.matches("pr merge").count(),
+        after.matches("pr merge").count()
+    );
+    assert_eq!(
+        before.matches("pr create").count(),
+        after.matches("pr create").count()
+    );
+    fs::remove_file(unknown).unwrap();
+    let resumed = f.iso.run_with_services(
+        "land",
+        &f.repo,
+        &args,
+        &[("OMS_GH_BIN", f.gh.to_str().unwrap())],
+    );
+    assert_eq!(resumed.0, 0, "{resumed:?}");
+    assert_eq!(f.receipt(&f.head).get("push"), &push);
+    let calls = fs::read_to_string(&f.log).unwrap();
+    assert_eq!(
+        calls.matches("pr create").count(),
+        before.matches("pr create").count()
+    );
+    assert_eq!(
+        calls.matches("pr merge").count(),
+        before.matches("pr merge").count() + 1
+    );
+    assert_eq!(
+        fs::read(f.iso.home.path().join("land-gates")).unwrap(),
+        gates
     );
 }
