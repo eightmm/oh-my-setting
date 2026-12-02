@@ -983,12 +983,27 @@ mod bridge_dependency_tests {
             std::fs::set_permissions(&local_helper, std::fs::Permissions::from_mode(0o700))
                 .unwrap();
         }
-        let rows = context_dependencies(
-            &repo,
-            &[PathBuf::from("vendor/main.py")],
-            found.then_some(local_helper.as_path()),
-            &AtomicBool::new(false),
-        );
+        // A sibling test forking while the copied helper was just written holds
+        // it open for writing; exec then fails briefly with ETXTBSY.
+        let mut busy = 0;
+        let rows = loop {
+            match context_dependencies(
+                &repo,
+                &[PathBuf::from("vendor/main.py")],
+                found.then_some(local_helper.as_path()),
+                &AtomicBool::new(false),
+            ) {
+                Err(e)
+                    if (e.message.contains("executable file busy")
+                        || e.message.contains("Text file busy"))
+                        && busy < 100 =>
+                {
+                    busy += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => break result,
+            }
+        };
         if found {
             assert!(
                 rows.unwrap()

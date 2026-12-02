@@ -66,6 +66,22 @@ fn which(name: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("{name} on PATH"))
 }
 
+/// Retry `Command::output` briefly on `ETXTBSY`: a sibling test thread forking
+/// while another thread has just written or copied an executable briefly holds
+/// the write descriptor open until its own `exec`.
+fn command_output(command: &mut Command) -> std::io::Result<std::process::Output> {
+    let mut busy = 0;
+    loop {
+        match command.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && busy < 100 => {
+                busy += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Scrubbed sandbox: private home and TMPDIR, PATH linking only `git` and `bash`.
 struct Isolated {
     home: TempDir,
@@ -111,7 +127,7 @@ impl Isolated {
         dir
     }
     fn git(&self, dir: &Path, args: &[&str]) {
-        let out = self.command(dir).args(args).output().expect("git");
+        let out = command_output(self.command(dir).args(args)).expect("git");
         assert!(
             out.status.success(),
             "git {args:?}: {}",
@@ -152,20 +168,21 @@ impl Isolated {
         args: &[&str],
         extra: &[(&str, &str)],
     ) -> (i32, String, String) {
-        let out = Command::new(&self.exe)
-            .args(["--exact", "child_entry", "--nocapture", "--test-threads=1"])
-            .env_clear()
-            .env("PATH", &self.bin)
-            .env("HOME", self.home.path())
-            .env("TMPDIR", &self.tmp)
-            .env("LC_ALL", "C")
-            .env("OMS_CT_TOOL", tool)
-            .env("OMS_CT_CWD", cwd)
-            .env("OMS_CT_ARGS", args.join(&SEP.to_string()))
-            .envs(extra.iter().copied())
-            .current_dir(cwd)
-            .output()
-            .expect("spawn child");
+        let out = command_output(
+            Command::new(&self.exe)
+                .args(["--exact", "child_entry", "--nocapture", "--test-threads=1"])
+                .env_clear()
+                .env("PATH", &self.bin)
+                .env("HOME", self.home.path())
+                .env("TMPDIR", &self.tmp)
+                .env("LC_ALL", "C")
+                .env("OMS_CT_TOOL", tool)
+                .env("OMS_CT_CWD", cwd)
+                .env("OMS_CT_ARGS", args.join(&SEP.to_string()))
+                .envs(extra.iter().copied())
+                .current_dir(cwd),
+        )
+        .expect("spawn child");
         let text = String::from_utf8_lossy(&out.stdout);
         let field = |k: &str| {
             text.lines()
@@ -382,11 +399,12 @@ impl Services for TestServices {
             "an unready reference monitor must block the admission verifier"
         );
         let started = std::time::Instant::now();
-        let out = Command::new(&request.argv[0])
-            .args(&request.argv[1..])
-            .current_dir(&request.cwd)
-            .output()
-            .expect("gate");
+        let out = command_output(
+            Command::new(&request.argv[0])
+                .args(&request.argv[1..])
+                .current_dir(&request.cwd),
+        )
+        .expect("gate");
         Ok(Execution {
             code: out.status.code().unwrap_or(2),
             stdout: out.stdout,
@@ -434,10 +452,9 @@ impl Services for TestServices {
             std::env::var("OMS_CT_BATCH_MOVE_FROM"),
         ) {
             assert!(
-                Command::new("git")
-                    .args(["update-ref", &branch, &new, &old])
-                    .status()
+                command_output(Command::new("git").args(["update-ref", &branch, &new, &old]))
                     .unwrap()
+                    .status
                     .success()
             );
         }
@@ -744,11 +761,7 @@ fn land_status_reports_free_lock_with_exit_one() {
 /// "missing" and "empty" validation and reaches the `Services` boundary.
 fn real_patch(iso: &Isolated, repo: &Path) -> &'static str {
     fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
-    let out = iso
-        .command(repo)
-        .args(["diff", "--binary"])
-        .output()
-        .unwrap();
+    let out = command_output(iso.command(repo).args(["diff", "--binary"])).unwrap();
     assert!(out.status.success());
     assert!(!out.stdout.is_empty());
     fs::write(repo.join("change.patch"), &out.stdout).unwrap();
@@ -848,15 +861,11 @@ fn landing_authorities_see_the_frozen_patch_and_recorded_coverage() {
         &log_env,
     );
     assert_eq!(code, 0, "{err}");
-    let base = iso
-        .command(&repo)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .unwrap();
+    let base = command_output(iso.command(&repo).args(["rev-parse", "HEAD"])).unwrap();
     let base = String::from_utf8(base.stdout).unwrap();
     let verify = "bash verify-product.sh";
     iso.git(&repo, &["apply", "--cached", patch]);
-    let tree = iso.command(&repo).arg("write-tree").output().unwrap();
+    let tree = command_output(iso.command(&repo).arg("write-tree")).unwrap();
     assert!(tree.status.success());
     let tree = String::from_utf8(tree.stdout).unwrap();
     iso.git(&repo, &["reset", "-q", "HEAD", "--", "a.txt"]);
@@ -1383,10 +1392,7 @@ fn ci_status_fails_closed_without_gh() {
 fn exact_ci_observation_binds_repo_head_run_attempt_and_rechecks_after_gets() {
     let f = FeedbackFixture::new();
     let head = String::from_utf8(
-        f.isolated
-            .command(&f.repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
+        command_output(f.isolated.command(&f.repo).args(["rev-parse", "HEAD"]))
             .unwrap()
             .stdout,
     )
@@ -1778,10 +1784,7 @@ impl FeedbackFixture {
             ],
         );
         let head = String::from_utf8(
-            isolated
-                .command(&repo)
-                .args(["rev-parse", "HEAD"])
-                .output()
+            command_output(isolated.command(&repo).args(["rev-parse", "HEAD"]))
                 .unwrap()
                 .stdout,
         )
@@ -1911,12 +1914,13 @@ esac
         let path = self.repo.join(".oms/publish/feedback.json");
         if !path.exists() {
             let tree = String::from_utf8(
-                self.isolated
-                    .command(&self.repo)
-                    .args(["rev-parse", "HEAD^{tree}"])
-                    .output()
-                    .unwrap()
-                    .stdout,
+                command_output(
+                    self.isolated
+                        .command(&self.repo)
+                        .args(["rev-parse", "HEAD^{tree}"]),
+                )
+                .unwrap()
+                .stdout,
             )
             .unwrap();
             let mut intent = obj([
@@ -2534,7 +2538,7 @@ fn change_guard_lifecycle() {
 
 impl Isolated {
     fn git_out(&self, dir: &Path, args: &[&str]) -> String {
-        let out = self.command(dir).args(args).output().expect("git");
+        let out = command_output(self.command(dir).args(args)).expect("git");
         assert!(out.status.success(), "git {args:?}");
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
@@ -3252,12 +3256,12 @@ fn target_moved_with_conflicts_aborts_and_restores_the_checkout() {
     assert!(!f.log.exists());
     assert!(!f.iso.home.path().join("land-gates").exists());
 
-    let leftover = f
-        .iso
-        .command(&f.repo)
-        .args(["merge", "--no-ff", &f.tips[0]])
-        .output()
-        .unwrap();
+    let leftover = command_output(
+        f.iso
+            .command(&f.repo)
+            .args(["merge", "--no-ff", &f.tips[0]]),
+    )
+    .unwrap();
     assert!(!leftover.status.success());
     let saved = fs::read(&merge_head).unwrap();
     let result = f.land(&["--merge"]);
