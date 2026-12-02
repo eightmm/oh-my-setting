@@ -1846,9 +1846,12 @@ impl<'a> Room<'a> {
                 let raw = reader.read_all(&opened)?;
                 bytes += raw.len();
                 store.check()?;
-                // Hex can only appear literally or via a JSON \u escape; invalid
-                // rooms cannot produce a candidate either. Charge skipped rooms normally.
+                // Only complete root logs can skip decoding: successors require
+                // publication checks, and torn rows may contain a partial consumer.
+                // Hex appears literally or via a JSON \u escape. Charge skipped rooms normally.
                 if filter
+                    && raw.ends_with(b"\n")
+                    && event["predecessor"].is_null()
                     && !raw
                         .windows(consumer.len())
                         .any(|w| w == consumer.as_bytes())
@@ -1857,7 +1860,10 @@ impl<'a> Room<'a> {
                     active += 1;
                     return Ok(());
                 }
-                let snapshot = Snapshot::decode(id, raw, opened)?;
+                let snapshot = Arc::new(Snapshot::decode(id, raw, opened)?);
+                self.snapshots
+                    .borrow_mut()
+                    .insert(id.to_owned(), Arc::clone(&snapshot));
                 let state = project(&snapshot.rows)?;
                 if !state["predecessor"].is_null() && !state.flag("carried") {
                     if TAIL_BYTES > byte_limit.saturating_sub(bytes) {
@@ -2340,10 +2346,16 @@ mod optimization_tests {
         };
         let limit = 30_000;
         assert!(room.discover_with_byte_limit(limit).unwrap().1);
+        room.snapshots.borrow_mut().clear();
         assert_eq!(
             room.selected_with_byte_limit(consumer, limit).unwrap().0,
             bound
         );
+        assert_eq!(
+            room.selected_with_byte_limit(consumer, 1).unwrap().0,
+            Selection::Ambiguous
+        );
+        assert!(room.snapshots.borrow().contains_key("open"));
         room.create(Some("open-two"), "Second", None, Some("owner"), None)
             .unwrap();
         let mut second = Join::new("owner", "codex");
@@ -2362,12 +2374,19 @@ mod optimization_tests {
             .open(&closed_path)
             .unwrap();
         for seq in 0..100 {
-            writeln!(file, "{{\"thread\":\"closed-a\",\"seq\":{},\"text\":\"{}\",\"room_event\":{{\"kind\":\"received\",\"participant\":\"owner\"}}}}", seq + 100, "x".repeat(100)).unwrap();
+            writeln!(file, "{{\"thread\":\"closed-a\",\"seq\":{},\"text\":\"{}\",\"room_event\":{{\"kind\":\"received\",\"participant\":\"owner\",\"messages\":[]}}}}", seq + 100, "x".repeat(100)).unwrap();
         }
         drop(file);
         assert_eq!(
             room.selected_with_byte_limit("absent", 100_000).unwrap().0,
             Selection::Ambiguous
+        );
+        let (states, incomplete, _) = room.selection_scan("absent", 100_000).unwrap();
+        assert!(!incomplete);
+        assert!(
+            states
+                .iter()
+                .any(|state| state.text("id") == "closed-a" && state.flag("closed"))
         );
         let bytes = std::fs::read(&closed_path).unwrap();
         assert!(!parse_tail_closed(
@@ -2467,7 +2486,13 @@ mod optimization_tests {
             .append(true)
             .open(root.join(".oms/threads/other.jsonl"))
             .unwrap();
-        writeln!(file, "{}\n{{broken}}", " ".repeat(20_000)).unwrap();
+        writeln!(
+            file,
+            "{}\n{{broken}}\n{}",
+            " ".repeat(20_000),
+            " ".repeat(20_000)
+        )
+        .unwrap();
         drop(file);
         let consumer = &digest(b"consumer-session")[..32];
         assert_eq!(
@@ -2476,6 +2501,27 @@ mod optimization_tests {
                 room: "candidate".into(),
                 participant: "owner".into()
             }
+        );
+        let path = root.join(".oms/threads/other.jsonl");
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, [original.as_slice(), b"{torn"].concat()).unwrap();
+        assert_eq!(
+            room.selected(Some(consumer), None, None).unwrap().0,
+            Selection::Ambiguous
+        );
+
+        room.create(
+            Some("successor"),
+            "Successor",
+            None,
+            Some("owner"),
+            Some("missing"),
+        )
+        .unwrap();
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(
+            room.selected(Some(consumer), None, None).unwrap().0,
+            Selection::Ambiguous
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
