@@ -942,6 +942,44 @@ fn inbox_recommends_sealing_only_eligible_live_journal_rows() {
 }
 
 #[test]
+fn inbox_defers_week_old_automatic_memory_proposals() {
+    let repo = TempRepo::new();
+    seed(repo.path());
+    let flag = AtomicBool::new(false);
+    let shared = repo.path().join(".oms/memory/shared.md");
+    // Rewrite the newest note's header stamp; the event id keeps its identity.
+    let note = |body: &str, stamp: Option<&str>| {
+        let (code, _, error) = oms_command_memory::append_project_note(
+            repo.path(),
+            "agent",
+            "task_close",
+            body,
+            &flag,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&error));
+        if let Some(stamp) = stamp {
+            let mut text = fs::read_to_string(&shared).unwrap();
+            let at = text.rfind("\n## ").unwrap() + 4;
+            text.replace_range(at..at + stamp.len(), stamp);
+            fs::write(&shared, text).unwrap();
+        }
+    };
+    note("old-close", Some("2026-01-01T00:00:00Z"));
+    note("future-close", Some("2999-01-01T00:00:00Z"));
+    note("fresh-close", None);
+    let memory = view_json("state", repo.path()).get("memory_review").clone();
+    assert!(memory.get("pending").is_int(3), "{memory:?}");
+    assert!(memory.get("aged").is_int(1), "{memory:?}");
+    let inbox = view_json("inbox", repo.path());
+    let items = inbox.get("items").array().unwrap();
+    let item = |code: &str| items.iter().find(|i| i.text("code") == code).unwrap();
+    assert_eq!(item("pending-memory-review").text("priority"), "P2");
+    assert!(item("pending-memory-review").get("count").is_int(2));
+    assert_eq!(item("aged-memory-review").text("priority"), "P3");
+    assert!(item("aged-memory-review").get("count").is_int(1));
+}
+
+#[test]
 fn inbox_projects_pending_memory_review_without_accepting_or_copying_notes() {
     let repo = TempRepo::new();
     seed(repo.path());

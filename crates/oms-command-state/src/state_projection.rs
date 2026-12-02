@@ -959,8 +959,19 @@ pub(super) fn extra_attention(state: &Value, repo: &Path, items: &mut Vec<Value>
             command,
         );
     } else {
-        let pending = memory.get("pending").int().unwrap_or(0) as usize;
+        let aged = memory.get("aged").int().unwrap_or(0).max(0) as usize;
+        let pending =
+            (memory.get("pending").int().unwrap_or(0).max(0) as usize).saturating_sub(aged);
         let skipped = memory.get("skipped").int().unwrap_or(0) as usize;
+        add(
+            "P3",
+            "aged-memory-review",
+            aged,
+            format!(
+                "{aged} automatic memory proposal(s) recorded over 7d ago await review; unverified"
+            ),
+            command.clone(),
+        );
         add(
             "P2",
             "pending-memory-review",

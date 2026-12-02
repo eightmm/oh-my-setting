@@ -93,8 +93,22 @@ const VIEW_PENDING_MAX: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingReviewSummary {
     pub pending: usize,
+    /// Pending task-close or distill proposals recorded at least a week ago.
+    /// Corrections, imports and missing or future stamps never age.
+    pub aged: usize,
     pub skipped: usize,
     pub candidate_fingerprints: Vec<String>,
+}
+
+const AGED_PROPOSAL_SECONDS: i64 = 7 * 86400;
+
+fn aged(items: &[Value], now: i64) -> usize {
+    items
+        .iter()
+        .filter(|r| matches!(r["origin"].as_str(), Some("task-close" | "distill")))
+        .filter_map(|r| chrono::DateTime::parse_from_rfc3339(r["recorded"].as_str()?).ok())
+        .filter(|t| now - t.timestamp() >= AGED_PROPOSAL_SECONDS)
+        .count()
 }
 
 pub(crate) fn parse_review_rows(bytes: &[u8]) -> (Vec<Value>, usize) {
@@ -149,8 +163,13 @@ pub fn pending_review(
             .collect();
         candidate_fingerprints.sort();
         candidate_fingerprints.dedup();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
         Ok(PendingReviewSummary {
             pending: items.len(),
+            aged: aged(&items, now),
             skipped,
             candidate_fingerprints,
         })
