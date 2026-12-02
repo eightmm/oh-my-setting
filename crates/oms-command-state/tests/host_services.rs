@@ -944,6 +944,14 @@ fn inbox_defers_week_old_expired_agent_attempts_and_counts_only_p1_p2() {
     let expired = item("expired-attempts").expect("aged agent attempt is P3");
     assert_eq!(expired.text("priority"), "P3");
     assert_eq!(expired.get("count").int().unwrap(), 1);
+    // The unfiltered list returns every attempt ever recorded.
+    for row in [&live, &expired] {
+        assert!(
+            row.text("command")
+                .ends_with(" list --state blocked --json"),
+            "{row:?}"
+        );
+    }
     let urgent = items
         .iter()
         .filter(|i| ["P1", "P2"].contains(&i.text("priority")))
