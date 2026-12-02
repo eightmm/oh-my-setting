@@ -17,21 +17,27 @@ impl V {
         Self::parse_with_depth(bytes, 1024)
     }
     pub(crate) fn parse_with_depth(bytes: &[u8], depth: usize) -> Result<Self, String> {
-        fn convert(v: &Json) -> V {
-            match v {
+        fn convert(mut v: Json) -> V {
+            match &mut v {
                 Json::Null => V::Null,
                 Json::Bool(b) => V::Bool(*b),
-                Json::Number(n) => V::Num(if n == "-0" { "0".into() } else { n.clone() }),
-                Json::String(s) => V::Str(s.clone()),
-                Json::Array(a) => V::Arr(a.iter().map(convert).collect()),
-                Json::Object(o) => V::Obj(o.iter().map(|(k, v)| (k.clone(), convert(v))).collect()),
+                Json::Number(n) if n == "-0" => V::Num("0".into()),
+                Json::Number(n) => V::Num(std::mem::take(n)),
+                Json::String(s) => V::Str(std::mem::take(s)),
+                Json::Array(a) => V::Arr(std::mem::take(a).into_iter().map(convert).collect()),
+                Json::Object(o) => V::Obj(
+                    std::mem::take(o)
+                        .into_iter()
+                        .map(|(k, v)| (k, convert(v)))
+                        .collect(),
+                ),
             }
         }
         if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
             return Err("invalid JSON".into());
         }
         oms_context::parse_experiment_json_with_depth(bytes, usize::MAX, depth)
-            .map(|v| convert(&v))
+            .map(convert)
             .map_err(|_| "invalid JSON".into())
     }
     pub fn get(&self, key: &str) -> &Self {

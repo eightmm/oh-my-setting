@@ -1909,22 +1909,76 @@ pub(crate) fn work_items(
         || raw_plan
             .as_ref()
             .is_some_and(|v| v["plan_id"] != report["plan_id"]);
+    // A corrupt index or a result row naming no valid task is unknown, never
+    // permission for the local landing fallback below.
+    let mut index_ok = true;
     let indexed = results::index_rows(repo).unwrap_or_else(|_| {
         partial = true;
+        index_ok = false;
         vec![]
     });
     let mut latest = BTreeMap::new();
     for row in &indexed {
-        if row["kind"] == "panel-result"
-            && let Some(id) = row["task_id"].as_str()
-        {
-            latest.insert(id, row);
+        if row["kind"] == "panel-result" {
+            match row["task_id"].as_str().filter(|id| valid_work_item_id(id)) {
+                Some(id) => {
+                    latest.insert(id, row);
+                }
+                None => {
+                    partial = true;
+                    index_ok = false;
+                }
+            }
         }
     }
     let mut ids = BTreeMap::new();
     for task in tasks {
         if let Some(id) = task["id"].as_str().filter(|id| valid_work_item_id(id)) {
             *ids.entry(id).or_insert(0usize) += 1;
+        }
+    }
+    let same_task_of = |task: &Value, id: &str| {
+        let hash = task["task_sha256"]
+            .as_str()
+            .filter(|s| oms_command_plan::json::hex(s, 64))
+            .map(str::to_owned);
+        let recorded = raw_plan.as_ref().filter(|plan| {
+            plan_id.is_some()
+                && plan["plan_id"] == report["plan_id"]
+                && plan["tasks"][id]["id"] == id
+        });
+        let same = recorded.zip(hash.as_deref()).is_some_and(|(plan, hash)| {
+            serde_json::to_vec(&plan["tasks"][id])
+                .ok()
+                .is_some_and(|raw| {
+                    oms_command_plan::stored_task_revision(&raw).is_ok_and(|value| value == hash)
+                })
+        });
+        (hash, recorded, same)
+    };
+    // Done tasks with no panel result at all may carry exact local landing
+    // proof; a stronger stored result, valid or not, always wins.
+    let mut landings = BTreeMap::new();
+    if let Some(plan_id) = plan_id.filter(|_| index_ok) {
+        let candidates = tasks
+            .iter()
+            .filter_map(|task| {
+                let id = task["id"].as_str().filter(|id| ids.get(id) == Some(&1))?;
+                let (hash, _, same) = same_task_of(task, id);
+                (task["state"] == "done"
+                    && task["completion_verified"] != false
+                    && !latest.contains_key(id)
+                    && same)
+                    .then(|| (id.to_owned(), hash.expect("same task has a hash")))
+            })
+            .take(MAX_WORK_ITEMS)
+            .collect::<Vec<_>>();
+        if !candidates.is_empty() {
+            match services.plan_local_landings(repo, plan_id, &candidates, stop) {
+                Ok(proven) => landings.extend(proven),
+                Err(e) if e.code == 130 => return Err(e),
+                Err(_) => (),
+            }
         }
     }
     let mut items = Vec::new();
@@ -1964,21 +2018,8 @@ pub(crate) fn work_items(
                 })
         });
         let issue = work_github_reference(&task["issue"]);
-        let task_hash = task["task_sha256"]
-            .as_str()
-            .filter(|s| oms_command_plan::json::hex(s, 64));
-        let recorded = raw_plan.as_ref().filter(|plan| {
-            plan_id.is_some()
-                && plan["plan_id"] == report["plan_id"]
-                && plan["tasks"][id]["id"] == id
-        });
-        let same_task = recorded.zip(task_hash).is_some_and(|(plan, hash)| {
-            serde_json::to_vec(&plan["tasks"][id])
-                .ok()
-                .is_some_and(|raw| {
-                    oms_command_plan::stored_task_revision(&raw).is_ok_and(|value| value == hash)
-                })
-        });
+        let (task_hash, recorded, same_task) = same_task_of(task, id);
+        let task_hash = task_hash.as_deref();
         let mut result = Value::Null;
         if let Some(row) = latest.get(id) {
             if let (Some(store), Some(plan)) = (&store, recorded)
@@ -1993,6 +2034,12 @@ pub(crate) fn work_items(
                 partial = true;
             }
         }
+        let local = result
+            .is_null()
+            .then(|| landings.get(id))
+            .flatten()
+            .inspect(|receipt| result = json!({"outcome":"completed","revision":receipt}))
+            .is_some();
         let outcome = result["outcome"]
             .as_str()
             .filter(|s| matches!(*s, "accepted" | "completed" | "failed" | "rejected"));
@@ -2000,7 +2047,11 @@ pub(crate) fn work_items(
             partial = true;
             result = Value::Null;
         }
-        let verification = work_verification(task, &result);
+        let verification = if local {
+            Some("passed")
+        } else {
+            work_verification(task, &result)
+        };
         partial |= state.is_none()
             || title.is_null()
             || depends.is_none()
@@ -2640,6 +2691,8 @@ mod tests {
     fn work_items_projection_verifies_bindings_rejects_false_joins_and_enforces_budget() {
         struct PlanFixture {
             plan: Result<Value>,
+            landings: Option<Vec<(String, String)>>,
+            asked: std::cell::RefCell<Vec<Vec<(String, String)>>>,
         }
         impl PeerExecutor for PlanFixture {
             fn execute(&self, _: &ExecutionRequest, _: &AtomicBool) -> Result<CommandOutput> {
@@ -2647,6 +2700,18 @@ mod tests {
             }
         }
         impl Services for PlanFixture {
+            fn plan_local_landings(
+                &self,
+                _: &Path,
+                _: &str,
+                tasks: &[(String, String)],
+                _: &AtomicBool,
+            ) -> Result<Vec<(String, String)>> {
+                self.asked.borrow_mut().push(tasks.to_vec());
+                self.landings
+                    .clone()
+                    .ok_or_else(|| Error::new("landing proof unavailable"))
+            }
             fn command(
                 &self,
                 cmd: NativeCommand,
@@ -2674,8 +2739,12 @@ mod tests {
         let tmp = TempDir::new("desktop-work-items");
         let repo = &tmp.0;
         let run = |plan: Result<Value>| {
-            let (_, out, _) =
-                work_items(repo, &PlanFixture { plan }, &AtomicBool::new(false)).unwrap();
+            let fixture = PlanFixture {
+                plan,
+                landings: None,
+                asked: Default::default(),
+            };
+            let (_, out, _) = work_items(repo, &fixture, &AtomicBool::new(false)).unwrap();
             serde_json::from_slice::<Value>(&out).unwrap()
         };
         let read = |plan: &Value, tasks: Vec<Value>| {
@@ -2801,6 +2870,63 @@ mod tests {
         let bad = read(&plan, vec![changed]);
         assert_eq!(bad["items"][0]["verification"], "unverified");
         assert!(bad["items"][0]["depends"].is_null());
+        // Exact local Plan landing proof is only a fallback for a done task
+        // with no panel result; a stored result or unreadable index wins.
+        let done = json!({"id":"task-d","title":"Landed","state":"done","depends":[]});
+        let done_plan = json!({"plan_id":plan["plan_id"],"tasks":{"task-d":done}});
+        std::fs::write(repo.join(".oms/plan/tasks.json"), done_plan.to_string()).unwrap();
+        let done_row = report_row(&done);
+        let landing = |landings: Option<Vec<(String, String)>>| {
+            let fixture = PlanFixture {
+                plan: Ok(json!({"schema":1,"plan_id":plan["plan_id"],"tasks":[done_row.clone()]})),
+                landings,
+                asked: Default::default(),
+            };
+            let (_, out, _) = work_items(repo, &fixture, &AtomicBool::new(false)).unwrap();
+            let asked = fixture.asked.take();
+            (serde_json::from_slice::<Value>(&out).unwrap(), asked)
+        };
+        let proof = vec![("task-d".to_owned(), "e".repeat(64))];
+        let (unproven, asked) = landing(Some(vec![]));
+        assert_eq!(
+            asked,
+            [[(
+                "task-d".to_owned(),
+                done_row["task_sha256"].as_str().unwrap().to_owned()
+            )]]
+        );
+        assert!(unproven["items"][0]["result"].is_null());
+        let (proven, _) = landing(Some(proof.clone()));
+        assert_eq!(proven["availability"], "ready");
+        assert_eq!(proven["items"][0]["result"], "completed");
+        assert_eq!(proven["items"][0]["verification"], "passed");
+        assert_ne!(
+            proven["items"][0]["revision"],
+            unproven["items"][0]["revision"]
+        );
+        assert!(landing(None).0["items"][0]["result"].is_null());
+        let index = repo.join(".oms/artifacts/index.jsonl");
+        let healthy = std::fs::read(&index).unwrap();
+        let with_index = |row: String| {
+            std::fs::write(
+                &index,
+                format!("{}{row}\n", String::from_utf8_lossy(&healthy)),
+            )
+            .unwrap()
+        };
+        let stronger = json!({"kind":"panel-result","task_id":"task-d","artifact":"missing.json","artifact_sha256":"0".repeat(64)});
+        with_index(stronger.to_string());
+        let (kept, asked) = landing(Some(proof.clone()));
+        assert!(asked.is_empty() && kept["items"][0]["result"].is_null());
+        // An unresolved result naming an invalid task id is unknown, not permission.
+        with_index(json!({"kind":"panel-result","task_id":"bad id/..","artifact":"x"}).to_string());
+        let (unresolved, asked) = landing(Some(proof.clone()));
+        assert!(asked.is_empty() && unresolved["items"][0]["result"].is_null());
+        assert_eq!(unresolved["availability"], "partial");
+        std::fs::write(&index, b"{corrupt\n").unwrap();
+        let (unknown, asked) = landing(Some(proof));
+        assert!(asked.is_empty() && unknown["items"][0]["result"].is_null());
+        assert_eq!(unknown["availability"], "partial");
         let many = (0..90)
             .map(|i| {
                 json!({"id":format!("t{i}"),"title":"줄🌐".repeat(80),"state":"ready",
