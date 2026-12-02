@@ -5208,7 +5208,10 @@ esac
             &source,
             host,
         );
-        read(&ledger_path)
+        let published = read(&ledger_path);
+        // Seeds carry no `ran_at`: its presence proves the sweep published.
+        assert!(published["ran_at"].is_string(), "{published}");
+        published
     };
     // No callback: kept keys survive; an absent key is not written as null.
     write(
