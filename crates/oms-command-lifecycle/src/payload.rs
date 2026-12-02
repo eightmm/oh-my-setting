@@ -942,6 +942,9 @@ mod tests {
         let wrapper = root.0.join("frontdoor");
         let stat = root.0.join("stat");
         write(&executable, b"#!/bin/sh\nexit 0\n");
+        if fs::metadata(&executable).unwrap().ctime_nsec() == 0 {
+            return; // whole-second timestamps never get a fast path
+        }
         std::os::unix::fs::symlink("/usr/bin/stat", &stat).unwrap();
         // Capture like install does: only once the last write is old_enough, so a
         // later mutation cannot land in the same coarse timestamp tick.
