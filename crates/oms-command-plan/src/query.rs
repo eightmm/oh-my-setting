@@ -910,6 +910,12 @@ impl Plan<'_> {
             v.get("cancelled_count").int()?,
             v.get("unfinished_count").int()?
         ));
+        if v.get("dormant").truth() {
+            lines.push(format!(
+                "dormant: no activity for {}d; confirm the plan is still wanted (oms agent-plan retire --check)",
+                v.get("idle_seconds").int()? / 86400
+            ));
+        }
         let ready = v.get("actionable").strings()?;
         lines.push(format!(
             "ready now: {}",
