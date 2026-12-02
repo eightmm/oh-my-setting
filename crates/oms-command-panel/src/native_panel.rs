@@ -4733,10 +4733,12 @@ fn match_panel_words(mut words: Vec<String>, canon_repo: &Path) -> Option<PaneMo
     } else if head == "oms" {
         let mut start = 1;
         if words.get(start).map(String::as_str) == Some("--oms-dispatch") {
-            if words.get(start + 3).map(String::as_str) != Some("--") {
-                return None;
-            }
-            start += 4;
+            let args: Vec<std::ffi::OsString> = words[start..]
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect();
+            let prefix = oms_safe_fs::parse_dispatch_prefix(&args).ok()?;
+            start += prefix.delimiter + 1;
         }
         if words.get(start).map(String::as_str) != Some("panel") {
             return None;
@@ -10241,6 +10243,17 @@ exec /bin/sleep 30
             false,
         );
         assert_eq!(super::match_panel_command(&watch_cmd, &dir.0), Some(true));
+
+        let verified_cmd = launch_cmd.replacen(
+            " '--' 'panel'",
+            &format!(" '--verified-oms' '{}' '--' 'panel'", "a".repeat(64)),
+            1,
+        );
+        assert_ne!(verified_cmd, launch_cmd);
+        assert_eq!(
+            super::match_panel_command(&verified_cmd, &dir.0),
+            Some(false)
+        );
 
         let hud = super::hud_status_right(&prefix, &dir.0);
         assert!(hud.contains("--oms-dispatch"));

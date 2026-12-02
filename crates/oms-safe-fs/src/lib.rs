@@ -921,6 +921,54 @@ fn confirm_eof(file: &mut std::fs::File) -> Result<(), ReadDetail> {
     }
 }
 
+/// Parsed private dispatch prefix. Indices refer to the argument slice beginning
+/// with `--oms-dispatch`; the caller retains ownership of the arguments.
+pub struct DispatchPrefix {
+    pub delimiter: usize,
+    pub verified_oms: Option<usize>,
+    pub panel_custody: Option<usize>,
+}
+
+/// Invalid private dispatch prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidDispatchPrefix;
+
+/// Parse a private dispatch prefix, rejecting malformed optional fields.
+pub fn parse_dispatch_prefix(
+    args: &[std::ffi::OsString],
+) -> Result<DispatchPrefix, InvalidDispatchPrefix> {
+    use std::os::unix::ffi::OsStrExt;
+    if args.len() < 5 || args[0] != "--oms-dispatch" {
+        return Err(InvalidDispatchPrefix);
+    }
+    let mut index = 3;
+    let mut verified_oms = None;
+    let mut panel_custody = None;
+    while args.get(index).is_some_and(|v| v != "--") {
+        let value = args.get(index + 1).ok_or(InvalidDispatchPrefix)?;
+        if args[index] == "--verified-oms" && verified_oms.is_none() {
+            let bytes = value.as_bytes();
+            if bytes.len() != 64 || !bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(InvalidDispatchPrefix);
+            }
+            verified_oms = Some(index + 1);
+        } else if args[index] == "--panel-custody" && panel_custody.is_none() {
+            panel_custody = Some(index + 1);
+        } else {
+            return Err(InvalidDispatchPrefix);
+        }
+        index += 2;
+    }
+    if args.get(index).is_none_or(|v| v != "--") || args.len() <= index + 1 {
+        return Err(InvalidDispatchPrefix);
+    }
+    Ok(DispatchPrefix {
+        delimiter: index,
+        verified_oms,
+        panel_custody,
+    })
+}
+
 /// Return `(--oms-dispatch, <source>, <rev>, --)` args when `exe` is a verified
 /// staged payload under `<source>/target/oms-native/<rev>/oms`, so child processes
 /// carry source authority rather than failing as bare direct binary calls.
@@ -989,6 +1037,42 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn dispatch_prefix_accepts_optional_fields_and_rejects_bad_digests() {
+        let digest = "a".repeat(64);
+        let make = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        let plain = make(&["--oms-dispatch", "/root", "rev", "--", "panel"]);
+        assert_eq!(parse_dispatch_prefix(&plain).unwrap().delimiter, 3);
+        let verified = make(&[
+            "--oms-dispatch",
+            "/root",
+            "rev",
+            "--verified-oms",
+            &digest,
+            "--panel-custody",
+            "locator",
+            "--",
+            "panel",
+        ]);
+        let parsed = parse_dispatch_prefix(&verified).unwrap();
+        assert_eq!(
+            (parsed.delimiter, parsed.verified_oms, parsed.panel_custody),
+            (7, Some(4), Some(6))
+        );
+        for invalid in ["abc", &"A".repeat(64), &"g".repeat(64)] {
+            let args = make(&[
+                "--oms-dispatch",
+                "/root",
+                "rev",
+                "--verified-oms",
+                invalid,
+                "--",
+                "panel",
+            ]);
+            assert!(parse_dispatch_prefix(&args).is_err());
         }
     }
 

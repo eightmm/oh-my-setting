@@ -2174,6 +2174,41 @@ fn public_slurm_lint_preserves_static_modes_source_roots_and_raw_arguments() {
     assert!(!f.0.join("executed").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn dispatch_digest_assertion_is_bound_to_manifest_and_running_inode() {
+    let fixture = Fixture::new();
+    let rev = "1111111111111111111111111111111111111111";
+    let fake = "a".repeat(64);
+    let dir = fixture.binary().parent().unwrap().to_owned();
+    std::fs::write(
+        dir.join("manifest.json"),
+        format!(
+            "{{\"schema\":1,\"source_commit\":\"{rev}\",\"artifacts\":{{\"oms\":\"{fake}\"}}}}"
+        ),
+    )
+    .unwrap();
+    let run = |assertion: Option<&str>| {
+        let mut cmd = Command::new(fixture.binary());
+        cmd.args(["--oms-dispatch"]).arg(&fixture.0).arg(rev);
+        if let Some(digest) = assertion {
+            cmd.args(["--verified-oms", digest]);
+        }
+        cmd.args(["--", "list"]).output().unwrap()
+    };
+    assert!(run(Some(&fake)).status.success());
+    for digest in [None, Some("b".repeat(64).as_str())] {
+        let output = run(digest);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("digest mismatch"));
+    }
+    let output = run(Some("BAD"));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid private dispatch invocation")
+    );
+}
+
 #[test]
 fn private_dispatch_accepts_verified_companions() {
     let fixture = Fixture::new();
@@ -3635,7 +3670,7 @@ fn sample(pid: u32) -> (u32, String) {
     (fields[1].parse().unwrap(), fields[19].into())
 }
 fn main() -> io::Result<()> {
-    assert!(!env::args_os().any(|v| v == "--panel-custody"));
+    assert!(!env::args_os().any(|v| v == "--panel-custody" || v == "--verified-oms"));
     assert!(!fs::read_dir("/proc/self/fd")?.flatten().any(|fd| {
         fs::read_link(fd.path()).ok().is_some_and(|path| path.to_string_lossy().starts_with("socket:"))
     }));
