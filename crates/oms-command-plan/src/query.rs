@@ -1434,10 +1434,11 @@ pub const DORMANT_PLAN_SECONDS: i128 = 72 * 3600;
 
 /// Idle seconds of a plan whose open work has gone untouched: no task is
 /// claimed, running or landing, one is ready, in review or blocked, and the
-/// newest plan or task stamp is at least 72h old. Inactivity, not obsolescence:
+/// newest plan, task or task-history stamp is at least 72h old (amend and
+/// link record history without touching `updated`). Inactivity, not obsolescence:
 /// it only changes what is suggested. Every present stamp counts; a non-text,
 /// unparseable or future one, or none at all, is never dormant.
-fn dormant_idle(plan: &Value, tasks: &[Value], now: &str) -> Option<i128> {
+fn dormant_idle<'a>(plan: &'a Value, tasks: &'a [Value], now: &str) -> Option<i128> {
     let now = parse_ts(now)?;
     let states = || tasks.iter().map(|t| t.text("state"));
     if states().any(|s| matches!(s, "claimed" | "running" | "landing"))
@@ -1446,9 +1447,11 @@ fn dormant_idle(plan: &Value, tasks: &[Value], now: &str) -> Option<i128> {
         return None;
     }
     let mut latest = None;
+    let history = |t: &'a Value| t.get("history").array().unwrap_or(&[]).iter();
     let stamps = [(plan, "updated_at"), (plan, "updated")]
         .into_iter()
-        .chain(tasks.iter().flat_map(|t| [(t, "created"), (t, "updated")]));
+        .chain(tasks.iter().flat_map(|t| [(t, "created"), (t, "updated")]))
+        .chain(tasks.iter().flat_map(history).map(|h| (h, "ts")));
     for stamp in stamps.map(|(owner, field)| owner.get(field)) {
         let stamp = match stamp {
             Value::Null => continue,
@@ -1532,6 +1535,14 @@ mod dormant_tests {
             assert_eq!(created(string(bad)), None, "created {bad}");
         }
         assert_eq!(created(number(1)), None, "non-text created");
+        let amended = |ts: &str| {
+            let mut task = task("ready", "2026-11-01T00:00:00Z");
+            let entry = object([("kind", string("amended")), ("ts", string(ts))]);
+            task.set("history", Value::Array(vec![entry])).unwrap();
+            dormant_idle(&empty(), &[task], now)
+        };
+        assert_eq!(amended("2026-12-03T23:00:00Z"), None, "fresh amend");
+        assert_eq!(amended("2026-11-15T00:00:00Z"), Some(19 * 86400));
         let numeric = object([("updated_at", number(1))]);
         assert_eq!(dormant_idle(&numeric, &old, now), None, "non-text plan");
     }
