@@ -1,0 +1,54 @@
+name: stale housekeeping
+
+on:
+  schedule:
+    - cron: '17 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  actions: write # Required for the resumable cache.
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: stale-housekeeping
+  cancel-in-progress: false
+
+jobs:
+  stale:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/stale@1e223db275d687790206a7acac4d1a11bd6fe629 # v10.4.0
+        timeout-minutes: 5
+        with:
+          debug-only: ${{ github.event_name != 'schedule' }}
+          days-before-stale: 60
+          days-before-close: 14
+          stale-issue-message: >-
+            This issue has had no activity for 60 days and is marked stale.
+            It will be closed after 14 more days without activity. Comment or
+            update it to remove the stale status; you can request reopening if
+            it is closed and still relevant.
+          stale-pr-message: >-
+            This pull request has had no activity for 60 days and is marked
+            stale. It will be closed after 14 more days without activity. Comment
+            or update it to remove the stale status; you can reopen it if it is
+            closed and still relevant.
+          close-issue-message: >-
+            Closed after 14 days without activity while marked stale. Please
+            request reopening if this issue is still relevant.
+          close-pr-message: >-
+            Closed after 14 days without activity while marked stale. Please
+            reopen this pull request if it is still relevant.
+          exempt-all-assignees: true
+          exempt-all-milestones: true
+          exempt-draft-pr: true
+          exempt-issue-labels: keep-open,in progress,in-progress,blocked,good first issue,help wanted
+          exempt-pr-labels: keep-open,in progress,in-progress,blocked,good first issue,help wanted
+          remove-stale-when-updated: true
+          ignore-updates: false
+          delete-branch: false
+          sort-by: updated
+          ascending: true
+          operations-per-run: 250
