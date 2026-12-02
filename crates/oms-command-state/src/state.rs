@@ -776,6 +776,7 @@ pub(crate) fn run(
         let _ = projection::refresh_ci(&ctx);
     }
     let mut cached = if opts.flag("fix-safe") {
+        let _scope = host.begin_panel_snapshot();
         Some(snapshot(&ctx, host)?)
     } else {
         None
@@ -798,11 +799,7 @@ pub(crate) fn run(
         let (mut state, artifacts) = match cached.take() {
             Some(state) => (state, None),
             None => {
-                let _scope = if tool == "dashboard" && opts.flag("panel-snapshot") {
-                    host.begin_panel_snapshot()
-                } else {
-                    None
-                };
+                let _scope = host.begin_panel_snapshot();
                 collect_snapshot(&ctx, host, consumer, tool == "dashboard")?
             }
         };
