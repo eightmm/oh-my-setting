@@ -1368,6 +1368,18 @@ fn fleet_valid_records_project_across_every_view_without_leaking() {
         .find(|i| i.text("code") == "quarantined-late-results")
         .unwrap();
     assert_eq!(late.text("priority"), "P3");
+    // The hint must name a view that shows the quarantined task, not plan status.
+    assert!(
+        late.text("command").starts_with("oms state --repo "),
+        "{late:?}"
+    );
+    let (code, rendered, err) = view("state", repo.path(), &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        rendered.contains("late results: 1 total, latest: t1 (stale_lease)")
+            && !rendered.contains("SECRET-PATCH"),
+        "{rendered}"
+    );
 
     let verify = verify_findings(repo.path(), &CustomHost { plan: GroupPlan });
     assert!(
