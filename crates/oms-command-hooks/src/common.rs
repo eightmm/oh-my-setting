@@ -492,6 +492,48 @@ pub fn read(path: &Path, max: usize) -> Result<Vec<u8>, String> {
     }
     Ok(raw)
 }
+pub fn first_line(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| "cannot open regular file")?;
+    let info = rustix::fs::fstat(&fd).map_err(|_| "cannot inspect regular file")?;
+    if rustix::fs::FileType::from_raw_mode(info.st_mode) != rustix::fs::FileType::RegularFile
+        || info.st_size < 0
+    {
+        return Err("file is unsafe".into());
+    }
+    let mut file = fs::File::from(fd);
+    let mut raw = Vec::new();
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        let limit = chunk
+            .len()
+            .min(max.saturating_sub(raw.len()).saturating_add(1));
+        let n = file
+            .read(&mut chunk[..limit])
+            .map_err(|_| "cannot read file")?;
+        if n == 0 {
+            return Ok(raw);
+        }
+        if let Some(end) = chunk[..n].iter().position(|b| *b == b'\n') {
+            if end > max - raw.len() {
+                return Err("file is oversized".into());
+            }
+            raw.extend_from_slice(&chunk[..end]);
+            return Ok(raw);
+        }
+        if n > max - raw.len() {
+            return Err("file is oversized".into());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+}
 /// The last `max` bytes of an append-only log, starting at a line boundary,
 /// with the number of bytes read: a log that outgrew the bound still shows
 /// its newest rows.
