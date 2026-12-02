@@ -43,27 +43,77 @@ pub fn validate_packet(packet: &Value) -> Result<()> {
 fn section(items: Vec<Value>, coverage: Value, reason: Option<&str>) -> Value {
     json!({"status": if reason.is_none() { "available" } else { "unavailable" }, "reason": reason, "coverage": coverage, "items": items})
 }
+/// An available section holding the leading `items` that fit the named budget;
+/// coverage records `selected` and whether every item made it, so a cut is
+/// partial evidence and never reads as absence.
+fn fitted(name: &str, items: Vec<Value>, mut coverage: Value) -> Result<Value> {
+    let cap = BUDGETS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(0, |(_, c)| *c);
+    let total = items.len();
+    let mut kept = items;
+    loop {
+        coverage["selected"] = kept.len().into();
+        coverage["complete"] = (kept.len() == total).into();
+        let fitted = section(kept, coverage.clone(), None);
+        if value::canonical(&fitted)?.len() <= cap
+            || fitted["items"].as_array().is_none_or(Vec::is_empty)
+        {
+            return Ok(fitted);
+        }
+        kept = fitted["items"].as_array().unwrap().clone();
+        // Drop roughly the overflow share at once, then single items near the edge.
+        let over = value::canonical(&fitted)?.len() - cap;
+        let average = value::canonical(&fitted["items"])?.len() / kept.len();
+        kept.truncate(kept.len() - (over / average.max(1)).clamp(1, kept.len()));
+    }
+}
+/// Every task id in the authoritative plan: duplicate suppression must not
+/// depend on which tasks fit the packet budget.
+fn known_task_ids(plan: &Value, packet: &Value) -> BTreeSet<String> {
+    let listed = packet["sections"]["tasks"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    plan["tasks"]
+        .as_object()
+        .into_iter()
+        .flat_map(|tasks| tasks.keys().cloned())
+        .chain(listed.map(|r| value::text(r, "id").to_owned()))
+        .collect()
+}
 pub(crate) fn collect(ctx: &Context<'_>) -> Result<Value> {
     let plan = ctx.plan_value()?;
     let tasks = plan["tasks"]
         .as_object()
         .ok_or_else(|| Error::new(3, "corrupt tasks evidence"))?;
+    let terminal = |t: &Value| ["done", "cancelled"].contains(&value::text(t, "state"));
+    // Open work first: when the budget cuts, finished tasks go before live ones.
     let task_items = tasks
         .values()
+        .filter(|t| !terminal(t))
+        .chain(tasks.values().filter(|t| terminal(t)))
         .map(|task| {
             let mut selected = serde_json::Map::new();
             for key in ["id", "state", "title", "depends", "claim_expired", "reason"] {
-                selected.insert(key.into(), task.get(key).cloned().unwrap_or(Value::Null));
+                let field = match task.get(key) {
+                    Some(Value::String(text)) if key == "title" || key == "reason" => {
+                        oms_contract_markdown::bounded_line(text, 160).into()
+                    }
+                    other => other.cloned().unwrap_or(Value::Null),
+                };
+                selected.insert(key.into(), field);
             }
             Value::Object(selected)
         })
         .collect::<Vec<_>>();
     let mut sections = json!({});
-    sections["tasks"] = section(
+    sections["tasks"] = fitted(
+        "tasks",
         task_items,
-        json!({"count": tasks.len(), "open": tasks.values().filter(|t| !["done", "cancelled"].contains(&value::text(t, "state"))).count(), "terminal": tasks.values().filter(|t| ["done", "cancelled"].contains(&value::text(t, "state"))).count()}),
-        None,
-    );
+        json!({"count": tasks.len(), "open": tasks.values().filter(|t| !terminal(t)).count(), "terminal": tasks.values().filter(|t| terminal(t)).count()}),
+    )?;
     let memory = invoke(
         ctx,
         "agent-memory",
@@ -98,11 +148,14 @@ pub(crate) fn collect(ctx: &Context<'_>) -> Result<Value> {
         *verdicts.entry(verdict.clone()).or_default() += 1;
         rejected.push(json!({"ref": format!("line-{}-{}", index + 1, &value::hash(line)[..16]), "line": index + 1, "text": line, "verdict": verdict}));
     }
-    sections["rejected"] = section(
-        rejected.clone(),
-        json!({"complete": true, "hypotheses": rejected.len(), "verdict_counts": verdicts}),
-        None,
-    );
+    // Newest hypotheses first when the budget cuts.
+    let hypotheses = rejected.len();
+    rejected.reverse();
+    sections["rejected"] = fitted(
+        "rejected",
+        rejected,
+        json!({"hypotheses": hypotheses, "verdict_counts": verdicts}),
+    )?;
     match invoke(
         ctx,
         "fail-ledger",
@@ -212,12 +265,7 @@ pub(crate) fn normalize(
     let tasks = answer["tasks"]
         .as_array()
         .ok_or_else(|| Error::new(3, "discover answer requires tasks array"))?;
-    let existing = packet["sections"]["tasks"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| value::text(r, "id"))
-        .collect::<BTreeSet<_>>();
+    let existing = known_task_ids(&ctx.plan_value()?, packet);
     let rejected = packet["sections"]["rejected"]["items"]
         .as_array()
         .unwrap()
@@ -351,4 +399,54 @@ pub(crate) fn normalize(
     }
     let report = json!({"schema": 1, "kind": "work-discovery-candidate-report", "packet_sha256": value::hash(value::canonical(packet)?), "candidates": normalized});
     Ok((eligible, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_sections_keep_a_truthful_prefix_within_budget() {
+        let tasks = (0..67)
+            .map(|i| json!({"id": format!("task-{i:02}"), "state": "done", "title": "x".repeat(60), "depends": [], "claim_expired": null, "reason": null}))
+            .collect::<Vec<_>>();
+        let mut unbounded = json!({"schema": 1, "sections": {}, "bytes": 0});
+        for (name, _) in BUDGETS {
+            unbounded["sections"][name] = section(vec![], json!({}), None);
+        }
+        unbounded["sections"]["tasks"] = section(tasks.clone(), json!({}), None);
+        assert!(
+            validate_packet(&unbounded).is_err(),
+            "every task unbounded overflows the cap"
+        );
+        let cut = fitted("tasks", tasks, json!({"count": 67})).unwrap();
+        let kept = cut["items"].as_array().unwrap();
+        assert!(value::canonical(&cut).unwrap().len() <= 4096, "{cut}");
+        assert!(!kept.is_empty() && kept.len() < 67);
+        assert_eq!(kept[0]["id"], "task-00", "prefix order kept");
+        assert_eq!(cut["coverage"]["selected"], kept.len());
+        assert_eq!(cut["coverage"]["complete"], false);
+        assert_eq!(cut["coverage"]["count"], 67);
+        let small = fitted("tasks", vec![json!({"id": "a"})], json!({})).unwrap();
+        assert_eq!(
+            (
+                small["coverage"]["selected"].as_u64(),
+                small["coverage"]["complete"].as_bool()
+            ),
+            (Some(1), Some(true))
+        );
+        let mut packet = json!({"schema": 1, "sections": {}, "bytes": 0});
+        for (name, _) in BUDGETS {
+            packet["sections"][name] = section(vec![], json!({}), None);
+        }
+        packet["sections"]["tasks"] = cut.clone();
+        validate_packet(&packet).unwrap();
+        let plan = json!({"tasks": {"task-66": {}, "task-00": {}}});
+        let known = known_task_ids(&plan, &packet);
+        assert!(
+            known.contains("task-66"),
+            "omitted plan task still suppresses duplicates"
+        );
+        assert!(known.contains("task-00"));
+    }
 }
