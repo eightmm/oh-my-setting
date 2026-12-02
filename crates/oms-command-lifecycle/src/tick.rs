@@ -387,6 +387,7 @@ fn valid_maintenance(row: &Value) -> bool {
         "tasks_closed",
         "plans_retired",
         "plan_retire_rc",
+        "task_close_rc",
         "artifacts_resolved",
         "artifact_resolve_rc",
         "artifacts_superseded",
@@ -399,6 +400,7 @@ fn valid_maintenance(row: &Value) -> bool {
             "ci_rc",
             "plugin_rc",
             "plan_retire_rc",
+            "task_close_rc",
             "artifact_resolve_rc",
             "artifact_supersede_rc",
         ]

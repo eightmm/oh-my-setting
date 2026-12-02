@@ -3205,6 +3205,7 @@ impl CollabServices<'_> {
 
         // Goal-less idle task packet.
         let (mut tasks_closed, mut plans_retired, mut failures_retired) = (0u64, 0u64, 0u64);
+        let mut task_close_rc = json!("skipped");
         let task = |args: &[&str]| -> Output {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let code = oms_command_task::run_with_io(
@@ -3241,9 +3242,16 @@ impl CollabServices<'_> {
             if idle_active {
                 let reason = format!("closed by oms tick: goal-less packet idle over {task_idle}d");
                 let sha = format!("{:x}", Sha256::digest(packet_bytes));
-                if task(&["close", "--reason", &reason, "--if-unchanged-sha256", &sha]).0 == 0 {
-                    tasks_closed += 1;
-                }
+                // Exit 4 is a packet that changed under the sweep: a race, not a failure.
+                task_close_rc =
+                    match task(&["close", "--reason", &reason, "--if-unchanged-sha256", &sha]).0 {
+                        0 => {
+                            tasks_closed += 1;
+                            json!(0)
+                        }
+                        4 => json!("skipped"),
+                        rc => json!(rc),
+                    };
             }
         }
 
@@ -3365,6 +3373,7 @@ impl CollabServices<'_> {
             "ci_rc": ci_rc,
             "plugin_rc": "skipped",
             "plan_retire_rc": plan_retire_rc,
+            "task_close_rc": task_close_rc,
             "artifact_resolve_rc": artifact_resolve_rc,
             "artifact_supersede_rc": artifact_supersede_rc,
             "threads_closed": closed,
@@ -5128,6 +5137,7 @@ mod tests {
             "ci_rc",
             "plugin_rc",
             "plan_retire_rc",
+            "task_close_rc",
             "artifact_resolve_rc",
             "artifact_supersede_rc",
             "threads_closed",
@@ -5145,6 +5155,7 @@ mod tests {
             "ci_rc",
             "plugin_rc",
             "plan_retire_rc",
+            "task_close_rc",
             "artifact_resolve_rc",
             "artifact_supersede_rc",
         ] {
@@ -5157,6 +5168,7 @@ mod tests {
         assert_eq!(row["ci_rc"], "skipped", "no GitHub origin");
         assert_eq!(row["plugin_rc"], "skipped");
         assert_eq!(row["plan_retire_rc"], "skipped", "no plan file");
+        assert_eq!(row["task_close_rc"], "skipped", "no task packet");
         assert_eq!(row["threads_closed"], json!([]));
         for key in [
             "tasks_closed",
@@ -5227,6 +5239,39 @@ mod tests {
                 "{kept} should stay open"
             );
         }
+
+        // An idle goal-less packet closes; a close that fails after marking the
+        // packet closed is the only signal, since the next sweep sees no active
+        // packet to retry.
+        let task_dir = repo.path().join(".oms/task");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let idle_packet = || {
+            std::fs::write(
+                task_dir.join("current.md"),
+                oms_command_task::packet::initial("2000-01-01T00:00:00Z", "task-idle-0001", b""),
+            )
+            .unwrap();
+        };
+        idle_packet();
+        let out = host.tick_maintenance(repo.path(), source(), &stop);
+        assert_eq!(out.0, 0, "{}", String::from_utf8_lossy(&out.2));
+        let row: Value = serde_json::from_slice(&out.1).expect("json");
+        assert_eq!(
+            (&row["task_close_rc"], &row["tasks_closed"]),
+            (&json!(0), &json!(1)),
+            "{row}"
+        );
+        std::fs::remove_dir_all(task_dir.join("archive")).unwrap();
+        std::fs::write(task_dir.join("archive"), "not a directory").unwrap();
+        idle_packet();
+        let out = host.tick_maintenance(repo.path(), source(), &stop);
+        assert_eq!(out.0, 0, "{}", String::from_utf8_lossy(&out.2));
+        let row: Value = serde_json::from_slice(&out.1).expect("json");
+        assert_eq!(row["tasks_closed"], 0, "{row}");
+        assert!(
+            row["task_close_rc"].as_u64().is_some_and(|rc| rc != 0),
+            "{row}"
+        );
 
         // Historical non-current multi-head failures (> stale_days) and legacy
         // read_guard_changed failures retire on tick; recent non-current multi-head

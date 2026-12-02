@@ -74,7 +74,7 @@ impl Services for NativeServices {
         (
             0,
             serde_json::to_vec(&json!({
-                "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,
+                "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,"task_close_rc":0,
                 "artifact_resolve_rc":0,"artifact_supersede_rc":0,"threads_closed":[],
                 "tasks_closed":0,"plans_retired":0,"artifacts_resolved":0,
                 "artifacts_superseded":0,"failures_retired":0
@@ -4946,7 +4946,7 @@ esac
                 (
                     0,
                     serde_json::to_vec(&json!({
-                        "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,
+                        "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,"task_close_rc":0,
                         "artifact_resolve_rc":0,"artifact_supersede_rc":0,"threads_closed":[],
                         "tasks_closed":0,"plans_retired":0,"artifacts_resolved":0,
                         "artifacts_superseded":0,"failures_retired":1
