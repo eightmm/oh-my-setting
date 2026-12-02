@@ -298,6 +298,7 @@ fn sweep_repo(
     if let Some(wakes) = kept.get("wakes") {
         row["wakes"] = wakes.clone();
     }
+    carry_wake_keys(&mut row, &kept);
     let wake = std::env::var_os("OMS_TICK_WAKE").is_some_and(|v| v == "1");
     if wake || r::exists(&repo.join(".oms/tick/schedules.jsonl")) {
         let output = services.wake_idle_main(!wake, repo, flag);
@@ -330,8 +331,10 @@ fn sweep_repo(
             if let Some(wakes) = receipt.get("wakes") {
                 row["wakes"] = wakes.clone();
             }
+            carry_wake_keys(&mut row, &kept_receipt(&target)?);
         } else {
             let refreshed = kept_receipt(&target)?;
+            carry_wake_keys(&mut row, &refreshed);
             if let Some(wakes) = refreshed.get("wakes") {
                 row["wakes"] = wakes.clone();
             } else {
@@ -349,6 +352,21 @@ fn sweep_repo(
     r::atomic(&target, &body)?;
     drop(guard);
     Ok(row)
+}
+/// Ledger keys besides `wakes` that the wake callback writes into `last.json`
+/// (launch-resend and external-reminder protection). The sweep republishes them
+/// exactly as the file holds them: present (null included) is copied, absent
+/// stays absent, so a cleared or newly set key is never undone.
+const WAKE_KEYS: [&str; 3] = ["pending_launch", "last_reconciled_launch", "external_wakes"];
+fn carry_wake_keys(row: &mut Value, ledger: &Value) {
+    for key in WAKE_KEYS {
+        match ledger.get(key) {
+            Some(value) => row[key] = value.clone(),
+            None => {
+                row.as_object_mut().unwrap().remove(key);
+            }
+        }
+    }
 }
 fn validate_wakes(row: &Value) -> Result<()> {
     if !row.is_object()

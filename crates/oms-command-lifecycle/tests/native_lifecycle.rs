@@ -5173,6 +5173,78 @@ esac
     );
     fs::remove_file(source.join(".oms/tick/schedules.jsonl")).unwrap();
     fs::remove_file(source.join(".oms/tick/last.json")).unwrap();
+    // The sweep republishes the wake callback's ledger keys exactly as the file holds them.
+    struct LedgerWakeHost<'a>(&'a NativeServices, Option<Value>, i32);
+    impl Services for LedgerWakeHost<'_> {
+        fn hook_protection(&self, source: &Path, stop: &AtomicBool) -> Output {
+            self.0.hook_protection(source, stop)
+        }
+        fn tick_maintenance(&self, repo: &Path, source: &Path, stop: &AtomicBool) -> Output {
+            self.0.tick_maintenance(repo, source, stop)
+        }
+        fn refresh_catalogs(&self, preview: bool, source: &Path, stop: &AtomicBool) -> Output {
+            self.0.refresh_catalogs(preview, source, stop)
+        }
+        fn wake_idle_main(&self, _: bool, repo: &Path, _: &AtomicBool) -> Output {
+            if let Some(ledger) = &self.1 {
+                write(&repo.join(".oms/tick/last.json"), ledger);
+            }
+            (
+                self.2,
+                b"{\"wake\":0,\"status\":\"skipped\",\"wakes\":[]}\n".to_vec(),
+                Vec::new(),
+            )
+        }
+    }
+    let hex = |c: &str| c.repeat(64);
+    let pending =
+        json!({"launch_id":"0123456789abcdef","owner_id":"o","receipt":hex("b"),"stage":"s"});
+    let reconciled = json!({"launch_id":"fedcba9876543210","source_sha256":hex("c")});
+    let ledger_path = source.join(".oms/tick/last.json");
+    let sweep = |host: &dyn Services| {
+        call(
+            "tick",
+            &["run", "--repo", source.to_str().unwrap()],
+            &source,
+            host,
+        );
+        read(&ledger_path)
+    };
+    // No callback: kept keys survive; an absent key is not written as null.
+    write(
+        &ledger_path,
+        &json!({"schema":1,"wakes":[],"pending_launch":pending,"last_reconciled_launch":reconciled}),
+    );
+    let kept = sweep(&LedgerWakeHost(&host, None, 0));
+    assert_eq!(kept["pending_launch"], pending, "{kept}");
+    assert_eq!(kept["last_reconciled_launch"], reconciled, "{kept}");
+    assert!(kept.get("external_wakes").is_none(), "{kept}");
+    // Callback sets and clears: the file it wrote wins over the kept receipt.
+    fs::write(source.join(".oms/tick/schedules.jsonl"), "").unwrap();
+    let set = json!({"schema":1,"wakes":[],"pending_launch":null,"external_wakes":[hex("d")]});
+    let published = sweep(&LedgerWakeHost(&host, Some(set), 0));
+    assert_eq!(published["pending_launch"], Value::Null, "{published}");
+    assert_eq!(
+        published["external_wakes"],
+        json!([hex("d")]),
+        "{published}"
+    );
+    assert!(
+        published.get("last_reconciled_launch").is_none(),
+        "{published}"
+    );
+    // A failed callback still keeps what it recorded.
+    let failed = json!({"schema":1,"wakes":[],"pending_launch":pending,"external_wakes":[hex("d"),hex("e")]});
+    let published = sweep(&LedgerWakeHost(&host, Some(failed), 1));
+    assert_eq!(published["pending_launch"], pending, "{published}");
+    assert_eq!(
+        published["external_wakes"],
+        json!([hex("d"), hex("e")]),
+        "{published}"
+    );
+    assert_eq!(published["wake"], 1, "{published}");
+    fs::remove_file(source.join(".oms/tick/schedules.jsonl")).unwrap();
+    fs::remove_file(&ledger_path).unwrap();
     // Uninstall migrates a legacy owned interpreter link without requiring its producer.
     fs::create_dir_all(home.join(".local/bin")).unwrap();
     symlink(
