@@ -134,6 +134,7 @@ policy, skill manifest, doc references) then focused smoke suites and Rust tests
   --operator-only       Legacy no-op (operator suites retired into Rust tests).
   --scripts-smoke-only  Legacy no-op (retired into Rust workspace tests).
   invariants            Run fast repository-wide pre-land invariants.
+  fast                  Run invariants (baseline that patch admission runs).
   --shard I/N           Accepted compatibility flag.
   --list-stages         Print selected stage names without running them.
   --preflight           Report-only: missing shellcheck/toolchain/crates; exit 1 if any.
@@ -162,6 +163,7 @@ while [ "$#" -gt 0 ]; do
     --operator-only) select_mode operator; shift ;;
     --without-operator-tools) WITHOUT_OPERATOR=1; shift ;;
     invariants) select_mode invariants; shift ;;
+    fast) select_mode fast; shift ;;
     --shard)
       [ "$#" -ge 2 ] || { echo "error: --shard requires I/N" >&2; exit 2; }
       SMOKE_SHARD="$2"; shift 2 ;;
@@ -276,7 +278,7 @@ case "$MODE" in
   lint) RUN_LINT=1 ;;
   focused) RUN_FOCUSED=1 ;;
   scripts-smoke|operator) echo "ok: $MODE (covered natively in rust workspace tests)"; exit 0 ;;
-  invariants) RUN_INVARIANTS=1 ;;
+  invariants|fast) RUN_INVARIANTS=1 ;;
   quick) RUN_QUICK=1 ;;
   affected) RUN_AFFECTED=1 ;;
 esac
