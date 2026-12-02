@@ -52,7 +52,17 @@ fn fitted(name: &str, items: Vec<Value>, mut coverage: Value) -> Result<Value> {
         .find(|(n, _)| *n == name)
         .map_or(0, |(_, c)| *c);
     let total = items.len();
-    let mut kept = items;
+    // Trim by per-item size first: the whole untrimmed section may exceed what
+    // the canonical encoder accepts.
+    let mut used = 0;
+    let mut kept = vec![];
+    for item in items {
+        used += value::canonical(&item)?.len() + 1;
+        if used > cap {
+            break;
+        }
+        kept.push(item);
+    }
     loop {
         coverage["selected"] = kept.len().into();
         coverage["complete"] = (kept.len() == total).into();
@@ -63,10 +73,7 @@ fn fitted(name: &str, items: Vec<Value>, mut coverage: Value) -> Result<Value> {
             return Ok(fitted);
         }
         kept = fitted["items"].as_array().unwrap().clone();
-        // Drop roughly the overflow share at once, then single items near the edge.
-        let over = value::canonical(&fitted)?.len() - cap;
-        let average = value::canonical(&fitted["items"])?.len() / kept.len();
-        kept.truncate(kept.len() - (over / average.max(1)).clamp(1, kept.len()));
+        kept.pop();
     }
 }
 /// The 16 most frequent verdicts, the rest summed under `other`: verdicts are
@@ -482,6 +489,13 @@ mod tests {
             "held_uncertain_match",
             "cut line is held, not fatal"
         );
+        let huge = (1..=5000)
+            .map(|line| json!({"line": line, "text": "x".repeat(1000), "verdict": "rejected"}))
+            .collect::<Vec<_>>();
+        assert!(serde_json::to_vec(&huge).unwrap().len() > 4 << 20);
+        let cut = fitted("rejected", huge, json!({})).unwrap();
+        assert!(value::canonical(&cut).unwrap().len() <= 32768);
+        assert_eq!(cut["items"][0]["line"], 1);
         let whole = fitted(
             "rejected",
             vec![json!({"line": 1, "verdict": "inconclusive"})],
