@@ -48,7 +48,10 @@ This patch alone does not make an installed invocation Python-free.
 8. For existing private select/dispatch entrypoints use
    `ValidatedPayload::private(root, revision, inventory)` once, then retain the
    returned `Discovery` and `ValidatedPayload`. It checks current revision,
-   content and executable identity. Do not call `load` again before dispatch.
+   content and executable identity. The installed front door may assert its verified
+   digest; native dispatch accepts it only when the running executable and staged
+   file have the same inode. Same-user tampering remains out of scope. Do not call
+   `load` again before dispatch.
 9. Only a selected legacy route may call `Prepared::into_legacy`. Its checked
    script, raw local args, `PythonRequirement`, and `replace_process` preserve
    the old dispatcher policy: doctor/uninstall and any `-h`/`--help` do not

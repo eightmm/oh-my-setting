@@ -2902,6 +2902,7 @@ impl oms_command_lifecycle::Services for CollabServices<'_> {
                 &canonical_source,
                 std::ffi::OsStr::new(revision),
                 false,
+                None,
             ) {
                 Ok(v) => v,
                 Err(e) => return refuse(2, e),

@@ -935,6 +935,7 @@ pub(crate) fn validate_staged_payload(
     root: &Path,
     commit: &OsStr,
     check_current_exe: bool,
+    verified_oms: Option<&OsStr>,
 ) -> Result<(PathBuf, String), String> {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
@@ -1032,6 +1033,24 @@ pub(crate) fn validate_staged_payload(
         {
             return Err("invalid native artifact".into());
         }
+        #[cfg(target_os = "linux")]
+        let skip_hash = {
+            use std::os::unix::fs::MetadataExt;
+            name == "oms"
+                && verified_oms.is_some_and(|v| v.as_bytes() == expected)
+                && std::fs::metadata("/proc/self/exe")
+                    .is_ok_and(|running| running.dev() == meta.dev() && running.ino() == meta.ino())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let skip_hash = {
+            let _ = verified_oms;
+            false
+        };
+        if skip_hash {
+            oms_digest =
+                Some(String::from_utf8(expected.clone()).map_err(|_| "invalid native digest")?);
+            continue;
+        }
         let mut file = std::fs::File::open(path).map_err(|_| "cannot read native artifact")?;
         let mut hash = Sha256::new();
         let mut buf = [0; 32768];
@@ -1079,8 +1098,12 @@ pub(crate) fn validate_staged_payload(
     ))
 }
 
-fn validate_payload(root: &Path, commit: &OsStr) -> Result<(), String> {
-    validate_staged_payload(root, commit, true).map(|_| ())
+fn validate_payload(
+    root: &Path,
+    commit: &OsStr,
+    verified_oms: Option<&OsStr>,
+) -> Result<(), String> {
+    validate_staged_payload(root, commit, true, verified_oms).map(|_| ())
 }
 
 pub(crate) fn sibling_companion(name: &str) -> Option<PathBuf> {
@@ -1118,7 +1141,7 @@ fn mcp_handoff(source: &Path, protocol: &str) -> String {
     let Some(revision) = oms_command_lifecycle::installed_native_revision(source) else {
         return "no installed native build for this checkout".into();
     };
-    let target = match validate_staged_payload(source, OsStr::new(&revision), false) {
+    let target = match validate_staged_payload(source, OsStr::new(&revision), false, None) {
         Ok((dir, _)) => dir.join("oms"),
         Err(err) => return err,
     };
@@ -1970,24 +1993,32 @@ fn main() {
         select = argv.first().is_some_and(|v| v == "--oms-select");
         dispatch = select || argv.first().is_some_and(|v| v == "--oms-dispatch");
         if dispatch {
-            let delimiter = 3;
-            #[cfg(target_os = "linux")]
-            let delimiter = if !select
-                && argv
-                    .get(3)
-                    .is_some_and(|v| v == services_collab::protected_dispatch::FLAG)
-                && argv.len() >= 7
-            {
-                dispatch_locator = Some(argv[4].clone());
-                5
+            let (delimiter, verified_oms) = if select {
+                if argv.len() < 5 || argv[3] != "--" {
+                    eprintln!("runtime-core: invalid private dispatch invocation");
+                    std::process::exit(2);
+                }
+                (3, None)
             } else {
-                delimiter
+                let prefix = oms_safe_fs::parse_dispatch_prefix(&argv).unwrap_or_else(|_| {
+                    eprintln!("runtime-core: invalid private dispatch invocation");
+                    std::process::exit(2);
+                });
+                #[cfg(target_os = "linux")]
+                {
+                    dispatch_locator = prefix.panel_custody.map(|i| argv[i].clone());
+                }
+                #[cfg(not(target_os = "linux"))]
+                if prefix.panel_custody.is_some() {
+                    eprintln!("runtime-core: invalid private dispatch invocation");
+                    std::process::exit(2);
+                }
+                (
+                    prefix.delimiter,
+                    prefix.verified_oms.map(|i| argv[i].as_os_str()),
+                )
             };
-            if argv.len() < delimiter + 2 || argv[delimiter] != "--" {
-                eprintln!("runtime-core: invalid private dispatch invocation");
-                std::process::exit(2);
-            }
-            if let Err(e) = validate_payload(Path::new(&argv[1]), &argv[2]) {
+            if let Err(e) = validate_payload(Path::new(&argv[1]), &argv[2], verified_oms) {
                 eprintln!(
                     "runtime-core: {e}\nhint: run `oms doctor --repair` to check the native cache"
                 );
@@ -2139,6 +2170,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn asserted_digest_does_not_skip_hash_for_another_inode() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("oms-inode-test-{}", std::process::id()));
+        let rev = "1".repeat(40);
+        let dir = root.join("target/oms-native").join(&rev);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("oms"), b"not the running executable").unwrap();
+        std::fs::set_permissions(dir.join("oms"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let digest = "a".repeat(64);
+        std::fs::write(dir.join("manifest.json"), format!("{{\"schema\":1,\"source_commit\":\"{rev}\",\"artifacts\":{{\"oms\":\"{digest}\"}}}}")).unwrap();
+        let result =
+            validate_staged_payload(&root, OsStr::new(&rev), false, Some(OsStr::new(&digest)));
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(result.unwrap_err(), "native artifact digest mismatch");
+    }
+
     #[test]
     fn unknown_double_dash_argument_with_space_is_root_positional() {
         let argv = ["runtime", "--foo bar", "failure", "catalog"]
