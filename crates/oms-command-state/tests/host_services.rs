@@ -874,6 +874,7 @@ fn inbox_defers_week_old_expired_agent_attempts_and_counts_only_p1_p2() {
             "heartbeat_expired",
             "2999-01-01T00:00:00Z",
         ),
+        blocked_attempt("a6", "", "peer-delegate", "heartbeat_expired", &day(30)),
     ];
     let ledger = repo.path().join(".oms/lifecycle/events.jsonl");
     fs::create_dir_all(ledger.parent().unwrap()).unwrap();
@@ -884,8 +885,8 @@ fn inbox_defers_week_old_expired_agent_attempts_and_counts_only_p1_p2() {
     let item = |code: &str| items.iter().find(|i| i.text("code") == code).cloned();
     let live = item("attempts-needing-attention").expect("live attempts stay P1");
     assert_eq!(live.text("priority"), "P1");
-    // Fresh, local, other-reason and future-stamped attempts never age out.
-    assert_eq!(live.get("count").int().unwrap(), 4, "{items:?}");
+    // Fresh, local, other-reason, unnamed-provider and future-stamped attempts never age out.
+    assert_eq!(live.get("count").int().unwrap(), 5, "{items:?}");
     let expired = item("expired-attempts").expect("aged agent attempt is P3");
     assert_eq!(expired.text("priority"), "P3");
     assert_eq!(expired.get("count").int().unwrap(), 1);
