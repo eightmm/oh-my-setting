@@ -3099,14 +3099,10 @@ fn state_text(state: &Value) -> Result<String> {
         // Newest first and bounded: the full list belongs to agent-events.
         let attention = ops.get("needs_attention").array().unwrap_or(&[]);
         let mut newest = attention.iter().rev().collect::<Vec<_>>();
-        // Parsed, not textual: validation accepts unpadded stamps that sort wrongly as text.
+        // Parsed with the lifecycle's own parser: validation accepts unpadded
+        // and lowercase stamps that sort wrongly as text.
         newest.sort_by_key(|r| {
-            let at = r.text("updated_at");
-            std::cmp::Reverse(crate::parse_timestamp(at).or_else(|| {
-                chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%dT%H:%M:%S%.fZ")
-                    .ok()
-                    .map(|t| t.and_utc().timestamp())
-            }))
+            std::cmp::Reverse(oms_command_operations::parse_ts(r.text("updated_at")).ok())
         });
         for row in newest.into_iter().take(ATTENTION_SHOWN) {
             out.push_str(&format!(
@@ -4161,8 +4157,13 @@ mod state_text_tests {
     fn attention_lists_the_newest_attempts_and_points_at_the_rest() {
         let rows = (0..20)
             .map(|i| {
-                // att_00 is newest although an unpadded stamp sorts it first as text.
-                let at = if i == 0 { "2026-12-1T00:00:00Z".to_owned() } else { format!("2026-01-01T00:00:{i:02}Z") };
+                // Text order (the producer's) puts October before unpadded
+                // February, yet att_00 in October is the newest attempt.
+                let at = if i == 0 {
+                    "2026-10-02T00:00:00Z".to_owned()
+                } else {
+                    format!("2026-2-01t00:00:{i:02}z")
+                };
                 format!(r#"{{"attempt_id":"att_{i:02}","state":"blocked","tool":"patch-admit","provider":"local","updated_at":"{at}"}}"#)
             })
             .collect::<Vec<_>>()
