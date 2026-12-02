@@ -1769,7 +1769,11 @@ impl<'a> Room<'a> {
         found.sort_by(|a, b| a.text("id").cmp(b.text("id")));
         Ok((found, incomplete))
     }
-    fn selection_scan(&self, byte_limit: usize) -> Result<(Vec<Value>, bool, bool)> {
+    fn selection_scan(
+        &self,
+        consumer: &str,
+        byte_limit: usize,
+    ) -> Result<(Vec<Value>, bool, bool)> {
         let Some(store) = &self.store else {
             return Ok((vec![], false, false));
         };
@@ -1779,6 +1783,10 @@ impl<'a> Room<'a> {
         let mut bytes = 0usize;
         let mut active = 0usize;
         let mut possibly_enrolled = false;
+        let filter = consumer.len() == 32
+            && consumer
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         for name in names {
             self.checkpoint()?;
             let Some(name) = name.to_str() else {
@@ -1838,6 +1846,17 @@ impl<'a> Room<'a> {
                 let raw = reader.read_all(&opened)?;
                 bytes += raw.len();
                 store.check()?;
+                // Hex can only appear literally or via a JSON \u escape; invalid
+                // rooms cannot produce a candidate either. Charge skipped rooms normally.
+                if filter
+                    && !raw
+                        .windows(consumer.len())
+                        .any(|w| w == consumer.as_bytes())
+                    && !raw.windows(2).any(|w| w == b"\\u")
+                {
+                    active += 1;
+                    return Ok(());
+                }
                 let snapshot = Snapshot::decode(id, raw, opened)?;
                 let state = project(&snapshot.rows)?;
                 if !state["predecessor"].is_null() && !state.flag("carried") {
@@ -1919,7 +1938,7 @@ impl<'a> Room<'a> {
         consumer: &str,
         byte_limit: usize,
     ) -> Result<(Selection, Option<Value>)> {
-        let (states, incomplete, possibly_enrolled) = self.selection_scan(byte_limit)?;
+        let (states, incomplete, possibly_enrolled) = self.selection_scan(consumer, byte_limit)?;
         if incomplete {
             return Ok((Selection::Ambiguous, None));
         }
@@ -2369,6 +2388,95 @@ mod optimization_tests {
         assert!(!parse_tail_closed("room", &corrupt, corrupt.len()));
         corrupt.pop();
         assert!(!parse_tail_closed("room", &corrupt, corrupt.len()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn selection_prefilter_preserves_escaped_and_invalid_consumers() {
+        struct Fixture;
+        impl Services for Fixture {
+            fn canonical_provider(&self, value: &str) -> Result<String> {
+                Ok(value.to_owned())
+            }
+            fn state_repository(&self, path: &Path) -> Result<PathBuf> {
+                Ok(path.to_owned())
+            }
+        }
+        let root = std::env::temp_dir().join(format!("oms-selection-filter-{}", unique().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let stop = AtomicBool::new(false);
+        let room = Room::open(&root, Session::default(), &Fixture, &stop, true, false).unwrap();
+        for id in ["candidate", "other"] {
+            room.create(Some(id), "Room", None, Some("owner"), None)
+                .unwrap();
+            let mut join = Join::new("owner", "codex");
+            join.native_session = Some(
+                if id == "candidate" {
+                    "consumer-session"
+                } else {
+                    "other-session"
+                }
+                .into(),
+            );
+            room.join(id, join).unwrap();
+        }
+        let consumer = &digest(b"consumer-session")[..32];
+        let path = root.join(".oms/threads/other.jsonl");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let other = &digest(b"other-session")[..32];
+        let escaped: String = consumer.bytes().map(|b| format!("\\u{b:04x}")).collect();
+        let replaced = original.replace(other, &escaped);
+        assert_ne!(replaced, original);
+        std::fs::write(&path, replaced).unwrap();
+        assert_eq!(
+            room.selected(Some(consumer), None, None).unwrap().0,
+            Selection::Ambiguous
+        );
+        std::fs::write(&path, format!("{}\n{{broken}}\n", original)).unwrap();
+        assert_eq!(
+            room.selected(Some("not-hex"), None, None).unwrap().0,
+            Selection::Ambiguous
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn selection_prefilter_skips_unrelated_malformed_room() {
+        struct Fixture;
+        impl Services for Fixture {
+            fn canonical_provider(&self, value: &str) -> Result<String> {
+                Ok(value.to_owned())
+            }
+            fn state_repository(&self, path: &Path) -> Result<PathBuf> {
+                Ok(path.to_owned())
+            }
+        }
+        let root = std::env::temp_dir().join(format!("oms-selection-filter-{}", unique().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let stop = AtomicBool::new(false);
+        let room = Room::open(&root, Session::default(), &Fixture, &stop, true, false).unwrap();
+        for id in ["candidate", "other"] {
+            room.create(Some(id), "Room", None, Some("owner"), None)
+                .unwrap();
+        }
+        let mut join = Join::new("owner", "codex");
+        join.native_session = Some("consumer-session".into());
+        room.join("candidate", join).unwrap();
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".oms/threads/other.jsonl"))
+            .unwrap();
+        writeln!(file, "{}\n{{broken}}", " ".repeat(20_000)).unwrap();
+        drop(file);
+        let consumer = &digest(b"consumer-session")[..32];
+        assert_eq!(
+            room.selected(Some(consumer), None, None).unwrap().0,
+            Selection::Bound {
+                room: "candidate".into(),
+                participant: "owner".into()
+            }
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
