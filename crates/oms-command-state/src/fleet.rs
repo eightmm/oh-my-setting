@@ -638,7 +638,7 @@ pub(super) fn attention(
         "quarantined-late-results",
         late,
         format!("{late} late result(s) were quarantined and are not completion evidence"),
-        format!("oms agent-plan --repo {anchor} status"),
+        format!("oms state --repo {anchor}"),
     );
 }
 
@@ -715,6 +715,23 @@ pub(super) fn lines(state: &Value) -> Vec<String> {
                 n(section, "proposed_unaccepted"),
                 n(section, "stale_task_count")
             ),
+            "late_results" => {
+                let recent = s.get("recent").array().unwrap_or(&[]);
+                let shown = recent
+                    .iter()
+                    .take(3)
+                    .map(|r| format!("{} ({})", r.text("task_id"), r.text("reason")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let more = n(section, "total") - recent.len().min(3) as i128;
+                if shown.is_empty() {
+                    shown
+                } else if more > 0 {
+                    format!("latest: {shown} +{more} more")
+                } else {
+                    format!("latest: {shown}")
+                }
+            }
             _ => String::new(),
         };
         out.push(format!(
