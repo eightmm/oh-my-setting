@@ -2918,7 +2918,7 @@ fn state_text(state: &Value) -> Result<String> {
             ));
         }
         if n(threads, "stale_open") > 0 {
-            out.push_str("  stale: oms thread list --stale  (advisory; nothing auto-closes)\n");
+            out.push_str("  stale: oms thread list --stale  (oms tick closes idle non-room threads; rooms stay open)\n");
         }
         if threads.get("current").truth() {
             out.push_str(&format!(

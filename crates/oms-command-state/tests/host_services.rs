@@ -2400,6 +2400,12 @@ fn state_projects_stale_task_packet_and_bounded_dated_plan() {
             .iter()
             .any(|c| c == "stale-threads")
     );
+    let rendered = view("state", repo.path(), &[]).1;
+    assert!(
+        rendered.contains("oms tick closes idle non-room threads; rooms stay open")
+            && !rendered.contains("nothing auto-closes"),
+        "{rendered}"
+    );
 
     // Unreadable, symlinked, oversized, or concurrently removed packets must fail closed
     // for current_goal_eligible even if an earlier task-status observation reported eligible.
