@@ -3743,6 +3743,50 @@ fn pr_ci_yields_to_an_independent_land_and_fences_its_receipt() {
                 );
 
                 assert_eq!(merges(), usize::from(merge), "{context}");
+            } else if merge && scenario == "late-sibling" {
+                let bytes = fs::read(&receipt).unwrap();
+                // The legacy guard refusal leaves the original receipt byte-for-byte intact.
+                if final_result.2.contains("fixture sibling active") {
+                    assert_eq!(bytes, expected, "{context}");
+                } else {
+                    let before = V::parse(&expected).unwrap();
+                    let deferred = V::parse(&bytes).unwrap();
+                    assert_eq!(deferred.get("request").text(), Some(stamp), "{context}");
+                    assert_eq!(deferred.get("pr_number"), &7usize.into(), "{context}");
+                    assert_eq!(deferred.get("head_branch").text(), Some("a"), "{context}");
+                    assert_eq!(deferred.get("sha").text(), Some(head.as_str()), "{context}");
+                    for field in ["pr_url", "gate", "push"] {
+                        assert!(before.has(field), "missing {field} in {context}");
+                        assert_eq!(deferred.get(field), before.get(field), "{field} {context}");
+                    }
+                    assert_eq!(
+                        deferred.get("state").text(),
+                        Some("awaiting-merge"),
+                        "{context}"
+                    );
+                    let ci = deferred.get("ci");
+                    assert_eq!(ci.get("conclusion").text(), Some("success"), "{context}");
+                    assert_eq!(ci.get("run_id"), &99usize.into(), "{context}");
+                    assert_eq!(
+                        deferred.get("merge").get("state").text(),
+                        Some("not-requested"),
+                        "{context}"
+                    );
+                    let update = deferred.get("update");
+                    assert_eq!(update.get("rc").text(), Some("skipped"), "{context}");
+                    assert_eq!(
+                        update.get("reason").text(),
+                        Some("sibling-busy"),
+                        "{context}"
+                    );
+                    assert!(final_result.1.contains("merge deferred"), "{context}");
+                }
+                assert_eq!(merges(), 0, "{context}");
+                assert_eq!(
+                    iso.git_out(&bare, &["rev-parse", "refs/heads/a"]),
+                    head,
+                    "{context}"
+                );
             } else if scenario.starts_with("rerun-") || scenario.starts_with("detail-") {
                 assert_eq!(final_result.0, 1, "{context}");
                 let row = V::parse(&fs::read(&receipt).unwrap()).unwrap();
@@ -3770,12 +3814,6 @@ fn pr_ci_yields_to_an_independent_land_and_fences_its_receipt() {
                     let state = if merge { "passed" } else { "awaiting-merge" };
                     assert_eq!(resumed.get("state").text(), Some(state));
                     assert_eq!(merges(), usize::from(merge), "{context}");
-                }
-                if scenario == "late-sibling" {
-                    assert!(
-                        final_result.2.contains("fixture sibling active"),
-                        "{context}"
-                    );
                 }
                 if legacy_guard.is_some() {
                     assert_eq!(final_result.0, 75, "{context}");
