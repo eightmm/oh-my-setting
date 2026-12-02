@@ -1829,7 +1829,9 @@ impl<'a> Room<'a> {
                         return Err(Error::new("invalid room text"));
                     }
                 }
-                if event["predecessor"].is_null()
+                let first_is_created = header[0]["room_event"].text("kind") == "created";
+                if !first_is_created
+                    && event["predecessor"].is_null()
                     && parse_tail_closed(id, &tail, opened.st_size as usize)
                 {
                     possibly_enrolled = true;
@@ -1850,6 +1852,7 @@ impl<'a> Room<'a> {
                 // publication checks, and torn rows may contain a partial consumer.
                 // Hex appears literally or via a JSON \u escape. Charge skipped rooms normally.
                 if filter
+                    && !first_is_created
                     && raw.ends_with(b"\n")
                     && event["predecessor"].is_null()
                     && !raw
@@ -2262,6 +2265,57 @@ fn turn_text(text: &str) -> String {
 #[cfg(test)]
 mod optimization_tests {
     use super::*;
+
+    #[test]
+    fn selection_decodes_when_first_row_is_created() {
+        struct Fixture;
+        impl Services for Fixture {
+            fn canonical_provider(&self, value: &str) -> Result<String> {
+                Ok(value.to_owned())
+            }
+            fn state_repository(&self, path: &Path) -> Result<PathBuf> {
+                Ok(path.to_owned())
+            }
+        }
+        for closed in [true, false] {
+            let root =
+                std::env::temp_dir().join(format!("oms-selection-first-{}", unique().unwrap()));
+            std::fs::create_dir(&root).unwrap();
+            let stop = AtomicBool::new(false);
+            let room = Room::open(&root, Session::default(), &Fixture, &stop, true, false).unwrap();
+            for id in ["candidate", "other"] {
+                room.create(Some(id), "Room", None, Some("owner"), None)
+                    .unwrap();
+            }
+            let mut join = Join::new("owner", "codex");
+            join.native_session = Some("consumer-session".into());
+            room.join("candidate", join).unwrap();
+            if closed {
+                room.close("other", "owner").unwrap();
+            }
+            let path = root.join(".oms/threads/other.jsonl");
+            let original = std::fs::read(&path).unwrap();
+            let mut rows: Vec<Value> = original
+                .split_inclusive(|b| *b == b'\n')
+                .map(|line| crate::value::parse(line, crate::MAX_ROW).unwrap())
+                .collect();
+            let mut event = rows[1]["room_event"].clone();
+            event.set("predecessor", "missing");
+            rows[0].set("room_event", event);
+            let mut raw = Vec::new();
+            for row in &rows {
+                raw.extend(crate::value::encode(row, false, false).unwrap());
+                raw.push(b'\n');
+            }
+            std::fs::write(&path, raw).unwrap();
+            let consumer = &digest(b"consumer-session")[..32];
+            assert_eq!(
+                room.selected(Some(consumer), None, None).unwrap().0,
+                Selection::Ambiguous
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
 
     #[test]
     fn selection_skips_closed_rooms_conservatively() {
