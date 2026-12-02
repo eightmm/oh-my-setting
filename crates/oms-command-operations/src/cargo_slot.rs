@@ -7,6 +7,8 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -60,6 +62,8 @@ pub struct CargoTargetGuard {
 }
 
 const CARGO_SLOTS: usize = 12;
+const DETACHED_RELEASE_PREFIX: &str = ".release-";
+static NEXT_RELEASE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CargoSlotReleaseReport {
@@ -86,6 +90,90 @@ fn is_slot_key_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn next_detached_release_name(key: &str) -> String {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = u128::from(NEXT_RELEASE_SEQ.fetch_add(1, Ordering::Relaxed));
+    let stamp = nanos.saturating_add(seq);
+    format!("{DETACHED_RELEASE_PREFIX}{key}-{pid}-{stamp}")
+}
+
+fn is_detached_release_dir_for_key(name: &str, key: &str) -> bool {
+    if !is_slot_key_name(key) {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix(DETACHED_RELEASE_PREFIX) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(key) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('-') else {
+        return false;
+    };
+    let Some((pid, nanos)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !nanos.is_empty()
+        && nanos.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn try_flock_dir(dir_fd: BorrowedFd<'_>) -> Result<bool, Errno> {
+    loop {
+        match rfs::flock(dir_fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(true),
+            Err(Errno::INTR) => continue,
+            Err(Errno::WOULDBLOCK) => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn rename_noreplace_fallback(root_fd: BorrowedFd<'_>, from: &str, to: &str) -> Result<(), Errno> {
+    match rfs::statat(root_fd, to, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Err(Errno::EXIST),
+        Err(Errno::NOENT) => rfs::renameat(root_fd, from, root_fd, to),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_noreplace(root_fd: BorrowedFd<'_>, from: &str, to: &str) -> Result<(), Errno> {
+    match rfs::renameat_with(root_fd, from, root_fd, to, rfs::RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(err, Errno::NOSYS | Errno::INVAL)
+                || err == Errno::NOTSUP
+                || err == Errno::OPNOTSUPP =>
+        {
+            rename_noreplace_fallback(root_fd, from, to)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_noreplace(root_fd: BorrowedFd<'_>, from: &str, to: &str) -> Result<(), Errno> {
+    rename_noreplace_fallback(root_fd, from, to)
+}
+
+fn detach_key_dir(root_fd: BorrowedFd<'_>, key: &str) -> Result<String, Errno> {
+    for _ in 0..8 {
+        let candidate = next_detached_release_name(key);
+        match rename_noreplace(root_fd, key, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(Errno::EXIST) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(Errno::EXIST)
 }
 
 fn trim_trailing_slashes(path: &Path) -> &Path {
@@ -229,6 +317,12 @@ fn acquire_cargo_slot_in_root(root: &Path, repo: &Path) -> Option<CargoSlot> {
             let slot_name = format!("slot-{slot}");
             match try_lock_slot(key_fd.as_fd(), &slot_name) {
                 Ok(SlotLockAttempt::Acquired { guard, slot_fd }) => {
+                    // Acquisition must take the slot flock first (and recheck lock/slot
+                    // identities in `try_lock_slot`), then recheck the public key directory
+                    // identity via `statat(root_fd, key)`. Because cleanup detaches
+                    // `root/<key>` to a private sibling name before unlinking anything, an
+                    // acquirer that creates and locks a `slot.lock` inside a detached
+                    // directory fails this check and retries with a fresh key directory.
                     let current_key = match rfs::statat(&root_fd, &key, AtFlags::SYMLINK_NOFOLLOW) {
                         Ok(stat) => stat,
                         Err(Errno::NOENT) => {
@@ -277,6 +371,23 @@ pub fn acquire_cargo_slot(repo: &Path, tree: &Path, provider: &str) -> Option<Ca
 
 /// Release Cargo slot key directories for a repository path across the provided roots.
 pub fn release_cargo_slots(repo: &Path, roots: &[PathBuf]) -> CargoSlotReleaseReport {
+    release_cargo_slots_inner(repo, roots, |_| {})
+}
+
+#[cfg(test)]
+fn release_cargo_slots_with_after_detach_hook(
+    repo: &Path,
+    roots: &[PathBuf],
+    after_detach: impl FnMut(&str),
+) -> CargoSlotReleaseReport {
+    release_cargo_slots_inner(repo, roots, after_detach)
+}
+
+fn release_cargo_slots_inner(
+    repo: &Path,
+    roots: &[PathBuf],
+    mut after_detach: impl FnMut(&str),
+) -> CargoSlotReleaseReport {
     let mut report = CargoSlotReleaseReport::default();
     let mut keys = vec![slot_key(repo)];
     if let Ok(canonical) = std::fs::canonicalize(repo)
@@ -288,6 +399,7 @@ pub fn release_cargo_slots(repo: &Path, roots: &[PathBuf]) -> CargoSlotReleaseRe
         }
     }
     let mut seen_key_dirs = HashSet::new();
+    let mut seen_roots = HashSet::new();
     for root in roots {
         if root.as_os_str().is_empty() {
             continue;
@@ -300,8 +412,21 @@ pub fn release_cargo_slots(repo: &Path, roots: &[PathBuf]) -> CargoSlotReleaseRe
                 continue;
             }
         };
+        let root_is_new = rfs::fstat(&root_fd)
+            .ok()
+            .is_none_or(|stat| seen_roots.insert(DirId::from_stat(&stat)));
         for key in &keys {
-            release_key_dir_at(root, root_fd.as_fd(), key, &mut seen_key_dirs, &mut report);
+            release_key_dir_at_inner(
+                root,
+                root_fd.as_fd(),
+                key,
+                &mut seen_key_dirs,
+                &mut report,
+                &mut after_detach,
+            );
+        }
+        if root_is_new {
+            cleanup_stale_release_dirs_at(root, root_fd.as_fd(), &keys, &mut report);
         }
     }
     report
@@ -370,12 +495,74 @@ fn release_key_dir(root: &Path, key: &str, report: &mut CargoSlotReleaseReport) 
     release_key_dir_at(root, root_fd.as_fd(), key, &mut seen_key_dirs, report);
 }
 
+fn remove_detached_dir_at(
+    root_fd: BorrowedFd<'_>,
+    detached_name: &str,
+    detached_fd: OwnedFd,
+    expected_id: DirId,
+    display_path: &Path,
+    stat_path: &Path,
+    report: &mut CargoSlotReleaseReport,
+) -> bool {
+    let remove_result = remove_dir_contents(detached_fd.as_fd());
+    drop(detached_fd);
+    match remove_result {
+        Ok(()) => match rfs::statat(root_fd, detached_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(current) if DirId::from_stat(&current) == expected_id => {
+                match rfs::unlinkat(root_fd, detached_name, AtFlags::REMOVEDIR) {
+                    Ok(()) => true,
+                    Err(Errno::NOENT) => false,
+                    Err(e) => {
+                        report
+                            .errors
+                            .push(format!("remove {}: {e}", display_path.display()));
+                        false
+                    }
+                }
+            }
+            Ok(_) => {
+                report.errors.push(format!(
+                    "detached {} changed identity before removal",
+                    display_path.display()
+                ));
+                false
+            }
+            Err(Errno::NOENT) => false,
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("stat {}: {e}", stat_path.display()));
+                false
+            }
+        },
+        Err(Errno::NOENT) => false,
+        Err(e) => {
+            report
+                .errors
+                .push(format!("remove {}: {e}", display_path.display()));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
 fn release_key_dir_at(
     root: &Path,
     root_fd: BorrowedFd<'_>,
     key: &str,
     seen_key_dirs: &mut HashSet<DirId>,
     report: &mut CargoSlotReleaseReport,
+) {
+    release_key_dir_at_inner(root, root_fd, key, seen_key_dirs, report, |_| {});
+}
+
+fn release_key_dir_at_inner(
+    root: &Path,
+    root_fd: BorrowedFd<'_>,
+    key: &str,
+    seen_key_dirs: &mut HashSet<DirId>,
+    report: &mut CargoSlotReleaseReport,
+    mut after_detach: impl FnMut(&str),
 ) {
     if !is_slot_key_name(key) {
         return;
@@ -443,16 +630,187 @@ fn release_key_dir_at(
         }
     }
 
-    let remove_result = remove_dir_contents(key_fd.as_fd());
-    drop(key_fd);
-    match remove_result.and_then(|()| rfs::unlinkat(root_fd, key, AtFlags::REMOVEDIR)) {
-        Ok(()) => report.removed.push(key_dir),
-        Err(Errno::NOENT) => {}
-        Err(e) => report
-            .errors
-            .push(format!("remove {}: {e}", key_dir.display())),
+    match try_flock_dir(key_fd.as_fd()) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            report
+                .errors
+                .push(format!("flock {}: {e}", key_dir.display()));
+            return;
+        }
     }
+
+    let detached_name = match detach_key_dir(root_fd, key) {
+        Ok(name) => name,
+        Err(e) => {
+            report
+                .errors
+                .push(format!("rename {}: {e}", key_dir.display()));
+            return;
+        }
+    };
+
+    let detached_path = root.join(&detached_name);
+    let detached_fd = match rfs::openat(root_fd, &detached_name, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(e) => {
+            report
+                .errors
+                .push(format!("open {}: {e}", detached_path.display()));
+            return;
+        }
+    };
+    let detached_stat = match rfs::fstat(&detached_fd) {
+        Ok(stat) => stat,
+        Err(e) => {
+            report
+                .errors
+                .push(format!("stat {}: {e}", detached_path.display()));
+            return;
+        }
+    };
+    if DirId::from_stat(&detached_stat) != key_id {
+        report.errors.push(format!(
+            "detached {} changed identity before removal",
+            key_dir.display()
+        ));
+        return;
+    }
+
+    after_detach(&detached_name);
+
+    if remove_detached_dir_at(
+        root_fd,
+        &detached_name,
+        detached_fd,
+        key_id,
+        &key_dir,
+        &detached_path,
+        report,
+    ) {
+        report.removed.push(key_dir);
+    }
+    drop(key_fd);
     drop(guards);
+}
+
+fn cleanup_stale_release_dirs_at(
+    root: &Path,
+    root_fd: BorrowedFd<'_>,
+    keys: &[String],
+    report: &mut CargoSlotReleaseReport,
+) {
+    let scan_fd = match rfs::openat(root_fd, ".", DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return,
+        Err(e) => {
+            report.errors.push(format!("open {}: {e}", root.display()));
+            return;
+        }
+    };
+    let mut stale_names = Vec::new();
+    let entries = match rfs::Dir::read_from(scan_fd.as_fd()) {
+        Ok(entries) => entries,
+        Err(e) => {
+            report.errors.push(format!("read {}: {e}", root.display()));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                report.errors.push(format!("read {}: {e}", root.display()));
+                return;
+            }
+        };
+        let Ok(name) = std::str::from_utf8(entry.file_name().to_bytes()) else {
+            continue;
+        };
+        if keys
+            .iter()
+            .any(|key| is_detached_release_dir_for_key(name, key))
+        {
+            stale_names.push(name.to_owned());
+        }
+    }
+    drop(scan_fd);
+
+    for name in stale_names {
+        let stale_path = root.join(&name);
+        let stale_fd = match rfs::openat(root_fd, &name, DIR_FLAGS, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("open {}: {e}", stale_path.display()));
+                continue;
+            }
+        };
+        match try_flock_dir(stale_fd.as_fd()) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("flock {}: {e}", stale_path.display()));
+                continue;
+            }
+        }
+        let stale_id = match rfs::fstat(&stale_fd) {
+            Ok(stat) => DirId::from_stat(&stat),
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("stat {}: {e}", stale_path.display()));
+                continue;
+            }
+        };
+        match rfs::statat(root_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(current) if DirId::from_stat(&current) == stale_id => {}
+            Ok(_) | Err(Errno::NOENT) => continue,
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("stat {}: {e}", stale_path.display()));
+                continue;
+            }
+        }
+        let walk_fd = match rfs::openat(root_fd, &name, DIR_FLAGS, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("open {}: {e}", stale_path.display()));
+                continue;
+            }
+        };
+        let walk_stat = match rfs::fstat(&walk_fd) {
+            Ok(stat) => stat,
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("stat {}: {e}", stale_path.display()));
+                continue;
+            }
+        };
+        if DirId::from_stat(&walk_stat) != stale_id {
+            continue;
+        }
+        let _ = remove_detached_dir_at(
+            root_fd,
+            &name,
+            walk_fd,
+            stale_id,
+            &stale_path,
+            &stale_path,
+            report,
+        );
+        drop(stale_fd);
+    }
 }
 
 /// Never inherit the caller's `CARGO_TARGET_DIR` into a temporary tree: older
@@ -486,6 +844,7 @@ pub fn cargo_env(
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::PermissionsExt;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -574,6 +933,24 @@ mod tests {
             std::fs::write(dir.join("keep.txt"), b"keep").unwrap();
         }
 
+        let stale_link = format!(".release-{link_key}-12345-67890");
+        let stale_other = format!(".release-{other_key}-12345-67890");
+        let stale_non_matching = ".release-keep-me";
+        std::fs::create_dir_all(root_a.join(&stale_link).join("slot-0/target")).unwrap();
+        std::fs::write(
+            root_a.join(&stale_link).join("slot-0/target/stale.txt"),
+            b"stale",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root_a.join(&stale_other).join("slot-0/target")).unwrap();
+        std::fs::write(
+            root_a.join(&stale_other).join("slot-0/target/keep.txt"),
+            b"keep",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root_a.join(stale_non_matching)).unwrap();
+        std::fs::write(root_a.join(stale_non_matching).join("keep.txt"), b"keep").unwrap();
+
         let report = release_cargo_slots(&link_repo, &[root_a.clone(), root_b.clone()]);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(report.skipped_busy.is_empty(), "{:?}", report.skipped_busy);
@@ -583,6 +960,14 @@ mod tests {
         );
         assert!(!root_a.join(&link_key).exists());
         assert!(!root_b.join(&real_key).exists());
+        assert!(!root_a.join(&stale_link).exists());
+        assert!(
+            root_a
+                .join(&stale_other)
+                .join("slot-0/target/keep.txt")
+                .is_file()
+        );
+        assert!(root_a.join(stale_non_matching).join("keep.txt").is_file());
         assert!(
             root_a
                 .join(&other_key)
@@ -949,5 +1334,104 @@ mod tests {
         assert!(!report.errors.is_empty());
         assert!(report.removed.is_empty(), "{:?}", report.removed);
         assert!(outside.join("keep.txt").is_file());
+
+        let stale_link_name = format!(".release-{key}-12345-67890");
+        let stale_link_path = root.join(&stale_link_name);
+        std::os::unix::fs::symlink(&outside, &stale_link_path).unwrap();
+        let report = release_cargo_slots(&repo, std::slice::from_ref(&root));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.removed.is_empty(), "{:?}", report.removed);
+        assert!(outside.join("keep.txt").is_file());
+        assert!(
+            std::fs::symlink_metadata(&stale_link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn release_detaches_key_dir_before_deleting_so_concurrent_acquire_survives() {
+        let tmp = TempDir::new();
+        let root = tmp.0.join("root");
+        let repo = tmp.0.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let key = slot_key(&repo);
+        let key_dir = root.join(&key);
+        std::fs::create_dir_all(key_dir.join("slot-0/target")).unwrap();
+        std::fs::write(key_dir.join("slot-0/target/stale.txt"), b"stale").unwrap();
+        let old_key_id = DirId::from_stat(&rfs::stat(&key_dir).unwrap());
+
+        let mut detached_seen: Option<String> = None;
+        let mut concurrent_slot: Option<CargoSlot> = None;
+        let report = release_cargo_slots_with_after_detach_hook(
+            &repo,
+            std::slice::from_ref(&root),
+            |detached_name| {
+                assert!(!is_slot_key_name(detached_name));
+                assert!(is_detached_release_dir_for_key(detached_name, &key));
+                assert_eq!(
+                    DirId::from_stat(&rfs::stat(root.join(detached_name)).unwrap()),
+                    old_key_id
+                );
+                detached_seen = Some(detached_name.to_owned());
+
+                let slot = acquire_cargo_slot_in_root(&root, &repo)
+                    .expect("concurrent acquire should get fresh key dir");
+                let fresh_key_id = DirId::from_stat(&rfs::stat(&key_dir).unwrap());
+                assert_ne!(fresh_key_id, old_key_id);
+                assert!(!slot.target_dir.join("stale.txt").exists());
+                std::fs::write(slot.target_dir.join("survives.txt"), b"fresh").unwrap();
+                concurrent_slot = Some(slot);
+            },
+        );
+
+        let detached_name = detached_seen.expect("after_detach hook should have run");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.skipped_busy.is_empty(), "{:?}", report.skipped_busy);
+        assert_eq!(report.removed, vec![key_dir.clone()]);
+        assert!(!root.join(&detached_name).exists());
+
+        let slot = concurrent_slot.expect("concurrent slot should be held");
+        assert!(slot.target_dir.is_dir());
+        assert_eq!(
+            std::fs::read(slot.target_dir.join("survives.txt")).unwrap(),
+            b"fresh"
+        );
+
+        let busy_report = release_cargo_slots(&repo, std::slice::from_ref(&root));
+        assert!(busy_report.errors.is_empty(), "{:?}", busy_report.errors);
+        assert!(busy_report.removed.is_empty(), "{:?}", busy_report.removed);
+        assert_eq!(busy_report.skipped_busy, vec![key_dir.clone()]);
+        assert_eq!(
+            std::fs::read(slot.target_dir.join("survives.txt")).unwrap(),
+            b"fresh"
+        );
+
+        drop(slot);
+
+        let report = release_cargo_slots_after_drop(&repo, std::slice::from_ref(&root));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.skipped_busy.is_empty(), "{:?}", report.skipped_busy);
+        assert_eq!(report.removed, vec![key_dir.clone()]);
+        assert!(!key_dir.exists());
+
+        if rustix::process::geteuid().as_raw() != 0 {
+            for slot in 0..CARGO_SLOTS {
+                let slot_dir = key_dir.join(format!("slot-{slot}"));
+                std::fs::create_dir_all(&slot_dir).unwrap();
+                std::fs::write(slot_dir.join("slot.lock"), b"").unwrap();
+            }
+            std::fs::create_dir_all(key_dir.join("slot-0/target")).unwrap();
+            std::fs::write(key_dir.join("slot-0/target/keep.txt"), b"keep").unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let err_report = release_cargo_slots(&repo, std::slice::from_ref(&root));
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(!err_report.errors.is_empty());
+            assert!(err_report.removed.is_empty(), "{:?}", err_report.removed);
+            assert!(key_dir.join("slot-0/target/keep.txt").is_file());
+        }
     }
 }
