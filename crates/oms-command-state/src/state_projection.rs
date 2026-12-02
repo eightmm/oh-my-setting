@@ -1381,12 +1381,21 @@ pub(super) fn verify(
     fleet::verify(state, findings);
     Ok(())
 }
+/// `actionable` counts P1/P2; the P3 rows listed after it are deferred.
+fn deferred(report: &Value) -> String {
+    let listed = report.get("items").array().map_or(0, <[Value]>::len);
+    match listed.saturating_sub(report.get("actionable").int().unwrap_or(0).max(0) as usize) {
+        0 => String::new(),
+        n => format!(" (+{n} deferred P3)"),
+    }
+}
 pub(super) fn render(report: &Value, tool: &str) -> Result<String> {
     let mut out = String::new();
     if tool == "inbox" {
         out.push_str(&format!(
-            "oms inbox: {} item(s)\n",
-            helpers::display(report.get("actionable"))
+            "oms inbox: {} item(s){}\n",
+            helpers::display(report.get("actionable")),
+            deferred(report)
         ));
         for row in report.get("items").array()? {
             out.push_str(&format!(
@@ -2749,8 +2758,9 @@ fn dashboard_text(report: &Value) -> Result<String> {
     }
     let attention = report.get("attention");
     lines.push(format!(
-        "attention: {} item(s)",
-        shown(attention.get("actionable"))
+        "attention: {} item(s){}",
+        shown(attention.get("actionable")),
+        deferred(attention)
     ));
     for row in attention.get("items").array()?.iter().take(8) {
         lines.push(format!(

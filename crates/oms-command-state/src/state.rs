@@ -547,9 +547,27 @@ fn quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
+/// A week after the heartbeat reconciler blocked an agent's attempt it is
+/// history, not live work. Local writers and missing or future stamps stay P1.
+const EXPIRED_ATTEMPT_AGE: i64 = 7 * 86400;
+
 pub(crate) fn inbox(state: &Value, repo: &Path) -> Result<Value> {
     let mut items = Vec::new();
     let anchor = quote(&repo.to_string_lossy());
+    let now = epoch();
+    let (expired, attention): (Vec<&Value>, Vec<&Value>) = state
+        .get("agent_operations")
+        .get("needs_attention")
+        .array()
+        .unwrap_or(&[])
+        .iter()
+        .partition(|row| {
+            row.text("state") == "blocked"
+                && row.text("reason_code") == "heartbeat_expired"
+                && !["", "local"].contains(&row.text("provider"))
+                && helpers::cache_age(crate::parse_timestamp(row.text("updated_at")), now)
+                    .is_some_and(|age| age >= EXPIRED_ATTEMPT_AGE)
+        });
     for (key, command) in [
         ("task", "agent-task status"),
         ("plan", "agent-plan status"),
@@ -589,12 +607,7 @@ pub(crate) fn inbox(state: &Value, repo: &Path) -> Result<Value> {
         ),
         (
             "attempts-needing-attention",
-            state
-                .get("agent_operations")
-                .get("needs_attention")
-                .array()
-                .unwrap_or(&[])
-                .len() as i128,
+            attention.len() as i128,
             format!("oms agent-events --repo {anchor} list --json"),
         ),
         (
@@ -613,11 +626,33 @@ pub(crate) fn inbox(state: &Value, repo: &Path) -> Result<Value> {
             ]));
         }
     }
+    if !expired.is_empty() {
+        items.push(object([
+            ("priority", string("P3")),
+            ("code", string("expired-attempts")),
+            ("count", number(expired.len())),
+            (
+                "summary",
+                string(format!(
+                    "{} agent attempt(s) blocked on an expired heartbeat over 7d ago; history, not live work",
+                    expired.len()
+                )),
+            ),
+            (
+                "command",
+                string(format!("oms agent-events --repo {anchor} list --json")),
+            ),
+        ]));
+    }
     projection::extra_attention(state, repo, &mut items)?;
     items.sort_by(|a, b| a.text("priority").cmp(b.text("priority")));
+    let actionable = items
+        .iter()
+        .filter(|item| matches!(item.text("priority"), "P1" | "P2"))
+        .count();
     Ok(object([
         ("schema", number(1)),
-        ("actionable", number(items.len())),
+        ("actionable", number(actionable)),
         ("safe_actions", Value::Array(vec![])),
         ("items", Value::Array(items)),
         (
