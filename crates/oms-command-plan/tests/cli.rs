@@ -395,6 +395,19 @@ fn status_checks_completion_refs_in_stable_creation_order() {
         assert_eq!(code, 2, "{stderr}");
         assert!(stderr.contains(expected), "{stderr}");
     }
+    // The plain status view marks an untouched open plan dormant.
+    fs::write(
+        &plan,
+        r#"{"schema":3,"tasks":{"m":{"id":"m","created":"2026-01-01T00:00:00Z","state":"ready","depends":[]}}}"#,
+    )
+    .unwrap();
+    let (code, out, stderr) = go(&repo, &["status"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        out.contains("dormant: no activity for ")
+            && out.contains("(oms agent-plan retire --check)\nready now: m"),
+        "{out}"
+    );
 }
 
 #[test]
