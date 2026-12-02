@@ -487,6 +487,22 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // Retry busy skips while a parallel fork holds an inherited slot.lock flock before exec.
+    fn release_cargo_slots_after_drop(repo: &Path, roots: &[PathBuf]) -> CargoSlotReleaseReport {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let report = release_cargo_slots(repo, roots);
+            let only_skipped_busy = !report.skipped_busy.is_empty()
+                && report.errors.is_empty()
+                && report.removed.is_empty();
+            if !only_skipped_busy || Instant::now() >= deadline {
+                return report;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -622,7 +638,7 @@ mod tests {
 
         drop(slot1);
 
-        let report = release_cargo_slots(&repo, std::slice::from_ref(&root));
+        let report = release_cargo_slots_after_drop(&repo, std::slice::from_ref(&root));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(report.skipped_busy.is_empty(), "{:?}", report.skipped_busy);
         assert_eq!(report.removed, vec![key_dir.clone()]);
@@ -650,7 +666,7 @@ mod tests {
 
         drop(slot);
 
-        let report = release_cargo_slots(&repo, std::slice::from_ref(&normal_root));
+        let report = release_cargo_slots_after_drop(&repo, std::slice::from_ref(&normal_root));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(report.skipped_busy.is_empty(), "{:?}", report.skipped_busy);
         assert_eq!(report.removed, vec![key_dir.clone()]);
@@ -709,7 +725,7 @@ mod tests {
 
         drop(slot);
 
-        let report = release_cargo_slots(&repo, std::slice::from_ref(&ancestral_root));
+        let report = release_cargo_slots_after_drop(&repo, std::slice::from_ref(&ancestral_root));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(report.skipped_busy.is_empty(), "{:?}", report.skipped_busy);
         assert_eq!(report.removed, vec![ancestral_root.join(&repo_key)]);
@@ -774,7 +790,7 @@ mod tests {
 
         drop(slot);
 
-        let report = release_cargo_slots(
+        let report = release_cargo_slots_after_drop(
             &repo,
             &[real_root.clone(), ancestral_root, double_slash_root],
         );
@@ -872,7 +888,7 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        let report = release_cargo_slots(&repo, std::slice::from_ref(&root));
+        let report = release_cargo_slots_after_drop(&repo, std::slice::from_ref(&root));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(report.skipped_busy.is_empty(), "{:?}", report.skipped_busy);
         assert_eq!(report.removed, vec![key_dir.clone()]);
