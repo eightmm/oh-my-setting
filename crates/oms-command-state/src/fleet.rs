@@ -634,7 +634,7 @@ pub(super) fn attention(
     );
     let late = n("late_results", "total");
     add(
-        "P2",
+        "P3",
         "quarantined-late-results",
         late,
         format!("{late} late result(s) were quarantined and are not completion evidence"),

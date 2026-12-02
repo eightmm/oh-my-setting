@@ -831,6 +831,81 @@ fn inbox_codes(repo: &Path) -> Vec<String> {
         .collect()
 }
 
+fn blocked_attempt(id: &str, provider: &str, tool: &str, reason: &str, ts: &str) -> String {
+    let att = format!("att_{id:0>32}");
+    let event = |seq: u32, extra: &str| {
+        format!(
+            r#"{{"schema":1,"attempt_id":"{att}","event_id":"aevt_{id:0>28}{seq:04}","seq":{seq},"ts":"{ts}","actor":{{"kind":"owner","name":"agent-events"}},{extra}}}"#
+        )
+    };
+    [
+        event(1, &format!(r#""event_type":"attempt.created","from_state":null,"to_state":"queued","provider":"{provider}","tool":"{tool}","run_id":"run_{id}","task_id":"t-{id}","refs":{{}}"#)),
+        event(2, r#""event_type":"attempt.state_changed","from_state":"queued","to_state":"starting""#),
+        event(3, r#""event_type":"attempt.state_changed","from_state":"starting","to_state":"working""#),
+        event(4, &format!(r#""event_type":"attempt.state_changed","from_state":"working","to_state":"blocked","reason_code":"{reason}""#)),
+    ]
+    .join("\n")
+}
+
+#[test]
+fn inbox_defers_week_old_expired_agent_attempts_and_counts_only_p1_p2() {
+    let repo = TempRepo::new();
+    seed(repo.path());
+    let day = |days: i64| {
+        (oms_command_journal::tz::current_utc_now() - chrono::Duration::days(days))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    };
+    let rows = [
+        blocked_attempt("a1", "codex", "peer-delegate", "heartbeat_expired", &day(8)),
+        blocked_attempt(
+            "a2",
+            "claude",
+            "peer-delegate",
+            "heartbeat_expired",
+            &day(6),
+        ),
+        blocked_attempt("a3", "local", "patch-admit", "heartbeat_expired", &day(30)),
+        blocked_attempt("a4", "claude", "peer-delegate", "provider-failed", &day(30)),
+        blocked_attempt(
+            "a5",
+            "codex",
+            "peer-delegate",
+            "heartbeat_expired",
+            "2999-01-01T00:00:00Z",
+        ),
+        blocked_attempt("a6", "", "peer-delegate", "heartbeat_expired", &day(30)),
+    ];
+    let ledger = repo.path().join(".oms/lifecycle/events.jsonl");
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    fs::write(&ledger, rows.join("\n") + "\n").unwrap();
+
+    let inbox = view_json("inbox", repo.path());
+    let items = inbox.get("items").array().unwrap();
+    let item = |code: &str| items.iter().find(|i| i.text("code") == code).cloned();
+    let live = item("attempts-needing-attention").expect("live attempts stay P1");
+    assert_eq!(live.text("priority"), "P1");
+    // Fresh, local, other-reason, unnamed-provider and future-stamped attempts never age out.
+    assert_eq!(live.get("count").int().unwrap(), 5, "{items:?}");
+    let expired = item("expired-attempts").expect("aged agent attempt is P3");
+    assert_eq!(expired.text("priority"), "P3");
+    assert_eq!(expired.get("count").int().unwrap(), 1);
+    let urgent = items
+        .iter()
+        .filter(|i| ["P1", "P2"].contains(&i.text("priority")))
+        .count();
+    assert_eq!(inbox.get("actionable").int().unwrap() as usize, urgent);
+    assert!(urgent < items.len(), "{items:?}");
+    let (_, text, _) = view("inbox", repo.path(), &[]);
+    assert!(
+        text.starts_with(&format!(
+            "oms inbox: {urgent} item(s) (+{} deferred P3)\n",
+            items.len() - urgent
+        )),
+        "{text}"
+    );
+}
+
 #[test]
 fn inbox_recommends_sealing_only_eligible_live_journal_rows() {
     use oms_command_journal::store::JournalStore;
@@ -1246,6 +1321,14 @@ fn fleet_valid_records_project_across_every_view_without_leaking() {
         unknown.text("command").contains("reconcile") && unknown.text("command").contains("op-unk")
     );
     assert_eq!(unknown.text("priority"), "P1");
+    let late = inbox
+        .get("items")
+        .array()
+        .unwrap()
+        .iter()
+        .find(|i| i.text("code") == "quarantined-late-results")
+        .unwrap();
+    assert_eq!(late.text("priority"), "P3");
 
     let verify = verify_findings(repo.path(), &CustomHost { plan: GroupPlan });
     assert!(
