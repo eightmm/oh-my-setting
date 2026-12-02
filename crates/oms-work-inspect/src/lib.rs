@@ -704,14 +704,14 @@ pub fn envelope_completion(base: &Json, evidence: &Json) -> Result<EnvelopeCompl
             )?;
         }
         if task_present && !complete {
-            // A dormant packet's stored Verify command may describe abandoned
-            // work, so confirm the packet before running it.
-            if field(task, "dormant") == &Json::Bool(true) {
+            // A stale or dormant packet's stored Verify command may describe
+            // abandoned work, so confirm the packet before running it.
+            if [field(task, "stale"), field(task, "dormant")].contains(&&Json::Bool(true)) {
                 add(
-                    "inspect_dormant_task",
+                    "inspect_idle_task",
                     70,
                     "read",
-                    b"The active task packet is dormant. Confirm it is still wanted before verifying it, or archive it with oms agent-task close.",
+                    b"The active task packet is stale or dormant. Confirm it is still wanted before verifying it, or archive it with oms agent-task close --reason TEXT.",
                     b"oms agent-task status",
                 )?;
             } else if projection_text(task, "verification")? != b"fresh" {
