@@ -3115,9 +3115,12 @@ fn state_text(state: &Value) -> Result<String> {
         }
         if attention.len() > ATTENTION_SHOWN {
             out.push_str(&format!(
-                "  +{} more: oms agent-events --repo {} list --json\n",
+                "  +{} more: {}\n",
                 attention.len() - ATTENTION_SHOWN,
-                super::quote(state.text("repo"))
+                super::attempt_list_command(
+                    &super::quote(state.text("repo")),
+                    &attention.iter().collect::<Vec<_>>()
+                )
             ));
         }
     }
@@ -4185,7 +4188,7 @@ mod state_text_tests {
             "{text}"
         );
         assert!(
-            text.contains("  +12 more: oms agent-events --repo '/r' list --json\n"),
+            text.contains("  +12 more: oms agent-events --repo '/r' list --state blocked --json\n"),
             "{text}"
         );
     }

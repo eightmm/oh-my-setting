@@ -549,6 +549,18 @@ fn quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
+/// Lists only the attention states present in `rows`, in a fixed order; the
+/// unfiltered list holds every attempt ever recorded. `--state` takes one
+/// value, so mixed states get one command each.
+pub(crate) fn attempt_list_command(anchor: &str, rows: &[&Value]) -> String {
+    ["blocked", "waiting_approval", "waiting_input"]
+        .into_iter()
+        .filter(|state| rows.iter().any(|row| row.text("state") == *state))
+        .map(|state| format!("oms agent-events --repo {anchor} list --state {state} --json"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// A week after the heartbeat reconciler blocked an agent's attempt it is
 /// history, not live work. Local writers and missing or future stamps stay P1.
 const EXPIRED_ATTEMPT_AGE: i64 = 7 * 86400;
@@ -610,7 +622,7 @@ pub(crate) fn inbox(state: &Value, repo: &Path) -> Result<Value> {
         (
             "attempts-needing-attention",
             attention.len() as i128,
-            format!("oms agent-events --repo {anchor} list --json"),
+            attempt_list_command(&anchor, &attention),
         ),
         (
             "stale-plan-claims",
@@ -642,7 +654,7 @@ pub(crate) fn inbox(state: &Value, repo: &Path) -> Result<Value> {
             ),
             (
                 "command",
-                string(format!("oms agent-events --repo {anchor} list --json")),
+                string(attempt_list_command(&anchor, &expired)),
             ),
         ]));
     }
@@ -904,6 +916,25 @@ pub(crate) fn run(
         }
     }
     Ok((code, out, vec![]))
+}
+
+#[cfg(test)]
+mod attempt_list_tests {
+    use super::*;
+
+    #[test]
+    fn points_at_each_present_attention_state_in_a_fixed_order() {
+        let rows: Vec<Value> = ["waiting_input", "blocked", "waiting_input"]
+            .iter()
+            .map(|s| object([("state", string(*s))]))
+            .collect();
+        let rows: Vec<&Value> = rows.iter().collect();
+        assert_eq!(
+            attempt_list_command("'/r'", &rows),
+            "oms agent-events --repo '/r' list --state blocked --json; \
+             oms agent-events --repo '/r' list --state waiting_input --json"
+        );
+    }
 }
 
 #[cfg(test)]
