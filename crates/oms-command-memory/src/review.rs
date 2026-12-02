@@ -747,7 +747,8 @@ mod aged_tests {
         let row = |origin: &str, recorded: &str| json!({"origin": origin, "recorded": recorded});
         assert_eq!(aged(&[row("distill", "2026-11-25T12:00:00Z")], now), 1);
         assert_eq!(aged(&[row("task-close", "2026-11-25T12:00:01Z")], now), 0);
-        assert_eq!(aged(&[row("distill", "2026-11-25T11:59:59.900Z")], now), 0);
+        assert_eq!(aged(&[row("distill", "2026-11-25T12:00:00.900Z")], now), 0);
+        assert_eq!(aged(&[row("distill", "2026-11-25T11:59:59.900Z")], now), 1);
         assert_eq!(aged(&[row("correction", "2026-01-01T00:00:00Z")], now), 0);
         assert_eq!(aged(&[row("imported", "2026-01-01T00:00:00Z")], now), 0);
         assert_eq!(aged(&[row("distill", "not-a-stamp")], now), 0);
