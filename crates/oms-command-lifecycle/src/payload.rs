@@ -920,7 +920,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn identity_eligibility_and_frontdoor_fallbacks() {
-        use std::time::{Duration, UNIX_EPOCH};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
         assert!(local_filesystem(0xef53));
         assert!(local_filesystem(0x5846_5342));
         assert!(local_filesystem(0x9123_683e));
@@ -939,8 +939,17 @@ mod tests {
         let stat = root.0.join("stat");
         write(&executable, b"#!/bin/sh\nexit 0\n");
         std::os::unix::fs::symlink("/usr/bin/stat", &stat).unwrap();
+        // Capture like install does: only once the last write is old_enough, so a
+        // later mutation cannot land in the same coarse timestamp tick.
         let make_gate = || {
-            let identity = stat_identity(&fs::metadata(&executable).unwrap()).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            let meta = fs::metadata(&executable).unwrap();
+            assert!(old_enough(
+                meta.ctime(),
+                meta.ctime_nsec(),
+                SystemTime::now()
+            ));
+            let identity = stat_identity(&meta).unwrap();
             let exe = r::shell(executable.as_os_str()).unwrap();
             let gate = fast_gate(
                 Some((&stat, &identity)),
