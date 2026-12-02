@@ -1436,8 +1436,9 @@ pub const DORMANT_PLAN_SECONDS: i128 = 72 * 3600;
 /// claimed, running or landing, one is ready, in review or blocked, and the
 /// newest plan, task or task-history stamp is at least 72h old (amend and
 /// link record history without touching `updated`). Inactivity, not obsolescence:
-/// it only changes what is suggested. Every present stamp counts; a non-text,
-/// unparseable or future one, or none at all, is never dormant.
+/// it only changes what is suggested. Every present stamp counts; an empty one is
+/// absent, and a null, non-text, unparseable or future one, or none at all,
+/// is never dormant.
 fn dormant_idle<'a>(plan: &'a Value, tasks: &'a [Value], now: &str) -> Option<i128> {
     let now = parse_ts(now)?;
     let states = || tasks.iter().map(|t| t.text("state"));
@@ -1452,11 +1453,11 @@ fn dormant_idle<'a>(plan: &'a Value, tasks: &'a [Value], now: &str) -> Option<i1
         .into_iter()
         .chain(tasks.iter().flat_map(|t| [(t, "created"), (t, "updated")]))
         .chain(tasks.iter().flat_map(history).map(|h| (h, "ts")));
-    for stamp in stamps.map(|(owner, field)| owner.get(field)) {
+    for stamp in stamps.map(|(owner, field)| owner.opt(field)) {
         let stamp = match stamp {
-            Value::Null => continue,
-            Value::String(_) => stamp.str().ok()?,
-            _ => return None,
+            None => continue,
+            Some(stamp @ Value::String(_)) => stamp.str().ok()?,
+            Some(_) => return None,
         };
         if stamp.is_empty() {
             continue;
@@ -1535,6 +1536,8 @@ mod dormant_tests {
             assert_eq!(created(string(bad)), None, "created {bad}");
         }
         assert_eq!(created(number(1)), None, "non-text created");
+        assert_eq!(created(Value::Null), None, "explicit null created");
+        assert_eq!(created(string("")), Some(33 * 86400), "empty is absent");
         let amended = |ts: &str| {
             let mut task = task("ready", "2026-11-01T00:00:00Z");
             let entry = object([("kind", string("amended")), ("ts", string(ts))]);
