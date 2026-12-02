@@ -2394,6 +2394,16 @@ impl<'a> Plan<'a> {
                     ("ts", string(&self.context.ts)),
                 ]),
             )?;
+        } else {
+            // A first link is activity too; dormancy reads history stamps.
+            history(
+                &mut t,
+                object([
+                    ("kind", string("issue-linked")),
+                    ("after", string(&issue)),
+                    ("ts", string(&self.context.ts)),
+                ]),
+            )?;
         }
         t.set("issue", string(&issue))?;
         s.put(id, t)?;
