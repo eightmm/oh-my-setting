@@ -1633,6 +1633,46 @@ fn state_verify_survives_more_than_fifty_thousand_nonjsonl_artifacts() {
 }
 
 #[test]
+fn failure_ledger_list_warns_when_invalid_rows_are_skipped() {
+    let repo = TempRepo::new();
+    seed(repo.path());
+    let valid = "{\"schema\":2,\"event\":\"fail\",\"ts\":\"2026-01-01T00:00:00Z\",\"agent\":\"a\",\"fingerprint\":\"okfp\",\"kind\":\"cmd\",\"cmd\":\"run-it\",\"exit\":1}\n";
+    let bad = "not json\n";
+    let warning = "fail-ledger: skipped 1 invalid ledger row(s)\n";
+    let list = |json: bool| {
+        let extra: &[&str] = if json { &["list", "--json"] } else { &["list"] };
+        view("fail-ledger", repo.path(), extra)
+    };
+    let seed_rows = |rows: &str| put(repo.path(), ".oms/failures.jsonl", rows, 0o600);
+
+    seed_rows(valid);
+    let (code, out, err) = list(false);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert!(out.contains("okfp"), "{out}");
+
+    seed_rows(bad);
+    let (code, out, err) = list(false);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "no failures\n", warning)
+    );
+    let (code, out, err) = list(true);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let report = json::parse(out.as_bytes()).unwrap();
+    assert_eq!(report.get("invalid_rows").int().unwrap(), 1);
+
+    seed_rows(&format!("{bad}{valid}"));
+    let (code, out, err) = list(false);
+    assert_eq!((code, err.as_str()), (0, warning));
+    assert!(out.contains("okfp") && !out.contains("not json"), "{out}");
+    let (_, out, err) = list(true);
+    assert_eq!(err, "");
+    let report = json::parse(out.as_bytes()).unwrap();
+    assert_eq!(report.get("invalid_rows").int().unwrap(), 1);
+    assert_eq!(report.get("failures").array().unwrap().len(), 1);
+}
+
+#[test]
 fn inbox_warns_on_recent_failure_repeat_without_command_text() {
     let repo = TempRepo::new();
     seed(repo.path());
