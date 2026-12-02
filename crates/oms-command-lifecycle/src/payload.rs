@@ -208,6 +208,107 @@ pub(crate) fn verify(paths: &Paths, flag: &AtomicBool) -> Result<Payload> {
         proof,
     })
 }
+#[cfg(target_os = "linux")]
+fn local_filesystem(kind: u64) -> bool {
+    matches!(kind, 0xef53 | 0x5846_5342 | 0x9123_683e)
+}
+
+#[cfg(target_os = "linux")]
+fn old_enough(seconds: i64, nanos: i64, now: std::time::SystemTime) -> bool {
+    if seconds < 0 || !(1..1_000_000_000).contains(&nanos) {
+        return false;
+    }
+    let ctime =
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(seconds as u64, nanos as u32));
+    ctime
+        .and_then(|t| now.duration_since(t).ok())
+        .is_some_and(|age| age >= std::time::Duration::from_millis(50))
+}
+
+#[cfg(target_os = "linux")]
+fn stat_identity(m: &fs::Metadata) -> Option<String> {
+    if m.mtime() < 0 || m.ctime() < 0 {
+        return None;
+    }
+    Some(format!(
+        "{}:{}:{:x}:{}:{}:{}:{}.{:09}:{}.{:09}",
+        m.dev(),
+        m.ino(),
+        m.mode(),
+        m.uid(),
+        m.nlink(),
+        m.size(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec()
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn identity_for_digest(path: &Path, digest: &str) -> Option<(PathBuf, String)> {
+    use std::io::Read;
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    let mut file = fs::File::from(fd);
+    if !local_filesystem(rustix::fs::fstatfs(&file).ok()?.f_type as u64) {
+        return None;
+    }
+    let before = file.metadata().ok()?;
+    let identity = stat_identity(&before)?;
+    if !before.is_file() || before.len() > 1024 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(1024 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let after = file.metadata().ok()?;
+    if stat_identity(&after).as_ref() != Some(&identity)
+        || stat_identity(&fs::symlink_metadata(path).ok()?).as_ref() != Some(&identity)
+        || r::hash(&bytes) != digest
+        || !old_enough(
+            after.ctime(),
+            after.ctime_nsec(),
+            std::time::SystemTime::now(),
+        )
+    {
+        return None;
+    }
+    for stat in ["/usr/bin/stat", "/bin/stat"] {
+        let output = std::process::Command::new(stat)
+            .env("LC_ALL", "C")
+            .args(["--printf=%d:%i:%f:%u:%h:%s:%.9Y:%.9Z", "--"])
+            .arg(path)
+            .output();
+        if output.is_ok_and(|o| o.status.success() && o.stdout == identity.as_bytes()) {
+            return Some((PathBuf::from(stat), identity));
+        }
+    }
+    None
+}
+
+fn fast_gate(
+    stat: Option<(&Path, &str)>,
+    executable: &str,
+    source: &str,
+    revision: &str,
+    digest: &str,
+) -> Result<String> {
+    let Some((stat, identity)) = stat else {
+        return Ok(String::new());
+    };
+    let stat = r::shell(stat.as_os_str())?;
+    Ok(format!(
+        "case \"${{1:-}}\" in\n  doctor|uninstall) ;;\n  *) if observed=$(LC_ALL=C {stat} --printf='%d:%i:%f:%u:%h:%s:%.9Y:%.9Z' -- {executable} 2>/dev/null && printf '!') && [ \"$observed\" = '{identity}!' ]; then\n    exec {executable} --oms-dispatch {source} {revision} --verified-oms {digest} -- \"$@\"\n  fi ;;\nesac\n"
+    ))
+}
+
 pub(crate) fn install(paths: &Paths, payload: &Payload, tx: &mut Transaction) -> Result<()> {
     payload.recheck()?;
     let files: Vec<(&str, &Path)> = std::iter::once(("oms", payload.executable.as_path()))
@@ -218,12 +319,24 @@ pub(crate) fn install(paths: &Paths, payload: &Payload, tx: &mut Transaction) ->
         &files,
         tx,
     )?;
+    payload.recheck()?;
     let digest = r::hash(&r::read(&payload.executable, 1024 * 1024 * 1024)?);
+    #[cfg(target_os = "linux")]
+    let identity = identity_for_digest(&payload.executable, &digest);
+    #[cfg(not(target_os = "linux"))]
+    let identity: Option<(PathBuf, String)> = None;
     let executable = r::shell(payload.executable.as_os_str())?;
     let scripts_oms = r::shell(paths.source.join("scripts/oms").as_os_str())?;
     let source = r::shell(paths.source.as_os_str())?;
+    let gate = fast_gate(
+        identity.as_ref().map(|(p, i)| (p.as_path(), i.as_str())),
+        &executable,
+        &source,
+        &payload.revision,
+        &digest,
+    )?;
     let wrapper = format!(
-        "#!/bin/sh\n# oh-my-setting native lifecycle\nhash_file() {{\n  if command -v sha256sum >/dev/null 2>&1; then\n    out=$(sha256sum < \"$1\") || return 1\n    printf '%s\\n' \"${{out%% *}}\"\n  elif command -v shasum >/dev/null 2>&1; then\n    out=$(shasum -a 256 < \"$1\") || return 1\n    printf '%s\\n' \"${{out%% *}}\"\n  else\n    echo 'error: native payload hash tool unavailable' >&2\n    return 2\n  fi\n}}\nif observed=$(hash_file {executable} 2>/dev/null) && [ \"$observed\" = '{digest}' ]; then\n  exec {executable} --oms-dispatch {source} {} --verified-oms {digest} -- \"$@\"\nfi\nrecover=0\ncase \"${{1:-}}\" in\n  uninstall) recover=1 ;;\n  doctor)\n    for arg in \"$@\"; do\n      [ \"$arg\" = '--repair' ] && recover=1\n    done ;;\nesac\nif [ \"$recover\" = 1 ] && [ -x {scripts_oms} ]; then\n  exec {scripts_oms} \"$@\"\nfi\necho 'error: native payload changed; run oms doctor --repair' >&2\nexit 2\n",
+        "#!/bin/sh\n# oh-my-setting native lifecycle\nhash_file() {{\n  if command -v sha256sum >/dev/null 2>&1; then\n    out=$(sha256sum < \"$1\") || return 1\n    printf '%s\\n' \"${{out%% *}}\"\n  elif command -v shasum >/dev/null 2>&1; then\n    out=$(shasum -a 256 < \"$1\") || return 1\n    printf '%s\\n' \"${{out%% *}}\"\n  else\n    echo 'error: native payload hash tool unavailable' >&2\n    return 2\n  fi\n}}\n{gate}if observed=$(hash_file {executable} 2>/dev/null) && [ \"$observed\" = '{digest}' ]; then\n  exec {executable} --oms-dispatch {source} {} --verified-oms {digest} -- \"$@\"\nfi\nrecover=0\ncase \"${{1:-}}\" in\n  uninstall) recover=1 ;;\n  doctor)\n    for arg in \"$@\"; do\n      [ \"$arg\" = '--repair' ] && recover=1\n    done ;;\nesac\nif [ \"$recover\" = 1 ] && [ -x {scripts_oms} ]; then\n  exec {scripts_oms} \"$@\"\nfi\necho 'error: native payload changed; run oms doctor --repair' >&2\nexit 2\n",
         payload.revision
     );
     tx.write(&payload.frontdoor(paths), wrapper.as_bytes(), 0o755)?;
@@ -783,6 +896,97 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, raw).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_binds_identity_to_hashed_bytes() {
+        let root = r::Scratch::new().unwrap();
+        let executable = root.0.join("executable");
+        write(&executable, b"executable bytes");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let digest = r::hash(b"executable bytes");
+        let file = fs::File::open(&executable).unwrap();
+        let kind = rustix::fs::fstatfs(&file).unwrap().f_type as u64;
+        if local_filesystem(kind) && fs::metadata(&executable).unwrap().ctime_nsec() != 0 {
+            let (_, identity) = identity_for_digest(&executable, &digest).unwrap();
+            assert_eq!(identity, stat_identity(&file.metadata().unwrap()).unwrap());
+            assert!(identity_for_digest(&executable, "wrong").is_none());
+        } else {
+            assert!(identity_for_digest(&executable, &digest).is_none());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_eligibility_and_frontdoor_fallbacks() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert!(local_filesystem(0xef53));
+        assert!(local_filesystem(0x5846_5342));
+        assert!(local_filesystem(0x9123_683e));
+        for kind in [0x794c_7630, 0x0102_1994, 0x6969, 0x6573_5546, 0] {
+            assert!(!local_filesystem(kind));
+        }
+        let now = UNIX_EPOCH + Duration::new(100, 100_000_000);
+        assert!(!old_enough(100, 0, now));
+        assert!(!old_enough(100, 50_000_001, now));
+        assert!(old_enough(100, 50_000_000, now));
+        assert_eq!(fast_gate(None, "x", "s", "r", "d").unwrap(), "");
+
+        let root = r::Scratch::new().unwrap();
+        let executable = root.0.join("executable");
+        let wrapper = root.0.join("frontdoor");
+        let stat = root.0.join("stat");
+        write(&executable, b"#!/bin/sh\nexit 0\n");
+        std::os::unix::fs::symlink("/usr/bin/stat", &stat).unwrap();
+        let make_gate = || {
+            let identity = stat_identity(&fs::metadata(&executable).unwrap()).unwrap();
+            let exe = r::shell(executable.as_os_str()).unwrap();
+            let gate = fast_gate(
+                Some((&stat, &identity)),
+                &exe,
+                "source",
+                "revision",
+                "digest",
+            )
+            .unwrap();
+            fs::write(&wrapper, format!("#!/bin/sh\n{gate}exit 42\n")).unwrap();
+        };
+        let run = |arg: &str| {
+            std::process::Command::new("sh")
+                .arg(&wrapper)
+                .arg(arg)
+                .status()
+                .unwrap()
+                .code()
+                .unwrap()
+        };
+        make_gate();
+        assert_eq!(run("normal"), 0);
+        assert_eq!(run("doctor"), 42);
+        assert_eq!(run("uninstall"), 42);
+        fs::remove_file(&stat).unwrap();
+        assert_eq!(run("normal"), 42);
+        std::os::unix::fs::symlink("/usr/bin/stat", &stat).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(run("normal"), 42);
+        make_gate();
+        fs::write(&executable, b"#!/bin/sh\nexit 1\n").unwrap();
+        assert_eq!(run("normal"), 42);
+        make_gate();
+        let replacement = root.0.join("replacement");
+        write(&replacement, b"#!/bin/sh\nexit 0\n");
+        fs::rename(&replacement, &executable).unwrap();
+        assert_eq!(run("normal"), 42);
+        make_gate();
+        assert!(
+            std::process::Command::new("touch")
+                .arg(&executable)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(run("normal"), 42);
     }
 
     #[test]
