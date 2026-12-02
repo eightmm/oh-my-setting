@@ -111,6 +111,60 @@ fn state(repo: &Path, host: &dyn HostServices) -> json::Value {
 struct Dummy;
 impl oms_command_runs::Services for Dummy {}
 
+#[test]
+fn view_collections_enter_and_release_host_scope() {
+    struct CountingHost(AtomicU64, AtomicU64);
+    struct Scope<'a>(&'a AtomicU64);
+    impl oms_command_state::PanelSnapshotScope for Scope<'_> {}
+    impl Drop for Scope<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    impl HostServices for CountingHost {
+        fn begin_panel_snapshot(
+            &self,
+        ) -> Option<Box<dyn oms_command_state::PanelSnapshotScope + '_>> {
+            assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 0);
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Some(Box::new(Scope(&self.0)))
+        }
+        fn task_status(&self, _: &Path, _: &AtomicBool) -> Option<oms_command_state::Output> {
+            assert_eq!(self.0.load(Ordering::SeqCst), 1);
+            None
+        }
+    }
+    let repo = TempRepo::new();
+    let host = CountingHost(AtomicU64::new(0), AtomicU64::new(0));
+    for (tool, extra, expected) in [
+        ("state", vec!["--json"], 1),
+        ("inbox", vec!["--json"], 1),
+        ("inbox", vec!["--json", "--fix-safe"], 1),
+        ("dashboard", vec!["--json"], 1),
+        ("dashboard", vec!["--json", "--panel-snapshot"], 1),
+        (
+            "dashboard",
+            vec!["--watch", "--count", "2", "--interval", "2"],
+            2,
+        ),
+    ] {
+        let mut arguments = vec!["--repo", repo.path().to_str().unwrap()];
+        arguments.extend(extra);
+        let before = host.1.load(Ordering::SeqCst);
+        let (code, _, err) = run_with_host(
+            tool,
+            &args(&arguments),
+            repo.path(),
+            &AtomicBool::new(false),
+            &mut Dummy,
+            &host,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(host.0.load(Ordering::SeqCst), 0);
+        assert_eq!(host.1.load(Ordering::SeqCst) - before, expected, "{tool}");
+    }
+}
+
 fn verify_findings(repo: &Path, host: &dyn HostServices) -> Vec<String> {
     let flag = AtomicBool::new(false);
     let (_, out, err) = run_with_host(

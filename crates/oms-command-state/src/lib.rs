@@ -89,11 +89,11 @@ pub enum GcHookResult {
     Deferred(String),
 }
 
-/// Host data scoped to one read-only panel snapshot and released on drop.
+/// Host data scoped to one read-only snapshot collection and released on drop.
 pub trait PanelSnapshotScope {}
 
 pub trait HostServices {
-    /// Enter a scope for the dashboard collectors after command validation.
+    /// Enter a scope for a view's collectors after command validation.
     fn begin_panel_snapshot(&self) -> Option<Box<dyn PanelSnapshotScope + '_>> {
         None
     }
