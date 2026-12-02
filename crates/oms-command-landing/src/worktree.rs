@@ -477,7 +477,20 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         std::fs::remove_file(dir.join(".oh-my-setting-tmp"))?;
         std::fs::remove_dir(&dir)?;
     }
-    Ok(Output::text(format!("removed: {}\n", worktree.display())))
+    drop(_registry);
+    let roots = oms_command_operations::cargo_slot::cargo_slot_roots();
+    let release = oms_command_operations::cargo_slot::release_cargo_slots(&worktree, &roots);
+    let mut stderr = Vec::new();
+    for error in release.errors {
+        stderr.extend_from_slice(
+            format!("scratch-worktree: cargo slot cleanup warning: {error}\n").as_bytes(),
+        );
+    }
+    Ok(Output {
+        code: 0,
+        stdout: format!("removed: {}\n", worktree.display()).into_bytes(),
+        stderr,
+    })
 }
 
 /// Independent exact-commit checkout: no source registry/index mutation.
