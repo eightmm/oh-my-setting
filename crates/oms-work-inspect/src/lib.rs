@@ -704,11 +704,22 @@ pub fn envelope_completion(base: &Json, evidence: &Json) -> Result<EnvelopeCompl
             )?;
         }
         if task_present && !complete {
-            if projection_text(task, "verification")? != b"fresh" {
+            // A stale or dormant packet's stored Verify command may describe
+            // abandoned work, so confirm the packet before running it.
+            if [field(task, "stale"), field(task, "dormant")].contains(&&Json::Bool(true)) {
+                add(
+                    "inspect_idle_task",
+                    70,
+                    "read",
+                    b"The active task packet is stale or dormant. Confirm it is still wanted before verifying it, or archive it with oms agent-task close --reason TEXT.",
+                    b"oms agent-task status",
+                )?;
+            } else if projection_text(task, "verification")? != b"fresh" {
+                // Verify runs the stored command in the checkout and records its result.
                 add(
                     "verify_active_task",
                     70,
-                    "read",
+                    "worktree_write",
                     b"Acceptance evidence is incomplete and the active task gate is not fresh.",
                     b"oms agent-task verify",
                 )?;
