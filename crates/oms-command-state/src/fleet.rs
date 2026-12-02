@@ -723,10 +723,13 @@ pub(super) fn lines(state: &Value) -> Vec<String> {
                     .map(|r| format!("{} ({})", r.text("task_id"), r.text("reason")))
                     .collect::<Vec<_>>()
                     .join(", ");
-                match n(section, "total") - recent.len().min(3) as i64 {
-                    _ if shown.is_empty() => shown,
-                    0 => format!("latest: {shown}"),
-                    more => format!("latest: {shown} +{more} more"),
+                let more = n(section, "total") - recent.len().min(3) as i128;
+                if shown.is_empty() {
+                    shown
+                } else if more > 0 {
+                    format!("latest: {shown} +{more} more")
+                } else {
+                    format!("latest: {shown}")
                 }
             }
             _ => String::new(),
