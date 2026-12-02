@@ -1529,6 +1529,48 @@ fn rev_list_counts(raw: &str) -> Option<(u64, u64)> {
     Some((total, non_merges))
 }
 
+fn ahead_counts(
+    repo: &Path,
+    range: &str,
+    parents: Option<&str>,
+    ctx: &Context<'_>,
+) -> Option<(u64, bool)> {
+    if let Some((count, non_merges)) = parents.and_then(rev_list_counts) {
+        return (count > 0).then_some((count, non_merges == 0));
+    }
+    let count = git(
+        repo,
+        &[
+            "rev-list",
+            "--cherry-pick",
+            "--right-only",
+            "--count",
+            range,
+        ],
+        ctx,
+    )?
+    .parse::<u64>()
+    .ok()?;
+    if count == 0 {
+        return None;
+    }
+    let only_merges = git(
+        repo,
+        &[
+            "rev-list",
+            "--cherry-pick",
+            "--right-only",
+            "--no-merges",
+            "--count",
+            range,
+        ],
+        ctx,
+    )
+    .as_deref()
+        == Some("0");
+    Some((count, only_merges))
+}
+
 fn unpublished(repo: &Path, ctx: &Context<'_>) -> String {
     if git(repo, &["remote"], ctx).is_none_or(|s| s.is_empty()) {
         return String::new();
@@ -1569,12 +1611,9 @@ fn unpublished(repo: &Path, ctx: &Context<'_>) -> String {
                 &range,
             ],
             ctx,
-        )?;
-        let (count, non_merges) = rev_list_counts(&list)?;
-        if count == 0 {
-            return None;
-        }
-        if non_merges == 0 {
+        );
+        let (count, only_merges) = ahead_counts(repo, &range, list.as_deref(), ctx)?;
+        if only_merges {
             let merged = git(
                 repo,
                 &[
@@ -3019,5 +3058,32 @@ mod tests {
             rendered,
             "- unpublished: 1 commit(s) on feat-here not on origin/main; other worktrees: wt-ahead(2)"
         );
+
+        assert_eq!(
+            ahead_counts(&repo, "origin/main...refs/heads/wt-ahead", None, &ctx),
+            Some((2, false))
+        );
+        assert_eq!(
+            ahead_counts(&repo, "origin/main...refs/heads/wt-noop-merge", None, &ctx),
+            Some((1, true))
+        );
+        assert_eq!(
+            ahead_counts(&repo, "origin/main...refs/heads/wt-cherry", None, &ctx),
+            None
+        );
+        assert_eq!(
+            ahead_counts(
+                &repo,
+                "origin/main...refs/heads/wt-ahead",
+                Some(&"a".repeat(STATE_MAX + 1)),
+                &ctx,
+            ),
+            Some((2, false))
+        );
+        assert_eq!(
+            ahead_counts(&repo, "invalid...range", Some("aaaa bbbb\n"), &ctx),
+            Some((1, false))
+        );
+        assert_eq!(ahead_counts(&repo, "invalid...range", Some(""), &ctx), None);
     }
 }
