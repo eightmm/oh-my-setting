@@ -958,8 +958,8 @@ pub(crate) fn turn(args: &[OsString], ctx: &Context<'_>) -> Output {
             if path
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().contains(thread))
-                && let Ok(raw) = read(&path, 64 * INPUT_MAX)
-                && let Some(row) = raw.split(|b| *b == b'\n').next().and_then(document)
+                && let Ok(raw) = first_line(&path, 64 * INPUT_MAX)
+                && let Some(row) = document(&raw)
             {
                 let source = &row["payload"]["source"];
                 if source == "exec" || source.get("subagent").is_some() {
