@@ -852,7 +852,7 @@ fn inbox_defers_week_old_expired_agent_attempts_and_counts_only_p1_p2() {
     let repo = TempRepo::new();
     seed(repo.path());
     let day = |days: i64| {
-        (chrono::Utc::now() - chrono::Duration::days(days))
+        (oms_command_journal::tz::current_utc_now() - chrono::Duration::days(days))
             .format("%Y-%m-%dT%H:%M:%SZ")
             .to_string()
     };
