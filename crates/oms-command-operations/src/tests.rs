@@ -2044,6 +2044,36 @@ fn incremental_events_107k_append_vs_cold_measurement() {
 }
 
 #[test]
+fn ledger_parser_preserves_nested_json_edge_cases() {
+    fn previous(v: &oms_context::Json) -> V {
+        use oms_context::Json;
+        match v {
+            Json::Null => V::Null,
+            Json::Bool(b) => V::Bool(*b),
+            Json::Number(n) => V::Num(if n == "-0" { "0".into() } else { n.clone() }),
+            Json::String(s) => V::Str(s.clone()),
+            Json::Array(a) => V::Arr(a.iter().map(previous).collect()),
+            Json::Object(o) => V::Obj(o.iter().map(|(k, v)| (k.clone(), previous(v))).collect()),
+        }
+    }
+    let path = std::path::Path::new("rows");
+    let bytes = br#"{"nested":[{"duplicate":1,"duplicate":2},-0,-0.0,1e3,true,null,"\ud800"],"\udfff":{"x":[]}}
+{"nested":{},"escaped":"\n\u0000"}
+"#;
+    let parsed = storage::parse_rows(path, bytes).unwrap();
+    let expected: Vec<_> = bytes
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            previous(
+                &oms_context::parse_experiment_json_with_depth(line, usize::MAX, 1024).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
+}
+
+#[test]
 fn lf_parser_borrows_and_batch_uses_verified_snapshot() {
     use std::borrow::Cow;
     assert!(matches!(storage::normalized(b"{}\n"), Cow::Borrowed(_)));
