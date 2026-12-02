@@ -1787,6 +1787,14 @@ impl<'a> Room<'a> {
             && consumer
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let prefilter = filter
+            .then(|| {
+                regex::bytes::RegexBuilder::new(&format!("{}|{}", consumer, regex::escape(r"\u")))
+                    .unicode(false)
+                    .build()
+                    .ok()
+            })
+            .flatten();
         for name in names {
             self.checkpoint()?;
             let Some(name) = name.to_str() else {
@@ -1848,18 +1856,21 @@ impl<'a> Room<'a> {
                 let raw = reader.read_all(&opened)?;
                 bytes += raw.len();
                 store.check()?;
-                // Only complete root logs can skip decoding: successors require
-                // publication checks, and torn rows may contain a partial consumer.
-                // Hex appears literally or via a JSON \u escape. Charge skipped rooms normally.
+                // Complete logs, including successors, can skip decoding when neither
+                // the consumer nor a JSON \u escape appears. Torn rows still decode.
                 if filter
                     && !first_is_created
                     && raw.ends_with(b"\n")
-                    && event["predecessor"].is_null()
-                    && !raw
-                        .windows(consumer.len())
-                        .any(|w| w == consumer.as_bytes())
-                    && !raw.windows(2).any(|w| w == b"\\u")
+                    && prefilter
+                        .as_ref()
+                        .is_some_and(|pattern| !pattern.is_match(&raw))
                 {
+                    if !event["predecessor"].is_null() {
+                        if TAIL_BYTES > byte_limit.saturating_sub(bytes) {
+                            return Err(Error::new("room discovery byte limit"));
+                        }
+                        bytes += TAIL_BYTES;
+                    }
                     active += 1;
                     return Ok(());
                 }
@@ -2575,6 +2586,60 @@ mod optimization_tests {
         std::fs::write(&path, original).unwrap();
         assert_eq!(
             room.selected(Some(consumer), None, None).unwrap().0,
+            Selection::Bound {
+                room: "candidate".into(),
+                participant: "owner".into()
+            }
+        );
+        let successor_path = root.join(".oms/threads/successor.jsonl");
+        let successor = std::fs::read(&successor_path).unwrap();
+        let candidate = std::fs::read_to_string(root.join(".oms/threads/candidate.jsonl")).unwrap();
+        let join_row = candidate
+            .lines()
+            .last()
+            .unwrap()
+            .replace("candidate", "successor");
+        let joined = format!("{}{join_row}\n", std::str::from_utf8(&successor).unwrap());
+        let escaped: String = consumer.bytes().map(|b| format!("\\u{b:04x}")).collect();
+        let escaped_join = joined.replace(consumer, &escaped);
+        assert_ne!(escaped_join, joined);
+        std::fs::write(&successor_path, escaped_join).unwrap();
+        room.snapshots.borrow_mut().clear();
+        assert_eq!(
+            room.selected(Some(consumer), None, None).unwrap().0,
+            Selection::Ambiguous
+        );
+        assert!(room.snapshots.borrow().contains_key("successor"));
+
+        let mut malformed = successor.clone();
+        malformed.extend_from_slice(b"{broken}\n");
+        malformed.extend_from_slice(&joined.as_bytes()[successor.len()..]);
+        std::fs::write(&successor_path, malformed).unwrap();
+        assert_eq!(
+            room.selected(Some(consumer), None, None).unwrap().0,
+            Selection::Ambiguous
+        );
+
+        std::fs::write(&successor_path, [successor.as_slice(), b"{torn"].concat()).unwrap();
+        assert_eq!(
+            room.selected(Some(consumer), None, None).unwrap().0,
+            Selection::Ambiguous
+        );
+
+        std::fs::write(&successor_path, &successor).unwrap();
+        let candidate = candidate.as_bytes();
+        let other = std::fs::read(&path).unwrap();
+        let scan_cost = |raw: &[u8]| {
+            raw.split_inclusive(|b| *b == b'\n')
+                .take(2)
+                .map(<[u8]>::len)
+                .sum::<usize>()
+                + raw.len().min(TAIL_BYTES)
+                + raw.len()
+        };
+        let limit = scan_cost(candidate) + scan_cost(&other) + scan_cost(&successor);
+        assert_eq!(
+            room.selected_with_byte_limit(consumer, limit).unwrap().0,
             Selection::Ambiguous
         );
         std::fs::remove_dir_all(&root).unwrap();
