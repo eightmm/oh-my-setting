@@ -1266,8 +1266,13 @@ fn checkpoint_and_scratch_worktree_are_local() {
     let wt_key = slot_key(&worktree);
     let repo_key = slot_key(&repo);
     assert_ne!(wt_key, repo_key);
-    let cache_root = iso.home.path().join(".cache/oh-my-setting/cargo-slots");
+    let cache_root = iso.home.path().join(".cache/oh-my-setting/cargo-slots-v2");
     let codex_root = iso.tmp.join(format!(
+        "oms-cargo-slots-v2-{}/cargo-slots",
+        rustix::process::geteuid().as_raw()
+    ));
+    let legacy_cache_root = iso.home.path().join(".cache/oh-my-setting/cargo-slots");
+    let legacy_codex_root = iso.tmp.join(format!(
         "oms-cargo-slots-{}/cargo-slots",
         rustix::process::geteuid().as_raw()
     ));
@@ -1278,6 +1283,11 @@ fn checkpoint_and_scratch_worktree_are_local() {
         fs::create_dir_all(&repo_target).unwrap();
         fs::write(wt_target.join("artifact.txt"), b"wt").unwrap();
         fs::write(repo_target.join("artifact.txt"), b"repo").unwrap();
+    }
+    for root in [&legacy_cache_root, &legacy_codex_root] {
+        let wt_target = root.join(&wt_key).join("slot-0/target");
+        fs::create_dir_all(&wt_target).unwrap();
+        fs::write(wt_target.join("legacy.txt"), b"legacy").unwrap();
     }
 
     let (code, out, err) = iso.run(
@@ -1293,6 +1303,18 @@ fn checkpoint_and_scratch_worktree_are_local() {
     assert!(!codex_root.join(&wt_key).exists());
     assert!(cache_root.join(&repo_key).is_dir());
     assert!(codex_root.join(&repo_key).is_dir());
+    assert!(
+        legacy_cache_root
+            .join(&wt_key)
+            .join("slot-0/target/legacy.txt")
+            .is_file()
+    );
+    assert!(
+        legacy_codex_root
+            .join(&wt_key)
+            .join("slot-0/target/legacy.txt")
+            .is_file()
+    );
 
     // without --owner-pid the owner probe needs `ps`, absent from the PATH
     let (code, _, err) = iso.run("scratch-worktree", &repo, &["add"]);

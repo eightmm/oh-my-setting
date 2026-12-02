@@ -62,6 +62,7 @@ pub struct CargoTargetGuard {
 }
 
 const CARGO_SLOTS: usize = 12;
+const CARGO_SLOT_NAMESPACE_VERSION: &str = "v2";
 const DETACHED_RELEASE_PREFIX: &str = ".release-";
 static NEXT_RELEASE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -186,7 +187,7 @@ fn trim_trailing_slashes(path: &Path) -> &Path {
 
 fn codex_slot_root() -> PathBuf {
     std::env::temp_dir().join(format!(
-        "oms-cargo-slots-{}/cargo-slots",
+        "oms-cargo-slots-{CARGO_SLOT_NAMESPACE_VERSION}-{}/cargo-slots",
         rustix::process::geteuid().as_raw()
     ))
 }
@@ -200,7 +201,9 @@ fn cache_slot_root() -> Option<PathBuf> {
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".cache"))
         })?;
-    Some(cache_root.join("oh-my-setting/cargo-slots"))
+    Some(cache_root.join(format!(
+        "oh-my-setting/cargo-slots-{CARGO_SLOT_NAMESPACE_VERSION}"
+    )))
 }
 
 fn slot_root(provider: &str) -> Option<PathBuf> {
@@ -211,7 +214,8 @@ fn slot_root(provider: &str) -> Option<PathBuf> {
     }
 }
 
-/// Return the production Cargo slot root directories across providers.
+/// Return the production v2 Cargo slot root directories across providers.
+/// Legacy unversioned `cargo-slots` roots are intentionally excluded and are not cleaned by this code.
 pub fn cargo_slot_roots() -> Vec<PathBuf> {
     let mut roots = Vec::with_capacity(2);
     if let Some(cache_root) = cache_slot_root() {
@@ -1062,14 +1066,14 @@ mod tests {
     fn release_is_blocked_by_holder_via_symlinked_ancestor() {
         let tmp = TempDir::new();
         let real_cache = tmp.0.join("real-cache");
-        let real_root = real_cache.join("oh-my-setting/cargo-slots");
+        let real_root = real_cache.join("oh-my-setting/cargo-slots-v2");
         let link_cache = tmp.0.join("link-cache");
         let repo = tmp.0.join("repo");
         let other_repo = tmp.0.join("other-repo");
         std::fs::create_dir_all(&real_root).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
         std::os::unix::fs::symlink(&real_cache, &link_cache).unwrap();
-        let ancestral_root = link_cache.join("oh-my-setting/cargo-slots");
+        let ancestral_root = link_cache.join("oh-my-setting/cargo-slots-v2");
 
         let repo_key = slot_key(&repo);
         let other_key = slot_key(&other_repo);
@@ -1124,7 +1128,7 @@ mod tests {
 
         let broken_link = tmp.0.join("broken-cache");
         std::os::unix::fs::symlink(tmp.0.join("missing-target"), &broken_link).unwrap();
-        let broken_root = broken_link.join("oh-my-setting/cargo-slots");
+        let broken_root = broken_link.join("oh-my-setting/cargo-slots-v2");
         let report = release_cargo_slots(&repo, &[broken_root]);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(report.removed.is_empty(), "{:?}", report.removed);
@@ -1135,17 +1139,17 @@ mod tests {
     fn release_dedupes_two_roots_resolving_to_one_directory() {
         let tmp = TempDir::new();
         let real_cache = tmp.0.join("real-cache");
-        let real_root = real_cache.join("oh-my-setting/cargo-slots");
+        let real_root = real_cache.join("oh-my-setting/cargo-slots-v2");
         let link_cache = tmp.0.join("link-cache");
         let double_slash_root = PathBuf::from(format!(
-            "{}//oh-my-setting/cargo-slots",
+            "{}//oh-my-setting/cargo-slots-v2",
             real_cache.display()
         ));
         let repo = tmp.0.join("repo");
         std::fs::create_dir_all(&real_root).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
         std::os::unix::fs::symlink(&real_cache, &link_cache).unwrap();
-        let ancestral_root = link_cache.join("oh-my-setting/cargo-slots");
+        let ancestral_root = link_cache.join("oh-my-setting/cargo-slots-v2");
 
         let slot = acquire_cargo_slot_in_root(&real_root, &repo).unwrap();
         let key = slot_key(&repo);
@@ -1203,7 +1207,7 @@ mod tests {
         let tmp = TempDir::new();
         let xdg_cache = tmp.0.join("xdg-cache");
         let child_tmp = tmp.0.join("child-tmp");
-        let root = xdg_cache.join("oh-my-setting/cargo-slots");
+        let root = xdg_cache.join("oh-my-setting/cargo-slots-v2");
         let repo = tmp.0.join("repo");
         let other_repo = tmp.0.join("other-repo");
         std::fs::create_dir_all(&xdg_cache).unwrap();
@@ -1432,6 +1436,31 @@ mod tests {
             assert!(!err_report.errors.is_empty());
             assert!(err_report.removed.is_empty(), "{:?}", err_report.removed);
             assert!(key_dir.join("slot-0/target/keep.txt").is_file());
+        }
+    }
+
+    #[test]
+    fn cargo_slot_roots_use_versioned_namespace() {
+        let uid = rustix::process::geteuid().as_raw();
+        let expected_codex = std::env::temp_dir().join(format!(
+            "oms-cargo-slots-{CARGO_SLOT_NAMESPACE_VERSION}-{uid}/cargo-slots"
+        ));
+        let legacy_codex = std::env::temp_dir().join(format!("oms-cargo-slots-{uid}/cargo-slots"));
+        assert_eq!(codex_slot_root(), expected_codex);
+
+        let roots = cargo_slot_roots();
+        assert!(roots.contains(&expected_codex));
+        assert!(!roots.contains(&legacy_codex));
+        if let Some(cache_root) = cache_slot_root() {
+            assert!(cache_root.ends_with(format!(
+                "oh-my-setting/cargo-slots-{CARGO_SLOT_NAMESPACE_VERSION}"
+            )));
+            assert!(roots.contains(&cache_root));
+            assert!(
+                !roots
+                    .iter()
+                    .any(|r| r.ends_with("oh-my-setting/cargo-slots"))
+            );
         }
     }
 }

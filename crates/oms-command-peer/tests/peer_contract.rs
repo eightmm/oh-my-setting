@@ -6684,7 +6684,6 @@ fn delegate_warm_cargo_slot_cache_and_opt_out() {
             heartbeat: Option<oms_command_peer::process::AttemptHeartbeat>,
         }
         struct EnvRecorder {
-            repo: PathBuf,
             mutate: AtomicBool,
             git_calls: std::sync::atomic::AtomicUsize,
             calls: Mutex<Vec<ObservedCall>>,
@@ -6724,11 +6723,12 @@ fn delegate_warm_cargo_slot_cache_and_opt_out() {
                             .is_some_and(|n| n.starts_with("slot-"))
                     })
                     .is_some_and(|slot_dir| {
-                        let mut settings = oms_lock::Settings::from_env().unwrap();
-                        settings.cwd = self.repo.clone();
-                        let lock = oms_lock::Lock::for_file(&slot_dir.join("slot.lock"), settings)
+                        let lock_file = fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(slot_dir.join("slot.lock"))
                             .unwrap();
-                        matches!(lock.try_acquire(), Err(oms_lock::Error::Busy))
+                        matches!(lock_file.try_lock(), Err(fs::TryLockError::WouldBlock))
                     });
                 let cwd = request.cwd.clone();
                 let completed = oms_command_peer::process::Native.execute(request, interrupted)?;
@@ -6862,7 +6862,6 @@ fn delegate_warm_cargo_slot_cache_and_opt_out() {
 
         let mode = std::env::var("OMS_SLOT_INNER").unwrap();
         let recorder = EnvRecorder {
-            repo: repo.0.clone(),
             mutate: AtomicBool::new(true),
             git_calls: std::sync::atomic::AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
@@ -7061,8 +7060,13 @@ fn delegate_warm_cargo_slot_cache_and_opt_out() {
                     .expect("codex slot-0 CARGO_TARGET_DIR assigned")
                     .to_string_lossy()
                     .into_owned();
+                let expected_codex_root = format!(
+                    "oms-cargo-slots-v2-{}/cargo-slots/",
+                    rustix::process::geteuid().as_raw()
+                );
                 assert!(
-                    codex_slot.contains("cargo-slots/") && codex_slot.ends_with("/slot-0/target"),
+                    codex_slot.contains(&expected_codex_root)
+                        && codex_slot.ends_with("/slot-0/target"),
                     "unexpected codex slot path ({mode}): {codex_slot}"
                 );
                 for idx in [0, 1, 2] {
@@ -7087,7 +7091,8 @@ fn delegate_warm_cargo_slot_cache_and_opt_out() {
                     .to_string_lossy()
                     .into_owned();
                 assert!(
-                    Path::new(&red_slot).starts_with(xdg_cache.join("oh-my-setting/cargo-slots"))
+                    Path::new(&red_slot)
+                        .starts_with(xdg_cache.join("oh-my-setting/cargo-slots-v2"))
                         && red_slot.ends_with("/slot-0/target"),
                     "unexpected red-check slot path ({mode}): {red_slot}"
                 );
@@ -7119,17 +7124,21 @@ fn delegate_warm_cargo_slot_cache_and_opt_out() {
         if mode == "caller-target" {
             let repo_hash = format!("{:x}", Sha256::digest(repo.0.to_string_lossy().as_bytes()));
             let slot_base = xdg_cache
-                .join("oh-my-setting/cargo-slots")
+                .join("oh-my-setting/cargo-slots-v2")
                 .join(&repo_hash[..16]);
             let mut held = Vec::new();
-            let mut settings = oms_lock::Settings::from_env().unwrap();
-            settings.cwd = repo.0.clone();
             for idx in 0..12 {
                 let dir = slot_base.join(format!("slot-{idx}"));
                 fs::create_dir_all(&dir).unwrap();
-                let lock =
-                    oms_lock::Lock::for_file(&dir.join("slot.lock"), settings.clone()).unwrap();
-                held.push(lock.try_acquire().unwrap());
+                let lock_file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(dir.join("slot.lock"))
+                    .unwrap();
+                lock_file.lock().unwrap();
+                held.push(lock_file);
             }
             let busy_out = oms_command_peer::run_with_executor(
                 "peer-review",
