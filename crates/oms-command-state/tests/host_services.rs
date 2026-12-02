@@ -1380,6 +1380,20 @@ fn fleet_valid_records_project_across_every_view_without_leaking() {
             && !rendered.contains("SECRET-PATCH"),
         "{rendered}"
     );
+    // Newest first, three shown; the overflow counts every other record.
+    let rows: String = (1..=6)
+        .map(|i| format!("{{\"schema\":1,\"task_id\":\"t{i}\",\"reason\":\"stale_lease\"}}\n"))
+        .collect();
+    let late_path = repo.path().join(".oms/plan/late-results.jsonl");
+    let original = fs::read(&late_path).unwrap();
+    put(repo.path(), ".oms/plan/late-results.jsonl", &rows, 0o600);
+    let (code, rendered, err) = view("state", repo.path(), &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        rendered.contains("late results: 6 total, latest: t6 (stale_lease), t5 (stale_lease), t4 (stale_lease) +3 more"),
+        "{rendered}"
+    );
+    fs::write(&late_path, original).unwrap();
 
     let verify = verify_findings(repo.path(), &CustomHost { plan: GroupPlan });
     assert!(
