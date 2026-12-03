@@ -271,7 +271,7 @@ pub fn run(raw: &[u8], ctx: &Context<'_>) -> Output {
     if agent(&v, ctx) == "claude" && on("OMS_CODEX_NOTIFY") && crate::notify::socket_path().exists()
     {
         let path = crate::notify::turn_state_path(&session_hash(&v));
-        let _ = write(
+        let _ = write_volatile(
             &path,
             &json!({"schema":1,"prompt_at":ctx.snapshot.seconds()}),
         );
