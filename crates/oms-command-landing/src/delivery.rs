@@ -1046,6 +1046,14 @@ fn gate_phase(r: &Run<'_>, row: &mut V, updated_base: Option<&str>) -> Result<Op
     let words = oms_command_plan::floor::split(gate, false)?;
     let full = words == ["bash", "scripts/check.sh", "--parallel"];
     gate_row.set("scope", if full { "full" } else { "unknown" });
+    if result.code == 0
+        && row.get("mode").text() == Some("pr")
+        && let Some(base) = updated_base
+    {
+        // This records the target actually used by this gate. A subsequent
+        // same-head invocation may reuse it even if the push row is replaced.
+        gate_row.set("base", base);
+    }
     if let Some(tree) = merged_tree {
         gate_row.set("tree", tree);
     }
@@ -1267,6 +1275,7 @@ enum PrCi {
 fn observe_pr_ci(
     r: &Run<'_>,
     row: &mut V,
+    base: &str,
     wait: Duration,
     observation: Option<&pr_observation::Checkpoint>,
 ) -> Result<PrCi> {
@@ -1275,29 +1284,56 @@ fn observe_pr_ci(
     let mut scope = "unknown";
     let conclusion = loop {
         crate::check(c.interrupted)?;
-        let mut found = None;
-        for event in ["pull_request", "push"] {
-            match ci::latest(c, r.destination, &snapshot.head, head_branch, event) {
-                Ok(Some(run)) => {
-                    found = Some(run);
-                    break;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    crate::check(c.interrupted)?;
-                    row.set("ci", obj([("conclusion", "unknown".into())]));
-                    return Ok(PrCi::Failed(format!(
-                        "CI unknown: {e}; pull request left open"
-                    )));
+        let lookup = (|| {
+            for event in ["pull_request", "push"] {
+                if let Some(run) = ci::latest(c, r.destination, &snapshot.head, head_branch, event)?
+                {
+                    return Ok(Some((run, false)));
                 }
             }
-        }
+            // Recovery is optional. Without its proof, two empty primary
+            // reads remain pending and the normal polling window stays open.
+            let gate = row.get("gate");
+            let push = row.get("push");
+            if gate.get("rc") != &0usize.into()
+                || gate.get("base").text() != Some(base)
+                || push.get("rc") != &0usize.into()
+                || push.get("base").text() != Some(base)
+                || push.get("head_branch").text() != Some(head_branch)
+            {
+                return Ok(None);
+            }
+            ci::recover_pr(
+                c,
+                r.destination,
+                &snapshot.head,
+                head_branch,
+                r.target,
+                base,
+                row.get("pr_number"),
+            )
+            .map(|run| run.map(|run| (run, true)))
+        })();
+        let found = match lookup {
+            Ok(found) => found,
+            Err(e) => {
+                crate::check(c.interrupted)?;
+                row.set("ci", obj([("conclusion", "unknown".into())]));
+                return Ok(PrCi::Failed(format!(
+                    "CI unknown: {e}; pull request left open"
+                )));
+            }
+        };
         let mut now = Instant::now();
-        let state = if let Some(run) = found {
+        let state = if let Some((run, recovered)) = found {
             let id = run.get("databaseId");
             let mut state = ci::conclusion(&run, &snapshot.head)?;
             if state == "success" {
-                let detail = ci::run_details(c, r.destination, id, &snapshot.head);
+                let detail = if recovered {
+                    Ok(run.clone())
+                } else {
+                    ci::run_details(c, r.destination, id, &snapshot.head)
+                };
                 crate::check(c.interrupted)?;
                 now = Instant::now();
                 let confirmed = detail.and_then(|detail| {
@@ -1619,7 +1655,13 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         );
     } else {
         let checkpoint = pr_observation::Checkpoint::begin(r, row, &mut active)?;
-        let observed = observe_pr_ci(r, row, Duration::from_secs(r.ci_wait), Some(&checkpoint))?;
+        let observed = observe_pr_ci(
+            r,
+            row,
+            base,
+            Duration::from_secs(r.ci_wait),
+            Some(&checkpoint),
+        )?;
         crate::check(c.interrupted)?;
         if matches!(observed, PrCi::Passed(_)) && o.has("merge") && !o.has("ignore-siblings") {
             let state = c.state(r.repo)?;
@@ -1737,7 +1779,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             }
         }
         // The observed verdict predates writer reentry; a rerun may have replaced it.
-        let mut fresh = observe_pr_ci(r, row, Duration::ZERO, None)?;
+        let mut fresh = observe_pr_ci(r, row, base, Duration::ZERO, None)?;
         let moved = pr_observation::validate_destination(r, &pr, base)?;
         let writer = active
             .as_ref()
@@ -1841,7 +1883,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             row.set("pr_ready", confirmed);
             // Readiness can trigger new checks. A formerly green head is not
             // enough if those checks or the destination changed after the request.
-            fresh = observe_pr_ci(r, row, Duration::ZERO, None)?;
+            fresh = observe_pr_ci(r, row, base, Duration::ZERO, None)?;
             if let Some(moved) = pr_observation::validate_destination(r, &pr, base)? {
                 return update_target(r, row, moved, Some(&checkpoint), false);
             }
@@ -2552,6 +2594,18 @@ fn execute_pass(
     }
     let receipt = directory.join(format!("{stamp}.json"));
     let _active = storage::lock(&directory.join("active"), c.interrupted)?;
+    if mode == Mode::Pr
+        && let Some(moved) = TargetMoved::observe(
+            crate::review::remote_tip(git, &destination, target)?,
+            &base,
+            "remote target changed before push",
+        )
+    {
+        if !auto_update {
+            return Err(moved.refuse(""));
+        }
+        moved_before_gate = Some(moved);
+    }
     if let Some(previous) = previous_update {
         require(
             git.snapshot()? == snapshot
