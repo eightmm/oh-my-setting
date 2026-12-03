@@ -1115,6 +1115,8 @@ pub(crate) struct RuntimeServices<'a> {
     ssh: OsString,
     apptainer: Option<PathBuf>,
     #[cfg(test)]
+    group_resolver_override: Option<oms_command_plan::services::GroupResolver>,
+    #[cfg(test)]
     lock_timeout: Option<Duration>,
     #[cfg(test)]
     ssh_clock: Option<Arc<dyn oms_runtime::ssh_adapter::SshClock>>,
@@ -1149,6 +1151,8 @@ impl<'a> RuntimeServices<'a> {
             apptainer: std::env::var_os("PATH").and_then(|p| apptainer::locate(&p)),
             source,
             scope,
+            #[cfg(test)]
+            group_resolver_override: None,
             #[cfg(test)]
             lock_timeout: None,
             #[cfg(test)]
@@ -1443,6 +1447,10 @@ impl oms_runtime::Services for RuntimeServices<'_> {
         .map_err(|e| plan_error(e.to_string()))
     }
     fn group_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
+        #[cfg(test)]
+        if let Some(resolve) = self.group_resolver_override {
+            return Some(resolve);
+        }
         Some(resolve_group_membership)
     }
     /// An unborn or detached HEAD yields an empty head or branch, as the task
@@ -4600,6 +4608,101 @@ exit 92
             assert!(!missing.get("ready").truth());
             assert!(missing.get("missing").strings().unwrap()[0].contains("XDG_RUNTIME_DIR"));
         }
+    }
+
+    thread_local! {
+        static TEST_GROUP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static TEST_GROUP_CHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn counting_group_resolver(gid: u32) -> oms_command_plan::Result<GroupMembership> {
+        resolve_group_membership_cached_with(gid, |gid| {
+            let calls = TEST_GROUP_CALLS.with(|calls| {
+                let next = calls.get() + 1;
+                calls.set(next);
+                next
+            });
+            let uid = rustix::process::getuid().as_raw();
+            let changed = TEST_GROUP_CHANGE.with(|change| change.get()) && calls > 1;
+            Ok(GroupMembership {
+                gid,
+                explicit_member_uids: if changed {
+                    vec![uid.wrapping_add(1)]
+                } else {
+                    vec![]
+                },
+                primary_member_uids: vec![uid],
+            })
+        })
+    }
+
+    #[test]
+    fn runtime_read_resolves_changed_group_between_protected_operations() {
+        use std::os::unix::fs::PermissionsExt;
+        let (flag, repo) = (Arc::new(AtomicBool::new(false)), Dir::repo());
+        let config = repo.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        let catalog = config.join("capability-profiles.json");
+        std::fs::write(
+            &catalog,
+            br#"{ "schema": 1, "profiles": { "core": {}, "council": {}, "github": {}, "notion": {}, "research": {}, "hpc": {}, "container": {}, "remote": {}, "full": {} } }"#,
+        )
+        .unwrap();
+        let state = repo.path().join(".oms/runtime");
+        std::fs::create_dir_all(&state).unwrap();
+        let profiles = state.join("profiles.json");
+        std::fs::write(&profiles, b"{}").unwrap();
+        // Set modes after creating every entry so the result does not depend
+        // on the ambient umask or an inherited setgid bit.
+        for (path, mode) in [
+            (config.as_path(), 0o770),
+            (catalog.as_path(), 0o660),
+            (repo.path().join(".oms").as_path(), 0o770),
+            (state.as_path(), 0o770),
+            (profiles.as_path(), 0o660),
+        ] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let mut rt = services(&flag, repo.path());
+        rt.group_resolver_override = Some(counting_group_resolver);
+        let args = argv(&["profile", "current"]);
+        let run = || oms_runtime::run(&args, repo.path(), repo.path(), &rt, &flag);
+
+        TEST_GROUP_CALLS.with(|calls| calls.set(0));
+        let before = {
+            let _scope = PanelSnapshotGroupScope::new();
+            let response = run();
+            assert_eq!(
+                response.code,
+                0,
+                "{}",
+                String::from_utf8_lossy(&response.stderr)
+            );
+            TEST_GROUP_CALLS.with(|calls| calls.get())
+        };
+        TEST_GROUP_CALLS.with(|calls| calls.set(0));
+        let response = run();
+        assert_eq!(
+            response.code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        let after = TEST_GROUP_CALLS.with(|calls| calls.get());
+        assert_eq!(before, 1);
+        assert!(after > before, "before={before}, after={after}");
+
+        TEST_GROUP_CALLS.with(|calls| calls.set(0));
+        TEST_GROUP_CHANGE.with(|change| change.set(true));
+        let response = run();
+        TEST_GROUP_CHANGE.with(|change| change.set(false));
+        assert_eq!(response.code, 2);
+        assert!(
+            String::from_utf8_lossy(&response.stderr)
+                .contains("unsafe plan ownership, permissions or links")
+        );
+        assert_eq!(TEST_GROUP_CALLS.with(|calls| calls.get()), 2);
+        eprintln!("profile current group resolutions: before={before}, after={after}");
     }
 
     #[cfg(target_os = "linux")]
