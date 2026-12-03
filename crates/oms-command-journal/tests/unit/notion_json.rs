@@ -395,3 +395,24 @@ fn create_records_only_when_requested_and_keeps_id_on_interruption() {
         assert!(!calls.borrow().iter().any(|call| call.0 == "GET"));
     }
 }
+
+#[test]
+fn append_results_take_leading_rows_and_check_types() {
+    let children = [
+        crate::json::json!({"type":"paragraph"}),
+        crate::json::json!({"type":"heading_2"}),
+    ];
+    let hashes = vec!["a".to_string(), "b".to_string()];
+    let row =
+        |id: &str, kind: &str| crate::json::json!({"id":id,"type":kind,"last_edited_time":"t"});
+    let response = crate::json::json!({"results":[row("x","paragraph"),row("y","heading_2"),row("z","toggle")]});
+    let recorded = recorded_from_results(&response, &children, &hashes).unwrap();
+    assert_eq!(
+        recorded.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+        ["x", "y"]
+    );
+    let swapped = crate::json::json!({"results":[row("y","heading_2"),row("x","paragraph")]});
+    assert!(recorded_from_results(&swapped, &children, &hashes).is_none());
+    let short = crate::json::json!({"results":[row("x","paragraph")]});
+    assert!(recorded_from_results(&short, &children, &hashes).is_none());
+}

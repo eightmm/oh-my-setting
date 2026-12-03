@@ -950,15 +950,25 @@ fn plan_block_sync(
     })
 }
 
-fn recorded_from_results(response: &Value, hashes: &[String]) -> Option<Vec<RecordedBlock>> {
+/// A positioned append answers with the inserted blocks followed by the
+/// existing siblings after them, so only the leading `children.len()` rows
+/// are the new blocks; their types must match what was sent.
+fn recorded_from_results(
+    response: &Value,
+    children: &[Value],
+    hashes: &[String],
+) -> Option<Vec<RecordedBlock>> {
     let results = response.get("results")?.as_array()?;
-    if results.len() != hashes.len() {
+    if results.len() < hashes.len() {
         return None;
     }
     results
         .iter()
-        .zip(hashes)
-        .map(|(v, hash)| {
+        .zip(children.iter().zip(hashes))
+        .map(|(v, (child, hash))| {
+            if v.get("type")?.as_str()? != child.get("type")?.as_str()? {
+                return None;
+            }
             Some(RecordedBlock {
                 id: v.get("id")?.as_str()?.to_string(),
                 hash: hash.clone(),
@@ -1073,12 +1083,18 @@ impl LiveTransport {
                     return Ok(state.listed.copy());
                 }
                 if method == "PATCH" && path.ends_with("/children") {
-                    let count = payload
+                    let sent = payload
                         .and_then(|p| p.get("children"))
                         .and_then(Value::as_array)
-                        .map_or(0, |c| c.len());
+                        .unwrap_or_default();
                     let batch = calls.len();
-                    let results: Vec<Value> = (0..count).map(|i| crate::json::json!({"id":format!("new{batch}_{i}"),"last_edited_time":"new-edit"})).collect();
+                    let mut results: Vec<Value> = sent.iter().enumerate().map(|(i, child)| crate::json::json!({"id":format!("new{batch}_{i}"),"type":child.at("type").copy(),"last_edited_time":"new-edit"})).collect();
+                    // Like Notion, a positioned append also returns the siblings after it.
+                    if payload
+                        .is_some_and(|p| p.get("position").is_some() || p.get("after").is_some())
+                    {
+                        results.push(crate::json::json!({"id":"sibling","type":"paragraph","last_edited_time":"old"}));
+                    }
                     return Ok(crate::json::json!({"results":results}));
                 }
                 Ok(crate::json::json!({}))
@@ -1940,12 +1956,14 @@ impl NotionExporter {
                         }
                         let response =
                             self.request("PATCH", &base_path, Some(&body), interrupted)?;
-                        let appended = recorded_from_results(&response, &hashes[start..end])
-                            .ok_or_else(|| {
-                                TransportError::Io(
-                                    "Notion append response has invalid children".into(),
-                                )
-                            })?;
+                        let appended = recorded_from_results(
+                            &response,
+                            &children[start..end],
+                            &hashes[start..end],
+                        )
+                        .ok_or_else(|| {
+                            TransportError::Io("Notion append response has invalid children".into())
+                        })?;
                         anchor = appended.last().map(|b| b.id.clone());
                         for (index, block) in (start..end).zip(appended) {
                             placed[index] = Some(block);
@@ -1979,7 +1997,7 @@ impl NotionExporter {
                     let response = self.request("PATCH", &base_path, Some(&body), interrupted)?;
                     let start = index * NOTION_CHILD_BATCH;
                     if let Some(blocks) =
-                        recorded_from_results(&response, &hashes[start..start + chunk.len()])
+                        recorded_from_results(&response, chunk, &hashes[start..start + chunk.len()])
                     {
                         final_blocks.extend(blocks);
                     } else {
