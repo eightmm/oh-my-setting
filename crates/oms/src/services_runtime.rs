@@ -4646,7 +4646,7 @@ exit 92
         let catalog = config.join("capability-profiles.json");
         std::fs::write(
             &catalog,
-            include_bytes!("../../../config/capability-profiles.json"),
+            br#"{ "schema": 1, "profiles": { "core": {}, "council": {}, "github": {}, "notion": {}, "research": {}, "hpc": {}, "container": {}, "remote": {}, "full": {} } }"#,
         )
         .unwrap();
         std::fs::set_permissions(&catalog, std::fs::Permissions::from_mode(0o660)).unwrap();
@@ -4692,7 +4692,11 @@ exit 92
         TEST_GROUP_CHANGE.with(|change| change.set(true));
         let response = run();
         TEST_GROUP_CHANGE.with(|change| change.set(false));
-        assert_ne!(response.code, 0, "changed group proof was reused");
+        assert_eq!(response.code, 2);
+        assert!(
+            String::from_utf8_lossy(&response.stderr)
+                .contains("unsafe plan ownership, permissions or links")
+        );
         assert_eq!(TEST_GROUP_CALLS.with(|calls| calls.get()), 2);
         eprintln!("profile current group resolutions: before={before}, after={after}");
     }
