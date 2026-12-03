@@ -48,7 +48,7 @@ Edition 2024, Rust 1.99.1 and `forbid(unsafe_code)` are preserved. `oms-toml`
 is the only dependency added by the combined candidate. External versions
 and the root lockfile are unchanged; no arbitrary-precision serde feature
 is enabled. The standalone queue worker must be installed beside the parent
-executable, or selected explicitly by `OMS_TSP_WORKER`.
+executable supplied by the host.
 
 Ordinary native `state`, `state-verify`, `inbox` and `dashboard` views obtain
 the canonical schema-2 envelope through `HostServices::runtime_envelope`.

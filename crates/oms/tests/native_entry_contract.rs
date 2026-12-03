@@ -2223,17 +2223,65 @@ fn private_dispatch_accepts_verified_companions() {
         ],
     );
     let dir = fixture.binary().parent().unwrap().to_owned();
-    let run = || {
+    let run = |route: &str, tool: &[&str]| {
         Command::new(fixture.binary())
-            .arg("--oms-select")
+            .current_dir(&fixture.0)
+            .arg(route)
             .arg(&fixture.0)
-            .args(["1111111111111111111111111111111111111111", "--", "list"])
+            .args(["1111111111111111111111111111111111111111", "--"])
+            .args(tool)
             .output()
             .unwrap()
     };
-    assert!(run().status.success());
+    assert!(run("--oms-select", &["list"]).status.success());
     std::fs::write(dir.join("oms-supervisor"), "changed").unwrap();
-    assert_eq!(run().status.code(), Some(2));
+    // Companion bytes are proven when the companion runs, not at startup.
+    assert!(run("--oms-select", &["list"]).status.success());
+    let output = run("--oms-dispatch", &["agent-supervisor", "status"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed verification"));
+}
+
+#[test]
+fn companions_are_verified_only_when_used() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let fixture = Fixture::new();
+    add_companions(
+        &fixture,
+        &["oms-state-queue-worker", "oms-graph-python-helper"],
+    );
+    let dir = fixture.binary().parent().unwrap().to_owned();
+    std::fs::write(dir.join("oms-state-queue-worker"), b"corrupt").unwrap();
+    let run = |tool: &str| {
+        let mut cmd = Command::new(fixture.binary());
+        cmd.current_dir(&fixture.0)
+            .arg("--oms-dispatch")
+            .arg(&fixture.0)
+            .args(["1111111111111111111111111111111111111111", "--", tool]);
+        cmd
+    };
+    assert!(run("--version").output().unwrap().status.success());
+    std::fs::write(dir.join("oms-graph-python-helper"), b"corrupt").unwrap();
+    std::fs::create_dir(fixture.0.join(".oms")).unwrap();
+    let file = fixture.0.join("module.py");
+    std::fs::write(&file, b"x = 1\n").unwrap();
+    let payload = serde_json::json!({"tool_name": "Write", "tool_input": {"file_path": file}, "cwd": fixture.0});
+    let mut child = run("syntax-guard-hook")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("verification"));
 }
 
 #[test]

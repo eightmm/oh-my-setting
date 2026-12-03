@@ -677,28 +677,10 @@ fn build_graph_context(
     question: &str,
     groups: Option<oms_command_plan::services::GroupResolver>,
     interrupted: &std::sync::atomic::AtomicBool,
+    helper: Result<Option<PathBuf>>,
 ) -> Result<String> {
-    use std::os::unix::fs::PermissionsExt;
     crate::check(interrupted)?;
-    let is_valid_helper = |path: &Path| {
-        std::fs::symlink_metadata(path).is_ok_and(|meta| {
-            meta.file_type().is_file()
-                && (meta.permissions().mode() & 0o111 != 0)
-                && (meta.permissions().mode() & 0o022 == 0)
-        })
-    };
-    let helper = std::env::current_exe().ok().and_then(|exe| {
-        let sibling = exe
-            .parent()
-            .map(|dir| dir.join("oms-graph-python-helper"))
-            .filter(|p| is_valid_helper(p));
-        sibling.or_else(|| {
-            exe.parent()
-                .and_then(Path::parent)
-                .map(|dir| dir.join("oms-graph-python-helper"))
-                .filter(|p| is_valid_helper(p))
-        })
-    });
+    let helper = helper?;
     let argv: Vec<OsString> = vec![
         "project".into(),
         "map".into(),
@@ -1216,6 +1198,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             &question,
             context.executor.group_resolver(),
             context.interrupted,
+            context.executor.graph_helper(),
         )?;
         prompt.untrusted(
             "retrieved",
@@ -2081,6 +2064,21 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    #[test]
+    fn graph_helper_verification_error_is_returned() {
+        let stop = AtomicBool::new(false);
+        let err = build_graph_context(
+            Path::new("."),
+            "probe",
+            None,
+            &stop,
+            Err(Error::new(2, "graph verification failed")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, 2);
+        assert!(err.message.contains("graph verification failed"));
+    }
+
     fn git(repo: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -2120,7 +2118,8 @@ mod tests {
         git(&repo, &["add", "lib.rs"]);
         git(&repo, &["commit", "-qm", "graph fixture"]);
         let stop = AtomicBool::new(false);
-        let matched = build_graph_context(&repo, "graph_context_probe", None, &stop).unwrap();
+        let matched =
+            build_graph_context(&repo, "graph_context_probe", None, &stop, Ok(None)).unwrap();
         let parsed = V::parse(matched.as_bytes()).unwrap();
         assert_eq!(
             parsed.get("delivery_status").text(),
@@ -2137,7 +2136,8 @@ mod tests {
         assert_eq!(parsed.get("worker_snapshot_bound"), &V::Bool(false));
         let manifest = repo.join(".oms/project-graph/manifest.json");
         let before = std::fs::read(&manifest).unwrap();
-        let missing = build_graph_context(&repo, "unmatchedzzzzfixture", None, &stop).unwrap();
+        let missing =
+            build_graph_context(&repo, "unmatchedzzzzfixture", None, &stop, Ok(None)).unwrap();
         let parsed = V::parse(missing.as_bytes()).unwrap();
         assert_eq!(
             parsed.get("retrieval").get("status").text(),
@@ -2236,7 +2236,7 @@ mod tests {
                 .unwrap();
 
             let without_resolver =
-                build_graph_context(&nested, "graph_context_probe", None, &stop).unwrap();
+                build_graph_context(&nested, "graph_context_probe", None, &stop, Ok(None)).unwrap();
             assert_eq!(
                 V::parse(without_resolver.as_bytes())
                     .unwrap()
@@ -2246,9 +2246,14 @@ mod tests {
                 Some("graph-command-failed:group-proof-unavailable"),
                 "{without_resolver}"
             );
-            let with_resolver =
-                build_graph_context(&nested, "graph_context_probe", Some(private_group), &stop)
-                    .unwrap();
+            let with_resolver = build_graph_context(
+                &nested,
+                "graph_context_probe",
+                Some(private_group),
+                &stop,
+                Ok(None),
+            )
+            .unwrap();
             assert_eq!(
                 V::parse(with_resolver.as_bytes())
                     .unwrap()
@@ -2266,7 +2271,8 @@ mod tests {
             )
             .unwrap();
             let plain_matched =
-                build_graph_context(&plain_nested, "plain_nested_probe", None, &stop).unwrap();
+                build_graph_context(&plain_nested, "plain_nested_probe", None, &stop, Ok(None))
+                    .unwrap();
             assert_eq!(
                 V::parse(plain_matched.as_bytes())
                     .unwrap()
@@ -2322,7 +2328,7 @@ mod tests {
         }
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(build_graph_context(&repo, "probe", None, &stop).is_err());
+        assert!(build_graph_context(&repo, "probe", None, &stop, Ok(None)).is_err());
         let _ = std::fs::remove_dir_all(&repo);
     }
 
