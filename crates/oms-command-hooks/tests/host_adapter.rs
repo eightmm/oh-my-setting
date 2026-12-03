@@ -629,6 +629,48 @@ fn harness(tmp: &TempDir, tool: &str, payload: &serde_json::Value) -> (i32, Stri
     (code, out)
 }
 
+#[test]
+fn event_append_repairs_torn_tails_and_enforces_size_limit() {
+    if !clean_env_child(
+        "event_append_repairs_torn_tails_and_enforces_size_limit",
+        &[],
+    ) {
+        return;
+    }
+    let tmp = TempDir::new("event-tail");
+    let repo = git_repo(&tmp);
+    let path = repo.join(".oms/hooks/events.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let payload = serde_json::json!({"hook_event_name":"SessionStart","cwd":repo});
+    let emit = || {
+        let (code, _, _) = hook(
+            &tmp,
+            "harness-hook",
+            &["telemetry-hook"],
+            payload.to_string().as_bytes(),
+        );
+        assert_eq!(code, 0);
+    };
+    for tail in [b"{\"torn\":".as_slice(), &[0; 32]] {
+        fs::write(&path, tail).unwrap();
+        emit();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..tail.len()], tail);
+        assert_eq!(bytes[tail.len()], b'\n');
+        let row: serde_json::Value = serde_json::from_slice(&bytes[tail.len() + 1..]).unwrap();
+        assert_eq!(row["hook"], "SessionStart");
+    }
+    let limit = 64 * 8 * 1024 * 1024;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(limit)
+        .unwrap();
+    emit();
+    assert_eq!(fs::metadata(&path).unwrap().len(), limit);
+}
+
 fn codex_handoff_rollout(path: &Path, repo: &Path, sid: &str) {
     use serde_json::json;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
