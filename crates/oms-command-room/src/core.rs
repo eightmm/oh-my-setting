@@ -1644,7 +1644,7 @@ impl<'a> Room<'a> {
                     )
                     .map_err(|_| Error::new("room log unavailable"))?;
                     if stable(&snapshot.stat, &stat) {
-                        let used = snapshot
+                        let mut used = snapshot
                             .ranges
                             .iter()
                             .take(2)
@@ -1661,10 +1661,20 @@ impl<'a> Room<'a> {
                         let Some((created, e)) = classify_room_header(id, &snapshot.rows)? else {
                             return Ok(None);
                         };
-                        let tail =
-                            &snapshot.bytes[snapshot.bytes.len().saturating_sub(TAIL_BYTES)..];
-                        if let Some(next) = parse_tail_successor(id, tail, snapshot.bytes.len()) {
+                        let file_size = snapshot.bytes.len();
+                        let tail = &snapshot.bytes[file_size.saturating_sub(TAIL_BYTES)..];
+                        let tail_extra = file_size.saturating_sub(used).min(tail.len());
+                        if tail_extra > byte_limit.saturating_sub(bytes) {
+                            return Err(Error::new("room discovery byte limit"));
+                        }
+                        bytes += tail_extra;
+                        used += tail_extra;
+                        if let Some(next) = parse_tail_successor(id, tail, file_size) {
                             return Ok(Some(sealed_room_summary(id, created, e, next)));
+                        }
+                        let header_rows = &snapshot.rows[..snapshot.rows.len().min(2)];
+                        if can_summarize_closed(id, header_rows, e, tail, file_size)? {
+                            return Ok(Some(closed_room_summary(id, created, e)));
                         }
                         if active >= MAX_ROOMS {
                             return Err(Error::new("room discovery count limit"));
@@ -1701,7 +1711,7 @@ impl<'a> Room<'a> {
                 let first = reader.read_prefix(&opened, budget.min(2 * crate::MAX_ROW))?;
                 store.check()?;
                 let header = parse_header_lines(id, &first)?;
-                let used = first.len();
+                let mut used = first.len();
                 bytes += used;
                 if bytes > byte_limit {
                     return Err(Error::new("room discovery byte limit"));
@@ -1709,19 +1719,29 @@ impl<'a> Room<'a> {
                 let Some((created, e)) = classify_room_header(id, &header)? else {
                     return Ok(None);
                 };
+                if opened.st_size < 0 {
+                    return Err(Error::new("room discovery byte limit"));
+                }
+                let file_size = opened.st_size as usize;
+                let tail_extra = file_size.saturating_sub(used).min(TAIL_BYTES);
+                if tail_extra > byte_limit.saturating_sub(bytes) {
+                    return Err(Error::new("room discovery byte limit"));
+                }
                 store.check()?;
                 let tail = reader.read_tail(&opened, TAIL_BYTES)?;
+                bytes += tail_extra;
+                used += tail_extra;
                 store.check()?;
-                if let Some(next) = parse_tail_successor(id, &tail, opened.st_size as usize) {
+                if let Some(next) = parse_tail_successor(id, &tail, file_size) {
                     return Ok(Some(sealed_room_summary(id, created, e, next)));
+                }
+                if can_summarize_closed(id, &header, e, &tail, file_size)? {
+                    return Ok(Some(closed_room_summary(id, created, e)));
                 }
                 if active >= MAX_ROOMS {
                     return Err(Error::new("room discovery count limit"));
                 }
-                if opened.st_size < 0
-                    || (opened.st_size as usize).saturating_sub(used)
-                        > byte_limit.saturating_sub(bytes)
-                {
+                if file_size.saturating_sub(used) > byte_limit.saturating_sub(bytes) {
                     return Err(Error::new("room discovery byte limit"));
                 }
                 self.checkpoint()?;
@@ -1913,7 +1933,9 @@ impl<'a> Room<'a> {
             for k in ["id", "title", "owner", "closed"] {
                 r.set(k, s[k].clone());
             }
-            r.set("message_count", s.list("messages").len());
+            if !s.flag("summarized") {
+                r.set("message_count", s.list("messages").len());
+            }
             if s.flag("sealed") {
                 r.set("successor", s["successor"].clone());
             }
@@ -2204,7 +2226,35 @@ fn parse_tail_closed(id: &str, tail: &[u8], file_size: usize) -> bool {
     closed
 }
 
-fn sealed_room_summary(id: &str, created: &Value, event: &Value, next: String) -> Value {
+fn can_summarize_closed(
+    id: &str,
+    header: &[Value],
+    event: &Value,
+    tail: &[u8],
+    file_size: usize,
+) -> Result<bool> {
+    for row in header {
+        event_shape(row.get("room_event").unwrap_or(&obj([])))?;
+        if row.get("text").is_some_and(|v| !v.is_string()) {
+            return Err(Error::new("invalid room text"));
+        }
+    }
+    let first_is_created = header
+        .first()
+        .is_some_and(|row| row["room_event"].text("kind") == "created");
+    Ok(!first_is_created
+        && event["predecessor"].is_null()
+        && parse_tail_closed(id, tail, file_size))
+}
+
+fn room_summary(
+    id: &str,
+    created: &Value,
+    event: &Value,
+    successor: Value,
+    closed: bool,
+    sealed: bool,
+) -> Value {
     obj([
         ("schema", 1u64.into()),
         ("kind", "oms-room".into()),
@@ -2213,16 +2263,26 @@ fn sealed_room_summary(id: &str, created: &Value, event: &Value, next: String) -
         ("task_id", event["task_id"].clone()),
         ("creator", event["participant"].clone()),
         ("predecessor", event["predecessor"].clone()),
-        ("successor", next.into()),
+        ("successor", successor),
         ("owner", Value::Null),
-        ("closed", false.into()),
-        ("sealed", true.into()),
+        ("closed", closed.into()),
+        ("sealed", sealed.into()),
         ("participants", array([])),
         ("messages", array([])),
         ("publication", Value::Null),
         ("publications", obj([])),
         ("delivery", DELIVERY.into()),
     ])
+}
+
+fn sealed_room_summary(id: &str, created: &Value, event: &Value, next: String) -> Value {
+    room_summary(id, created, event, next.into(), false, true)
+}
+
+fn closed_room_summary(id: &str, created: &Value, event: &Value) -> Value {
+    let mut summary = room_summary(id, created, event, Value::Null, true, false);
+    summary.set("summarized", true);
+    summary
 }
 
 fn truncate_text(v: &Value, limit: usize) -> Value {
@@ -2373,7 +2433,8 @@ mod optimization_tests {
             expected
         );
         let before = room.list().unwrap();
-        assert!(before.flag("incomplete"));
+        assert!(!before.flag("incomplete"));
+        assert_eq!(before.list("rooms").len(), 66);
         assert_eq!(room.list().unwrap(), before);
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -2416,7 +2477,20 @@ mod optimization_tests {
             participant: "owner".into(),
         };
         let limit = 30_000;
-        assert!(room.discover_with_byte_limit(limit).unwrap().1);
+        let (discovered, incomplete) = room.discover_with_byte_limit(limit).unwrap();
+        assert!(!incomplete);
+        assert_eq!(discovered.len(), 3);
+        for id in ["closed-a", "closed-b"] {
+            let r = discovered.iter().find(|r| r.text("id") == id).unwrap();
+            assert!(r.flag("closed"));
+            assert!(r.flag("summarized"));
+        }
+        room.snapshots.borrow_mut().clear();
+        let (cold_discovered, incomplete) = room.discover_with_byte_limit(limit).unwrap();
+        assert!(!incomplete);
+        assert_eq!(cold_discovered.len(), 3);
+        assert!(!room.snapshots.borrow().contains_key("closed-a"));
+        assert!(!room.snapshots.borrow().contains_key("closed-b"));
         room.snapshots.borrow_mut().clear();
         assert_eq!(
             room.selected_with_byte_limit(consumer, limit).unwrap().0,
@@ -2479,6 +2553,268 @@ mod optimization_tests {
         corrupt.pop();
         assert!(!parse_tail_closed("room", &corrupt, corrupt.len()));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn discover_summarizes_tail_closed_rooms_and_preserves_guards() {
+        use std::io::Write;
+
+        struct Fixture;
+        impl Services for Fixture {
+            fn canonical_provider(&self, value: &str) -> Result<String> {
+                Ok(value.to_owned())
+            }
+            fn state_repository(&self, path: &Path) -> Result<PathBuf> {
+                Ok(path.to_owned())
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("oms-discover-closed-{}", unique().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let stop = AtomicBool::new(false);
+            let main_dir = root.join("main");
+            std::fs::create_dir(&main_dir).unwrap();
+            let writer =
+                Room::open(&main_dir, Session::default(), &Fixture, &stop, true, false).unwrap();
+
+            let pad_before_close = |dir: &Path, id: &str| {
+                let path = dir.join(format!(".oms/threads/{id}.jsonl"));
+                let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+                for _ in 0..25 {
+                    writeln!(file, "{}", " ".repeat(1023)).unwrap();
+                }
+            };
+
+            let closed_ids = ["closed-1", "closed-2", "closed-3"];
+            for id in closed_ids {
+                writer
+                    .create(Some(id), "Closed Room", None, Some("owner"), None)
+                    .unwrap();
+                writer.join(id, Join::new("owner", "codex")).unwrap();
+                pad_before_close(&main_dir, id);
+                writer.close(id, "owner").unwrap();
+            }
+
+            writer
+                .create(Some("open-room"), "Open Room", None, Some("owner"), None)
+                .unwrap();
+            let mut main_join = Join::new("owner", "codex");
+            main_join.role = "main".into();
+            writer.join("open-room", main_join).unwrap();
+            let mut worker_join = Join::new("helper", "codex");
+            worker_join.role = "worker".into();
+            writer.join("open-room", worker_join).unwrap();
+            writer
+                .send("open-room", Send::note("owner", "helper", "hello"))
+                .unwrap();
+
+            // 1. Completeness under small budget: padded closed rooms summarize without decoding.
+            let reader =
+                Room::open(&main_dir, Session::default(), &Fixture, &stop, false, false).unwrap();
+            let (rooms, incomplete) = reader.discover_with_byte_limit(32_000).unwrap();
+            assert!(!incomplete);
+            assert_eq!(rooms.len(), 4);
+            for id in closed_ids {
+                let r = rooms.iter().find(|r| r.text("id") == id).unwrap();
+                assert!(r.flag("closed"), "{id}");
+                assert!(!r.flag("sealed"), "{id}");
+                assert!(r.flag("summarized"), "{id}");
+                assert!(r["owner"].is_null(), "{id}");
+                assert!(r["successor"].is_null(), "{id}");
+                assert!(r.list("participants").is_empty(), "{id}");
+                assert!(r.list("messages").is_empty(), "{id}");
+                assert!(!reader.snapshots.borrow().contains_key(id), "{id}");
+            }
+            let open = rooms.iter().find(|r| r.text("id") == "open-room").unwrap();
+            assert!(!open.flag("closed"));
+            assert!(!open.flag("sealed"));
+            assert!(!open.flag("summarized"));
+            assert_eq!(open.text("owner"), "owner");
+            assert_eq!(open.list("messages").len(), 1);
+            assert!(reader.snapshots.borrow().contains_key("open-room"));
+
+            // 2. Tail bytes are charged to the budget in the cold path.
+            let cold_small =
+                Room::open(&main_dir, Session::default(), &Fixture, &stop, false, false).unwrap();
+            assert!(cold_small.discover_with_byte_limit(12_000).unwrap().1);
+
+            // 3. Cached path does not double-charge tail bytes.
+            let cached_reader =
+                Room::open(&main_dir, Session::default(), &Fixture, &stop, false, false).unwrap();
+            let mut exact_cost = cached_reader.snapshot("open-room").unwrap().bytes.len();
+            for id in closed_ids {
+                let snap = cached_reader.snapshot(id).unwrap();
+                let header_end = snap
+                    .ranges
+                    .iter()
+                    .take(2)
+                    .next_back()
+                    .map(|r| r.end)
+                    .unwrap_or(0);
+                let tail_extra = snap.bytes.len().saturating_sub(header_end).min(TAIL_BYTES);
+                exact_cost += header_end + tail_extra;
+            }
+            let (cached_rooms, incomplete) =
+                cached_reader.discover_with_byte_limit(exact_cost).unwrap();
+            assert!(!incomplete);
+            assert_eq!(cached_rooms.len(), 4);
+            for id in closed_ids {
+                let r = cached_rooms.iter().find(|r| r.text("id") == id).unwrap();
+                assert!(r.flag("closed"));
+                assert!(r.flag("summarized"));
+            }
+            assert!(
+                cached_reader
+                    .discover_with_byte_limit(exact_cost - 1)
+                    .unwrap()
+                    .1
+            );
+
+            // 4. Room::list omits message_count for summarized rooms and keeps it for decoded rooms.
+            let listed = reader.list().unwrap();
+            assert!(!listed.flag("incomplete"));
+            for id in closed_ids {
+                let r = listed
+                    .list("rooms")
+                    .iter()
+                    .find(|r| r.text("id") == id)
+                    .unwrap();
+                assert!(r.flag("closed"), "{id}");
+                assert!(r.get("message_count").is_none(), "{id}");
+            }
+            let listed_open = listed
+                .list("rooms")
+                .iter()
+                .find(|r| r.text("id") == "open-room")
+                .unwrap();
+            assert_eq!(
+                listed_open.get("message_count").and_then(Value::as_u64),
+                Some(1)
+            );
+
+            // 5. Closed room with a predecessor keeps full decode path (no summary).
+            let pred_dir = root.join("pred");
+            std::fs::create_dir(&pred_dir).unwrap();
+            let pred_writer =
+                Room::open(&pred_dir, Session::default(), &Fixture, &stop, true, false).unwrap();
+            pred_writer
+                .create(Some("pred-room"), "Pred", None, Some("owner"), None)
+                .unwrap();
+            let mut pred_join = Join::new("owner", "codex");
+            pred_join.role = "main".into();
+            pred_writer.join("pred-room", pred_join).unwrap();
+            let succ_id = pred_writer.rollover("pred-room", Some("owner")).unwrap();
+            pad_before_close(&pred_dir, &succ_id);
+            pred_writer.close(&succ_id, "owner").unwrap();
+
+            let pred_reader =
+                Room::open(&pred_dir, Session::default(), &Fixture, &stop, false, false).unwrap();
+            assert!(pred_reader.discover_with_byte_limit(15_000).unwrap().1);
+            let (pred_full, incomplete) = pred_reader.discover_with_byte_limit(100_000).unwrap();
+            assert!(!incomplete);
+            let succ = pred_full.iter().find(|r| r.text("id") == succ_id).unwrap();
+            assert!(succ.flag("closed"));
+            assert!(!succ.flag("summarized"));
+            assert!(pred_reader.snapshots.borrow().contains_key(&succ_id));
+            let pred_list = pred_reader.list().unwrap();
+            let listed_succ = pred_list
+                .list("rooms")
+                .iter()
+                .find(|r| r.text("id") == succ_id)
+                .unwrap();
+            assert!(listed_succ.get("message_count").is_some());
+
+            // 6a. Closed room with malformed header (non-string text) is not summarized.
+            let bad_dir = root.join("bad-header");
+            std::fs::create_dir(&bad_dir).unwrap();
+            let bad_writer =
+                Room::open(&bad_dir, Session::default(), &Fixture, &stop, true, false).unwrap();
+            bad_writer
+                .create(Some("bad-hdr"), "Bad", None, Some("owner"), None)
+                .unwrap();
+            pad_before_close(&bad_dir, "bad-hdr");
+            bad_writer.close("bad-hdr", "owner").unwrap();
+            let bad_path = bad_dir.join(".oms/threads/bad-hdr.jsonl");
+            let original = std::fs::read(&bad_path).unwrap();
+            let mut lines: Vec<Vec<u8>> = original
+                .split_inclusive(|b| *b == b'\n')
+                .map(|l| l.to_vec())
+                .collect();
+            let mut row0 = crate::value::parse(&lines[0], crate::MAX_ROW).unwrap();
+            row0.set("text", 123u64);
+            let mut encoded0 = crate::value::encode(&row0, false, false).unwrap();
+            encoded0.push(b'\n');
+            lines[0] = encoded0;
+            let raw_bad: Vec<u8> = lines.into_iter().flatten().collect();
+            std::fs::write(&bad_path, &raw_bad).unwrap();
+
+            let bad_reader =
+                Room::open(&bad_dir, Session::default(), &Fixture, &stop, false, false).unwrap();
+            let (bad_found, incomplete) = bad_reader.discover_with_byte_limit(100_000).unwrap();
+            assert!(incomplete);
+            assert!(bad_found.is_empty());
+            let bad_stat = crate::storage::LogReader::open_pinned(
+                &bad_reader.storage().unwrap().threads,
+                Store::name("bad-hdr"),
+            )
+            .unwrap()
+            .1;
+            let bad_snap = Arc::new(Snapshot::decode("bad-hdr", raw_bad, bad_stat).unwrap());
+            bad_reader
+                .snapshots
+                .borrow_mut()
+                .insert("bad-hdr".into(), bad_snap);
+            let (bad_cached_found, incomplete) =
+                bad_reader.discover_with_byte_limit(100_000).unwrap();
+            assert!(incomplete);
+            assert!(bad_cached_found.is_empty());
+
+            // 6b. Closed room whose first row has room_event.kind == "created" is not summarized.
+            let first_created_dir = root.join("first-created");
+            std::fs::create_dir(&first_created_dir).unwrap();
+            let fc_writer = Room::open(
+                &first_created_dir,
+                Session::default(),
+                &Fixture,
+                &stop,
+                true,
+                false,
+            )
+            .unwrap();
+            fc_writer
+                .create(Some("fc-room"), "First Created", None, Some("owner"), None)
+                .unwrap();
+            pad_before_close(&first_created_dir, "fc-room");
+            fc_writer.close("fc-room", "owner").unwrap();
+            let fc_path = first_created_dir.join(".oms/threads/fc-room.jsonl");
+            let fc_original = std::fs::read(&fc_path).unwrap();
+            let mut fc_lines: Vec<Vec<u8>> = fc_original
+                .split_inclusive(|b| *b == b'\n')
+                .map(|l| l.to_vec())
+                .collect();
+            let mut fc_row0 = crate::value::parse(&fc_lines[0], crate::MAX_ROW).unwrap();
+            let fc_row1 = crate::value::parse(&fc_lines[1], crate::MAX_ROW).unwrap();
+            fc_row0.set("room_event", fc_row1["room_event"].clone());
+            let mut fc_encoded0 = crate::value::encode(&fc_row0, false, false).unwrap();
+            fc_encoded0.push(b'\n');
+            fc_lines[0] = fc_encoded0;
+            let raw_fc: Vec<u8> = fc_lines.into_iter().flatten().collect();
+            std::fs::write(&fc_path, raw_fc).unwrap();
+
+            let fc_reader = Room::open(
+                &first_created_dir,
+                Session::default(),
+                &Fixture,
+                &stop,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(fc_reader.discover_with_byte_limit(15_000).unwrap().1);
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
     }
 
     #[test]
@@ -3107,12 +3443,7 @@ mod optimization_tests {
             assert_eq!(crate::storage::test_open_count(), 0);
 
             budget_writer
-                .append_at(
-                    "exact-room",
-                    &obj([("kind", "closed".into()), ("participant", "owner".into())]),
-                    "Closed",
-                    Carry::No,
-                )
+                .join("exact-room", Join::new("owner", "codex"))
                 .unwrap();
             let grown_len = std::fs::metadata(&exact_path).unwrap().len() as usize;
             crate::storage::reset_test_io_counters();
@@ -3127,7 +3458,7 @@ mod optimization_tests {
             let (grown, incomplete) = budget_reader.discover_with_byte_limit(grown_len).unwrap();
             assert!(!incomplete);
             assert_eq!(grown.len(), 1);
-            assert!(grown[0].flag("closed"));
+            assert!(!grown[0].list("participants").is_empty());
             assert_eq!(crate::storage::test_open_count(), 1);
             assert_eq!(
                 crate::storage::test_read_bytes(),
