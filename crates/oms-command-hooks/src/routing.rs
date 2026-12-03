@@ -2311,7 +2311,7 @@ mod tests {
             path
         };
 
-        // Cutoff for now=2026-03-20T12:00:00Z, max=86400, slack=32d is 2026-02-15.
+        // Cutoff at now=2026-03-20T12:00:00Z, max=86400, slack=32d is 2026-02-15.
         let resumed_9d = write_fresh(sessions.join("2026/03/11/resumed.jsonl"));
         let on_cutoff = write_fresh(sessions.join("2026/02/15/on_cutoff.jsonl"));
         let old_day = write_fresh(sessions.join("2026/02/14/old_day.jsonl"));
