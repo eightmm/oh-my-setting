@@ -3,11 +3,13 @@ use crate::json::{self, Value, number, object};
 use crate::{Result, error, require};
 use oms_safe_fs::{ByteError, ByteReadOptions, MutationError, MutationOptions, Root};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Stat};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 /// One admission validation pass. Only the parent producer can fill the proof
@@ -114,6 +116,7 @@ fn trusted(
     private: bool,
     groups: Option<crate::services::GroupResolver>,
     snapshot: Option<&GroupProofSnapshot>,
+    memo: &RefCell<BTreeMap<u32, crate::services::GroupMembership>>,
 ) -> Result<()> {
     let mode = info.st_mode & 0o7777;
     // Group-writable records need an account-database proof. This crate never
@@ -123,10 +126,18 @@ fn trusted(
     } else {
         let membership = match snapshot {
             Some(snapshot) => snapshot.get(info.st_gid)?,
-            None => groups
-                .ok_or_else(|| error("native private-group account proof service unavailable"))?(
-                info.st_gid,
-            )?,
+            None => {
+                let cached = memo.borrow().get(&info.st_gid).cloned();
+                if let Some(proof) = cached {
+                    proof
+                } else {
+                    let proof = groups.ok_or_else(|| {
+                        error("native private-group account proof service unavailable")
+                    })?(info.st_gid)?;
+                    memo.borrow_mut().insert(info.st_gid, proof.clone());
+                    proof
+                }
+            }
         };
         let uid = rustix::process::getuid().as_raw();
         membership.gid == info.st_gid
@@ -175,7 +186,21 @@ pub fn valid_generation(v: &Value) -> bool {
         && v.object()
             .is_ok_and(|a| a.iter().all(|(_, v)| v.int().is_ok_and(|n| n >= 0)))
 }
+type GroupMemo = Rc<RefCell<BTreeMap<u32, crate::services::GroupMembership>>>;
+
+struct Operation<'a> {
+    store: &'a Store,
+    memo: GroupMemo,
+}
+impl std::ops::Deref for Operation<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        self.store
+    }
+}
+
 struct Anchor {
+    memo: GroupMemo,
     dirs: Vec<(OwnedFd, Stat, OsString)>,
     root: PathBuf,
     leaf: OsString,
@@ -190,6 +215,7 @@ impl Anchor {
             private,
             self.groups,
             self.group_snapshot.as_deref(),
+            &self.memo,
         )
     }
     fn check(&self) -> Result<()> {
@@ -223,15 +249,6 @@ impl Anchor {
     }
 }
 impl Store {
-    fn trusted(&self, info: &Stat, directory: bool, private: bool) -> Result<()> {
-        trusted(
-            info,
-            directory,
-            private,
-            self.groups,
-            self.group_snapshot.as_deref(),
-        )
-    }
     pub fn with_group_resolver(mut self, groups: Option<crate::services::GroupResolver>) -> Self {
         self.groups = groups;
         self.group_snapshot = None;
@@ -251,6 +268,126 @@ impl Store {
     }
     pub fn repo(&self) -> &Path {
         self.root.physical_root()
+    }
+    fn operation(&self) -> Operation<'_> {
+        Operation {
+            store: self,
+            memo: Rc::new(RefCell::new(BTreeMap::new())),
+        }
+    }
+    pub fn read(&self, path: impl AsRef<Path>, limit: usize) -> Result<Vec<u8>> {
+        self.operation().read(path, limit)
+    }
+    pub fn optional(&self, path: impl AsRef<Path>, limit: usize) -> Result<Option<Vec<u8>>> {
+        self.operation().optional(path, limit)
+    }
+    pub fn snapshot(
+        &self,
+        path: impl AsRef<Path>,
+        limit: usize,
+        missing: bool,
+    ) -> Result<Option<FileSnapshot>> {
+        self.operation().snapshot(path, limit, missing)
+    }
+    pub fn value(&self, path: impl AsRef<Path>, limit: usize) -> Result<Value> {
+        self.operation().value(path, limit)
+    }
+    pub fn rows(&self, path: impl AsRef<Path>, missing: bool) -> Result<Vec<Value>> {
+        self.operation().rows(path, missing)
+    }
+    pub fn mutate(
+        &self,
+        path: impl AsRef<Path>,
+        old: Option<&[u8]>,
+        new: &[u8],
+        limit: usize,
+        create: bool,
+    ) -> Result<()> {
+        self.operation().mutate(path, old, new, limit, create)
+    }
+    pub(crate) fn mutate_checked(
+        &self,
+        path: impl AsRef<Path>,
+        old: Option<&[u8]>,
+        new: &[u8],
+        limit: usize,
+        create: bool,
+        check: Option<impl FnOnce() -> Result<()>>,
+    ) -> Result<()> {
+        self.operation()
+            .mutate_checked(path, old, new, limit, create, check)
+    }
+    pub fn immutable(
+        &self,
+        directory: &str,
+        raw: &[u8],
+        suffix: &str,
+        limit: usize,
+    ) -> Result<(Value, bool)> {
+        self.operation().immutable(directory, raw, suffix, limit)
+    }
+    pub fn append_private_atomic(&self, path: impl AsRef<Path>, row: &Value) -> Result<()> {
+        self.operation().append_private_atomic(path, row)
+    }
+    pub fn append(&self, path: impl AsRef<Path>, row: &Value) -> Result<()> {
+        self.operation().append(path, row)
+    }
+    pub fn publish_once(&self, path: impl AsRef<Path>, raw: &[u8], limit: usize) -> Result<()> {
+        self.operation().publish_once(path, raw, limit)
+    }
+    pub fn recover_pair(&self, path: impl AsRef<Path>, temporary: impl AsRef<Path>) -> Result<()> {
+        self.operation().recover_pair(path, temporary)
+    }
+    pub fn names(
+        &self,
+        directory: impl AsRef<Path>,
+        limit: usize,
+        missing: bool,
+    ) -> Result<Vec<OsString>> {
+        self.operation().names(directory, limit, missing)
+    }
+    pub fn directory_exists(&self, directory: impl AsRef<Path>) -> Result<bool> {
+        self.operation().directory_exists(directory)
+    }
+    pub fn remove(
+        &self,
+        path: impl AsRef<Path>,
+        expected: &[u8],
+        expected_generation: Option<&Value>,
+    ) -> Result<()> {
+        self.operation().remove(path, expected, expected_generation)
+    }
+    pub(crate) fn lstat_regular(&self, path: impl AsRef<Path>) -> Result<(Value, i128)> {
+        self.operation().lstat_regular(path)
+    }
+    pub(crate) fn remove_generation(
+        &self,
+        path: impl AsRef<Path>,
+        expected_generation: &Value,
+    ) -> Result<()> {
+        self.operation()
+            .remove_generation(path, expected_generation)
+    }
+    pub fn sync(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.operation().sync(path)
+    }
+    pub fn private_read(&self, path: impl AsRef<Path>, limit: usize) -> Result<Vec<u8>> {
+        self.operation().private_read(path, limit)
+    }
+    pub fn tail(&self, path: impl AsRef<Path>, limit: usize) -> Result<(Vec<u8>, bool)> {
+        self.operation().tail(path, limit)
+    }
+}
+impl Operation<'_> {
+    fn trusted(&self, info: &Stat, directory: bool, private: bool) -> Result<()> {
+        trusted(
+            info,
+            directory,
+            private,
+            self.groups,
+            self.group_snapshot.as_deref(),
+            &self.memo,
+        )
     }
     fn relative(&self, path: &Path) -> Result<PathBuf> {
         let rel = if path.is_absolute() {
@@ -275,6 +412,7 @@ impl Store {
         let initial = fs::fstat(&fd).map_err(io)?;
         self.trusted(&initial, true, false)?;
         let mut a = Anchor {
+            memo: self.memo.clone(),
             dirs: vec![(fd, initial, OsString::new())],
             root: self.repo().to_path_buf(),
             leaf: rel.file_name().unwrap().to_owned(),
