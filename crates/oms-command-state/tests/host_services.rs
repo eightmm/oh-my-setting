@@ -112,6 +112,30 @@ struct Dummy;
 impl oms_command_runs::Services for Dummy {}
 
 #[test]
+fn unbounded_execution_does_not_resolve_rlimit_helper() {
+    struct UnexpectedHelper;
+    impl oms_command_runs::Services for UnexpectedHelper {
+        fn rlimit_helper(&self) -> Option<PathBuf> {
+            panic!("unbounded execution must not resolve the helper")
+        }
+    }
+    let repo = TempRepo::new();
+    let interrupted = AtomicBool::new(false);
+    let result = oms_command_state::helpers::bounded(
+        &["/bin/true".into()],
+        repo.path(),
+        &interrupted,
+        std::time::Duration::from_secs(5),
+        &oms_command_runs::process::ProcessPolicy::default(),
+        &UnexpectedHelper,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(result.code, 0);
+}
+
+#[test]
 fn view_collections_enter_and_release_host_scope() {
     struct CountingHost(AtomicU64, AtomicU64);
     struct Scope<'a>(&'a AtomicU64);

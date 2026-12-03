@@ -1110,6 +1110,7 @@ pub(crate) struct RuntimeServices<'a> {
     source: PathBuf,
     scope: Scope,
     native: Vec<OsString>,
+    #[cfg(test)]
     helper: Option<PathBuf>,
     /// `OMS_SSH_BIN` as seen at construction, else `ssh`.
     ssh: OsString,
@@ -1144,7 +1145,8 @@ impl<'a> RuntimeServices<'a> {
             interrupted,
             control,
             native: staged_launcher(&exe, &source),
-            helper: bundled_helper(&exe),
+            #[cfg(test)]
+            helper: None,
             ssh: std::env::var_os("OMS_SSH_BIN")
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "ssh".into()),
@@ -1184,6 +1186,16 @@ impl<'a> RuntimeServices<'a> {
 
     fn cancel(&self) -> &AtomicBool {
         self.interrupted.as_ref()
+    }
+    fn bounded_helper(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(helper) = &self.helper {
+            return Some(helper.clone());
+        }
+        std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .ok()
+            .and_then(|exe| bundled_helper(&exe))
     }
     fn child_raw(&self, spec: ChildSpec<'_>) -> Result<ChildOut, String> {
         #[cfg(target_os = "linux")]
@@ -1437,10 +1449,11 @@ impl oms_runtime::Services for RuntimeServices<'_> {
         repo: &Path,
         targets: &[PathBuf],
     ) -> oms_command_plan::Result<Vec<RelatedSource>> {
+        let helper = self.bounded_helper();
         oms_command_graph::project::context_dependencies_with_groups(
             repo,
             targets,
-            self.helper.as_deref(),
+            helper.as_deref(),
             Some(resolve_group_membership),
             self.cancel(),
         )
@@ -3525,7 +3538,7 @@ fn json_text<'j>(value: &'j oms_command_runs::Json, key: &str) -> Option<&'j [u8
 }
 impl oms_command_runs::Services for RunsAdapter<'_, '_> {
     fn rlimit_helper(&self) -> Option<PathBuf> {
-        self.0.helper.clone()
+        self.0.bounded_helper()
     }
     fn available(&self, service: oms_command_runs::Service) -> bool {
         matches!(
