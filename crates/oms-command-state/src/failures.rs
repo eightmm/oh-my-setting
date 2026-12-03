@@ -811,7 +811,12 @@ fn run_observed(
     if text.is_empty() {
         text.push_str("no failures\n");
     }
-    Ok(success(text))
+    let mut output = success(text);
+    let invalid = report.get("invalid_rows").int().unwrap_or(0);
+    if invalid > 0 {
+        output.2 = format!("fail-ledger: skipped {invalid} invalid ledger row(s)\n").into_bytes();
+    }
+    Ok(output)
 }
 
 fn display(v: &Value) -> String {
