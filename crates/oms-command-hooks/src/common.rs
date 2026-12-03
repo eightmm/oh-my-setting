@@ -707,14 +707,24 @@ fn open_parent(path: &Path) -> Result<std::os::fd::OwnedFd, String> {
     Ok(parent)
 }
 pub fn append(path: &Path, row: &Value, max: usize) -> Result<(), String> {
-    append_record(path, row, max, false)
+    append_record(path, row, max, false, true)
+}
+
+fn append_event(path: &Path, row: &Value, max: usize) -> Result<(), String> {
+    append_record(path, row, max, false, false)
 }
 
 pub(crate) fn append_private_diagnostic(path: &Path, row: &Value) -> Result<(), String> {
-    append_record(path, row, STATE_MAX, true)
+    append_record(path, row, STATE_MAX, true, false)
 }
 
-fn append_record(path: &Path, row: &Value, max: usize, diagnostic: bool) -> Result<(), String> {
+fn append_record(
+    path: &Path,
+    row: &Value,
+    max: usize,
+    diagnostic: bool,
+    durable: bool,
+) -> Result<(), String> {
     use rustix::fs::{self as rfs, AtFlags, Mode, OFlags};
     if !path.is_absolute() {
         return Err("append path must be absolute".into());
@@ -814,12 +824,12 @@ fn append_record(path: &Path, row: &Value, max: usize, diagnostic: bool) -> Resu
     check()?;
     file.write_all(&encoded)
         .map_err(|_| "append incomplete; reconcile before retrying")?;
-    if !diagnostic {
+    if durable {
         file.sync_all()
             .map_err(|_| "append incomplete; reconcile before retrying")?;
     }
     check()?;
-    if !diagnostic {
+    if durable {
         rfs::fsync(&parent).map_err(|_| "append published; directory sync failed")?;
     }
     Ok(())
@@ -1051,7 +1061,7 @@ pub fn event_row(ctx: &Context<'_>, repo: &Path, v: &Value, fields: Value) {
         row.as_object_mut().unwrap().extend(fields.clone());
     }
     if let Ok(_held) = EventLock::acquire(&path) {
-        let _ = append(&path, &row, 64 * INPUT_MAX);
+        let _ = append_event(&path, &row, 64 * INPUT_MAX);
     }
 }
 pub fn injection(ctx: &Context<'_>, repo: &Path, v: &Value, kind: &str, raw: &[u8]) {
