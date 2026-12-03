@@ -271,6 +271,51 @@ pub(crate) fn ledger(args: &[&str], repo: &Path, ctx: &Context<'_>) -> Output {
     argv.extend(args.iter().map(OsString::from));
     oms_command_state::run_with_source("fail-ledger", &argv, repo, ctx.source, ctx.interrupted)
 }
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let last_start = haystack.len() - needle.len();
+    let mut offset = 0;
+    while offset <= last_start {
+        let Some(pos) = haystack[offset..=last_start]
+            .iter()
+            .position(|&b| b == first)
+        else {
+            return false;
+        };
+        let start = offset + pos;
+        if &haystack[start + 1..start + needle.len()] == rest {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+fn open_failures(ledger: &[u8], fp: &str) -> usize {
+    let needle = fp.as_bytes();
+    let mut fails = 0;
+    for line in ledger.split(|b| *b == b'\n') {
+        if !contains_bytes(line, needle) && !contains_bytes(line, b"\\u") {
+            continue;
+        }
+        let Some(row) = document(line) else {
+            continue;
+        };
+        if text(&row, "fingerprint") != fp {
+            continue;
+        }
+        match text(&row, "event") {
+            "resolved" => fails = 0,
+            "fail" => fails += 1,
+            _ => {}
+        }
+    }
+    fails
+}
 fn failure(v: &Value, ctx: &Context<'_>) -> Output {
     if off("OMS_FAIL_LEDGER_HOOK") || v["tool_name"] != "Bash" {
         return empty();
@@ -315,22 +360,8 @@ fn failure(v: &Value, ctx: &Context<'_>) -> Output {
             )
             .into_owned();
         let fp = hash(normalized)[..16].to_owned();
-        let mut fails = 0;
-        for row in read(&path, 64 * INPUT_MAX)
-            .unwrap_or_default()
-            .split(|b| *b == b'\n')
-            .filter_map(document)
-        {
-            if text(&row, "fingerprint") != fp {
-                continue;
-            }
-            match text(&row, "event") {
-                "resolved" => fails = 0,
-                "fail" => fails += 1,
-                _ => {}
-            }
-        }
-        if fails > 0 {
+        let raw_ledger = read(&path, 64 * INPUT_MAX).unwrap_or_default();
+        if open_failures(&raw_ledger, &fp) > 0 {
             let _ = ledger(
                 &[
                     "resolve",
@@ -3329,5 +3360,69 @@ mod tests {
             unpublished(&repo, &ctx),
             "- unpublished: 1 commit(s) on feat-here not on origin/custom; other worktrees: wt-01(1), wt-02(2), wt-04(1), wt-05(1), wt-06(2), wt-07(1), wt-08(2), wt-09(1) +2 more"
         );
+    }
+
+    #[test]
+    fn open_failures_counts_transitions_ignores_other_fps_malformed_and_supports_unicode_escapes() {
+        let fp = "abcdef0123456789";
+
+        let fail_fail = br#"{"event":"fail","fingerprint":"abcdef0123456789"}
+{"event":"fail","fingerprint":"abcdef0123456789"}
+"#;
+        assert_eq!(open_failures(fail_fail, fp), 2);
+
+        let fail_resolved = br#"{"event":"fail","fingerprint":"abcdef0123456789"}
+{"event":"resolved","fingerprint":"abcdef0123456789"}
+"#;
+        assert_eq!(open_failures(fail_resolved, fp), 0);
+
+        let resolved_fail = br#"{"event":"resolved","fingerprint":"abcdef0123456789"}
+{"event":"fail","fingerprint":"abcdef0123456789"}
+"#;
+        assert_eq!(open_failures(resolved_fail, fp), 1);
+
+        let other_and_ignored_events = br#"{"event":"fail","fingerprint":"0000000000000000"}
+{"event":"note","fingerprint":"abcdef0123456789"}
+{"event":"fail","fingerprint":"abcdef0123456789"}
+{"event":"resolved","fingerprint":"0000000000000000"}
+"#;
+        assert_eq!(open_failures(other_and_ignored_events, fp), 1);
+
+        let escaped = br#"{"event":"fail","fingerprint":"\u0061bcdef0123456789"}
+"#;
+        assert_eq!(open_failures(escaped, fp), 1);
+
+        let escaped_then_resolved = br#"{"event":"fail","fingerprint":"\u0061bcdef0123456789"}
+{"event":"resolved","fingerprint":"\u0061bcdef0123456789"}
+"#;
+        assert_eq!(open_failures(escaped_then_resolved, fp), 0);
+
+        let malformed = br#"
+not json at all abcdef0123456789
+{"broken": \u0061
+["abcdef0123456789"]
+{"event":"fail","fingerprint":"abcdef0123456789"}
+{"event":"fail","fingerprint":"abcdef0123456789"
+"#;
+        assert_eq!(open_failures(malformed, fp), 1);
+    }
+
+    #[test]
+    fn open_failures_ignores_fp_in_other_fields() {
+        let fp = "abcdef0123456789";
+
+        let cmd_only =
+            br#"{"event":"fail","fingerprint":"1111111111111111","cmd":"echo abcdef0123456789"}
+{"event":"fail","cmd":"echo abcdef0123456789"}
+{"event":"resolved","cmd":"echo abcdef0123456789"}
+"#;
+        assert_eq!(open_failures(cmd_only, fp), 0);
+
+        let cmd_plus_real =
+            br#"{"event":"fail","fingerprint":"1111111111111111","cmd":"echo abcdef0123456789"}
+{"event":"fail","fingerprint":"abcdef0123456789","cmd":"echo ok"}
+{"event":"resolved","fingerprint":"2222222222222222","cmd":"echo abcdef0123456789"}
+"#;
+        assert_eq!(open_failures(cmd_plus_real, fp), 1);
     }
 }
