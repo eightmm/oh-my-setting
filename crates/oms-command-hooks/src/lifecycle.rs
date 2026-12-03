@@ -296,13 +296,20 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 fn open_failures(ledger: &[u8], fp: &str) -> usize {
+    open_failures_with(ledger, fp, &mut |line| document(line))
+}
+fn open_failures_with(
+    ledger: &[u8],
+    fp: &str,
+    parse: &mut dyn FnMut(&[u8]) -> Option<Value>,
+) -> usize {
     let needle = fp.as_bytes();
     let mut fails = 0;
     for line in ledger.split(|b| *b == b'\n') {
         if !contains_bytes(line, needle) && !contains_bytes(line, b"\\u") {
             continue;
         }
-        let Some(row) = document(line) else {
+        let Some(row) = parse(line) else {
             continue;
         };
         if text(&row, "fingerprint") != fp {
@@ -3405,6 +3412,21 @@ not json at all abcdef0123456789
 {"event":"fail","fingerprint":"abcdef0123456789"
 "#;
         assert_eq!(open_failures(malformed, fp), 1);
+    }
+
+    #[test]
+    fn open_failures_parses_only_rows_that_can_match() {
+        let ledger = br#"{"event":"fail","fingerprint":"0000000000000000"}
+{"event":"resolved","fingerprint":"1111111111111111"}
+{"event":"fail","fingerprint":"abcdef0123456789"}
+{"event":"fail","fingerprint":"\u0061bcdef0123456789"}
+"#;
+        let mut parsed = 0;
+        let count = open_failures_with(ledger, "abcdef0123456789", &mut |line| {
+            parsed += 1;
+            document(line)
+        });
+        assert_eq!((count, parsed), (2, 2));
     }
 
     #[test]
