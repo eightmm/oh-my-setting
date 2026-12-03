@@ -2910,3 +2910,453 @@ fn pre_push_gate_runs_in_the_pushed_worktree_not_the_install_source() {
     assert_eq!(code, 0);
     assert!(out.contains("deletion-only"));
 }
+
+fn rooms(repo: &Path, args: &str) {
+    room_run(repo, &args.split(' ').collect::<Vec<_>>());
+}
+
+fn thread_state_path(repo: &Path, sid: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(sid.as_bytes()));
+    repo.join(format!(".oms/hooks/sessions/{}.thread.json", &digest[..32]))
+}
+
+#[test]
+fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
+    if !clean_env_child(
+        "syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt",
+        &[],
+    ) {
+        return;
+    }
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = TempDir::new("syntax-collab");
+    let repo = git_repo(&tmp);
+    fs::create_dir_all(repo.join(".oms")).unwrap();
+    let good = repo.join("good.json");
+    fs::write(&good, "{}").unwrap();
+    let bad = repo.join("bad.json");
+    fs::write(&bad, "{").unwrap();
+
+    let edit_payload = |sid: &str, file: &Path| {
+        serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Write",
+            "cwd": repo,
+            "session_id": sid,
+            "turn_id": "t1",
+            "tool_input": {"file_path": file}
+        })
+        .to_string()
+    };
+    let prompt_payload = |sid: &str| {
+        serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": repo,
+            "session_id": sid,
+            "turn_id": "t1",
+            "prompt": "continue work"
+        })
+        .to_string()
+    };
+
+    // 1. Signal-free edit with pending mail and syntax error reporting unchanged.
+    let sid1 = "sess-edit-skip-1";
+    seed_room(&repo);
+    rooms(
+        &repo,
+        "join --id room-test --participant rev-1 --role reviewer",
+    );
+    rooms(
+        &repo,
+        &format!("bind --id room-test --participant part-test --native-session {sid1}"),
+    );
+    rooms(
+        &repo,
+        "send --id room-test --participant rev-1 --to part-test --kind note --text pending-before-prompt",
+    );
+    let marker1 = thread_state_path(&repo, sid1);
+    assert!(!marker1.exists());
+    assert_eq!(
+        hook(
+            &tmp,
+            "syntax-guard-hook",
+            &[],
+            edit_payload(sid1, &good).as_bytes(),
+        ),
+        (0, String::new(), String::new())
+    );
+    assert!(
+        !marker1.exists(),
+        "signal-free edit must not create .thread"
+    );
+
+    let (code, out, err) = hook(
+        &tmp,
+        "syntax-guard-hook",
+        &[],
+        edit_payload(sid1, &bad).as_bytes(),
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(
+        out.contains("bad.json does not parse") && out.contains("json:"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("pending-before-prompt") && !out.contains("[oms room"),
+        "{out}"
+    );
+    assert!(!marker1.exists());
+
+    // 2. Prompt delivers pending mail and persists .thread; quiet edit keeps .thread unchanged;
+    //    subsequent new mail is delivered on the next edit.
+    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid1).as_bytes());
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("pending-before-prompt"), "{out}");
+    let saved1: serde_json::Value =
+        serde_json::from_slice(&fs::read(&marker1).expect("marker1 written")).unwrap();
+    assert_eq!(saved1["thread"], "room-test");
+    assert_eq!(saved1["participant"], "part-test");
+    assert!(!saved1["cursor"].as_str().unwrap_or("").is_empty());
+
+    let before_bytes = fs::read(&marker1).unwrap();
+    let before_meta = fs::symlink_metadata(&marker1).unwrap();
+    assert_eq!(
+        hook(
+            &tmp,
+            "syntax-guard-hook",
+            &[],
+            edit_payload(sid1, &good).as_bytes(),
+        ),
+        (0, String::new(), String::new())
+    );
+    let after_meta = fs::symlink_metadata(&marker1).unwrap();
+    assert_eq!(fs::read(&marker1).unwrap(), before_bytes);
+    assert_eq!(after_meta.ino(), before_meta.ino());
+    assert_eq!(
+        after_meta.modified().unwrap(),
+        before_meta.modified().unwrap()
+    );
+
+    rooms(
+        &repo,
+        "send --id room-test --participant rev-1 --to part-test --kind note --text after-prompt-mail",
+    );
+    let (code, out, err) = hook(
+        &tmp,
+        "syntax-guard-hook",
+        &[],
+        edit_payload(sid1, &good).as_bytes(),
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("after-prompt-mail"), "{out}");
+
+    // 3. Prompt with NO new messages still writes .thread, so subsequent edits deliver mail.
+    let sid2 = "sess-quiet-prompt-2";
+    rooms(&repo, "new --id room-quiet");
+    rooms(
+        &repo,
+        &format!(
+            "join --id room-quiet --participant part-quiet --role main --native-session {sid2}"
+        ),
+    );
+    rooms(
+        &repo,
+        "join --id room-quiet --participant rev-2 --role reviewer",
+    );
+    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid2).as_bytes());
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(!out.contains("[oms room"), "{out}");
+    let marker2 = thread_state_path(&repo, sid2);
+    let saved2: serde_json::Value =
+        serde_json::from_slice(&fs::read(&marker2).expect("marker2 written without mail")).unwrap();
+    assert_eq!(saved2["thread"], "room-quiet");
+    assert_eq!(saved2["participant"], "part-quiet");
+
+    let quiet_bytes = fs::read(&marker2).unwrap();
+    let quiet_meta = fs::symlink_metadata(&marker2).unwrap();
+    assert_eq!(
+        hook(
+            &tmp,
+            "syntax-guard-hook",
+            &[],
+            edit_payload(sid2, &good).as_bytes(),
+        ),
+        (0, String::new(), String::new())
+    );
+    let quiet_after = fs::symlink_metadata(&marker2).unwrap();
+    assert_eq!(fs::read(&marker2).unwrap(), quiet_bytes);
+    assert_eq!(quiet_after.ino(), quiet_meta.ino());
+    assert_eq!(
+        quiet_after.modified().unwrap(),
+        quiet_meta.modified().unwrap()
+    );
+
+    rooms(
+        &repo,
+        "send --id room-quiet --participant rev-2 --to part-quiet --kind note --text quiet-then-mail",
+    );
+    let (code, out, err) = hook(
+        &tmp,
+        "syntax-guard-hook",
+        &[],
+        edit_payload(sid2, &good).as_bytes(),
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("quiet-then-mail"), "{out}");
+
+    // 4. Mid-turn `oms room bind ... --native-session` with no .thread:
+    //    next edit stays silent; next prompt delivers.
+    let sid3 = "sess-midturn-bind-3";
+    rooms(&repo, "new --id room-mid");
+    rooms(
+        &repo,
+        "join --id room-mid --participant part-mid --role main",
+    );
+    rooms(
+        &repo,
+        "join --id room-mid --participant rev-3 --role reviewer",
+    );
+    rooms(
+        &repo,
+        "send --id room-mid --participant rev-3 --to part-mid --kind note --text mid-turn-mail",
+    );
+    rooms(
+        &repo,
+        &format!("bind --id room-mid --participant part-mid --native-session {sid3}"),
+    );
+    let marker3 = thread_state_path(&repo, sid3);
+    assert!(!marker3.exists());
+    assert_eq!(
+        hook(
+            &tmp,
+            "syntax-guard-hook",
+            &[],
+            edit_payload(sid3, &good).as_bytes(),
+        ),
+        (0, String::new(), String::new())
+    );
+    assert!(!marker3.exists());
+    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid3).as_bytes());
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("mid-turn-mail"), "{out}");
+    assert!(marker3.exists());
+}
+
+#[test]
+fn syntax_guard_handles_corrupt_stale_and_ambiguous_thread_signals() {
+    if !clean_env_child(
+        "syntax_guard_handles_corrupt_stale_and_ambiguous_thread_signals",
+        &[],
+    ) {
+        return;
+    }
+
+    let tmp = TempDir::new("syntax-collab-edge");
+    let repo = git_repo(&tmp);
+    fs::create_dir_all(repo.join(".oms/hooks/sessions")).unwrap();
+    let good = repo.join("good.json");
+    fs::write(&good, "{}").unwrap();
+
+    let edit_payload = |sid: &str| {
+        serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Write",
+            "cwd": repo,
+            "session_id": sid,
+            "turn_id": "t1",
+            "tool_input": {"file_path": good}
+        })
+        .to_string()
+    };
+    let prompt_payload = |sid: &str| {
+        serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": repo,
+            "session_id": sid,
+            "turn_id": "t1",
+            "prompt": "continue work"
+        })
+        .to_string()
+    };
+
+    // 1. Corrupt, non-object, invalid-id, and symlinked .thread files are silent and exit 0.
+    let sid_bad = "sess-bad-marker";
+    seed_room(&repo);
+    rooms(
+        &repo,
+        "join --id room-test --participant rev-1 --role reviewer",
+    );
+    rooms(
+        &repo,
+        &format!("bind --id room-test --participant part-test --native-session {sid_bad}"),
+    );
+    rooms(
+        &repo,
+        "send --id room-test --participant rev-1 --to part-test --kind note --text unread-for-bad",
+    );
+    let bad_marker = thread_state_path(&repo, sid_bad);
+    for raw in [&b"{not-json"[..], &b"[]"[..], br#"{"thread":"../escape"}"#] {
+        fs::write(&bad_marker, raw).unwrap();
+        assert_eq!(
+            hook(
+                &tmp,
+                "syntax-guard-hook",
+                &[],
+                edit_payload(sid_bad).as_bytes(),
+            ),
+            (0, String::new(), String::new()),
+            "raw={}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+    fs::remove_file(&bad_marker).unwrap();
+    let target = tmp.path().join("symlink-target.json");
+    fs::write(
+        &target,
+        r#"{"thread":"room-test","participant":"part-test","cursor":""}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&target, &bad_marker).unwrap();
+    assert_eq!(
+        hook(
+            &tmp,
+            "syntax-guard-hook",
+            &[],
+            edit_payload(sid_bad).as_bytes(),
+        ),
+        (0, String::new(), String::new())
+    );
+
+    // 2. Stale .thread naming a participant that left: edit and prompt deliver nothing.
+    let sid_leave = "sess-left";
+    rooms(&repo, "new --id room-leave");
+    rooms(
+        &repo,
+        &format!(
+            "join --id room-leave --participant part-leave --role main --native-session {sid_leave}"
+        ),
+    );
+    rooms(
+        &repo,
+        "join --id room-leave --participant rev-l --role reviewer",
+    );
+    let (code, _, _) = hook(
+        &tmp,
+        "skill-router",
+        &[],
+        prompt_payload(sid_leave).as_bytes(),
+    );
+    assert_eq!(code, 0);
+    assert!(thread_state_path(&repo, sid_leave).exists());
+    rooms(
+        &repo,
+        "send --id room-leave --participant rev-l --to part-leave --kind note --text unread-before-leave",
+    );
+    rooms(&repo, "leave --id room-leave --participant part-leave");
+    assert_eq!(
+        hook(
+            &tmp,
+            "syntax-guard-hook",
+            &[],
+            edit_payload(sid_leave).as_bytes(),
+        ),
+        (0, String::new(), String::new())
+    );
+    let (code, prompt_out, _) = hook(
+        &tmp,
+        "skill-router",
+        &[],
+        prompt_payload(sid_leave).as_bytes(),
+    );
+    assert_eq!(code, 0);
+    assert!(!prompt_out.contains("unread-before-leave"), "{prompt_out}");
+
+    // 3. Stale .thread naming a closed room: edit and prompt deliver nothing.
+    let sid_closed = "sess-closed";
+    rooms(&repo, "new --id room-closed");
+    rooms(
+        &repo,
+        &format!(
+            "join --id room-closed --participant part-closed --role main --native-session {sid_closed}"
+        ),
+    );
+    rooms(
+        &repo,
+        "join --id room-closed --participant rev-c --role reviewer",
+    );
+    let (code, _, _) = hook(
+        &tmp,
+        "skill-router",
+        &[],
+        prompt_payload(sid_closed).as_bytes(),
+    );
+    assert_eq!(code, 0);
+    assert!(thread_state_path(&repo, sid_closed).exists());
+    rooms(
+        &repo,
+        "send --id room-closed --participant rev-c --to part-closed --kind note --text unread-before-close",
+    );
+    rooms(&repo, "close --id room-closed --participant part-closed");
+    assert_eq!(
+        hook(
+            &tmp,
+            "syntax-guard-hook",
+            &[],
+            edit_payload(sid_closed).as_bytes(),
+        ),
+        (0, String::new(), String::new())
+    );
+    let (code, prompt_out, _) = hook(
+        &tmp,
+        "skill-router",
+        &[],
+        prompt_payload(sid_closed).as_bytes(),
+    );
+    assert_eq!(code, 0);
+    assert!(!prompt_out.contains("unread-before-close"), "{prompt_out}");
+
+    // 4. Ambiguous: .thread signal present, but two joined rooms bound to this consumer.
+    let sid_amb = "sess-ambiguous";
+    for (rid, part, rev, msg) in [
+        ("room-amb-1", "part-a1", "rev-a1", "ambiguous-msg-1"),
+        ("room-amb-2", "part-a2", "rev-a2", "ambiguous-msg-2"),
+    ] {
+        rooms(&repo, &format!("new --id {rid}"));
+        rooms(
+            &repo,
+            &format!("join --id {rid} --participant {part} --role main --native-session {sid_amb}"),
+        );
+        rooms(
+            &repo,
+            &format!("join --id {rid} --participant {rev} --role reviewer"),
+        );
+        rooms(
+            &repo,
+            &format!("send --id {rid} --participant {rev} --to {part} --kind note --text {msg}"),
+        );
+    }
+    fs::write(
+        thread_state_path(&repo, sid_amb),
+        r#"{"thread":"room-amb-1","participant":"part-a1","cursor":""}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        hook(
+            &tmp,
+            "syntax-guard-hook",
+            &[],
+            edit_payload(sid_amb).as_bytes(),
+        ),
+        (0, String::new(), String::new())
+    );
+    let (code, prompt_out, _) = hook(
+        &tmp,
+        "skill-router",
+        &[],
+        prompt_payload(sid_amb).as_bytes(),
+    );
+    assert_eq!(code, 0);
+    assert!(!prompt_out.contains("[oms room"), "{prompt_out}");
+}
