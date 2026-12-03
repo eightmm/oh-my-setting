@@ -2687,7 +2687,15 @@ case "$1 $2" in
       git --git-dir='{bare}' update-ref refs/heads/main "$(squash "$match^{{tree}}")"
     fi ;;
   "pr view")
-    if [[ "$*" == *'--json state' ]]; then echo '{{"state":"OPEN"}}'
+    if [[ "$*" == *'--json number,url,state,headRefOid,headRefName,baseRefName,isCrossRepository,isDraft' ]]; then
+      number=7; status=OPEN; base=main; draft=false
+      [ -f '{state}.closed' ] && status=CLOSED
+      [ -f '{state}.replaced' ] && number=8
+      [ -f '{state}.retargeted' ] && base=other
+      if [ -f '{state}.draft' ]; then IFS= read -r draft < '{state}.draft'; fi
+      tip=$(git --git-dir='{bare}' rev-parse refs/heads/feature) || exit 1
+      printf '{{"number":%s,"url":"https://example.invalid/pull/7","state":"%s","headRefOid":"%s","baseRefName":"%s","headRefName":"feature","isCrossRepository":false,"isDraft":%s}}\n' "$number" "$status" "$tip" "$base" "$draft"
+    elif [[ "$*" == *'--json state' ]]; then echo '{{"state":"OPEN"}}'
     elif [ -f '{state}.view' ]; then
       IFS= read -rd '' text < '{state}.view'; printf '%s' "$text"
     else printf '{{"state":"MERGED","mergeCommit":{{"oid":"%s"}}}}\n' "$(git --git-dir='{bare}' rev-parse refs/heads/main)"; fi ;;
@@ -2702,8 +2710,39 @@ case "$1 $2" in
     elif IFS= read -r oid < '{state}.ci-head'; then
       printf '{{"status":"completed","conclusion":"{ci}","headSha":"%s","jobs":[{{"name":"project tests","status":"completed","conclusion":"{ci}"}}]}}\n' "$oid"
     else exit 1; fi ;;
+  "api --method")
+    [ -f '{state}.empty-filter' ] || exit 1
+    ep=${{args[${{#args[@]}}-1]}}
+    IFS= read -r sha < '{state}.ci-head' || exit 1
+    br=oms/feat/add-feature-x-now
+    base_oid=$(git --git-dir='{bare}' rev-parse refs/heads/main) || exit 1
+    if [ -f '{state}.stale-ci-base' ]; then
+      IFS= read -r base_oid < '{state}.stale-ci-base' || exit 1
+    fi
+    row() {{
+      printf '{{"id":%s,"workflow_id":17,"run_number":%s,"run_attempt":1,"head_sha":"%s","head_branch":"%s","event":"%s","path":".github/workflows/test.yml","status":"%s","conclusion":"%s","repository":{{"id":3,"full_name":"owner/pr"}},"head_repository":{{"id":3,"full_name":"owner/pr"}},"pull_requests":[{{"number":7,"head":{{"ref":"%s","sha":"%s","repo":{{"id":3}}}},"base":{{"ref":"main","sha":"%s","repo":{{"id":3}}}}}}]}}' "$1" "$2" "$3" "$4" "$5" "${{6:-completed}}" "${{7-success}}" "$4" "$3" "$base_oid"
+    }}
+    case "$ep" in
+      repos/owner/pr/actions/workflows/test.yml/runs\?per_page=30)
+        newer=
+        if [ -f '{state}.newer-ci-run' ] && [ -f '{state}.ci-jobs-observed' ]; then
+          newer=",$(row 100 3 "$sha" "$br" pull_request queued "")"
+        fi
+        printf '{{"workflow_runs":[%s,%s,%s,%s,%s%s]}}\n' "$(row 50 9 "$(printf 'f%.0s' {{1..40}})" "$br" pull_request)" "$(row 51 9 "$sha" other pull_request)" "$(row 91 10 "$sha" "$br" push)" "$(row 90 1 "$sha" "$br" pull_request)" "$(row 99 2 "$sha" "$br" pull_request)" "$newer" ;;
+      repos/owner/pr/pulls/7)
+        printf '{{"number":7,"state":"open","head":{{"sha":"%s","ref":"%s","repo":{{"id":3,"full_name":"owner/pr"}}}},"base":{{"ref":"main","sha":"%s","repo":{{"id":3,"full_name":"owner/pr"}}}}}}\n' "$sha" "$br" "$base_oid" ;;
+      repos/owner/pr/actions/runs/99/attempts/1/jobs\?per_page=100)
+        : > '{state}.ci-jobs-observed'
+        status=',"status":"completed"'
+        if [ -f '{state}.missing-ci-job-status' ]; then status=; fi
+        printf '{{"total_count":1,"jobs":[{{"run_id":99,"run_attempt":1,"name":"project tests"%s,"conclusion":"success","head_sha":"%s"}}]}}\n' "$status" "$sha" ;;
+      repos/owner/pr/actions/runs/99)
+        row 99 2 "$sha" "$br" pull_request ;;
+      *) exit 1 ;;
+    esac ;;
   "run list")
     printf '%s\n' "$commit" > '{state}.ci-head'
+    if [ "$event" = pull_request ] && [ -f '{state}.empty-filter' ]; then echo '[]'; exit 0; fi
     if [ -f '{state}.ready-pending' ]; then
       printf '[{{"databaseId":100,"status":"in_progress","conclusion":"","headSha":"%s"}}]\n' "$commit"
       exit 0
@@ -2711,6 +2750,9 @@ case "$1 $2" in
     if [ "$event" = pull_request ]; then
       printf '[{{"databaseId":99,"status":"completed","conclusion":"{ci}","headSha":"%s"}}]\n' "$commit"
     elif [ "$event" = push ] && [ -f '{state}.pushci' ]; then
+      if [ -f '{state}.first-push-empty' ] && [ ! -f '{state}.first-push-observed' ]; then
+        : > '{state}.first-push-observed'; echo '[]'; exit 0
+      fi
       printf '[{{"databaseId":98,"status":"completed","conclusion":"{ci}","headSha":"%s"}}]\n' "$commit"
     else echo '[]'; fi ;;
   *) exit 1 ;;
@@ -2945,6 +2987,397 @@ impl TargetMoveFixture {
             "{calls}"
         );
     }
+}
+
+#[test]
+fn existing_pr_refuses_multiple_push_destinations_before_effects() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "https://github.com/owner/moving.git",
+        ],
+    );
+    f.iso.git(
+        &f.repo,
+        &[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            "https://github.com/other/moving.git",
+        ],
+    );
+    let before = f.iso.git_out(&f.bare, &["rev-parse", "main"]);
+    let result = f.land(&[
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--existing-pr",
+        "7",
+        "--ci-wait",
+        "0",
+    ]);
+    assert_ne!(result.0, 0, "{result:?}");
+    assert!(
+        result.2.contains("one exact push destination"),
+        "{result:?}"
+    );
+    assert!(!f.iso.home.path().join("land-gates").exists());
+    assert!(!f.log.exists() || fs::read_to_string(&f.log).unwrap().is_empty());
+    assert_eq!(f.iso.git_out(&f.bare, &["rev-parse", "main"]), before);
+    assert_ne!(
+        std::process::Command::new("git")
+            .args([
+                "--git-dir",
+                f.bare.to_str().unwrap(),
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/feature"
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn existing_pr_refuses_destination_changed_during_gate() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    let result = f.iso.run_with_services(
+        "land",
+        &f.repo,
+        &[
+            "--gate",
+            "git -C \"$HOME/moving\" remote set-url --add --push origin https://github.com/other/moving.git",
+            "--ignore-siblings",
+            "--no-update",
+            "--ci-wait",
+            "0",
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--existing-pr",
+            "7",
+        ],
+        &[("OMS_GH_BIN", f.gh.to_str().unwrap())],
+    );
+    assert_ne!(result.0, 0, "{result:?}");
+    assert!(
+        result.2.contains("push destination changed before push"),
+        "{result:?}"
+    );
+    assert_eq!(
+        f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/feature"]),
+        f.head
+    );
+    let calls = fs::read_to_string(&f.log).unwrap_or_default();
+    assert!(
+        !calls.contains("pr create ") && !calls.contains("pr merge "),
+        "{calls}"
+    );
+}
+
+#[test]
+fn existing_pr_replays_own_squash_without_gate_or_github() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    let args = [
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--existing-pr",
+        "7",
+        "--merge",
+    ];
+    let first = f.land(&args);
+    assert_eq!(first.0, 0, "{first:?}");
+    fs::remove_file(f.iso.home.path().join("gh.pr")).unwrap();
+    let calls = fs::read_to_string(&f.log).unwrap();
+    let gates = fs::read_to_string(f.iso.home.path().join("land-gates")).unwrap();
+    let receipt = f.receipt(&f.head).json(false).unwrap();
+    let replay = f.land(&args);
+    assert_eq!(replay.0, 0, "{replay:?}");
+    assert!(
+        replay.1.contains("already recorded: merged PR #7"),
+        "{replay:?}"
+    );
+    assert_eq!(fs::read_to_string(&f.log).unwrap(), calls);
+    assert_eq!(
+        fs::read_to_string(f.iso.home.path().join("land-gates")).unwrap(),
+        gates
+    );
+    assert_eq!(f.receipt(&f.head).json(false).unwrap(), receipt);
+    let wrong = f.land(&[
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--existing-pr",
+        "8",
+        "--merge",
+    ]);
+    assert_ne!(wrong.0, 0, "{wrong:?}");
+}
+
+#[test]
+fn existing_pr_pins_successor_and_keeps_branch() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    f.advance_target();
+    let result = f.land(&[
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--existing-pr",
+        "7",
+        "--merge",
+    ]);
+    assert_eq!(result.0, 0, "{result:?}");
+    let successor = f.checkout_head();
+    f.assert_parents(&successor, &f.head, &f.tips[0]);
+    assert_eq!(
+        f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/feature"]),
+        successor
+    );
+    let calls = fs::read_to_string(&f.log).unwrap();
+    assert!(calls.contains("pr merge 7 "), "{calls}");
+    assert!(
+        calls.contains(&format!("--match-head-commit {successor}")),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("--delete-branch") && !calls.contains("pr create "),
+        "{calls}"
+    );
+    assert_eq!(
+        f.receipt(&successor).get("merge").get("delete_branch"),
+        &V::Bool(false)
+    );
+}
+
+#[test]
+fn existing_pr_refuses_identity_changes_before_mutation_and_at_ci_reentry() {
+    for (condition, late) in [
+        ("closed", false),
+        ("replaced", false),
+        ("closed", true),
+        ("replaced", true),
+        ("retargeted", true),
+    ] {
+        let f = TargetMoveFixture::new(1, false);
+        f.iso.git(
+            &f.repo,
+            &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+        );
+        fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+        if late {
+            let script = fs::read_to_string(&f.gh).unwrap().replace(
+                "\"run list\")",
+                &format!("\"run list\")\n    : > \"$HOME/gh.pr.{condition}\""),
+            );
+            fs::write(&f.gh, script).unwrap();
+        } else {
+            fs::write(f.iso.home.path().join(format!("gh.pr.{condition}")), "").unwrap();
+            f.advance_target();
+        }
+        let result = f.land(&[
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--existing-pr",
+            "7",
+            "--merge",
+        ]);
+        assert_ne!(result.0, 0, "{condition} {late}: {result:?}");
+        assert_eq!(f.checkout_head(), f.head);
+        assert_eq!(
+            f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/feature"]),
+            f.head
+        );
+        if !late {
+            assert!(!f.iso.home.path().join("land-gates").exists());
+        }
+        let calls = fs::read_to_string(&f.log).unwrap();
+        assert!(
+            !calls.contains("pr merge ") && !calls.contains("pr create "),
+            "{calls}"
+        );
+        if condition == "retargeted" {
+            assert!(
+                result
+                    .2
+                    .contains("existing PR is not the requested open source and target"),
+                "{result:?}"
+            );
+            let mut reentry = calls.lines();
+            assert!(reentry.any(|call| call.starts_with("run list ")), "{calls}");
+            assert!(
+                reentry.any(|call| call.starts_with("pr view 7 ")),
+                "{calls}"
+            );
+            assert!(!calls.contains("pr ready "), "{calls}");
+            assert_eq!(
+                f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/main"]),
+                f.base
+            );
+            let receipt = f.receipt(&f.head);
+            assert_eq!(receipt.get("pr_number"), &7usize.into());
+            assert_eq!(receipt.get("gate").get("rc"), &0usize.into());
+            assert_eq!(receipt.get("push").get("moved"), &V::Null);
+            assert_eq!(receipt.get("merge"), &V::Null);
+            assert_eq!(receipt.get("pr_ready"), &V::Null);
+        }
+    }
+}
+
+#[test]
+fn existing_pr_has_separate_receipt_from_unflagged_request() {
+    let f = TargetMoveFixture::new(1, false);
+    let plain = f.land(&["--pr", "--head-branch", "feature"]);
+    assert_eq!(plain.0, 0, "{plain:?}");
+    let original = f.receipt(&f.head).get("request").text().unwrap().to_owned();
+    let pinned = f.land(&["--pr", "--head-branch", "feature", "--existing-pr", "7"]);
+    assert_eq!(pinned.0, 0, "{pinned:?}");
+    let root = f.iso.home.path().join(".local/state/oh-my-setting/land");
+    let directory = fs::read_dir(root).unwrap().next().unwrap().unwrap().path();
+    let rows: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .filter_map(|e| {
+            let path = e.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                Some(V::parse(&fs::read(path).unwrap()).unwrap())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .any(|row| row.get("request").text() == Some(&original))
+    );
+    assert!(rows.iter().any(|row| {
+        row.get("request")
+            .text()
+            .is_some_and(|request| request != original)
+    }));
+    let calls = fs::read_to_string(&f.log).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("pr create "))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn existing_pr_requires_explicit_canonical_number_and_pr_mode() {
+    let f = TargetMoveFixture::new(1, false);
+    for args in [
+        vec!["--existing-pr", "0", "--pr", "--head-branch", "feature"],
+        vec!["--existing-pr", "07", "--pr", "--head-branch", "feature"],
+        vec!["--existing-pr", "7", "--head-branch", "feature"],
+        vec!["--existing-pr", "7", "--pr"],
+    ] {
+        assert_ne!(f.land(&args).0, 0, "{args:?}");
+    }
+}
+
+#[test]
+fn target_moved_while_waiting_for_active_refuses_before_gate() {
+    let f = TargetMoveFixture::new(1, false);
+    gh_land_receipt(&f.iso, &f.repo, "fixture", "", "");
+    let root = f.iso.home.path().join(".local/state/oh-my-setting/land");
+    let directory = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    fs::remove_file(directory.join("fixture")).unwrap();
+    let mut settings = oms_lock::Settings::from_env().unwrap();
+    settings.home = f.iso.home.path().into();
+    settings.temp_dir = f.iso.tmp.clone();
+    settings.cwd = f.repo.clone();
+    settings.search_path = f.iso.bin.clone().into_os_string();
+    settings.lock_dir = None;
+    settings.mode = oms_lock::Mode::Mkdir;
+    let guard = oms_lock::Lock::for_file(&directory.join("active"), settings)
+        .unwrap()
+        .try_acquire()
+        .unwrap();
+    let git = f.iso.bin.join("git");
+    let script = fs::read_to_string(&git).unwrap().replace(
+        "case \"$a\" in ls-remote|push|fetch)",
+        &format!(
+            r#"case "$a" in
+    ls-remote)
+        if [ ! -f "$HOME/captured-target" ]; then
+            result=$('{real_git}' -c 'url.{bare}.insteadOf=https://github.com/owner/moving.git' "$@") || exit $?
+            : > "$HOME/captured-target"
+            while [ ! -f "$HOME/return-target" ]; do read -r -t 0.01 _ || :; done
+            printf '%s\n' "$result"
+            : > "$HOME/returned-target"
+            exit 0
+        fi ;;
+    push) : > "$HOME/push-called" ;;
+    esac
+    case "$a" in ls-remote|push|fetch)"#,
+            real_git = which("git").display(),
+            bare = f.bare.display(),
+        ),
+    );
+    fs::write(&git, script).unwrap();
+    let wait = |name: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !f.iso.home.path().join(name).exists() {
+            assert!(std::time::Instant::now() < deadline, "missing {name}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let result = std::thread::scope(|scope| {
+        let running = scope.spawn(|| f.land(&["--ci-wait", "0"]));
+        wait("captured-target");
+        f.advance_target();
+        fs::write(f.iso.home.path().join("return-target"), "").unwrap();
+        wait("returned-target");
+        guard.release().unwrap();
+        running.join().unwrap()
+    });
+    assert_eq!(result.0, 2, "{result:?}");
+    assert!(
+        result.2.contains("remote target changed before push"),
+        "{result:?}"
+    );
+    assert!(!f.iso.home.path().join("land-gates").exists());
+    assert!(!f.iso.home.path().join("push-called").exists());
+    assert!(!f.log.exists());
+    assert_eq!(f.checkout_head(), f.head);
+    assert_eq!(f.iso.git_out(&f.repo, &["status", "--porcelain"]), "");
+    assert_eq!(
+        fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+            .count(),
+        0
+    );
 }
 
 #[test]
@@ -3332,21 +3765,208 @@ fn target_moved_keeps_rebase_and_publish_only_refusals() {
 
 #[test]
 fn land_to_github_opens_a_pr_and_merges_only_with_merge() {
-    check_publish_then_merge(false);
+    check_publish_then_merge(false, false);
+    check_publish_then_merge(false, true);
+    check_same_head_recovery_keeps_the_original_gate_base();
+    check_existing_head_uses_filtered_push_without_push_record();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn released_flock_allows_the_same_published_request_to_merge() {
-    check_publish_then_merge(true);
+    check_publish_then_merge(true, false);
 }
 
-fn check_publish_then_merge(flock: bool) {
+fn check_existing_head_uses_filtered_push_without_push_record() {
+    let iso = Isolated::new();
+    let (repo, bare) = iso.with_github_remote("pr");
+    let head = iso.commit_as(
+        &repo,
+        "feat.txt",
+        "feat\n",
+        &[
+            "feat: Add Feature X, now!",
+            "Test CI for an already published head.",
+        ],
+    );
+    let base = iso.git_out(&bare, &["rev-parse", "refs/heads/main"]);
+    let branch = "refs/heads/oms/feat/add-feature-x-now";
+    iso.git(
+        &repo,
+        &["push", bare.to_str().unwrap(), &format!("HEAD:{branch}")],
+    );
+    let (gh, log) = iso.fake_gh(&bare, "success");
+    for marker in [
+        "gh.pr.empty-filter",
+        "gh.pr.pushci",
+        "gh.pr.first-push-empty",
+    ] {
+        fs::write(iso.home.path().join(marker), "").unwrap();
+    }
+    let env = [("OMS_GH_BIN", gh.to_str().unwrap())];
+    let r = iso.run_with_services(
+        "land",
+        &repo,
+        &[
+            "--gate",
+            "true",
+            "--ignore-siblings",
+            "--no-update",
+            "--ci-wait",
+            "30",
+        ],
+        &env,
+    );
+    assert_eq!(r.0, 0, "{r:?}");
+    assert!(r.1.contains("CI success; not merged"), "{r:?}");
+    let (_, status, _) = iso.run("land", &repo, &["status", "--json"]);
+    let receipt = V::parse(status.as_bytes()).unwrap();
+    assert_eq!(receipt.get("sha").text(), Some(head.as_str()));
+    assert!(!receipt.get("push").has("base"));
+    assert_eq!(receipt.get("ci").get("run_id"), &98usize.into());
+    let calls = fs::read_to_string(log).unwrap();
+    assert!(iso.home.path().join("gh.pr.first-push-observed").is_file());
+    let observed = calls
+        .lines()
+        .filter_map(|line| {
+            if line.starts_with("run list ") {
+                if line.contains("--event pull_request") {
+                    return Some("pull_request");
+                }
+                if line.contains("--event push") {
+                    return Some("push");
+                }
+            }
+            line.starts_with("run view 98 ").then_some("view")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        observed,
+        ["pull_request", "push", "pull_request", "push", "view"],
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("actions/workflows/test.yml/runs?per_page=30"),
+        "{calls}"
+    );
+    assert_eq!(iso.git_out(&bare, &["rev-parse", "refs/heads/main"]), base);
+}
+
+fn check_same_head_recovery_keeps_the_original_gate_base() {
+    let iso = Isolated::new();
+    let (repo, bare) = iso.with_github_remote("pr");
+    let gate_base = iso.git_out(&bare, &["rev-parse", "refs/heads/main"]);
+    let later_base = iso.commit_file(&repo, "later-base.txt");
+    let head = iso.commit_as(
+        &repo,
+        "feat.txt",
+        "feat\n",
+        &[
+            "feat: Add Feature X, now!",
+            "Exercise a retry of this fixed PR head.",
+        ],
+    );
+    assert_ne!(gate_base, later_base);
+    assert_eq!(iso.git_out(&repo, &["rev-parse", "HEAD^"]), later_base);
+    let (gh, log) = iso.fake_gh(&bare, "success");
+    let env = [("OMS_GH_BIN", gh.to_str().unwrap())];
+    let gate = r#"bash -c '! test -e "$HOME/gate-ran" && git rev-parse refs/remotes/origin/main > "$HOME/gate-ran"'"#;
+    let args = [
+        "--gate",
+        gate,
+        "--ignore-siblings",
+        "--no-update",
+        "--ci-wait",
+        "1",
+    ];
+    let receipt = || {
+        let (code, out, err) = iso.run("land", &repo, &["status", "--json"]);
+        assert_eq!(code, 0, "{err}");
+        V::parse(out.as_bytes()).unwrap()
+    };
+    let first = iso.run_with_services("land", &repo, &args, &env);
+    assert_eq!(first.0, 0, "{first:?}");
+    let original = receipt();
+    assert_eq!(original.get("sha").text(), Some(head.as_str()));
+    assert_eq!(
+        original.get("gate").get("base").text(),
+        Some(gate_base.as_str())
+    );
+    assert_eq!(
+        original.get("push").get("base").text(),
+        Some(gate_base.as_str())
+    );
+
+    // The already tested feature head contains the new target. Rewinding the
+    // published branch to that target forces an ordinary re-push of the same head.
+    let branch = "refs/heads/oms/feat/add-feature-x-now";
+    let target_ref = format!("{later_base}:refs/heads/main");
+    iso.git(&repo, &["push", bare.to_str().unwrap(), &target_ref]);
+    iso.git(&bare, &["update-ref", branch, &later_base]);
+    fs::write(iso.home.path().join("gh.pr.empty-filter"), "").unwrap();
+
+    // The fake API now supplies an exact success against the new target, and
+    // the push receipt is replaced with that base. Neither retry can use it.
+    for _ in 0..2 {
+        let before = fs::read_to_string(&log).unwrap().len();
+        let retry = iso.run_with_services("land", &repo, &args, &env);
+        let calls = fs::read_to_string(&log).unwrap();
+        let retry_calls = &calls[before..];
+        assert!(
+            retry_calls.contains("--event pull_request"),
+            "{retry_calls}"
+        );
+        assert!(retry_calls.contains("--event push"), "{retry_calls}");
+        assert_ne!(retry.0, 0, "{retry:?}");
+        assert!(
+            format!("{}{}", retry.1, retry.2)
+                .contains("CI pending; pull request left open and unmerged"),
+            "{retry:?}"
+        );
+        let current = receipt();
+        assert_eq!(current.get("request"), original.get("request"));
+        assert_eq!(current.get("gate"), original.get("gate"));
+        assert_eq!(
+            current.get("push").get("base").text(),
+            Some(later_base.as_str())
+        );
+        assert_eq!(current.get("ci").get("conclusion").text(), Some("pending"));
+        assert_eq!(iso.git_out(&bare, &["rev-parse", branch]), head);
+        assert_eq!(
+            iso.git_out(&bare, &["rev-parse", "refs/heads/main"]),
+            later_base
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(iso.home.path().join("gate-ran"))
+            .unwrap()
+            .trim(),
+        gate_base
+    );
+    let calls = fs::read_to_string(log).expect("same-head replay gh log");
+    assert_eq!(calls.matches("pr create").count(), 1, "{calls}");
+    assert!(!calls.contains("pr merge"), "{calls}");
+    assert!(
+        !calls.contains("actions/workflows/test.yml/runs?per_page=30"),
+        "{calls}"
+    );
+}
+
+fn check_publish_then_merge(flock: bool, recover_ci: bool) {
     let iso = Isolated::new();
     if flock {
         std::os::unix::fs::symlink(which("flock"), iso.bin.join("flock")).unwrap();
     }
     let (repo, bare) = iso.with_github_remote("pr");
+    let stale_base = iso.git_out(&bare, &["rev-parse", "refs/heads/main"]);
+    if recover_ci {
+        let new_base = iso.commit_file(&repo, "new-base.txt");
+        iso.git(
+            &repo,
+            &["push", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        assert_ne!(new_base, stale_base);
+    }
     let head = iso.commit_as(
         &repo,
         "feat.txt",
@@ -3359,6 +3979,58 @@ fn check_publish_then_merge(flock: bool) {
     // the gate passes once only, so a resumed land must reuse its result
     let gate = r#"bash -c '! test -e "$HOME/gate-ran" && : > "$HOME/gate-ran"'"#;
     let args = ["--gate", gate, "--ignore-siblings", "--no-update"];
+    if recover_ci {
+        fs::write(iso.home.path().join("gh.pr.empty-filter"), "").unwrap();
+        // Both REST responses agree on an older real base; the already
+        // admitted target is newer. No successful attempt may be inspected.
+        let stale = iso.home.path().join("gh.pr.stale-ci-base");
+        fs::write(&stale, format!("{stale_base}\n")).unwrap();
+        let r = iso.run_with_services("land", &repo, &args, &env);
+        assert_ne!(r.0, 0, "{r:?}");
+        assert!(
+            format!("{}{}", r.1, r.2)
+                .contains("recovered CI base differs from the admitted target"),
+            "{r:?}"
+        );
+        let calls = fs::read_to_string(&log).expect("gh log for stale base");
+        assert!(calls.contains("actions/workflows/test.yml/runs?per_page=30"));
+        assert!(calls.contains("pulls/7"));
+        assert!(!calls.contains("/attempts/"), "{calls}");
+        assert!(!calls.contains("pr merge"), "{calls}");
+        assert_eq!(
+            iso.git_out(&bare, &["rev-parse", "refs/heads/main"]),
+            main_before
+        );
+        fs::remove_file(stale).unwrap();
+        for (flag, refusal) in [
+            (
+                "missing-ci-job-status",
+                "unbound or incomplete recovered CI jobs",
+            ),
+            (
+                "newer-ci-run",
+                "recovered workflow winner changed during observation",
+            ),
+        ] {
+            let marker = iso.home.path().join(format!("gh.pr.{flag}"));
+            let jobs_observed = iso.home.path().join("gh.pr.ci-jobs-observed");
+            if jobs_observed.exists() {
+                fs::remove_file(&jobs_observed).unwrap();
+            }
+            fs::write(&marker, "").unwrap();
+            let r = iso.run_with_services("land", &repo, &args, &env);
+            assert_ne!(r.0, 0, "{r:?}");
+            assert!(format!("{}{}", r.1, r.2).contains(refusal), "{r:?}");
+            assert!(jobs_observed.exists(), "{r:?}");
+            let calls = fs::read_to_string(&log).expect("gh log for refused recovery");
+            assert!(!calls.contains("pr merge"), "{calls}");
+            assert_eq!(
+                iso.git_out(&bare, &["rev-parse", "refs/heads/main"]),
+                main_before
+            );
+            fs::remove_file(marker).unwrap();
+        }
+    }
     // the default on a GitHub destination opens a PR and never merges
     let r = iso.run_with_services("land", &repo, &args, &env);
     assert_eq!(r.0, 0, "{r:?}");
@@ -3377,6 +4049,17 @@ fn check_publish_then_merge(flock: bool) {
         calls.contains("pr create") && !calls.contains("pr merge"),
         "{calls}"
     );
+    assert_eq!(
+        calls.contains("actions/workflows/test.yml/runs?per_page=30"),
+        recover_ci,
+        "{calls}"
+    );
+    assert_eq!(
+        calls.contains("actions/runs/99/attempts/1/jobs?per_page=100"),
+        recover_ci,
+        "{calls}"
+    );
+    assert_eq!(calls.contains("run view 99 "), !recover_ci, "{calls}");
     let body = fs::read_to_string(iso.home.path().join("gh.pr.body")).expect("PR body");
     let short = iso.git_out(&repo, &["rev-parse", "--short", "HEAD"]);
     assert_eq!(
@@ -3391,6 +4074,18 @@ fn check_publish_then_merge(flock: bool) {
         "\"reason\": \"awaiting-merge\"",
     ] {
         assert!(status.contains(needle), "{needle}: {status}");
+    }
+    if recover_ci {
+        let receipt = V::parse(status.as_bytes()).unwrap();
+        assert_eq!(
+            receipt.get("gate").get("base").text(),
+            Some(main_before.as_str())
+        );
+        assert_eq!(
+            receipt.get("push").get("base").text(),
+            Some(main_before.as_str())
+        );
+        fs::write(iso.home.path().join("gh.pr.draft"), "true\n").unwrap();
     }
     // --merge (any method) resumes the same receipt and merges after exact-SHA CI.
     // A shared checkout with a tracked edit is not synced; the land still passes
@@ -3417,6 +4112,18 @@ fn check_publish_then_merge(flock: bool) {
     let r = iso.run_with_services("land", &repo, &[&args[..], &merge].concat(), &env);
     assert_eq!(r.0, 0, "{r:?}");
     assert!(r.1.contains("merged PR #7 (merge)"), "{r:?}");
+    if recover_ci {
+        let calls = fs::read_to_string(&log).expect("gh log after merge");
+        let ready = calls.find("pr ready ").unwrap();
+        let after_ready = &calls[ready..];
+        let ready_observation = after_ready
+            .find("actions/runs/99/attempts/1/jobs?per_page=100")
+            .unwrap();
+        assert!(
+            ready_observation < after_ready.find("pr merge ").unwrap(),
+            "{calls}"
+        );
+    }
     if !flock {
         assert!(
             r.2.contains("land: sync refused: tracked worktree"),

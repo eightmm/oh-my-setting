@@ -469,6 +469,9 @@ fn recorded_merge(
             && row.get("remote").text() == Some(remote)
             && row.get("target").text() == Some(target)
             && row.get("head_branch").text() == Some(head_branch)
+            && (!o.has("existing-pr")
+                || (row.get("pr_number").integer(true)
+                    && row.get("pr_number").py() == o.get("existing-pr")))
             && row.get("merge").get("state").text() == Some("MERGED")
             && (o.has("no-update") || row.get("update").get("reason").text() != Some("disabled")))
         .then_some(row)
@@ -768,7 +771,8 @@ fn update_target(
     if receipt_has_completed_or_requested_merge(row) {
         return Err(moved.refuse("existing receipt records a completed or requested merge"));
     }
-    if row.get("pr_number").integer(true) {
+    validate_existing_pr(r)?;
+    if !r.o.has("existing-pr") && row.get("pr_number").integer(true) {
         // A recorded PR merged or closed outside OMS belongs to land reconcile;
         // updating would re-land its commits over the external merge.
         let number = row.get("pr_number").py();
@@ -1042,6 +1046,14 @@ fn gate_phase(r: &Run<'_>, row: &mut V, updated_base: Option<&str>) -> Result<Op
     let words = oms_command_plan::floor::split(gate, false)?;
     let full = words == ["bash", "scripts/check.sh", "--parallel"];
     gate_row.set("scope", if full { "full" } else { "unknown" });
+    if result.code == 0
+        && row.get("mode").text() == Some("pr")
+        && let Some(base) = updated_base
+    {
+        // This records the target actually used by this gate. A subsequent
+        // same-head invocation may reuse it even if the push row is replaced.
+        gate_row.set("base", base);
+    }
     if let Some(tree) = merged_tree {
         gate_row.set("tree", tree);
     }
@@ -1066,6 +1078,33 @@ fn gh_exec(r: &Run<'_>, cwd: &Path, args: &[&str]) -> Result<crate::git::Executi
     )
 }
 fn open_pr(r: &Run<'_>, repo_arg: &str) -> Result<Option<V>> {
+    if r.o.has("existing-pr") {
+        let number = r.o.get("existing-pr");
+        let pr = ci::gh(
+            r.c,
+            &[
+                "pr",
+                "view",
+                number,
+                "--repo",
+                repo_arg,
+                "--json",
+                "number,url,state,headRefOid,headRefName,baseRefName,isCrossRepository,isDraft",
+            ],
+            Duration::from_secs(30),
+        )?;
+        require(
+            pr.get("number").integer(true)
+                && pr.get("number").py() == number
+                && pr.get("state").text() == Some("OPEN")
+                && pr.get("isCrossRepository") == &V::Bool(false)
+                && pr.get("headRefName").text() == Some(r.head_branch)
+                && pr.get("baseRefName").text() == Some(r.target)
+                && pr.get("url").text().is_some_and(|url| !url.is_empty()),
+            "existing PR is not the requested open source and target",
+        )?;
+        return Ok(Some(pr));
+    }
     let rows = ci::gh(
         r.c,
         &[
@@ -1107,12 +1146,29 @@ fn open_pr(r: &Run<'_>, repo_arg: &str) -> Result<Option<V>> {
     }
     Ok(pr.cloned())
 }
+fn validate_existing_pr(r: &Run<'_>) -> Result<Option<String>> {
+    if !r.o.has("existing-pr") {
+        return Ok(None);
+    }
+    let tip = crate::review::remote_tip(r.git, r.destination, r.head_branch)?
+        .ok_or_else(|| Error::new(2, "existing PR remote head is absent"))?;
+    let pr = open_pr(r, &ci::query_repo(r.destination)?)?;
+    require(
+        pr.as_ref()
+            .is_some_and(|p| p.get("headRefOid").text() == Some(tip.as_str()))
+            && r.git
+                .succeeds(&["merge-base", "--is-ancestor", &tip, &r.snapshot.head])?,
+        "existing PR does not match the remote head or its local successor",
+    )?;
+    Ok(Some(tip))
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BranchDelete {
     Allow,
     SkipDependentPr,
     SkipUnverified,
     SkipExpectedHead,
+    SkipExistingPr,
 }
 impl BranchDelete {
     fn allowed(self) -> bool {
@@ -1124,6 +1180,7 @@ impl BranchDelete {
             Self::SkipDependentPr => Some("open-dependent-pr"),
             Self::SkipUnverified => Some("dependent-pr-check-unverified"),
             Self::SkipExpectedHead => Some("expected-head"),
+            Self::SkipExistingPr => Some("existing-pr"),
         }
     }
     fn notice(self) -> Option<&'static str> {
@@ -1134,6 +1191,7 @@ impl BranchDelete {
             Self::SkipExpectedHead => {
                 Some("branch kept: expected-head preserves the reviewed branch")
             }
+            Self::SkipExistingPr => Some("branch kept: existing-pr preserves the head branch"),
         }
     }
 }
@@ -1217,6 +1275,7 @@ enum PrCi {
 fn observe_pr_ci(
     r: &Run<'_>,
     row: &mut V,
+    base: &str,
     wait: Duration,
     observation: Option<&pr_observation::Checkpoint>,
 ) -> Result<PrCi> {
@@ -1225,29 +1284,56 @@ fn observe_pr_ci(
     let mut scope = "unknown";
     let conclusion = loop {
         crate::check(c.interrupted)?;
-        let mut found = None;
-        for event in ["pull_request", "push"] {
-            match ci::latest(c, r.destination, &snapshot.head, head_branch, event) {
-                Ok(Some(run)) => {
-                    found = Some(run);
-                    break;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    crate::check(c.interrupted)?;
-                    row.set("ci", obj([("conclusion", "unknown".into())]));
-                    return Ok(PrCi::Failed(format!(
-                        "CI unknown: {e}; pull request left open"
-                    )));
+        let lookup = (|| {
+            for event in ["pull_request", "push"] {
+                if let Some(run) = ci::latest(c, r.destination, &snapshot.head, head_branch, event)?
+                {
+                    return Ok(Some((run, false)));
                 }
             }
-        }
+            // Recovery is optional. Without its proof, two empty primary
+            // reads remain pending and the normal polling window stays open.
+            let gate = row.get("gate");
+            let push = row.get("push");
+            if gate.get("rc") != &0usize.into()
+                || gate.get("base").text() != Some(base)
+                || push.get("rc") != &0usize.into()
+                || push.get("base").text() != Some(base)
+                || push.get("head_branch").text() != Some(head_branch)
+            {
+                return Ok(None);
+            }
+            ci::recover_pr(
+                c,
+                r.destination,
+                &snapshot.head,
+                head_branch,
+                r.target,
+                base,
+                row.get("pr_number"),
+            )
+            .map(|run| run.map(|run| (run, true)))
+        })();
+        let found = match lookup {
+            Ok(found) => found,
+            Err(e) => {
+                crate::check(c.interrupted)?;
+                row.set("ci", obj([("conclusion", "unknown".into())]));
+                return Ok(PrCi::Failed(format!(
+                    "CI unknown: {e}; pull request left open"
+                )));
+            }
+        };
         let mut now = Instant::now();
-        let state = if let Some(run) = found {
+        let state = if let Some((run, recovered)) = found {
             let id = run.get("databaseId");
             let mut state = ci::conclusion(&run, &snapshot.head)?;
             if state == "success" {
-                let detail = ci::run_details(c, r.destination, id, &snapshot.head);
+                let detail = if recovered {
+                    Ok(run.clone())
+                } else {
+                    ci::run_details(c, r.destination, id, &snapshot.head)
+                };
                 crate::check(c.interrupted)?;
                 now = Instant::now();
                 let confirmed = detail.and_then(|detail| {
@@ -1352,6 +1438,13 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             .services
             .publication_guard(&c.state(r.repo)?, c.interrupted)?;
         require(git.snapshot()? == *snapshot, "tree moved before push")?;
+        if o.has("existing-pr") {
+            require(
+                git.text(&["remote", "get-url", "--push", "--all", r.remote])? == r.destination,
+                "push destination changed before push",
+            )?;
+        }
+        let proven_head = validate_existing_pr(r)?;
         if let Some(moved) = TargetMoved::observe(
             crate::review::remote_tip(git, r.destination, target)?,
             base,
@@ -1366,6 +1459,12 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             validate_recorded_pr(r, row, current.as_ref())?;
         }
         let existing = crate::review::remote_tip(git, r.destination, head_branch)?;
+        if o.has("existing-pr") {
+            require(
+                existing == proven_head,
+                "existing PR remote head changed before push",
+            )?;
+        }
         if o.has("expected-head") {
             require(
                 existing.as_deref() == Some(&snapshot.head),
@@ -1400,7 +1499,12 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
                 .map(|tip| format!("--force-with-lease=refs/heads/{head_branch}:{tip}"));
             let mut args = vec![OsStr::new("push"), OsStr::new("--no-verify")];
             args.extend(lease.as_deref().map(OsStr::new));
-            args.extend([OsStr::new(r.remote), OsStr::new(&refspec)]);
+            let push_destination = if o.has("existing-pr") {
+                r.destination
+            } else {
+                r.remote
+            };
+            args.extend([OsStr::new(push_destination), OsStr::new(&refspec)]);
             let result = git.output(&args, None, &[])?;
             row.set(
                 "push",
@@ -1527,6 +1631,13 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         .map(Pass::Done);
     };
     validate_recorded_pr(r, row, Some(&pr))?;
+    if o.has("existing-pr") {
+        require(
+            crate::review::remote_tip(git, r.destination, head_branch)?.as_deref()
+                == Some(snapshot.head.as_str()),
+            "existing PR remote head changed after push",
+        )?;
+    }
     let number = pr.get("number").py();
     row.set("pr_number", pr.get("number").clone());
     row.set("pr_url", pr.get("url").clone());
@@ -1544,7 +1655,13 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         );
     } else {
         let checkpoint = pr_observation::Checkpoint::begin(r, row, &mut active)?;
-        let observed = observe_pr_ci(r, row, Duration::from_secs(r.ci_wait), Some(&checkpoint))?;
+        let observed = observe_pr_ci(
+            r,
+            row,
+            base,
+            Duration::from_secs(r.ci_wait),
+            Some(&checkpoint),
+        )?;
         crate::check(c.interrupted)?;
         if matches!(observed, PrCi::Passed(_)) && o.has("merge") && !o.has("ignore-siblings") {
             let state = c.state(r.repo)?;
@@ -1614,7 +1731,9 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         .map(Pass::Done);
     }
     let mut checkpoint = prior.ok_or_else(|| Error::new(2, "merge requires a CI checkpoint"))?;
-    let delete_branch = if o.has("expected-head") {
+    let delete_branch = if o.has("existing-pr") {
+        BranchDelete::SkipExistingPr
+    } else if o.has("expected-head") {
         BranchDelete::SkipExpectedHead
     } else {
         dependent_pr_delete_guard(r, &repo_arg)?
@@ -1660,7 +1779,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             }
         }
         // The observed verdict predates writer reentry; a rerun may have replaced it.
-        let mut fresh = observe_pr_ci(r, row, Duration::ZERO, None)?;
+        let mut fresh = observe_pr_ci(r, row, base, Duration::ZERO, None)?;
         let moved = pr_observation::validate_destination(r, &pr, base)?;
         let writer = active
             .as_ref()
@@ -1764,7 +1883,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             row.set("pr_ready", confirmed);
             // Readiness can trigger new checks. A formerly green head is not
             // enough if those checks or the destination changed after the request.
-            fresh = observe_pr_ci(r, row, Duration::ZERO, None)?;
+            fresh = observe_pr_ci(r, row, base, Duration::ZERO, None)?;
             if let Some(moved) = pr_observation::validate_destination(r, &pr, base)? {
                 return update_target(r, row, moved, Some(&checkpoint), false);
             }
@@ -2284,6 +2403,10 @@ fn execute_pass(
     } else {
         Mode::Pr
     };
+    require(
+        !o.has("existing-pr") || github,
+        "--existing-pr requires a GitHub destination",
+    )?;
     let requests_update = requests_target_update(o, mode, ci_wait);
     if requests_update && github && unfinished {
         return Err(Error::new(2, UNFINISHED_MERGE));
@@ -2331,7 +2454,7 @@ fn execute_pass(
             "target update checkout or destination changed before the new gate",
         )?;
     }
-    if observes_pr_ci || o.has("expected-head") {
+    if observes_pr_ci || o.has("expected-head") || o.has("existing-pr") {
         require(
             git.text(&["remote", "get-url", "--push", "--all", remote])? == destination,
             "PR observation requires one exact push destination",
@@ -2401,6 +2524,9 @@ fn execute_pass(
     if mode != Mode::Direct {
         request_parts.extend([mode.name(), head_branch.as_str(), from_sha.as_str()]);
     }
+    if o.has("existing-pr") {
+        request_parts.extend(["existing-pr", o.get("existing-pr")]);
+    }
     let stamp = request_stamp(&snapshot.head, &request_parts)?;
     if previous_update.is_none()
         && mode == Mode::Pr
@@ -2468,6 +2594,18 @@ fn execute_pass(
     }
     let receipt = directory.join(format!("{stamp}.json"));
     let _active = storage::lock(&directory.join("active"), c.interrupted)?;
+    if mode == Mode::Pr
+        && let Some(moved) = TargetMoved::observe(
+            crate::review::remote_tip(git, &destination, target)?,
+            &base,
+            "remote target changed before push",
+        )
+    {
+        if !auto_update {
+            return Err(moved.refuse(""));
+        }
+        moved_before_gate = Some(moved);
+    }
     if let Some(previous) = previous_update {
         require(
             git.snapshot()? == snapshot
@@ -2594,6 +2732,7 @@ fn execute_pass(
         let pr = open_pr(&ctx, &ci::query_repo(&destination)?)?;
         validate_recorded_pr(&ctx, &row, pr.as_ref())?;
     }
+    validate_existing_pr(&ctx)?;
     validate_expected_head(&ctx)?;
     if o.has("expected-head") {
         row.set("expected_head", o.get("expected-head"));
