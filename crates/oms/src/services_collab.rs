@@ -47,7 +47,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-const MAX_ARGV: usize = 256;
+const MAX_ARGV: usize = oms_safe_fs::VERIFIED_SELF_MAX_ARGV;
 const MAX_WALL: Duration = Duration::from_secs(86400);
 const MAX_OUTPUT: usize = 256 * 1024 * 1024;
 const MCP_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;

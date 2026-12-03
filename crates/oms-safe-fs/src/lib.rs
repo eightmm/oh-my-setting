@@ -924,6 +924,10 @@ fn confirm_eof(file: &mut std::fs::File) -> Result<(), ReadDetail> {
 /// Parse a launcher digest and its optional forwarded executable identity.
 pub fn parse_verified_self(value: &std::ffi::OsStr) -> Option<(&str, Option<(u64, u64)>)> {
     let value = value.to_str()?;
+    #[cfg(not(target_os = "linux"))]
+    if value.contains(':') {
+        return None;
+    }
     let mut parts = value.split(':');
     let digest = parts.next()?;
     if digest.len() != 64
@@ -960,6 +964,9 @@ pub fn record_verified_self(digest: String, dev: u64, ino: u64) {
     let _ = VERIFIED_SELF.set((digest, dev, ino));
 }
 
+/// Maximum argument count supported when forwarding a verified identity.
+pub const VERIFIED_SELF_MAX_ARGV: usize = 256;
+
 /// Forward a verified identity only to the same executable at a dispatch boundary.
 pub fn splice_verified_self(argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     #[cfg(target_os = "linux")]
@@ -982,6 +989,8 @@ fn splice_verified_self_with(
         return argv;
     };
     if argv.len() < 5
+        || argv.len() > VERIFIED_SELF_MAX_ARGV - 2
+        || !std::path::Path::new(&argv[0]).is_absolute()
         || argv[1] != "--oms-dispatch"
         || !std::fs::metadata(&argv[0]).is_ok_and(|m| m.dev() == *dev && m.ino() == *ino)
     {
@@ -1150,7 +1159,10 @@ mod tests {
             "--",
             "panel",
         ]);
+        #[cfg(target_os = "linux")]
         assert!(parse_dispatch_prefix(&args).is_ok());
+        #[cfg(not(target_os = "linux"))]
+        assert!(parse_dispatch_prefix(&args).is_err());
         for invalid in [
             "abc",
             &"A".repeat(64),
@@ -1194,6 +1206,26 @@ mod tests {
             splice_verified_self_with(argv.clone(), Some(&different)),
             argv
         );
+        let mut relative = argv.clone();
+        let mut relative_exe = std::path::PathBuf::new();
+        for _ in std::env::current_dir().unwrap().components().skip(1) {
+            relative_exe.push("..");
+        }
+        relative_exe.push(std::path::Path::new(&argv[0]).strip_prefix("/").unwrap());
+        assert_eq!(std::fs::metadata(&relative_exe).unwrap().ino(), meta.ino());
+        relative[0] = relative_exe.into_os_string();
+        assert_eq!(
+            splice_verified_self_with(relative.clone(), Some(&identity)),
+            relative
+        );
+        for len in [VERIFIED_SELF_MAX_ARGV - 1, VERIFIED_SELF_MAX_ARGV] {
+            let mut bounded = argv.clone();
+            bounded.resize(len, "arg".into());
+            assert_eq!(
+                splice_verified_self_with(bounded.clone(), Some(&identity)),
+                bounded
+            );
+        }
         let result = splice_verified_self_with(argv, Some(&identity));
         assert_eq!(result[4], "--verified-oms");
         assert_eq!(
