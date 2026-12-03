@@ -58,6 +58,11 @@ number from 0 to 1, and the absolute RFC3339 `reset_time` falls within the next
 seven days. The quota segment reserves `0%` and `100%` for exact endpoints,
 shows `<1%` or `>99%` near them, and rounds the remaining values to whole percentages.
 
+The Codex relay card considers sessions in date-partitioned rollout
+directories created within about 32 days plus `OMS_RELAY_MAX_AGE_SEC` (UTC,
+with no upper bound on future-dated directories). A Codex session resumed
+later than that shows no card.
+
 `assignment` reuses the task crate's complete assignment validation and
 collaboration checks. `surfaces` provides native Claude hook ownership,
 convergence, removal, fail-closed policy and drift-audit helpers. Other modules
