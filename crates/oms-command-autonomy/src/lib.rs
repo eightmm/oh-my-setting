@@ -77,6 +77,9 @@ pub fn run_with_services(
         if args.flag("help") {
             return Ok(Output::text(cli::usage(tool)));
         }
+        if tool == "plan-run" && args.flag("resume-repair") {
+            runner::validate_resume_repair(&args)?;
+        }
         if tool == "plan-run" && args.has("expected-task-sha256") {
             require(
                 args.has("id")

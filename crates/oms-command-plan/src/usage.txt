@@ -115,11 +115,16 @@ Commands:
                                      reject changed bytes. Legacy reviews keep
                                      their existing path-only contract.
   repair --id ID [--lease-id TOKEN] [--artifact PATH]
+         [--expected-repair-feedback-sha256 SHA]
                                      Re-enter a reviewed task under the same
                                      lease for one explicitly bounded repair.
                                      Prior artifact/patch evidence is retained
                                      until a new review replaces it. --artifact
                                      stores the failed gate output for recovery.
+                                     The parent-only SHA seals that exact
+                                     repo-relative decision artifact (with
+                                     --expected-task-sha256 and --lease-id) as
+                                     data; legacy repair stays path-only.
   land   --id ID --lease-id TOKEN    Fence the exact admitted review receipt.
   finish --id ID --expected-landing-receipt-sha256 SHA [--refreeze-acceptance]
                                      Complete a landing-fenced task. With
