@@ -2687,7 +2687,15 @@ case "$1 $2" in
       git --git-dir='{bare}' update-ref refs/heads/main "$(squash "$match^{{tree}}")"
     fi ;;
   "pr view")
-    if [[ "$*" == *'--json state' ]]; then echo '{{"state":"OPEN"}}'
+    if [[ "$*" == *'--json number,url,state,headRefOid,headRefName,baseRefName,isCrossRepository,isDraft' ]]; then
+      number=7; status=OPEN; base=main; draft=false
+      [ -f '{state}.closed' ] && status=CLOSED
+      [ -f '{state}.replaced' ] && number=8
+      [ -f '{state}.retargeted' ] && base=other
+      if [ -f '{state}.draft' ]; then IFS= read -r draft < '{state}.draft'; fi
+      tip=$(git --git-dir='{bare}' rev-parse refs/heads/feature) || exit 1
+      printf '{{"number":%s,"url":"https://example.invalid/pull/7","state":"%s","headRefOid":"%s","baseRefName":"%s","headRefName":"feature","isCrossRepository":false,"isDraft":%s}}\n' "$number" "$status" "$tip" "$base" "$draft"
+    elif [[ "$*" == *'--json state' ]]; then echo '{{"state":"OPEN"}}'
     elif [ -f '{state}.view' ]; then
       IFS= read -rd '' text < '{state}.view'; printf '%s' "$text"
     else printf '{{"state":"MERGED","mergeCommit":{{"oid":"%s"}}}}\n' "$(git --git-dir='{bare}' rev-parse refs/heads/main)"; fi ;;
@@ -2944,6 +2952,321 @@ impl TargetMoveFixture {
             1,
             "{calls}"
         );
+    }
+}
+
+#[test]
+fn existing_pr_refuses_multiple_push_destinations_before_effects() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "https://github.com/owner/moving.git",
+        ],
+    );
+    f.iso.git(
+        &f.repo,
+        &[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            "https://github.com/other/moving.git",
+        ],
+    );
+    let before = f.iso.git_out(&f.bare, &["rev-parse", "main"]);
+    let result = f.land(&[
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--existing-pr",
+        "7",
+        "--ci-wait",
+        "0",
+    ]);
+    assert_ne!(result.0, 0, "{result:?}");
+    assert!(
+        result.2.contains("one exact push destination"),
+        "{result:?}"
+    );
+    assert!(!f.iso.home.path().join("land-gates").exists());
+    assert!(!f.log.exists() || fs::read_to_string(&f.log).unwrap().is_empty());
+    assert_eq!(f.iso.git_out(&f.bare, &["rev-parse", "main"]), before);
+    assert_ne!(
+        std::process::Command::new("git")
+            .args([
+                "--git-dir",
+                f.bare.to_str().unwrap(),
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/feature"
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn existing_pr_refuses_destination_changed_during_gate() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    let result = f.iso.run_with_services(
+        "land",
+        &f.repo,
+        &[
+            "--gate",
+            "git -C \"$HOME/moving\" remote set-url --add --push origin https://github.com/other/moving.git",
+            "--ignore-siblings",
+            "--no-update",
+            "--ci-wait",
+            "0",
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--existing-pr",
+            "7",
+        ],
+        &[("OMS_GH_BIN", f.gh.to_str().unwrap())],
+    );
+    assert_ne!(result.0, 0, "{result:?}");
+    assert!(
+        result.2.contains("push destination changed before push"),
+        "{result:?}"
+    );
+    assert_eq!(
+        f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/feature"]),
+        f.head
+    );
+    let calls = fs::read_to_string(&f.log).unwrap_or_default();
+    assert!(
+        !calls.contains("pr create ") && !calls.contains("pr merge "),
+        "{calls}"
+    );
+}
+
+#[test]
+fn existing_pr_replays_own_squash_without_gate_or_github() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    let args = [
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--existing-pr",
+        "7",
+        "--merge",
+    ];
+    let first = f.land(&args);
+    assert_eq!(first.0, 0, "{first:?}");
+    fs::remove_file(f.iso.home.path().join("gh.pr")).unwrap();
+    let calls = fs::read_to_string(&f.log).unwrap();
+    let gates = fs::read_to_string(f.iso.home.path().join("land-gates")).unwrap();
+    let receipt = f.receipt(&f.head).json(false).unwrap();
+    let replay = f.land(&args);
+    assert_eq!(replay.0, 0, "{replay:?}");
+    assert!(
+        replay.1.contains("already recorded: merged PR #7"),
+        "{replay:?}"
+    );
+    assert_eq!(fs::read_to_string(&f.log).unwrap(), calls);
+    assert_eq!(
+        fs::read_to_string(f.iso.home.path().join("land-gates")).unwrap(),
+        gates
+    );
+    assert_eq!(f.receipt(&f.head).json(false).unwrap(), receipt);
+    let wrong = f.land(&[
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--existing-pr",
+        "8",
+        "--merge",
+    ]);
+    assert_ne!(wrong.0, 0, "{wrong:?}");
+}
+
+#[test]
+fn existing_pr_pins_successor_and_keeps_branch() {
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    f.advance_target();
+    let result = f.land(&[
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--existing-pr",
+        "7",
+        "--merge",
+    ]);
+    assert_eq!(result.0, 0, "{result:?}");
+    let successor = f.checkout_head();
+    f.assert_parents(&successor, &f.head, &f.tips[0]);
+    assert_eq!(
+        f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/feature"]),
+        successor
+    );
+    let calls = fs::read_to_string(&f.log).unwrap();
+    assert!(calls.contains("pr merge 7 "), "{calls}");
+    assert!(
+        calls.contains(&format!("--match-head-commit {successor}")),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("--delete-branch") && !calls.contains("pr create "),
+        "{calls}"
+    );
+    assert_eq!(
+        f.receipt(&successor).get("merge").get("delete_branch"),
+        &V::Bool(false)
+    );
+}
+
+#[test]
+fn existing_pr_refuses_identity_changes_before_mutation_and_at_ci_reentry() {
+    for (condition, late) in [
+        ("closed", false),
+        ("replaced", false),
+        ("closed", true),
+        ("replaced", true),
+        ("retargeted", true),
+    ] {
+        let f = TargetMoveFixture::new(1, false);
+        f.iso.git(
+            &f.repo,
+            &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+        );
+        fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+        if late {
+            let script = fs::read_to_string(&f.gh).unwrap().replace(
+                "\"run list\")",
+                &format!("\"run list\")\n    : > \"$HOME/gh.pr.{condition}\""),
+            );
+            fs::write(&f.gh, script).unwrap();
+        } else {
+            fs::write(f.iso.home.path().join(format!("gh.pr.{condition}")), "").unwrap();
+            f.advance_target();
+        }
+        let result = f.land(&[
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--existing-pr",
+            "7",
+            "--merge",
+        ]);
+        assert_ne!(result.0, 0, "{condition} {late}: {result:?}");
+        assert_eq!(f.checkout_head(), f.head);
+        assert_eq!(
+            f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/feature"]),
+            f.head
+        );
+        if !late {
+            assert!(!f.iso.home.path().join("land-gates").exists());
+        }
+        let calls = fs::read_to_string(&f.log).unwrap();
+        assert!(
+            !calls.contains("pr merge ") && !calls.contains("pr create "),
+            "{calls}"
+        );
+        if condition == "retargeted" {
+            assert!(
+                result
+                    .2
+                    .contains("existing PR is not the requested open source and target"),
+                "{result:?}"
+            );
+            let mut reentry = calls.lines();
+            assert!(reentry.any(|call| call.starts_with("run list ")), "{calls}");
+            assert!(
+                reentry.any(|call| call.starts_with("pr view 7 ")),
+                "{calls}"
+            );
+            assert!(!calls.contains("pr ready "), "{calls}");
+            assert_eq!(
+                f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/main"]),
+                f.base
+            );
+            let receipt = f.receipt(&f.head);
+            assert_eq!(receipt.get("pr_number"), &7usize.into());
+            assert_eq!(receipt.get("gate").get("rc"), &0usize.into());
+            assert_eq!(receipt.get("push").get("moved"), &V::Null);
+            assert_eq!(receipt.get("merge"), &V::Null);
+            assert_eq!(receipt.get("pr_ready"), &V::Null);
+        }
+    }
+}
+
+#[test]
+fn existing_pr_has_separate_receipt_from_unflagged_request() {
+    let f = TargetMoveFixture::new(1, false);
+    let plain = f.land(&["--pr", "--head-branch", "feature"]);
+    assert_eq!(plain.0, 0, "{plain:?}");
+    let original = f.receipt(&f.head).get("request").text().unwrap().to_owned();
+    let pinned = f.land(&["--pr", "--head-branch", "feature", "--existing-pr", "7"]);
+    assert_eq!(pinned.0, 0, "{pinned:?}");
+    let root = f.iso.home.path().join(".local/state/oh-my-setting/land");
+    let directory = fs::read_dir(root).unwrap().next().unwrap().unwrap().path();
+    let rows: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .filter_map(|e| {
+            let path = e.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                Some(V::parse(&fs::read(path).unwrap()).unwrap())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .any(|row| row.get("request").text() == Some(&original))
+    );
+    assert!(rows.iter().any(|row| {
+        row.get("request")
+            .text()
+            .is_some_and(|request| request != original)
+    }));
+    let calls = fs::read_to_string(&f.log).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("pr create "))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn existing_pr_requires_explicit_canonical_number_and_pr_mode() {
+    let f = TargetMoveFixture::new(1, false);
+    for args in [
+        vec!["--existing-pr", "0", "--pr", "--head-branch", "feature"],
+        vec!["--existing-pr", "07", "--pr", "--head-branch", "feature"],
+        vec!["--existing-pr", "7", "--head-branch", "feature"],
+        vec!["--existing-pr", "7", "--pr"],
+    ] {
+        assert_ne!(f.land(&args).0, 0, "{args:?}");
     }
 }
 
