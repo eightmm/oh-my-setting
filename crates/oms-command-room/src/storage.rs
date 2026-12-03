@@ -467,6 +467,43 @@ impl<'a> LogReader<'a> {
         self.verify_stable(expected)?;
         Ok(last)
     }
+    pub(crate) fn prefilter_complete(
+        &mut self,
+        expected: &Stat,
+        pattern: &regex::bytes::Regex,
+        overlap: usize,
+        streamed: &mut usize,
+        limit: usize,
+    ) -> Result<bool> {
+        const CHUNK: usize = 64 * 1024;
+        self.file.seek(SeekFrom::Start(0)).map_err(io)?;
+        let mut remaining = expected.st_size as usize;
+        let mut buffer = vec![0; CHUNK + overlap];
+        let mut carried = 0;
+        let mut last = None;
+        while remaining > 0 {
+            let count = remaining.min(CHUNK);
+            if count > limit.saturating_sub(*streamed) {
+                return Err(Error::new("room discovery byte limit"));
+            }
+            self.file
+                .read_exact(&mut buffer[carried..carried + count])
+                .map_err(io)?;
+            #[cfg(test)]
+            record_test_read_bytes(count);
+            *streamed += count;
+            remaining -= count;
+            let end = carried + count;
+            last = Some(buffer[end - 1]);
+            if pattern.is_match(&buffer[..end]) {
+                return Ok(false);
+            }
+            carried = overlap.min(end);
+            buffer.copy_within(end - carried..end, 0);
+        }
+        self.verify_stable(expected)?;
+        Ok(last == Some(b'\n'))
+    }
     pub(crate) fn read_all(&mut self, expected: &Stat) -> Result<Vec<u8>> {
         self.file.seek(SeekFrom::Start(0)).map_err(io)?;
         let mut bytes = Vec::with_capacity(expected.st_size as usize);
