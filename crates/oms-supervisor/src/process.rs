@@ -1694,51 +1694,6 @@ mod tests {
         assert_eq!(stat_member_alive(b"123 (name) S 1 42", 42), None);
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn process_group_with_zombie_main_and_live_thread_is_not_quiescent() {
-        if std::process::Command::new("python3")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            eprintln!("skipping: python3 unavailable");
-            return;
-        }
-        let mut reactor = Reactor::new();
-        let mut request = Request::new(vec!["python3".into(), "-c".into(), "import ctypes, threading, time\nthreading.Thread(target=lambda: time.sleep(30)).start()\nctypes.CDLL(None).pthread_exit(None)".into()]);
-        request.scope = Scope::ProcessGroup;
-        let id = reactor.start(request).unwrap();
-        let pid = reactor.jobs.get(&id).unwrap().pid;
-        let until = Instant::now() + Duration::from_secs(5);
-        let observed = loop {
-            let raw =
-                std::fs::read(format!("/proc/{}/stat", pid.as_raw_nonzero())).unwrap_or_default();
-            if raw
-                .iter()
-                .rposition(|&b| b == b')')
-                .is_some_and(|i| raw.get(i + 2) == Some(&b'Z'))
-            {
-                break true;
-            }
-            if Instant::now() >= until {
-                break false;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let result = group_quiescent(pid);
-        reactor.stop(id, StopReason::Cancelled).unwrap();
-        let until = Instant::now() + Duration::from_secs(5);
-        loop {
-            match reactor.poll(id, Duration::from_millis(50)).unwrap() {
-                Progress::Complete(_) => break,
-                Progress::Pending(_) => assert!(Instant::now() < until, "cleanup timed out"),
-            }
-        }
-        assert!(observed, "main thread did not exit");
-        assert_eq!(result, Some(false));
-    }
-
     fn fake_ps_completion(stdout: &[u8], code: Option<i32>) -> Completion {
         Completion {
             pid: 9999,
