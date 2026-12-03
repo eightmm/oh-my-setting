@@ -1156,8 +1156,10 @@ impl CompanionIdentity {
             ctime_nsec: meta.ctime_nsec(),
         }
     }
-    fn cacheable(&self) -> bool {
-        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+    /// A proof is reusable only when both timestamps were at least two
+    /// seconds old at `at`, so a same-tick rewrite cannot keep its identity.
+    fn cacheable(&self, at: std::time::SystemTime) -> bool {
+        let Ok(now) = at.duration_since(std::time::UNIX_EPOCH) else {
             return false;
         };
         let now_ns = now.as_nanos() as i128;
@@ -1202,11 +1204,12 @@ fn verify_companion(state: Option<&CompanionState>, name: &str) -> Result<Option
     }
     {
         let mut cache = state.cache.lock().map_err(|_| failure())?;
-        if identity.cacheable() && cache.get(name) == Some(&identity) {
+        if identity.cacheable(std::time::SystemTime::now()) && cache.get(name) == Some(&identity) {
             return Ok(Some(path));
         }
         cache.remove(name);
     }
+    let started = std::time::SystemTime::now();
     let fd = rustix::fs::open(
         &path,
         rustix::fs::OFlags::RDONLY
@@ -1237,12 +1240,16 @@ fn verify_companion(state: Option<&CompanionState>, name: &str) -> Result<Option
         hash.update(&buf[..n]);
     }
     let after = file.metadata().map_err(|_| failure())?;
+    // The caller executes the path, so it must still name the hashed inode.
+    let current = std::fs::symlink_metadata(&path).map_err(|_| failure())?;
     if identity != CompanionIdentity::from_metadata(&after)
+        || !current.file_type().is_file()
+        || identity != CompanionIdentity::from_metadata(&current)
         || format!("{:x}", hash.finalize()) != *expected
     {
         return Err(failure());
     }
-    if identity.cacheable() {
+    if identity.cacheable(started) {
         state
             .cache
             .lock()
@@ -2383,6 +2390,28 @@ mod tests {
         symlink(&link, &path).unwrap();
         assert!(verify_companion(Some(&state), "oms-supervisor").is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn companion_cache_window_uses_the_time_before_reading() {
+        let mut identity = CompanionIdentity {
+            dev: 1,
+            ino: 1,
+            size: 1,
+            mtime: 100,
+            mtime_nsec: 0,
+            ctime: 100,
+            ctime_nsec: 0,
+            mode: 0o100755,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+        };
+        let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        assert!(!identity.cacheable(at(101)));
+        assert!(identity.cacheable(at(102)));
+        identity.ctime = 101;
+        assert!(!identity.cacheable(at(102)));
     }
 
     #[test]
