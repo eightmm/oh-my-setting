@@ -2955,6 +2955,118 @@ test('initial open renders _meta.dashboard without a second snapshot read until 
   }
 });
 
+const snapshotBusy={code:-32000,message:'OMS panel is busy. The request was not executed.'};
+
+async function busyFirstSnapshot(error=()=>snapshotBusy, key='b'.repeat(64), explicit=true){
+  const requests=[], jobs=new Map();
+  const view=await panel(['one','two'],{goal:'Snapshot loaded'},{locale:'en',
+    timers:{setTimeout(fn,ms){const id=Symbol();jobs.set(id,{fn,ms});return id;},clearTimeout(id){jobs.delete(id);}},
+    tools:{oms_list_projects:()=>({binding:'catalog',projects:explicit?['one','two']:['one'],projectKeys:{one:key,two:'c'.repeat(64)}})},
+    initialOpen:explicit?[
+      ['input',{arguments:{project:'one'}}],
+      ['result',{structuredContent:{panel:'OMS',project:'one',snapshotOmitted:'busy'}}]
+    ]:undefined,
+    toolError(params){
+      if(params.name!=='oms_panel_snapshot')return;
+      requests.push({...params.arguments});
+      return error(requests.length,params.arguments);
+    }
+  });
+  const timersFor=ms=>[...jobs].filter(([,job])=>job.ms===ms);
+  return {view,requests,retries:()=>timersFor(150),async retry(ms=150){
+    assert.equal(timersFor(ms).length,1);
+    const [id,job]=timersFor(ms)[0];
+    jobs.delete(id);
+    job.fn();
+    await setImmediate();
+  }};
+}
+
+test('the first verified snapshot retries exact server overload once without reloading the project list',async()=>{
+  const {view,requests,retries,retry}=await busyFirstSnapshot(n=>n===1||n===3?snapshotBusy:null);
+  assert.deepEqual(requests,[{project:'one'}]);
+  assert.deepEqual(view.calls.map(call=>call.name),['oms_list_projects']);
+  assert.equal(view.get('view').ariaBusy,'true');
+  await retry();
+  assert.deepEqual(requests,[{project:'one'},{project:'one'}]);
+  assert.deepEqual(view.calls.map(call=>call.name),['oms_list_projects','oms_panel_snapshot','oms_list_approvals']);
+  assert.equal(view.get('goal').textContent,'Snapshot loaded');
+  assert.equal(view.get('view').ariaBusy,'false');
+  assert.equal(retries().length,0);
+  await view.event('auto-refresh','click');
+  await retry(20000);
+  assert.deepEqual(requests,[{project:'one'},{project:'one'},{project:'one'}]);
+  assert.equal(retries().length,0);
+});
+
+test('persistent or unrelated snapshot errors keep manual recovery and do not schedule more retries',async()=>{
+  const {view,requests,retries,retry}=await busyFirstSnapshot();
+  await retry();
+  assert.equal(requests.length,2);
+  assert.equal(retries().length,0);
+  assert.equal(view.get('refresh').disabled,false);
+  assert.equal(view.get('view').hidden,true);
+  await view.event('refresh','click');
+  assert.equal(requests.length,3);
+  assert.equal(retries().length,0);
+
+  for(const error of [
+    {...snapshotBusy,message:'unrelated -32000 error'},
+    {...snapshotBusy,code:'-32000'},
+    {...snapshotBusy,code:-32603},
+    {code:-32603,message:'IPC not available for MCP tool call'}
+  ]){
+    const rejected=await busyFirstSnapshot(()=>error);
+    assert.equal(rejected.requests.length,1);
+    assert.equal(rejected.retries().length,0);
+    assert.equal(rejected.view.get('refresh').disabled,false);
+  }
+  for(const [key,explicit] of [['malformed',true],['b'.repeat(64),false]]){
+    const unverified=await busyFirstSnapshot(undefined,key,explicit);
+    assert.equal(unverified.requests.length,1);
+    assert.equal(unverified.retries().length,0);
+  }
+});
+
+test('an incoming dashboard, a new project or disposal supersedes the delayed first snapshot retry',async()=>{
+  const attached=await busyFirstSnapshot();
+  await attached.view.open('result',{
+    structuredContent:{panel:'OMS',project:'one',snapshot:'attached'},
+    _meta:{dashboard:{project:'one',goal:'Live attached snapshot'}}
+  });
+  await attached.retry();
+  assert.deepEqual(attached.requests,[{project:'one'}]);
+  assert.equal(attached.view.get('goal').textContent,'Live attached snapshot');
+  assert.equal(attached.retries().length,0);
+
+  const switched=await busyFirstSnapshot((_,args)=>args.project==='one'?snapshotBusy:null);
+  switched.view.get('project-choice').value='two';
+  await switched.view.event('project-choice','change');
+  await switched.retry();
+  assert.deepEqual(switched.requests,[{project:'one'},{project:'two'}]);
+  assert.equal(switched.view.get('project-choice').value,'two');
+  assert.equal(switched.view.get('goal').textContent,'Snapshot loaded');
+  assert.equal(switched.retries().length,0);
+
+  const inFlight=await busyFirstSnapshot(n=>n===1?snapshotBusy:null);
+  inFlight.view.host.delay='one';
+  await inFlight.retry();
+  inFlight.view.get('project-choice').value='two';
+  await inFlight.view.event('project-choice','change');
+  inFlight.view.host.release();
+  await setImmediate();
+  assert.deepEqual(inFlight.requests,[{project:'one'},{project:'one'},{project:'two'}]);
+  assert.equal(inFlight.view.get('project').textContent,'two');
+  assert.deepEqual(inFlight.view.calls.filter(call=>call.name==='oms_list_approvals').map(call=>({...call.args})),[{project:'two'}]);
+
+  const closed=await busyFirstSnapshot();
+  closed.view.window.dispatchEvent(new Event('pagehide'));
+  await closed.retry();
+  assert.deepEqual(closed.requests,[{project:'one'}]);
+  assert.equal(closed.view.get('view').hidden,true);
+  assert.equal(closed.retries().length,0);
+});
+
 test('mcp-app hosts open direct Lead chat without a Room or kickoff round and keep chat open across refresh',async()=>{
   const key='b'.repeat(64);
   let model=null,effort=null,revision='1'.repeat(64),snapCount=0;
