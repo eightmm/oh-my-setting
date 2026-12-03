@@ -2092,16 +2092,13 @@ fn main() {
                 (2, vec![], format!("runtime-core: {e}\n").into_bytes()),
             ),
         };
-        let resp = {
-            let _scope = services_runtime::PanelSnapshotGroupScope::new();
-            oms_runtime::run(
-                &argv[1..],
-                &caller_cwd("runtime"),
-                source,
-                &runtime_svc,
-                &interrupted,
-            )
-        };
+        let resp = oms_runtime::run(
+            &argv[1..],
+            &caller_cwd("runtime"),
+            source,
+            &runtime_svc,
+            &interrupted,
+        );
         command_exit("runtime", (resp.code, resp.stdout, resp.stderr));
     }
     let args = match parsed {
@@ -2145,10 +2142,7 @@ fn main() {
             oms_command_experiment::run(&argv, &cwd, &interrupted),
         );
     }
-    let result = {
-        let _scope = services_runtime::PanelSnapshotGroupScope::new();
-        execute(args, &interrupted)
-    };
+    let result = execute(args, &interrupted);
     if interrupted.load(Ordering::SeqCst) {
         eprintln!("runtime-core: interrupted");
         std::process::exit(130);
