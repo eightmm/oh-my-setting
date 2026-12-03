@@ -951,15 +951,17 @@ fn plan_block_sync(
 }
 
 /// A positioned append answers with the inserted blocks followed by the
-/// existing siblings after them, so only the leading `children.len()` rows
-/// are the new blocks; their types must match what was sent.
+/// existing siblings after them, so only its leading `children.len()` rows
+/// are the new blocks; an append at the end must answer exactly. Row types
+/// must match what was sent.
 fn recorded_from_results(
     response: &Value,
     children: &[Value],
     hashes: &[String],
+    positioned: bool,
 ) -> Option<Vec<RecordedBlock>> {
     let results = response.get("results")?.as_array()?;
-    if results.len() < hashes.len() {
+    if results.len() < hashes.len() || (!positioned && results.len() != hashes.len()) {
         return None;
     }
     results
@@ -1960,6 +1962,7 @@ impl NotionExporter {
                             &response,
                             &children[start..end],
                             &hashes[start..end],
+                            true,
                         )
                         .ok_or_else(|| {
                             TransportError::Io("Notion append response has invalid children".into())
@@ -1996,9 +1999,12 @@ impl NotionExporter {
                     let body = crate::json::json!({"children": chunk});
                     let response = self.request("PATCH", &base_path, Some(&body), interrupted)?;
                     let start = index * NOTION_CHILD_BATCH;
-                    if let Some(blocks) =
-                        recorded_from_results(&response, chunk, &hashes[start..start + chunk.len()])
-                    {
+                    if let Some(blocks) = recorded_from_results(
+                        &response,
+                        chunk,
+                        &hashes[start..start + chunk.len()],
+                        false,
+                    ) {
                         final_blocks.extend(blocks);
                     } else {
                         reliable = false;
