@@ -111,3 +111,206 @@ fn request_property_numbers_do_not_pass_through_serde() {
         ));
     }
 }
+
+fn planner_inputs(hashes: &[&str]) -> (Vec<RecordedBlock>, Vec<ListedChild>) {
+    let recorded: Vec<_> = hashes
+        .iter()
+        .enumerate()
+        .map(|(i, hash)| RecordedBlock {
+            id: format!("id{i}"),
+            hash: (*hash).into(),
+            edited: format!("edit{i}"),
+        })
+        .collect();
+    let listed = recorded
+        .iter()
+        .map(|block| ListedChild {
+            id: block.id.clone(),
+            edited: block.edited.clone(),
+        })
+        .collect();
+    (recorded, listed)
+}
+
+#[test]
+fn planner_covers_changes_and_duplicates() {
+    let (old, listed) = planner_inputs(&["a", "b", "c"]);
+    let plan = |hashes: &[&str]| {
+        plan_block_sync(
+            &old,
+            &listed,
+            &hashes.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    assert_eq!(plan(&["a", "b", "c"]).inserts.len(), 0);
+    assert!(plan(&["a", "b", "c"]).deletes.is_empty());
+    let middle = plan(&["a", "x", "c"]);
+    assert_eq!(middle.deletes, ["id1"]);
+    assert_eq!(
+        middle.inserts,
+        [InsertionRun {
+            range: 1..2,
+            anchor: Some("id0".into())
+        }]
+    );
+    assert_eq!(
+        plan(&["x", "a", "b", "c"]).inserts,
+        [InsertionRun {
+            range: 0..1,
+            anchor: None
+        }]
+    );
+    assert_eq!(
+        plan(&["a", "b", "c", "x"]).inserts,
+        [InsertionRun {
+            range: 3..4,
+            anchor: Some("id2".into())
+        }]
+    );
+    let mut long = vec!["a"];
+    long.extend(std::iter::repeat_n("x", 101));
+    long.extend(["b", "c"]);
+    assert_eq!(
+        plan(&long).inserts,
+        [InsertionRun {
+            range: 1..102,
+            anchor: Some("id0".into())
+        }]
+    );
+    let (old, listed) = planner_inputs(&["a", "d", "a", "d"]);
+    let hashes: Vec<String> = ["d", "a", "d", "a"].iter().map(|s| (*s).into()).collect();
+    let result = plan_block_sync(&old, &listed, &hashes).unwrap();
+    let mut reconstructed: Vec<Option<String>> = vec![None; hashes.len()];
+    for (i, j) in result.kept {
+        reconstructed[j] = Some(old[i].hash.clone());
+    }
+    for run in result.inserts {
+        for j in run.range {
+            reconstructed[j] = Some(hashes[j].clone());
+        }
+    }
+    assert_eq!(
+        reconstructed,
+        hashes.into_iter().map(Some).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn planner_rejects_remote_changes() {
+    let (old, mut listed) = planner_inputs(&["a", "b"]);
+    let hashes = vec!["a".into(), "b".into()];
+    listed[0].id = "other".into();
+    assert!(plan_block_sync(&old, &listed, &hashes).is_none());
+    listed[0].id = old[0].id.clone();
+    listed[1].edited = "other".into();
+    assert!(plan_block_sync(&old, &listed, &hashes).is_none());
+}
+
+#[test]
+fn executor_positions_chunks_and_deletes_after_inserts() {
+    let mut lines = vec!["- first".to_string()];
+    lines.extend((0..101).map(|i| format!("- added {i}")));
+    lines.push("- last".into());
+    let markdown = lines.join("\n");
+    let children = markdown_to_notion_blocks(&markdown);
+    assert_eq!(children.len(), 103);
+    let hash = |value: &Value| {
+        crate::sanitize::sha256_hex(&crate::sanitize::canonical_json_bytes(value).unwrap())[..16]
+            .to_string()
+    };
+    let old = vec![
+        RecordedBlock {
+            id: "first".into(),
+            hash: hash(&children[0]),
+            edited: "old".into(),
+        },
+        RecordedBlock {
+            id: "stale".into(),
+            hash: "stale".into(),
+            edited: "old".into(),
+        },
+        RecordedBlock {
+            id: "last".into(),
+            hash: hash(&children[102]),
+            edited: "old".into(),
+        },
+    ];
+    let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let listed = crate::json::json!({"results":[{"id":"first","last_edited_time":"old"},{"id":"stale","last_edited_time":"old"},{"id":"last","last_edited_time":"old"}]});
+    let settings = NotionSettings {
+        timeout_seconds: 1.0,
+        ..Default::default()
+    };
+    let exporter = NotionExporter {
+        transport: LiveTransport::Test {
+            api_version: NOTION_API_VERSION.into(),
+            state: TestTransport {
+                calls: calls.clone(),
+                listed: std::rc::Rc::new(listed),
+            },
+        },
+        settings,
+        timeout: 1.0,
+        max_attempts: 1,
+        budget_seconds: 30.0,
+        started: Instant::now(),
+        schema_cache: std::cell::RefCell::new(None),
+    };
+    let schema = TargetSchema {
+        is_data_source: true,
+        target_id: "target".into(),
+        key_prop: "key".into(),
+        hash_prop: "hash".into(),
+        title_prop: "title".into(),
+        project_prop: None,
+        kind_prop: None,
+        period_prop: None,
+        blocker_prop: None,
+        sessions_prop: None,
+        commits_prop: None,
+        verified_prop: None,
+    };
+    let (_, result) = exporter
+        .upsert(
+            &schema,
+            "key",
+            "title",
+            "hash",
+            &markdown,
+            "daily",
+            "period",
+            "project",
+            false,
+            &crate::json::json!({}),
+            Some("page"),
+            Some(&old),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(result.len(), 103);
+    let calls = calls.borrow();
+    assert_eq!(
+        calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+        ["GET", "PATCH", "PATCH", "DELETE", "PATCH"]
+    );
+    let first = calls[1].2.as_ref().unwrap();
+    let second = calls[2].2.as_ref().unwrap();
+    assert_eq!(first.at("children").as_array().unwrap().len(), 100);
+    assert_eq!(second.at("children").as_array().unwrap().len(), 1);
+    assert_eq!(
+        first
+            .pointer("/position/after_block/id")
+            .and_then(Value::as_str)
+            .as_deref(),
+        Some("first")
+    );
+    assert_eq!(
+        second
+            .pointer("/position/after_block/id")
+            .and_then(Value::as_str)
+            .as_deref(),
+        Some("new2_99")
+    );
+    assert_eq!(calls[3].1, "/v1/blocks/stale");
+}
