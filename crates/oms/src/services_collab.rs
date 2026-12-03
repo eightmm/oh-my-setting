@@ -2913,11 +2913,12 @@ impl oms_command_lifecycle::Services for CollabServices<'_> {
             else {
                 return refuse(2, "source root is unavailable");
             };
-            let (_dir, expected_oms_digest) = match crate::validate_staged_payload(
+            let (_dir, expected_oms_digest, _) = match crate::validate_staged_payload(
                 &canonical_source,
                 std::ffi::OsStr::new(revision),
                 false,
                 None,
+                true,
             ) {
                 Ok(v) => v,
                 Err(e) => return refuse(2, e),

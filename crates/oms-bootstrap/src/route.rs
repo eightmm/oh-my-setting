@@ -163,7 +163,7 @@ impl Frontdoor {
         let source = discover(entry, None)?;
         let route = select(args, terminal, adapter)?;
         let payload = if matches!(route, Route::Navigation { .. } | Route::Native { .. }) {
-            ValidatedPayload::load(&source, inventory)?
+            ValidatedPayload::load_frontdoor(&source, inventory)?
         } else {
             None
         };

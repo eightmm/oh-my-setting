@@ -936,7 +936,8 @@ pub(crate) fn validate_staged_payload(
     commit: &OsStr,
     check_current_exe: bool,
     verified_oms: Option<&OsStr>,
-) -> Result<(PathBuf, String), String> {
+    hash_companions: bool,
+) -> Result<(PathBuf, String, std::collections::HashMap<String, String>), String> {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     let commit = commit.to_str().ok_or("invalid native source revision")?;
@@ -1008,6 +1009,7 @@ pub(crate) fn validate_staged_payload(
         return Err("invalid native artifact name".into());
     }
     let mut oms_digest = None;
+    let mut companion_digests = std::collections::HashMap::new();
     for &name in ARTIFACTS {
         let Some(value) = get(artifacts, name.as_bytes()) else {
             if name == "oms" {
@@ -1025,6 +1027,12 @@ pub(crate) fn validate_staged_payload(
         {
             return Err("invalid native digest".into());
         }
+        if name != "oms" {
+            companion_digests.insert(
+                name.to_owned(),
+                String::from_utf8(expected.clone()).map_err(|_| "invalid native digest")?,
+            );
+        }
         let path = dir.join(name);
         let meta = std::fs::symlink_metadata(&path).map_err(|_| "native artifact unavailable")?;
         if !meta.file_type().is_file()
@@ -1032,6 +1040,9 @@ pub(crate) fn validate_staged_payload(
             || meta.permissions().mode() & 0o002 != 0
         {
             return Err("invalid native artifact".into());
+        }
+        if name != "oms" && !hash_companions {
+            continue;
         }
         #[cfg(target_os = "linux")]
         let skip_hash = {
@@ -1095,6 +1106,7 @@ pub(crate) fn validate_staged_payload(
     Ok((
         canonical_dir,
         oms_digest.ok_or("missing native executable digest")?,
+        companion_digests,
     ))
 }
 
@@ -1103,27 +1115,115 @@ fn validate_payload(
     commit: &OsStr,
     verified_oms: Option<&OsStr>,
 ) -> Result<(), String> {
-    validate_staged_payload(root, commit, true, verified_oms).map(|_| ())
+    let (dir, _, digests) = validate_staged_payload(root, commit, true, verified_oms, false)?;
+    seed_companions(dir, digests)
 }
 
-pub(crate) fn sibling_companion(name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .ok()?;
-    let path = exe.parent()?.join(name);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    (meta.file_type().is_file()
-        && meta.permissions().mode() & 0o111 != 0
-        && meta.permissions().mode() & 0o002 == 0)
-        .then_some(path)
+struct CompanionState {
+    dir: PathBuf,
+    digests: std::collections::HashMap<String, String>,
+    cache: std::sync::Mutex<std::collections::HashMap<String, CompanionIdentity>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CompanionIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+impl CompanionIdentity {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+static COMPANIONS: std::sync::OnceLock<CompanionState> = std::sync::OnceLock::new();
+fn seed_companions(
+    dir: PathBuf,
+    digests: std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    COMPANIONS
+        .set(CompanionState {
+            dir,
+            digests,
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+        .map_err(|_| "native companion state already initialized".to_owned())
+}
+
+pub(crate) fn verified_companion(name: &str) -> Result<Option<PathBuf>, String> {
+    verify_companion(COMPANIONS.get(), name)
+}
+fn verify_companion(state: Option<&CompanionState>, name: &str) -> Result<Option<PathBuf>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let failure =
+        || format!("native companion {name} failed verification; run oms doctor --repair");
+    let state = state.ok_or_else(failure)?;
+    let Some(expected) = state.digests.get(name) else {
+        return Ok(None);
+    };
+    let path = state.dir.join(name);
+    let mut cache = state.cache.lock().map_err(|_| failure())?;
+    let metadata = std::fs::symlink_metadata(&path).map_err(|_| failure())?;
+    let identity = CompanionIdentity::from_metadata(&metadata);
+    if metadata.file_type().is_file() && cache.get(name) == Some(&identity) {
+        return Ok(Some(path));
+    }
+    cache.remove(name);
+    let fd = rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| failure())?;
+    let mut file = std::fs::File::from(fd);
+    let before = file.metadata().map_err(|_| failure())?;
+    if !before.is_file()
+        || before.uid() != rustix::process::geteuid().as_raw()
+        || before.nlink() != 1
+        || before.mode() & 0o111 == 0
+        || before.mode() & 0o002 != 0
+    {
+        return Err(failure());
+    }
+    let identity = CompanionIdentity::from_metadata(&before);
+    let mut hash = Sha256::new();
+    let mut buf = [0; 32768];
+    loop {
+        let n = file.read(&mut buf).map_err(|_| failure())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    let after = file.metadata().map_err(|_| failure())?;
+    if identity != CompanionIdentity::from_metadata(&after)
+        || format!("{:x}", hash.finalize()) != *expected
+    {
+        return Err(failure());
+    }
+    cache.insert(name.to_owned(), identity);
+    Ok(Some(path))
 }
 
 pub(crate) fn check_python_syntax_with_companion(
     path: &Path,
     source: &[u8],
 ) -> Result<Option<bool>, String> {
-    let Some(helper) = sibling_companion("oms-graph-python-helper") else {
+    let Some(helper) = verified_companion("oms-graph-python-helper")? else {
         return Ok(None);
     };
     oms_command_graph::check_python_syntax(
@@ -1147,8 +1247,8 @@ fn mcp_handoff(source: &Path, protocol: &str) -> String {
     let Some(revision) = oms_command_lifecycle::installed_native_revision(source) else {
         return "no installed native build for this checkout".into();
     };
-    let target = match validate_staged_payload(source, OsStr::new(&revision), false, None) {
-        Ok((dir, _)) => dir.join("oms"),
+    let target = match validate_staged_payload(source, OsStr::new(&revision), false, None, true) {
+        Ok((dir, _, _)) => dir.join("oms"),
         Err(err) => return err,
     };
     let current = std::env::current_exe().and_then(std::fs::canonicalize);
@@ -1394,6 +1494,21 @@ fn prepare_frontdoor(argv: &[OsString]) -> (Vec<OsString>, PathBuf) {
             std::process::exit(code);
         }
         oms_bootstrap::Route::Native { .. } => {
+            let payload = prepared.payload().expect("native route requires payload");
+            let dir = payload
+                .executable()
+                .parent()
+                .expect("payload executable has parent")
+                .to_path_buf();
+            let digests = payload
+                .companion_digests()
+                .iter()
+                .map(|(name, digest)| ((*name).to_owned(), digest.clone()))
+                .collect();
+            seed_companions(dir, digests).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2)
+            });
             let source = prepared.source().source_root().to_path_buf();
             let native_args = prepared
                 .native_args()
@@ -1536,7 +1651,12 @@ fn dispatch_owned(
         dispatch_streaming_exit(tool, local, &cwd, code, &mut stdout, &mut stderr);
     }
     if tool == "agent-supervisor" {
-        let runner = sibling_companion("oms-supervisor").unwrap_or_default();
+        let runner = verified_companion("oms-supervisor")
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2)
+            })
+            .unwrap_or_default();
         let mut host = oms_supervisor::CommandHost::new(vec![runner.into_os_string()]);
         let mut stdout = std::io::stdout().lock();
         let mut stderr = std::io::stderr().lock();
@@ -1626,7 +1746,10 @@ fn dispatch_owned(
     let source = require_source_or_exit(tool, source_root);
     let err_output = |e: String| (2, Vec::new(), format!("error: {e}\n").into_bytes());
     if tool == "mcp-server" {
-        let Some(peer_owner) = sibling_companion("oms-mcp-peer-owner") else {
+        let Some(peer_owner) = verified_companion("oms-mcp-peer-owner").unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2)
+        }) else {
             command_exit(
                 tool,
                 (
@@ -1824,7 +1947,10 @@ fn dispatch_owned(
             services_runtime::RuntimeServices::new(interrupted, source),
         ) {
             (Ok(control), Ok(runtime_svc)) => {
-                let helper = sibling_companion("oms-graph-python-helper");
+                let helper = verified_companion("oms-graph-python-helper").unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2)
+                });
                 oms_command_graph::run_with_host(
                     local,
                     &cwd,
@@ -2170,6 +2296,73 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn companion_verification_and_cache() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        assert!(verify_companion(None, "oms-supervisor").is_err());
+        let dir = std::env::temp_dir().join(format!("oms-companion-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oms-supervisor");
+        std::fs::write(&path, b"good").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = CompanionState {
+            dir: dir.clone(),
+            digests: [(
+                "oms-supervisor".into(),
+                format!("{:x}", Sha256::digest(b"good")),
+            )]
+            .into(),
+            cache: std::sync::Mutex::new(Default::default()),
+        };
+        assert_eq!(verify_companion(Some(&state), "unlisted").unwrap(), None);
+        assert_eq!(
+            verify_companion(Some(&state), "oms-supervisor").unwrap(),
+            Some(path.clone())
+        );
+        // Alter the expected digest to prove the unchanged identity uses the cache.
+        let mut state = state;
+        state
+            .digests
+            .insert("oms-supervisor".into(), "0".repeat(64));
+        assert!(verify_companion(Some(&state), "oms-supervisor").is_ok());
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(verify_companion(Some(&state), "oms-supervisor").is_err());
+        state.digests.insert(
+            "oms-supervisor".into(),
+            format!("{:x}", Sha256::digest(b"changed")),
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(verify_companion(Some(&state), "oms-supervisor").is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.join("other");
+        std::fs::hard_link(&path, &link).unwrap();
+        assert!(verify_companion(Some(&state), "oms-supervisor").is_err());
+        std::fs::remove_file(&path).unwrap();
+        symlink(&link, &path).unwrap();
+        assert!(verify_companion(Some(&state), "oms-supervisor").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn companion_startup_skips_bytes_but_full_validation_does_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("oms-companion-payload-{}", std::process::id()));
+        let rev = "2".repeat(40);
+        let dir = root.join("target/oms-native").join(&rev);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["oms", "oms-supervisor"] {
+            std::fs::write(dir.join(name), b"actual").unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let digest = format!("{:x}", Sha256::digest(b"actual"));
+        std::fs::write(dir.join("manifest.json"), format!("{{\"schema\":1,\"source_commit\":\"{rev}\",\"artifacts\":{{\"oms\":\"{digest}\",\"oms-supervisor\":\"{}\"}}}}", "0".repeat(64))).unwrap();
+        assert!(validate_staged_payload(&root, OsStr::new(&rev), false, None, false).is_ok());
+        assert!(validate_staged_payload(&root, OsStr::new(&rev), false, None, true).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn asserted_digest_does_not_skip_hash_for_another_inode() {
@@ -2182,8 +2375,13 @@ mod tests {
         std::fs::set_permissions(dir.join("oms"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let digest = "a".repeat(64);
         std::fs::write(dir.join("manifest.json"), format!("{{\"schema\":1,\"source_commit\":\"{rev}\",\"artifacts\":{{\"oms\":\"{digest}\"}}}}")).unwrap();
-        let result =
-            validate_staged_payload(&root, OsStr::new(&rev), false, Some(OsStr::new(&digest)));
+        let result = validate_staged_payload(
+            &root,
+            OsStr::new(&rev),
+            false,
+            Some(OsStr::new(&digest)),
+            true,
+        );
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(result.unwrap_err(), "native artifact digest mismatch");
     }
