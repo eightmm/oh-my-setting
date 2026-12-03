@@ -1213,7 +1213,8 @@ mod panel_room_tests {
             projection::reset_test_thread_io_counters();
             let (with_reuse, _) =
                 collect_snapshot(&ctx, &crate::NoHostServices, Some(&digest), true).unwrap();
-            assert_eq!(projection::test_thread_io_counts(), (3, 3));
+            // Discovery summarizes the tail-closed room without decoding it, so state reads it.
+            assert_eq!(projection::test_thread_io_counts(), (2, 4));
 
             projection::reset_test_thread_io_counters();
             let (without_reuse, _) =
@@ -1270,8 +1271,9 @@ mod panel_room_tests {
                 Some(&cached_room),
             )
             .unwrap();
-            // Only room-closed stays reusable; room-open-bound + room-open-other + 3 non-active fall back.
-            assert_eq!(projection::test_thread_io_counts(), (1, 5));
+            // room-open-bound and room-open-other changed, and the summarized room-closed
+            // was never decoded, so all six threads fall back.
+            assert_eq!(projection::test_thread_io_counts(), (0, 6));
             let other_turns = mutated_state
                 .get("threads")
                 .get("recent")
@@ -1342,9 +1344,10 @@ mod panel_room_tests {
                 )
                 .is_err()
             );
-            // bad-thread & plain-legacy & room-closed run before room-open-bound, which
-            // must reject reuse due to st_nlink == 2 and fail in fallback storage::rows.
-            assert_eq!(projection::test_thread_io_counts(), (1, 3));
+            // bad-thread, plain-legacy and the summarized room-closed fall back before
+            // room-open-bound, which must reject reuse due to st_nlink == 2 and fail in
+            // fallback storage::rows.
+            assert_eq!(projection::test_thread_io_counts(), (0, 4));
             std::fs::remove_file(&hard).unwrap();
 
             // Incomplete MAX_ROOMS + CURRENT fallback: 65 rooms are all cached and reused.
