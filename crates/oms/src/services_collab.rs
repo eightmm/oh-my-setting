@@ -1013,6 +1013,7 @@ fn spawn_detached(
     if argv.is_empty() || argv[0].is_empty() || argv.len() > MAX_ARGV {
         return Err("process argv must contain 1..256 arguments".into());
     }
+    let argv = oms_safe_fs::splice_verified_self(argv);
     let framed = encode_detach_argv(&argv)?;
     let mut helper = std::process::Command::new(&detach_worker[0]);
     helper
@@ -1084,6 +1085,7 @@ impl CollabServices<'_> {
         let argv = self
             .resolve_argv(request.argv.clone())
             .map_err(panel_error)?;
+        let argv = oms_safe_fs::splice_verified_self(argv);
         let (done, heartbeat_failed) = supervise(
             Job {
                 stdin: request.stdin.clone(),
@@ -1332,6 +1334,7 @@ impl CollabServices<'_> {
         let argv = self
             .resolve_argv(std::mem::take(&mut input.argv))
             .map_err(|e| fail(2, e))?;
+        let argv = oms_safe_fs::splice_verified_self(argv);
         if let Some(fence) = &input.launch_fence {
             fence.check(interrupted)?;
         }
@@ -3464,6 +3467,7 @@ impl CommandExecutor for CollabServices<'_> {
         let mut argv: Vec<OsString> = vec!["oms".into()];
         argv.extend(request.args.iter().cloned());
         let argv = self.resolve_argv(argv).map_err(|e| format!("error: {e}"))?;
+        let argv = oms_safe_fs::splice_verified_self(argv);
         let mut job = Job::new(argv, request.cwd, request.timeout, MCP_OUTPUT_LIMIT);
         // The nested native panel can be the first tmux client. Once it has
         // enrolled the Main, the tmux daemon must survive this RPC's teardown.

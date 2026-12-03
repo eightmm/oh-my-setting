@@ -931,6 +931,24 @@ fn streaming_command_exit(
     }
     std::process::exit(code);
 }
+#[cfg(target_os = "linux")]
+fn verified_claim_matches(
+    verified: Option<&OsStr>,
+    expected: &[u8],
+    running: &std::fs::Metadata,
+    payload: &std::fs::Metadata,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    verified
+        .and_then(oms_safe_fs::parse_verified_self)
+        .is_some_and(|(digest, forwarded)| {
+            digest.as_bytes() == expected
+                && running.dev() == payload.dev()
+                && running.ino() == payload.ino()
+                && forwarded.is_none_or(|pair| pair == (running.dev(), running.ino()))
+        })
+}
+
 pub(crate) fn validate_staged_payload(
     root: &Path,
     commit: &OsStr,
@@ -938,8 +956,28 @@ pub(crate) fn validate_staged_payload(
     verified_oms: Option<&OsStr>,
     hash_companions: bool,
 ) -> Result<(PathBuf, String, std::collections::HashMap<String, String>), String> {
+    validate_staged_payload_inner(
+        root,
+        commit,
+        check_current_exe,
+        verified_oms,
+        hash_companions,
+        &mut None,
+    )
+}
+
+fn validate_staged_payload_inner(
+    root: &Path,
+    commit: &OsStr,
+    check_current_exe: bool,
+    verified_oms: Option<&OsStr>,
+    hash_companions: bool,
+    verified_identity: &mut Option<(String, u64, u64)>,
+) -> Result<(PathBuf, String, std::collections::HashMap<String, String>), String> {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(not(target_os = "linux"))]
+    let _ = verified_identity;
     let commit = commit.to_str().ok_or("invalid native source revision")?;
     if commit.len() != 40
         || !commit
@@ -1045,19 +1083,28 @@ pub(crate) fn validate_staged_payload(
             continue;
         }
         #[cfg(target_os = "linux")]
-        let skip_hash = {
-            use std::os::unix::fs::MetadataExt;
-            name == "oms"
-                && verified_oms.is_some_and(|v| v.as_bytes() == expected)
-                && std::fs::metadata("/proc/self/exe")
-                    .is_ok_and(|running| running.dev() == meta.dev() && running.ino() == meta.ino())
-        };
+        let running = std::fs::metadata("/proc/self/exe").ok();
+        #[cfg(target_os = "linux")]
+        let skip_hash = name == "oms"
+            && running.as_ref().is_some_and(|running| {
+                verified_claim_matches(verified_oms, expected, running, &meta)
+            });
         #[cfg(not(target_os = "linux"))]
         let skip_hash = {
             let _ = verified_oms;
             false
         };
         if skip_hash {
+            #[cfg(target_os = "linux")]
+            if check_current_exe {
+                use std::os::unix::fs::MetadataExt;
+                let running = running.as_ref().unwrap();
+                *verified_identity = Some((
+                    String::from_utf8(expected.clone()).map_err(|_| "invalid native digest")?,
+                    running.dev(),
+                    running.ino(),
+                ));
+            }
             oms_digest =
                 Some(String::from_utf8(expected.clone()).map_err(|_| "invalid native digest")?);
             continue;
@@ -1079,6 +1126,15 @@ pub(crate) fn validate_staged_payload(
             return Err("native artifact digest mismatch".into());
         }
         if name == "oms" {
+            #[cfg(target_os = "linux")]
+            if check_current_exe {
+                use std::os::unix::fs::MetadataExt;
+                if let (Ok(hashed), Some(running)) = (file.metadata(), running.as_ref()) {
+                    if hashed.dev() == running.dev() && hashed.ino() == running.ino() {
+                        *verified_identity = Some((actual.clone(), hashed.dev(), hashed.ino()));
+                    }
+                }
+            }
             oms_digest = Some(actual);
         }
     }
@@ -1115,8 +1171,15 @@ fn validate_payload(
     commit: &OsStr,
     verified_oms: Option<&OsStr>,
 ) -> Result<(), String> {
-    let (dir, _, digests) = validate_staged_payload(root, commit, true, verified_oms, false)?;
-    seed_companions(dir, digests)
+    let mut identity = None;
+    let (dir, _, digests) =
+        validate_staged_payload_inner(root, commit, true, verified_oms, false, &mut identity)?;
+    seed_companions(dir, digests)?;
+    #[cfg(target_os = "linux")]
+    if let Some((digest, dev, ino)) = identity {
+        oms_safe_fs::record_verified_self(digest, dev, ino);
+    }
+    Ok(())
 }
 
 struct CompanionState {
@@ -2343,6 +2406,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forwarded_identity_must_match_running_executable() {
+        use std::os::unix::fs::MetadataExt;
+        let running = std::fs::metadata("/proc/self/exe").unwrap();
+        let digest = "a".repeat(64);
+        let claim = format!(
+            "{}:{}:{}",
+            digest,
+            running.dev(),
+            running.ino().wrapping_add(1)
+        );
+        assert!(!super::verified_claim_matches(
+            Some(OsStr::new(&claim)),
+            digest.as_bytes(),
+            &running,
+            &running
+        ));
+    }
+
     #[test]
     fn companion_verification_and_cache() {
         use std::os::unix::fs::{PermissionsExt, symlink};
