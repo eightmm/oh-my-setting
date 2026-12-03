@@ -23,7 +23,7 @@ use std::{
 pub type Validator<'a> = dyn FnMut(&[V], Option<&V>) -> Result<()> + 'a;
 pub type CheckedAppend = fn(&Path, V, &AtomicBool, &mut Validator<'_>) -> Result<V>;
 
-const MONITOR_READY_TIMEOUT: Duration = Duration::from_millis(1500);
+const MONITOR_READY_TIMEOUT: Duration = Duration::from_millis(5000);
 const MONITOR_READY_ERROR: &str = "reference monitor did not become ready";
 
 #[derive(Clone, Copy)]
@@ -1132,27 +1132,35 @@ pub fn task_operation_with_controller(
 mod tests {
     use super::*;
 
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = (0u32..)
+                .find_map(|i| {
+                    let path =
+                        std::env::temp_dir().join(format!("{prefix}-{}-{i}", std::process::id()));
+                    match fs::create_dir(&path) {
+                        Ok(()) => Some(path),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                        Err(e) => panic!("create test directory: {e}"),
+                    }
+                })
+                .unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn monitor_cached_lookup_observes_append_and_rewritten_prefix() {
-        let repo = (0u32..)
-            .find_map(|i| {
-                let path = std::env::temp_dir()
-                    .join(format!("oms-monitor-cache-{}-{i}", std::process::id()));
-                match fs::create_dir(&path) {
-                    Ok(()) => Some(path),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(e) => panic!("create test directory: {e}"),
-                }
-            })
-            .unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(repo.clone());
-        let path = events::event_path(&repo);
+        let repo = TempDir::new("oms-monitor-cache");
+        let path = events::event_path(&repo.0);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let row = |seq: u32, kind: &str, from: &str, to: &str| {
             format!(
@@ -1169,7 +1177,7 @@ mod tests {
         let cache = events::EventsProjectionCache::new();
         let stop = AtomicBool::new(false);
         let attempt = V::from("att_test");
-        assert!(monitor_attempt_active(&cache, &repo, &stop, &attempt).unwrap());
+        assert!(monitor_attempt_active(&cache, &repo.0, &stop, &attempt).unwrap());
         let terminal = row(4, "attempt.state_changed", "\"working\"", "failed");
         fs::OpenOptions::new()
             .append(true)
@@ -1177,7 +1185,7 @@ mod tests {
             .unwrap()
             .write_all(terminal.as_bytes())
             .unwrap();
-        assert!(!monitor_attempt_active(&cache, &repo, &stop, &attempt).unwrap());
+        assert!(!monitor_attempt_active(&cache, &repo.0, &stop, &attempt).unwrap());
         fs::write(
             &path,
             format!(
@@ -1186,7 +1194,35 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(monitor_attempt_active(&cache, &repo, &stop, &attempt).unwrap());
+        assert!(monitor_attempt_active(&cache, &repo.0, &stop, &attempt).unwrap());
+    }
+
+    #[test]
+    fn monitor_startup_tolerates_slow_checked_append() {
+        fn slow_checked_append(
+            repo: &Path,
+            candidate: V,
+            interrupted: &AtomicBool,
+            check: &mut Validator<'_>,
+        ) -> Result<V> {
+            let appended = native_checked_append(repo, candidate, interrupted, check)?;
+            // Delay after `check` marks lock acquisition in `bounded`, modeling a slow post-projection fsync.
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(appended)
+        }
+
+        let repo = TempDir::new("oms-monitor-slow");
+        let protocol = Protocol::new(
+            "0".repeat(64),
+            Arc::new(crate::process::NativeIdentity),
+            slow_checked_append,
+        )
+        .unwrap();
+        let target = repo.0.join("task.md");
+        let mut owned =
+            OwnedReference::begin(protocol, &repo.0, &target, Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        owned.finish(0).unwrap();
     }
 
     #[test]
