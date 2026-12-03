@@ -1484,34 +1484,62 @@ pub(crate) fn group_quiescent(pid: Pid) -> Option<bool> {
             Err(_) => return None,
             Ok(()) => {}
         }
-        let group = pid.as_raw_nonzero().get().to_string();
-        let entries = std::fs::read_dir("/proc").ok()?;
-        for entry in entries {
+        use rustix::fs::{CWD, Mode, RawDir, openat};
+        let proc = openat(
+            CWD,
+            "/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .ok()?;
+        let mut dir_buf = [std::mem::MaybeUninit::uninit(); 8192];
+        let mut entries = RawDir::new(&proc, &mut dir_buf);
+        'entries: while let Some(entry) = entries.next() {
             let entry = entry.ok()?;
-            if !entry
-                .file_name()
-                .as_encoded_bytes()
-                .iter()
-                .all(u8::is_ascii_digit)
-            {
+            let name = entry.file_name().to_bytes();
+            if name.is_empty() || !name.iter().all(u8::is_ascii_digit) {
                 continue;
             }
-            let raw = match std::fs::read_to_string(entry.path().join("stat")) {
-                Ok(raw) => raw,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::NotFound
-                        || e.raw_os_error() == Some(Errno::SRCH.raw_os_error()) =>
-                {
-                    continue;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Some(false),
-                Err(_) => return None,
-            };
-            let fields: Vec<_> = raw.get(raw.rfind(')')? + 2..)?.split_whitespace().collect();
-            if fields.len() < 3 {
+            let mut path = [0u8; 256];
+            let end = name.len().checked_add(5)?;
+            if end >= path.len() {
                 return None;
             }
-            if fields[2] == group && !matches!(fields[0], "Z" | "X") {
+            path[..name.len()].copy_from_slice(name);
+            path[name.len()..end].copy_from_slice(b"/stat");
+            let path = std::ffi::CStr::from_bytes_with_nul(&path[..=end]).ok()?;
+            let fd = match openat(
+                &proc,
+                path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT | Errno::SRCH) => continue,
+                Err(Errno::ACCESS | Errno::PERM) => return Some(false),
+                Err(_) => return None,
+            };
+            let mut raw = [0u8; 2048];
+            let mut len = 0;
+            loop {
+                if len == raw.len() {
+                    return None;
+                }
+                match rustix::io::read(&fd, &mut raw[len..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        len += n;
+                        if raw[len - 1] == b'\n' {
+                            break;
+                        }
+                    }
+                    Err(Errno::INTR) => continue,
+                    Err(Errno::NOENT | Errno::SRCH) => continue 'entries,
+                    Err(Errno::ACCESS | Errno::PERM) => return Some(false),
+                    Err(_) => return None,
+                }
+            }
+            if stat_member_alive(&raw[..len], pid.as_raw_nonzero().get())? {
                 return Some(false);
             }
         }
@@ -1543,6 +1571,34 @@ pub(crate) fn group_quiescent(pid: Pid) -> Option<bool> {
         let _ = pid;
         None
     }
+}
+#[cfg(target_os = "linux")]
+fn stat_member_alive(raw: &[u8], group: i32) -> Option<bool> {
+    if raw.last() != Some(&b'\n') {
+        return None;
+    }
+    let close = raw.iter().rposition(|&b| b == b')')?;
+    let mut fields = raw
+        .get(close + 1..)?
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|s| !s.is_empty());
+    let state = fields.next()?;
+    fields.next()?;
+    let pgrp = std::str::from_utf8(fields.next()?)
+        .ok()?
+        .parse::<i32>()
+        .ok()?;
+    if pgrp != group {
+        return Some(false);
+    }
+    if state != b"Z" && state != b"X" {
+        return Some(true);
+    }
+    let threads = std::str::from_utf8(fields.nth(14)?)
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    Some(threads > 1)
 }
 #[cfg(target_os = "macos")]
 fn mac_group_request() -> Request {
@@ -1605,6 +1661,83 @@ fn mac_group_result(pid: Pid, leader_exited: bool, result: &Completion) -> Optio
 mod tests {
     use super::*;
     use crate::capture::Captured;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stat_member_alive_handles_comm_and_threads() {
+        let record = |state, group, threads| {
+            format!(
+                "123 (odd ) Z 1 name\n with spaces) {state} 1 {group} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {threads}\n"
+            )
+        };
+        assert_eq!(
+            stat_member_alive(record("S", 42, 1).as_bytes(), 42),
+            Some(true)
+        );
+        assert_eq!(
+            stat_member_alive(record("Z", 42, 1).as_bytes(), 42),
+            Some(false)
+        );
+        assert_eq!(
+            stat_member_alive(record("Z", 42, 2).as_bytes(), 42),
+            Some(true)
+        );
+        assert_eq!(
+            stat_member_alive(record("X", 42, 2).as_bytes(), 42),
+            Some(true)
+        );
+        assert_eq!(
+            stat_member_alive(record("Z", 41, 2).as_bytes(), 42),
+            Some(false)
+        );
+        assert_eq!(stat_member_alive(b"123 (name) Z 1 42\n", 42), None);
+        assert_eq!(stat_member_alive(b"123 (name) S 1 42", 42), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_group_with_zombie_main_and_live_thread_is_not_quiescent() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let mut reactor = Reactor::new();
+        let mut request = Request::new(vec!["python3".into(), "-c".into(), "import ctypes, threading, time\nthreading.Thread(target=lambda: time.sleep(30)).start()\nctypes.CDLL(None).pthread_exit(None)".into()]);
+        request.scope = Scope::ProcessGroup;
+        let id = reactor.start(request).unwrap();
+        let pid = reactor.jobs.get(&id).unwrap().pid;
+        let until = Instant::now() + Duration::from_secs(5);
+        let observed = loop {
+            let raw =
+                std::fs::read(format!("/proc/{}/stat", pid.as_raw_nonzero())).unwrap_or_default();
+            if raw
+                .iter()
+                .rposition(|&b| b == b')')
+                .is_some_and(|i| raw.get(i + 2) == Some(&b'Z'))
+            {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let result = group_quiescent(pid);
+        reactor.stop(id, StopReason::Cancelled).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match reactor.poll(id, Duration::from_millis(50)).unwrap() {
+                Progress::Complete(_) => break,
+                Progress::Pending(_) => assert!(Instant::now() < until, "cleanup timed out"),
+            }
+        }
+        assert!(observed, "main thread did not exit");
+        assert_eq!(result, Some(false));
+    }
 
     fn fake_ps_completion(stdout: &[u8], code: Option<i32>) -> Completion {
         Completion {
