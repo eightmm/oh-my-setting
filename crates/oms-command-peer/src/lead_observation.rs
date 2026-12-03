@@ -399,15 +399,20 @@ impl Stream {
     }
 
     /// `stdout` is the provider's whole stdout prefix so far.
-    pub(crate) fn observe(&self, stdout: &[u8]) {
+    pub(crate) fn observe(&self, stdout: &[u8], phase: crate::process::StreamPhase) {
         if let Ok(mut tail) = self.0.lock() {
-            tail.feed(stdout);
+            tail.feed_phase(stdout, matches!(phase, crate::process::StreamPhase::Final));
         }
     }
 }
 
 impl Tail {
+    #[cfg(test)]
     fn feed(&mut self, raw: &[u8]) {
+        self.feed_phase(raw, false);
+    }
+
+    fn feed_phase(&mut self, raw: &[u8], final_phase: bool) {
         // A shorter prefix is a retried call; its output is not this reply's.
         if raw.len() < self.seen {
             self.closed = true;
@@ -415,14 +420,22 @@ impl Tail {
         if self.closed {
             return;
         }
-        let Some(end) = raw[self.seen..].iter().rposition(|b| *b == b'\n') else {
-            return;
+        let end = if final_phase {
+            raw.len()
+        } else {
+            raw[self.seen..]
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map_or(self.seen, |end| self.seen + end + 1)
         };
-        let fresh = &raw[self.seen..self.seen + end + 1];
-        self.seen += end + 1;
+        let fresh = &raw[self.seen..end];
+        self.seen = end;
         for line in fresh.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
             if let Ok(row) = oms_json::parse_strict(line) {
                 self.event(&row);
+                if self.closed {
+                    return;
+                }
             }
         }
         if let Some(cut) = self.pending.rfind('\n') {
@@ -434,13 +447,18 @@ impl Tail {
                 self.append("text", &chunk);
             } else {
                 self.append("withheld", "");
-                self.closed = true;
+                if !self.closed {
+                    self.flush();
+                    self.closed = true;
+                }
             }
         }
-        if self.written < self.log.len()
-            && self
-                .flushed
-                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250))
+        if !self.closed
+            && self.written < self.log.len()
+            && (final_phase
+                || self
+                    .flushed
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250)))
         {
             self.flush();
         }
@@ -914,6 +932,50 @@ mod tests {
                 ("tool".into(), "Run".into()),
             ]
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn final_phase_publishes_terminal_activity_and_flushes_throttled_tail() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("oms-final-stream-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let make_tail = || Tail {
+            provider: "codex".into(),
+            run: Root::open(&dir).unwrap(),
+            cwd: PathBuf::from("/work"),
+            seen: 0,
+            pending: String::new(),
+            text: String::new(),
+            log: Vec::new(),
+            written: 0,
+            blocks: Default::default(),
+            closed: false,
+            flushed: None,
+        };
+        let first = format!(
+            "{}\n",
+            json!({"type":"item.started","item":{"type":"command_execution","command":"first"}})
+        );
+        let second = format!(
+            "{}\n",
+            json!({"type":"item.started","item":{"type":"command_execution","command":"second"}})
+        );
+        let raw = format!("{first}{second}");
+        let mut terminal = make_tail();
+        terminal.feed_phase(raw.as_bytes(), true);
+        let expected = std::fs::read(dir.join(STREAM_LOG)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&expected).lines().count(), 2);
+        std::fs::remove_file(dir.join(STREAM_LOG)).unwrap();
+        let mut incremental = make_tail();
+        incremental.feed(first.as_bytes());
+        incremental.flushed = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        incremental.feed(raw.as_bytes());
+        assert!(incremental.written < incremental.log.len());
+        incremental.feed_phase(raw.as_bytes(), true);
+        assert_eq!(std::fs::read(dir.join(STREAM_LOG)).unwrap(), expected);
+        incremental.feed_phase(raw.as_bytes(), true);
+        assert_eq!(std::fs::read(dir.join(STREAM_LOG)).unwrap(), expected);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

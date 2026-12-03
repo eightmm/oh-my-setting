@@ -772,7 +772,10 @@ fn supervise_flags(
             if let Some(tap) = job.stream
                 && !snapshot.stdout.limited
             {
-                (tap.0)(&snapshot.stdout.bytes);
+                (tap.0)(
+                    &snapshot.stdout.bytes,
+                    oms_command_peer::process::StreamPhase::Pending,
+                );
             }
             if !cancelling && !channel_failed && stall.poll(snapshot, Instant::now()) {
                 reactor
@@ -795,6 +798,18 @@ fn supervise_flags(
                         channel_failed = true;
                     }
                 }
+            }
+            if !heartbeat_failed
+                && !channel_failed
+                && !cancelling
+                && !interrupted.load(Ordering::Acquire)
+                && oms_command_peer::process::final_output_eligible(&done)
+                && let Some(tap) = job.stream
+            {
+                (tap.0)(
+                    &done.stdout.bytes,
+                    oms_command_peer::process::StreamPhase::Final,
+                );
             }
             if let Some(out) = &mut stalled_out {
                 **out = stall.finish(done.stop);
