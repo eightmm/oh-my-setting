@@ -503,7 +503,8 @@ impl Protocol {
         fs::remove_file(&pending).map_err(|e| e.to_string())?;
         storage::sync_directory(root)?;
         self.record_startup(StartupPhase::ReadinessPublished);
-        let mut next_pulse = Instant::now() + Duration::from_secs(10);
+        let cache = events::EventsProjectionCache::new();
+        let mut next_pulse = Instant::now() + Duration::from_secs(60);
         let mut next_owner = Instant::now() + Duration::from_secs(1);
         loop {
             checkpoint(interrupted)?;
@@ -522,16 +523,7 @@ impl Protocol {
                     let _guard = events::lock::FileLock::acquire(&events::event_path(repo), flag)?;
                     acquired.store(true, Ordering::Relaxed);
                     self.read(repo, channel, expected)?;
-                    let (_, attempts) = events::load_projection(repo)?;
-                    Ok(attempts
-                        .iter()
-                        .find(|v| v.get("attempt_id") == scope.get("attempt"))
-                        .is_some_and(|v| {
-                            matches!(
-                                v.get("state").text(),
-                                Some("starting" | "working" | "verifying")
-                            )
-                        }))
+                    monitor_attempt_active(&cache, repo, flag, scope.get("attempt"))
                 });
                 match state {
                     Ok(false) => return Ok(()),
@@ -544,7 +536,7 @@ impl Protocol {
             if current >= next_pulse {
                 match self.pulse(repo, channel, expected, interrupted) {
                     Ok(false) => return Ok(()),
-                    Ok(true) => next_pulse = Instant::now() + Duration::from_secs(10),
+                    Ok(true) => next_pulse = Instant::now() + Duration::from_secs(60),
                     Err(error) if contention(&error) => {}
                     Err(error) => return Err(error),
                 }
@@ -797,6 +789,24 @@ fn write_empty(path: &Path, expected: &fs::Metadata, bytes: &[u8]) -> Result<()>
 fn contention(message: &str) -> bool {
     message.starts_with("could not acquire state lock for ")
 }
+fn monitor_attempt_active(
+    cache: &events::EventsProjectionCache,
+    repo: &Path,
+    interrupted: &AtomicBool,
+    attempt: &V,
+) -> Result<bool> {
+    let attempts = cache.list(repo, interrupted)?;
+    Ok(attempts
+        .iter()
+        .find(|v| v.get("attempt_id") == attempt)
+        .is_some_and(|v| {
+            matches!(
+                v.get("state").text(),
+                Some("starting" | "working" | "verifying")
+            )
+        }))
+}
+
 /// Bound the legacy one-second lock attempts without changing process-global
 /// environment or imposing a timer on normal command output.
 fn bounded<T>(
@@ -1121,6 +1131,63 @@ pub fn task_operation_with_controller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_cached_lookup_observes_append_and_rewritten_prefix() {
+        let repo = (0u32..)
+            .find_map(|i| {
+                let path = std::env::temp_dir()
+                    .join(format!("oms-monitor-cache-{}-{i}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => Some(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create test directory: {e}"),
+                }
+            })
+            .unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(repo.clone());
+        let path = events::event_path(&repo);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let row = |seq: u32, kind: &str, from: &str, to: &str| {
+            format!(
+                "{{\"schema\":1,\"event_id\":\"aevt_{seq:032x}\",\"ts\":\"2026-01-01T00:00:00Z\",\"attempt_id\":\"att_test\",\"seq\":{seq},\"event_type\":\"{kind}\",\"from_state\":{from},\"to_state\":\"{to}\"}}\n"
+            )
+        };
+        let initial = format!(
+            "{}{}{}",
+            row(1, "attempt.created", "null", "queued"),
+            row(2, "attempt.state_changed", "\"queued\"", "starting"),
+            row(3, "attempt.state_changed", "\"starting\"", "working")
+        );
+        fs::write(&path, &initial).unwrap();
+        let cache = events::EventsProjectionCache::new();
+        let stop = AtomicBool::new(false);
+        let attempt = V::from("att_test");
+        assert!(monitor_attempt_active(&cache, &repo, &stop, &attempt).unwrap());
+        let terminal = row(4, "attempt.state_changed", "\"working\"", "failed");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(terminal.as_bytes())
+            .unwrap();
+        assert!(!monitor_attempt_active(&cache, &repo, &stop, &attempt).unwrap());
+        fs::write(
+            &path,
+            format!(
+                "{initial}{}",
+                row(4, "attempt.state_changed", "\"working\"", "verifying")
+            ),
+        )
+        .unwrap();
+        assert!(monitor_attempt_active(&cache, &repo, &stop, &attempt).unwrap());
+    }
 
     #[test]
     fn startup_timeout_reports_last_confirmed_phase_with_bounded_timing() {
