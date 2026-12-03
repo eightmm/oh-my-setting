@@ -120,6 +120,7 @@ type TestCalls = std::rc::Rc<std::cell::RefCell<Vec<(String, String, Option<Valu
 pub struct TestTransport {
     calls: TestCalls,
     listed: std::rc::Rc<Value>,
+    interrupt_after_create: bool,
 }
 #[cfg(test)]
 impl std::fmt::Debug for TestTransport {
@@ -1059,6 +1060,15 @@ impl LiveTransport {
             LiveTransport::Test { state, .. } => {
                 let mut calls = state.calls.borrow_mut();
                 calls.push((method.into(), path.into(), payload.map(Value::copy)));
+                if method == "POST" && path == "/v1/pages" {
+                    if state.interrupt_after_create {
+                        interrupted.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(crate::json::json!({"id":"created"}));
+                }
+                if method == "POST" && path.ends_with("/query") {
+                    return Ok(crate::json::json!({"results":[]}));
+                }
                 if method == "GET" {
                     return Ok(state.listed.copy());
                 }
@@ -1758,6 +1768,7 @@ impl NotionExporter {
         aggregates: &Value,
         known_page_id: Option<&str>,
         recorded: Option<&[RecordedBlock]>,
+        record_blocks: bool,
         interrupted: &AtomicBool,
     ) -> Result<(String, Vec<RecordedBlock>), TransportError> {
         let redact = |value: &str| {
@@ -1998,7 +2009,14 @@ impl NotionExporter {
                 "icon": {"type": "emoji", "emoji": icon}
             });
             self.request("PATCH", &page_path, Some(&body), interrupted)?;
-            return Ok((page_id, final_blocks));
+            return Ok((
+                page_id,
+                if record_blocks {
+                    final_blocks
+                } else {
+                    Vec::new()
+                },
+            ));
         }
 
         // Create page: if > 1 child batch, defer setting final hash until all batches append cleanly
@@ -2070,6 +2088,9 @@ impl NotionExporter {
             )?;
         }
 
+        if !record_blocks || children.is_empty() {
+            return Ok((page_id, Vec::new()));
+        }
         let mut final_blocks = Vec::new();
         let mut list_path = format!("/v1/blocks/{}/children", url_quote(&page_id));
         let base_path = list_path.clone();
@@ -2077,7 +2098,6 @@ impl NotionExporter {
         loop {
             let response = match self.request("GET", &list_path, None, interrupted) {
                 Ok(response) => response,
-                Err(error) if interrupted.load(Ordering::Relaxed) => return Err(error),
                 Err(_) => {
                     final_blocks.clear();
                     break;
@@ -2615,6 +2635,32 @@ pub struct SyncOptions {
     pub max_per_tick: Option<usize>,
 }
 
+fn prune_closed_blocks(state: &mut Value, today_string: &str, week: &str) -> bool {
+    let mut changed = false;
+    if let Some(summaries) = state.at_mut("summaries").as_object_mut() {
+        for (_, entry) in summaries.iter_mut() {
+            let keep = (entry.at("kind").as_str().as_deref() == Some("daily")
+                && entry.at("period").as_str().as_deref() == Some(today_string))
+                || (entry.at("kind").as_str().as_deref() == Some("weekly")
+                    && entry.at("period").as_str().as_deref() == Some(week));
+            if !keep
+                && let Some(object) = entry.as_object()
+                && object.get("blocks").is_some()
+            {
+                changed = true;
+                let mut filtered = Map::new();
+                for (key, value) in object.iter() {
+                    if key != &"blocks".into() {
+                        filtered.insert(key.clone(), value.copy());
+                    }
+                }
+                *entry = Value::Object(filtered);
+            }
+        }
+    }
+    changed
+}
+
 pub fn sync_notion(
     store: &JournalStore,
     opts: &SyncOptions,
@@ -2664,23 +2710,8 @@ pub fn sync_notion(
         })
         .clamp(1, 200);
     let (today, today_string, week) = store.tz.local_date_and_week(now);
-    if let Some(summaries) = state.at_mut("summaries").as_object_mut() {
-        for (_, entry) in summaries.iter_mut() {
-            let keep = (entry.at("kind").as_str().as_deref() == Some("daily")
-                && entry.at("period").as_str().as_deref() == Some(&today_string))
-                || (entry.at("kind").as_str().as_deref() == Some("weekly")
-                    && entry.at("period").as_str().as_deref() == Some(&week));
-            if !keep && let Some(object) = entry.as_object() {
-                let mut filtered = Map::new();
-                for (key, value) in object.iter() {
-                    if key != &"blocks".into() {
-                        filtered.insert(key.clone(), value.copy());
-                    }
-                }
-                *entry = Value::Object(filtered);
-            }
-        }
-    }
+    let pruned = prune_closed_blocks(&mut state, &today_string, &week);
+    let mut wrote_state = false;
     let range = if let Some(days) = opts.recent_days {
         let start = today
             .checked_sub_signed(Duration::days(days - 1))
@@ -2774,6 +2805,8 @@ pub fn sync_notion(
                 &aggregates,
                 previous.at("page_id").as_str().as_deref(),
                 parse_recorded(previous.at("blocks")).as_deref(),
+                (row.kind == "daily" && row.period == today_string)
+                    || (row.kind == "weekly" && row.period == week),
                 interrupted,
             )
         })();
@@ -2841,6 +2874,10 @@ pub fn sync_notion(
             }
         };
         *state.at_mut("summaries").at_mut(&key) = entry;
+        atomic_write_bytes(&path, &pretty_json_bytes(&state)?)?;
+        wrote_state = true;
+    }
+    if pruned && !wrote_state {
         atomic_write_bytes(&path, &pretty_json_bytes(&state)?)?;
     }
     Ok(report)

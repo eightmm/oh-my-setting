@@ -248,6 +248,7 @@ fn executor_positions_chunks_and_deletes_after_inserts() {
             state: TestTransport {
                 calls: calls.clone(),
                 listed: std::rc::Rc::new(listed),
+                interrupt_after_create: false,
             },
         },
         settings,
@@ -285,6 +286,7 @@ fn executor_positions_chunks_and_deletes_after_inserts() {
             &crate::json::json!({}),
             Some("page"),
             Some(&old),
+            true,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -313,4 +315,83 @@ fn executor_positions_chunks_and_deletes_after_inserts() {
         Some("new2_99")
     );
     assert_eq!(calls[3].1, "/v1/blocks/stale");
+}
+
+#[test]
+fn prune_closed_blocks_only_when_present() {
+    let mut state = crate::json::json!({"summaries": {
+        "closed": {"kind":"daily", "period":"2026-01-01", "blocks": []},
+        "open": {"kind":"daily", "period":"2026-01-02", "blocks": []},
+        "weekly": {"kind":"weekly", "period":"2026-W01", "blocks": []}
+    }});
+    assert!(prune_closed_blocks(&mut state, "2026-01-02", "2026-W01"));
+    assert!(state.at("summaries").at("closed").get("blocks").is_none());
+    assert!(state.at("summaries").at("open").get("blocks").is_some());
+    assert!(state.at("summaries").at("weekly").get("blocks").is_some());
+    assert!(!prune_closed_blocks(&mut state, "2026-01-02", "2026-W01"));
+}
+
+#[test]
+fn create_records_only_when_requested_and_keeps_id_on_interruption() {
+    for (record, markdown, interrupt) in [
+        (false, "hello", false),
+        (true, "", false),
+        (true, "hello", true),
+    ] {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let exporter = NotionExporter {
+            transport: LiveTransport::Test {
+                api_version: NOTION_API_VERSION.into(),
+                state: TestTransport {
+                    calls: calls.clone(),
+                    listed: std::rc::Rc::new(crate::json::json!({"results":[]})),
+                    interrupt_after_create: interrupt,
+                },
+            },
+            settings: NotionSettings {
+                timeout_seconds: 1.0,
+                ..Default::default()
+            },
+            timeout: 1.0,
+            max_attempts: 1,
+            budget_seconds: 30.0,
+            started: Instant::now(),
+            schema_cache: std::cell::RefCell::new(None),
+        };
+        let schema = TargetSchema {
+            is_data_source: true,
+            target_id: "target".into(),
+            key_prop: "key".into(),
+            hash_prop: "hash".into(),
+            title_prop: "title".into(),
+            project_prop: None,
+            kind_prop: None,
+            period_prop: None,
+            blocker_prop: None,
+            sessions_prop: None,
+            commits_prop: None,
+            verified_prop: None,
+        };
+        let (page, blocks) = exporter
+            .upsert(
+                &schema,
+                "key",
+                "title",
+                "hash",
+                markdown,
+                "daily",
+                "period",
+                "project",
+                false,
+                &crate::json::json!({}),
+                None,
+                None,
+                record,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(page, "created");
+        assert!(blocks.is_empty());
+        assert!(!calls.borrow().iter().any(|call| call.0 == "GET"));
+    }
 }
