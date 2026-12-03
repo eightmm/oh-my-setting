@@ -108,7 +108,9 @@ No runtime path writes or repairs an entry.
   duplicate names, nonfinite numbers and malformed required fields fail.
 - Checksum: require exactly 64 lowercase hex bytes plus LF, matching manifest
   `artifacts.oms`; hash the executable once before any exec. Hash each listed
-  companion once too. The native binary never authenticates an unstarted verifier.
+  companion when full payload validation is requested. The front door defers
+  companion byte verification to the native binary, which verifies each helper
+  when it is needed for execution.
 - Source content: the build follows local dependencies from `oms`, bootstrap,
   runtime, graph, peer and landing native roots plus the `oms-command-state` and
   `oms-mcp-server` producers of the state-queue and MCP companions. It embeds their `src` trees,

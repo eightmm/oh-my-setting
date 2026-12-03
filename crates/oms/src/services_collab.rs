@@ -1147,6 +1147,10 @@ impl PeerExecutor for CollabServices<'_> {
 }
 
 impl PeerProcessExecutor for CollabServices<'_> {
+    fn graph_helper(&self) -> oms_command_peer::Result<Option<PathBuf>> {
+        crate::verified_companion("oms-graph-python-helper")
+            .map_err(|e| oms_command_peer::Error::new(2, e))
+    }
     fn council_parallelism(&self) -> usize {
         #[cfg(target_os = "linux")]
         if self.control.supervise_worker().is_empty() {
@@ -2394,7 +2398,7 @@ impl HookHostServices for HookHost {
         .map(|_| ())
     }
 
-    fn check_python_syntax(&self, path: &Path, source: &[u8]) -> Option<bool> {
+    fn check_python_syntax(&self, path: &Path, source: &[u8]) -> Result<Option<bool>, String> {
         crate::check_python_syntax_with_companion(path, source)
     }
     fn plan_services(&self) -> &(dyn oms_command_plan::Services + Sync) {
@@ -2913,11 +2917,12 @@ impl oms_command_lifecycle::Services for CollabServices<'_> {
             else {
                 return refuse(2, "source root is unavailable");
             };
-            let (_dir, expected_oms_digest) = match crate::validate_staged_payload(
+            let (_dir, expected_oms_digest, _) = match crate::validate_staged_payload(
                 &canonical_source,
                 std::ffi::OsStr::new(revision),
                 false,
                 None,
+                true,
             ) {
                 Ok(v) => v,
                 Err(e) => return refuse(2, e),

@@ -542,13 +542,6 @@ impl Parser for Python<'_> {
         })
     }
 }
-fn configured_helper(explicit: Option<&Path>) -> Option<PathBuf> {
-    explicit.map(Path::to_path_buf).or_else(|| {
-        std::env::var_os("OMS_GRAPH_PYTHON_HELPER")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-    })
-}
 fn validate_helper(path: Option<PathBuf>) -> Result<Option<PathBuf>> {
     if let Some(ref path) = path {
         if !path.is_absolute() {
@@ -733,7 +726,7 @@ fn build_from(
     let guard = lock.try_acquire().map_err(|e| Error::new(e.to_string()))?;
     let mut python = Python {
         session: None,
-        helper: validate_helper(configured_helper(explicit_helper))?,
+        helper: validate_helper(explicit_helper.map(Path::to_path_buf))?,
         max_bytes: 0,
         cancel,
     };
@@ -1001,7 +994,7 @@ pub(super) fn revision_nodes(
     explicit_helper: Option<&Path>,
     cancel: &AtomicBool,
 ) -> Result<Vec<Value>> {
-    selected_source_nodes(path, text, configured_helper(explicit_helper), cancel)
+    selected_source_nodes(path, text, explicit_helper.map(Path::to_path_buf), cancel)
 }
 
 // The panel supplies only the packaged helper from its native caller. A
@@ -1228,7 +1221,7 @@ pub(super) fn fallback_graph(
     let cache = cache_open(&state, false).ok().flatten();
     let mut python = Python {
         session: None,
-        helper: validate_helper(configured_helper(helper_path))?,
+        helper: validate_helper(helper_path.map(Path::to_path_buf))?,
         max_bytes: 0,
         cancel,
     };
