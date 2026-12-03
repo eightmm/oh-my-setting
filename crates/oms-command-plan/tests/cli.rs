@@ -411,6 +411,52 @@ fn status_checks_completion_refs_in_stable_creation_order() {
 }
 
 #[test]
+fn storage_group_proof_is_local_to_each_operation() {
+    use oms_command_plan::storage::Store;
+    use std::cell::Cell;
+    use std::os::unix::fs::PermissionsExt;
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+        static UNSAFE: Cell<bool> = const { Cell::new(false) };
+    }
+    fn resolve(gid: u32) -> oms_command_plan::Result<GroupMembership> {
+        COUNT.set(COUNT.get() + 1);
+        let uid = rustix::process::getuid().as_raw();
+        Ok(GroupMembership {
+            gid,
+            explicit_member_uids: if UNSAFE.get() {
+                vec![uid.wrapping_add(1)]
+            } else {
+                vec![uid]
+            },
+            primary_member_uids: vec![uid],
+        })
+    }
+    let tmp = Tmp::new();
+    let repo = repo(&tmp);
+    let dir = repo.join("state");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("ledger");
+    fs::write(&file, b"{}\n").unwrap();
+    for path in [&repo, &dir] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o775)).unwrap();
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+    let store = Store::open(&repo)
+        .unwrap()
+        .with_group_resolver(Some(resolve));
+    store.snapshot("state/ledger", 100, false).unwrap();
+    assert_eq!(COUNT.replace(0), 1);
+    store
+        .append("state/ledger", &oms_command_plan::json::object([]))
+        .unwrap();
+    assert_eq!(COUNT.replace(0), 1);
+    UNSAFE.set(true);
+    assert!(store.snapshot("state/ledger", 100, false).is_err());
+    assert_eq!(COUNT.get(), 1);
+}
+
+#[test]
 fn status_snapshot_for_rechecks_after_projecting_expected_plan() {
     use oms_command_plan::{Action, Context, Plan, Request, json};
     use std::cell::Cell;
@@ -430,7 +476,7 @@ fn status_snapshot_for_rechecks_after_projecting_expected_plan() {
                 let count = GROUP_CHECKS.get() + 1;
                 GROUP_CHECKS.set(count);
                 // The first proof for the issue cache occurs inside status rendering.
-                if count == 3
+                if count == 2
                     && let Some(path) = CHANGE_PLAN.take()
                 {
                     fs::write(path, br#"{"schema":3,"tasks":{}}"#).unwrap();
@@ -467,22 +513,22 @@ fn status_snapshot_for_rechecks_after_projecting_expected_plan() {
     let status = plan.status_snapshot_for(raw).unwrap();
     assert_eq!(status.text("plan_sha256"), json::sha(raw));
     assert_eq!(status.get("task_count").int().unwrap(), 1);
-    // Two proofs per Plan load plus two for the cache read.
-    assert_eq!(GROUP_CHECKS.replace(0), 6);
+    // Each Plan load and cache read obtains a fresh proof.
+    assert_eq!(GROUP_CHECKS.replace(0), 3);
     assert_eq!(status, plan.status_snapshot().unwrap());
-    assert_eq!(GROUP_CHECKS.replace(0), 4);
+    assert_eq!(GROUP_CHECKS.replace(0), 2);
 
     let stale = plan.status_snapshot_for(b"stale").unwrap_err();
     assert_eq!(
         (stale.code, stale.message.as_str()),
         (2, "plan changed during projection")
     );
-    assert_eq!(GROUP_CHECKS.replace(0), 2);
+    assert_eq!(GROUP_CHECKS.replace(0), 1);
 
     CHANGE_PLAN.set(Some(active));
     let drift = plan.status_snapshot_for(raw).unwrap_err();
     assert_eq!(drift, stale);
-    assert_eq!(GROUP_CHECKS.get(), 6);
+    assert_eq!(GROUP_CHECKS.get(), 3);
     assert!(CHANGE_PLAN.take().is_none());
 }
 
