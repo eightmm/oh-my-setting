@@ -1473,26 +1473,14 @@ fn classify_relay_subdir(
             let Ok(year_i32) = i32::try_from(year) else {
                 return Some((None, RelayDirLevel::Other));
             };
-            let Some(end) = chrono::NaiveDate::from_ymd_opt(year_i32, 12, 31) else {
-                return Some((None, RelayDirLevel::Other));
-            };
-            if cutoff.is_some_and(|c| end < c) {
-                return None;
-            }
             Some((Some(year), RelayDirLevel::Year(year_i32)))
         }
         RelayDirLevel::Year(year) => {
             let Some(month) = parse_fixed_digits(name, 2) else {
                 return Some((None, RelayDirLevel::Other));
             };
-            let Some(end) = (28..=31)
-                .rev()
-                .find_map(|d| chrono::NaiveDate::from_ymd_opt(year, month, d))
-            else {
+            if !(1..=12).contains(&month) {
                 return Some((None, RelayDirLevel::Other));
-            };
-            if cutoff.is_some_and(|c| end < c) {
-                return None;
             }
             Some((Some(month), RelayDirLevel::Month(year, month)))
         }
@@ -2332,6 +2320,8 @@ mod tests {
         let future = write_fresh(sessions.join("2026/03/21/future.jsonl"));
         let non_date = write_fresh(sessions.join("misc/non_date.jsonl"));
         let invalid_date = write_fresh(sessions.join("2026/02/30/invalid_date.jsonl"));
+        let invalid_in_old_month = write_fresh(sessions.join("2026/01/32/fresh.jsonl"));
+        let non_date_in_old_year = write_fresh(sessions.join("2025/misc/fresh.jsonl"));
         let _zst = write_fresh(sessions.join("2026/03/20/archive.jsonl.zst"));
 
         let ext_dir = external.join("linked");
@@ -2351,6 +2341,8 @@ mod tests {
             future.clone(),
             non_date.clone(),
             invalid_date.clone(),
+            invalid_in_old_month.clone(),
+            non_date_in_old_year.clone(),
         ]
         .into_iter()
         .collect();
@@ -2368,6 +2360,8 @@ mod tests {
             future,
             non_date,
             invalid_date,
+            invalid_in_old_month,
+            non_date_in_old_year,
         ]
         .into_iter()
         .collect();
@@ -2393,14 +2387,21 @@ mod tests {
         }
         let older = sessions.join("2026/03/10/older.jsonl");
         let newest = sessions.join("2026/03/20/newest.jsonl");
+        let late = sessions.join("misc/late.jsonl");
         fs::create_dir_all(older.parent().unwrap()).unwrap();
         fs::create_dir_all(newest.parent().unwrap()).unwrap();
+        fs::create_dir_all(late.parent().unwrap()).unwrap();
         fs::write(&older, b"").unwrap();
         fs::write(&newest, b"").unwrap();
+        fs::write(&late, b"").unwrap();
 
-        // Budget of 6 reads: root(2: 2025, 2026) + 2026(1: 03) + 03(2: 10, 20) + 20(1: newest).
-        // If 2025 had been opened, its entries would exhaust the budget before reaching 2026/03/20.
-        let found = relay_rollout_files_bounded(&sessions, now, 86400, 6);
-        assert_eq!(found, vec![newest]);
+        // Budget of 7 reads: root(3: 2025, 2026, misc) + 2026(1: 03) + 03(2: 10, 20) + 20(1: newest).
+        let found = relay_rollout_files_bounded(&sessions, now, 86400, 7);
+        assert_eq!(found, vec![newest.clone()]);
+
+        // Budget of 11 reads: previous 7 + 10(1: older) + 2025(1: 12) + 12(1: 31, pruned) + misc(1: late).
+        // If 2025/12/31 were opened, its 20 entries would exhaust the budget before reaching misc/late.jsonl.
+        let found = relay_rollout_files_bounded(&sessions, now, 86400, 11);
+        assert_eq!(found, vec![newest, older, late]);
     }
 }
