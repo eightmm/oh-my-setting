@@ -1812,7 +1812,7 @@ impl<'a> Room<'a> {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         let prefilter = filter
             .then(|| {
-                regex::bytes::RegexBuilder::new(&format!("{}|{}", consumer, regex::escape(r"\u")))
+                regex::bytes::RegexBuilder::new(&format!(r"{}|\\u00(?:3[0-9]|6[1-6])", consumer))
                     .unicode(false)
                     .build()
                     .ok()
@@ -2973,7 +2973,7 @@ mod optimization_tests {
             .unwrap();
         writeln!(
             file,
-            "{}\n{{broken}}\n{}",
+            "{}\n{{broken é \\ud800}}\n{}",
             " ".repeat(20_000),
             " ".repeat(20_000)
         )
