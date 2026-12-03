@@ -1129,10 +1129,11 @@ fn validate_staged_payload_inner(
             #[cfg(target_os = "linux")]
             if check_current_exe {
                 use std::os::unix::fs::MetadataExt;
-                if let (Ok(hashed), Some(running)) = (file.metadata(), running.as_ref()) {
-                    if hashed.dev() == running.dev() && hashed.ino() == running.ino() {
-                        *verified_identity = Some((actual.clone(), hashed.dev(), hashed.ino()));
-                    }
+                if let (Ok(hashed), Some(running)) = (file.metadata(), running.as_ref())
+                    && hashed.dev() == running.dev()
+                    && hashed.ino() == running.ino()
+                {
+                    *verified_identity = Some((actual.clone(), hashed.dev(), hashed.ino()));
                 }
             }
             oms_digest = Some(actual);

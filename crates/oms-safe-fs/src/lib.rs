@@ -996,16 +996,16 @@ fn splice_verified_self_with(
     {
         return argv;
     }
-    if let Ok(prefix) = parse_dispatch_prefix(&argv[1..]) {
-        if prefix.verified_oms.is_none() {
-            argv.splice(
-                prefix.delimiter + 1..prefix.delimiter + 1,
-                [
-                    "--verified-oms".into(),
-                    format!("{digest}:{dev}:{ino}").into(),
-                ],
-            );
-        }
+    if let Ok(prefix) = parse_dispatch_prefix(&argv[1..])
+        && prefix.verified_oms.is_none()
+    {
+        argv.splice(
+            prefix.delimiter + 1..prefix.delimiter + 1,
+            [
+                "--verified-oms".into(),
+                format!("{digest}:{dev}:{ino}").into(),
+            ],
+        );
     }
     argv
 }
