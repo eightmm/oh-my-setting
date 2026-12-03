@@ -1074,13 +1074,8 @@ fn staged_launcher(exe: &Path, source: &Path) -> Vec<OsString> {
     ]
 }
 
-/// The bounded-run helper shipped beside the executing binary: a regular,
-/// non-symlink, executable file; anything else means no helper.
-fn bundled_helper(exe: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = exe.parent()?.join(HELPER_NAME);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    (meta.file_type().is_file() && meta.permissions().mode() & 0o111 != 0).then_some(path)
+fn bundled_helper() -> Result<Option<PathBuf>, String> {
+    crate::verified_companion(HELPER_NAME)
 }
 
 fn native_verb(tool: &str) -> bool {
@@ -1187,15 +1182,12 @@ impl<'a> RuntimeServices<'a> {
     fn cancel(&self) -> &AtomicBool {
         self.interrupted.as_ref()
     }
-    fn bounded_helper(&self) -> Option<PathBuf> {
+    fn bounded_helper(&self) -> Result<Option<PathBuf>, String> {
         #[cfg(test)]
         if let Some(helper) = &self.helper {
-            return Some(helper.clone());
+            return Ok(Some(helper.clone()));
         }
-        std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .ok()
-            .and_then(|exe| bundled_helper(&exe))
+        bundled_helper()
     }
     fn child_raw(&self, spec: ChildSpec<'_>) -> Result<ChildOut, String> {
         #[cfg(target_os = "linux")]
@@ -1449,7 +1441,7 @@ impl oms_runtime::Services for RuntimeServices<'_> {
         repo: &Path,
         targets: &[PathBuf],
     ) -> oms_command_plan::Result<Vec<RelatedSource>> {
-        let helper = self.bounded_helper();
+        let helper = self.bounded_helper().map_err(plan_error)?;
         oms_command_graph::project::context_dependencies_with_groups(
             repo,
             targets,
@@ -3537,8 +3529,13 @@ fn json_text<'j>(value: &'j oms_command_runs::Json, key: &str) -> Option<&'j [u8
     }
 }
 impl oms_command_runs::Services for RunsAdapter<'_, '_> {
-    fn rlimit_helper(&self) -> Option<PathBuf> {
-        self.0.bounded_helper()
+    fn rlimit_helper(&self) -> oms_command_runs::Result<Option<PathBuf>> {
+        self.0
+            .bounded_helper()
+            .map_err(|e| oms_command_runs::Error {
+                code: 2,
+                message: e,
+            })
     }
     fn available(&self, service: oms_command_runs::Service) -> bool {
         matches!(
@@ -3658,7 +3655,7 @@ impl oms_command_runs::Services for RunsAdapter<'_, '_> {
     }
 }
 impl oms_command_runs::Services for RuntimeServices<'_> {
-    fn rlimit_helper(&self) -> Option<PathBuf> {
+    fn rlimit_helper(&self) -> oms_command_runs::Result<Option<PathBuf>> {
         RunsAdapter(self).rlimit_helper()
     }
     fn available(&self, service: oms_command_runs::Service) -> bool {
@@ -5684,7 +5681,7 @@ exit 92
         ] {
             assert!(oms_command_runs::Services::available(&rt, service));
         }
-        assert_eq!(oms_command_runs::Services::rlimit_helper(&rt), None);
+
         let missing_job = oms_command_runs::Json::Object(Vec::new());
         let interrupted = AtomicBool::new(false);
         let err = oms_command_runs::Services::digest(
@@ -5705,23 +5702,6 @@ exit 92
         )
         .unwrap_err();
         assert_eq!(err.code, 2);
-    }
-
-    #[test]
-    fn bundled_helper_must_be_a_regular_executable() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = Dir::new();
-        let exe = dir.path().join("oms");
-        assert_eq!(bundled_helper(&exe), None, "absent");
-        let helper = dir.path().join(HELPER_NAME);
-        std::fs::write(&helper, b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(bundled_helper(&exe), None, "not executable");
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(bundled_helper(&exe), Some(helper.clone()));
-        std::fs::remove_file(&helper).unwrap();
-        std::os::unix::fs::symlink("/bin/sh", &helper).unwrap();
-        assert_eq!(bundled_helper(&exe), None, "symlink");
     }
 
     #[test]

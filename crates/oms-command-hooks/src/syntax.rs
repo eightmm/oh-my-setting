@@ -73,7 +73,11 @@ pub fn run(raw: &[u8], ctx: &Context<'_>) -> Output {
         }
     }
     if let Some(error) = check_error {
-        return out(json_line(&json!({"decision":"block", "reason":error})));
+        return (
+            2,
+            json_line(&json!({"decision":"block", "reason":error})),
+            format!("error: {error}\n").into_bytes(),
+        );
     }
     let mut parts = Vec::new();
     if !collaboration.is_empty() {

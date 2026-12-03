@@ -2209,7 +2209,7 @@ fn syntax_guard_checks_python_through_the_host_parser() {
         &cancel,
         &host,
     );
-    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(code, 2, "stderr: {}", String::from_utf8_lossy(&stderr));
     let output: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
     assert_eq!(output["decision"], "block");
     assert!(

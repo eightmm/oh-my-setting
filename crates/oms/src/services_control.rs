@@ -1903,6 +1903,9 @@ impl oms_command_landing::Services for ControlServices<'_> {
 }
 
 impl oms_command_state::HostServices for ControlServices<'_> {
+    fn queue_worker(&self) -> oms_command_state::Result<Option<PathBuf>> {
+        crate::verified_companion("oms-state-queue-worker").map_err(|e| state_err(2, e))
+    }
     fn begin_panel_snapshot(&self) -> Option<Box<dyn oms_command_state::PanelSnapshotScope + '_>> {
         Some(Box::new(
             crate::services_runtime::PanelSnapshotGroupScope::new(),

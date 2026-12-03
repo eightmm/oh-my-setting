@@ -115,7 +115,7 @@ impl oms_command_runs::Services for Dummy {}
 fn unbounded_execution_does_not_resolve_rlimit_helper() {
     struct UnexpectedHelper;
     impl oms_command_runs::Services for UnexpectedHelper {
-        fn rlimit_helper(&self) -> Option<PathBuf> {
+        fn rlimit_helper(&self) -> oms_command_runs::Result<Option<PathBuf>> {
             panic!("unbounded execution must not resolve the helper")
         }
     }
@@ -3019,4 +3019,33 @@ fn partial_receipts_survive_compaction_until_the_fingerprint_retires() {
     put(repo.path(), ".oms/failures.jsonl", &closed, 0o600);
     assert_eq!(open(repo.path()), 0);
     assert!(apply().is_empty());
+}
+
+#[test]
+fn bounded_execution_propagates_helper_verification_error() {
+    struct Rejected;
+    impl oms_command_runs::Services for Rejected {
+        fn rlimit_helper(&self) -> oms_command_runs::Result<Option<PathBuf>> {
+            Err(oms_command_runs::Error::usage("helper verification failed"))
+        }
+    }
+    let repo = TempRepo::new();
+    let stop = AtomicBool::new(false);
+    let policy = oms_command_runs::process::ProcessPolicy {
+        rlimit_as: Some(1024),
+        ..Default::default()
+    };
+    let err = oms_command_state::helpers::bounded(
+        &["/bin/true".into()],
+        repo.path(),
+        &stop,
+        std::time::Duration::from_secs(5),
+        &policy,
+        &Rejected,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .err()
+    .expect("verification must fail");
+    assert!(err.message.contains("helper verification failed"));
 }

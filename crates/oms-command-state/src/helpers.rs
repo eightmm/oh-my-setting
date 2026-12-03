@@ -167,8 +167,8 @@ pub fn bounded(
 ) -> Result<oms_command_runs::process::Output> {
     let native = oms_command_runs::Context::new(cwd, interrupted).map_err(|e| error(e.code, e))?;
     let mut policy = policy.clone();
-    if policy.rlimit_as.is_some() {
-        policy.rlimit_helper = services.rlimit_helper().or(policy.rlimit_helper);
+    if policy.rlimit_as.is_some() && policy.rlimit_helper.is_none() {
+        policy.rlimit_helper = services.rlimit_helper().map_err(|e| error(e.code, e))?;
     }
     oms_command_runs::process::execute_with_policy(
         &native,

@@ -1147,6 +1147,10 @@ impl PeerExecutor for CollabServices<'_> {
 }
 
 impl PeerProcessExecutor for CollabServices<'_> {
+    fn graph_helper(&self) -> oms_command_peer::Result<Option<PathBuf>> {
+        crate::verified_companion("oms-graph-python-helper")
+            .map_err(|e| oms_command_peer::Error::new(2, e))
+    }
     fn council_parallelism(&self) -> usize {
         #[cfg(target_os = "linux")]
         if self.control.supervise_worker().is_empty() {

@@ -625,6 +625,9 @@ impl TeamLaunchBinding<'_> {
     }
 }
 pub trait Executor: Sync {
+    fn graph_helper(&self) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
     /// Maximum independent Council seats whose child cleanup this host can
     /// preserve concurrently. Sync alone does not grant process-wide subreaper
     /// ownership; embedded/default executors retain serial calls.
