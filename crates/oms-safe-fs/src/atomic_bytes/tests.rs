@@ -1199,6 +1199,7 @@ fn private_create_rejects_late_collision_without_overwriting() {
             Ok(())
         },
         true,
+        true,
     );
     assert_eq!(result, Err(refused(ByteError::ExistenceMismatch)));
     assert_eq!(std::fs::read(&path).unwrap(), b"concurrent");
@@ -1365,4 +1366,122 @@ fn sync_parent_requires_a_safe_existing_leaf_and_reports_fsync_failure() {
         });
         assert_eq!(result, Err(ByteError::Changed), "{action}");
     }
+}
+
+#[test]
+fn atomic_mutate_volatile_skips_publication_fsyncs_while_durable_syncs() {
+    let f = Fixture::new();
+    let root = Root::open(&f.0).unwrap();
+    let mut opts = options();
+    opts.create_parent = true;
+
+    let mut create_stages = Vec::new();
+    let created: Result<_, MutationError<Infallible>> = root.mutate_volatile_with(
+        Path::new("sub/file"),
+        opts,
+        |_| Ok(b"v1".to_vec()),
+        |stage| {
+            create_stages.push(stage);
+            if matches!(stage, Stage::BeforeFileSync | Stage::BeforeDirectorySync) {
+                return Err(Errno::IO);
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(
+        created.unwrap(),
+        MutationOutcome {
+            bytes: b"v1".to_vec(),
+            disposition: MutationDisposition::Created,
+        }
+    );
+    assert_eq!(std::fs::read(f.0.join("sub/file")).unwrap(), b"v1");
+    assert_eq!(names(&f.0.join("sub")), [OsString::from("file")]);
+    assert!(create_stages.contains(&Stage::BeforeParentSync));
+    assert!(create_stages.contains(&Stage::BeforePublish));
+    assert!(create_stages.contains(&Stage::Rename));
+    assert!(!create_stages.contains(&Stage::BeforeFileSync));
+    assert!(!create_stages.contains(&Stage::BeforeDirectorySync));
+
+    let mut replace_stages = Vec::new();
+    let replaced: Result<_, MutationError<Infallible>> = root.mutate_volatile_with(
+        Path::new("sub/file"),
+        opts,
+        |_| Ok(b"v2".to_vec()),
+        |stage| {
+            replace_stages.push(stage);
+            if matches!(stage, Stage::BeforeFileSync | Stage::BeforeDirectorySync) {
+                return Err(Errno::IO);
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(
+        replaced.unwrap(),
+        MutationOutcome {
+            bytes: b"v2".to_vec(),
+            disposition: MutationDisposition::Replaced,
+        }
+    );
+    assert_eq!(std::fs::read(f.0.join("sub/file")).unwrap(), b"v2");
+    assert_eq!(names(&f.0.join("sub")), [OsString::from("file")]);
+    assert!(replace_stages.contains(&Stage::Rename));
+    assert!(!replace_stages.contains(&Stage::BeforeFileSync));
+    assert!(!replace_stages.contains(&Stage::BeforeDirectorySync));
+
+    let public_replaced: Result<_, MutationError<Infallible>> =
+        root.atomic_mutate_volatile(Path::new("sub/file"), opts, |_| Ok(b"v3".to_vec()));
+    assert_eq!(
+        public_replaced.unwrap(),
+        MutationOutcome {
+            bytes: b"v3".to_vec(),
+            disposition: MutationDisposition::Replaced,
+        }
+    );
+    assert_eq!(std::fs::read(f.0.join("sub/file")).unwrap(), b"v3");
+    let unchanged: Result<_, MutationError<Infallible>> =
+        root.atomic_mutate_volatile(Path::new("sub/file"), opts, |_| Ok(b"v3".to_vec()));
+    assert_eq!(
+        unchanged.unwrap(),
+        MutationOutcome {
+            bytes: b"v3".to_vec(),
+            disposition: MutationDisposition::Unchanged,
+        }
+    );
+
+    let mut durable_create_stages = Vec::new();
+    let durable_created: Result<_, MutationError<Infallible>> = root.mutate_with(
+        Path::new("durable"),
+        options(),
+        |_| Ok(b"d1".to_vec()),
+        |stage| {
+            durable_create_stages.push(stage);
+            Ok(())
+        },
+    );
+    assert_eq!(
+        durable_created.unwrap().disposition,
+        MutationDisposition::Created
+    );
+    assert_eq!(std::fs::read(f.0.join("durable")).unwrap(), b"d1");
+    assert!(durable_create_stages.contains(&Stage::BeforeFileSync));
+    assert!(durable_create_stages.contains(&Stage::BeforeDirectorySync));
+
+    let mut durable_replace_stages = Vec::new();
+    let durable_replaced: Result<_, MutationError<Infallible>> = root.mutate_with(
+        Path::new("durable"),
+        options(),
+        |_| Ok(b"d2".to_vec()),
+        |stage| {
+            durable_replace_stages.push(stage);
+            Ok(())
+        },
+    );
+    assert_eq!(
+        durable_replaced.unwrap().disposition,
+        MutationDisposition::Replaced
+    );
+    assert_eq!(std::fs::read(f.0.join("durable")).unwrap(), b"d2");
+    assert!(durable_replace_stages.contains(&Stage::BeforeFileSync));
+    assert!(durable_replace_stages.contains(&Stage::BeforeDirectorySync));
 }
