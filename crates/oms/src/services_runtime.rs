@@ -1096,6 +1096,12 @@ fn sha_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn graph_context_helper(
+    verify: impl FnOnce(&str) -> Result<Option<PathBuf>, String>,
+) -> Result<Option<PathBuf>, String> {
+    verify("oms-graph-python-helper")
+}
+
 /// Native runtime host adapter. Read-only producers forward to the owning
 /// crates; mutations run under the owner's lock; where no compiled native
 /// producer exists the method refuses instead of reporting success.
@@ -1441,7 +1447,7 @@ impl oms_runtime::Services for RuntimeServices<'_> {
         repo: &Path,
         targets: &[PathBuf],
     ) -> oms_command_plan::Result<Vec<RelatedSource>> {
-        let helper = self.bounded_helper().map_err(plan_error)?;
+        let helper = graph_context_helper(crate::verified_companion).map_err(plan_error)?;
         oms_command_graph::project::context_dependencies_with_groups(
             repo,
             targets,
@@ -3828,6 +3834,15 @@ impl RuntimeServices<'_> {
 #[cfg(test)]
 mod group_tests {
     use super::*;
+
+    #[test]
+    fn context_dependencies_requests_graph_companion() {
+        let result = graph_context_helper(|name| {
+            assert_eq!(name, "oms-graph-python-helper");
+            Err("verification failed".into())
+        });
+        assert!(result.is_err());
+    }
 
     #[test]
     fn colon_group_and_account_parsers_resolve_members_and_fail_closed() {

@@ -1130,6 +1130,10 @@ struct CompanionIdentity {
     dev: u64,
     ino: u64,
     size: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u64,
     mtime: i64,
     mtime_nsec: i64,
     ctime: i64,
@@ -1142,11 +1146,26 @@ impl CompanionIdentity {
             dev: meta.dev(),
             ino: meta.ino(),
             size: meta.size(),
+            mode: meta.mode(),
+            uid: meta.uid(),
+            gid: meta.gid(),
+            nlink: meta.nlink(),
             mtime: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
             ctime: meta.ctime(),
             ctime_nsec: meta.ctime_nsec(),
         }
+    }
+    fn cacheable(&self) -> bool {
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        let now_ns = now.as_nanos() as i128;
+        [(self.mtime, self.mtime_nsec), (self.ctime, self.ctime_nsec)]
+            .into_iter()
+            .all(|(sec, nsec)| {
+                now_ns - (i128::from(sec) * 1_000_000_000 + i128::from(nsec)) >= 2_000_000_000
+            })
     }
 }
 static COMPANIONS: std::sync::OnceLock<CompanionState> = std::sync::OnceLock::new();
@@ -1176,26 +1195,34 @@ fn verify_companion(state: Option<&CompanionState>, name: &str) -> Result<Option
         return Ok(None);
     };
     let path = state.dir.join(name);
-    let mut cache = state.cache.lock().map_err(|_| failure())?;
     let metadata = std::fs::symlink_metadata(&path).map_err(|_| failure())?;
     let identity = CompanionIdentity::from_metadata(&metadata);
-    if metadata.file_type().is_file() && cache.get(name) == Some(&identity) {
-        return Ok(Some(path));
+    if !metadata.file_type().is_file() {
+        return Err(failure());
     }
-    cache.remove(name);
+    {
+        let mut cache = state.cache.lock().map_err(|_| failure())?;
+        if identity.cacheable() && cache.get(name) == Some(&identity) {
+            return Ok(Some(path));
+        }
+        cache.remove(name);
+    }
     let fd = rustix::fs::open(
         &path,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK,
         rustix::fs::Mode::empty(),
     )
     .map_err(|_| failure())?;
     let mut file = std::fs::File::from(fd);
     let before = file.metadata().map_err(|_| failure())?;
     if !before.is_file()
-        || before.uid() != rustix::process::geteuid().as_raw()
+        || (before.uid() != 0 && before.uid() != rustix::process::geteuid().as_raw())
         || before.nlink() != 1
         || before.mode() & 0o111 == 0
-        || before.mode() & 0o002 != 0
+        || before.mode() & 0o6022 != 0
     {
         return Err(failure());
     }
@@ -1215,7 +1242,13 @@ fn verify_companion(state: Option<&CompanionState>, name: &str) -> Result<Option
     {
         return Err(failure());
     }
-    cache.insert(name.to_owned(), identity);
+    if identity.cacheable() {
+        state
+            .cache
+            .lock()
+            .map_err(|_| failure())?
+            .insert(name.to_owned(), identity);
+    }
     Ok(Some(path))
 }
 
@@ -1223,17 +1256,24 @@ pub(crate) fn check_python_syntax_with_companion(
     path: &Path,
     source: &[u8],
 ) -> Result<Option<bool>, String> {
-    let Some(helper) = verified_companion("oms-graph-python-helper")? else {
+    check_python_syntax_with_state(COMPANIONS.get(), path, source)
+}
+
+fn check_python_syntax_with_state(
+    state: Option<&CompanionState>,
+    path: &Path,
+    source: &[u8],
+) -> Result<Option<bool>, String> {
+    let Some(helper) = verify_companion(state, "oms-graph-python-helper")? else {
         return Ok(None);
     };
-    oms_command_graph::check_python_syntax(
+    Ok(oms_command_graph::check_python_syntax(
         &helper,
         path,
         source,
         std::time::Duration::from_secs(10),
     )
-    .map(Some)
-    .map_err(|error| error.to_string())
+    .ok())
 }
 
 const MCP_HANDOFF_ENV: &str = "OMS_MCP_HANDOFF";
@@ -2319,20 +2359,22 @@ mod tests {
             verify_companion(Some(&state), "oms-supervisor").unwrap(),
             Some(path.clone())
         );
-        // Alter the expected digest to prove the unchanged identity uses the cache.
+        // Recent timestamps must never produce a cache hit.
         let mut state = state;
         state
             .digests
             .insert("oms-supervisor".into(), "0".repeat(64));
-        assert!(verify_companion(Some(&state), "oms-supervisor").is_ok());
+        assert!(verify_companion(Some(&state), "oms-supervisor").is_err());
         std::fs::write(&path, b"changed").unwrap();
         assert!(verify_companion(Some(&state), "oms-supervisor").is_err());
         state.digests.insert(
             "oms-supervisor".into(),
             format!("{:x}", Sha256::digest(b"changed")),
         );
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o757)).unwrap();
-        assert!(verify_companion(Some(&state), "oms-supervisor").is_err());
+        for mode in [0o757, 0o775, 0o4755, 0o2755] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(verify_companion(Some(&state), "oms-supervisor").is_err());
+        }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let link = dir.join("other");
         std::fs::hard_link(&path, &link).unwrap();
@@ -2340,6 +2382,36 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         symlink(&link, &path).unwrap();
         assert!(verify_companion(Some(&state), "oms-supervisor").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn companion_python_syntax_no_verdict_and_verification_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oms-companion-syntax-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = dir.join("oms-graph-python-helper");
+        std::fs::write(&helper, b"helper").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut state = CompanionState {
+            dir: dir.clone(),
+            digests: [(
+                "oms-graph-python-helper".into(),
+                format!("{:x}", Sha256::digest(b"helper")),
+            )]
+            .into(),
+            cache: std::sync::Mutex::new(Default::default()),
+        };
+        let path = Path::new("source.py");
+        assert_eq!(
+            check_python_syntax_with_state(Some(&state), path, b"# coding: latin-1\nx = '\xff'\n")
+                .unwrap(),
+            None
+        );
+        state
+            .digests
+            .insert("oms-graph-python-helper".into(), "0".repeat(64));
+        assert!(check_python_syntax_with_state(Some(&state), path, b"x = 1\n").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
