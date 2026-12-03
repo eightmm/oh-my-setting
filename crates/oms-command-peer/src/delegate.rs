@@ -931,6 +931,125 @@ fn rewrite_worktree_paths(bytes: &[u8], roots: &[PathBuf]) -> Vec<u8> {
     out
 }
 
+/// `seeded` adds the exact-path restrictions of a retained-candidate repair;
+/// every other delegation keeps its original fence.
+fn protected_or_out_of_scope(
+    name: &str,
+    plan: Option<&crate::plan_delegate::BoundDelegate>,
+    scope: &[String],
+    seeded: bool,
+) -> bool {
+    seeded && (name.is_empty() || name.starts_with('"') || name.chars().any(|c| c.is_control()))
+        || name.starts_with(".git/")
+        || name == ".git"
+        || name.starts_with(".oms/")
+        || name == ".oms"
+        || plan.is_some_and(|bound| bound.forbidden(name).unwrap_or(true))
+        || !scope.is_empty()
+            && !scope
+                .iter()
+                .any(|s| oms_contract_markdown::scope::matches(name, s).unwrap_or(false))
+}
+
+/// Bound on the path inventory of one retained candidate.
+const SEED_LISTING_LIMIT: usize = 1024 * 1024;
+const SEED_PATH_LIMIT: usize = 4096;
+
+/// Every path a retained candidate touches, on both sides of a rename or copy.
+/// `git apply --numstat -z` names one side of such an entry; the reverse
+/// listing names the other, so the union is the whole inventory.
+fn seed_paths(patch: &[u8], repo: &Path, context: &Context<'_>) -> Result<Vec<String>> {
+    seed_inventory(patch, |argv, input| {
+        process::git_input(context, repo, argv, Some(input))
+    })
+}
+fn seed_inventory(
+    patch: &[u8],
+    run: impl Fn(&[&str], Vec<u8>) -> Result<Vec<u8>>,
+) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for reverse in [false, true] {
+        let mut argv = vec!["apply", "--numstat", "-z", "--binary"];
+        if reverse {
+            argv.push("-R");
+        }
+        for name in parse_numstat(&run(&argv, patch.to_vec())?)? {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    if names.len() > SEED_PATH_LIMIT {
+        return fail("seed patch changes too many paths");
+    }
+    Ok(names)
+}
+fn parse_numstat(listed: &[u8]) -> Result<Vec<String>> {
+    if listed.len() > SEED_LISTING_LIMIT {
+        return fail("seed patch listing exceeds its bound");
+    }
+    let mut names = Vec::new();
+    let mut rest = listed;
+    while !rest.is_empty() {
+        let end = rest
+            .iter()
+            .position(|b| *b == 0)
+            .ok_or_else(|| Error::new(2, "seed patch listing is malformed"))?;
+        let text = std::str::from_utf8(&rest[..end])
+            .map_err(|_| Error::new(2, "seed patch path is not UTF-8"))?;
+        rest = &rest[end + 1..];
+        let mut parts = text.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return fail("seed patch listing is malformed");
+        };
+        let count = |n: &str| n == "-" || (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if path.is_empty() || !count(added) || !count(removed) {
+            return fail("seed patch listing is malformed");
+        }
+        names.push(path.to_owned());
+    }
+    if names.is_empty() {
+        return fail("seed patch changes no path");
+    }
+    Ok(names)
+}
+
+impl Worktree {
+    /// Seed a genuine new checkout with the exact retained candidate. The
+    /// original Start generation proof is rechecked immediately before the
+    /// first write; the index then returns to base so the spawn fence is
+    /// unchanged and the worker's captured patch is the change from base.
+    fn seed(&self, patch: &[u8], start: &StartCheckout, context: &Context<'_>) -> Result<()> {
+        self.seed_with(
+            start,
+            || self.identity(context),
+            || {
+                process::git_input(
+                    context,
+                    &self.path,
+                    &["apply", "--index", "--binary", "--whitespace=nowarn"],
+                    Some(patch.to_vec()),
+                )
+                .map(drop)
+            },
+        )?;
+        self.prepare_bound_repair(patch, context)
+    }
+    /// Logical probes run first; the physical generation is rechecked last, with
+    /// nothing but the write itself between that check and the first edit.
+    fn seed_with(
+        &self,
+        start: &StartCheckout,
+        probe: impl FnOnce() -> Result<()>,
+        write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        probe()?;
+        self.recheck_start_checkout(start)?;
+        write()
+    }
+}
+
 pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     safety::parent()?;
     let requested_repo = args.path("repo", context.cwd);
@@ -994,6 +1113,15 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     for pattern in &scope {
         oms_contract_markdown::scope::validate_pattern(pattern)
             .map_err(|e| Error::new(2, e.to_string()))?;
+    }
+    if let Some(seed) = plan.as_ref().and_then(|bound| bound.seed()) {
+        // Scope is judged on the exact retained bytes before any worktree or Start.
+        if seed_paths(&seed.patch, &repo, context)?
+            .iter()
+            .any(|name| protected_or_out_of_scope(name, plan.as_ref(), &scope, true))
+        {
+            return fail("retained candidate changes a protected or out-of-scope path");
+        }
     }
     let brief_issues = lint(&question);
     if args.has("strict-brief") && !brief_issues.is_empty() {
@@ -1105,7 +1233,18 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         }
         prompt.push_layer("contract", &String::from_utf8_lossy(&bytes));
     }
-    if args.has("review-artifact") {
+    if let Some(seed) = plan.as_ref().and_then(|bound| bound.seed()) {
+        prompt.push_layer(
+            "framing",
+            "\nThe checkout already holds the prior reviewed candidate as uncommitted edits. Revise it in place within the allowed paths; the final result must differ from that candidate.\n",
+        );
+        prompt.untrusted(
+            "history",
+            "reviewer",
+            "review claims",
+            &review_claims(&seed.feedback, std::slice::from_ref(&repo))?,
+        )?;
+    } else if args.has("review-artifact") {
         let review = args.path("review-artifact", context.cwd);
         // The reviewed tree sits under the repository holding .oms/artifacts/review.
         let review_roots: Vec<PathBuf> = std::iter::once(repo.clone())
@@ -1183,21 +1322,25 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     }
     let worktree = Worktree::create(&repo, &base, context)?;
     let worktree_roots = worktree_rewrite_roots(&worktree.path, &requested_repo, &repo);
+    let mut start_witness = None;
     if let Some(bound) = &mut plan {
         let generation = worktree.bound_start_generation()?;
-        if let Err(error) = bound.start(&worktree, generation, context) {
-            // Preserve a checkout whose original contents cannot be proved.
-            if worktree
-                .bound_start_generation()
-                .is_ok_and(|seen| seen == generation)
-                && worktree.pristine(context).is_ok()
-                && worktree
+        match bound.start(&worktree, generation, context) {
+            Ok(witness) => start_witness = Some(witness),
+            Err(error) => {
+                // Preserve a checkout whose original contents cannot be proved.
+                if worktree
                     .bound_start_generation()
                     .is_ok_and(|seen| seen == generation)
-            {
-                let _ = worktree.remove(context);
+                    && worktree.pristine(context).is_ok()
+                    && worktree
+                        .bound_start_generation()
+                        .is_ok_and(|seen| seen == generation)
+                {
+                    let _ = worktree.remove(context);
+                }
+                return Err(error);
             }
-            return Err(error);
         }
     }
     let compiled = if args.has("context-manifest") {
@@ -1290,6 +1433,14 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     let mut verified = "not_run";
     let mut verify_exit_code: Option<i32> = None;
     let mut needs_keep = args.has("keep-worktree");
+    // Whether the native peer result of the last round was complete with its
+    // supervision scope cleaned up: the producer's own terminal witness.
+    let mut provider_terminal = false;
+    let mut outcome_round = 0usize;
+    // The separate verifier's own custody witness: `not-started` until it is
+    // invoked, `unknown` while running or when supervision is incomplete, and
+    // `terminal` only for a complete result with proven cleanup.
+    let mut verifier_custody = "not-started";
     let mut repair_skipped = false;
     let mut interactive_stdout = String::new();
     let mut extra_env = Vec::new();
@@ -1309,6 +1460,9 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         }
         crate::check(context.interrupted)?;
         verify_exit_code = None;
+        provider_terminal = false;
+        verifier_custody = "not-started";
+        outcome_round = round;
         stalled_secs = None;
         timeout_secs = None;
         let mut bound_verifier_failed = false;
@@ -1431,6 +1585,25 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                 idx += 1;
             }
         } else {
+            if round == 0
+                && let Some(seed) = plan.as_ref().and_then(|bound| bound.seed())
+                && let Err(error) = start_witness
+                    .as_deref()
+                    .ok_or_else(|| Error::new(2, "seeded repair lacks its Start proof"))
+                    .and_then(|start| worktree.seed(&seed.patch, start, context))
+            {
+                // Start already ran, but no provider has been sent anything.
+                code = error.code.max(1);
+                needs_keep = true;
+                body.extend_from_slice(
+                    format!(
+                        "\n## Seed\n\nRetained candidate could not be seeded: {}\n",
+                        error.message
+                    )
+                    .as_bytes(),
+                );
+                break;
+            }
             let timeouts = peer::route_timeouts(args, "peer-delegate", &route)?;
             let result = plan
                 .as_ref()
@@ -1460,6 +1633,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                 }
             };
             code = result.code;
+            provider_terminal = result.complete && result.cleanup_complete == Some(true);
             if let Some(dur) = result.stalled {
                 stalled_secs = Some(peer::rounded_secs(dur));
             } else if !result.complete && result.code == 124 {
@@ -1512,26 +1686,16 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                 "--",
             ],
         )?;
-        let names = process::git(
-            context,
-            &worktree.path,
-            &["diff", "--cached", "--name-only", "-z", &base, "--"],
-        )?;
+        let seeded = plan.as_ref().is_some_and(|bound| bound.seed().is_some());
+        let mut diff = vec!["diff", "--cached", "--name-only", "-z", &base, "--"];
+        if seeded {
+            diff.insert(2, "--no-renames");
+        }
+        let names = process::git(context, &worktree.path, &diff)?;
         for name in names.split(|b| *b == 0).filter(|s| !s.is_empty()) {
             let name = std::str::from_utf8(name)
                 .map_err(|_| Error::new(2, "changed path is not UTF-8"))?;
-            if name.starts_with(".git/")
-                || name == ".git"
-                || name.starts_with(".oms/")
-                || name == ".oms"
-                || plan
-                    .as_ref()
-                    .is_some_and(|bound| bound.forbidden(name).unwrap_or(true))
-                || !scope.is_empty()
-                    && !scope
-                        .iter()
-                        .any(|s| oms_contract_markdown::scope::matches(name, s).unwrap_or(false))
-            {
+            if protected_or_out_of_scope(name, plan.as_ref(), &scope, seeded) {
                 needs_keep = true;
                 code = 1;
                 body.extend_from_slice(
@@ -1542,6 +1706,29 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         }
         if code == 0 || !names.is_empty() {
             captured = worktree.staged_patch(context)?;
+        }
+        if code == 0
+            && let Some(bound) = plan.as_ref().filter(|bound| bound.seed().is_some())
+        {
+            match bound.seeded_change(&captured, context) {
+                Ok(true) => {}
+                Ok(false) => {
+                    code = 1;
+                    body.extend_from_slice(
+                        b"\nSeeded repair produced no new change from the retained candidate; success withheld.\n",
+                    );
+                }
+                Err(error) => {
+                    code = 1;
+                    body.extend_from_slice(
+                        format!(
+                            "\nSeeded repair could not be compared with the retained candidate: {}\n",
+                            error.message
+                        )
+                        .as_bytes(),
+                    );
+                }
+            }
         }
         if read && !captured.is_empty() {
             code = 1;
@@ -1565,7 +1752,11 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             && let Some(command) = &command
         {
             transition(&repo, &attempt, "verifying", obj([]), context)?;
+            verifier_custody = "unknown";
             let checked = verify_env(command, &worktree.path, &extra_env, &live_context)?;
+            if checked.complete && checked.cleanup_complete == Some(true) {
+                verifier_custody = "terminal";
+            }
             code = checked.code;
             if !checked.complete && code == 0 {
                 code = 1;
@@ -1742,6 +1933,16 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     }
     if let Some(plan) = &plan {
         index.set("plan_binding", plan.issued()?);
+        if let Some(seed) = plan.seed() {
+            index.set("seed_patch_sha256", seed.sha256.as_str());
+            index.set("seed_event_id", seed.event_id.as_str());
+            if code != 0 {
+                // Typed producer disposition for the exact operation and round.
+                index.set("provider_terminal", provider_terminal);
+                index.set("verifier_custody", verifier_custody);
+                index.set("outcome_round", V::Num(outcome_round.to_string()));
+            }
+        }
     }
     peer::index(&repo, &index, context)?;
     // A read-only result has nothing to admit, so once its index row is written
@@ -1789,7 +1990,11 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             note.push_str(&format!("error: {}\n", peer::timeout_message(wall, 0)));
         }
     }
-    if needs_keep {
+    // A failed seeded checkout, or one whose native Review is refused, is
+    // retained until the owner proves exact closure.
+    let seeded_kept = plan.as_ref().is_some_and(|bound| bound.seed().is_some())
+        && (code != 0 || plan_review.is_err());
+    if needs_keep || seeded_kept {
         note.push_str(&format!("worktree retained: {}\n", worktree.path.display()));
     } else if let Err(e) = worktree.remove(context) {
         note.push_str(&format!("worktree cleanup deferred: {}\n", e.message));
@@ -2491,6 +2696,278 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    fn git_in(dir: &Path, input: Option<&[u8]>, args: &[&str]) -> Vec<u8> {
+        use std::io::Write;
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        if let Some(input) = input {
+            stdin.write_all(input).unwrap();
+        }
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        out.stdout
+    }
+
+    #[test]
+    fn seed_inventory_from_real_git_covers_both_sides_of_rename_and_copy() {
+        let root = std::env::temp_dir().join(format!("oms-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        git_in(&root, None, &["init", "-q"]);
+        std::fs::write(root.join("src/a.txt"), "1\n2\n3\n4\n5\n6\n").unwrap();
+        std::fs::write(root.join("src/c.txt"), "u\nv\nw\nx\ny\nz\n").unwrap();
+        git_in(&root, None, &["add", "-A"]);
+        git_in(&root, None, &["commit", "-qm", "base"]);
+        git_in(&root, None, &["mv", "src/a.txt", "docs-a.txt"]);
+        std::fs::copy(root.join("src/c.txt"), root.join("copy-c.txt")).unwrap();
+        std::fs::write(root.join("bin.dat"), b"x\0y").unwrap();
+        git_in(&root, None, &["add", "-A"]);
+        let patch = git_in(
+            &root,
+            None,
+            &[
+                "diff",
+                "--cached",
+                "--binary",
+                "--full-index",
+                "-C",
+                "--find-copies-harder",
+                "HEAD",
+            ],
+        );
+        let text = String::from_utf8_lossy(&patch);
+        assert!(text.contains("rename from src/a.txt"), "{text}");
+        assert!(text.contains("copy from src/c.txt"), "{text}");
+        let run = |argv: &[&str], input: Vec<u8>| Ok(git_in(&root, Some(&input), argv));
+        let mut names = seed_inventory(&patch, run).unwrap();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "bin.dat",
+                "copy-c.txt",
+                "docs-a.txt",
+                "src/a.txt",
+                "src/c.txt"
+            ]
+        );
+        // A rename or copy leaving the fence on either side is out of scope.
+        let scope = ["src/**".to_owned()];
+        assert!(
+            names
+                .iter()
+                .all(|n| n.starts_with("src/") == !protected_or_out_of_scope(n, None, &scope, true))
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| protected_or_out_of_scope(n, None, &scope, true))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_listing_parser_is_strict_bounded_and_fences_unusual_paths() {
+        assert_eq!(
+            parse_numstat(b"1\t1\tsrc/a.rs\0-\t-\tb.bin\0").unwrap(),
+            ["src/a.rs", "b.bin"]
+        );
+        for bad in [
+            &b""[..],
+            b"1\t1\t\0only\0",
+            b"garbage\0",
+            b"x\t1\tp\0",
+            b"1\t1\tp",
+        ] {
+            assert!(parse_numstat(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_numstat(&vec![b'1'; SEED_LISTING_LIMIT + 1]).is_err());
+        for name in [
+            "\"quoted\"",
+            "tab\tname",
+            "new\nline",
+            ".git/config",
+            ".oms/x",
+            "",
+        ] {
+            assert!(protected_or_out_of_scope(name, None, &[], true), "{name:?}");
+            // Only a seeded repair adds the exact-path restrictions.
+            assert_eq!(
+                protected_or_out_of_scope(name, None, &[], false),
+                name.starts_with(".git/") || name.starts_with(".oms/"),
+                "{name:?}"
+            );
+        }
+        assert!(!protected_or_out_of_scope("src/a.rs", None, &[], true));
+    }
+
+    #[test]
+    fn seed_rechecks_the_original_start_generation_before_its_first_write() {
+        let root = std::env::temp_dir().join(format!("oms-seed-gen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, None, &["init", "-q"]);
+        std::fs::write(repo.join("f"), "x\n").unwrap();
+        git_in(&repo, None, &["add", "-A"]);
+        git_in(&repo, None, &["commit", "-qm", "base"]);
+        let base = String::from_utf8(git_in(&repo, None, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let path = root.join("wt");
+        git_in(
+            &repo,
+            None,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                path.to_str().unwrap(),
+                &base,
+            ],
+        );
+        let worktree = Worktree {
+            path: path.clone(),
+            base: base.clone(),
+            owner: repo.clone(),
+        };
+        let git = |args: &[&str]| Ok(git_in(&path, None, args));
+        let generation = worktree.bound_start_generation().unwrap();
+        let start = worktree
+            .prove_start_checkout(generation, &base, git, || Ok(()))
+            .unwrap();
+        let writes = std::cell::Cell::new(0);
+        worktree
+            .seed_with(
+                &start,
+                || Ok(()),
+                || {
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(writes.get(), 1);
+        // Drift of the Git admin state, even to the same base, forbids the write.
+        git_in(&path, None, &["update-ref", "HEAD", &base]);
+        git_in(&path, None, &["checkout", "-q", "--detach", &base]);
+        std::fs::write(path.join("g"), "y\n").unwrap();
+        git_in(&path, None, &["add", "g"]);
+        git_in(&path, None, &["read-tree", "--reset", &base]);
+        let drifted = worktree.seed_with(
+            &start,
+            || Ok(()),
+            || {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(drifted.is_err(), "same-path/same-HEAD drift must not pass");
+        assert_eq!(writes.get(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_seam_drift_after_the_logical_probes_makes_zero_edits() {
+        let root = std::env::temp_dir().join(format!("oms-seed-seam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, None, &["init", "-q"]);
+        std::fs::write(repo.join("f"), "x\n").unwrap();
+        git_in(&repo, None, &["add", "-A"]);
+        git_in(&repo, None, &["commit", "-qm", "base"]);
+        let base = String::from_utf8(git_in(&repo, None, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+        std::fs::write(repo.join("f"), "y\n").unwrap();
+        let patch = git_in(&repo, None, &["diff", "--binary", "--full-index"]);
+        git_in(&repo, None, &["checkout", "-q", "--", "f"]);
+        let path = root.join("wt");
+        git_in(
+            &repo,
+            None,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                path.to_str().unwrap(),
+                &base,
+            ],
+        );
+        let worktree = Worktree {
+            path: path.clone(),
+            base: base.clone(),
+            owner: repo.clone(),
+        };
+        let prove = || {
+            worktree
+                .prove_start_checkout(
+                    worktree.bound_start_generation().unwrap(),
+                    &base,
+                    |args| Ok(git_in(&path, None, args)),
+                    || Ok(()),
+                )
+                .unwrap()
+        };
+        let apply = || {
+            let mut child = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&path)
+                .args(["apply", "--index", "--binary", "--whitespace=nowarn"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| Error::new(2, e.to_string()))?;
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), &patch).unwrap();
+            child
+                .wait()
+                .map_err(|e| Error::new(2, e.to_string()))?
+                .success()
+                .then_some(())
+                .ok_or_else(|| Error::new(2, "apply failed"))
+        };
+        // The real identity probes pass; the generation then drifts at the same HEAD.
+        let start = prove();
+        let drift = || {
+            Worktree::check_identity(&path, &base, &|args| Ok(git_in(&path, None, args)))?;
+            git_in(&path, None, &["read-tree", "--reset", &base]);
+            Ok(())
+        };
+        assert!(worktree.seed_with(&start, drift, apply).is_err());
+        assert_eq!(std::fs::read(path.join("f")).unwrap(), b"x\n");
+        assert!(git_in(&path, None, &["status", "--porcelain"]).is_empty());
+        // Without drift the same seam performs the write.
+        let start = prove();
+        worktree
+            .seed_with(
+                &start,
+                || Worktree::check_identity(&path, &base, &|args| Ok(git_in(&path, None, args))),
+                apply,
+            )
+            .unwrap();
+        assert_eq!(std::fs::read(path.join("f")).unwrap(), b"y\n");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
