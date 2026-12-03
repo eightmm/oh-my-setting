@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+const MAX_SELECTION_STREAM_BYTES: usize = 8 * MAX_SCAN_BYTES;
+
 pub struct Room<'a> {
     pub(crate) repo: PathBuf,
     pub(crate) store: Option<Store>,
@@ -1781,6 +1783,7 @@ impl<'a> Room<'a> {
         let (names, mut incomplete) = store.threads.names(MAX_SCAN_ENTRIES)?;
         let mut states = Vec::new();
         let mut bytes = 0usize;
+        let mut streamed = 0usize;
         let mut active = 0usize;
         let mut possibly_enrolled = false;
         let filter = consumer.len() == 32
@@ -1848,23 +1851,18 @@ impl<'a> Room<'a> {
                 if active >= MAX_ROOMS {
                     return Err(Error::new("room discovery count limit"));
                 }
-                let size = opened.st_size as usize;
-                if size > byte_limit.saturating_sub(bytes) {
-                    return Err(Error::new("room discovery byte limit"));
-                }
-                self.checkpoint()?;
-                let raw = reader.read_all(&opened)?;
-                bytes += raw.len();
-                store.check()?;
-                // Complete logs, including successors, can skip decoding when neither
-                // the consumer nor a JSON \u escape appears. Torn rows still decode.
-                if filter
-                    && !first_is_created
-                    && raw.ends_with(b"\n")
-                    && prefilter
-                        .as_ref()
-                        .is_some_and(|pattern| !pattern.is_match(&raw))
+                // Only complete, stable logs without a possible match can skip decoding.
+                if !first_is_created
+                    && let Some(pattern) = &prefilter
+                    && reader.prefilter_complete(
+                        &opened,
+                        pattern,
+                        consumer.len() - 1,
+                        &mut streamed,
+                        MAX_SELECTION_STREAM_BYTES,
+                    )?
                 {
+                    store.check()?;
                     if !event["predecessor"].is_null() {
                         if TAIL_BYTES > byte_limit.saturating_sub(bytes) {
                             return Err(Error::new("room discovery byte limit"));
@@ -1874,6 +1872,14 @@ impl<'a> Room<'a> {
                     active += 1;
                     return Ok(());
                 }
+                let size = opened.st_size as usize;
+                if size > byte_limit.saturating_sub(bytes) {
+                    return Err(Error::new("room discovery byte limit"));
+                }
+                self.checkpoint()?;
+                let raw = reader.read_all(&opened)?;
+                bytes += raw.len();
+                store.check()?;
                 let snapshot = Arc::new(Snapshot::decode(id, raw, opened)?);
                 self.snapshots
                     .borrow_mut()
@@ -2525,6 +2531,84 @@ mod optimization_tests {
     }
 
     #[test]
+    fn selection_streams_unrelated_rooms_and_detects_boundary_matches() {
+        struct Fixture;
+        impl Services for Fixture {
+            fn canonical_provider(&self, value: &str) -> Result<String> {
+                Ok(value.to_owned())
+            }
+            fn state_repository(&self, path: &Path) -> Result<PathBuf> {
+                Ok(path.to_owned())
+            }
+        }
+        let root = std::env::temp_dir().join(format!("oms-selection-stream-{}", unique().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let stop = AtomicBool::new(false);
+        let room = Room::open(&root, Session::default(), &Fixture, &stop, true, false).unwrap();
+        for id in ["candidate", "other-a", "other-b", "other-c"] {
+            room.create(Some(id), "Room", None, Some("owner"), None)
+                .unwrap();
+            let mut join = Join::new("owner", "codex");
+            join.native_session = Some(
+                if id == "candidate" {
+                    "consumer-session"
+                } else {
+                    "other-session"
+                }
+                .into(),
+            );
+            room.join(id, join).unwrap();
+            if id != "candidate" {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(root.join(format!(".oms/threads/{id}.jsonl")))
+                    .unwrap();
+                for _ in 0..100 {
+                    writeln!(
+                        file,
+                        "{{\"thread\":\"{id}\",\"seq\":100,\"text\":\"{}\"}}",
+                        "x".repeat(1000)
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let consumer = &digest(b"consumer-session")[..32];
+        assert_eq!(
+            room.selected_with_byte_limit(consumer, 80_000).unwrap().0,
+            Selection::Bound {
+                room: "candidate".into(),
+                participant: "owner".into()
+            }
+        );
+        let path = root.join(".oms/threads/other-a.jsonl");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let other = &digest(b"other-session")[..32];
+        let joined = original.replace(other, consumer);
+        let index = joined.find(consumer).unwrap();
+        let line_start = joined[..index].rfind('\n').unwrap() + 1;
+        let padding_row = "{\"thread\":\"other-a\",\"seq\":100}";
+        let padding = 65536 - 16 - index - padding_row.len() - 1;
+        let boundary = format!(
+            "{}{}{}\n{}",
+            &joined[..line_start],
+            padding_row,
+            " ".repeat(padding),
+            &joined[line_start..]
+        );
+        assert_eq!(boundary.find(consumer).unwrap(), 65536 - 16);
+        std::fs::write(path, boundary).unwrap();
+        room.snapshots.borrow_mut().clear();
+        assert_eq!(
+            room.selected_with_byte_limit(consumer, 500_000).unwrap().0,
+            Selection::Ambiguous
+        );
+        assert!(room.snapshots.borrow().contains_key("other-a"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn selection_prefilter_skips_unrelated_malformed_room() {
         struct Fixture;
         impl Services for Fixture {
@@ -2637,7 +2721,8 @@ mod optimization_tests {
                 + raw.len().min(TAIL_BYTES)
                 + raw.len()
         };
-        let limit = scan_cost(candidate) + scan_cost(&other) + scan_cost(&successor);
+        let limit = scan_cost(candidate) + scan_cost(&other) - other.len() + scan_cost(&successor)
+            - successor.len();
         assert_eq!(
             room.selected_with_byte_limit(consumer, limit).unwrap().0,
             Selection::Ambiguous
