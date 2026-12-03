@@ -2223,17 +2223,23 @@ fn private_dispatch_accepts_verified_companions() {
         ],
     );
     let dir = fixture.binary().parent().unwrap().to_owned();
-    let run = || {
+    let run = |route: &str, tool: &[&str]| {
         Command::new(fixture.binary())
-            .arg("--oms-select")
+            .current_dir(&fixture.0)
+            .arg(route)
             .arg(&fixture.0)
-            .args(["1111111111111111111111111111111111111111", "--", "list"])
+            .args(["1111111111111111111111111111111111111111", "--"])
+            .args(tool)
             .output()
             .unwrap()
     };
-    assert!(run().status.success());
+    assert!(run("--oms-select", &["list"]).status.success());
     std::fs::write(dir.join("oms-supervisor"), "changed").unwrap();
-    assert_eq!(run().status.code(), Some(2));
+    // Companion bytes are proven when the companion runs, not at startup.
+    assert!(run("--oms-select", &["list"]).status.success());
+    let output = run("--oms-dispatch", &["agent-supervisor", "status"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed verification"));
 }
 
 #[test]
