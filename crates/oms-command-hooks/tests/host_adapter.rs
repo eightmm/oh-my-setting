@@ -634,6 +634,11 @@ fn codex_handoff_rollout(path: &Path, repo: &Path, sid: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let rows = [
         json!({"type":"session_meta","payload":{"id":sid,"cwd":repo}}),
+        // Codex injects AGENTS.md as a user message; its provenance marks it.
+        json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"# AGENTS.md instructions"}],
+            "internal_chat_message_metadata_passthrough":{
+                "content_item_metadata":[{"provenance":{"type":"agents_md"}}]}}}),
         json!({"type":"event_msg","payload":{"type":"user_message","message":"first exact user turn"}}),
         json!({"type":"event_msg","payload":{"type":"user_message","message":"second exact user turn"}}),
     ];
@@ -811,14 +816,21 @@ fn codex_precompact_captures_exact_transcript_beyond_discovery_limit() {
                 + "\n"
         })
         .collect::<String>();
+    // Past the read window the opening request survives only in the head.
+    let pad =
+        json!({"type":"event_msg","payload":{"type":"agent_reasoning","text":"x".repeat(1024)}})
+            .to_string()
+            + "\n";
     fs::OpenOptions::new()
         .append(true)
         .open(&transcript)
         .unwrap()
-        .write_all(extra.as_bytes())
+        .write_all((pad.repeat(33 * 1024) + &extra).as_bytes())
         .unwrap();
-    for i in 0..8192 {
-        fs::write(sessions.join(format!("sibling-{i}.txt")), b"").unwrap();
+    // Each transcript-shaped sibling costs a header read; past that bound a
+    // walk without the exact callback stays incomplete.
+    for i in 0..4096 {
+        fs::write(sessions.join(format!("sibling-{i}.jsonl")), b"").unwrap();
     }
     let standalone = oms_command_peer::run_with_source(
         "session-handoff",
@@ -866,7 +878,13 @@ fn codex_precompact_captures_exact_transcript_beyond_discovery_limit() {
     );
     let capture = fs::read_to_string(&captures[0]).unwrap();
     assert!(capture.contains(&format!("- session: {sid}")));
-    assert!(capture.contains("second exact user turn"));
+    assert!(
+        capture.contains("## Goal\nfirst exact user turn\n"),
+        "{capture}"
+    );
+    assert!(!capture.contains("AGENTS.md"), "{capture}");
+    // Recent turns come from the read window; the head lends only the Goal.
+    assert!(!capture.contains("second exact user turn"), "{capture}");
     assert!(capture.contains("open ~/proj/notes.md"), "{capture}");
     assert!(capture.contains("see ~/proj/lib.rs"), "{capture}");
     assert!(!capture.contains(&home), "{capture}");
@@ -2124,17 +2142,17 @@ fn panel_safe_point_reads_activity_once_and_keeps_noop_hook_parity() {
 }
 
 struct SyntaxHost {
-    verdict: Option<bool>,
+    verdict: Result<Option<bool>, String>,
     seen: Mutex<Vec<(PathBuf, Vec<u8>)>>,
 }
 
 impl HostServices for SyntaxHost {
-    fn check_python_syntax(&self, path: &Path, source: &[u8]) -> Option<bool> {
+    fn check_python_syntax(&self, path: &Path, source: &[u8]) -> Result<Option<bool>, String> {
         self.seen
             .lock()
             .expect("lock seen")
             .push((path.to_path_buf(), source.to_vec()));
-        self.verdict
+        self.verdict.clone()
     }
 }
 
@@ -2154,7 +2172,7 @@ fn syntax_guard_checks_python_through_the_host_parser() {
     let cancel = AtomicBool::new(false);
     for (verdict, reported) in [(Some(false), true), (Some(true), false), (None, false)] {
         let host = SyntaxHost {
-            verdict,
+            verdict: Ok(verdict),
             seen: Mutex::default(),
         };
         let (code, stdout, stderr) = run_with_services(
@@ -2178,6 +2196,28 @@ fn syntax_guard_checks_python_through_the_host_parser() {
         assert_eq!(seen[0].1, b"def broken(:\n");
         assert!(seen[0].0.ends_with("bad.py"));
     }
+    let host = SyntaxHost {
+        verdict: Err("native helper failed; run oms doctor --repair".into()),
+        seen: Mutex::default(),
+    };
+    let (code, stdout, stderr) = run_with_services(
+        "syntax-guard-hook",
+        &[],
+        payload.as_bytes(),
+        &repo,
+        tmp.path(),
+        &cancel,
+        &host,
+    );
+    assert_eq!(code, 2, "stderr: {}", String::from_utf8_lossy(&stderr));
+    let output: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(output["decision"], "block");
+    assert!(
+        output["reason"]
+            .as_str()
+            .unwrap()
+            .contains("oms doctor --repair")
+    );
 }
 
 #[test]
@@ -2252,6 +2292,32 @@ fn agy_statusline_reads_head_and_live_state_without_spawning_git() {
     };
     let legacy =
         "Gemini 3 (pro) | ctx 42% | feat-x | NORMAL/idle | oms T1 Fix #(x) 100% | F1 | A1\n";
+    assert_eq!(render(&input), legacy);
+    // A ledger that outgrew the read cap still shows its newest open failure.
+    let ledger = repo.join(".oms/failures.jsonl");
+    let rows = fs::read_to_string(&ledger).expect("read ledger");
+    let filler = "{\"event\":\"resolved\",\"fingerprint\":\"zz\"}\n";
+    fs::write(&ledger, filler.repeat(40_000) + &rows).expect("grow ledger");
+    assert_eq!(render(&input), legacy);
+    // Resolved rows of exactly `len` bytes.
+    let fill = |len: usize| {
+        let mut rows = filler.repeat(len / filler.len() - 1);
+        let pad = len - rows.len() - filler.len() + 2;
+        rows.push_str(&format!(
+            "{{\"event\":\"resolved\",\"fingerprint\":\"{}\"}}\n",
+            "z".repeat(pad)
+        ));
+        assert_eq!(rows.len(), len);
+        rows
+    };
+    // The open failure stays counted when the window starts exactly on its row,
+    let aligned = filler.repeat(100) + &rows + &fill((1 << 20) - rows.len());
+    fs::write(&ledger, aligned).expect("align ledger");
+    assert_eq!(render(&input), legacy);
+    // and a failure the window cuts into, one byte past the bound, is not.
+    let cut = "{\"event\":\"fail\",\"fingerprint\":\"ff\",\"kind\":\"cmd\"}\n";
+    let boundary = cut.to_owned() + &rows + &fill((1 << 20) + 1 - cut.len() - rows.len());
+    fs::write(&ledger, boundary).expect("cut ledger");
     assert_eq!(render(&input), legacy);
     let now = DateTime::<Utc>::from(std::time::SystemTime::now());
     let future = now + TimeDelta::hours(2);

@@ -772,7 +772,10 @@ fn supervise_flags(
             if let Some(tap) = job.stream
                 && !snapshot.stdout.limited
             {
-                (tap.0)(&snapshot.stdout.bytes);
+                (tap.0)(
+                    &snapshot.stdout.bytes,
+                    oms_command_peer::process::StreamPhase::Pending,
+                );
             }
             if !cancelling && !channel_failed && stall.poll(snapshot, Instant::now()) {
                 reactor
@@ -795,6 +798,18 @@ fn supervise_flags(
                         channel_failed = true;
                     }
                 }
+            }
+            if !heartbeat_failed
+                && !channel_failed
+                && !cancelling
+                && !interrupted.load(Ordering::Acquire)
+                && oms_command_peer::process::final_output_eligible(&done)
+                && let Some(tap) = job.stream
+            {
+                (tap.0)(
+                    &done.stdout.bytes,
+                    oms_command_peer::process::StreamPhase::Final,
+                );
             }
             if let Some(out) = &mut stalled_out {
                 **out = stall.finish(done.stop);
@@ -1132,6 +1147,10 @@ impl PeerExecutor for CollabServices<'_> {
 }
 
 impl PeerProcessExecutor for CollabServices<'_> {
+    fn graph_helper(&self) -> oms_command_peer::Result<Option<PathBuf>> {
+        crate::verified_companion("oms-graph-python-helper")
+            .map_err(|e| oms_command_peer::Error::new(2, e))
+    }
     fn council_parallelism(&self) -> usize {
         #[cfg(target_os = "linux")]
         if self.control.supervise_worker().is_empty() {
@@ -1908,6 +1927,56 @@ impl PanelServices for CollabServices<'_> {
         Ok(proof.raw)
     }
 
+    fn plan_local_landings(
+        &self,
+        repo: &Path,
+        plan_id: &str,
+        tasks: &[(String, String)],
+        stop: &AtomicBool,
+    ) -> oms_panel_core::Result<Vec<(String, String)>> {
+        self.check(stop).map_err(panel_error)?;
+        let request = oms_command_plan::Request::new(oms_command_plan::Action::Status);
+        let context = oms_command_plan::Context::from_selected_state_before(
+            &request,
+            repo,
+            repo,
+            repo,
+            stop,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .map_err(panel_error)?;
+        let plan =
+            oms_command_plan::Plan::open(context, &self.control, stop).map_err(panel_error)?;
+        // One bounded ledger snapshot serves every task and the canonical
+        // managed-capture reader; it must be unchanged when the proof ends.
+        let index = oms_reference::capture::CaptureIndex::load(repo).map_err(panel_error)?;
+        let rows = index
+            .rows()
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.get("event").text(),
+                    Some("intent" | "complete" | "abandoned")
+                )
+            })
+            .map(|row| {
+                let raw = row.json(false).map_err(panel_error)?;
+                oms_command_plan::json::parse(&raw).map_err(panel_error)
+            })
+            .collect::<oms_panel_core::Result<Vec<_>>>()?;
+        let proven = plan
+            .local_patch_landings(plan_id, tasks, &rows, &|path, limit| {
+                index
+                    .read_patch(path, limit)
+                    .map_err(|e| oms_command_plan::Error {
+                        code: 2,
+                        message: e.to_string(),
+                    })
+            })
+            .map_err(panel_error)?;
+        index.check().map_err(panel_error)?;
+        Ok(proven)
+    }
     fn deliver_result(
         &self,
         repo: &Path,
@@ -2329,7 +2398,7 @@ impl HookHostServices for HookHost {
         .map(|_| ())
     }
 
-    fn check_python_syntax(&self, path: &Path, source: &[u8]) -> Option<bool> {
+    fn check_python_syntax(&self, path: &Path, source: &[u8]) -> Result<Option<bool>, String> {
         crate::check_python_syntax_with_companion(path, source)
     }
     fn plan_services(&self) -> &(dyn oms_command_plan::Services + Sync) {
@@ -2848,10 +2917,12 @@ impl oms_command_lifecycle::Services for CollabServices<'_> {
             else {
                 return refuse(2, "source root is unavailable");
             };
-            let (_dir, expected_oms_digest) = match crate::validate_staged_payload(
+            let (_dir, expected_oms_digest, _) = match crate::validate_staged_payload(
                 &canonical_source,
                 std::ffi::OsStr::new(revision),
                 false,
+                None,
+                true,
             ) {
                 Ok(v) => v,
                 Err(e) => return refuse(2, e),
@@ -2968,7 +3039,7 @@ impl oms_command_lifecycle::Services for CollabServices<'_> {
         }
     }
 
-    /// The twelve-field maintenance receipt, produced by the native journal,
+    /// The thirteen-field maintenance receipt, produced by the native journal,
     /// CI, thread, task, plan, artifact and failure producers. The receipt
     /// mutex is not touched. Each step runs once; a step that did not run is
     /// `skipped`, never zero. The Codex plugin cache has no native refresh
@@ -3205,6 +3276,7 @@ impl CollabServices<'_> {
 
         // Goal-less idle task packet.
         let (mut tasks_closed, mut plans_retired, mut failures_retired) = (0u64, 0u64, 0u64);
+        let mut task_close_rc = json!("skipped");
         let task = |args: &[&str]| -> Output {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let code = oms_command_task::run_with_io(
@@ -3241,9 +3313,16 @@ impl CollabServices<'_> {
             if idle_active {
                 let reason = format!("closed by oms tick: goal-less packet idle over {task_idle}d");
                 let sha = format!("{:x}", Sha256::digest(packet_bytes));
-                if task(&["close", "--reason", &reason, "--if-unchanged-sha256", &sha]).0 == 0 {
-                    tasks_closed += 1;
-                }
+                // Exit 4 is a packet that changed under the sweep: a race, not a failure.
+                task_close_rc =
+                    match task(&["close", "--reason", &reason, "--if-unchanged-sha256", &sha]).0 {
+                        0 => {
+                            tasks_closed += 1;
+                            json!(0)
+                        }
+                        4 => json!("skipped"),
+                        rc => json!(rc),
+                    };
             }
         }
 
@@ -3365,6 +3444,7 @@ impl CollabServices<'_> {
             "ci_rc": ci_rc,
             "plugin_rc": "skipped",
             "plan_retire_rc": plan_retire_rc,
+            "task_close_rc": task_close_rc,
             "artifact_resolve_rc": artifact_resolve_rc,
             "artifact_supersede_rc": artifact_supersede_rc,
             "threads_closed": closed,
@@ -5128,6 +5208,7 @@ mod tests {
             "ci_rc",
             "plugin_rc",
             "plan_retire_rc",
+            "task_close_rc",
             "artifact_resolve_rc",
             "artifact_supersede_rc",
             "threads_closed",
@@ -5145,6 +5226,7 @@ mod tests {
             "ci_rc",
             "plugin_rc",
             "plan_retire_rc",
+            "task_close_rc",
             "artifact_resolve_rc",
             "artifact_supersede_rc",
         ] {
@@ -5157,6 +5239,7 @@ mod tests {
         assert_eq!(row["ci_rc"], "skipped", "no GitHub origin");
         assert_eq!(row["plugin_rc"], "skipped");
         assert_eq!(row["plan_retire_rc"], "skipped", "no plan file");
+        assert_eq!(row["task_close_rc"], "skipped", "no task packet");
         assert_eq!(row["threads_closed"], json!([]));
         for key in [
             "tasks_closed",
@@ -5227,6 +5310,39 @@ mod tests {
                 "{kept} should stay open"
             );
         }
+
+        // An idle goal-less packet closes; a close that fails after marking the
+        // packet closed is the only signal, since the next sweep sees no active
+        // packet to retry.
+        let task_dir = repo.path().join(".oms/task");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let idle_packet = || {
+            std::fs::write(
+                task_dir.join("current.md"),
+                oms_command_task::packet::initial("2000-01-01T00:00:00Z", "task-idle-0001", b""),
+            )
+            .unwrap();
+        };
+        idle_packet();
+        let out = host.tick_maintenance(repo.path(), source(), &stop);
+        assert_eq!(out.0, 0, "{}", String::from_utf8_lossy(&out.2));
+        let row: Value = serde_json::from_slice(&out.1).expect("json");
+        assert_eq!(
+            (&row["task_close_rc"], &row["tasks_closed"]),
+            (&json!(0), &json!(1)),
+            "{row}"
+        );
+        std::fs::remove_dir_all(task_dir.join("archive")).unwrap();
+        std::fs::write(task_dir.join("archive"), "not a directory").unwrap();
+        idle_packet();
+        let out = host.tick_maintenance(repo.path(), source(), &stop);
+        assert_eq!(out.0, 0, "{}", String::from_utf8_lossy(&out.2));
+        let row: Value = serde_json::from_slice(&out.1).expect("json");
+        assert_eq!(row["tasks_closed"], 0, "{row}");
+        assert!(
+            row["task_close_rc"].as_u64().is_some_and(|rc| rc != 0),
+            "{row}"
+        );
 
         // Historical non-current multi-head failures (> stale_days) and legacy
         // read_guard_changed failures retire on tick; recent non-current multi-head
@@ -5877,5 +5993,189 @@ esac"#,
             "in-place modified binary must be re-hashed"
         );
         assert_ne!(d3, d2);
+    }
+    #[test]
+    fn plan_local_landings_reads_the_native_two_link_capture_through_one_index() {
+        use oms_command_plan::json::{self, number, object, string};
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+        let root = Fixture::new();
+        let repo = root.path().join("state");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&repo)
+            .unwrap();
+        let repo = std::fs::canonicalize(&repo).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let host = CollabServices::new(&stop, source()).unwrap();
+        let store = oms_command_plan::storage::Store::open(&repo).unwrap();
+        let seal = |bytes: &[u8], suffix: &str| {
+            store
+                .immutable(".oms/plan/delegate-results", bytes, suffix, 1 << 20)
+                .unwrap()
+                .0
+        };
+        let body = b"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n";
+        let (patch, report) = (seal(body, ".patch"), seal(b"reviewed\n", ".md"));
+        let (digest, plan_id) = (json::sha(body), format!("plan_{}", "a".repeat(32)));
+        let (lease, base) = (format!("lease_{}", "c".repeat(32)), "b".repeat(40));
+        let index = seal(
+            &json::pretty(&object([
+                ("schema", number(1)),
+                ("kind", string("delegate")),
+                ("task_id", string("task")),
+                ("provider", string("codex")),
+                ("operation_id", string("op")),
+                ("base_sha", string(&base)),
+                ("exit", number(0)),
+                ("verify_exit", number(0)),
+                ("verification", string("passed")),
+                ("state", string("review")),
+                ("no_change", oms_command_plan::json::Value::Bool(false)),
+                (
+                    "plan_binding",
+                    object([
+                        ("schema", number(1)),
+                        ("plan_id", string(&plan_id)),
+                        ("task_id", string("task")),
+                        ("task_sha256", string("d".repeat(64))),
+                        ("lease_id", string(&lease)),
+                        ("lease_epoch", number(1)),
+                        ("base_sha", string(&base)),
+                    ]),
+                ),
+                ("artifact_sha256", report.get("sha256").clone()),
+                ("patch_sha256", patch.get("sha256").clone()),
+            ]))
+            .unwrap(),
+            ".json",
+        );
+        let landing = "land-20261202T000000Z-0123456789abcdef";
+        let frozen = repo.join(format!(".oms/landing-patches/{landing}.patch"));
+        let source_patch = repo.join(".oms/source.patch");
+        std::fs::write(&source_patch, body).unwrap();
+        {
+            let mut producer = oms_reference::producer::Producer::open(&repo, &stop).unwrap();
+            let capture = producer
+                .allocate(&source_patch, landing, &digest, &repo, &stop)
+                .unwrap();
+            producer.publish(&capture, &frozen, &stop).unwrap();
+        }
+        // The shape that the general Plan store must keep refusing.
+        assert_eq!(std::fs::metadata(&frozen).unwrap().nlink(), 2);
+        assert!(store.read(&frozen, 1 << 20).is_err());
+        let task = object([
+            ("id", string("task")),
+            ("title", string("fixture")),
+            ("state", string("done")),
+            ("provider", string("codex")),
+            ("lease_id", string(&lease)),
+            ("lease_epoch", number(1)),
+            ("review_lease_id", string(&lease)),
+            ("artifact", report.get("path").clone()),
+            (
+                "patch",
+                string(format!(".oms/landing-patches/{landing}.patch")),
+            ),
+            (
+                "review_evidence",
+                object([
+                    ("schema", number(1)),
+                    ("task_id", string("task")),
+                    ("lease_id", string(&lease)),
+                    ("artifact", report.clone()),
+                    ("patch", patch.clone()),
+                ]),
+            ),
+            (
+                "delegate_result",
+                object([
+                    ("schema", number(1)),
+                    ("kind", string("native-delegate-review")),
+                    ("lease_id", string(&lease)),
+                    ("plan_id", string(&plan_id)),
+                    ("index", index.clone()),
+                    ("artifact", report.clone()),
+                    ("patch", patch.clone()),
+                ]),
+            ),
+        ]);
+        let plan_file = json::pretty(&object([
+            ("schema", number(3)),
+            ("goal", string("")),
+            ("accept", string("")),
+            ("plan_id", string(&plan_id)),
+            ("tasks", object([("task", task)])),
+        ]))
+        .unwrap();
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(repo.join(".oms/plan/tasks.json"))
+            .unwrap();
+        out.write_all(&plan_file).unwrap();
+        let context = oms_command_plan::Context::from_selected_state_before(
+            &oms_command_plan::Request::new(oms_command_plan::Action::Status),
+            &repo,
+            &repo,
+            &repo,
+            &stop,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let plan = oms_command_plan::Plan::open(context, &host.control, &stop).unwrap();
+        let snapshot = plan.load().unwrap();
+        let done = snapshot.task("task").unwrap();
+        let mut intent = object([
+            ("schema", number(1)),
+            ("event", string("intent")),
+            ("landing_id", string(landing)),
+            (
+                "patch",
+                string(format!(".oms/landing-patches/{landing}.patch")),
+            ),
+            ("patch_sha", string(&digest)),
+            ("base_sha", string(&base)),
+            ("task", string("task")),
+            ("lease", string(&lease)),
+            ("plan_receipt_sha", string("c".repeat(64))),
+            (
+                "plan_done_receipt_sha",
+                string(json::receipt_digest(done).unwrap()),
+            ),
+            ("approval", string("")),
+            ("approval_version", string("")),
+            ("worktree", string("workspace")),
+            ("plan_id", string(&plan_id)),
+        ]);
+        let receipt = oms_command_plan::patch_landing_receipt_digest(&intent).unwrap();
+        intent.set("receipt_sha", string(&receipt)).unwrap();
+        let mut complete = intent.clone();
+        complete.set("event", string("complete")).unwrap();
+        let expected = vec![(
+            "task".to_owned(),
+            oms_command_plan::stored_task_revision(&json::canonical(done).unwrap()).unwrap(),
+        )];
+        let mut ledger = std::fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".oms/landings.jsonl"))
+            .unwrap();
+        for row in [&intent, &complete] {
+            ledger.write_all(&json::canonical(row).unwrap()).unwrap();
+            ledger.write_all(b"\n").unwrap();
+        }
+        let prove =
+            |tasks: &[(String, String)]| host.plan_local_landings(&repo, &plan_id, tasks, &stop);
+        assert_eq!(prove(&expected).unwrap(), [("task".to_owned(), receipt)]);
+        // A stale displayed generation is unknown rather than an error.
+        assert!(
+            prove(&[("task".into(), "f".repeat(64))])
+                .unwrap()
+                .is_empty()
+        );
+        // Cancellation is an error, never an empty or partial proof.
+        stop.store(true, Ordering::Release);
+        assert!(prove(&expected).is_err());
     }
 }

@@ -1074,13 +1074,8 @@ fn staged_launcher(exe: &Path, source: &Path) -> Vec<OsString> {
     ]
 }
 
-/// The bounded-run helper shipped beside the executing binary: a regular,
-/// non-symlink, executable file; anything else means no helper.
-fn bundled_helper(exe: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = exe.parent()?.join(HELPER_NAME);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    (meta.file_type().is_file() && meta.permissions().mode() & 0o111 != 0).then_some(path)
+fn bundled_helper() -> Result<Option<PathBuf>, String> {
+    crate::verified_companion(HELPER_NAME)
 }
 
 fn native_verb(tool: &str) -> bool {
@@ -1101,6 +1096,12 @@ fn sha_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn graph_context_helper(
+    verify: impl FnOnce(&str) -> Result<Option<PathBuf>, String>,
+) -> Result<Option<PathBuf>, String> {
+    verify("oms-graph-python-helper")
+}
+
 /// Native runtime host adapter. Read-only producers forward to the owning
 /// crates; mutations run under the owner's lock; where no compiled native
 /// producer exists the method refuses instead of reporting success.
@@ -1110,10 +1111,13 @@ pub(crate) struct RuntimeServices<'a> {
     source: PathBuf,
     scope: Scope,
     native: Vec<OsString>,
+    #[cfg(test)]
     helper: Option<PathBuf>,
     /// `OMS_SSH_BIN` as seen at construction, else `ssh`.
     ssh: OsString,
     apptainer: Option<PathBuf>,
+    #[cfg(test)]
+    group_resolver_override: Option<oms_command_plan::services::GroupResolver>,
     #[cfg(test)]
     lock_timeout: Option<Duration>,
     #[cfg(test)]
@@ -1142,13 +1146,16 @@ impl<'a> RuntimeServices<'a> {
             interrupted,
             control,
             native: staged_launcher(&exe, &source),
-            helper: bundled_helper(&exe),
+            #[cfg(test)]
+            helper: None,
             ssh: std::env::var_os("OMS_SSH_BIN")
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "ssh".into()),
             apptainer: std::env::var_os("PATH").and_then(|p| apptainer::locate(&p)),
             source,
             scope,
+            #[cfg(test)]
+            group_resolver_override: None,
             #[cfg(test)]
             lock_timeout: None,
             #[cfg(test)]
@@ -1180,6 +1187,13 @@ impl<'a> RuntimeServices<'a> {
 
     fn cancel(&self) -> &AtomicBool {
         self.interrupted.as_ref()
+    }
+    fn bounded_helper(&self) -> Result<Option<PathBuf>, String> {
+        #[cfg(test)]
+        if let Some(helper) = &self.helper {
+            return Ok(Some(helper.clone()));
+        }
+        bundled_helper()
     }
     fn child_raw(&self, spec: ChildSpec<'_>) -> Result<ChildOut, String> {
         #[cfg(target_os = "linux")]
@@ -1433,16 +1447,21 @@ impl oms_runtime::Services for RuntimeServices<'_> {
         repo: &Path,
         targets: &[PathBuf],
     ) -> oms_command_plan::Result<Vec<RelatedSource>> {
+        let helper = graph_context_helper(crate::verified_companion).map_err(plan_error)?;
         oms_command_graph::project::context_dependencies_with_groups(
             repo,
             targets,
-            self.helper.as_deref(),
+            helper.as_deref(),
             Some(resolve_group_membership),
             self.cancel(),
         )
         .map_err(|e| plan_error(e.to_string()))
     }
     fn group_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
+        #[cfg(test)]
+        if let Some(resolve) = self.group_resolver_override {
+            return Some(resolve);
+        }
         Some(resolve_group_membership)
     }
     /// An unborn or detached HEAD yields an empty head or branch, as the task
@@ -3516,8 +3535,13 @@ fn json_text<'j>(value: &'j oms_command_runs::Json, key: &str) -> Option<&'j [u8
     }
 }
 impl oms_command_runs::Services for RunsAdapter<'_, '_> {
-    fn rlimit_helper(&self) -> Option<PathBuf> {
-        self.0.helper.clone()
+    fn rlimit_helper(&self) -> oms_command_runs::Result<Option<PathBuf>> {
+        self.0
+            .bounded_helper()
+            .map_err(|e| oms_command_runs::Error {
+                code: 2,
+                message: e,
+            })
     }
     fn available(&self, service: oms_command_runs::Service) -> bool {
         matches!(
@@ -3637,7 +3661,7 @@ impl oms_command_runs::Services for RunsAdapter<'_, '_> {
     }
 }
 impl oms_command_runs::Services for RuntimeServices<'_> {
-    fn rlimit_helper(&self) -> Option<PathBuf> {
+    fn rlimit_helper(&self) -> oms_command_runs::Result<Option<PathBuf>> {
         RunsAdapter(self).rlimit_helper()
     }
     fn available(&self, service: oms_command_runs::Service) -> bool {
@@ -3693,7 +3717,7 @@ impl oms_command_hooks::HostServices for RuntimeServices<'_> {
         });
         Ok(())
     }
-    fn check_python_syntax(&self, path: &Path, source: &[u8]) -> Option<bool> {
+    fn check_python_syntax(&self, path: &Path, source: &[u8]) -> Result<Option<bool>, String> {
         crate::check_python_syntax_with_companion(path, source)
     }
     fn plan_services(&self) -> &(dyn oms_command_plan::Services + Sync) {
@@ -3810,6 +3834,15 @@ impl RuntimeServices<'_> {
 #[cfg(test)]
 mod group_tests {
     use super::*;
+
+    #[test]
+    fn context_dependencies_requests_graph_companion() {
+        let result = graph_context_helper(|name| {
+            assert_eq!(name, "oms-graph-python-helper");
+            Err("verification failed".into())
+        });
+        assert!(result.is_err());
+    }
 
     #[test]
     fn colon_group_and_account_parsers_resolve_members_and_fail_closed() {
@@ -4600,6 +4633,101 @@ exit 92
             assert!(!missing.get("ready").truth());
             assert!(missing.get("missing").strings().unwrap()[0].contains("XDG_RUNTIME_DIR"));
         }
+    }
+
+    thread_local! {
+        static TEST_GROUP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static TEST_GROUP_CHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn counting_group_resolver(gid: u32) -> oms_command_plan::Result<GroupMembership> {
+        resolve_group_membership_cached_with(gid, |gid| {
+            let calls = TEST_GROUP_CALLS.with(|calls| {
+                let next = calls.get() + 1;
+                calls.set(next);
+                next
+            });
+            let uid = rustix::process::getuid().as_raw();
+            let changed = TEST_GROUP_CHANGE.with(|change| change.get()) && calls > 1;
+            Ok(GroupMembership {
+                gid,
+                explicit_member_uids: if changed {
+                    vec![uid.wrapping_add(1)]
+                } else {
+                    vec![]
+                },
+                primary_member_uids: vec![uid],
+            })
+        })
+    }
+
+    #[test]
+    fn runtime_read_resolves_changed_group_between_protected_operations() {
+        use std::os::unix::fs::PermissionsExt;
+        let (flag, repo) = (Arc::new(AtomicBool::new(false)), Dir::repo());
+        let config = repo.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        let catalog = config.join("capability-profiles.json");
+        std::fs::write(
+            &catalog,
+            br#"{ "schema": 1, "profiles": { "core": {}, "council": {}, "github": {}, "notion": {}, "research": {}, "hpc": {}, "container": {}, "remote": {}, "full": {} } }"#,
+        )
+        .unwrap();
+        let state = repo.path().join(".oms/runtime");
+        std::fs::create_dir_all(&state).unwrap();
+        let profiles = state.join("profiles.json");
+        std::fs::write(&profiles, b"{}").unwrap();
+        // Set modes after creating every entry so the result does not depend
+        // on the ambient umask or an inherited setgid bit.
+        for (path, mode) in [
+            (config.as_path(), 0o770),
+            (catalog.as_path(), 0o660),
+            (repo.path().join(".oms").as_path(), 0o770),
+            (state.as_path(), 0o770),
+            (profiles.as_path(), 0o660),
+        ] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let mut rt = services(&flag, repo.path());
+        rt.group_resolver_override = Some(counting_group_resolver);
+        let args = argv(&["profile", "current"]);
+        let run = || oms_runtime::run(&args, repo.path(), repo.path(), &rt, &flag);
+
+        TEST_GROUP_CALLS.with(|calls| calls.set(0));
+        let before = {
+            let _scope = PanelSnapshotGroupScope::new();
+            let response = run();
+            assert_eq!(
+                response.code,
+                0,
+                "{}",
+                String::from_utf8_lossy(&response.stderr)
+            );
+            TEST_GROUP_CALLS.with(|calls| calls.get())
+        };
+        TEST_GROUP_CALLS.with(|calls| calls.set(0));
+        let response = run();
+        assert_eq!(
+            response.code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        let after = TEST_GROUP_CALLS.with(|calls| calls.get());
+        assert_eq!(before, 1);
+        assert!(after > before, "before={before}, after={after}");
+
+        TEST_GROUP_CALLS.with(|calls| calls.set(0));
+        TEST_GROUP_CHANGE.with(|change| change.set(true));
+        let response = run();
+        TEST_GROUP_CHANGE.with(|change| change.set(false));
+        assert_eq!(response.code, 2);
+        assert!(
+            String::from_utf8_lossy(&response.stderr)
+                .contains("unsafe plan ownership, permissions or links")
+        );
+        assert_eq!(TEST_GROUP_CALLS.with(|calls| calls.get()), 2);
+        eprintln!("profile current group resolutions: before={before}, after={after}");
     }
 
     #[cfg(target_os = "linux")]
@@ -5568,7 +5696,7 @@ exit 92
         ] {
             assert!(oms_command_runs::Services::available(&rt, service));
         }
-        assert_eq!(oms_command_runs::Services::rlimit_helper(&rt), None);
+
         let missing_job = oms_command_runs::Json::Object(Vec::new());
         let interrupted = AtomicBool::new(false);
         let err = oms_command_runs::Services::digest(
@@ -5589,23 +5717,6 @@ exit 92
         )
         .unwrap_err();
         assert_eq!(err.code, 2);
-    }
-
-    #[test]
-    fn bundled_helper_must_be_a_regular_executable() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = Dir::new();
-        let exe = dir.path().join("oms");
-        assert_eq!(bundled_helper(&exe), None, "absent");
-        let helper = dir.path().join(HELPER_NAME);
-        std::fs::write(&helper, b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(bundled_helper(&exe), None, "not executable");
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(bundled_helper(&exe), Some(helper.clone()));
-        std::fs::remove_file(&helper).unwrap();
-        std::os::unix::fs::symlink("/bin/sh", &helper).unwrap();
-        assert_eq!(bundled_helper(&exe), None, "symlink");
     }
 
     #[test]

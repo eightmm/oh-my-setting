@@ -115,8 +115,8 @@ pub struct DigestRequest<'a> {
 /// Parent adapters call native journal/memory/run services in process. Missing services fail explicitly.
 pub trait Services {
     /// Dedicated executable implementing the `LIMIT COMMAND...` helper protocol.
-    fn rlimit_helper(&self) -> Option<PathBuf> {
-        None
+    fn rlimit_helper(&self) -> Result<Option<PathBuf>> {
+        Ok(None)
     }
     fn available(&self, _service: Service) -> bool {
         false

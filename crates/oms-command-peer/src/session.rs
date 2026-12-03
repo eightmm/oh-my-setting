@@ -37,6 +37,9 @@ struct Message {
     role: String,
     text: String,
     hash: String,
+    /// Written by the harness (notifications, skill bodies, AGENTS.md), not
+    /// typed by a person; kept so bookmarks and search still address it.
+    machine: bool,
 }
 fn plain(path: &Path, directory: bool) -> Result<()> {
     let mut current = PathBuf::new();
@@ -189,7 +192,7 @@ fn discover(repo: &Path, args: &Args, context: &Context<'_>) -> Result<(Vec<Sour
             crate::check(context.interrupted)?;
             for entry in std::fs::read_dir(folder)? {
                 entries += 1;
-                if entries > 8192 || files >= 4096 {
+                if entries > providers::SESSION_TREE_ENTRIES || files >= 4096 {
                     return Ok((found, true, entries));
                 }
                 let entry = entry?;
@@ -260,6 +263,22 @@ fn read_header(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn read(source: &Source) -> Result<Vec<u8>> {
+    read_with_head(source).map(|(body, _)| body)
+}
+
+/// The transcript within the read window, plus its head when the window cut
+/// off the start: a long session's opening request lives only there.
+type Window = (Vec<u8>, Option<Vec<u8>>);
+
+fn window(ht: oms_safe_fs::HeadTail) -> Window {
+    if ht.truncated {
+        (trim_leading_partial_line(ht.tail), Some(ht.head))
+    } else {
+        (ht.tail, None)
+    }
+}
+
+fn read_with_head(source: &Source) -> Result<Window> {
     plain(&source.path, false)?;
     plain(&source.root, true)?;
     if !source.path.starts_with(&source.root) {
@@ -284,11 +303,7 @@ fn read(source: &Source) -> Result<Vec<u8>> {
     {
         return fail("transcript identity or repository binding changed");
     }
-    Ok(if ht.truncated {
-        trim_leading_partial_line(ht.tail)
-    } else {
-        ht.tail
-    })
+    Ok(window(ht))
 }
 
 fn absolute_label(path: &Path) -> Option<&OsStr> {
@@ -305,7 +320,7 @@ fn absolute_label(path: &Path) -> Option<&OsStr> {
     Some(OsStr::from_bytes(label))
 }
 
-fn read_hook_transcript(hint: CodexHookTranscript<'_>, repo: &Path) -> Option<Vec<u8>> {
+fn read_hook_transcript(hint: CodexHookTranscript<'_>, repo: &Path) -> Option<Window> {
     let codex_home = match std::env::var_os("CODEX_HOME") {
         Some(value) => PathBuf::from(value),
         None => {
@@ -339,11 +354,38 @@ fn read_hook_transcript(hint: CodexHookTranscript<'_>, repo: &Path) -> Option<Ve
     if id != hint.session || cwd != repo {
         return None;
     }
-    Some(if ht.truncated {
-        trim_leading_partial_line(ht.tail)
-    } else {
-        ht.tail
-    })
+    Some(window(ht))
+}
+
+/// A Claude Code `user` row that provably did not come from a person: only the
+/// machine shapes Claude Code writes pass (a human origin of any `promptSource`,
+/// unknown origin kinds and mixed arrays all stay people).
+pub fn claude_machine_entry(entry: &serde_json::Value) -> bool {
+    let system = entry["promptSource"] == "system";
+    let meta = entry["isMeta"] == true;
+    let content = &entry["message"]["content"];
+    match entry.get("origin") {
+        None => {
+            (meta && (system || entry.get("promptSource").is_none()))
+                || entry["isCompactSummary"] == true
+                || (entry.get("promptSource").is_none()
+                    && content.as_array().is_some_and(|blocks| {
+                        !blocks.is_empty()
+                            && blocks.iter().all(|block| block["type"] == "tool_result")
+                    }))
+        }
+        Some(origin) => match origin["kind"].as_str() {
+            Some("task-notification") => {
+                system
+                    && !meta
+                    && content
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("<task-notification>\n"))
+            }
+            Some("peer" | "auto-continuation") => system && meta,
+            _ => false,
+        },
+    }
 }
 
 fn messages(source: &Source, raw: &[u8]) -> Vec<Message> {
@@ -384,6 +426,7 @@ fn parse_messages(provider: &str, ident: &str, repo: &Path, raw: &[u8]) -> Vec<M
                     role: "user".into(),
                     text: text.into(),
                     hash: storage::hash(bytes),
+                    machine: false,
                 });
                 continue;
             }
@@ -406,6 +449,15 @@ fn parse_messages(provider: &str, ident: &str, repo: &Path, raw: &[u8]) -> Vec<M
         if provider == "claude" && row.get("sessionId").text().is_some_and(|id| id != ident) {
             continue;
         }
+        let machine = provider == "claude"
+            && role == "user"
+            && serde_json::from_slice(bytes).is_ok_and(|row| claude_machine_entry(&row));
+        // Codex labels where each item came from; AGENTS.md and harness context
+        // ride in user messages but are no turn a person typed.
+        let sources = message
+            .get("internal_chat_message_metadata_passthrough")
+            .get("content_item_metadata")
+            .array();
         let content = message.get("content");
         if let Some(text) = content.text() {
             result.push(Message {
@@ -415,6 +467,7 @@ fn parse_messages(provider: &str, ident: &str, repo: &Path, raw: &[u8]) -> Vec<M
                 role: role.into(),
                 text: text.into(),
                 hash: storage::hash(bytes),
+                machine,
             });
         } else {
             for (part, item) in content.array().iter().enumerate() {
@@ -428,6 +481,10 @@ fn parse_messages(provider: &str, ident: &str, repo: &Path, raw: &[u8]) -> Vec<M
                         role: role.into(),
                         text: text(item, "text").into(),
                         hash: storage::hash(bytes),
+                        machine: machine
+                            || sources.get(part).is_some_and(|s| {
+                                !matches!(text(s.get("provenance"), "type"), "" | "user")
+                            }),
                     });
                 }
             }
@@ -499,7 +556,7 @@ pub(crate) fn advice_digest(
     let mut selected = items
         .iter()
         .rev()
-        .filter(|m| m.role == "user")
+        .filter(|m| m.role == "user" && !m.machine)
         .take(6)
         .collect::<Vec<_>>();
     selected.reverse();
@@ -1186,13 +1243,14 @@ pub(crate) fn handoff(
                     }
                     return fail("native session transcript is absent");
                 };
-                let raw = read(&source)?;
-                (source.ident, raw)
+                let window = read_with_head(&source)?;
+                (source.ident, window)
             };
+            let (raw, head) = raw;
             let messages = parse_messages(provider, &ident, &repo, &raw);
             let users = messages
                 .iter()
-                .filter(|m| m.role == "user")
+                .filter(|m| m.role == "user" && !m.machine)
                 .collect::<Vec<_>>();
             if users.len() < args.limit("min-user-turns", 2, 0, usize::MAX)? {
                 return Ok((
@@ -1206,11 +1264,20 @@ pub(crate) fn handoff(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(6)
                 .min(50);
+            let opening = head.and_then(|head| {
+                parse_messages(provider, &ident, &repo, &head)
+                    .into_iter()
+                    .find(|m| m.role == "user" && !m.machine)
+            });
+            let goal = opening
+                .as_ref()
+                .or(users.first().copied())
+                .map_or("", |m| m.text.as_str());
             let mut body = format!(
                 "# Session handoff\n\n- agent: {provider}\n- session: {ident}\n- captured: {}\n\n{}\n\n## Goal\n{}\n\n## Recent user turns\n",
                 now(),
                 args.get("note"),
-                users.first().map_or("", |m| m.text.as_str())
+                safety::truncate(goal, 2000)
             );
             for message in users.iter().rev().take(turns).rev() {
                 body.push_str(&format!("\n{}\n", safety::truncate(&message.text, 2000)));
@@ -1398,6 +1465,84 @@ mod tests {
     }
 
     #[test]
+    fn handoff_turns_keep_only_what_a_person_typed() {
+        let base = std::env::temp_dir().join(format!("oms-human-turns-{}", std::process::id()));
+        let _cleanup = Cleanup(base.clone());
+        std::fs::create_dir_all(&base).unwrap();
+        let repo = base.canonicalize().unwrap();
+        let sid = "claude-human-turns";
+        let user = |extra: serde_json::Value, content: serde_json::Value| {
+            let mut row = serde_json::json!({
+                "type": "user", "cwd": repo, "sessionId": sid,
+                "message": { "role": "user", "content": content }
+            });
+            row.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            row.to_string()
+        };
+        let human = serde_json::json!({ "origin": { "kind": "human" }, "promptSource": "sdk" });
+        let claude = [
+            user(human.clone(), "fix the parser".into()),
+            user(
+                serde_json::json!({ "origin": { "kind": "task-notification" }, "promptSource": "system" }),
+                "<task-notification>\n<status>completed</status>".into(),
+            ),
+            user(serde_json::json!({ "isMeta": true }), "skill body".into()),
+            user(serde_json::json!({ "isCompactSummary": true }), "summary of earlier".into()),
+            user(human, serde_json::json!([{ "type": "text", "text": "now land it" }])),
+        ]
+        .join("\n");
+        // Every row stays addressable (bookmarks, search); only typed ones count.
+        let users = |provider, ident, raw: &str| {
+            let (typed, machine): (Vec<_>, Vec<_>) =
+                parse_messages(provider, ident, &repo, raw.as_bytes())
+                    .into_iter()
+                    .filter(|m| m.role == "user")
+                    .partition(|m| !m.machine);
+            (
+                typed.into_iter().map(|m| m.text).collect::<Vec<_>>(),
+                machine.len(),
+            )
+        };
+        assert_eq!(
+            users("claude", sid, &claude),
+            (vec!["fix the parser".to_owned(), "now land it".into()], 3)
+        );
+
+        let item = |text: &str| serde_json::json!({ "type": "input_text", "text": text });
+        let source = |kind: &str| serde_json::json!({ "provenance": { "type": kind } });
+        let codex = [
+            serde_json::json!({ "type": "response_item", "payload": {
+                "type": "message", "role": "user",
+                "content": [item("# AGENTS.md instructions"), item("<environment_context>")],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_metadata": [source("agents_md"), source("harness")]
+                }
+            }}),
+            serde_json::json!({ "type": "response_item", "payload": {
+                "type": "message", "role": "user",
+                "content": [item("review the diff")],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_metadata": [source("user")]
+                }
+            }}),
+            serde_json::json!({ "type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [item("older build turn")]
+            }}),
+        ]
+        .map(|row| row.to_string())
+        .join("\n");
+        assert_eq!(
+            users("codex", "s", &codex),
+            (
+                vec!["review the diff".to_owned(), "older build turn".into()],
+                2
+            )
+        );
+    }
+
+    #[test]
     fn large_codex_rollout_uses_bounded_head_and_tail_and_enforces_header_identity() {
         let base = std::env::temp_dir().join(format!("oms-large-rollout-{}", std::process::id()));
         let _cleanup = Cleanup(base.clone());
@@ -1445,6 +1590,13 @@ mod tests {
             writeln!(file, "{reply}").unwrap();
         }
         assert!(std::fs::metadata(&path).unwrap().len() > SESSION_BYTES as u64);
+        // Codex compresses old rollouts beside their day directories; a
+        // long-lived home holds thousands of them around the live one.
+        let old = base.join("codex-home/sessions/2025/01/01");
+        std::fs::create_dir_all(&old).unwrap();
+        for i in 0..8200 {
+            std::fs::write(old.join(format!("rollout-old-{i}.jsonl.zst")), b"").unwrap();
+        }
 
         let args = Args::parse(
             &[

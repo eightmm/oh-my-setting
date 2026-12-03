@@ -1,6 +1,11 @@
 //! Exact Plan lease integration for the existing native delegate producer.
 //! The host supplies the owning Plan services; read projections grant no writes.
-use crate::{Context, Error, Result, V, cli::Args, delegate::Worktree, fail, providers, storage};
+use crate::{
+    Context, Error, Result, V,
+    cli::Args,
+    delegate::{StartCheckout, Worktree},
+    fail, providers, storage,
+};
 use oms_command_plan::{Action, DelegateBinding, Plan, Request, json as plan_json};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -73,12 +78,22 @@ impl PlanLaunch {
     }
 }
 
+/// Prior candidate bytes and sealed feedback of a parent-approved repair.
+/// Both are data: the patch only seeds the worker's new checkout.
+pub(crate) struct Seed {
+    pub(crate) patch: Vec<u8>,
+    pub(crate) sha256: String,
+    pub(crate) event_id: String,
+    pub(crate) feedback: Vec<u8>,
+}
+
 pub(crate) struct BoundDelegate {
     repo: PathBuf,
     state: PathBuf,
     binding: DelegateBinding,
     issued: Vec<u8>,
     task: plan_json::Value,
+    seed: Option<Seed>,
 }
 
 impl BoundDelegate {
@@ -165,6 +180,7 @@ impl BoundDelegate {
             issued: binding.encode().map_err(domain)?,
             binding,
             task: plan_json::Value::Null,
+            seed: None,
         };
         let plan = bound.plan(context)?;
         let task = plan
@@ -212,6 +228,16 @@ impl BoundDelegate {
         } else if repair != 0 || args.has("review-artifact") {
             return fail("reviewed repair requires the canonical same-lease continuation");
         }
+        let sealed = !task.text("repair_feedback_sha256").is_empty();
+        let seed_sha = std::env::var("OMS_PLAN_SEED_PATCH_SHA256").unwrap_or_default();
+        if sealed {
+            if seed_sha.is_empty() || !resumed {
+                return fail(
+                    "parent-approved repair feedback requires --terminalize-resumed-repair with its exact seed patch digest",
+                );
+            }
+            bound.seed = Some(bound.read_seed(&seed_sha, &task, context)?);
+        }
         let allowed = task.get("allowed_paths").strings().map_err(domain)?;
         let forbidden = task.get("forbidden_paths").strings().map_err(domain)?;
         if allowed.is_empty() || task.text("verify").trim().is_empty() {
@@ -242,12 +268,82 @@ impl BoundDelegate {
         Ok(Some(bound))
     }
 
+    pub(crate) fn seed(&self) -> Option<&Seed> {
+        self.seed.as_ref()
+    }
+
+    /// Whether the captured result changes the retained candidate, by the Plan
+    /// owner's tree comparison that Review itself repeats.
+    pub(crate) fn seeded_change(&self, captured: &[u8], context: &Context<'_>) -> Result<bool> {
+        let seed = self
+            .seed
+            .as_ref()
+            .ok_or_else(|| Error::new(2, "no retained seed to compare"))?;
+        self.plan(context)?
+            .seeded_change(self.base_sha(), &seed.patch, captured)
+            .map_err(domain)
+    }
+
+    /// Resolve the frozen feedback and the retained native candidate named by
+    /// the task through the Plan owner's canonical readers, before any
+    /// worktree exists. The caller's digest only selects among retained bytes.
+    fn read_seed(
+        &self,
+        sha256: &str,
+        task: &plan_json::Value,
+        context: &Context<'_>,
+    ) -> Result<Seed> {
+        let stale = || fail("sealed repair candidate is stale or does not match the issued lease");
+        let owned = self
+            .plan(context)?
+            .read_repair_seed(&self.binding, sha256)
+            .map_err(domain)?;
+        let retained = V::parse(&plan_json::canonical(&owned.index).map_err(domain)?)?;
+        let issued = self.issued()?;
+        let matching = storage::rows(&storage::read(
+            &self.repo,
+            Path::new(".oms/artifacts/index.jsonl"),
+            false,
+        )?)?
+        .into_iter()
+        .filter(|row| row.get("event_id") == retained.get("event_id"))
+        .collect::<Vec<_>>();
+        if matching.len() != 1
+            || matching[0] != retained
+            || retained.get("patch_sha256").text() != Some(sha256)
+            || retained.get("kind").text() != Some("delegate")
+            || retained.get("task_id").text() != Some(self.binding.task_id())
+            || retained.get("provider").text() != Some(task.text("provider"))
+            || retained.get("base_sha").text() != Some(self.binding.base_sha())
+            || retained.get("exit") != &V::Num("0".into())
+            || retained.get("verification").text() != Some("passed")
+            || retained.get("state").text() != Some("review")
+            || retained.get("no_change") != &V::Bool(false)
+            || ["plan_id", "task_id", "lease_id", "lease_epoch", "base_sha"]
+                .iter()
+                .any(|key| retained.get("plan_binding").get(key) != issued.get(key))
+        {
+            return stale();
+        }
+        Ok(Seed {
+            patch: owned.patch,
+            sha256: sha256.to_owned(),
+            event_id: retained
+                .get("event_id")
+                .text()
+                .ok_or_else(|| Error::new(2, "retained candidate lacks its event id"))?
+                .to_owned(),
+            feedback: owned.feedback,
+        })
+    }
+
     pub(crate) fn start(
         &mut self,
         worker: &Worktree,
         generation: (u64, u64),
         context: &Context<'_>,
-    ) -> Result<()> {
+    ) -> Result<std::rc::Rc<StartCheckout>> {
+        let kept = std::cell::RefCell::new(None);
         let plan_error = |error: Error| oms_command_plan::Error {
             code: error.code,
             message: error.message,
@@ -260,23 +356,37 @@ impl BoundDelegate {
                 deadline: Some(deadline),
                 group_snapshot: None,
             };
-            worker
-                .prove_start_checkout(
-                    generation,
-                    self.base_sha(),
-                    |args| git.run(args).map_err(domain),
-                    || crate::process::LaunchFence::new(deadline, None).check(context.interrupted),
-                )
-                .map_err(plan_error)
+            let witness = std::rc::Rc::new(
+                worker
+                    .prove_start_checkout(
+                        generation,
+                        self.base_sha(),
+                        |args| git.run(args).map_err(domain),
+                        || {
+                            crate::process::LaunchFence::new(deadline, None)
+                                .check(context.interrupted)
+                        },
+                    )
+                    .map_err(plan_error)?,
+            );
+            // The last admitted proof is the physical checkout Start published.
+            *kept.borrow_mut() = Some(witness.clone());
+            Ok(witness)
         };
         let deadline = Instant::now() + Duration::from_secs(20);
         self.binding = self
             .plan_before(context, deadline)?
-            .execute_bound_start_before(&self.binding, deadline, check_checkout, |witness| {
-                worker.recheck_start_checkout(witness).map_err(plan_error)
-            })
+            .execute_bound_start_before(
+                &self.binding,
+                deadline,
+                check_checkout,
+                |witness: &std::rc::Rc<StartCheckout>| {
+                    worker.recheck_start_checkout(witness).map_err(plan_error)
+                },
+            )
             .map_err(domain)?;
-        Ok(())
+        kept.into_inner()
+            .ok_or_else(|| Error::new(2, "Plan Start lacks its checkout proof"))
     }
 
     pub(crate) fn base_sha(&self) -> &str {
@@ -454,6 +564,7 @@ pub(crate) fn check_launch(
         issued: binding.encode().map_err(domain)?,
         binding,
         task: plan_json::Value::Null,
+        seed: None,
     };
     bound
         .plan(context)?

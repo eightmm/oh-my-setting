@@ -24,6 +24,13 @@ pub const STATES: &[&str] = &[
 /// the current claimant by task id or grant completion/landing authority.
 #[derive(Clone, Debug)]
 pub struct DelegateBinding(Value);
+
+/// Exact retained bytes of an approved repair candidate and its sealed feedback.
+pub struct RepairSeed {
+    pub patch: Vec<u8>,
+    pub feedback: Vec<u8>,
+    pub index: Value,
+}
 impl DelegateBinding {
     pub fn parse(raw: &[u8]) -> Result<Self> {
         let value = json::parse_bounded(raw, 4096)?;
@@ -807,6 +814,54 @@ impl<'a> Plan<'a> {
         })
     }
 
+    /// Read the exact retained candidate and sealed feedback of an approved
+    /// repair through canonical storage limits, before any worktree exists.
+    pub fn read_repair_seed(&self, binding: &DelegateBinding, seed: &str) -> Result<RepairSeed> {
+        self.context.parent()?;
+        require(
+            json::hex(seed, 64),
+            "repair seed requires a lowercase SHA-256",
+        )?;
+        self.locked(false, None, || {
+            let mut snapshot = self.load()?;
+            let task = self.delegate_task(&mut snapshot, binding)?;
+            let feedback = task.text("repair_artifact");
+            require(
+                task.get("repair_count").is_int(1)
+                    && task.text("review_lease_id") == binding.lease_id()
+                    && json::hex(task.text("repair_feedback_sha256"), 64)
+                    && feedback.starts_with(".oms/plan/decision-artifacts-v1/"),
+                "no sealed one-shot repair is retained for this lease",
+            )?;
+            let feedback = self.store.read(feedback, 64 * 1024)?;
+            require(
+                json::sha(&feedback) == task.text("repair_feedback_sha256"),
+                "sealed repair feedback changed after approval",
+            )?;
+            let index = self
+                .delegate_review_evidence(&task, seed, DelegateBase::Exact(binding.base_sha()))?
+                .ok_or_else(|| error("repair candidate has no retained native review"))?;
+            let patch = self.store.read(
+                task.get("delegate_result").get("patch").text("path"),
+                MAX_PATCH,
+            )?;
+            require(
+                json::sha(&patch) == seed,
+                "retained repair candidate changed",
+            )?;
+            Ok(RepairSeed {
+                patch,
+                feedback,
+                index,
+            })
+        })
+    }
+
+    /// Shared proof that a seeded repair candidate changes the retained one.
+    pub fn seeded_change(&self, base: &str, seed: &[u8], candidate: &[u8]) -> Result<bool> {
+        crate::repository::seeded_change(&self.git(), base, seed, candidate)
+    }
+
     /// Check the already-started provider leg before preparing its physical launch.
     pub fn check_running_delegate(&self, binding: &DelegateBinding, provider: &str) -> Result<()> {
         self.context.parent()?;
@@ -1244,6 +1299,31 @@ impl<'a> Plan<'a> {
                 )?;
             }
         }
+        // A sealed repair Review must descend from the exact candidate retained
+        // under this lease and differ from it; an unmarked Review is unchanged.
+        let marked = task.opt("repair_feedback_sha256").is_some();
+        require(
+            marked == index.opt("seed_patch_sha256").is_some(),
+            "seeded repair evidence and approved feedback marker must appear together",
+        )?;
+        if marked {
+            let seed = index.text("seed_patch_sha256");
+            require(
+                json::hex(seed, 64)
+                    && task.get("repair_count").is_int(1)
+                    && task.text("review_lease_id") == binding.lease_id()
+                    && index.text("patch_sha256") != seed,
+                "seeded repair must retain its lease and change the retained candidate",
+            )?;
+            let prior =
+                self.delegate_review_evidence(task, seed, DelegateBase::Exact(binding.base_sha()))?;
+            require(
+                prior
+                    .as_ref()
+                    .is_some_and(|prior| prior.text("event_id") == index.text("seed_event_id")),
+                "seeded repair does not descend from the retained candidate",
+            )?;
+        }
         let mut request = req.clone();
         let mut retained = object([
             ("schema", number(1)),
@@ -1294,6 +1374,20 @@ impl<'a> Plan<'a> {
                 !bytes.is_empty() && json::sha(&bytes) == index.text(digest),
                 "native delegation result bytes changed before capture",
             )?;
+            if marked && field == "patch" {
+                // The exact retained candidate is read through canonical storage and
+                // compared by resulting tree, so re-encodings cannot pass as changes.
+                let seed = index.text("seed_patch_sha256");
+                let retained = self.store.read(
+                    task.get("delegate_result").get("patch").text("path"),
+                    MAX_PATCH,
+                )?;
+                require(
+                    json::sha(&retained) == seed
+                        && self.seeded_change(binding.base_sha(), &retained, &bytes)?,
+                    "seeded repair result tree equals its base or the retained candidate",
+                )?;
+            }
             let (reference, _) =
                 self.store
                     .immutable(".oms/plan/delegate-results", &bytes, suffix, limit)?;
@@ -1966,7 +2060,12 @@ impl<'a> Plan<'a> {
                 if let Some(record) = &acceptance {
                     self.panel_accept_record(id, &t, &s.plan, record, req, false)?;
                 }
+                require(
+                    t.opt("repair_feedback_sha256").is_none() || delegate_result.is_some(),
+                    "approved repair feedback requires an exact native delegate result",
+                )?;
                 let reviewed = self.capture_review_evidence(req, &t)?;
+                t.remove("repair_feedback_sha256");
                 t.set("state", string("review"))?;
                 evidence(req, &mut t)?;
                 t.set("review_lease_id", t.get("lease_id").clone())?;
@@ -1990,6 +2089,12 @@ impl<'a> Plan<'a> {
                 }
             }
             Repair => {
+                let sealed = if req.has("expected-repair-feedback-sha256") {
+                    self.context.parent()?;
+                    Some(req.value("expected-repair-feedback-sha256")?)
+                } else {
+                    None
+                };
                 if req.has("expected-review-binding") {
                     let proof =
                         ReviewFence::parse(req.value("expected-review-binding")?.as_bytes())?;
@@ -2019,13 +2124,23 @@ impl<'a> Plan<'a> {
                     t.get("repair_count").int().is_ok_and(|n| n == 0),
                     "bounded review repair was already used or counter is invalid",
                 )?;
+                let sealed = sealed
+                    .map(|digest| {
+                        let proof =
+                            crate::decision::snapshot(&self.store, req.value("artifact")?, digest)?;
+                        Ok::<_, crate::Error>((proof.text("snapshot_path").to_owned(), digest))
+                    })
+                    .transpose()?;
                 t.remove("panel_accept");
                 t.remove("review_evidence");
                 t.set("state", string("claimed"))?;
                 t.set("claimed_at", string(&self.context.ts))?;
                 t.set("reason", string(""))?;
                 t.set("repair_count", number(1))?;
-                if !req.text("artifact")?.is_empty() {
+                if let Some((path, digest)) = sealed {
+                    t.set("repair_artifact", string(path))?;
+                    t.set("repair_feedback_sha256", string(digest))?;
+                } else if !req.text("artifact")?.is_empty() {
                     t.set("repair_artifact", string(req.text("artifact")?))?;
                 }
             }
@@ -2189,6 +2304,7 @@ impl<'a> Plan<'a> {
         }
         if clear_repair {
             t.set("repair_artifact", string(""))?;
+            t.remove("repair_feedback_sha256");
         }
         t.remove("review_evidence");
         if !self.context.panel_main_attempt.is_empty() && receipt_id(&self.context.participant, 80)
@@ -2391,6 +2507,16 @@ impl<'a> Plan<'a> {
                     ("before", string(&current)),
                     ("after", string(&issue)),
                     ("reason", string(reason)),
+                    ("ts", string(&self.context.ts)),
+                ]),
+            )?;
+        } else {
+            // A first link is activity too; dormancy reads history stamps.
+            history(
+                &mut t,
+                object([
+                    ("kind", string("issue-linked")),
+                    ("after", string(&issue)),
                     ("ts", string(&self.context.ts)),
                 ]),
             )?;
@@ -3905,6 +4031,7 @@ pub(crate) fn clear_claim(s: &mut Snapshot, t: &mut Value) -> Result<()> {
     }
     t.remove("claimed_by_participant");
     t.remove("review_evidence");
+    t.remove("repair_feedback_sha256");
     t.remove(LANDING_REVIEW_SHA256);
     Ok(())
 }

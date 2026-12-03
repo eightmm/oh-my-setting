@@ -163,7 +163,7 @@ impl Frontdoor {
         let source = discover(entry, None)?;
         let route = select(args, terminal, adapter)?;
         let payload = if matches!(route, Route::Navigation { .. } | Route::Native { .. }) {
-            ValidatedPayload::load(&source, inventory)?
+            ValidatedPayload::load_frontdoor(&source, inventory)?
         } else {
             None
         };
@@ -334,8 +334,15 @@ impl PrivateInvocation {
         if !matches!(mode, b"--oms-select" | b"--oms-dispatch") {
             return Ok(None);
         }
-        if args.len() < 5
-            || args[3] != "--"
+        let delimiter = if mode == b"--oms-dispatch" {
+            oms_safe_fs::parse_dispatch_prefix(args)
+                .map_err(|_| Error::integrity("runtime-core: invalid private dispatch invocation"))?
+                .delimiter
+        } else {
+            3
+        };
+        if args.len() <= delimiter + 1
+            || args[delimiter] != "--"
             || !Path::new(&args[1]).is_absolute()
             || !hex(args[2].as_bytes(), 40)
         {
@@ -345,7 +352,7 @@ impl PrivateInvocation {
         }
         let root = PathBuf::from(&args[1]);
         let revision = args[2].to_str().expect("hex revision").to_owned();
-        let args = args[4..].to_vec();
+        let args = args[delimiter + 1..].to_vec();
         Ok(Some(if mode == b"--oms-select" {
             Self::Select {
                 root,

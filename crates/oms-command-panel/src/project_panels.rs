@@ -1807,7 +1807,7 @@ enum GitConfigState {
 fn has_any_ancestor_git_marker(path: &Path) -> bool {
     let mut cur = Some(path);
     while let Some(dir) = cur {
-        if oms_safe_fs::has_git_marker(dir) || dir.join(".git").symlink_metadata().is_ok() {
+        if oms_safe_fs::has_git_marker(dir) {
             return true;
         }
         cur = dir.parent();
@@ -1856,10 +1856,19 @@ fn inspect_git_project_config(
     rel_path: &str,
     stop: &AtomicBool,
 ) -> Result<GitConfigState> {
+    inspect_git_project_config_with_git(physical, rel_path, stop, || find_on_path(Path::new("git")))
+}
+
+fn inspect_git_project_config_with_git(
+    physical: &Path,
+    rel_path: &str,
+    stop: &AtomicBool,
+    resolve_git: impl FnOnce() -> Option<PathBuf>,
+) -> Result<GitConfigState> {
     if !has_any_ancestor_git_marker(physical) {
         return Ok(GitConfigState::NotGit);
     }
-    let git_bin = find_on_path(Path::new("git")).ok_or_else(|| {
+    let git_bin = resolve_git().ok_or_else(|| {
         Error::new(format!(
             "git executable was not found on PATH; cannot verify whether {rel_path} is tracked"
         ))
@@ -4746,19 +4755,23 @@ pub(super) fn uninstall_panel(options: &Options, cwd: &Path, stop: &AtomicBool) 
 #[cfg(test)]
 mod tests {
     use super::{
-        AntigravityRowMeta, ClaudeScope, CmdOutput, CodexRowMeta, CodexTrustStatus,
-        OMS_PACKAGE_VERSION, PanelApp, PanelMap, PanelRecord, RowMeta, attach_codex_trust_fields,
-        canonical_json_sha256, check_codex_project_trust_at, check_codex_project_trust_with_env,
-        claude_panel_entry_json, codex_panel_block, codex_panel_block_for_versions,
-        codex_panel_resource_version, encode_panels_json, encode_pretty_2space_json,
-        expected_antigravity_panel_entry, expected_antigravity_panel_entry_for_version,
-        expected_codex_panel_server_table, format_codex_install_text, is_mcp_entry_missing,
-        parse_claude_mcp_get, parse_panels_json, parse_strict_json_object_bounded,
-        resolve_codex_trust_in_toml, split_codex_panel_block, upsert_panel_row,
+        AntigravityRowMeta, CODEX_CONFIG_SPEC, ClaudeScope, CmdOutput, CodexRowMeta,
+        CodexTrustStatus, GitConfigState, OMS_PACKAGE_VERSION, PanelApp, PanelMap, PanelRecord,
+        RowMeta, attach_codex_trust_fields, canonical_json_sha256, check_codex_project_trust_at,
+        check_codex_project_trust_with_env, claude_panel_entry_json, codex_panel_block,
+        codex_panel_block_for_versions, codex_panel_resource_version, encode_panels_json,
+        encode_pretty_2space_json, expected_antigravity_panel_entry,
+        expected_antigravity_panel_entry_for_version, expected_codex_panel_server_table,
+        format_codex_install_text, has_any_ancestor_git_marker,
+        inspect_git_project_config_with_git, is_mcp_entry_missing, parse_claude_mcp_get,
+        parse_panels_json, parse_strict_json_object_bounded, resolve_codex_trust_in_toml,
+        split_codex_panel_block, upsert_panel_row,
     };
     use std::collections::BTreeMap;
     use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn claude_mcp_get_parses_text_and_json_scopes() {
@@ -5001,6 +5014,117 @@ trust_level = "trusted"
             CodexTrustStatus::Unknown { ref hint } if hint.contains("not owned by the current user")
         ));
         let _ = std::fs::remove_dir_all(&tmp);
+
+        // Ancestor git detection ignores a HEAD-less `.git` directory, while
+        // `.git` with `HEAD`, a `.git` file, and an unreadable `.git` still count.
+        struct AncestorCleanup(PathBuf);
+        impl Drop for AncestorCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let ancestor_root =
+            std::env::temp_dir().join(format!("oms-ancestor-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ancestor_root);
+        std::fs::create_dir_all(&ancestor_root).unwrap();
+        let _ancestor_cleanup = AncestorCleanup(ancestor_root.clone());
+        let stop = AtomicBool::new(false);
+
+        let headless_ancestor = ancestor_root.join("headless-ancestor");
+        let headless_project = headless_ancestor.join("sub/project");
+        std::fs::create_dir_all(headless_ancestor.join(".git")).unwrap();
+        std::fs::create_dir_all(&headless_project).unwrap();
+        assert!(!has_any_ancestor_git_marker(&headless_project));
+        assert!(matches!(
+            inspect_git_project_config_with_git(
+                &headless_project,
+                CODEX_CONFIG_SPEC.rel_path,
+                &stop,
+                || None,
+            ),
+            Ok(GitConfigState::NotGit)
+        ));
+
+        let with_head_ancestor = ancestor_root.join("with-head-ancestor");
+        let with_head_project = with_head_ancestor.join("sub/project");
+        std::fs::create_dir_all(with_head_ancestor.join(".git")).unwrap();
+        std::fs::write(
+            with_head_ancestor.join(".git/HEAD"),
+            b"ref: refs/heads/main\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&with_head_project).unwrap();
+        assert!(has_any_ancestor_git_marker(&with_head_project));
+        let with_head_err = inspect_git_project_config_with_git(
+            &with_head_project,
+            CODEX_CONFIG_SPEC.rel_path,
+            &stop,
+            || None,
+        )
+        .err()
+        .expect("ancestor .git with HEAD must require git executable");
+        assert!(
+            with_head_err
+                .message
+                .contains("git executable was not found on PATH"),
+            "{}",
+            with_head_err.message
+        );
+
+        let gitfile_ancestor = ancestor_root.join("gitfile-ancestor");
+        let gitfile_project = gitfile_ancestor.join("sub/project");
+        std::fs::create_dir_all(&gitfile_project).unwrap();
+        std::fs::write(
+            gitfile_ancestor.join(".git"),
+            b"gitdir: ../with-head-ancestor/.git\n",
+        )
+        .unwrap();
+        assert!(has_any_ancestor_git_marker(&gitfile_project));
+        let gitfile_err = inspect_git_project_config_with_git(
+            &gitfile_project,
+            CODEX_CONFIG_SPEC.rel_path,
+            &stop,
+            || None,
+        )
+        .err()
+        .expect("ancestor .git file must require git executable");
+        assert!(
+            gitfile_err
+                .message
+                .contains("git executable was not found on PATH"),
+            "{}",
+            gitfile_err.message
+        );
+
+        if euid != 0 {
+            let unreadable_ancestor = ancestor_root.join("unreadable-ancestor");
+            let unreadable_dot_git = unreadable_ancestor.join(".git");
+            let unreadable_project = unreadable_ancestor.join("sub/project");
+            std::fs::create_dir_all(&unreadable_dot_git).unwrap();
+            std::fs::create_dir_all(&unreadable_project).unwrap();
+            std::fs::set_permissions(&unreadable_dot_git, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let unreadable_marker = has_any_ancestor_git_marker(&unreadable_project);
+            let unreadable_res = inspect_git_project_config_with_git(
+                &unreadable_project,
+                CODEX_CONFIG_SPEC.rel_path,
+                &stop,
+                || None,
+            );
+            std::fs::set_permissions(&unreadable_dot_git, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert!(unreadable_marker);
+            let unreadable_err = unreadable_res
+                .err()
+                .expect("unreadable ancestor .git must fail closed and require git executable");
+            assert!(
+                unreadable_err
+                    .message
+                    .contains("git executable was not found on PATH"),
+                "{}",
+                unreadable_err.message
+            );
+        }
     }
 
     #[test]

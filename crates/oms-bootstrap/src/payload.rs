@@ -58,6 +58,8 @@ pub struct ValidatedPayload {
     executable: Opened,
     controller: Option<Controller>,
     companions: Vec<(&'static str, Opened)>,
+    companion_digests: Vec<(&'static str, String)>,
+    companions_verified: bool,
     manifest: Opened,
     checksum: Opened,
     revision: String,
@@ -91,6 +93,21 @@ impl ValidatedPayload {
     pub fn load(
         source: &Discovery,
         inventory: &SourceInventory<'_>,
+    ) -> Result<Option<Self>, Error> {
+        Self::load_inner(source, inventory, true)
+    }
+    /// Prepare the front door without reading companion contents. Callers must
+    /// verify a companion against its manifest digest before executing it.
+    pub fn load_frontdoor(
+        source: &Discovery,
+        inventory: &SourceInventory<'_>,
+    ) -> Result<Option<Self>, Error> {
+        Self::load_inner(source, inventory, false)
+    }
+    fn load_inner(
+        source: &Discovery,
+        inventory: &SourceInventory<'_>,
+        verify_companions: bool,
     ) -> Result<Option<Self>, Error> {
         source.check()?;
         if !source.root.exists(Path::new("target"))? {
@@ -146,12 +163,18 @@ impl ValidatedPayload {
             ));
         }
         let mut companions = Vec::new();
+        let mut companion_digests = Vec::new();
         for name in COMPANIONS {
             if let Some(expected) = digest(artifacts, name.as_bytes())? {
                 let file = directory.file(Path::new(name), true)?;
-                if file.digest(1024 * 1024 * 1024)?.as_bytes() != expected {
+                if verify_companions && file.digest(1024 * 1024 * 1024)?.as_bytes() != expected {
                     return Err(Error::integrity("native artifact digest mismatch"));
                 }
+                companion_digests.push((
+                    name,
+                    String::from_utf8(expected.to_vec())
+                        .map_err(|_| Error::integrity("invalid native digest"))?,
+                ));
                 companions.push((name, file));
             }
         }
@@ -175,6 +198,8 @@ impl ValidatedPayload {
             executable,
             controller,
             companions,
+            companion_digests,
+            companions_verified: verify_companions,
             manifest,
             checksum,
             revision,
@@ -198,10 +223,17 @@ impl ValidatedPayload {
     }
     /// Path of a manifest-listed, digest-checked companion binary.
     pub fn companion(&self, name: &str) -> Option<PathBuf> {
+        if !self.companions_verified {
+            return None;
+        }
         self.companions
             .iter()
             .find(|(c, _)| *c == name)
             .map(|(_, file)| file.path())
+    }
+    /// Manifest digests retained for per-execution verification by the host.
+    pub fn companion_digests(&self) -> &[(&'static str, String)] {
+        &self.companion_digests
     }
     /// Rechecks identities, permissions, source stamps and revision without
     /// rereading executable contents. No proof survives an exec boundary.
@@ -399,6 +431,20 @@ mod tests {
             .join("oms-run-bounded-helper");
         write(&path, b"tampered", 0o755);
         assert!(load(&root3).is_err(), "digest mismatch");
+        let source = Discovery::from_source_root(&root3).unwrap();
+        let source_digest = sum(b"x");
+        let files = [(b"README.md".as_slice(), source_digest.as_str())];
+        let inventory = SourceInventory::reviewed(&files);
+        let lazy = ValidatedPayload::load_frontdoor(&source, &inventory)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lazy.companion_digests(),
+            &[("oms-run-bounded-helper", sum(b"r"))]
+        );
+        assert!(lazy.companion("oms-run-bounded-helper").is_none());
+        let foreign_source = Discovery::from_source_root(&root2).unwrap();
+        assert!(ValidatedPayload::load_frontdoor(&foreign_source, &inventory).is_err());
         write(&path, b"r", 0o757);
         assert!(load(&root3).is_err(), "world-writable");
         let root4 = fixture("name", &[("not-a-companion", b"n")], &[]);

@@ -158,173 +158,19 @@ pub(crate) fn run(
     repos.dedup();
     let catalog = services.refresh_catalogs(false, &paths.source, flag);
     let mut receipts = Vec::new();
+    let mut errors = Vec::new();
     for repo in repos {
         r::check(flag)?;
-        if !std::fs::symlink_metadata(repo.join(".oms"))
-            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-        {
-            receipts
-                .push(json!({"repo":repo,"status":"skipped","reason":"repository is not adopted"}));
-            continue;
-        }
-        let target = repo.join(".oms/tick/last.json");
-        let guard = match r::lock(&target, &paths.cwd) {
-            Ok(g) => g,
-            Err(_) => {
-                receipts.push(
-                    json!({"repo":repo,"status":"deferred","reason":"tick lock unavailable"}),
-                );
-                continue;
-            }
-        };
-        if maintenance_active(&target, &paths.cwd).unwrap_or(true) {
-            receipts.push(json!({"repo":repo,"status":"deferred","reason":"verification running or identity unproven"}));
-            continue;
-        }
-        let kept = kept_receipt(&target)?;
-        let reconcile = match oms_command_operations::attempt_stale_seconds() {
-            Ok(stale) => {
-                let args = [
-                    "--repo".into(),
-                    repo.as_os_str().to_owned(),
-                    "reconcile".into(),
-                    "--stale-seconds".into(),
-                    stale.into(),
-                    "--apply".into(),
-                ];
-                oms_command_operations::run(oms_command_operations::App::Events, &args, &repo, flag)
-            }
-            Err(e) => (2, Vec::new(), e.into_bytes()),
-        };
-        let telemetry = oms_command_telemetry::run(
-            &[
-                "telemetry".into(),
-                "--repo".into(),
-                repo.as_os_str().to_owned(),
-                "--json".into(),
-            ],
-            &repo,
-            flag,
-        );
-        let mut row = json!({"schema":1,"ran_at":r::now(),"repo":repo,"status":"failed","journal_rc":null,"reconcile_rc":reconcile.0,"memory_rc":null,"telemetry_rc":telemetry.0,"gc":"skipped","threads_closed":[],"tasks_closed":0,"plans_retired":0,"artifacts_resolved":0,"artifacts_superseded":0,"failures_retired":0,"wake":"skipped","unavailable":[]});
-        let output = services.tick_maintenance(&repo, &paths.source, flag);
-        let maintenance = if output.0 == 0 {
-            r::parse(&output.1).ok().filter(valid_maintenance)
-        } else {
-            None
-        };
-        let maintenance_ok = maintenance.is_some();
-        if let Some(maintenance) = maintenance {
-            for (key, value) in maintenance.as_object().unwrap() {
-                row[key] = value.clone();
-            }
-        } else {
-            row["unavailable"] =
-                json!(["native journal/CI/retirement/artifact/failure maintenance receipt"]);
-            let classified = oms_command_failure::run(
-                &[
-                    "classify".into(),
-                    "--exit".into(),
-                    output.0.max(1).to_string().into(),
-                    "native tick maintenance failed".into(),
-                ],
-                &repo,
-                flag,
-            );
-            if classified.0 == 0 {
-                row["failure"] = r::parse(&classified.1).unwrap_or(Value::Null);
+        // A repo whose receipt or wake ledger is refused keeps its receipt and
+        // fails its own row; it never starves the repos sorted after it.
+        match sweep_repo(&repo, paths, services, catalog.0, flag) {
+            Ok(row) => receipts.push(row),
+            Err(r::Error(_, message)) => {
+                r::check(flag)?;
+                errors.extend(format!("error: {}: {message}\n", repo.display()).into_bytes());
+                receipts.push(json!({"repo":repo,"status":"failed","reason":message}));
             }
         }
-        let mut gc_ok = true;
-        if std::env::var_os("OMS_TICK_GC").is_some_and(|v| v == "1") {
-            let gc = services.garbage_collect(&repo, flag);
-            row["gc"] = json!(gc.0);
-            gc_ok = gc.0 == 0;
-        }
-        let memory = if repo.join(".oms/memory").is_dir() {
-            Some(
-                oms_command_memory::run_with_source(
-                    &[
-                        "--repo".into(),
-                        repo.as_os_str().to_owned(),
-                        "health".into(),
-                        "--sync".into(),
-                        "--json".into(),
-                    ],
-                    &repo,
-                    &paths.source,
-                    flag,
-                )
-                .0,
-            )
-        } else {
-            None
-        };
-        row["memory_rc"] = json!(memory);
-        row["catalog_rc"] = json!(catalog.0);
-        if maintenance_ok
-            && reconcile.0 == 0
-            && telemetry.0 == 0
-            && memory.is_none_or(|n| n == 0)
-            && catalog.0 == 0
-            && gc_ok
-        {
-            row["status"] = json!("ok");
-        }
-        if let Some(wakes) = kept.get("wakes") {
-            row["wakes"] = wakes.clone();
-        }
-        let wake = std::env::var_os("OMS_TICK_WAKE").is_some_and(|v| v == "1");
-        if wake || r::exists(&repo.join(".oms/tick/schedules.jsonl")) {
-            let output = services.wake_idle_main(!wake, &repo, flag);
-            if output.0 == 0 {
-                let receipt = r::parse(&output.1)?;
-                validate_wakes(&receipt)?;
-                row["wake"] = receipt.get("wake").cloned().unwrap_or(json!(0));
-                let day = &row["ran_at"].as_str().unwrap()[..10];
-                if let Some(old) = kept["wakes"].as_array() {
-                    let new = receipt["wakes"].as_array();
-                    if old
-                        .iter()
-                        .filter(|w| w["day"] == day)
-                        .any(|w| !new.is_some_and(|a| a.contains(w)))
-                    {
-                        return r::fail(
-                            "wake callback dropped a current daily ledger entry; sweep publication refused",
-                        );
-                    }
-                }
-                if receipt["status"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("refused:"))
-                    || !receipt["wakes"].is_array()
-                {
-                    return r::fail(
-                        "wake callback omitted or refused its daily ledger; sweep publication refused",
-                    );
-                }
-                if let Some(wakes) = receipt.get("wakes") {
-                    row["wakes"] = wakes.clone();
-                }
-            } else {
-                let refreshed = kept_receipt(&target)?;
-                if let Some(wakes) = refreshed.get("wakes") {
-                    row["wakes"] = wakes.clone();
-                } else {
-                    row.as_object_mut().unwrap().remove("wakes");
-                }
-                row["status"] = json!("failed");
-                row["wake"] = json!(output.0);
-            }
-        }
-        r::check(flag)?;
-        let body = r::bytes(&row)?;
-        if body.len() > 1024 * 1024 {
-            return r::fail("tick receipt exceeds 1 MiB; previous receipt retained");
-        }
-        r::atomic(&target, &body)?;
-        receipts.push(row);
-        drop(guard);
     }
     let failed = catalog.0 != 0
         || receipts
@@ -332,7 +178,195 @@ pub(crate) fn run(
             .any(|r| matches!(r["status"].as_str(), Some("failed" | "deferred")));
     let mut out = r::json(&json!({"schema":1,"sweeps":receipts}))?;
     out.0 = i32::from(failed);
+    out.2 = errors;
     Ok(out)
+}
+fn sweep_repo(
+    repo: &std::path::Path,
+    paths: &Paths,
+    services: &dyn crate::Services,
+    catalog_rc: i32,
+    flag: &AtomicBool,
+) -> Result<Value> {
+    if !std::fs::symlink_metadata(repo.join(".oms"))
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
+        return Ok(json!({"repo":repo,"status":"skipped","reason":"repository is not adopted"}));
+    }
+    let target = repo.join(".oms/tick/last.json");
+    let guard = match r::lock(&target, &paths.cwd) {
+        Ok(g) => g,
+        Err(_) => {
+            return Ok(json!({"repo":repo,"status":"deferred","reason":"tick lock unavailable"}));
+        }
+    };
+    if maintenance_active(&target, &paths.cwd).unwrap_or(true) {
+        return Ok(
+            json!({"repo":repo,"status":"deferred","reason":"verification running or identity unproven"}),
+        );
+    }
+    let kept = kept_receipt(&target)?;
+    let reconcile = match oms_command_operations::attempt_stale_seconds() {
+        Ok(stale) => {
+            let args = [
+                "--repo".into(),
+                repo.as_os_str().to_owned(),
+                "reconcile".into(),
+                "--stale-seconds".into(),
+                stale.into(),
+                "--apply".into(),
+            ];
+            oms_command_operations::run(oms_command_operations::App::Events, &args, repo, flag)
+        }
+        Err(e) => (2, Vec::new(), e.into_bytes()),
+    };
+    let telemetry = oms_command_telemetry::run(
+        &[
+            "telemetry".into(),
+            "--repo".into(),
+            repo.as_os_str().to_owned(),
+            "--json".into(),
+        ],
+        repo,
+        flag,
+    );
+    let mut row = json!({"schema":1,"ran_at":r::now(),"repo":repo,"status":"failed","journal_rc":null,"reconcile_rc":reconcile.0,"memory_rc":null,"telemetry_rc":telemetry.0,"gc":"skipped","threads_closed":[],"tasks_closed":0,"plans_retired":0,"artifacts_resolved":0,"artifacts_superseded":0,"failures_retired":0,"wake":"skipped","unavailable":[]});
+    let output = services.tick_maintenance(repo, &paths.source, flag);
+    let maintenance = if output.0 == 0 {
+        r::parse(&output.1).ok().filter(valid_maintenance)
+    } else {
+        None
+    };
+    let maintenance_ok = maintenance.is_some();
+    if let Some(maintenance) = maintenance {
+        for (key, value) in maintenance.as_object().unwrap() {
+            row[key] = value.clone();
+        }
+    } else {
+        row["unavailable"] =
+            json!(["native journal/CI/retirement/artifact/failure maintenance receipt"]);
+        let classified = oms_command_failure::run(
+            &[
+                "classify".into(),
+                "--exit".into(),
+                output.0.max(1).to_string().into(),
+                "native tick maintenance failed".into(),
+            ],
+            repo,
+            flag,
+        );
+        if classified.0 == 0 {
+            row["failure"] = r::parse(&classified.1).unwrap_or(Value::Null);
+        }
+    }
+    let mut gc_ok = true;
+    if std::env::var_os("OMS_TICK_GC").is_some_and(|v| v == "1") {
+        let gc = services.garbage_collect(repo, flag);
+        row["gc"] = json!(gc.0);
+        gc_ok = gc.0 == 0;
+    }
+    let memory = if repo.join(".oms/memory").is_dir() {
+        Some(
+            oms_command_memory::run_with_source(
+                &[
+                    "--repo".into(),
+                    repo.as_os_str().to_owned(),
+                    "health".into(),
+                    "--sync".into(),
+                    "--json".into(),
+                ],
+                repo,
+                &paths.source,
+                flag,
+            )
+            .0,
+        )
+    } else {
+        None
+    };
+    row["memory_rc"] = json!(memory);
+    row["catalog_rc"] = json!(catalog_rc);
+    if maintenance_ok
+        && reconcile.0 == 0
+        && telemetry.0 == 0
+        && memory.is_none_or(|n| n == 0)
+        && catalog_rc == 0
+        && gc_ok
+    {
+        row["status"] = json!("ok");
+    }
+    if let Some(wakes) = kept.get("wakes") {
+        row["wakes"] = wakes.clone();
+    }
+    carry_wake_keys(&mut row, &kept);
+    let wake = std::env::var_os("OMS_TICK_WAKE").is_some_and(|v| v == "1");
+    if wake || r::exists(&repo.join(".oms/tick/schedules.jsonl")) {
+        let output = services.wake_idle_main(!wake, repo, flag);
+        if output.0 == 0 {
+            let receipt = r::parse(&output.1)?;
+            validate_wakes(&receipt)?;
+            row["wake"] = receipt.get("wake").cloned().unwrap_or(json!(0));
+            let day = &row["ran_at"].as_str().unwrap()[..10];
+            if let Some(old) = kept["wakes"].as_array() {
+                let new = receipt["wakes"].as_array();
+                if old
+                    .iter()
+                    .filter(|w| w["day"] == day)
+                    .any(|w| !new.is_some_and(|a| a.contains(w)))
+                {
+                    return r::fail(
+                        "wake callback dropped a current daily ledger entry; sweep publication refused",
+                    );
+                }
+            }
+            if receipt["status"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("refused:"))
+                || !receipt["wakes"].is_array()
+            {
+                return r::fail(
+                    "wake callback omitted or refused its daily ledger; sweep publication refused",
+                );
+            }
+            if let Some(wakes) = receipt.get("wakes") {
+                row["wakes"] = wakes.clone();
+            }
+            carry_wake_keys(&mut row, &kept_receipt(&target)?);
+        } else {
+            let refreshed = kept_receipt(&target)?;
+            carry_wake_keys(&mut row, &refreshed);
+            if let Some(wakes) = refreshed.get("wakes") {
+                row["wakes"] = wakes.clone();
+            } else {
+                row.as_object_mut().unwrap().remove("wakes");
+            }
+            row["status"] = json!("failed");
+            row["wake"] = json!(output.0);
+        }
+    }
+    r::check(flag)?;
+    let body = r::bytes(&row)?;
+    if body.len() > 1024 * 1024 {
+        return r::fail("tick receipt exceeds 1 MiB; previous receipt retained");
+    }
+    r::atomic(&target, &body)?;
+    drop(guard);
+    Ok(row)
+}
+/// Ledger keys besides `wakes` that the wake callback writes into `last.json`
+/// (launch-resend and external-reminder protection). The sweep republishes them
+/// exactly as the file holds them: present (null included) is copied, absent
+/// stays absent, so a cleared or newly set key is never undone.
+const WAKE_KEYS: [&str; 3] = ["pending_launch", "last_reconciled_launch", "external_wakes"];
+fn carry_wake_keys(row: &mut Value, ledger: &Value) {
+    for key in WAKE_KEYS {
+        match ledger.get(key) {
+            Some(value) => row[key] = value.clone(),
+            None => {
+                row.as_object_mut().unwrap().remove(key);
+            }
+        }
+    }
 }
 fn validate_wakes(row: &Value) -> Result<()> {
     if !row.is_object()
@@ -371,6 +405,7 @@ fn valid_maintenance(row: &Value) -> bool {
         "tasks_closed",
         "plans_retired",
         "plan_retire_rc",
+        "task_close_rc",
         "artifacts_resolved",
         "artifact_resolve_rc",
         "artifacts_superseded",
@@ -383,6 +418,7 @@ fn valid_maintenance(row: &Value) -> bool {
             "ci_rc",
             "plugin_rc",
             "plan_retire_rc",
+            "task_close_rc",
             "artifact_resolve_rc",
             "artifact_supersede_rc",
         ]
