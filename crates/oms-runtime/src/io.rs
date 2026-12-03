@@ -672,13 +672,16 @@ mod tests {
             std::thread::current().id()
         ));
         std::fs::create_dir(&dir).unwrap();
+        // Compare physical paths, and create every entry before chmod clears
+        // an inherited setgid bit, so all of them share one gid.
+        let dir = std::fs::canonicalize(dir).unwrap();
         let state = dir.join(".oms/runtime");
         std::fs::create_dir_all(&state).unwrap();
+        let target = state.join("rows.jsonl");
+        std::fs::write(&target, b"{}\n").unwrap();
         for path in [&dir, &dir.join(".oms"), &state] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o770)).unwrap();
         }
-        let target = state.join("rows.jsonl");
-        std::fs::write(&target, b"{}\n").unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o660)).unwrap();
         let stop = AtomicBool::new(false);
         let rt = Runtime::open(&dir, &dir, &dir, &TestServices, &stop).unwrap();

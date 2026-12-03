@@ -4642,23 +4642,27 @@ exit 92
         let (flag, repo) = (Arc::new(AtomicBool::new(false)), Dir::repo());
         let config = repo.path().join("config");
         std::fs::create_dir(&config).unwrap();
-        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o770)).unwrap();
         let catalog = config.join("capability-profiles.json");
         std::fs::write(
             &catalog,
             br#"{ "schema": 1, "profiles": { "core": {}, "council": {}, "github": {}, "notion": {}, "research": {}, "hpc": {}, "container": {}, "remote": {}, "full": {} } }"#,
         )
         .unwrap();
-        std::fs::set_permissions(&catalog, std::fs::Permissions::from_mode(0o660)).unwrap();
         let state = repo.path().join(".oms/runtime");
         std::fs::create_dir_all(&state).unwrap();
-        std::fs::set_permissions(
-            repo.path().join(".oms"),
-            std::fs::Permissions::from_mode(0o770),
-        )
-        .unwrap();
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o770)).unwrap();
-        std::fs::write(state.join("profiles.json"), b"{}").unwrap();
+        let profiles = state.join("profiles.json");
+        std::fs::write(&profiles, b"{}").unwrap();
+        // Set modes after creating every entry so the result does not depend
+        // on the ambient umask or an inherited setgid bit.
+        for (path, mode) in [
+            (config.as_path(), 0o770),
+            (catalog.as_path(), 0o660),
+            (repo.path().join(".oms").as_path(), 0o770),
+            (state.as_path(), 0o770),
+            (profiles.as_path(), 0o660),
+        ] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
         let mut rt = services(&flag, repo.path());
         rt.group_resolver_override = Some(counting_group_resolver);
         let args = argv(&["profile", "current"]);
