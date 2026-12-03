@@ -411,12 +411,14 @@ fn collect_snapshot(
                 }),
             ),
             ("pending", number(summary.pending)),
+            ("aged", number(summary.aged)),
             ("skipped", number(summary.skipped)),
         ]),
         Err(_) => object([
             ("healthy", Value::Bool(false)),
             ("status", string("unavailable")),
             ("pending", Value::Null),
+            ("aged", Value::Null),
             ("skipped", Value::Null),
             ("error", string("status-unavailable")),
         ]),
@@ -547,9 +549,39 @@ fn quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
+/// Lists only the attention states present in `rows`, in a fixed order; the
+/// unfiltered list holds every attempt ever recorded. `--state` takes one
+/// value, so mixed states get one command each.
+pub(crate) fn attempt_list_command(anchor: &str, rows: &[&Value]) -> String {
+    ["blocked", "waiting_approval", "waiting_input"]
+        .into_iter()
+        .filter(|state| rows.iter().any(|row| row.text("state") == *state))
+        .map(|state| format!("oms agent-events --repo {anchor} list --state {state} --json"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// A week after the heartbeat reconciler blocked an agent's attempt it is
+/// history, not live work. Local writers and missing or future stamps stay P1.
+const EXPIRED_ATTEMPT_AGE: i64 = 7 * 86400;
+
 pub(crate) fn inbox(state: &Value, repo: &Path) -> Result<Value> {
     let mut items = Vec::new();
     let anchor = quote(&repo.to_string_lossy());
+    let now = epoch();
+    let (expired, attention): (Vec<&Value>, Vec<&Value>) = state
+        .get("agent_operations")
+        .get("needs_attention")
+        .array()
+        .unwrap_or(&[])
+        .iter()
+        .partition(|row| {
+            row.text("state") == "blocked"
+                && row.text("reason_code") == "heartbeat_expired"
+                && !["", "local"].contains(&row.text("provider"))
+                && helpers::cache_age(crate::parse_timestamp(row.text("updated_at")), now)
+                    .is_some_and(|age| age >= EXPIRED_ATTEMPT_AGE)
+        });
     for (key, command) in [
         ("task", "agent-task status"),
         ("plan", "agent-plan status"),
@@ -589,13 +621,8 @@ pub(crate) fn inbox(state: &Value, repo: &Path) -> Result<Value> {
         ),
         (
             "attempts-needing-attention",
-            state
-                .get("agent_operations")
-                .get("needs_attention")
-                .array()
-                .unwrap_or(&[])
-                .len() as i128,
-            format!("oms agent-events --repo {anchor} list --json"),
+            attention.len() as i128,
+            attempt_list_command(&anchor, &attention),
         ),
         (
             "stale-plan-claims",
@@ -613,11 +640,33 @@ pub(crate) fn inbox(state: &Value, repo: &Path) -> Result<Value> {
             ]));
         }
     }
+    if !expired.is_empty() {
+        items.push(object([
+            ("priority", string("P3")),
+            ("code", string("expired-attempts")),
+            ("count", number(expired.len())),
+            (
+                "summary",
+                string(format!(
+                    "{} agent attempt(s) blocked on an expired heartbeat over 7d ago; history, not live work",
+                    expired.len()
+                )),
+            ),
+            (
+                "command",
+                string(attempt_list_command(&anchor, &expired)),
+            ),
+        ]));
+    }
     projection::extra_attention(state, repo, &mut items)?;
     items.sort_by(|a, b| a.text("priority").cmp(b.text("priority")));
+    let actionable = items
+        .iter()
+        .filter(|item| matches!(item.text("priority"), "P1" | "P2"))
+        .count();
     Ok(object([
         ("schema", number(1)),
-        ("actionable", number(items.len())),
+        ("actionable", number(actionable)),
         ("safe_actions", Value::Array(vec![])),
         ("items", Value::Array(items)),
         (
@@ -739,6 +788,7 @@ pub(crate) fn run(
         let _ = projection::refresh_ci(&ctx);
     }
     let mut cached = if opts.flag("fix-safe") {
+        let _scope = host.begin_panel_snapshot();
         Some(snapshot(&ctx, host)?)
     } else {
         None
@@ -761,11 +811,7 @@ pub(crate) fn run(
         let (mut state, artifacts) = match cached.take() {
             Some(state) => (state, None),
             None => {
-                let _scope = if tool == "dashboard" && opts.flag("panel-snapshot") {
-                    host.begin_panel_snapshot()
-                } else {
-                    None
-                };
+                let _scope = host.begin_panel_snapshot();
                 collect_snapshot(&ctx, host, consumer, tool == "dashboard")?
             }
         };
@@ -867,6 +913,25 @@ pub(crate) fn run(
         }
     }
     Ok((code, out, vec![]))
+}
+
+#[cfg(test)]
+mod attempt_list_tests {
+    use super::*;
+
+    #[test]
+    fn points_at_each_present_attention_state_in_a_fixed_order() {
+        let rows: Vec<Value> = ["waiting_input", "blocked", "waiting_input"]
+            .iter()
+            .map(|s| object([("state", string(*s))]))
+            .collect();
+        let rows: Vec<&Value> = rows.iter().collect();
+        assert_eq!(
+            attempt_list_command("'/r'", &rows),
+            "oms agent-events --repo '/r' list --state blocked --json; \
+             oms agent-events --repo '/r' list --state waiting_input --json"
+        );
+    }
 }
 
 #[cfg(test)]

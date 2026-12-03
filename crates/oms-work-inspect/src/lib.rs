@@ -592,6 +592,7 @@ pub fn envelope_completion(base: &Json, evidence: &Json) -> Result<EnvelopeCompl
         }
         let mut landing = false;
         let mut review = None;
+        let mut reviews = 0usize;
         let mut ready = false;
         let mut running = false;
         let mut claimable = 0;
@@ -607,8 +608,9 @@ pub fn envelope_completion(base: &Json, evidence: &Json) -> Result<EnvelopeCompl
             let state = projection_text(row, "state")?;
             let id = projection_text(row, "id")?;
             landing |= state == b"landing";
-            if state == b"review" && review.is_none() {
-                review = Some(id);
+            if state == b"review" {
+                reviews += 1;
+                review = review.or(Some(id));
             }
             ready |= state == b"ready";
             running |= state == b"claimed" || state == b"running";
@@ -621,6 +623,26 @@ pub fn envelope_completion(base: &Json, evidence: &Json) -> Result<EnvelopeCompl
                 "repo_write",
                 b"A task is inside the landing transaction.",
                 b"oms patch-land --recover",
+            )?;
+        } else if field(plan, "dormant") == &Json::Bool(true) {
+            let days = match field(plan, "idle_seconds") {
+                Json::Number(n) => n.parse::<u64>().map_or(0, |s| s / 86400),
+                _ => 0,
+            };
+            let frozen = if reviews > 0 {
+                format!("; {reviews} review task(s) hold frozen patches")
+            } else {
+                String::new()
+            };
+            add(
+                "inspect_dormant_plan",
+                85,
+                "read",
+                format!(
+                    "The plan has open tasks but no activity for {days}d{frozen}. Confirm it is still wanted before landing or dispatching."
+                )
+                .as_bytes(),
+                b"oms agent-plan --repo . retire --check",
             )?;
         } else if let Some(id) = review {
             let id = projection_line(id, 160)?;
@@ -682,11 +704,22 @@ pub fn envelope_completion(base: &Json, evidence: &Json) -> Result<EnvelopeCompl
             )?;
         }
         if task_present && !complete {
-            if projection_text(task, "verification")? != b"fresh" {
+            // A stale or dormant packet's stored Verify command may describe
+            // abandoned work, so confirm the packet before running it.
+            if [field(task, "stale"), field(task, "dormant")].contains(&&Json::Bool(true)) {
+                add(
+                    "inspect_idle_task",
+                    70,
+                    "read",
+                    b"The active task packet is stale or dormant. Confirm it is still wanted before verifying it, or archive it with oms agent-task close --reason TEXT.",
+                    b"oms agent-task status",
+                )?;
+            } else if projection_text(task, "verification")? != b"fresh" {
+                // Verify runs the stored command in the checkout and records its result.
                 add(
                     "verify_active_task",
                     70,
-                    "read",
+                    "worktree_write",
                     b"Acceptance evidence is incomplete and the active task gate is not fresh.",
                     b"oms agent-task verify",
                 )?;

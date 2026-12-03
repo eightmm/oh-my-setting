@@ -1,6 +1,11 @@
 use crate::{Output, common::*};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, ffi::OsString, fs, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::OsString,
+    fs,
+    path::Path,
+};
 
 pub fn run(name: &str, args: &[OsString], raw: &[u8], ctx: &Context<'_>) -> Output {
     if child() && name != "fail-ledger-hook" {
@@ -1127,8 +1132,18 @@ pub(crate) fn resume(v: &Value, ctx: &Context<'_>) -> Output {
                         .map(|(s, n)| format!("{s}={n}"))
                         .collect::<Vec<_>>()
                         .join(" ");
+                    let dormant = matches!(
+                        plan_state.get("dormant"),
+                        oms_command_state::Value::Bool(true)
+                    );
                     lines.push(format!(
-                        "- plan: {}{}",
+                        "- plan{}: {}{}",
+                        if dormant {
+                            let idle = plan_state.get("idle_seconds").int().unwrap_or(0);
+                            format!(" [dormant (idle {}d)]", idle / 86400)
+                        } else {
+                            String::new()
+                        },
                         clip(&flat(plan_goal), 160),
                         if summary.is_empty() {
                             String::new()
@@ -1155,7 +1170,12 @@ pub(crate) fn resume(v: &Value, ctx: &Context<'_>) -> Output {
                         .array()
                         .map(|rows| rows.iter().filter_map(|row| row.str().ok()).collect())
                         .unwrap_or_default();
-                    if !actionable_ids.is_empty() {
+                    // Like a dormant task's next step, an idle plan's ids are not live work.
+                    if dormant {
+                        lines.push(
+                            "  hint: idle plan; confirm it is wanted (oms agent-plan retire --check)".into(),
+                        );
+                    } else if !actionable_ids.is_empty() {
                         lines.push(format!(
                             "  actionable: {}",
                             format_actionable(&actionable_ids)
@@ -1495,7 +1515,130 @@ fn handoff_line(
         name,
     ))
 }
+fn rev_list_counts(raw: &str) -> Option<(u64, u64)> {
+    if raw.len() > STATE_MAX {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut non_merges = 0u64;
+    for line in raw.lines() {
+        let hashes = line.split_whitespace().take(3).count();
+        if hashes == 0 {
+            continue;
+        }
+        total = total.saturating_add(1);
+        if hashes <= 2 {
+            non_merges = non_merges.saturating_add(1);
+        }
+    }
+    Some((total, non_merges))
+}
+
+fn ahead_counts(
+    repo: &Path,
+    range: &str,
+    parents: Option<&str>,
+    ctx: &Context<'_>,
+) -> Option<(u64, bool)> {
+    if let Some((count, non_merges)) = parents.and_then(rev_list_counts) {
+        return (count > 0).then_some((count, non_merges == 0));
+    }
+    let count = git(
+        repo,
+        &[
+            "rev-list",
+            "--cherry-pick",
+            "--right-only",
+            "--count",
+            range,
+        ],
+        ctx,
+    )?
+    .parse::<u64>()
+    .ok()?;
+    if count == 0 {
+        return None;
+    }
+    let only_merges = git(
+        repo,
+        &[
+            "rev-list",
+            "--cherry-pick",
+            "--right-only",
+            "--no-merges",
+            "--count",
+            range,
+        ],
+        ctx,
+    )
+    .as_deref()
+        == Some("0");
+    Some((count, only_merges))
+}
+
+const UNPUBLISHED_MAX_WORKERS: usize = 8;
+
+enum BranchUpstream {
+    None,
+    Resolved(String),
+    Fallback,
+}
+
+fn branch_upstreams(repo: &Path, ctx: &Context<'_>) -> Option<HashMap<String, BranchUpstream>> {
+    let raw = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(symref)%00%(upstream)%00%(upstream:short)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+        ctx,
+    )?;
+    let mut existing_refs = HashMap::new();
+    let mut branches = Vec::new();
+    for line in raw.lines() {
+        let mut fields = line.split('\0');
+        let (Some(refname), Some(symref), Some(upstream), Some(upstream_short), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return None;
+        };
+        let is_symref = !symref.is_empty();
+        existing_refs.insert(refname, is_symref);
+        if let Some(branch) = refname.strip_prefix("refs/heads/") {
+            branches.push((branch, is_symref, upstream, upstream_short));
+        }
+    }
+    let mut upstreams = HashMap::with_capacity(branches.len());
+    for (branch, branch_is_symref, upstream, upstream_short) in branches {
+        let status = if branch_is_symref {
+            BranchUpstream::Fallback
+        } else if upstream.is_empty() || upstream_short.is_empty() {
+            BranchUpstream::None
+        } else if let Some(&target_is_symref) = existing_refs.get(upstream) {
+            if target_is_symref {
+                BranchUpstream::Fallback
+            } else {
+                BranchUpstream::Resolved(upstream_short.to_owned())
+            }
+        } else if upstream.starts_with("refs/heads/") || upstream.starts_with("refs/remotes/") {
+            BranchUpstream::None
+        } else {
+            BranchUpstream::Fallback
+        };
+        upstreams.insert(branch.to_owned(), status);
+    }
+    Some(upstreams)
+}
+
 fn unpublished(repo: &Path, ctx: &Context<'_>) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     if git(repo, &["remote"], ctx).is_none_or(|s| s.is_empty()) {
         return String::new();
     }
@@ -1517,43 +1660,42 @@ fn unpublished(repo: &Path, ctx: &Context<'_>) -> String {
             })
             .map(|s| (*s).into())
     });
-    let ahead = |branch: &str| -> Option<(String, String)> {
-        let base = git(
-            repo,
-            &["rev-parse", "--abbrev-ref", &format!("{branch}@{{u}}")],
-            ctx,
-        )
-        .or_else(|| default.clone())?;
+    let here = git(repo, &["symbolic-ref", "--short", "HEAD"], ctx).unwrap_or_default();
+    let worktrees = git(repo, &["worktree", "list", "--porcelain"], ctx).unwrap_or_default();
+    let other_branches: Vec<&str> = worktrees
+        .lines()
+        .filter_map(|l| l.strip_prefix("branch refs/heads/"))
+        .filter(|&name| name != here)
+        .collect();
+    if here.is_empty() && other_branches.is_empty() {
+        return String::new();
+    }
+    let upstreams = branch_upstreams(repo, ctx);
+    let ahead = |branch: &str| -> Option<(u64, String)> {
+        let upstream = match upstreams.as_ref().and_then(|map| map.get(branch)) {
+            Some(BranchUpstream::Resolved(short)) => Some(short.clone()),
+            Some(BranchUpstream::None) => None,
+            Some(BranchUpstream::Fallback) | None => git(
+                repo,
+                &["rev-parse", "--abbrev-ref", &format!("{branch}@{{u}}")],
+                ctx,
+            ),
+        };
+        let base = upstream.or_else(|| default.clone())?;
         let range = format!("{base}...refs/heads/{branch}");
-        let count = git(
+        let list = git(
             repo,
             &[
                 "rev-list",
                 "--cherry-pick",
                 "--right-only",
-                "--count",
+                "--parents",
                 &range,
             ],
             ctx,
-        )?;
-        if count.parse::<u64>().ok()? == 0 {
-            return None;
-        }
-        if git(
-            repo,
-            &[
-                "rev-list",
-                "--cherry-pick",
-                "--right-only",
-                "--no-merges",
-                "--count",
-                &range,
-            ],
-            ctx,
-        )
-        .as_deref()
-            == Some("0")
-        {
+        );
+        let (count, only_merges) = ahead_counts(repo, &range, list.as_deref(), ctx)?;
+        if only_merges {
             let merged = git(
                 repo,
                 &[
@@ -1572,23 +1714,51 @@ fn unpublished(repo: &Path, ctx: &Context<'_>) -> String {
         }
         Some((count, base))
     };
-    let here = git(repo, &["symbolic-ref", "--short", "HEAD"], ctx).unwrap_or_default();
     let mut parts = Vec::new();
-    if let Some((count, base)) = ahead(&here) {
+    if !here.is_empty()
+        && let Some((count, base)) = ahead(&here)
+    {
         parts.push(format!("{count} commit(s) on {here} not on {base}"));
     }
-    let mut others = Vec::new();
-    for l in git(repo, &["worktree", "list", "--porcelain"], ctx)
-        .unwrap_or_default()
-        .lines()
-    {
-        if let Some(name) = l.strip_prefix("branch refs/heads/")
-            && name != here
-            && let Some((count, _)) = ahead(name)
-        {
-            others.push(format!("{name}({count})"));
-        }
-    }
+    let others: Vec<String> = if other_branches.len() <= 1 {
+        other_branches
+            .into_iter()
+            .filter_map(|name| ahead(name).map(|(count, _)| format!("{name}({count})")))
+            .collect()
+    } else {
+        let worker_count = other_branches.len().min(UNPUBLISHED_MAX_WORKERS);
+        let next = AtomicUsize::new(0);
+        let mut slots: Vec<Option<String>> = vec![None; other_branches.len()];
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        if interrupted(ctx) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&name) = other_branches.get(idx) else {
+                            break;
+                        };
+                        if let Some((count, _)) = ahead(name) {
+                            out.push((idx, format!("{name}({count})")));
+                        }
+                    }
+                    out
+                }));
+            }
+            for handle in handles {
+                if let Ok(entries) = handle.join() {
+                    for (idx, entry) in entries {
+                        slots[idx] = Some(entry);
+                    }
+                }
+            }
+        });
+        slots.into_iter().flatten().collect()
+    };
     if !others.is_empty() {
         parts.push(format!(
             "other worktrees: {}{}",
@@ -2460,6 +2630,34 @@ mod tests {
         );
         assert_hint_lines_fit_80_cols(&stale_out);
 
+        // A plan with open work and no activity for 72h is dormant: its ids are
+        // not offered as live work, matching `oms state`.
+        write_plan(
+            &repo,
+            "Idle plan goal",
+            &["t1", "t2"],
+            &rfc3339_secs_ago(4 * 86400 + 60),
+        );
+        let (code, stdout, _) = resume(&json!({"cwd": repo}), &ctx);
+        assert_eq!(code, 0);
+        let idle_out = String::from_utf8(stdout).expect("utf8");
+        assert!(
+            idle_out.contains("- plan [dormant (idle 4d)]: Idle plan goal [ready=2]"),
+            "{idle_out}"
+        );
+        assert!(!idle_out.contains("actionable:"), "{idle_out}");
+        assert!(
+            idle_out.contains("oms agent-plan retire --check"),
+            "{idle_out}"
+        );
+        assert_hint_lines_fit_80_cols(&idle_out);
+        write_plan(
+            &repo,
+            "Current live plan goal",
+            &["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"],
+            &fresh_ts,
+        );
+
         // Bind a PROJECT.md contract that blocks new work (draft spec):
         // resume must report 0 actionable tasks, matching `oms state`.
         fs::write(
@@ -2833,5 +3031,303 @@ mod tests {
             "{verify_out}"
         );
         assert_hint_lines_fit_80_cols(&verify_out);
+    }
+
+    #[test]
+    fn unpublished_reports_normal_ahead_and_hides_noop_merge_and_cherry_pick() {
+        assert_eq!(rev_list_counts(""), Some((0, 0)));
+        assert_eq!(
+            rev_list_counts("aaaa\nbbbb aaaa\ncccc bbbb aaaa\ndddd cccc bbbb aaaa\n"),
+            Some((4, 2))
+        );
+        assert_eq!(rev_list_counts(&"a".repeat(STATE_MAX + 1)), None);
+
+        let tmp = TempDir::new("unpublished");
+        let repo = tmp.0.join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("spawn git");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout)
+                .expect("utf8 git stdout")
+                .trim_end()
+                .to_owned()
+        };
+
+        run_git(&repo, &["init", "-q"]);
+        run_git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        fs::write(repo.join("base.txt"), "base\n").expect("write base");
+        run_git(&repo, &["add", "base.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "base"]);
+        let c0 = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        let wt_cherry = tmp.0.join("wt-cherry");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                wt_cherry.to_str().expect("wt-cherry path"),
+                "-b",
+                "wt-cherry",
+                &c0,
+            ],
+        );
+        fs::write(wt_cherry.join("picked.txt"), "picked\n").expect("write picked");
+        run_git(&wt_cherry, &["add", "picked.txt"]);
+        run_git(&wt_cherry, &["commit", "-q", "-m", "picked"]);
+        let c_pick = run_git(&wt_cherry, &["rev-parse", "HEAD"]);
+
+        run_git(&repo, &["cherry-pick", &c_pick]);
+        fs::write(repo.join("main.txt"), "main\n").expect("write main");
+        run_git(&repo, &["add", "main.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "main"]);
+
+        run_git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ],
+        );
+        run_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        let wt_noop_merge = tmp.0.join("wt-noop-merge");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                wt_noop_merge.to_str().expect("wt-noop-merge path"),
+                "-b",
+                "wt-noop-merge",
+                &c0,
+            ],
+        );
+        run_git(
+            &wt_noop_merge,
+            &["merge", "-q", "--no-ff", "-m", "noop merge", "origin/main"],
+        );
+
+        let wt_ahead = tmp.0.join("wt-ahead");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                wt_ahead.to_str().expect("wt-ahead path"),
+                "-b",
+                "wt-ahead",
+                "origin/main",
+            ],
+        );
+        fs::write(wt_ahead.join("a1.txt"), "a1\n").expect("write a1");
+        run_git(&wt_ahead, &["add", "a1.txt"]);
+        run_git(&wt_ahead, &["commit", "-q", "-m", "ahead 1"]);
+        fs::write(wt_ahead.join("a2.txt"), "a2\n").expect("write a2");
+        run_git(&wt_ahead, &["add", "a2.txt"]);
+        run_git(&wt_ahead, &["commit", "-q", "-m", "ahead 2"]);
+
+        run_git(&repo, &["checkout", "-q", "-b", "feat-here", "origin/main"]);
+        fs::write(repo.join("here.txt"), "here\n").expect("write here");
+        run_git(&repo, &["add", "here.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "here"]);
+
+        let cancel = AtomicBool::new(false);
+        let host = MockHost::default();
+        let snapshot = Snapshot::default();
+        let ctx = Context {
+            snapshot: &snapshot,
+            provider: Some("claude"),
+            cwd: &repo,
+            source: &repo,
+            interrupted: &cancel,
+            host: &host,
+        };
+
+        let rendered = unpublished(&repo, &ctx);
+        assert_eq!(
+            rendered,
+            "- unpublished: 1 commit(s) on feat-here not on origin/main; other worktrees: wt-ahead(2)"
+        );
+
+        assert_eq!(
+            ahead_counts(&repo, "origin/main...refs/heads/wt-ahead", None, &ctx),
+            Some((2, false))
+        );
+        assert_eq!(
+            ahead_counts(&repo, "origin/main...refs/heads/wt-noop-merge", None, &ctx),
+            Some((1, true))
+        );
+        assert_eq!(
+            ahead_counts(&repo, "origin/main...refs/heads/wt-cherry", None, &ctx),
+            None
+        );
+        assert_eq!(
+            ahead_counts(
+                &repo,
+                "origin/main...refs/heads/wt-ahead",
+                Some(&"a".repeat(STATE_MAX + 1)),
+                &ctx,
+            ),
+            Some((2, false))
+        );
+        assert_eq!(
+            ahead_counts(&repo, "invalid...range", Some("aaaa bbbb\n"), &ctx),
+            Some((1, false))
+        );
+        assert_eq!(ahead_counts(&repo, "invalid...range", Some(""), &ctx), None);
+    }
+
+    #[test]
+    fn unpublished_batches_upstreams_and_preserves_order_with_more_than_eight_worktrees() {
+        let tmp = TempDir::new("unpublished-batch");
+        let repo = tmp.0.join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("spawn git");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout)
+                .expect("utf8 git stdout")
+                .trim_end()
+                .to_owned()
+        };
+
+        run_git(&repo, &["init", "-q"]);
+        run_git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        fs::write(repo.join("base.txt"), "base\n").expect("write base");
+        run_git(&repo, &["add", "base.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "base"]);
+
+        run_git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ],
+        );
+        run_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        fs::write(repo.join("custom.txt"), "custom\n").expect("write custom");
+        run_git(&repo, &["add", "custom.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "custom"]);
+        run_git(&repo, &["update-ref", "refs/remotes/origin/custom", "HEAD"]);
+
+        run_git(
+            &repo,
+            &["checkout", "-q", "-b", "feat-here", "origin/custom"],
+        );
+        run_git(
+            &repo,
+            &["branch", "--set-upstream-to=origin/custom", "feat-here"],
+        );
+        fs::write(repo.join("here.txt"), "here\n").expect("write here");
+        run_git(&repo, &["add", "here.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "here"]);
+
+        let add_commits = |dir: &Path, prefix: &str, count: usize| {
+            for i in 0..count {
+                let file = format!("{prefix}-{i}.txt");
+                fs::write(dir.join(&file), format!("{file}\n")).expect("write commit file");
+                run_git(dir, &["add", &file]);
+                run_git(dir, &["commit", "-q", "-m", &file]);
+            }
+        };
+
+        let specs = [
+            ("wt-01", "origin/main", None, 1usize),
+            ("wt-02", "origin/custom", Some("origin/custom"), 2),
+            ("wt-03", "origin/custom", Some("origin/custom"), 0),
+            ("wt-04", "origin/main", None, 1),
+            ("wt-05", "origin/main", None, 1),
+            ("wt-06", "origin/main", None, 2),
+            ("wt-07", "origin/main", None, 1),
+            ("wt-08", "origin/main", None, 2),
+            ("wt-09", "origin/main", None, 1),
+            ("wt-10", "origin/main", None, 2),
+            ("wt-11", "origin/main", None, 1),
+        ];
+        for (name, start, upstream, commits) in specs {
+            let wt = tmp.0.join(name);
+            run_git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    wt.to_str().expect("wt path"),
+                    "-b",
+                    name,
+                    start,
+                ],
+            );
+            if let Some(up) = upstream {
+                run_git(&wt, &["branch", "--set-upstream-to", up, name]);
+            }
+            add_commits(&wt, name, commits);
+        }
+        // Configure a broken/gone upstream on wt-04 to verify fallback to default origin/main.
+        run_git(&repo, &["config", "branch.wt-04.remote", "origin"]);
+        run_git(&repo, &["config", "branch.wt-04.merge", "refs/heads/gone"]);
+
+        let cancel = AtomicBool::new(false);
+        let host = MockHost::default();
+        let snapshot = Snapshot::default();
+        let ctx = Context {
+            snapshot: &snapshot,
+            provider: Some("claude"),
+            cwd: &repo,
+            source: &repo,
+            interrupted: &cancel,
+            host: &host,
+        };
+
+        assert_eq!(
+            unpublished(&repo, &ctx),
+            "- unpublished: 1 commit(s) on feat-here not on origin/custom; other worktrees: wt-01(1), wt-02(2), wt-04(1), wt-05(1), wt-06(2), wt-07(1), wt-08(2), wt-09(1) +2 more"
+        );
     }
 }

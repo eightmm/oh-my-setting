@@ -106,7 +106,7 @@ review gate: none recorded in window (not a pass)  seat answers=1
 acceptance: 0/2 verified  missing=2  (worker completion is not acceptance)
   missing plan-task-ready_task [plan-task] Plan task ready_task is admitted.
   missing plan-task-review_task [plan-task] Plan task review_task is admitted.
-attention: 2 item(s)
+attention: 1 item(s) (+1 deferred P3)
   P1 unresolved-artifacts: 1 unresolved artifact outcome(s)
      next: oms artifact-index --repo . unresolved; oms artifact-index --repo . resolve-recovered --dry-run
   P3 runtime-evidence-missing: 2 acceptance criterion/criteria lack current evidence
@@ -139,7 +139,7 @@ one requires a schema bump.
 | `operations.recent[]` | object | `event_id, ts, kind, provider, task_id, attempt_id, exit, status, verify_exit, route_class, requested_model, selected_model, served_model, model_attribution, fallback_used, fallback_reason, tokens, provider_usage, cost_usd`; `provider_usage` is `null` or `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_in_input}`, counts only |
 | `reviews` | object or `null` | `outcomes, passed, failed, unknown, seat_answers` over the listed window |
 | `acceptance` | object or `null` | `available, total, counts, complete, criteria[] {id, status, source, text}, omitted, note` |
-| `attention` | object or `null` | `actionable, items[] {priority, code, summary, command}, omitted, next[] {id, authority, command}` |
+| `attention` | object or `null` | `actionable` (P1/P2 items; P3 rows are listed but deferred), `items[] {priority, code, summary, command}, omitted, next[] {id, authority, command}` |
 | `observation` | object | `{schema, kind, atomic, revision, observedAt, completeness, sources, evidence}`: bounded multi-source, non-atomic (`atomic: false`) observation revision (`obs-v1:...` or `null` when unknown), observation time, completeness (`complete`, `partial`, `unknown`), per-source status, and repository-wide evidence references. The revision compares the bounded public view in the same physical checkout and conversation binding. It excludes read time. `observedAt` marks this read, not an atomic cut across stores. A partial source can retain valid rows, and a stale Plan denotes recorded stale claims or reviews. Omitted and trimmed counts describe rows in bounded windows that may overlap. The latest repository artifact does not establish a link to a particular Room or run. |
 
 When the state source is unavailable, every section derived from state is

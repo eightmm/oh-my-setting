@@ -5,6 +5,8 @@ use crate::storage::{MAX_ROW, MAX_STREAM, Runtime, random_id};
 use crate::{Result, error, require};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
@@ -37,7 +39,19 @@ fn directory_flags() -> OFlags {
 fn regular(s: &Stat) -> bool {
     FileType::from_raw_mode(s.st_mode) == FileType::RegularFile && s.st_nlink == 1
 }
-fn trusted(rt: &Runtime<'_>, s: &Stat, directory: bool) -> Result<()> {
+struct Operation<'a, 'b> {
+    rt: &'a Runtime<'b>,
+    private_groups: RefCell<BTreeSet<u32>>,
+}
+impl<'a, 'b> Operation<'a, 'b> {
+    fn new(rt: &'a Runtime<'b>) -> Self {
+        Self {
+            rt,
+            private_groups: RefCell::new(BTreeSet::new()),
+        }
+    }
+}
+fn trusted(op: &Operation<'_, '_>, s: &Stat, directory: bool) -> Result<()> {
     let uid = rustix::process::getuid().as_raw();
     require(
         s.st_uid == uid
@@ -50,8 +64,9 @@ fn trusted(rt: &Runtime<'_>, s: &Stat, directory: bool) -> Result<()> {
             },
         "runtime record ownership, permissions or links are unsafe",
     )?;
-    if s.st_mode & 0o020 != 0 {
-        let resolve = rt
+    if s.st_mode & 0o020 != 0 && !op.private_groups.borrow().contains(&s.st_gid) {
+        let resolve = op
+            .rt
             .services
             .group_resolver()
             .ok_or_else(|| error("native private-group account proof service unavailable"))?;
@@ -62,6 +77,7 @@ fn trusted(rt: &Runtime<'_>, s: &Stat, directory: bool) -> Result<()> {
                 && group.primary_member_uids == [uid],
             "runtime record group is not private",
         )?;
+        op.private_groups.borrow_mut().insert(s.st_gid);
     }
     Ok(())
 }
@@ -86,7 +102,7 @@ struct Anchor {
     aliases: Vec<(PathBuf, Stat)>,
 }
 impl Anchor {
-    fn open(rt: &Runtime<'_>, path: &Path, protected_root: Option<&Path>) -> Result<Self> {
+    fn open(rt: &Operation<'_, '_>, path: &Path, protected_root: Option<&Path>) -> Result<Self> {
         let raw = path.as_os_str().as_bytes();
         require(
             path.is_absolute()
@@ -234,7 +250,7 @@ impl Anchor {
     fn fd(&self) -> &OwnedFd {
         &self.dirs[self.parent].fd
     }
-    fn check(&self, rt: &Runtime<'_>) -> Result<()> {
+    fn check(&self, rt: &Operation<'_, '_>) -> Result<()> {
         for (path, initial) in &self.aliases {
             let now =
                 fs::statat(fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| changed())?;
@@ -262,7 +278,7 @@ impl Anchor {
         }
         Ok(())
     }
-    fn leaf(&self, rt: &Runtime<'_>) -> Result<Option<Stat>> {
+    fn leaf(&self, rt: &Operation<'_, '_>) -> Result<Option<Stat>> {
         self.check(rt)?;
         match fs::statat(self.fd(), &self.name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(s) => Ok(Some(s)),
@@ -276,7 +292,7 @@ impl Anchor {
             Err(e) => Err(io(e)),
         }
     }
-    fn verify(&self, rt: &Runtime<'_>, fd: &OwnedFd, expected: &Stat) -> Result<()> {
+    fn verify(&self, rt: &Operation<'_, '_>, fd: &OwnedFd, expected: &Stat) -> Result<()> {
         let held = fs::fstat(fd).map_err(io)?;
         let named = self.leaf(rt)?.ok_or_else(changed)?;
         trusted(rt, &held, false)?;
@@ -311,10 +327,11 @@ pub(crate) fn append(
         "invalid runtime append row",
     )?;
     guard.check().map_err(io)?;
-    let a = Anchor::open(rt, path, Some(root))?;
-    let named = a.leaf(rt)?;
+    let op = Operation::new(rt);
+    let a = Anchor::open(&op, path, Some(root))?;
+    let named = a.leaf(&op)?;
     if let Some(s) = &named {
-        trusted(rt, s, false)?;
+        trusted(&op, s, false)?;
         require(
             s.st_mode & 0o222 != 0,
             "runtime append target has no write bits",
@@ -334,7 +351,7 @@ pub(crate) fn append(
         fs::fchmod(&fd, Mode::from_raw_mode(0o600)).map_err(io)?;
     }
     let before = fs::fstat(&fd).map_err(io)?;
-    trusted(rt, &before, false)?;
+    trusted(&op, &before, false)?;
     require(
         named.as_ref().is_none_or(|s| stable(s, &before)),
         "runtime append target changed during open",
@@ -351,7 +368,7 @@ pub(crate) fn append(
             "append-only JSONL has a partial final row",
         )?;
     }
-    a.verify(rt, &fd, &before)?;
+    a.verify(&op, &fd, &before)?;
     rt.check()?;
     let expected = before
         .st_size
@@ -375,7 +392,7 @@ pub(crate) fn append(
             && before.st_gid == after.st_gid,
         "runtime append generation or size changed; reconcile before retry",
     )?;
-    a.verify(rt, &fd, &after).map_err(uncertain)?;
+    a.verify(&op, &fd, &after).map_err(uncertain)?;
     guard.check().map_err(uncertain)
 }
 struct Temporary<'a> {
@@ -419,7 +436,8 @@ fn replace(
     guard: Option<&oms_lock::Guard>,
     expected: Option<Option<crate::value::Value>>,
 ) -> Result<()> {
-    let a = Anchor::open(rt, path, root)?;
+    let mut op = Operation::new(rt);
+    let a = Anchor::open(&op, path, root)?;
     let owned = if guard.is_none() {
         Some(lock(rt, &a.absolute)?)
     } else {
@@ -427,8 +445,12 @@ fn replace(
     };
     let lock = guard.or(owned.as_ref()).expect("runtime publication lock");
     lock.check().map_err(io)?;
-    a.check(rt)?;
-    let before = a.leaf(rt)?;
+    if owned.is_some() {
+        // Group proofs taken before a lock wait do not authorize publication.
+        op = Operation::new(rt);
+    }
+    a.check(&op)?;
+    let before = a.leaf(&op)?;
     if let Some(expected) = expected {
         let actual = before.as_ref().map(oms_command_plan::storage::generation);
         require(
@@ -437,7 +459,7 @@ fn replace(
         )?;
     }
     if let Some(s) = &before {
-        trusted(rt, s, false)?;
+        trusted(&op, s, false)?;
         require(
             s.st_mode & 0o222 != 0,
             "runtime output target has no write bits",
@@ -474,10 +496,10 @@ fn replace(
         remaining = &remaining[n..];
     }
     fs::fsync(&fd).map_err(io)?;
-    trusted(rt, &fs::fstat(&fd).map_err(io)?, false)?;
+    trusted(&op, &fs::fstat(&fd).map_err(io)?, false)?;
     lock.check().map_err(io)?;
-    a.check(rt)?;
-    let current = a.leaf(rt)?;
+    a.check(&op)?;
+    let current = a.leaf(&op)?;
     require(
         match (&before, &current) {
             (None, None) => true,
@@ -521,7 +543,7 @@ fn replace(
             && held.st_mtime_nsec == after.st_mtime_nsec,
         "runtime output published; generation changed; reconcile before retry",
     )?;
-    a.verify(rt, &fd, &after).map_err(|e| {
+    a.verify(&op, &fd, &after).map_err(|e| {
         error(format!(
             "runtime output published; namespace proof failed: {e}"
         ))
@@ -601,4 +623,88 @@ pub(crate) fn lock(rt: &Runtime<'_>, target: &Path) -> Result<oms_lock::Guard> {
         .map_err(io)?
         .acquire(None)
         .map_err(|e| crate::status(e.exit_code(), format!("runtime state lock: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+    use crate::services::RepositoryView;
+    use std::cell::Cell;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+        static DENY: Cell<bool> = const { Cell::new(false) };
+    }
+    fn resolve(gid: u32) -> oms_command_plan::Result<oms_command_plan::services::GroupMembership> {
+        CALLS.with(|c| c.set(c.get() + 1));
+        let uid = rustix::process::getuid().as_raw();
+        Ok(oms_command_plan::services::GroupMembership {
+            gid,
+            explicit_member_uids: if DENY.with(Cell::get) {
+                vec![uid.wrapping_add(1)]
+            } else {
+                vec![]
+            },
+            primary_member_uids: vec![uid],
+        })
+    }
+    struct TestServices;
+    impl Services for TestServices {
+        fn group_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
+            Some(resolve)
+        }
+        fn repository_view(&self, _: &Path) -> Result<RepositoryView> {
+            Ok(RepositoryView {
+                head: String::new(),
+                branch: String::new(),
+                worktree_state: String::new(),
+            })
+        }
+    }
+    #[test]
+    fn locked_append_group_proofs_are_operation_local() {
+        let dir = std::env::temp_dir().join(format!(
+            "oms-io-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        // Compare physical paths, and create every entry before chmod clears
+        // an inherited setgid bit, so all of them share one gid.
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let state = dir.join(".oms/runtime");
+        std::fs::create_dir_all(&state).unwrap();
+        let target = state.join("rows.jsonl");
+        std::fs::write(&target, b"{}\n").unwrap();
+        for path in [&dir, &dir.join(".oms"), &state] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o770)).unwrap();
+        }
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let stop = AtomicBool::new(false);
+        let rt = Runtime::open(&dir, &dir, &dir, &TestServices, &stop).unwrap();
+        let mut settings = oms_lock::Settings::from_env().unwrap();
+        settings.mode = oms_lock::Mode::Mkdir;
+        let lock_dir = dir.join("locks");
+        std::fs::create_dir(&lock_dir).unwrap();
+        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let guard = oms_lock::Lock::at_path(lock_dir.join("lock"), settings)
+            .unwrap()
+            .acquire(None)
+            .unwrap();
+        CALLS.with(|c| c.set(0));
+        append(&rt, &target, &dir, b"{}\n", &guard).unwrap();
+        assert_eq!(CALLS.with(Cell::get), 1);
+        DENY.with(|v| v.set(true));
+        CALLS.with(|c| c.set(0));
+        let err = append(&rt, &target, &dir, b"{}\n", &guard).unwrap_err();
+        assert_eq!(err.code, 2);
+        assert_eq!(err.message, "runtime record group is not private");
+        assert_eq!(CALLS.with(Cell::get), 1);
+        DENY.with(|v| v.set(false));
+        guard.release().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

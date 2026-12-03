@@ -1410,22 +1410,24 @@ fn parse_process_age(
 }
 
 fn match_mcp_server_cmdline(raw: &[u8]) -> Option<(PathBuf, String)> {
-    use std::os::unix::ffi::OsStrExt;
     let body = raw.strip_suffix(b"\0").unwrap_or(raw);
     if body.is_empty() {
         return None;
     }
     let argv = body.split(|&b| b == 0).collect::<Vec<_>>();
-    let [program, b"--oms-dispatch", home, rev, b"--", b"mcp-server"] = argv.as_slice() else {
-        return None;
-    };
-    if program.is_empty() || home.is_empty() {
+    use std::os::unix::ffi::OsStringExt;
+    let program = *argv.first()?;
+    let args: Vec<std::ffi::OsString> = argv[1..]
+        .iter()
+        .map(|v| std::ffi::OsString::from_vec(v.to_vec()))
+        .collect();
+    let prefix = oms_safe_fs::parse_dispatch_prefix(&args).ok()?;
+    if program.is_empty() || args[1].is_empty() || args[prefix.delimiter + 1..] != ["mcp-server"] {
         return None;
     }
-    let rev = std::str::from_utf8(rev).ok()?;
+    let rev = args[2].to_str()?;
     crate::payload::valid_revision(rev).ok()?;
-    let home = std::ffi::OsStr::from_bytes(home);
-    Some((PathBuf::from(home), rev.to_owned()))
+    Some((PathBuf::from(&args[1]), rev.to_owned()))
 }
 
 fn clean_env_scalar(raw: &[u8]) -> Option<String> {
@@ -3067,6 +3069,15 @@ mod tests {
             ],
             Some(700_000),
         );
+        let asserted = format!(
+            "{}\0--oms-dispatch\0{}\0{}\0--verified-oms\0{}\0--\0mcp-server\0",
+            current_bin.display(),
+            source_str,
+            installed_rev,
+            "a".repeat(64)
+        );
+        assert!(match_mcp_server_cmdline(asserted.as_bytes()).is_some());
+
         // One stale server with profile and panel version env plus unrelated env.
         write_proc(
             202,

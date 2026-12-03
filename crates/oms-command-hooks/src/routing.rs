@@ -1428,33 +1428,37 @@ fn codex_card(repo: &Path, max_age: f64, ctx: &Context<'_>) -> Value {
         .collect::<Vec<_>>();
     files.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, path) in files.into_iter().take(40) {
-        let head = tail(&path, 64 * INPUT_MAX);
-        let Some(meta) = head.split(|b| *b == b'\n').next().and_then(document) else {
-            continue;
-        };
-        let p = &meta["payload"];
-        if p["source"] == "exec" || p["source"].get("subagent").is_some() {
-            continue;
-        }
-        let Some(cwd) = root(Path::new(text(p, "cwd")), repo) else {
-            continue;
-        };
-        if cwd != repo && !cwd.starts_with(repo) {
-            continue;
-        }
-        for row in tail(&path, 262144)
-            .split(|b| *b == b'\n')
-            .rev()
-            .filter_map(document)
-        {
-            if row["payload"]["type"] == "task_complete"
-                && !text(&row["payload"], "last_agent_message").is_empty()
-            {
-                return json!({"ended_at":text(&row,"timestamp"),"message":text(&row["payload"],"last_agent_message")});
-            }
+        if let Some(card) = codex_card_from_file(&path, repo, 64 * INPUT_MAX) {
+            return card;
         }
     }
     json!({})
+}
+fn codex_card_from_file(path: &Path, repo: &Path, max: usize) -> Option<Value> {
+    let head = first_line(path, max).ok()?;
+    let meta = document(&head)?;
+    let p = &meta["payload"];
+    if p["source"] == "exec" || p["source"].get("subagent").is_some() {
+        return None;
+    }
+    let cwd = root(Path::new(text(p, "cwd")), repo)?;
+    if cwd != repo && !cwd.starts_with(repo) {
+        return None;
+    }
+    for row in tail(path, 262144)
+        .split(|b| *b == b'\n')
+        .rev()
+        .filter_map(document)
+    {
+        if row["payload"]["type"] == "task_complete"
+            && !text(&row["payload"], "last_agent_message").is_empty()
+        {
+            return Some(
+                json!({"ended_at":text(&row,"timestamp"),"message":text(&row["payload"],"last_agent_message")}),
+            );
+        }
+    }
+    None
 }
 struct TaskServices<'a> {
     ctx: &'a Context<'a>,
@@ -1754,6 +1758,41 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn first_line_limits_line_not_file() {
+        let tmp = TempDir::new("first-line");
+        let path = tmp.0.join("rollout.jsonl");
+        fs::write(&path, [b"meta\n".as_slice(), &[b'x'; 200_000]].concat()).unwrap();
+        assert_eq!(first_line(&path, 4).unwrap(), b"meta");
+        fs::write(&path, b"meta").unwrap();
+        assert_eq!(first_line(&path, 4).unwrap(), b"meta");
+        fs::write(&path, b"metadata\n").unwrap();
+        assert!(first_line(&path, 4).is_err());
+        fs::write(&path, b"metadata").unwrap();
+        assert!(first_line(&path, 4).is_err());
+    }
+
+    #[test]
+    fn codex_card_recognizes_rollout_larger_than_metadata_limit() {
+        let tmp = TempDir::new("large-codex-card");
+        let repo = tmp.0.canonicalize().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = repo.join("rollout.jsonl");
+        let meta =
+            json!({"type":"session_meta", "payload":{"cwd":repo,"source":"cli"}}).to_string();
+        let complete = json!({"timestamp":"now", "payload":{"type":"task_complete", "last_agent_message":"done"}});
+        fs::write(&path, format!("{meta}\n{}\n{complete}\n", "x".repeat(1000))).unwrap();
+        let card = codex_card_from_file(&path, &repo, meta.len()).unwrap();
+        assert_eq!(card["message"], "done");
     }
 
     #[test]
