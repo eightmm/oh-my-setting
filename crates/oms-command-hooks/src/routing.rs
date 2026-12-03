@@ -899,13 +899,35 @@ fn pressure(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
     }
     hint
 }
+fn has_thread_signal(path: &Path) -> bool {
+    let state = load(path);
+    identifier(text(&state, "thread"), 160)
+}
+fn legacy_current_id(repo: &Path) -> Option<String> {
+    let raw = read(&repo.join(".oms/threads/CURRENT"), 4096).ok()?;
+    let id = String::from_utf8_lossy(&raw).trim().to_owned();
+    identifier(&id, 160).then_some(id)
+}
 pub(crate) fn collaboration(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
+    collaboration_mode(v, repo, ctx, true)
+}
+pub(crate) fn collaboration_after_edit(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
+    collaboration_mode(v, repo, ctx, false)
+}
+fn collaboration_mode(v: &Value, repo: &Path, ctx: &Context<'_>, prompt: bool) -> String {
     lifecycle::activity(v, repo, ctx);
     if child() || off("OMS_LIVE_COLLAB") || session(v).is_empty() {
         return String::new();
     }
     let selected = env_path("OMS_ROOM_REPO").unwrap_or_else(|| repo.into());
     if !selected.join(".oms/threads").is_dir() {
+        return String::new();
+    }
+    let preferred = env("OMS_ROOM_ID");
+    let who = env("OMS_ROOM_PARTICIPANT");
+    let path = state_path(repo, v, ".thread");
+    let scan_rooms = prompt || !preferred.is_empty() || !who.is_empty() || has_thread_signal(&path);
+    if !scan_rooms && legacy_current_id(repo).is_none() {
         return String::new();
     }
     let services = oms_command_room::LocalServices;
@@ -919,8 +941,9 @@ pub(crate) fn collaboration(v: &Value, repo: &Path, ctx: &Context<'_>) -> String
     ) else {
         return String::new();
     };
-    let preferred = env("OMS_ROOM_ID");
-    let who = env("OMS_ROOM_PARTICIPANT");
+    if !scan_rooms {
+        return legacy_collaboration(v, repo, ctx, &room);
+    }
     let selected = room.selected(
         Some(&session_hash(v)),
         (!preferred.is_empty()).then_some(preferred.as_str()),
@@ -964,13 +987,13 @@ pub(crate) fn collaboration(v: &Value, repo: &Path, ctx: &Context<'_>) -> String
                 .unwrap_or(member);
         }
     }
-    let path = state_path(repo, v, ".thread");
     let held = EventLock::acquire(&path);
     let Ok(_held) = held else {
         return String::new();
     };
     let old = load(&path);
-    let after = if text(&old, "thread") == id && text(&old, "participant") == who {
+    let same_binding = text(&old, "thread") == id && text(&old, "participant") == who;
+    let after = if same_binding {
         text(&old, "cursor")
     } else {
         ""
@@ -1038,7 +1061,7 @@ pub(crate) fn collaboration(v: &Value, repo: &Path, ctx: &Context<'_>) -> String
             questions.len()
         ));
     }
-    if delta.text("cursor") != after {
+    if !same_binding || delta.text("cursor") != after {
         let value = json!({"thread":id,"participant":who,"cursor":delta.text("cursor")});
         if write(&path, &value).is_err() {
             return String::new();
@@ -1056,13 +1079,9 @@ fn legacy_collaboration(
     if !env("OMS_ROOM_ID").is_empty() {
         return String::new();
     }
-    let Ok(raw) = read(&repo.join(".oms/threads/CURRENT"), 4096) else {
+    let Some(id) = legacy_current_id(repo) else {
         return String::new();
     };
-    let id = String::from_utf8_lossy(&raw).trim().to_owned();
-    if !identifier(&id, 160) {
-        return String::new();
-    }
     let Ok(rows) = room.records(&id) else {
         return String::new();
     };

@@ -3273,6 +3273,9 @@ New event kinds need a current reader: install the same SHA and restart panel pr
 
 Installed prompt/edit hooks deliver at the next safe point. Idle sessions must
 poll or reach a safe point; there is no vendor-independent push/wakeup promise.
+An edit hook searches rooms only for a session with a binding signal (`OMS_ROOM_ID`,
+`OMS_ROOM_PARTICIPANT`, or a thread its prompt hook recorded); a session enrolled
+without one gets its first mail at the next prompt.
 Provider inventory reports native hook wiring as unverified. MCP reuses the
 existing twelve core tools: `oms_peer_start` message/ack with `thread` and
 `participant`, plus `to_participant`, `reply_to`, `message_id`, `message_kind`
