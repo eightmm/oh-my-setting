@@ -2142,17 +2142,17 @@ fn panel_safe_point_reads_activity_once_and_keeps_noop_hook_parity() {
 }
 
 struct SyntaxHost {
-    verdict: Option<bool>,
+    verdict: Result<Option<bool>, String>,
     seen: Mutex<Vec<(PathBuf, Vec<u8>)>>,
 }
 
 impl HostServices for SyntaxHost {
-    fn check_python_syntax(&self, path: &Path, source: &[u8]) -> Option<bool> {
+    fn check_python_syntax(&self, path: &Path, source: &[u8]) -> Result<Option<bool>, String> {
         self.seen
             .lock()
             .expect("lock seen")
             .push((path.to_path_buf(), source.to_vec()));
-        self.verdict
+        self.verdict.clone()
     }
 }
 
@@ -2172,7 +2172,7 @@ fn syntax_guard_checks_python_through_the_host_parser() {
     let cancel = AtomicBool::new(false);
     for (verdict, reported) in [(Some(false), true), (Some(true), false), (None, false)] {
         let host = SyntaxHost {
-            verdict,
+            verdict: Ok(verdict),
             seen: Mutex::default(),
         };
         let (code, stdout, stderr) = run_with_services(
@@ -2196,6 +2196,28 @@ fn syntax_guard_checks_python_through_the_host_parser() {
         assert_eq!(seen[0].1, b"def broken(:\n");
         assert!(seen[0].0.ends_with("bad.py"));
     }
+    let host = SyntaxHost {
+        verdict: Err("native helper failed; run oms doctor --repair".into()),
+        seen: Mutex::default(),
+    };
+    let (code, stdout, stderr) = run_with_services(
+        "syntax-guard-hook",
+        &[],
+        payload.as_bytes(),
+        &repo,
+        tmp.path(),
+        &cancel,
+        &host,
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    let output: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(output["decision"], "block");
+    assert!(
+        output["reason"]
+            .as_str()
+            .unwrap()
+            .contains("oms doctor --repair")
+    );
 }
 
 #[test]

@@ -1119,15 +1119,21 @@ pub(crate) fn sibling_companion(name: &str) -> Option<PathBuf> {
         .then_some(path)
 }
 
-pub(crate) fn check_python_syntax_with_companion(path: &Path, source: &[u8]) -> Option<bool> {
-    let helper = sibling_companion("oms-graph-python-helper")?;
+pub(crate) fn check_python_syntax_with_companion(
+    path: &Path,
+    source: &[u8],
+) -> Result<Option<bool>, String> {
+    let Some(helper) = sibling_companion("oms-graph-python-helper") else {
+        return Ok(None);
+    };
     oms_command_graph::check_python_syntax(
         &helper,
         path,
         source,
         std::time::Duration::from_secs(10),
     )
-    .ok()
+    .map(Some)
+    .map_err(|error| error.to_string())
 }
 
 const MCP_HANDOFF_ENV: &str = "OMS_MCP_HANDOFF";

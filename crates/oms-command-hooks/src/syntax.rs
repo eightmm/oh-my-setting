@@ -60,16 +60,20 @@ pub fn run(raw: &[u8], ctx: &Context<'_>) -> Output {
         }
     }
     let mut findings = Vec::new();
+    let mut check_error = None;
     for path in paths {
         if interrupted(ctx) {
             break;
         }
-        if let Some(problem) = problem(&path, &cwd, ctx) {
+        if let Some(problem) = problem(&path, &cwd, ctx, &mut check_error) {
             let shown = path.strip_prefix(&cwd).unwrap_or(&path).display();
             findings.push(format!(
                 "{shown} does not parse after this {tool} — {problem}"
             ));
         }
+    }
+    if let Some(error) = check_error {
+        return out(json_line(&json!({"decision":"block", "reason":error})));
     }
     let mut parts = Vec::new();
     if !collaboration.is_empty() {
@@ -91,7 +95,12 @@ pub fn run(raw: &[u8], ctx: &Context<'_>) -> Output {
         ))
     }
 }
-fn problem(path: &Path, cwd: &Path, ctx: &Context<'_>) -> Option<String> {
+fn problem(
+    path: &Path,
+    cwd: &Path,
+    ctx: &Context<'_>,
+    check_error: &mut Option<String>,
+) -> Option<String> {
     let raw = read(path, 2 * 1024 * 1024).ok()?;
     let name = path.file_name()?.to_string_lossy().to_lowercase();
     let ext = Path::new(&name)
@@ -150,8 +159,12 @@ fn problem(path: &Path, cwd: &Path, ctx: &Context<'_>) -> Option<String> {
     }
     if kind == "python" {
         return match ctx.host.check_python_syntax(path, &raw) {
-            Some(false) => Some("python: syntax error".into()),
-            _ => None,
+            Ok(Some(false)) => Some("python: syntax error".into()),
+            Ok(_) => None,
+            Err(error) => {
+                *check_error = Some(error);
+                None
+            }
         };
     }
     let shell = env_path("BASH")

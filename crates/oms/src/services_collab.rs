@@ -2394,7 +2394,7 @@ impl HookHostServices for HookHost {
         .map(|_| ())
     }
 
-    fn check_python_syntax(&self, path: &Path, source: &[u8]) -> Option<bool> {
+    fn check_python_syntax(&self, path: &Path, source: &[u8]) -> Result<Option<bool>, String> {
         crate::check_python_syntax_with_companion(path, source)
     }
     fn plan_services(&self) -> &(dyn oms_command_plan::Services + Sync) {

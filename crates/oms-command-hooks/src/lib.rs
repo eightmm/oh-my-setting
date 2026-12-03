@@ -75,8 +75,8 @@ pub trait HostServices: Send + Sync {
     ) {
     }
 
-    fn check_python_syntax(&self, _path: &Path, _source: &[u8]) -> Option<bool> {
-        None
+    fn check_python_syntax(&self, _path: &Path, _source: &[u8]) -> Result<Option<bool>, String> {
+        Ok(None)
     }
 
     /// Plan store services carrying the host's group-ownership proofs; the default fails
