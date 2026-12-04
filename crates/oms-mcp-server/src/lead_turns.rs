@@ -618,6 +618,9 @@ impl<'a> Conversation<'a> {
             record["write"] = json!(true);
         }
         self.bound()?;
+        // Recheck after reading prior work and validating settings, before
+        // reserving this turn in the private ledger.
+        check()?;
         self.dir
             .publish_new(
                 &format!("lead-turn-{id}.json"),
@@ -689,6 +692,7 @@ impl<'a> Conversation<'a> {
         let binding = record["binding"].as_str().ok_or(INVALID)?;
         let op = assignment_address(self.lead, binding).ok_or(INVALID)?;
         let row = json!({"schema":1,"kind":"mcp-task-cancel-request","task_id":op,"requested_at":crate::storage::now()});
+        check()?;
         crate::storage::Directory::run(self.repo, &op, true)
             .and_then(|dir| dir.record_cancel_request(format!("{row}\n").as_bytes()))
             .map_err(|_| "OMS could not record the stop request.")?;
