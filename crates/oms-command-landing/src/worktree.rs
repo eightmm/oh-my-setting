@@ -6,6 +6,7 @@ use std::{
     ffi::OsStr,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 pub(crate) fn common(git: &Git<'_>) -> Result<PathBuf> {
@@ -149,12 +150,12 @@ fn repo_facts<'a>(
 }
 /// `facts` lets `list` resolve each repository once instead of once per entry.
 fn validate(
-    c: &Context<'_>,
+    interrupted: &AtomicBool,
     base: &Path,
     dir: &Path,
     fields: &BTreeMap<String, String>,
     existing: bool,
-    facts: Option<&mut RepoFacts>,
+    facts: Option<&RepoFacts>,
 ) -> Result<(PathBuf, PathBuf)> {
     let physical = std::fs::canonicalize(dir)?;
     require(
@@ -176,14 +177,19 @@ fn validate(
     )?;
     let raw = value(fields, "repo")?;
     let known = match facts {
-        Some(facts) => Some(repo_facts(c, facts, raw)?),
+        Some(facts) => Some(
+            facts
+                .get(raw)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| Error::new(2, "scratch repository does not resolve"))?,
+        ),
         None => None,
     };
     let repo = match known {
         Some((repo, _, _)) => repo.clone(),
-        None => Git::root(Path::new(raw), c.interrupted)?,
+        None => Git::root(Path::new(raw), interrupted)?,
     };
-    let git = Git::new(&repo, c.interrupted);
+    let git = Git::new(&repo, interrupted);
     if existing {
         require(
             std::fs::canonicalize(&worktree)? == worktree
@@ -218,7 +224,7 @@ fn validate(
             "marker and Git registration disagree",
         )?;
         require(
-            common(&Git::new(&worktree, c.interrupted))? == common_path,
+            common(&Git::new(&worktree, interrupted))? == common_path,
             "scratch belongs to another Git common directory",
         )?;
         let listing = match known {
@@ -412,8 +418,8 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         } else {
             None
         };
-        let mut out = String::new();
         let mut facts = RepoFacts::new();
+        let mut candidates = Vec::new();
         let mut entries: Vec<_> = std::fs::read_dir(&base)?.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -438,17 +444,53 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             {
                 continue;
             }
-            if let Ok((repo, worktree)) =
-                validate(c, &base, &entry.path(), &fields, true, Some(&mut facts))
-                && filter.as_ref().is_none_or(|p| p == &repo)
-            {
-                out += &format!(
-                    "{}\towner={pid}\trepo={}\n",
-                    worktree.display(),
-                    repo.display()
-                );
+            crate::check(c.interrupted)?;
+            if let Ok(raw) = value(&fields, "repo") {
+                let _ = repo_facts(c, &mut facts, raw);
             }
+            crate::check(c.interrupted)?;
+            candidates.push((entry.path(), fields, pid));
         }
+        let next = AtomicUsize::new(0);
+        let mut slots = vec![None; candidates.len()];
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..candidates.len().min(8) {
+                let (base, facts, candidates, next, filter) =
+                    (&base, &facts, &candidates, &next, &filter);
+                let interrupted = c.interrupted;
+                handles.push(scope.spawn(move || {
+                    let mut results = Vec::new();
+                    while !interrupted.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((path, fields, pid)) = candidates.get(index) else {
+                            break;
+                        };
+                        if let Ok((repo, worktree)) =
+                            validate(interrupted, base, path, fields, true, Some(facts))
+                            && filter.as_ref().is_none_or(|p| p == &repo)
+                        {
+                            results.push((
+                                index,
+                                format!(
+                                    "{}\towner={pid}\trepo={}\n",
+                                    worktree.display(),
+                                    repo.display()
+                                ),
+                            ));
+                        }
+                    }
+                    results
+                }));
+            }
+            for handle in handles {
+                for (index, line) in handle.join().expect("scratch validation worker panicked") {
+                    slots[index] = Some(line);
+                }
+            }
+        });
+        crate::check(c.interrupted)?;
+        let out = slots.into_iter().flatten().collect::<String>();
         return Ok(Output::text(out));
     }
     require(
@@ -474,7 +516,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     };
     let fields = marker(&dir)?;
     let exists = Path::new(value(&fields, "worktree")?).exists();
-    let (repo, worktree) = validate(c, &base, &dir, &fields, exists, None)?;
+    let (repo, worktree) = validate(c.interrupted, &base, &dir, &fields, exists, None)?;
     require(
         target == dir || target == worktree,
         "requested path disagrees with its scratch marker",
