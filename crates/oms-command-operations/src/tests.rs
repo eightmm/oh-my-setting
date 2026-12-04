@@ -2186,6 +2186,12 @@ fn ledger_round2_compatibility() {
     );
     let duplicate = V::parse(br#"{"x":1,"x":2,"z":-0}"#).unwrap();
     assert_eq!(duplicate.json(false).unwrap(), br#"{"x":2,"z":0}"#);
+    assert!(matches!(duplicate.get("z"), V::Num(n) if n == "0"));
+    assert_eq!(projection::stamp(&"0000-01-02T03:04:05Z".into()), None);
+    assert_eq!(
+        projection::stamp(&"2026-1-2t3:4:5z".into()),
+        projection::stamp(&"2026-01-02T03:04:05Z".into())
+    );
     assert!(V::parse(b"\xef\xbb\xbf{}").is_err());
     assert!(V::parse(b"\xff").is_err());
     let escaped = V::parse(br#"{"z":"\uD55C","n":1e0,"x":1,"x":2}"#).unwrap();
@@ -2195,16 +2201,16 @@ fn ledger_round2_compatibility() {
     );
     assert!(V::parse_with_depth(b"{\"x\":[]}", 1).is_err());
     assert!(V::parse_with_depth(b"{\"x\":[]}", 2).is_ok());
-    let rows = [
-        row("\"e1\"", "\"a\"", "1", "attempt.created"),
-        row("\"e2\"", "\"a\"", "2", "attempt.heartbeat"),
-        row("\"e3\"", "\"a\"", "3", "attempt.heartbeat"),
-    ];
+    let mut rows = vec![row("\"e1\"", "\"a\"", "1", "attempt.created")];
+    for seq in 2..=10 {
+        let (event, seq) = (format!("\"e{seq}\""), seq.to_string());
+        rows.push(row(&event, "\"a\"", &seq, "attempt.heartbeat"));
+    }
     assert_eq!(
         project_attempts(&rows).unwrap()[0].get("sequence").py(),
-        "3"
+        "10"
     );
-    let mut rows = rows;
+    rows.truncate(3);
     rows[1].set("seq", V::Num("999999999999999999999999999999999".into()));
     assert_eq!(
         project_attempts(&rows).unwrap_err(),
