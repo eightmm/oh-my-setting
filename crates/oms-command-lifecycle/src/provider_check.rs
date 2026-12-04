@@ -838,25 +838,32 @@ mod tests {
                     bin,
                     "claude",
                     "  printf 'claude 1.2.3\\n'",
-                    &format!("  {sleep_cmd} 8\n  printf 'Usage: claude\\n'"),
+                    &format!("  : > \"$0.started\"\n  {sleep_cmd} 8\n  printf 'Usage: claude\\n'"),
                 );
                 write_fake_provider(
                     bin,
                     "agy",
                     "  printf 'agy 2.0.0\\n'",
-                    &format!("  {sleep_cmd} 8\n  printf 'Usage: agy\\n'"),
+                    &format!("  : > \"$0.started\"\n  {sleep_cmd} 8\n  printf 'Usage: agy\\n'"),
                 );
             },
             |root, paths, flag| {
-                let started = Instant::now();
-                let result = std::thread::scope(|scope| {
-                    scope.spawn(|| {
-                        std::thread::sleep(Duration::from_millis(150));
+                let (result, interrupted) = std::thread::scope(|scope| {
+                    let interrupter = scope.spawn(|| {
+                        let markers =
+                            ["claude", "agy"].map(|name| root.join(format!("bin/{name}.started")));
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        while !markers.iter().all(|marker| marker.exists()) {
+                            assert!(Instant::now() < deadline, "help probes never started");
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
                         flag.store(true, Ordering::Release);
+                        Instant::now()
                     });
-                    models(paths, false, false, flag)
+                    let result = models(paths, false, false, flag);
+                    (result, interrupter.join().unwrap())
                 });
-                let elapsed = started.elapsed();
+                let elapsed = interrupted.elapsed();
                 let err = result.expect_err("interrupt should abort models check");
                 assert_eq!(err.0, 130, "expected exit code 130, got {err:?}");
                 assert!(
