@@ -6,7 +6,10 @@ use std::{
     ffi::OsStr,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 pub(crate) fn common(git: &Git<'_>) -> Result<PathBuf> {
@@ -123,29 +126,29 @@ fn owner(c: &Context<'_>, o: &Options) -> Result<u32> {
 }
 /// Root, common directory and `worktree list --porcelain` of one marker
 /// `repo` value; `None` records a repository that failed to resolve.
-type RepoFacts = BTreeMap<String, Option<(PathBuf, PathBuf, String)>>;
-fn repo_facts<'a>(
-    c: &Context<'_>,
-    facts: &'a mut RepoFacts,
+type RepoFacts = BTreeMap<String, Option<Arc<(PathBuf, PathBuf, String)>>>;
+fn repo_facts(
+    interrupted: &AtomicBool,
+    facts: &mut RepoFacts,
     raw: &str,
-) -> Result<&'a (PathBuf, PathBuf, String)> {
+) -> Result<Arc<(PathBuf, PathBuf, String)>> {
     if !facts.contains_key(raw) {
-        let resolved = Git::root(Path::new(raw), c.interrupted).and_then(|repo| {
-            let git = Git::new(&repo, c.interrupted);
+        let resolved = Git::root(Path::new(raw), interrupted).and_then(|repo| {
+            let git = Git::new(&repo, interrupted);
             let common = common(&git)?;
             let listing = git.text(&["worktree", "list", "--porcelain"])?;
             Ok((repo, common, listing))
         });
         // An interrupted lookup says nothing about the repository: do not record it.
         match resolved {
-            Err(error) if c.interrupted.load(std::sync::atomic::Ordering::Relaxed) => {
+            Err(error) if interrupted.load(Ordering::Relaxed) => {
                 return Err(error);
             }
-            resolved => facts.insert(raw.to_owned(), resolved.ok()),
+            resolved => facts.insert(raw.to_owned(), resolved.ok().map(Arc::new)),
         };
     }
     facts[raw]
-        .as_ref()
+        .clone()
         .ok_or_else(|| Error::new(2, "scratch repository does not resolve"))
 }
 /// `facts` lets `list` resolve each repository once instead of once per entry.
@@ -155,7 +158,7 @@ fn validate(
     dir: &Path,
     fields: &BTreeMap<String, String>,
     existing: bool,
-    facts: Option<&RepoFacts>,
+    facts: Option<&Mutex<RepoFacts>>,
 ) -> Result<(PathBuf, PathBuf)> {
     let physical = std::fs::canonicalize(dir)?;
     require(
@@ -177,15 +180,14 @@ fn validate(
     )?;
     let raw = value(fields, "repo")?;
     let known = match facts {
-        Some(facts) => Some(
-            facts
-                .get(raw)
-                .and_then(Option::as_ref)
-                .ok_or_else(|| Error::new(2, "scratch repository does not resolve"))?,
-        ),
+        Some(facts) => Some(repo_facts(
+            interrupted,
+            &mut facts.lock().expect("scratch facts lock poisoned"),
+            raw,
+        )?),
         None => None,
     };
-    let repo = match known {
+    let repo = match known.as_deref() {
         Some((repo, _, _)) => repo.clone(),
         None => Git::root(Path::new(raw), interrupted)?,
     };
@@ -206,7 +208,7 @@ fn validate(
             .strip_prefix("gitdir: ")
             .ok_or_else(|| Error::new(2, "scratch .git must be a registry pointer"))?;
         let gitmeta = std::fs::canonicalize(worktree.join(pointer))?;
-        let common_path = match known {
+        let common_path = match known.as_deref() {
             Some((_, common_path, _)) => common_path.clone(),
             None => common(&git)?,
         };
@@ -227,7 +229,7 @@ fn validate(
             common(&Git::new(&worktree, interrupted))? == common_path,
             "scratch belongs to another Git common directory",
         )?;
-        let listing = match known {
+        let listing = match known.as_deref() {
             Some((_, _, listing)) => std::borrow::Cow::Borrowed(listing.as_str()),
             None => std::borrow::Cow::Owned(git.text(&["worktree", "list", "--porcelain"])?),
         };
@@ -418,7 +420,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         } else {
             None
         };
-        let mut facts = RepoFacts::new();
+        let facts = Mutex::new(RepoFacts::new());
         let mut candidates = Vec::new();
         let mut entries: Vec<_> = std::fs::read_dir(&base)?.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
@@ -444,11 +446,6 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             {
                 continue;
             }
-            crate::check(c.interrupted)?;
-            if let Ok(raw) = value(&fields, "repo") {
-                let _ = repo_facts(c, &mut facts, raw);
-            }
-            crate::check(c.interrupted)?;
             candidates.push((entry.path(), fields, pid));
         }
         let next = AtomicUsize::new(0);
