@@ -248,6 +248,7 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
                     provider,
                     scope.spawn(move || {
                         let version = ctx.command(&bin, model_probe::version_args(provider), 10)?;
+                        ctx.check()?;
                         let help = ctx.command(&bin, model_probe::help_args(provider), 10);
                         Ok((version, help))
                     }),
@@ -264,10 +265,8 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
             })
             .collect::<BTreeMap<_, Result<(Output, Result<Output>)>>>()
     });
-    for (index, provider) in providers.into_iter().enumerate() {
-        if index != 0 {
-            ctx.check()?;
-        }
+    for provider in providers {
+        ctx.check()?;
         let bin = binary(&provider)?;
         let present = installed(&bin);
         let env_file = cache.join(format!("{provider}.env"));
