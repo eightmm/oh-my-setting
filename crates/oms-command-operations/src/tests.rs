@@ -2161,3 +2161,53 @@ fn ledger_projection_compatibility_fixture() {
         "invalid UTC timestamp: 2026-02-30T03:04:05Z"
     );
 }
+
+#[test]
+fn ledger_round2_compatibility() {
+    let row = |event: &str, attempt: &str, seq: &str, kind: &str| {
+        V::parse(format!(r#"{{"schema":1,"event_id":{event},"attempt_id":{attempt},"ts":"2026-01-02T03:04:05Z","seq":{seq},"event_type":"{kind}","to_state":"queued"}}"#).as_bytes()).unwrap()
+    };
+    for seq in ["1.0", "1e0", "\"1\"", "999999999999999999999999999999999"] {
+        let result = project_attempts(&[row("\"e\"", "\"a\"", seq, "attempt.created")]);
+        let expected = if seq.starts_with('9') {
+            "attempt a sequence is 999999999999999999999999999999999, expected 1"
+        } else {
+            "event row 1 has invalid seq"
+        };
+        assert_eq!(result.unwrap_err(), expected);
+    }
+    let rows = [
+        row("1", "\"a\"", "1", "attempt.created"),
+        row("1.0", "\"a\"", "2", "attempt.heartbeat"),
+    ];
+    assert_eq!(
+        project_attempts(&rows).unwrap_err(),
+        "duplicate lifecycle event_id: 1.0"
+    );
+    let duplicate = V::parse(br#"{"x":1,"x":2,"z":-0}"#).unwrap();
+    assert_eq!(duplicate.json(false).unwrap(), br#"{"x":2,"z":0}"#);
+    assert!(V::parse(b"\xef\xbb\xbf{}").is_err());
+    assert!(V::parse(b"\xff").is_err());
+    let escaped = V::parse(br#"{"z":"\uD55C","n":1e0,"x":1,"x":2}"#).unwrap();
+    assert_eq!(
+        escaped.json(false).unwrap(),
+        "{\"n\":1.0,\"x\":2,\"z\":\"한\"}".as_bytes()
+    );
+    assert!(V::parse_with_depth(b"{\"x\":[]}", 1).is_err());
+    assert!(V::parse_with_depth(b"{\"x\":[]}", 2).is_ok());
+    let rows = [
+        row("\"e1\"", "\"a\"", "1", "attempt.created"),
+        row("\"e2\"", "\"a\"", "2", "attempt.heartbeat"),
+        row("\"e3\"", "\"a\"", "3", "attempt.heartbeat"),
+    ];
+    assert_eq!(
+        project_attempts(&rows).unwrap()[0].get("sequence").py(),
+        "3"
+    );
+    let mut rows = rows;
+    rows[1].set("seq", V::Num("999999999999999999999999999999999".into()));
+    assert_eq!(
+        project_attempts(&rows).unwrap_err(),
+        "attempt a sequence is 999999999999999999999999999999999, expected 2"
+    );
+}

@@ -312,6 +312,24 @@ pub(crate) fn dictionary(value: &V) -> Result<V, String> {
         _ => Err("value is not a dictionary".into()),
     }
 }
+// Compare the decimal successor without constructing it; validated sequences are
+// nonempty digit strings, including manually constructed values with leading zeroes.
+fn is_successor(previous: &str, next: &str) -> bool {
+    let mut carry = 1;
+    let mut digits = next.bytes().rev();
+    for digit in previous.bytes().rev() {
+        let sum = digit - b'0' + carry;
+        if digits.next() != Some(b'0' + sum % 10) {
+            return false;
+        }
+        carry = sum / 10;
+    }
+    if carry != 0 && digits.next() != Some(b'1') {
+        return false;
+    }
+    digits.next().is_none()
+}
+
 /// Validate every event before the caller selects an attempt. Values retain their Python JSON types.
 pub fn project_values(rows: &[V]) -> Result<BTreeMap<String, V>, String> {
     let mut projection = Projection::default();
@@ -344,6 +362,7 @@ impl Projection {
             keys,
             count,
         } = self;
+        let mut attempt_key = String::new();
         for row in rows {
             crate::checkpoint(interrupted)?;
             *count += 1;
@@ -354,20 +373,38 @@ impl Projection {
                 return Err(format!("duplicate lifecycle event_id: {}", event.py()));
             }
             let raw = row.get("attempt_id");
-            let key = identity(raw);
-            let current = attempts.get_mut(&key);
-            let expected = current
-                .as_ref()
-                .map_or("1".into(), |v| add(&v.get("sequence").py(), "1"));
-            if row.get("seq").py() != expected {
+            attempt_key.clear();
+            if let Some(text) = raw.text() {
+                attempt_key.push_str("s:");
+                attempt_key.push_str(text);
+            } else {
+                attempt_key.push_str(&identity(raw));
+            }
+            let key = &attempt_key;
+            let current = attempts.get_mut(key);
+            let sequence = row.get("seq");
+            let matches = match (current.as_ref(), sequence) {
+                (None, V::Num(next)) => next == "1",
+                (Some(current), V::Num(next)) => match current.get("sequence") {
+                    V::Num(previous) if previous.bytes().all(|b| b.is_ascii_digit()) => {
+                        is_successor(previous, next)
+                    }
+                    previous => sequence.py() == add(&previous.py(), "1"),
+                },
+                _ => false,
+            };
+            if !matches {
+                let expected = current
+                    .as_ref()
+                    .map_or("1".into(), |v| add(&v.get("sequence").py(), "1"));
                 return Err(format!(
                     "attempt {} sequence is {}, expected {expected}",
                     raw.py(),
-                    row.get("seq").py()
+                    sequence.py()
                 ));
             }
             let idem = row.get("idempotency_key");
-            if idem.truth() && !keys.insert((key.clone(), identity(idem))) {
+            if idem.truth() && !keys.insert((key.to_owned(), identity(idem))) {
                 return Err(format!(
                     "duplicate idempotency key was appended: {}",
                     idem.py()
@@ -412,8 +449,8 @@ impl Projection {
                 ] {
                     attempt.set(k, row.default(k, ""));
                 }
-                order.push(key.clone());
-                attempts.insert(key, attempt);
+                order.push(key.to_owned());
+                attempts.insert(key.to_owned(), attempt);
                 continue;
             }
             let a = current
