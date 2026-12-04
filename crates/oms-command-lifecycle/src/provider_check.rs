@@ -207,6 +207,82 @@ pub(crate) fn check(table: &Value, paths: &Paths) -> Result<Value> {
     Ok(json!({"schema":1,"checked":providers.len(),"problems":problems,"ok":problems.is_empty()}))
 }
 
+const MODEL_PROVIDERS: [(&str, &str); 23] = [
+    ("codex", "codex"),
+    ("claude", "claude"),
+    ("antigravity", "agy"),
+    ("cursor", "cursor-agent"),
+    ("grok", "grok"),
+    ("gemini", "gemini"),
+    ("qwen", "qwen"),
+    ("opencode", "opencode"),
+    ("deepseek", "dsh"),
+    ("vibe", "vibe"),
+    ("pi", "pi"),
+    ("copilot", "copilot"),
+    ("droid", "droid"),
+    ("aider", "aider"),
+    ("kimi", "kimi"),
+    ("muse", "muse"),
+    ("kiro", "kiro-cli"),
+    ("continue", "cn"),
+    ("goose", "goose"),
+    ("cline", "cline"),
+    ("kilo", "kilo"),
+    ("openhands", "openhands"),
+    ("auggie", "auggie"),
+];
+
+struct PreparedProvider {
+    provider: &'static str,
+    binary: &'static str,
+    found: Option<std::path::PathBuf>,
+    original: String,
+    program: Option<std::path::PathBuf>,
+}
+
+struct PrefetchedProbe {
+    version: Result<crate::Output>,
+    help: Option<Result<crate::Output>>,
+}
+
+fn run_provider_probe(
+    provider: &str,
+    program: &Path,
+    cwd: &Path,
+    flag: &std::sync::atomic::AtomicBool,
+) -> PrefetchedProbe {
+    let args = model_probe::version_args(provider)
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+    let version = r::command(
+        program,
+        &args,
+        cwd,
+        None,
+        flag,
+        std::time::Duration::from_secs(10),
+    );
+    let help = if version.is_ok() && r::check(flag).is_ok() {
+        let help_args = model_probe::help_args(provider)
+            .iter()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        Some(r::command(
+            program,
+            &help_args,
+            cwd,
+            None,
+            flag,
+            std::time::Duration::from_secs(10),
+        ))
+    } else {
+        None
+    };
+    PrefetchedProbe { version, help }
+}
+
 pub(crate) fn models(
     paths: &Paths,
     live: bool,
@@ -215,6 +291,7 @@ pub(crate) fn models(
 ) -> Result<Value> {
     use std::time::Duration;
     r::child_guard()?;
+    r::check(flag)?;
     let mut rows = Vec::new();
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -227,32 +304,8 @@ pub(crate) fn models(
                 .unwrap_or(paths.home.join(".cache"))
                 .join("oh-my-setting/capabilities")
         });
-    for (provider, binary) in [
-        ("codex", "codex"),
-        ("claude", "claude"),
-        ("antigravity", "agy"),
-        ("cursor", "cursor-agent"),
-        ("grok", "grok"),
-        ("gemini", "gemini"),
-        ("qwen", "qwen"),
-        ("opencode", "opencode"),
-        ("deepseek", "dsh"),
-        ("vibe", "vibe"),
-        ("pi", "pi"),
-        ("copilot", "copilot"),
-        ("droid", "droid"),
-        ("aider", "aider"),
-        ("kimi", "kimi"),
-        ("muse", "muse"),
-        ("kiro", "kiro-cli"),
-        ("continue", "cn"),
-        ("goose", "goose"),
-        ("cline", "cline"),
-        ("kilo", "kilo"),
-        ("openhands", "openhands"),
-        ("auggie", "auggie"),
-    ] {
-        let family = model_probe::diagnostic_family(provider);
+    let mut prepared = Vec::new();
+    for (provider, binary) in MODEL_PROVIDERS {
         let binary = if provider == "opencode"
             && r::find("opencode", &paths.cwd).is_none()
             && r::find("opencode2", &paths.cwd).is_some()
@@ -265,6 +318,51 @@ pub(crate) fn models(
         if found.is_none() && !["codex", "claude", "antigravity"].contains(&provider) {
             continue;
         }
+        let spelling = crate::agy_surface::resolve_binary(paths, binary.into());
+        let original = crate::agy_surface::identity(paths, spelling.as_deref())
+            .unwrap_or_else(|_| "absent".into());
+        let program = found
+            .as_ref()
+            .filter(|p| intact(p).unwrap_or(false))
+            .cloned();
+        prepared.push(PreparedProvider {
+            provider,
+            binary,
+            found,
+            original,
+            program,
+        });
+    }
+    let prefetched = std::thread::scope(|scope| {
+        let handles = prepared
+            .iter()
+            .map(|entry| {
+                entry.program.as_deref().map(|program| {
+                    scope.spawn(move || {
+                        run_provider_probe(entry.provider, program, &paths.cwd, flag)
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.map(|h| {
+                    h.join().unwrap_or_else(|_| PrefetchedProbe {
+                        version: r::fail("provider probe thread panicked"),
+                        help: None,
+                    })
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    r::check(flag)?;
+    for (entry, prefetched) in prepared.into_iter().zip(prefetched) {
+        let provider = entry.provider;
+        let binary = entry.binary;
+        let found = entry.found;
+        let original = entry.original;
+        let family = model_probe::diagnostic_family(provider);
         let cache_file = cachedir.join(format!("{provider}.env"));
         let _cache_guard = r::lock(&cache_file, &paths.cwd)?;
         let existing_models_probe = if r::exists(&cache_file) {
@@ -279,9 +377,6 @@ pub(crate) fn models(
         } else {
             None
         };
-        let spelling = crate::agy_surface::resolve_binary(paths, binary.into());
-        let original = crate::agy_surface::identity(paths, spelling.as_deref())
-            .unwrap_or_else(|_| "absent".into());
         let mut probe_status: Option<&str> = None;
         let mut model_efforts = Vec::<String>::new();
         let mut usable = false;
@@ -289,19 +384,8 @@ pub(crate) fn models(
         let mut release = None;
         let mut catalog_rows = Vec::<String>::new();
         let mut evidence = model_probe::Evidence::absent();
-        if let Some(program) = &found.as_ref().filter(|p| intact(p).unwrap_or(false)) {
-            let args = model_probe::version_args(provider)
-                .iter()
-                .map(std::ffi::OsString::from)
-                .collect::<Vec<_>>();
-            let out = r::command(
-                program,
-                &args,
-                &paths.cwd,
-                None,
-                flag,
-                Duration::from_secs(10),
-            )?;
+        if let (Some(program), Some(probe)) = (entry.program.as_deref(), prefetched) {
+            let out = probe.version?;
             r::check(flag)?;
             let version_code = out.0;
             if version_code == 0 {
@@ -316,18 +400,13 @@ pub(crate) fn models(
                         .collect::<String>(),
                 );
             }
-            let help = model_probe::help_args(provider)
-                .iter()
-                .map(std::ffi::OsString::from)
-                .collect::<Vec<_>>();
-            let out = r::command(
-                program,
-                &help,
-                &paths.cwd,
-                None,
-                flag,
-                Duration::from_secs(10),
-            )?;
+            let out = match probe.help {
+                Some(result) => result?,
+                None => {
+                    r::check(flag)?;
+                    return r::fail("provider help probe missing after version probe");
+                }
+            };
             r::check(flag)?;
             evidence = model_probe::inspect(provider, version_code, out.0, &out.1, &out.2);
             usable = evidence.usable();
@@ -575,4 +654,225 @@ fn intact(binary: &Path) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        process::Command,
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
+    };
+
+    fn write_executable(path: &Path, script: &str) {
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn run_isolated_provider_check_test(
+        full_test_name: &str,
+        setup: impl FnOnce(&Path, &str),
+    ) -> (String, String) {
+        let sleep_bin = r::find("sleep", Path::new("/")).expect("sleep binary on PATH");
+        let sleep_cmd = r::shell(sleep_bin.as_os_str()).unwrap();
+        let scratch = r::Scratch::new().unwrap();
+        let bin = scratch.0.join("bin");
+        let caps = scratch.0.join("capabilities");
+        let locks = scratch.0.join("locks");
+        let home = scratch.0.join("home");
+        let tmp = scratch.0.join("tmp");
+        for dir in [&bin, &caps, &locks, &home, &tmp] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        setup(&bin, &sleep_cmd);
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", full_test_name, "--nocapture"])
+            .env_clear()
+            .env("PATH", &bin)
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp)
+            .env("OMS_CAPABILITY_DIR", &caps)
+            .env("OMS_LOCK_DIR", &locks)
+            .env("OMS_PROVIDER_CHECK_TEST_ROOT", &scratch.0)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+        assert!(
+            child.status.success(),
+            "isolated test {full_test_name} failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            child.status
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "isolated test {full_test_name} did not run 1 test:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        (stdout, stderr)
+    }
+
+    #[test]
+    fn models_probes_installed_providers_concurrently_with_identical_rows() {
+        let test_name = "provider_check::tests::models_probes_installed_providers_concurrently_with_identical_rows";
+        if let Some(root) =
+            std::env::var_os("OMS_PROVIDER_CHECK_TEST_ROOT").map(std::path::PathBuf::from)
+        {
+            let paths = Paths::new(&root, &root).unwrap();
+            let flag = AtomicBool::new(false);
+            let started = Instant::now();
+            let report = models(&paths, false, false, &flag).unwrap();
+            let elapsed = started.elapsed();
+            eprintln!("models_concurrent_elapsed_ms={}", elapsed.as_millis());
+            assert!(
+                elapsed < Duration::from_millis(1700),
+                "expected concurrent probes (< 1700 ms), took {} ms",
+                elapsed.as_millis()
+            );
+            assert_eq!(
+                report,
+                json!({
+                    "schema": 2,
+                    "ok": true,
+                    "live_models": false,
+                    "require_all": false,
+                    "strict_diversity": false,
+                    "providers": [
+                        {
+                            "provider": "codex",
+                            "binary": "codex",
+                            "installed": false,
+                            "usable": false,
+                            "version": null,
+                            "provider_default_reachable": false,
+                            "family": "openai",
+                            "effort_mechanism": "absent",
+                            "effort_values": [],
+                            "configured_default": null,
+                            "configured_default_routable": null,
+                            "routable": []
+                        },
+                        {
+                            "provider": "claude",
+                            "binary": "claude",
+                            "installed": true,
+                            "usable": true,
+                            "version": "claude 1.2.3",
+                            "provider_default_reachable": true,
+                            "family": "anthropic",
+                            "effort_mechanism": "flag",
+                            "effort_values": ["low", "medium", "high"],
+                            "configured_default": null,
+                            "configured_default_routable": null,
+                            "routable": []
+                        },
+                        {
+                            "provider": "antigravity",
+                            "binary": "agy",
+                            "installed": true,
+                            "usable": true,
+                            "version": "agy 2.0.0",
+                            "provider_default_reachable": true,
+                            "family": "unknown",
+                            "effort_mechanism": "flag",
+                            "effort_values": ["low", "medium", "high", "max"],
+                            "configured_default": null,
+                            "configured_default_routable": null,
+                            "routable": []
+                        },
+                        {
+                            "provider": "opencode",
+                            "binary": "opencode2",
+                            "installed": true,
+                            "usable": true,
+                            "version": "opencode2 0.1.0",
+                            "provider_default_reachable": true,
+                            "family": "unknown",
+                            "effort_mechanism": "none",
+                            "effort_values": [],
+                            "configured_default": null,
+                            "configured_default_routable": null,
+                            "routable": []
+                        }
+                    ],
+                    "warnings": ["codex: provider binary is not installed"],
+                    "errors": []
+                })
+            );
+            return;
+        }
+        let (_stdout, stderr) = run_isolated_provider_check_test(test_name, |bin, sleep_cmd| {
+            write_executable(
+                &bin.join("claude"),
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\n--version)\n  : > \"$TMPDIR/claude-version-ran\"\n  printf 'claude 1.2.3\\n'\n  ;;\n--help)\n  [ -f \"$TMPDIR/claude-version-ran\" ] || exit 9\n  {sleep_cmd} 1\n  printf 'Usage: claude --effort (low|medium|high)\\n'\n  ;;\n*) exit 2;;\nesac\n"
+                ),
+            );
+            write_executable(
+                &bin.join("agy"),
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\n--version)\n  printf 'agy 2.0.0\\n'\n  ;;\n--help)\n  {sleep_cmd} 1\n  printf '  --effort  Reasoning effort (low|medium|high|max)\\n' >&2\n  ;;\n*) exit 2;;\nesac\n"
+                ),
+            );
+            write_executable(
+                &bin.join("opencode2"),
+                "#!/bin/sh\ncase \"$1\" in\n--version) printf 'opencode2 0.1.0\\n';;\n--help) printf 'Usage: opencode2\\n';;\n*) exit 2;;\nesac\n",
+            );
+        });
+        assert!(
+            stderr.contains("models_concurrent_elapsed_ms="),
+            "expected timing output in stderr, got:\n{stderr}"
+        );
+        eprint!("{stderr}");
+    }
+
+    #[test]
+    fn models_interrupt_stops_concurrent_probes_promptly() {
+        let test_name = "provider_check::tests::models_interrupt_stops_concurrent_probes_promptly";
+        if let Some(root) =
+            std::env::var_os("OMS_PROVIDER_CHECK_TEST_ROOT").map(std::path::PathBuf::from)
+        {
+            let paths = Paths::new(&root, &root).unwrap();
+            let flag = AtomicBool::new(false);
+            let started = Instant::now();
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(150));
+                    flag.store(true, Ordering::Release);
+                });
+                models(&paths, false, false, &flag)
+            });
+            let elapsed = started.elapsed();
+            let err = result.expect_err("interrupt should abort models check");
+            assert_eq!(err.0, 130, "expected exit code 130, got {err:?}");
+            assert!(
+                err.1.contains("interrupted"),
+                "expected interrupted error message, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "expected prompt interrupt (< 2000 ms), took {} ms",
+                elapsed.as_millis()
+            );
+            let caps = root.join("capabilities");
+            assert!(!caps.join("claude.env").exists());
+            assert!(!caps.join("antigravity.env").exists());
+            return;
+        }
+        run_isolated_provider_check_test(test_name, |bin, sleep_cmd| {
+            write_executable(
+                &bin.join("claude"),
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\n--version) printf 'claude 1.2.3\\n';;\n--help) {sleep_cmd} 8; printf 'Usage: claude\\n';;\n*) exit 2;;\nesac\n"
+                ),
+            );
+            write_executable(
+                &bin.join("agy"),
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\n--version) printf 'agy 2.0.0\\n';;\n--help) {sleep_cmd} 8; printf 'Usage: agy\\n';;\n*) exit 2;;\nesac\n"
+                ),
+            );
+        });
+    }
 }
