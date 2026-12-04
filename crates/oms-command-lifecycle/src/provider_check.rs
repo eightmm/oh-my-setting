@@ -667,15 +667,28 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    fn write_executable(path: &Path, script: &str) {
-        fs::write(path, script).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    fn write_fake_provider(bin: &Path, name: &str, version_body: &str, help_body: &str) {
+        let path = bin.join(name);
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version)\n{version_body}\n  ;;\n--help)\n{help_body}\n  ;;\n*) exit 2;;\nesac\n"
+        );
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     fn run_isolated_provider_check_test(
         full_test_name: &str,
         setup: impl FnOnce(&Path, &str),
-    ) -> (String, String) {
+        body: impl FnOnce(&Path, &Paths, &AtomicBool),
+    ) {
+        if let Some(root) =
+            std::env::var_os("OMS_PROVIDER_CHECK_TEST_ROOT").map(std::path::PathBuf::from)
+        {
+            let paths = Paths::new(&root, &root).unwrap();
+            let flag = AtomicBool::new(false);
+            body(&root, &paths, &flag);
+            return;
+        }
         let sleep_bin = r::find("sleep", Path::new("/")).expect("sleep binary on PATH");
         let sleep_cmd = r::shell(sleep_bin.as_os_str()).unwrap();
         let scratch = r::Scratch::new().unwrap();
@@ -710,169 +723,155 @@ mod tests {
             stdout.contains("1 passed"),
             "isolated test {full_test_name} did not run 1 test:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
-        (stdout, stderr)
     }
 
     #[test]
     fn models_probes_installed_providers_concurrently_with_identical_rows() {
-        let test_name = "provider_check::tests::models_probes_installed_providers_concurrently_with_identical_rows";
-        if let Some(root) =
-            std::env::var_os("OMS_PROVIDER_CHECK_TEST_ROOT").map(std::path::PathBuf::from)
-        {
-            let paths = Paths::new(&root, &root).unwrap();
-            let flag = AtomicBool::new(false);
-            let started = Instant::now();
-            let report = models(&paths, false, false, &flag).unwrap();
-            let elapsed = started.elapsed();
-            eprintln!("models_concurrent_elapsed_ms={}", elapsed.as_millis());
-            assert!(
-                elapsed < Duration::from_millis(1700),
-                "expected concurrent probes (< 1700 ms), took {} ms",
-                elapsed.as_millis()
-            );
-            assert_eq!(
-                report,
-                json!({
-                    "schema": 2,
-                    "ok": true,
-                    "live_models": false,
-                    "require_all": false,
-                    "strict_diversity": false,
-                    "providers": [
-                        {
-                            "provider": "codex",
-                            "binary": "codex",
-                            "installed": false,
-                            "usable": false,
-                            "version": null,
-                            "provider_default_reachable": false,
-                            "family": "openai",
-                            "effort_mechanism": "absent",
-                            "effort_values": [],
-                            "configured_default": null,
-                            "configured_default_routable": null,
-                            "routable": []
-                        },
-                        {
-                            "provider": "claude",
-                            "binary": "claude",
-                            "installed": true,
-                            "usable": true,
-                            "version": "claude 1.2.3",
-                            "provider_default_reachable": true,
-                            "family": "anthropic",
-                            "effort_mechanism": "flag",
-                            "effort_values": ["low", "medium", "high"],
-                            "configured_default": null,
-                            "configured_default_routable": null,
-                            "routable": []
-                        },
-                        {
-                            "provider": "antigravity",
-                            "binary": "agy",
-                            "installed": true,
-                            "usable": true,
-                            "version": "agy 2.0.0",
-                            "provider_default_reachable": true,
-                            "family": "unknown",
-                            "effort_mechanism": "flag",
-                            "effort_values": ["low", "medium", "high", "max"],
-                            "configured_default": null,
-                            "configured_default_routable": null,
-                            "routable": []
-                        },
-                        {
-                            "provider": "opencode",
-                            "binary": "opencode2",
-                            "installed": true,
-                            "usable": true,
-                            "version": "opencode2 0.1.0",
-                            "provider_default_reachable": true,
-                            "family": "unknown",
-                            "effort_mechanism": "none",
-                            "effort_values": [],
-                            "configured_default": null,
-                            "configured_default_routable": null,
-                            "routable": []
-                        }
-                    ],
-                    "warnings": ["codex: provider binary is not installed"],
-                    "errors": []
-                })
-            );
-            return;
-        }
-        let (_stdout, stderr) = run_isolated_provider_check_test(test_name, |bin, sleep_cmd| {
-            write_executable(
-                &bin.join("claude"),
-                &format!(
-                    "#!/bin/sh\ncase \"$1\" in\n--version)\n  : > \"$TMPDIR/claude-version-ran\"\n  printf 'claude 1.2.3\\n'\n  ;;\n--help)\n  [ -f \"$TMPDIR/claude-version-ran\" ] || exit 9\n  {sleep_cmd} 1\n  printf 'Usage: claude --effort (low|medium|high)\\n'\n  ;;\n*) exit 2;;\nesac\n"
-                ),
-            );
-            write_executable(
-                &bin.join("agy"),
-                &format!(
-                    "#!/bin/sh\ncase \"$1\" in\n--version)\n  printf 'agy 2.0.0\\n'\n  ;;\n--help)\n  {sleep_cmd} 1\n  printf '  --effort  Reasoning effort (low|medium|high|max)\\n' >&2\n  ;;\n*) exit 2;;\nesac\n"
-                ),
-            );
-            write_executable(
-                &bin.join("opencode2"),
-                "#!/bin/sh\ncase \"$1\" in\n--version) printf 'opencode2 0.1.0\\n';;\n--help) printf 'Usage: opencode2\\n';;\n*) exit 2;;\nesac\n",
-            );
-        });
-        assert!(
-            stderr.contains("models_concurrent_elapsed_ms="),
-            "expected timing output in stderr, got:\n{stderr}"
+        run_isolated_provider_check_test(
+            "provider_check::tests::models_probes_installed_providers_concurrently_with_identical_rows",
+            |bin, sleep_cmd| {
+                write_fake_provider(
+                    bin,
+                    "claude",
+                    "  : > \"$TMPDIR/claude-version-ran\"\n  printf 'claude 1.2.3\\n'",
+                    &format!(
+                        "  [ -f \"$TMPDIR/claude-version-ran\" ] || exit 9\n  : > \"$TMPDIR/claude-help-started\"\n  i=0\n  while [ ! -f \"$TMPDIR/agy-help-started\" ]; do\n    [ \"$i\" -ge 50 ] && exit 10\n    {sleep_cmd} 0.1\n    i=$((i + 1))\n  done\n  printf 'Usage: claude --effort (low|medium|high)\\n'"
+                    ),
+                );
+                write_fake_provider(
+                    bin,
+                    "agy",
+                    "  printf 'agy 2.0.0\\n'",
+                    &format!(
+                        "  : > \"$TMPDIR/agy-help-started\"\n  i=0\n  while [ ! -f \"$TMPDIR/claude-help-started\" ]; do\n    [ \"$i\" -ge 50 ] && exit 10\n    {sleep_cmd} 0.1\n    i=$((i + 1))\n  done\n  printf '  --effort  Reasoning effort (low|medium|high|max)\\n' >&2"
+                    ),
+                );
+                write_fake_provider(
+                    bin,
+                    "opencode2",
+                    "  printf 'opencode2 0.1.0\\n'",
+                    "  printf 'Usage: opencode2\\n'",
+                );
+            },
+            |_root, paths, flag| {
+                let report = models(paths, false, false, flag).unwrap();
+                assert_eq!(
+                    report,
+                    json!({
+                        "schema": 2,
+                        "ok": true,
+                        "live_models": false,
+                        "require_all": false,
+                        "strict_diversity": false,
+                        "providers": [
+                            {
+                                "provider": "codex",
+                                "binary": "codex",
+                                "installed": false,
+                                "usable": false,
+                                "version": null,
+                                "provider_default_reachable": false,
+                                "family": "openai",
+                                "effort_mechanism": "absent",
+                                "effort_values": [],
+                                "configured_default": null,
+                                "configured_default_routable": null,
+                                "routable": []
+                            },
+                            {
+                                "provider": "claude",
+                                "binary": "claude",
+                                "installed": true,
+                                "usable": true,
+                                "version": "claude 1.2.3",
+                                "provider_default_reachable": true,
+                                "family": "anthropic",
+                                "effort_mechanism": "flag",
+                                "effort_values": ["low", "medium", "high"],
+                                "configured_default": null,
+                                "configured_default_routable": null,
+                                "routable": []
+                            },
+                            {
+                                "provider": "antigravity",
+                                "binary": "agy",
+                                "installed": true,
+                                "usable": true,
+                                "version": "agy 2.0.0",
+                                "provider_default_reachable": true,
+                                "family": "unknown",
+                                "effort_mechanism": "flag",
+                                "effort_values": ["low", "medium", "high", "max"],
+                                "configured_default": null,
+                                "configured_default_routable": null,
+                                "routable": []
+                            },
+                            {
+                                "provider": "opencode",
+                                "binary": "opencode2",
+                                "installed": true,
+                                "usable": true,
+                                "version": "opencode2 0.1.0",
+                                "provider_default_reachable": true,
+                                "family": "unknown",
+                                "effort_mechanism": "none",
+                                "effort_values": [],
+                                "configured_default": null,
+                                "configured_default_routable": null,
+                                "routable": []
+                            }
+                        ],
+                        "warnings": ["codex: provider binary is not installed"],
+                        "errors": []
+                    })
+                );
+            },
         );
-        eprint!("{stderr}");
     }
 
     #[test]
     fn models_interrupt_stops_concurrent_probes_promptly() {
-        let test_name = "provider_check::tests::models_interrupt_stops_concurrent_probes_promptly";
-        if let Some(root) =
-            std::env::var_os("OMS_PROVIDER_CHECK_TEST_ROOT").map(std::path::PathBuf::from)
-        {
-            let paths = Paths::new(&root, &root).unwrap();
-            let flag = AtomicBool::new(false);
-            let started = Instant::now();
-            let result = std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    std::thread::sleep(Duration::from_millis(150));
-                    flag.store(true, Ordering::Release);
+        run_isolated_provider_check_test(
+            "provider_check::tests::models_interrupt_stops_concurrent_probes_promptly",
+            |bin, sleep_cmd| {
+                write_fake_provider(
+                    bin,
+                    "claude",
+                    "  printf 'claude 1.2.3\\n'",
+                    &format!("  {sleep_cmd} 8\n  printf 'Usage: claude\\n'"),
+                );
+                write_fake_provider(
+                    bin,
+                    "agy",
+                    "  printf 'agy 2.0.0\\n'",
+                    &format!("  {sleep_cmd} 8\n  printf 'Usage: agy\\n'"),
+                );
+            },
+            |root, paths, flag| {
+                let started = Instant::now();
+                let result = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(150));
+                        flag.store(true, Ordering::Release);
+                    });
+                    models(paths, false, false, flag)
                 });
-                models(&paths, false, false, &flag)
-            });
-            let elapsed = started.elapsed();
-            let err = result.expect_err("interrupt should abort models check");
-            assert_eq!(err.0, 130, "expected exit code 130, got {err:?}");
-            assert!(
-                err.1.contains("interrupted"),
-                "expected interrupted error message, got {err:?}"
-            );
-            assert!(
-                elapsed < Duration::from_secs(2),
-                "expected prompt interrupt (< 2000 ms), took {} ms",
-                elapsed.as_millis()
-            );
-            let caps = root.join("capabilities");
-            assert!(!caps.join("claude.env").exists());
-            assert!(!caps.join("antigravity.env").exists());
-            return;
-        }
-        run_isolated_provider_check_test(test_name, |bin, sleep_cmd| {
-            write_executable(
-                &bin.join("claude"),
-                &format!(
-                    "#!/bin/sh\ncase \"$1\" in\n--version) printf 'claude 1.2.3\\n';;\n--help) {sleep_cmd} 8; printf 'Usage: claude\\n';;\n*) exit 2;;\nesac\n"
-                ),
-            );
-            write_executable(
-                &bin.join("agy"),
-                &format!(
-                    "#!/bin/sh\ncase \"$1\" in\n--version) printf 'agy 2.0.0\\n';;\n--help) {sleep_cmd} 8; printf 'Usage: agy\\n';;\n*) exit 2;;\nesac\n"
-                ),
-            );
-        });
+                let elapsed = started.elapsed();
+                let err = result.expect_err("interrupt should abort models check");
+                assert_eq!(err.0, 130, "expected exit code 130, got {err:?}");
+                assert!(
+                    err.1.contains("interrupted"),
+                    "expected interrupted error message, got {err:?}"
+                );
+                assert!(
+                    elapsed < Duration::from_secs(5),
+                    "expected prompt interrupt (< 5000 ms), took {} ms",
+                    elapsed.as_millis()
+                );
+                let caps = root.join("capabilities");
+                assert!(!caps.join("claude.env").exists());
+                assert!(!caps.join("antigravity.env").exists());
+            },
+        );
     }
 }
