@@ -233,6 +233,38 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
     let mut errors = vec![];
     let mut families = BTreeSet::new();
     let mut text = String::new();
+    if !providers.is_empty() {
+        ctx.check()?;
+    }
+    let mut probes = std::thread::scope(|scope| {
+        let handles = providers
+            .iter()
+            .filter_map(|provider| {
+                let bin = binary(provider).ok()?;
+                if !(refresh || doctor) || !installed(&bin) {
+                    return None;
+                }
+                Some((
+                    provider,
+                    scope.spawn(move || {
+                        let version = ctx.command(&bin, model_probe::version_args(provider), 10)?;
+                        ctx.check()?;
+                        let help = ctx.command(&bin, model_probe::help_args(provider), 10);
+                        Ok((version, help))
+                    }),
+                ))
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|(provider, handle)| {
+                (
+                    provider.clone(),
+                    handle.join().expect("provider probe thread panicked"),
+                )
+            })
+            .collect::<BTreeMap<_, Result<(Output, Result<Output>)>>>()
+    });
     for provider in providers {
         ctx.check()?;
         let bin = binary(&provider)?;
@@ -250,12 +282,19 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
         let mut version = None;
         let mut reachable = false;
         if (refresh || doctor) && present {
-            let output = ctx.command(&bin, model_probe::version_args(&provider), 10)?;
+            let prefetched = probes.remove(&provider);
+            let (output, help) = match prefetched {
+                Some(result) => result?,
+                None => (
+                    ctx.command(&bin, model_probe::version_args(&provider), 10)?,
+                    ctx.command(&bin, model_probe::help_args(&provider), 10),
+                ),
+            };
             version = String::from_utf8_lossy(&output.out)
                 .lines()
                 .next()
                 .map(str::to_owned);
-            let help = ctx.command(&bin, model_probe::help_args(&provider), 10)?;
+            let help = help?;
             let evidence =
                 model_probe::inspect(&provider, output.code, help.code, &help.out, &help.err);
             reachable = evidence.reachable;
