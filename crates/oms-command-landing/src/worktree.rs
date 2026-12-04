@@ -120,12 +120,41 @@ fn owner(c: &Context<'_>, o: &Options) -> Result<u32> {
     }
     last.ok_or_else(|| Error::new(2, "cannot find a session process to own the worktree"))
 }
+/// Root, common directory and `worktree list --porcelain` of one marker
+/// `repo` value; `None` records a repository that failed to resolve.
+type RepoFacts = BTreeMap<String, Option<(PathBuf, PathBuf, String)>>;
+fn repo_facts<'a>(
+    c: &Context<'_>,
+    facts: &'a mut RepoFacts,
+    raw: &str,
+) -> Result<&'a (PathBuf, PathBuf, String)> {
+    if !facts.contains_key(raw) {
+        let resolved = Git::root(Path::new(raw), c.interrupted).and_then(|repo| {
+            let git = Git::new(&repo, c.interrupted);
+            let common = common(&git)?;
+            let listing = git.text(&["worktree", "list", "--porcelain"])?;
+            Ok((repo, common, listing))
+        });
+        // An interrupted lookup says nothing about the repository: do not record it.
+        match resolved {
+            Err(error) if c.interrupted.load(std::sync::atomic::Ordering::Relaxed) => {
+                return Err(error);
+            }
+            resolved => facts.insert(raw.to_owned(), resolved.ok()),
+        };
+    }
+    facts[raw]
+        .as_ref()
+        .ok_or_else(|| Error::new(2, "scratch repository does not resolve"))
+}
+/// `facts` lets `list` resolve each repository once instead of once per entry.
 fn validate(
     c: &Context<'_>,
     base: &Path,
     dir: &Path,
     fields: &BTreeMap<String, String>,
     existing: bool,
+    facts: Option<&mut RepoFacts>,
 ) -> Result<(PathBuf, PathBuf)> {
     let physical = std::fs::canonicalize(dir)?;
     require(
@@ -145,7 +174,15 @@ fn validate(
         worktree == physical.join(format!("wt-{suffix}")) || worktree == physical.join("wt"),
         "marker does not describe the scratch worktree",
     )?;
-    let repo = Git::root(Path::new(value(fields, "repo")?), c.interrupted)?;
+    let raw = value(fields, "repo")?;
+    let known = match facts {
+        Some(facts) => Some(repo_facts(c, facts, raw)?),
+        None => None,
+    };
+    let repo = match known {
+        Some((repo, _, _)) => repo.clone(),
+        None => Git::root(Path::new(raw), c.interrupted)?,
+    };
     let git = Git::new(&repo, c.interrupted);
     if existing {
         require(
@@ -163,7 +200,10 @@ fn validate(
             .strip_prefix("gitdir: ")
             .ok_or_else(|| Error::new(2, "scratch .git must be a registry pointer"))?;
         let gitmeta = std::fs::canonicalize(worktree.join(pointer))?;
-        let common_path = common(&git)?;
+        let common_path = match known {
+            Some((_, common_path, _)) => common_path.clone(),
+            None => common(&git)?,
+        };
         require(
             gitmeta.parent() == Some(common_path.join("worktrees").as_path()),
             "scratch gitmeta leaves the worktree registry",
@@ -181,13 +221,15 @@ fn validate(
             common(&Git::new(&worktree, c.interrupted))? == common_path,
             "scratch belongs to another Git common directory",
         )?;
+        let listing = match known {
+            Some((_, _, listing)) => std::borrow::Cow::Borrowed(listing.as_str()),
+            None => std::borrow::Cow::Owned(git.text(&["worktree", "list", "--porcelain"])?),
+        };
         require(
-            git.text(&["worktree", "list", "--porcelain"])?
-                .lines()
-                .any(|l| {
-                    l.strip_prefix("worktree ")
-                        .is_some_and(|p| Path::new(p) == worktree)
-                }),
+            listing.lines().any(|l| {
+                l.strip_prefix("worktree ")
+                    .is_some_and(|p| Path::new(p) == worktree)
+            }),
             "scratch is not registered",
         )?;
     }
@@ -371,6 +413,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             None
         };
         let mut out = String::new();
+        let mut facts = RepoFacts::new();
         let mut entries: Vec<_> = std::fs::read_dir(&base)?.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -395,7 +438,8 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             {
                 continue;
             }
-            if let Ok((repo, worktree)) = validate(c, &base, &entry.path(), &fields, true)
+            if let Ok((repo, worktree)) =
+                validate(c, &base, &entry.path(), &fields, true, Some(&mut facts))
                 && filter.as_ref().is_none_or(|p| p == &repo)
             {
                 out += &format!(
@@ -430,7 +474,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     };
     let fields = marker(&dir)?;
     let exists = Path::new(value(&fields, "worktree")?).exists();
-    let (repo, worktree) = validate(c, &base, &dir, &fields, exists)?;
+    let (repo, worktree) = validate(c, &base, &dir, &fields, exists, None)?;
     require(
         target == dir || target == worktree,
         "requested path disagrees with its scratch marker",
