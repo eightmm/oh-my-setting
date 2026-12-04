@@ -75,6 +75,25 @@ pub(crate) fn transition(old: &str, new: &str) -> bool {
 
 pub fn stamp(value: &V) -> Option<i64> {
     let text = value.text()?;
+    let b = text.as_bytes();
+    if b.len() == 20
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && matches!(b[10], b'T' | b't')
+        && b[13] == b':'
+        && b[16] == b':'
+        && matches!(b[19], b'Z' | b'z')
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+            .iter()
+            .all(|&i| b[i].is_ascii_digit())
+    {
+        let two = |i: usize| u32::from(b[i] - b'0') * 10 + u32::from(b[i + 1] - b'0');
+        let year = (two(0) * 100 + two(2)) as i32;
+        return (year >= 1)
+            .then(|| NaiveDate::from_ymd_opt(year, two(5), two(8)))?
+            .and_then(|d| d.and_hms_opt(two(11), two(14), two(17)))
+            .map(|v| v.and_utc().timestamp());
+    }
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         regex::Regex::new(
@@ -92,7 +111,7 @@ pub fn stamp(value: &V) -> Option<i64> {
         .map(|v: NaiveDateTime| v.and_utc().timestamp())
 }
 pub(crate) fn safe(value: &V, label: &str) -> Result<(), String> {
-    if id(&value.py()) {
+    if value.text().map_or_else(|| id(&value.py()), id) {
         Ok(())
     } else {
         Err(format!(
@@ -129,16 +148,27 @@ pub(crate) fn hex(v: &V, len: usize, nonzero: bool) -> bool {
     })
 }
 pub(crate) fn validate(row: &V, number: usize) -> Result<(), String> {
-    let w = if number == 0 {
-        "event row".into()
-    } else {
-        format!("event row {number}")
-    };
+    struct RowLabel(usize);
+    impl std::fmt::Display for RowLabel {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            if self.0 == 0 {
+                f.write_str("event row")
+            } else {
+                write!(f, "event row {}", self.0)
+            }
+        }
+    }
+    let w = RowLabel(number);
     if identity(row.get("schema")) != "n:1" {
         return Err(format!("{w} has unsupported schema"));
     }
     for key in ["event_id", "attempt_id"] {
-        safe(&row.default(key, ""), key)?;
+        static EMPTY: V = V::Str(Vec::new());
+        let value = match row {
+            V::Obj(fields) => fields.get(key.as_bytes()).unwrap_or(&EMPTY),
+            _ => &EMPTY,
+        };
+        safe(value, key)?;
     }
     if stamp(row.get("ts")).is_none() {
         return Err(format!(

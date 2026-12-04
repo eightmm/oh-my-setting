@@ -2102,3 +2102,62 @@ fn lf_parser_borrows_and_batch_uses_verified_snapshot() {
     storage::append_row(&path, &mut obj([]), false).unwrap();
     assert!(stale.append_batch(&mut [obj([])], &history).is_err());
 }
+
+#[test]
+fn ledger_projection_compatibility_fixture() {
+    let f = Fixture::new();
+    let path = event_path(&f.0);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut data = Vec::new();
+    for i in 0..2 {
+        data.extend_from_slice(format!("{{\"schema\":1,\"event_id\":\"e{i}\",\"attempt_id\":\"a{i}\",\"ts\":\"2026-01-02T03:04:05Z\",\"seq\":1,\"event_type\":\"attempt.created\",\"to_state\":\"queued\",\"budget\":{{\"nested\":[null,true,false,-0,1.5,\"한글\",{{\"x\":2}}]}},\"refs\":{{\"log\":\"logs/한글\"}}}}\r\n").as_bytes());
+    }
+    data.extend_from_slice(b"\x1c\x1d\r\n \t\r");
+    std::fs::write(&path, &data).unwrap();
+    let projected = project_attempts(&read_rows(&path).unwrap()).unwrap();
+    let item = |id: &str| {
+        format!(
+            r#"{{"attempt_id":"{id}","base_sha":"","budget":{{"nested":[null,true,false,0,1.5,"한글",{{"x":2}}]}},"created_at":"2026-01-02T03:04:05Z","last_heartbeat_at":"2026-01-02T03:04:05Z","parent_attempt_id":"","provider":"","reason_code":"","refs":{{"log":"logs/한글"}},"run_id":"","schema":1,"sequence":1,"state":"queued","task_id":"","terminal":false,"tool":"","updated_at":"2026-01-02T03:04:05Z","usage":{{"cost_microusd":0,"duration_ms":0,"tokens":0}},"usage_reports":{{"cost_microusd":0,"duration_ms":0,"tokens":0}}}}"#
+        )
+    };
+    let expected = V::parse(format!("[{},{}]", item("a0"), item("a1")).as_bytes()).unwrap();
+    assert_eq!(
+        V::Arr(projected).json(false).unwrap(),
+        expected.json(false).unwrap()
+    );
+    let (code, out, err) = f.call(App::Events, &["list", "--json"]);
+    assert_eq!(code, 0);
+    assert!(err.is_empty());
+    let mut expected_json = expected.json(true).unwrap();
+    expected_json.push(b'\n');
+    assert_eq!(out, expected_json);
+
+    let malformed = [data.as_slice(), b"{\r\n"].concat();
+    let err = storage::parse_rows(&path, &malformed).unwrap_err();
+    assert!(err.contains(":5 is not valid JSON:"), "{err}");
+    let mut rows = read_rows(&path).unwrap();
+    if let V::Obj(fields) = &mut rows[1] {
+        fields.remove(b"event_id".as_slice());
+    }
+    assert_eq!(
+        project_attempts(&rows).unwrap_err(),
+        "event_id must match [A-Za-z0-9][A-Za-z0-9._:-]{0,159}"
+    );
+    rows[1].set("event_id", "e0");
+    assert_eq!(
+        project_attempts(&rows).unwrap_err(),
+        "duplicate lifecycle event_id: e0"
+    );
+    rows[1].set("event_id", "e1");
+    rows[1].set("seq", 2usize);
+    assert_eq!(
+        project_attempts(&rows).unwrap_err(),
+        "attempt a1 sequence is 2, expected 1"
+    );
+    rows[1].set("seq", 1usize);
+    rows[1].set("ts", "2026-02-30T03:04:05Z");
+    assert_eq!(
+        project_attempts(&rows).unwrap_err(),
+        "invalid UTC timestamp: 2026-02-30T03:04:05Z"
+    );
+}
