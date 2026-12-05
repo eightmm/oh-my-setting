@@ -610,10 +610,19 @@ fn read_snapshot(
     services: &dyn Services,
     stop: &AtomicBool,
 ) -> Result<Option<state::Snapshot>> {
+    read_snapshot_with_session(&Session::new(), repo, room_id, services, stop)
+}
+
+fn read_snapshot_with_session(
+    session: &Session,
+    repo: &Path,
+    room_id: Option<(&str, &str)>,
+    services: &dyn Services,
+    stop: &AtomicBool,
+) -> Result<Option<state::Snapshot>> {
     checkpoint(stop)?;
-    let session = Session::new();
     match commands::snapshot_for(
-        &session,
+        session,
         repo,
         room_id.map(|(id, _)| id),
         None,
@@ -1476,7 +1485,8 @@ fn project_metrics(
     services: &dyn Services,
     stop: &AtomicBool,
 ) -> Result<BoardResponse> {
-    let Some(snap) = read_snapshot(repo, room_id, services, stop)? else {
+    let session = Session::new();
+    let Some(snap) = read_snapshot_with_session(&session, repo, room_id, services, stop)? else {
         return Ok(unavailable(DesktopView::Metrics, page));
     };
     checkpoint(stop)?;
@@ -1492,7 +1502,16 @@ fn project_metrics(
         _ => return Ok(unavailable(DesktopView::Metrics, page)),
     };
     let report = &snap.report;
-    let attempts = rows(&report["attempts"]["recent"]).to_vec();
+    let attempts = match session.attempt_cache().attempts(repo, services, stop) {
+        Ok(v) => v,
+        Err(err) if err.code == 130 => return Err(err),
+        Err(_) => return Ok(unavailable(DesktopView::Metrics, page)),
+    };
+    let attempts: Vec<_> = rows(&attempts)
+        .iter()
+        .filter(|a| room_id.is_none_or(|(id, _)| crate::desktop_history::in_room(a, id)))
+        .cloned()
+        .collect();
     let tasks: Vec<Value> = report["plan"]["tasks"]
         .as_object()
         .map(|v| v.values().cloned().collect())

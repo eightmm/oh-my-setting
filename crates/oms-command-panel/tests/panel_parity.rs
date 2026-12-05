@@ -2796,6 +2796,94 @@ fn usage_sessions_compare_and_routes_parity() {
     assert!(rt["kinds"].is_array());
     assert!(rt["owner"].is_string());
     assert!(rt["chosen"]["builder"]["provider"].is_string());
+
+    // Metrics use the whole acquired lifecycle projection, even when the
+    // display's recent window has evicted the only failed attempt.
+    services.telemetry.borrow_mut().clear();
+    write_private_file(&repo.path().join(".oms/lifecycle/events.jsonl"), b"");
+    for count in [100, 101, 1000] {
+        *services.attempts.borrow_mut() = (0..count)
+            .map(|i| {
+                json!({
+                    "attempt_id":format!("metric-{i}"), "task_id":"metric-work",
+                    "provider":"codex", "tool":"peer-delegate",
+                    "state":if i == 0 { "failed" } else { "done" }, "terminal":true,
+                    "created_at":"2026-11-10T01:00:00Z",
+                    "updated_at":"2026-11-10T01:00:42Z",
+                    "refs":{"panel_role":"worker", "panel_access":"write"}
+                })
+            })
+            .collect();
+        for desktop in [false, true] {
+            services.native_seen.borrow_mut().clear();
+            let mut args = os(&["--repo", &repo.path().to_string_lossy(), "--json"]);
+            args.extend(if desktop {
+                os(&["--desktop-view", "metrics"])
+            } else {
+                os(&["--metrics"])
+            });
+            let (code, out, err) =
+                run_with_services("panel", &args, repo.path(), repo.path(), &STOP, &services);
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+            let report: Value = serde_json::from_slice(&out).unwrap();
+            if desktop {
+                assert_eq!(report["status"], "ready");
+                let metric = |name: &str| {
+                    report["rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|row| row["metric"] == name)
+                        .unwrap()["value"]
+                        .clone()
+                };
+                assert_eq!(metric("구현 호출"), count);
+                assert_eq!(metric("실패 호출"), 1);
+                assert_eq!(metric("재작업 라운드"), count - 1);
+                assert_ne!(report["incomplete"], true);
+            } else {
+                assert_eq!(report["implementation"]["calls"], count);
+                assert_eq!(report["implementation"]["failed"], 1);
+                assert_eq!(report["implementation"]["samples"], count);
+                assert_eq!(report["implementation"]["rework_rounds"], count - 1);
+                // The CLI serializes the fractional rate before this fixture reads it.
+                let rate = report["implementation"]["success_rate"].as_f64().unwrap();
+                let expected = (count - 1) as f64 / count as f64;
+                assert!((rate - expected).abs() < 1e-12, "{rate} != {expected}");
+                assert_eq!(report["incomplete"], false);
+            }
+            assert_eq!(
+                services
+                    .native_seen
+                    .borrow()
+                    .iter()
+                    .filter(|(cmd, _)| *cmd == NativeCommand::Events)
+                    .count(),
+                1,
+                "metrics should reuse the proven lifecycle generation"
+            );
+        }
+    }
+    services.events_list_unavailable.set(true);
+    for desktop in [false, true] {
+        let mut args = os(&["--repo", &repo.path().to_string_lossy(), "--json"]);
+        args.extend(if desktop {
+            os(&["--desktop-view", "metrics"])
+        } else {
+            os(&["--metrics"])
+        });
+        let (code, out, _) =
+            run_with_services("panel", &args, repo.path(), repo.path(), &STOP, &services);
+        if desktop {
+            assert_eq!(code, 0);
+            let report: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(report["status"], "unavailable");
+            assert_eq!(report["incomplete"], true);
+            assert_eq!(report["rows"], json!([]));
+        } else {
+            assert_ne!(code, 0);
+        }
+    }
 }
 
 fn salvage_via_recorded_kept_and_reader_render_and_redaction() {
