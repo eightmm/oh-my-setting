@@ -1063,6 +1063,35 @@ async function bridgeCases() {
     assert.equal(view.get('draft').value, 'Review this selected node');
   }
   assert.equal(standardFallbacks.length, 0, 'a rejected standard send never retries through legacy chat');
+  for (const [change, reply] of [
+    ['edit', {result: {}}],
+    ['whitespace', {result: {isError: true}}],
+    ['selection', {result: {}}],
+    ['selection', {error: {code: -32000, message: 'send rejected'}}],
+    ['edit-back', {result: {}}]
+  ]) {
+    view.nodes[0].fire('click');
+    view.get('draft').value = 'Reviewed original draft'; view.get('draft').fire('input');
+    view.get('ask').fire('click');
+    const pendingSend = view.messages.at(-1), count = view.messages.filter(m => m.method === 'ui/message').length;
+    assert.equal(view.get('ask').disabled, true);
+    if (change === 'selection') view.nodes[1].fire('click');
+    else {
+      view.get('draft').value = change === 'whitespace' ? 'Reviewed original draft ' : 'Unsent newer draft';
+      view.get('draft').fire('input');
+      if (change === 'edit-back') { view.get('draft').value = 'Reviewed original draft'; view.get('draft').fire('input'); }
+    }
+    const draft = view.get('draft').value, selected = view.get('node').value;
+    assert.equal(view.get('ask').disabled, true, `${change} must not reenable a pending send`);
+    // Exercise the handler guard as well as the disabled control; no second message may be dispatched.
+    view.get('ask').fire('click');
+    assert.equal(view.messages.filter(m => m.method === 'ui/message').length, count, change);
+    view.deliver({id: pendingSend.id, ...reply}); await flush();
+    assert.equal(view.get('draft').value, draft, `${change} keeps the current draft`);
+    assert.equal(view.get('node').value, selected, `${change} keeps the current selection`);
+    assert.equal(view.get('action-status').textContent, '', `${change} cannot attribute an old result to a newer intent`);
+    assert.equal(view.get('ask').disabled, false);
+  }
   view.get('ask').fire('click'); const lateSend = view.messages.at(-1);
   const oldAsk = view.get('ask'), previousObservers = [...view.observers];
   view.get('search').focus();
