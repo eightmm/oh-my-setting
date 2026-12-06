@@ -30,6 +30,7 @@ Choose an OMS guide by task. Follow the linked sections for detailed contracts a
 | Reference | For |
 |---|---|
 | [Contributing](../CONTRIBUTING.md) | Scoped checks, publication, style and compatibility |
+| [Phase 2 adaptive execution implementation](ADAPTIVE-PHASE2-IMPLEMENTATION.md) | Single-project shadow routing, bounded review/Council, concurrency, context, outcome attribution and policy promotion |
 | [OMS self-hosted development](OMS-SELF-HOSTED-DEVELOPMENT.md) | Assessment of scoped OMS preference, bounded dogfooding goals and reuse of existing development workflows |
 | [GitHub Workflow (Wiki)](https://github.com/eightmm/oh-my-setting/wiki/GitHub-Workflow) | From an issue and OMS plan to a verified PR and merge evidence |
 | [OMS runtime](OMS-RUNTIME.md) | Typed contracts, backends, evidence and adapters |
