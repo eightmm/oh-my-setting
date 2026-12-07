@@ -62,6 +62,10 @@ Choose an OMS guide by task. Follow the linked sections for detailed contracts a
 
 ## Overall Main and provider orchestration
 
+[Agent-initiated collaboration](AGENT-INITIATED-COLLABORATION.md) proposes when agents can
+consult a peer under an existing project policy, how workers receive answers, and how to
+measure whether ordinary task requests benefit from that freedom.
+
 [Current implementation and reuse audit](ORCHESTRATOR-COMPLETION-AUDIT.md)
 maps the November 18 source to existing PRs, native provider sessions, managed
 Team contracts and the remaining implementation work. Read this before creating
