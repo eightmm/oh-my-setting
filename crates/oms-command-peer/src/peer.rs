@@ -145,6 +145,12 @@ fn parse_with_flags(argv: &[OsString], flags: &[&str]) -> Result<Args> {
     Ok(args)
 }
 pub(crate) fn run(tool: &str, argv: &[OsString], context: &Context<'_>) -> Result<Output> {
+    if tool == "consult" && argv.iter().any(|arg| arg == "--observe-auto") {
+        return crate::consult_observation::run(argv, context);
+    }
+    if tool == "consult" && crate::auto_consult::requested(argv) {
+        return crate::auto_consult::run(argv, context, None, None);
+    }
     let args = if tool == "peer-ask" {
         parse_with_flags(argv, &[FLAGS, &["no-current"]].concat())?
     } else {
@@ -883,6 +889,7 @@ fn call_round(
 
 #[derive(Clone)]
 pub(crate) struct Seat {
+    pub attempt_id: Option<String>,
     pub target: Target,
     pub route: providers::Route,
     pub requested_model: String,
@@ -936,7 +943,9 @@ pub(crate) fn index(repo: &Path, row: &V, context: &Context<'_>) -> Result<()> {
     )
 }
 fn apply_target_explicitness(route: &mut providers::Route, args: &Args) {
-    if providers::panel_implicit_target() && !route.account_pinned {
+    if args.has("_consult-request-id") {
+        route.explicit = true;
+    } else if providers::panel_implicit_target() && !route.account_pinned {
         route.explicit = false;
     } else {
         route.explicit |= args.has("to") || args.has("providers");
@@ -1089,7 +1098,14 @@ fn call_routed(
         "# OMS {tool}\n\n- provider: {}\n- model: {}\n- run: {run}\n- round: {round}\n{seat_line}\n## Prompt\n\n{body}\n",
         target.provider, route.model
     );
-    let dispatch = crate::dispatch_context::DispatchContext::from_environment(args.get("task-id"));
+    let mut dispatch =
+        crate::dispatch_context::DispatchContext::from_environment(args.get("task-id"));
+    if args.has("_consult-request-id") {
+        dispatch.task_id = args.get("task-id").to_owned();
+        if args.has("_consult-parent") {
+            dispatch.parent_attempt_id = Some(args.get("_consult-parent").to_owned());
+        }
+    }
     let panel_council = tool == "peer-ask"
         && args.has("deliberation")
         && args.has("require-complete")
@@ -1122,6 +1138,7 @@ fn call_routed(
     if dry(args, tool) || args.has("export-only") {
         let timeout_secs = route_timeouts(args, tool, &route).map_or(0, |t| t.wall);
         return Ok(Seat {
+            attempt_id: None,
             target: target.clone(),
             route,
             artifact,
@@ -1192,6 +1209,8 @@ fn call_routed(
         None
     } else if before.is_ok() {
         Some(crate::delegate::Worktree::create(repo, "HEAD", context)?)
+    } else if args.has("_consult-request-id") {
+        return fail("automatic consultation requires a disposable project worktree");
     } else if target.provider == "antigravity" {
         return fail("Antigravity read access requires a disposable repository worktree");
     } else {
@@ -1214,6 +1233,19 @@ fn call_routed(
             refs.set("mcp_operation", mcp_op);
         }
         dispatch.peer_refs(&mut refs, &route, tool);
+        if args.has("_consult-request-id") {
+            refs.set("consultation_kind", "automatic");
+            for (flag, key) in [
+                ("_consult-request-id", "consultation_request_id"),
+                ("_consult-requester", "consultation_requester"),
+                ("_consult-plan", "consultation_plan_id"),
+                ("_consult-task-sha", "consultation_task_sha256"),
+            ] {
+                if args.has(flag) {
+                    refs.set(key, args.get(flag));
+                }
+            }
+        }
         let req = oms_command_operations::StartRequest {
             provider: route.provider.clone(),
             tool: tool.to_owned(),
@@ -1237,6 +1269,9 @@ fn call_routed(
     } else {
         None
     };
+    if args.has("_consult-request-id") && live_attempt.is_none() {
+        return fail("automatic consultation could not record its attempt");
+    }
     if args.has("team-requests") && live_attempt.is_none() {
         return fail("Team request lead lifecycle enrollment unavailable");
     }
@@ -1396,7 +1431,21 @@ fn call_routed(
             result.stderr.extend_from_slice(msg);
         }
     }
-    if let Some(id) = live_attempt {
+    let shareable = safety::redact_outbound(&result.stdout);
+    if args.has("_consult-request-id") && result.code == 0 && result.complete {
+        let usable = shareable.as_ref().is_ok_and(|(answer, redactions)| {
+            *redactions == 0
+                && answer.len() <= crate::auto_consult::ANSWER_BYTES
+                && providers::answer_quality(&String::from_utf8_lossy(answer)) == "ok"
+        });
+        if !usable {
+            result.code = 1;
+            result.stderr.extend_from_slice(
+                b"automatic consultation returned no shareable bounded answer\n",
+            );
+        }
+    }
+    if let Some(ref id) = live_attempt {
         // Re-recorded because a capacity overflow can move the call to another account.
         let account = providers::panel_account(&route);
         let retry_transition = |state: &str| {
@@ -1414,10 +1463,10 @@ fn call_routed(
                     // Cleanup/terminal bookkeeping has an independent finite
                     // budget; cancellation never authorizes a new provider call.
                     with_settling_context(context, |bounded| {
-                        crate::delegate::transition(repo, &id, state, refs, bounded)
+                        crate::delegate::transition(repo, id, state, refs, bounded)
                     })
                 } else {
-                    crate::delegate::transition(repo, &id, state, refs, context)
+                    crate::delegate::transition(repo, id, state, refs, context)
                 };
                 match transitioned {
                     Ok(()) => return Ok(()),
@@ -1575,15 +1624,14 @@ fn call_routed(
         index_row.set("state", "timed_out");
     }
     index(repo, &index_row, context).map_err(publication_error("artifact index write"))?;
-    let (shown_answer, redacted_lines, answer_withheld) =
-        match safety::redact_outbound(&result.stdout) {
-            Ok((redacted, count)) => (
-                String::from_utf8_lossy(&redacted).into_owned(),
-                count,
-                false,
-            ),
-            Err(_) => ("[oms-redacted:withheld]\n".to_owned(), 0, true),
-        };
+    let (shown_answer, redacted_lines, answer_withheld) = match shareable {
+        Ok((redacted, count)) => (
+            String::from_utf8_lossy(&redacted).into_owned(),
+            count,
+            false,
+        ),
+        Err(_) => ("[oms-redacted:withheld]\n".to_owned(), 0, true),
+    };
     if args.has("thread") {
         let role = if quality == "ok" { "answer" } else { "note" };
         let quoted = if quality != "ok" {
@@ -1628,6 +1676,7 @@ fn call_routed(
         scope.publish(&observation, &artifact, &artifact_sha256);
     }
     Ok(Seat {
+        attempt_id: live_attempt,
         target: target.clone(),
         route,
         artifact,

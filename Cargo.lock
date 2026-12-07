@@ -858,6 +858,7 @@ dependencies = [
  "oms-work-inspect",
  "regex",
  "rustix",
+ "serde",
  "serde_json",
  "sha2",
  "shlex 1.3.0",

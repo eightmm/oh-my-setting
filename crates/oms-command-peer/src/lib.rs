@@ -10,9 +10,11 @@ macro_rules! cached_regex {
     }};
 }
 
+mod auto_consult;
 mod board;
 pub mod cli;
 mod compiled_context;
+mod consult_observation;
 mod context_pack;
 mod delegate;
 pub use delegate::buffer_interactive_stdout;
@@ -45,6 +47,7 @@ pub mod admission {
     };
 }
 mod view;
+mod worker_peer;
 
 pub use oms_command_agent_role::native_model;
 pub use oms_command_operations::value::{V, obj};
@@ -181,6 +184,7 @@ pub fn run_with_executor(
             "experiment-board" => board::run(args, &context),
             "data-manifest" => manifest::run(args, &context),
             "peer-review" => review::run(args, &context),
+            "consult" if worker_peer::requested(args) => worker_peer::run(args, &context),
             "session" | "session-handoff" => session::run(tool, args, &context),
             "artifact-view" => view::run(args, &context),
             _ => peer::run(tool, args, &context),

@@ -2685,6 +2685,14 @@ pub(crate) fn attention_row_dock(report: &Value, call: &Value) -> Option<(String
                     .filter(|s| !s.is_empty())
                     .collect()
             };
+            if let Some(task) = task {
+                let history = room_consultations(report);
+                lines.extend(
+                    task_consultations(&history, &report["plan"], id, task)
+                        .iter()
+                        .map(consult_label),
+                );
+            }
             if workers.is_empty() {
                 lines.push("Workers: none recorded".to_owned());
             } else {
@@ -3342,6 +3350,11 @@ fn frame_with_capacity(
     let overlay = nav.help || nav.health || nav.detail;
     let mut main_cards = use_cards && height >= 12;
     let goal_first = default_overview(nav) && !nav.editing && !overlay;
+    let work = if goal_first && plan.is_some() {
+        overview_task(report)
+    } else {
+        Vec::new()
+    };
     let main_section = |cards, allow_switch, compact| {
         render_main_section(
             plan.as_ref(),
@@ -3354,6 +3367,7 @@ fn frame_with_capacity(
             allow_switch,
             compact,
             goal_first,
+            &work,
         )
     };
     let mut main = main_section(main_cards, !overlay, overlay);
@@ -4553,6 +4567,93 @@ fn plan_task_state(task: &Value) -> &str {
         .into_iter()
         .find(|v| !v.is_empty())
         .unwrap_or("")
+}
+
+fn room_consultations(report: &Value) -> oms_panel_core::consultations::History<'_> {
+    let room = text(&report["room"], "id");
+    let attempts = ["recent", "active"]
+        .into_iter()
+        .flat_map(|key| rows(&report["attempts"][key]));
+    oms_panel_core::consultations::History::from_attempts(
+        attempts
+            .chain(
+                report["room_attempts"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|map| map.values()),
+            )
+            .filter(|row| !attempt_foreign_to_room(room, row)),
+    )
+}
+
+fn task_consultations(
+    history: &oms_panel_core::consultations::History<'_>,
+    plan: &Value,
+    id: &str,
+    task: &Value,
+) -> Vec<Value> {
+    if task["id"] != id || history.is_empty() {
+        return vec![];
+    }
+    serde_json::to_vec(task)
+        .ok()
+        .and_then(|raw| oms_command_plan::stored_task_revision(&raw).ok())
+        .map(|hash| history.recent(text(plan, "plan_id"), id, &hash))
+        .unwrap_or_default()
+}
+
+fn consult_label(call: &Value) -> String {
+    let requester = call["requester"].as_str().unwrap_or("unknown requester");
+    format!(
+        "Peer consult · {} → {} · {}",
+        provider_label(requester),
+        provider_label(text(call, "provider")),
+        text(call, "state")
+    )
+}
+
+// Keep the Room's named task first. For a Plan-wide Room prefer active work,
+// then ready work; do not resurrect terminal tasks as current assignments.
+fn overview_task(report: &Value) -> Vec<String> {
+    let plan = &report["plan"];
+    let room_plan = text(&report["room"], "plan_id");
+    if !room_plan.is_empty() && room_plan != text(plan, "plan_id") {
+        return vec![];
+    }
+    let Some(tasks) = plan["tasks"].as_object() else {
+        return vec![];
+    };
+    let named = text(&report["room"], "task_id");
+    let focus = tasks
+        .iter()
+        .filter_map(|(id, task)| {
+            let priority = if !named.is_empty() && named == id {
+                0
+            } else {
+                match plan_task_state(task) {
+                    "blocked" | "review" => 1,
+                    "running" | "claimed" | "landing" => 2,
+                    "ready" => 3,
+                    _ => return None,
+                }
+            };
+            let title = text(task, "title").trim();
+            (!title.is_empty()).then_some((priority, id, task, title))
+        })
+        .min_by_key(|(rank, id, _, _)| (*rank, id.as_str()));
+    let Some((_, id, task, title)) = focus else {
+        return vec![];
+    };
+    let state = if attention::claim_expired(report, id, task) == Some(true) {
+        "stale"
+    } else {
+        plan_task_state(task)
+    };
+    let mut lines = vec![format!("Task · {state} · {}", clean(title, 160))];
+    if let Some(call) = task_consultations(&room_consultations(report), plan, id, task).first() {
+        lines.push(consult_label(call));
+    }
+    lines
 }
 
 fn plan_task_cancelled(task: &Value) -> bool {
@@ -5963,6 +6064,7 @@ fn render_main_section(
     allow_switch: bool,
     compact_goal: bool,
     goal_first: bool,
+    work: &[String],
 ) -> MainSection {
     let external_only =
         main.is_none() && board_main.is_some_and(|m| m["external_work_active"] == true);
@@ -6012,6 +6114,18 @@ fn render_main_section(
     } else {
         Vec::new()
     };
+    if goal_first && !compact_goal {
+        out.extend(work.iter().map(|line| {
+            render_lr(
+                vec![Span::raw(line, 256, None)],
+                vec![],
+                columns,
+                false,
+                None,
+                colored,
+            )
+        }));
+    }
     let goal_rows = out.len();
     let mut switch_cols = None;
     let title = main.map_or("Overall Main", main_title);
@@ -9175,6 +9289,31 @@ mod tests {
             !line.contains(SGR_CORAL_BOLD) && !line.contains(SGR_AMBER_BOLD),
             "{line}"
         );
+    }
+
+    #[test]
+    fn overview_places_room_work_and_advisory_history_before_providers() {
+        let task = json!({"id":"task-a","title":"Check parser","state":"running","depends":[]});
+        let hash =
+            oms_command_plan::stored_task_revision(&serde_json::to_vec(&task).unwrap()).unwrap();
+        let plan = format!("plan_{}", "c".repeat(32));
+        let mut report = json!({"room":{"id":"room-a","plan_id":plan,"task_id":"task-a"},"plan":{"plan_id":plan,"goal":"Ship parser","tasks":{"task-a":task}},
+            "attempts":{"recent":[{"attempt_id":"att_call","provider":"claude","state":"done","tool":"agent-call","task_id":"task-a","refs":{
+                "panel_room_id":"room-a","consultation_kind":"automatic","consultation_request_id":"q1","consultation_requester":"codex","consultation_plan_id":plan,"consultation_task_sha256":hash}}]}});
+        let draw =
+            |r: &Value| frame(r, &Default::default(), 100, 35, &Default::default()).join("\n");
+        let shown = draw(&report);
+        let focus = shown.find("Task · running · Check parser").expect(&shown);
+        let consult = shown
+            .find("Peer consult · Codex → Claude · done")
+            .expect(&shown);
+        assert!(focus < consult);
+        assert!(consult < shown.find("Overall Main").expect(&shown));
+        report["attempts"]["recent"][0]["refs"]["panel_room_id"] = json!("other-room");
+        assert!(!draw(&report).contains("Peer consult ·"));
+        report["attempts"]["recent"][0]["refs"]["panel_room_id"] = json!("room-a");
+        report["plan"]["tasks"]["task-a"]["title"] = json!("Updated parser task");
+        assert!(!draw(&report).contains("Peer consult ·"));
     }
 
     #[test]

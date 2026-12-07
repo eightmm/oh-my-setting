@@ -114,6 +114,12 @@ findings or a patch with evidence, the checks it ran and what it could not
 decide. It does not delegate, widen scope, commit, push, land, install or
 publish, even when its native CLI could.
 
+A native read-only worker launched with `oms consult --auto --peer-if-needed`
+can return one structured question for the preselected peer. The runtime checks
+the project's grant and the current Plan task revision, delivers the question,
+and returns the answer to the original worker model in a fresh turn. The worker
+can also finish immediately. Other workers use their existing reporting channel.
+
 ## Escalation
 
 Each Worker asks its parent, which may be the Main Lead directly. Other Leads

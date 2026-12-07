@@ -471,6 +471,240 @@ fn native_provider_answer(binary: &std::ffi::OsStr, answer: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn project_auto_consult_replays_one_read_only_native_call() {
+    const NAME: &str = "project_auto_consult_replays_one_read_only_native_call";
+    let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+    if let Some(repo) = std::env::var_os("OMS_TEST_GRANT_CHECKOUT") {
+        let grant = args(&[
+            "--allow-auto",
+            "--share-project",
+            "--max-calls",
+            "1",
+            "--to",
+            "claude:model=fixture-model",
+        ]);
+        success(run_with_source(
+            "consult",
+            &grant,
+            Path::new(&repo),
+            source,
+            &STOP,
+        ));
+        return;
+    }
+    provider_isolated(NAME, "private", || {
+        let repo = provider_repo();
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        fs::create_dir(home.join(".claude")).unwrap();
+        let probe = ProviderProbe {
+            answer: Some(native_provider_answer(
+                "claude".as_ref(),
+                b"A bounded finding.",
+            )),
+            ..Default::default()
+        };
+        let run = |argv: &[&str]| {
+            oms_command_peer::run_with_executor(
+                "consult",
+                &args(argv),
+                &repo.0,
+                source,
+                &STOP,
+                &probe,
+            )
+        };
+        let status = || {
+            serde_json::from_slice::<serde_json::Value>(&success(run(&["--auto-status"]))).unwrap()
+        };
+        let request = [
+            "--auto",
+            "--request-id",
+            "one",
+            "--prompt",
+            "Compare both parsers.",
+        ];
+        assert_eq!(status()["enabled"], false);
+        repo.write(
+            ".oms/auto-consult.json",
+            r#"{"enabled":true,"max_calls":99}"#,
+        );
+        assert_ne!(run(&request).0, 0);
+        assert_ne!(
+            run(&[
+                "--allow-auto",
+                "--share-project",
+                "--max-calls",
+                "1",
+                "--to",
+                "claude:model=fixture-model"
+            ])
+            .0,
+            0
+        );
+
+        // Grant through the real user-terminal entry point. The child is the
+        // same test binary and returns immediately after provisioning the grant.
+        let provision = || {
+            let terminal = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/ptmx")
+                .unwrap();
+            let granted = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .stdin(terminal)
+                .env("OMS_TEST_GRANT_CHECKOUT", &repo.0)
+                .output()
+                .unwrap();
+            assert!(
+                granted.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&granted.stdout),
+                String::from_utf8_lossy(&granted.stderr)
+            );
+        };
+        provision();
+        assert_eq!(status()["enabled"], true);
+        repo.write(".oms/task/current.md", "private task marker");
+        let plan_id = format!("plan_{}", "a".repeat(32));
+        let write_plan = |state: &str| {
+            repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":plan_id,"tasks":{"task":{"id":"task","state":state}}})).unwrap())
+        };
+        write_plan("done");
+        assert_ne!(
+            run(&[request.as_slice(), &["--task-id", "task"]].concat()).0,
+            0
+        );
+        assert_eq!(status()["charged"], 0);
+        assert_ne!(run(&[request.as_slice(), &["--memory"]].concat()).0, 0);
+        assert_ne!(run(&[request.as_slice(), &["--to", "codex"]].concat()).0, 0);
+        write_plan("ready");
+        let bound = [request.as_slice(), &["--task-id", "task"]].concat();
+        let results = std::thread::scope(|s| {
+            let other = s.spawn(|| run(&bound));
+            let result = run(&bound);
+            [result, other.join().unwrap()]
+        });
+        for output in results {
+            assert_eq!(
+                String::from_utf8(success(output)).unwrap().trim(),
+                "A bounded finding."
+            );
+        }
+        assert_eq!(status()["charged"], 1);
+        assert_eq!(status()["pending"], 0);
+        let calls = probe.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            option_value(&calls[0].request.argv, "--model").unwrap(),
+            "fixture-model"
+        );
+        assert_ne!(calls[0].request.cwd, repo.0);
+        let body = String::from_utf8_lossy(&calls[0].prompt);
+        assert!(body.contains("Compare both parsers."));
+        assert!(!body.contains("private task marker"));
+        drop(calls);
+        assert_ne!(
+            run(&[
+                "--auto",
+                "--request-id",
+                "one",
+                "--prompt",
+                "Changed question."
+            ])
+            .0,
+            0
+        );
+        assert_ne!(
+            run(&[
+                "--auto",
+                "--request-id",
+                "two",
+                "--prompt",
+                "Different question."
+            ])
+            .0,
+            0
+        );
+        assert_eq!(status()["charged"], 1);
+        let replay = success(run(&bound));
+        assert!(String::from_utf8_lossy(&replay).contains("bounded finding"));
+        let other = provider_repo();
+        assert_ne!(
+            oms_command_peer::run_with_executor(
+                "consult",
+                &args(&request),
+                &other.0,
+                source,
+                &STOP,
+                &probe
+            )
+            .0,
+            0
+        );
+        success(run(&["--disable-auto"]));
+        assert_ne!(run(&bound).0, 0);
+        assert_eq!(probe.calls.lock().unwrap().len(), 1);
+
+        // Revocation during an admitted call is visible immediately. The in-flight
+        // call can settle but it cannot renew the grant or launch a follow-up.
+        struct RevokeDuringCall<'a> {
+            repo: &'a Path,
+            source: &'a Path,
+            probe: &'a ProviderProbe,
+        }
+        impl Executor for RevokeDuringCall<'_> {
+            fn execute(
+                &self,
+                request: Invocation,
+                stop: &AtomicBool,
+            ) -> oms_command_peer::Result<Completed> {
+                if request.argv[0] != "git" {
+                    let view = success(run_with_source(
+                        "consult",
+                        &args(&["--auto-status"]),
+                        self.repo,
+                        self.source,
+                        stop,
+                    ));
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&view).unwrap()["pending"],
+                        1
+                    );
+                    success(run_with_source(
+                        "consult",
+                        &args(&["--disable-auto"]),
+                        self.repo,
+                        self.source,
+                        stop,
+                    ));
+                }
+                self.probe.execute(request, stop)
+            }
+        }
+        provision();
+        let revoking = RevokeDuringCall {
+            repo: &repo.0,
+            source,
+            probe: &probe,
+        };
+        success(oms_command_peer::run_with_executor(
+            "consult",
+            &args(&request),
+            &repo.0,
+            source,
+            &STOP,
+            &revoking,
+        ));
+        let view = status();
+        assert_eq!(view["pending"], 0);
+        assert_eq!(view["enabled"], false);
+        assert_ne!(run(&request).0, 0);
+        assert_eq!(probe.calls.lock().unwrap().len(), 2);
+    });
+}
+
+#[test]
 fn typed_agent_output_requires_terminal_provider_evidence() {
     provider_isolated(
         "typed_agent_output_requires_terminal_provider_evidence",
@@ -2105,6 +2339,76 @@ fn provider_native_transports_match_shell_contract() {
 }
 fn run(repo: &Repo, source: &Path, tool: &str, values: &[&str]) -> Output {
     run_with_source(tool, &args(values), &repo.0, source, &STOP)
+}
+
+#[test]
+fn consultation_observation_is_local_and_idempotent() {
+    isolated("consultation_observation_is_local_and_idempotent", || {
+        let repo = Repo::new();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let command = |to, reason| {
+            run(
+                &repo,
+                source,
+                "consult",
+                &[
+                    "--observe-auto",
+                    "--request-id",
+                    "trial-1",
+                    "--to",
+                    to,
+                    "--reason",
+                    reason,
+                ],
+            )
+        };
+        let first = command("local", "local-evidence");
+        assert_eq!(first.0, 0, "{}", String::from_utf8_lossy(&first.2));
+        let record: serde_json::Value = serde_json::from_slice(&first.1).unwrap();
+        assert_eq!(record["provider_calls"], 0);
+        let path = repo.0.join(".oms/consult-observations/trial-1.json");
+        assert_eq!(fs::read(&path).unwrap(), first.1);
+        assert_eq!(command("local", "local-evidence"), first);
+        assert_ne!(command("codex", "repeat-failure").0, 0);
+        assert_eq!(fs::read(path).unwrap(), first.1);
+        assert!(!repo.0.join(".oms/artifacts").exists());
+        assert_ne!(command("claude", "local-evidence").0, 0);
+        let empty_task = run(
+            &repo,
+            source,
+            "consult",
+            &[
+                "--observe-auto",
+                "--request-id",
+                "other",
+                "--to",
+                "local",
+                "--reason",
+                "local-evidence",
+                "--task-id=",
+            ],
+        );
+        assert_ne!(empty_task.0, 0);
+        assert!(!repo.0.join(".oms/consult-observations/other.json").exists());
+        let plain = Repo::new();
+        fs::remove_dir_all(plain.0.join(".git")).unwrap();
+        let outside = run(
+            &plain,
+            source,
+            "consult",
+            &[
+                "--observe-auto",
+                "--request-id",
+                "trial-2",
+                "--to",
+                "local",
+                "--reason",
+                "local-evidence",
+            ],
+        );
+        assert_ne!(outside.0, 0);
+        assert!(!plain.0.join(".oms").exists());
+    });
 }
 
 #[test]
@@ -11202,4 +11506,244 @@ fn lead_write_runs_directly_in_repo_only_with_private_receipt_and_streams() {
             assert!(activity.contains("Run cargo check"), "{activity}");
         },
     );
+}
+
+#[test]
+fn native_worker_asks_one_peer_and_finishes_the_same_task() {
+    const TEST: &str = "native_worker_asks_one_peer_and_finishes_the_same_task";
+    let main = [
+        ("OMS_AGENT", "codex"),
+        ("CODEX_THREAD_ID", "fixture-session"),
+    ];
+    provider_isolated_with_env(TEST, "private", &main, || {
+        use std::{collections::VecDeque, process::Stdio};
+        let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        if let Some(repo) = std::env::var_os("TEST_GRANT_REPO") {
+            let granted = run_with_source(
+                "consult",
+                &args(&[
+                    "--allow-auto",
+                    "--share-project",
+                    "--max-calls",
+                    "9",
+                    "--to",
+                    "codex:model=gpt-6.2-terra",
+                    "--to",
+                    "claude:model=claude-sonnet-5-5",
+                ]),
+                Path::new(&repo),
+                source,
+                &STOP,
+            );
+            assert_eq!(granted.0, 0, "{}", String::from_utf8_lossy(&granted.2));
+            return;
+        }
+        let repo = provider_repo();
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        for name in [".codex", ".claude"] {
+            fs::create_dir_all(home.join(name)).unwrap();
+        }
+        let write_plan = |revision: u32| {
+            repo.write(
+                ".oms/plan/tasks.json",
+                serde_json::json!({
+                    "plan_id": format!("plan_{}", "a".repeat(32)),
+                    "tasks": {"t1":{"id":"t1","title":"Read the proposal","state":"ready","revision":revision}}
+                })
+                .to_string(),
+            )
+        };
+        write_plan(1);
+        // Provision through the same terminal-only front door as an operator.
+        let provision = || {
+            let master = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/ptmx")
+                .unwrap();
+            let grant = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("TEST_GRANT_REPO", &repo.0)
+                .env_remove("CODEX_THREAD_ID")
+                .env_remove("OMS_AGENT")
+                .stdin(Stdio::from(master))
+                .output()
+                .unwrap();
+            assert!(
+                grant.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&grant.stdout),
+                String::from_utf8_lossy(&grant.stderr)
+            );
+        };
+        provision();
+
+        struct WorkerFixture {
+            repo: PathBuf,
+            probe: ProviderProbe,
+            answers: Mutex<VecDeque<(&'static str, &'static str, i32)>>,
+        }
+        impl Executor for WorkerFixture {
+            fn execute(
+                &self,
+                req: Invocation,
+                stop: &AtomicBool,
+            ) -> oms_command_peer::Result<Completed> {
+                if req.argv[0] == "git" {
+                    return self.probe.execute(req, stop);
+                }
+                let bin = Path::new(&req.argv[0]).file_name().unwrap().to_owned();
+                let (expected, answer, status) = self
+                    .answers
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected physical call");
+                assert_eq!(bin, expected);
+                let mut result = self.probe.execute(req, stop)?;
+                let answer = if answer == "revoke during worker turn" {
+                    let revoked = run_with_source(
+                        "consult",
+                        &args(&["--disable-auto"]),
+                        &self.repo,
+                        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                        stop,
+                    );
+                    assert_eq!(revoked.0, 0);
+                    QUESTION
+                } else {
+                    answer
+                };
+                result.stdout = native_provider_answer(&bin, answer.as_bytes());
+                result.code = status;
+                result.complete = status == 0;
+                Ok(result)
+            }
+        }
+        const QUESTION: &str =
+            r#"{"oms_peer_question_v1":"Which invariant requires a second check?"}"#;
+        const ANSWER: &str = "Check revision 17 before publishing.";
+        const FINAL: &str = "My final answer incorporates revision 17.";
+        let fixture = WorkerFixture {
+            repo: repo.0.clone(),
+            probe: ProviderProbe::default(),
+            answers: Mutex::new(VecDeque::from([
+                ("claude", QUESTION, 0),
+                ("codex", ANSWER, 0),
+                ("claude", FINAL, 0),
+                ("claude", "The task can be completed directly.", 0),
+                (
+                    "claude",
+                    r#"{"oms_peer_question_v1":"draft","to":"another"}"#,
+                    0,
+                ),
+                ("claude", QUESTION, 0),
+                ("codex", "The peer ran out of time.", 124),
+                ("claude", QUESTION, 0),
+                ("claude", "Direct answer with one slot left.", 0),
+                ("claude", "revoke during worker turn", 0),
+            ])),
+        };
+        let assign = |id: &str, goal: &str, worker: &str, peer: &str| {
+            oms_command_peer::run_with_executor(
+                "consult",
+                &args(&[
+                    "--auto",
+                    "--to",
+                    worker,
+                    "--peer-if-needed",
+                    peer,
+                    "--task-id",
+                    "t1",
+                    "--request-id",
+                    id,
+                    "--prompt",
+                    goal,
+                ]),
+                &repo.0,
+                source,
+                &STOP,
+                &fixture,
+            )
+        };
+        let call = |id: &str, goal: &str, peer: &str| assign(id, goal, "claude", peer);
+        assert_ne!(assign("self", "Self assignment.", "codex", "claude").0, 0);
+        assert_ne!(call("missing", "Unapproved helper.", "antigravity").0, 0);
+        assert!(fixture.probe.calls.lock().unwrap().is_empty());
+        let checked = |out: Output| {
+            assert_eq!(out.0, 0, "{}", String::from_utf8_lossy(&out.2));
+            String::from_utf8(out.1).unwrap()
+        };
+        assert_eq!(
+            checked(call("flow-a", "Review the proposal.", "codex")).trim(),
+            FINAL
+        );
+        let calls = fixture.probe.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(
+            String::from_utf8_lossy(&calls[1].prompt)
+                .contains("Which invariant requires a second check?")
+        );
+        let continuation = String::from_utf8_lossy(&calls[2].prompt);
+        assert!(continuation.contains(ANSWER) && continuation.contains("Review the proposal."));
+        drop(calls);
+        assert_eq!(
+            checked(call("flow-a", "Review the proposal.", "codex")).trim(),
+            FINAL
+        );
+        assert_ne!(call("flow-a", "Changed goal.", "codex").0, 0);
+        assert_ne!(call("flow-a", "Review the proposal.", "antigravity").0, 0);
+        assert_eq!(
+            checked(call("flow-b", "Independent question.", "codex")).trim(),
+            "The task can be completed directly."
+        );
+        assert_ne!(call("flow-c", "Try a malformed request.", "codex").0, 0);
+        assert_ne!(
+            call("flow-d", "Question needing timed-out peer.", "codex").0,
+            0
+        );
+        assert_ne!(
+            call("flow-d", "Question needing timed-out peer.", "codex").0,
+            0
+        );
+        write_plan(2);
+        assert_ne!(call("flow-a", "Review the proposal.", "codex").0, 0);
+        // With two slots left, the first worker can run. A question must leave
+        // its last slot free when there is no room to return an answer.
+        assert_ne!(
+            call("flow-e", "Budget-limited peer question.", "codex").0,
+            0
+        );
+        assert_ne!(
+            call("flow-e", "Budget-limited peer question.", "codex").0,
+            0
+        );
+        assert_eq!(fixture.probe.calls.lock().unwrap().len(), 8);
+        assert_eq!(
+            checked(call("flow-f", "Last direct call.", "codex")).trim(),
+            "Direct answer with one slot left."
+        );
+        assert_eq!(
+            run_with_source(
+                "consult",
+                &args(&["--disable-auto"]),
+                &repo.0,
+                source,
+                &STOP
+            )
+            .0,
+            0
+        );
+        provision();
+        assert_ne!(
+            call("flow-g", "Revoke during the first stage.", "codex").0,
+            0
+        );
+        assert_ne!(
+            call("flow-g", "Revoke during the first stage.", "codex").0,
+            0
+        );
+        assert_eq!(fixture.probe.calls.lock().unwrap().len(), 10);
+        assert!(fixture.answers.lock().unwrap().is_empty());
+    });
 }

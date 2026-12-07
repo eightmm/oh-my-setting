@@ -1981,6 +1981,22 @@ pub(crate) fn work_items(
             }
         }
     }
+    let events = match commands::query(
+        services,
+        NativeCommand::Events,
+        repo,
+        &["list", "--json"],
+        stop,
+    ) {
+        Ok(events) if events.is_array() => events,
+        Err(e) if e.code == 130 => return Err(e),
+        _ => {
+            partial = true;
+            Value::Null
+        }
+    };
+    let consultations =
+        oms_panel_core::consultations::History::from_attempts(crate::rows(&events).iter());
     let mut items = Vec::new();
     let mut size = 512;
     for task in tasks {
@@ -2067,6 +2083,12 @@ pub(crate) fn work_items(
         partial |= revision.is_none();
         let mut item = json!({"id":id,"title":title,"owner":owner,"state":state,"depends":depends,"issue":issue,
             "result":result["outcome"],"verification":verification,"revision":revision});
+        if same_task && let Some((plan, hash)) = plan_id.zip(task_hash) {
+            let recent = consultations.recent(plan, id, hash);
+            if !recent.is_empty() {
+                item["consultations"] = json!(recent);
+            }
+        }
         // A read reference for an explicit selection, never scheduling or
         // approval authority. The preparation owner re-reads the full task.
         if state == Some("ready") && same_task {
@@ -2691,6 +2713,7 @@ mod tests {
     fn work_items_projection_verifies_bindings_rejects_false_joins_and_enforces_budget() {
         struct PlanFixture {
             plan: Result<Value>,
+            attempts: Value,
             landings: Option<Vec<(String, String)>>,
             asked: std::cell::RefCell<Vec<Vec<(String, String)>>>,
         }
@@ -2720,6 +2743,14 @@ mod tests {
                 _: &AtomicBool,
             ) -> Result<CommandOutput> {
                 match cmd {
+                    NativeCommand::Events => Ok(CommandOutput {
+                        code: 0,
+                        stdout: serde_json::to_vec(&self.attempts).unwrap(),
+                        stderr: vec![],
+                        output_complete: true,
+                        cleanup_complete: true,
+                        limited: false,
+                    }),
                     NativeCommand::Plan => match &self.plan {
                         Ok(v) => Ok(CommandOutput {
                             code: 0,
@@ -2738,15 +2769,17 @@ mod tests {
 
         let tmp = TempDir::new("desktop-work-items");
         let repo = &tmp.0;
-        let run = |plan: Result<Value>| {
+        let with_attempts = |plan: Result<Value>, attempts: Value| {
             let fixture = PlanFixture {
                 plan,
+                attempts,
                 landings: None,
                 asked: Default::default(),
             };
             let (_, out, _) = work_items(repo, &fixture, &AtomicBool::new(false)).unwrap();
             serde_json::from_slice::<Value>(&out).unwrap()
         };
+        let run = |plan| with_attempts(plan, json!([]));
         let read = |plan: &Value, tasks: Vec<Value>| {
             run(Ok(
                 json!({"schema":1,"plan_id":plan["plan_id"],"tasks":tasks}),
@@ -2786,6 +2819,41 @@ mod tests {
         assert!(unbound["items"][0]["result"].is_null());
         assert!(!unbound.to_string().contains("private verifier"));
         assert!(unbound["items"][0].get("planSelection").is_none());
+        let observed = report_row(&source);
+        let event = json!({"attempt_id":"att_advisor","task_id":"task-a","tool":"agent-call",
+            "provider":"claude","state":"working","title":"private question",
+            "refs":{"consultation_kind":"automatic","consultation_request_id":"ask-a",
+                    "consultation_requester":"codex","consultation_plan_id":plan["plan_id"],
+                    "consultation_task_sha256":observed["task_sha256"]}});
+        let project = |event| {
+            with_attempts(
+                Ok(json!({"schema":1,"plan_id":plan["plan_id"],"tasks":[observed.clone()]})),
+                json!([event]),
+            )
+        };
+        let linked = project(event.clone());
+        let item = &linked["items"][0];
+        assert_eq!(item["revision"], current);
+        assert_eq!(item["state"], "running");
+        assert!(item["result"].is_null());
+        assert_eq!(
+            item["consultations"],
+            json!([{"requester":"codex","provider":"claude","state":"working"}])
+        );
+        assert!(!linked.to_string().contains("private question"));
+        for key in [
+            "consultation_task_sha256",
+            "consultation_plan_id",
+            "consultation_request_id",
+            "consultation_kind",
+        ] {
+            let mut stale = event.clone();
+            stale["refs"][key] = Value::Null;
+            assert!(
+                project(stale)["items"][0].get("consultations").is_none(),
+                "{key}"
+            );
+        }
         let mut ready = source.clone();
         ready["state"] = json!("ready");
         ready["assignment"] = json!({"provider":"claude","model":"private-model"});
@@ -2880,6 +2948,7 @@ mod tests {
             let fixture = PlanFixture {
                 plan: Ok(json!({"schema":1,"plan_id":plan["plan_id"],"tasks":[done_row.clone()]})),
                 landings,
+                attempts: json!([]),
                 asked: Default::default(),
             };
             let (_, out, _) = work_items(repo, &fixture, &AtomicBool::new(false)).unwrap();

@@ -33,8 +33,10 @@ Evidence is ranked, never flat:
 Try to refute your own favourite before adopting it, and down-rank any
 hypothesis resting on 4–5 while stronger evidence contradicts it.
 
-Use the failure ledger locally; the peer tools below require explicit
-consultation or delegation authority:
+Use the failure ledger locally. If the project has a consultation grant and an
+independent judgment would change the next probe, use `oms consult --auto
+--request-id ID --prompt QUESTION`. Otherwise use the peer tools below only
+with explicit consultation or delegation authority:
 
 - `oms fail-ledger check --cmd "…"` — has this already failed here? Exit 3 means
   yes, with the prior context.
