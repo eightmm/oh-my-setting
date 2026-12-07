@@ -14,6 +14,21 @@ question. Choose a provider from the grant for its relevant perspective, or
 omit `--to` to use the first eligible peer. Include the current Plan task ID
 when applicable so the work panel can attribute the call to that revision.
 Honor an explicit request to work solo. Verify the answer against the source.
+In the task result, note the decision the answer changed, the check you ran
+and its outcome. If you discarded the advice, record why. During a pilot,
+link this decision to the request in the existing Work Journal. For example,
+after a passing check that produced a repository-relative evidence file:
+
+```bash
+oms journal observe --repo . --source-type oms-run --event-type annotation \
+  --source-id "consult-$REQUEST_ID" --source-file "$CHECK_ARTIFACT" \
+  --decision "Task $TASK_ID: $DECISION_AND_REASON" --outcome "$CHECK_RESULT" \
+  --verification-status passed
+```
+
+Add `--operation-id` when the attempt supplies its actual operation ID.
+Use the observed status for a failed, skipped or unverified check. The journal
+records the owner's assessment. Completion and review use their existing gates.
 
 ```bash
 oms consult --auto --to claude --request-id parser-order --task-id parser --prompt "Which ordering preserves the public parser contract?"
