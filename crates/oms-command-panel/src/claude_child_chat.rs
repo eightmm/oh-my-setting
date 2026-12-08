@@ -599,37 +599,6 @@ mod linux {
         .then_some(turn)
     }
 
-    /// A lead `user` entry after the Turn that provably did not come from a person:
-    /// only the machine shapes Claude Code writes pass (a human origin of any
-    /// `promptSource`, unknown origin kinds and mixed arrays all stay people).
-    fn machine_entry(entry: &Value) -> bool {
-        let system = entry["promptSource"] == "system";
-        let meta = entry["isMeta"] == true;
-        let content = &entry["message"]["content"];
-        match entry.get("origin") {
-            None => {
-                (meta && (system || entry.get("promptSource").is_none()))
-                    || entry["isCompactSummary"] == true
-                    || (entry.get("promptSource").is_none()
-                        && content.as_array().is_some_and(|blocks| {
-                            !blocks.is_empty()
-                                && blocks.iter().all(|block| block["type"] == "tool_result")
-                        }))
-            }
-            Some(origin) => match origin["kind"].as_str() {
-                Some("task-notification") => {
-                    system
-                        && !meta
-                        && content
-                            .as_str()
-                            .is_some_and(|text| text.starts_with("<task-notification>\n"))
-                }
-                Some("peer" | "auto-continuation") => system && meta,
-                _ => false,
-            },
-        }
-    }
-
     /// A key seen twice (a reused tool id, a doubly bound agent) binds nothing.
     fn once<K: Ord, V>(map: &mut BTreeMap<K, Option<V>>, key: K, value: V) {
         map.entry(key)
@@ -767,7 +736,7 @@ mod linux {
                 .iter()
                 .flatten()
                 .filter(|entry| entry["type"] == "user")
-                .all(machine_entry),
+                .all(oms_command_peer::claude_machine_entry),
             "newer-human",
         )?;
         gate(

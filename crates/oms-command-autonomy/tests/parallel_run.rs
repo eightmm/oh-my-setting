@@ -153,37 +153,24 @@ struct SelectionRace {
 }
 
 thread_local! {
-    static SELECTION_READER: RefCell<Option<(Arc<SelectionRace>, bool)>> = const { RefCell::new(None) };
-    static RACE_READER: RefCell<Option<(Arc<ReviewRace>, bool)>> = const { RefCell::new(None) };
+    static SELECTION_READER: RefCell<Option<Arc<SelectionRace>>> = const { RefCell::new(None) };
+    static RACE_READER: RefCell<Option<Arc<ReviewRace>>> = const { RefCell::new(None) };
 }
 
 fn group_with_review_race(gid: u32) -> oms_command_plan::Result<GroupMembership> {
-    // Only the Plan file is group-writable. Its second group proof occurs
-    // after the Plan reader has opened the file and sampled its inode.
-    SELECTION_READER.with(|reader| {
+    // Only the Plan file is group-writable, and one Store operation proves a
+    // gid once, so this proof is taken by the Plan reader under its lock.
+    let selection = SELECTION_READER.with(|reader| {
         let mut reader = reader.borrow_mut();
-        if let Some((race, seen)) = reader.as_mut()
-            && race.armed.load(Ordering::SeqCst)
-        {
-            if *seen {
-                let race = reader.take().unwrap().0;
-                race.race.reader_opened();
-            } else {
-                *seen = true;
-            }
-        }
+        let armed = reader
+            .as_ref()
+            .is_some_and(|race| race.armed.load(Ordering::SeqCst));
+        if armed { reader.take() } else { None }
     });
-    let opened = RACE_READER.with(|reader| {
-        let mut reader = reader.borrow_mut();
-        match reader.as_mut() {
-            Some((_, seen)) if !*seen => {
-                *seen = true;
-                None
-            }
-            _ => reader.take().map(|(race, _)| race),
-        }
-    });
-    if let Some(race) = opened {
+    if let Some(race) = selection {
+        race.race.reader_opened();
+    }
+    if let Some(race) = RACE_READER.with(|reader| reader.borrow_mut().take()) {
         race.reader_opened();
     }
     group(gid)
@@ -526,7 +513,7 @@ impl Mock {
         if let Some(race) = &self.review_race
             && id == "t3-late"
         {
-            RACE_READER.with(|reader| reader.replace(Some((race.clone(), false))));
+            RACE_READER.with(|reader| reader.replace(Some(race.clone())));
         }
         for (waiter, target) in &self.wait_returned {
             if *waiter == id {
@@ -1365,7 +1352,7 @@ fn delegate_lease_read_cannot_race_controller_publication() {
 
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
-            RACE_READER.with(|reader| reader.replace(Some((race.clone(), false))));
+            RACE_READER.with(|reader| reader.replace(Some(race.clone())));
             mock.delegate_lease(&repo.0, "o3")
         });
         let guarded = race.reader_holds_lock(&repo.0);
@@ -1411,7 +1398,7 @@ fn review_backlog_stops_claims_drains_in_flight_and_exits_three() {
         selection_race: Some(race.clone()),
         ..Mock::default()
     };
-    SELECTION_READER.with(|reader| reader.replace(Some((race, false))));
+    SELECTION_READER.with(|reader| reader.replace(Some(race)));
     let (code, out, err) = run(
         &repo,
         &mock,

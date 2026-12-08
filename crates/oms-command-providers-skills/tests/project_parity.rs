@@ -695,6 +695,58 @@ fn models_preview_preserves_full_catalog_routability() {
     );
 }
 
+#[test]
+#[cfg(unix)]
+fn model_probes_overlap_and_keep_report_order() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("model-probe-overlap");
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for (name, other) in [("claude", "pi"), ("pi", "claude")] {
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo {name}-version;;\n--help) : > \"$PROBE_DIR/{name}\"; n=0; while [ ! -f \"$PROBE_DIR/{other}\" ]; do [ \"$n\" -lt 50 ] || exit 1; /bin/sleep 0.1; n=$((n + 1)); done; echo help;;\n*) exit 2;;\nesac\n"
+        );
+        let path = bin.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let cache = tmp.path().join("cache");
+    let locks = tmp.path().join("locks");
+    for (tool, args, expected) in [
+        (
+            "models",
+            vec!["--providers", "claude,pi", "--refresh"],
+            "## claude (usable)\nmodels: unknown\neffort: none \n## pi (usable)\nmodels: unknown\neffort: none \n",
+        ),
+        (
+            "model-doctor",
+            vec!["--providers", "claude,pi"],
+            "## claude (usable)\nmodels: unknown\neffort: none \n## pi (usable)\nmodels: unknown\neffort: none \nmodel-doctor: ok\n",
+        ),
+    ] {
+        for name in ["claude", "pi"] {
+            let _ = fs::remove_file(tmp.path().join(name));
+        }
+        let (code, out, err) = isolated(
+            tool,
+            &args,
+            tmp.path(),
+            &oms_source(),
+            &[
+                ("HOME", utf8(tmp.path())),
+                ("OMS_CAPABILITY_DIR", utf8(&cache)),
+                ("OMS_LOCK_DIR", utf8(&locks)),
+                ("PATH", utf8(&bin)),
+                ("PROBE_DIR", utf8(tmp.path())),
+            ],
+        );
+        assert_eq!(code, 0, "{tool}: {err}\n{out}");
+        assert_eq!(err, "");
+        assert_eq!(out, expected);
+    }
+}
+
 fn utf8(path: &Path) -> &str {
     path.to_str().expect("utf8")
 }

@@ -74,7 +74,7 @@ impl Services for NativeServices {
         (
             0,
             serde_json::to_vec(&json!({
-                "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,
+                "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,"task_close_rc":0,
                 "artifact_resolve_rc":0,"artifact_supersede_rc":0,"threads_closed":[],
                 "tasks_closed":0,"plans_retired":0,"artifacts_resolved":0,
                 "artifacts_superseded":0,"failures_retired":0
@@ -3177,6 +3177,29 @@ fn doctor_integration_diagnostics(source: &Path, root: &Path, host: &NativeServi
             saved
         );
     }
+    // Codex may add its own servers inside the marker span; the registration
+    // still converges, however its header is spelled, and nothing is written.
+    write(&claude, &managed);
+    for header in [
+        "[mcp_servers.oh-my-setting]",
+        "[mcp_servers . \"oh-my-setting\"] # registered by oms",
+    ] {
+        fs::write(
+            &codex,
+            format!(
+                "# BEGIN oh-my-setting native\n{header}\ncommand = {}\nargs = [\"mcp-server\"]\n\n[mcp_servers.node_repl]\ncommand = \"node\"\n# END oh-my-setting native\n",
+                json!(executable)
+            ),
+        )
+        .unwrap();
+        let saved = (fs::read(&claude).unwrap(), fs::read(&codex).unwrap());
+        let report = inspect(json!({"mcp":true}));
+        assert_eq!(report["exit"], 0, "{report}");
+        assert_eq!(
+            (fs::read(&claude).unwrap(), fs::read(&codex).unwrap()),
+            saved
+        );
+    }
     for bad_codex in [
         format!(
             "# BEGIN oh-my-setting native\n[mcp_servers.oh-my-setting]\ncommand = {}\nargs = [\"mcp-server\"]\n# END oh-my-setting native\n[mcp_servers.oh-my-setting.env]\n# user comment inside env\nOMS_MCP_TOOL_PROFILE = \"full\"\n",
@@ -4654,6 +4677,36 @@ esac
             assert!(!cleaned.contains("mcp_servers"));
         }
     }
+    // Codex itself may append servers right before the end marker; removing
+    // the managed registration keeps them.
+    let foreign =
+        "[mcp_servers.node_repl]\ncommand = \"node\"\n\n[mcp_servers.node_repl.env]\nA = \"1\"\n";
+    for header in [
+        "[mcp_servers.oh-my-setting]",
+        "[mcp_servers . \"oh-my-setting\"] # registered by oms",
+    ] {
+        write(
+            &claude_config,
+            &json!({"custom":true,"mcpServers":{"oh-my-setting":{
+                "type":"stdio","command":home.join(".local/bin/oms"),"args":["mcp-server"]
+            }}}),
+        );
+        fs::write(
+            &codex_config,
+            format!(
+                "{custom}\n# BEGIN oh-my-setting native\n{header}\ncommand = {}\nargs = [\"mcp-server\"]\n\n{foreign}# END oh-my-setting native\n",
+                json!(home.join(".local/bin/oms"))
+            ),
+        )
+        .unwrap();
+        success(call("install-mcp", &["--remove"], &source, &host));
+        let kept = fs::read_to_string(&codex_config).unwrap();
+        assert!(kept.contains(custom) && kept.contains(foreign), "{kept}");
+        assert!(
+            !kept.contains("oh-my-setting") && !kept.contains("BEGIN"),
+            "{kept}"
+        );
+    }
     for refused_toml in [
         format!(
             "{custom}\n[mcp_servers.oh-my-setting]\ncommand = \"custom-mcp\"\nargs = []\nenv = {{ OMS_MCP_TOOL_PROFILE = \"full\" }}\n"
@@ -4893,7 +4946,7 @@ esac
                 (
                     0,
                     serde_json::to_vec(&json!({
-                        "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,
+                        "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,"task_close_rc":0,
                         "artifact_resolve_rc":0,"artifact_supersede_rc":0,"threads_closed":[],
                         "tasks_closed":0,"plans_retired":0,"artifacts_resolved":0,
                         "artifacts_superseded":0,"failures_retired":1
@@ -4934,6 +4987,50 @@ esac
         assert_eq!(after_retire_json["status"], "healthy");
         assert_eq!(after_retire_json["index"]["current"], true);
         assert_eq!(after_retire_json["failures"]["resolved_fingerprints"], 1);
+
+        // A failed idle task close fails the sweep instead of reporting ok.
+        struct FailedCloseHost<'a>(&'a NativeServices);
+        impl Services for FailedCloseHost<'_> {
+            fn tick_maintenance(&self, _: &Path, _: &Path, _: &AtomicBool) -> Output {
+                (
+                    0,
+                    serde_json::to_vec(&json!({
+                        "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,"task_close_rc":1,
+                        "artifact_resolve_rc":0,"artifact_supersede_rc":0,"threads_closed":[],
+                        "tasks_closed":0,"plans_retired":0,"artifacts_resolved":0,
+                        "artifacts_superseded":0,"failures_retired":0
+                    }))
+                    .unwrap(),
+                    Vec::new(),
+                )
+            }
+            fn refresh_catalogs(&self, preview: bool, source: &Path, stop: &AtomicBool) -> Output {
+                self.0.refresh_catalogs(preview, source, stop)
+            }
+            fn garbage_collect(&self, repo: &Path, stop: &AtomicBool) -> Output {
+                self.0.garbage_collect(repo, stop)
+            }
+            fn wake_idle_main(&self, scheduled: bool, repo: &Path, stop: &AtomicBool) -> Output {
+                self.0.wake_idle_main(scheduled, repo, stop)
+            }
+        }
+        let failed_close = call(
+            "tick",
+            &["run", "--repo", source.to_str().unwrap()],
+            &source,
+            &FailedCloseHost(&host),
+        );
+        assert_eq!(
+            failed_close.0,
+            1,
+            "{}",
+            String::from_utf8_lossy(&failed_close.2)
+        );
+        let failed_body: Value = serde_json::from_slice(&failed_close.1).unwrap();
+        assert_eq!(
+            failed_body["sweeps"][0]["status"], "failed",
+            "{failed_body}"
+        );
 
         // Duplicate event_id in shared.md fails the sweep.
         let shared = source.join(".oms/memory/shared.md");
@@ -5001,17 +5098,31 @@ esac
         fs::remove_file(&ledger).unwrap();
         let _ = fs::remove_file(source.join(".oms/.gitignore"));
     }
-    // An invalid previous-day wake row refuses the sweep and keeps .oms/tick/last.json unchanged.
+    // An invalid previous-day wake row refuses that repo's sweep and keeps its
+    // .oms/tick/last.json unchanged; a repo sorted after it is still swept.
     fs::create_dir_all(source.join(".oms/tick")).unwrap();
     let bad_prev = "{\"wakes\":[{\"day\":\"2026-11-09\",\"main\":\"m\"}]}";
     fs::write(source.join(".oms/tick/last.json"), bad_prev).unwrap();
+    let later = PathBuf::from(format!("{}z", source.display()));
+    fs::create_dir_all(later.join(".oms")).unwrap();
     let bad_sweep = call(
         "tick",
-        &["run", "--repo", source.to_str().unwrap()],
+        &[
+            "run",
+            "--repo",
+            source.to_str().unwrap(),
+            "--repo",
+            later.to_str().unwrap(),
+        ],
         &source,
         &host,
     );
     assert_ne!(bad_sweep.0, 0);
+    let bad_body: Value = serde_json::from_slice(&bad_sweep.1).unwrap();
+    assert_eq!(bad_body["sweeps"][0]["status"], "failed", "{bad_body}");
+    assert_eq!(bad_body["sweeps"][1]["repo"], json!(later), "{bad_body}");
+    assert!(later.join(".oms/tick/last.json").is_file());
+    fs::remove_dir_all(&later).unwrap();
     assert!(
         String::from_utf8_lossy(&bad_sweep.2).contains("malformed; prior receipt retained"),
         "{:?}",
@@ -5062,6 +5173,81 @@ esac
     );
     fs::remove_file(source.join(".oms/tick/schedules.jsonl")).unwrap();
     fs::remove_file(source.join(".oms/tick/last.json")).unwrap();
+    // The sweep republishes the wake callback's ledger keys exactly as the file holds them.
+    struct LedgerWakeHost<'a>(&'a NativeServices, Option<Value>, i32);
+    impl Services for LedgerWakeHost<'_> {
+        fn hook_protection(&self, source: &Path, stop: &AtomicBool) -> Output {
+            self.0.hook_protection(source, stop)
+        }
+        fn tick_maintenance(&self, repo: &Path, source: &Path, stop: &AtomicBool) -> Output {
+            self.0.tick_maintenance(repo, source, stop)
+        }
+        fn refresh_catalogs(&self, preview: bool, source: &Path, stop: &AtomicBool) -> Output {
+            self.0.refresh_catalogs(preview, source, stop)
+        }
+        fn wake_idle_main(&self, _: bool, repo: &Path, _: &AtomicBool) -> Output {
+            if let Some(ledger) = &self.1 {
+                write(&repo.join(".oms/tick/last.json"), ledger);
+            }
+            (
+                self.2,
+                b"{\"wake\":0,\"status\":\"skipped\",\"wakes\":[]}\n".to_vec(),
+                Vec::new(),
+            )
+        }
+    }
+    let hex = |c: &str| c.repeat(64);
+    let pending =
+        json!({"launch_id":"0123456789abcdef","owner_id":"o","receipt":hex("b"),"stage":"s"});
+    let reconciled = json!({"launch_id":"fedcba9876543210","source_sha256":hex("c")});
+    let ledger_path = source.join(".oms/tick/last.json");
+    let sweep = |host: &dyn Services| {
+        call(
+            "tick",
+            &["run", "--repo", source.to_str().unwrap()],
+            &source,
+            host,
+        );
+        let published = read(&ledger_path);
+        // Seeds carry no `ran_at`: its presence proves the sweep published.
+        assert!(published["ran_at"].is_string(), "{published}");
+        published
+    };
+    // No callback: kept keys survive; an absent key is not written as null.
+    write(
+        &ledger_path,
+        &json!({"schema":1,"wakes":[],"pending_launch":pending,"last_reconciled_launch":reconciled}),
+    );
+    let kept = sweep(&LedgerWakeHost(&host, None, 0));
+    assert_eq!(kept["pending_launch"], pending, "{kept}");
+    assert_eq!(kept["last_reconciled_launch"], reconciled, "{kept}");
+    assert!(kept.get("external_wakes").is_none(), "{kept}");
+    // Callback sets and clears: the file it wrote wins over the kept receipt.
+    fs::write(source.join(".oms/tick/schedules.jsonl"), "").unwrap();
+    let set = json!({"schema":1,"wakes":[],"pending_launch":null,"external_wakes":[hex("d")]});
+    let published = sweep(&LedgerWakeHost(&host, Some(set), 0));
+    assert_eq!(published["pending_launch"], Value::Null, "{published}");
+    assert_eq!(
+        published["external_wakes"],
+        json!([hex("d")]),
+        "{published}"
+    );
+    assert!(
+        published.get("last_reconciled_launch").is_none(),
+        "{published}"
+    );
+    // A failed callback still keeps what it recorded.
+    let failed = json!({"schema":1,"wakes":[],"pending_launch":pending,"external_wakes":[hex("d"),hex("e")]});
+    let published = sweep(&LedgerWakeHost(&host, Some(failed), 1));
+    assert_eq!(published["pending_launch"], pending, "{published}");
+    assert_eq!(
+        published["external_wakes"],
+        json!([hex("d"), hex("e")]),
+        "{published}"
+    );
+    assert_eq!(published["wake"], 1, "{published}");
+    fs::remove_file(source.join(".oms/tick/schedules.jsonl")).unwrap();
+    fs::remove_file(&ledger_path).unwrap();
     // Uninstall migrates a legacy owned interpreter link without requiring its producer.
     fs::create_dir_all(home.join(".local/bin")).unwrap();
     symlink(

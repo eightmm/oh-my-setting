@@ -182,6 +182,29 @@ EOF
   selected="$(invoke_check --quick --list-stages --changed-from "$docs" --changed-to "$native" 2>/dev/null)"
   [ "$selected" = "$expected_stages" ] || fail "--quick stages changed: $selected"
 
+  invariants_stages="$(invoke_check --list-stages invariants)"
+  fast_stages="$(invoke_check --list-stages fast)" || fail "--list-stages fast failed"
+  [ "$fast_stages" = "$invariants_stages" ] || fail "fast stages differed from invariants: $fast_stages"
+  [ "$fast_stages" = "$expected_stages" ] || fail "fast stages changed: $fast_stages"
+
+  status=0
+  invoke_check fast --lint-only > "$check_probe/fast-conflict.out" 2>&1 || status=$?
+  [ "$status" -eq 2 ] || fail "fast with --lint-only must fail with exit 2 (status=$status)"
+  grep -Fq 'mutually exclusive modes: fast and lint' "$check_probe/fast-conflict.out" ||
+    fail "fast with --lint-only did not report mutually exclusive modes: $(cat "$check_probe/fast-conflict.out")"
+
+  status=0
+  invoke_check --lint-only fast > "$check_probe/fast-conflict-rev.out" 2>&1 || status=$?
+  [ "$status" -eq 2 ] || fail "--lint-only with fast must fail with exit 2 (status=$status)"
+  grep -Fq 'mutually exclusive modes: lint and fast' "$check_probe/fast-conflict-rev.out" ||
+    fail "--lint-only with fast did not report mutually exclusive modes: $(cat "$check_probe/fast-conflict-rev.out")"
+
+  status=0
+  invoke_check fast invariants > "$check_probe/fast-invariants-conflict.out" 2>&1 || status=$?
+  [ "$status" -eq 2 ] || fail "fast with invariants must fail with exit 2 (status=$status)"
+  grep -Fq 'mutually exclusive modes: fast and invariants' "$check_probe/fast-invariants-conflict.out" ||
+    fail "fast with invariants did not report mutually exclusive modes: $(cat "$check_probe/fast-invariants-conflict.out")"
+
   selected="$(invoke_check --affected --list-stages --changed-from "$docs" --changed-to "$native" 2>/dev/null)"
   if ! grep -Fxq 'shellcheck' <<< "$selected" || ! grep -Fxq 'source-distribution' <<< "$selected" ||
     ! grep -Fxq 'rust-workspace-tests' <<< "$selected" || grep -Fxq 'invariants-source-distribution' <<< "$selected"; then

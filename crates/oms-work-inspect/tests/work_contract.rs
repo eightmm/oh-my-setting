@@ -901,7 +901,34 @@ fn envelope_completion_actions() {
             json!({}),
             "verify_active_task",
             70,
+            "worktree_write",
+            "Acceptance evidence is incomplete and the active task gate is not fresh.",
+            "oms agent-task verify",
+        ),
+        (
+            json!({"task": {"present": true, "dormant": true}}),
+            json!({}),
+            "inspect_idle_task",
+            70,
             "read",
+            "The active task packet is stale or dormant. Confirm it is still wanted before verifying it, or archive it with oms agent-task close --reason TEXT.",
+            "oms agent-task status",
+        ),
+        (
+            json!({"task": {"present": true, "stale": true, "dormant": false, "verification": "stale"}}),
+            json!({}),
+            "inspect_idle_task",
+            70,
+            "read",
+            "The active task packet is stale or dormant. Confirm it is still wanted before verifying it, or archive it with oms agent-task close --reason TEXT.",
+            "oms agent-task status",
+        ),
+        (
+            json!({"task": {"present": true, "stale": false, "verification": "stale"}}),
+            json!({}),
+            "verify_active_task",
+            70,
+            "worktree_write",
             "Acceptance evidence is incomplete and the active task gate is not fresh.",
             "oms agent-task verify",
         ),
@@ -1007,6 +1034,35 @@ fn envelope_completion_actions() {
     assert_eq!(
         completion_actions(&result),
         ["inspect_plan_contract", "execute_ready_task"]
+    );
+    // A dormant plan downgrades the reviewed-patch and ready-task writes to a read;
+    // a landing transaction is still finished.
+    let dormant = |states: &[&str]| {
+        let tasks: Vec<_> = states
+            .iter()
+            .enumerate()
+            .map(|(i, state)| json!({"id": format!("t{i}"), "state": state}))
+            .collect();
+        completion_projection(
+            json!({"sources": [{"path": "PROJECT.md"}], "plan": {"present": true, "nonempty": true,
+            "tasks": tasks, "actionable": ["t1"], "dormant": true, "idle_seconds": 432000}}),
+            json!({}),
+        )
+    };
+    let result = dormant(&["review", "ready"]);
+    assert_eq!(completion_actions(&result), ["inspect_dormant_plan"]);
+    assert_eq!(
+        result.next_actions,
+        oms_context::parse_json(&bytes(&json!([{
+            "id": "inspect_dormant_plan", "priority": 85, "authority": "read",
+            "reason": "The plan has open tasks but no activity for 5d; 1 review task(s) hold frozen patches. Confirm it is still wanted before landing or dispatching.",
+            "command": "oms agent-plan --repo . retire --check",
+        }])))
+        .unwrap()
+    );
+    assert_eq!(
+        completion_actions(&dormant(&["landing", "ready"])),
+        ["finish_landing"]
     );
 }
 

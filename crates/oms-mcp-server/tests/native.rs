@@ -11950,6 +11950,23 @@ fn main() {
         ("start_forwards_resolved_oms", start_forwards_resolved_oms),
         ("path_resolution_runs_native", path_resolution_runs_native),
     ];
+    // In-process servers read the host's desktop project map when no project is
+    // pinned; a real map would redirect their calls away from the fixture. Rerun
+    // once with that configuration withheld instead of mutating this process.
+    if std::env::var_os("OMS_NATIVE_MCP_ISOLATED").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(&args[1..])
+            .env("OMS_NATIVE_MCP_ISOLATED", "1")
+            .env_remove("OMS_PANEL_PROJECTS")
+            .env_remove("OMS_PANEL_PROJECTS_FILE")
+            .env(
+                "XDG_CONFIG_HOME",
+                std::env::temp_dir().join(format!("oms-native-mcp-config-{}", std::process::id())),
+            )
+            .status()
+            .unwrap();
+        std::process::exit(status.code().unwrap_or(1));
+    }
     let mut failed = 0;
     for (name, test) in cases {
         if args.get(1).is_some_and(|s| s != "--case") || args.get(2).is_some_and(|s| s != name) {

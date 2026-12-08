@@ -20,6 +20,8 @@ let tab = 'now'
 let snapshot = { status: 'empty' }
 let isRunning = false
 let timer = null
+let initialRead = null
+let readVersion = 0
 // True once the pane was drawn after the latest refresh. A pane nobody draws
 // (closed, or hidden behind another pane) stops the timer on its next tick.
 let wasDrawn = false
@@ -36,9 +38,14 @@ function stopTimer() {
   timer = null
 }
 
+function cancelInitialRead() {
+  if (initialRead) initialRead.cancel()
+  initialRead = null
+}
+
 // Run the one read-only query and keep its result for the next draw.
-async function refresh($) {
-  if (isRunning) return
+async function refresh($, expectedVersion = readVersion) {
+  if (isRunning || expectedVersion !== readVersion) return
   isRunning = true
   try {
     let repo = ''
@@ -48,6 +55,7 @@ async function refresh($) {
     } catch {
       // Fall back to the directory the query starts in
     }
+    if (expectedVersion !== readVersion) return
     const result = repo
       ? await $.process.run(['oms', 'dashboard', '--repo', repo, '--json'], { cwd: repo, timeoutMs: RUN_TIMEOUT_MS })
       : await $.process.run(['oms', 'dashboard', '--json'], { timeoutMs: RUN_TIMEOUT_MS })
@@ -79,16 +87,25 @@ export function register(on) {
 
   // Runs when the person types /oms-panel
   on('command.run', { command: COMMAND }, async ($) => {
+    const version = readVersion
     tab = 'now'
     await $.ui.open({ id: PANE, title: 'OMS', focus: true, closeOnEscape: true, columns: PANE_COLUMNS })
+    if (version !== readVersion) return {}
     wasDrawn = true
     // Read outside this event, so the command returns at once
-    $.clock.after(0, () => refresh($))
+    cancelInitialRead()
+    const scheduled = $.clock.after(0, () => {
+      if (initialRead !== scheduled || version !== readVersion) return
+      initialRead = null
+      return refresh($, version)
+    })
+    initialRead = scheduled
     if (!timer) {
       timer = $.clock.every(REFRESH_MS, () => {
+        if (version !== readVersion) return
         if (!wasDrawn) return stopTimer()
         wasDrawn = false
-        return refresh($)
+        return refresh($, version)
       })
     }
     // Print nothing in the transcript
@@ -97,7 +114,11 @@ export function register(on) {
 
   // Runs when a pane is about to close: stop reading for a pane nobody sees
   on('ui.close', async ($, e, next) => {
-    if (e.id === PANE) stopTimer()
+    if (e.id === PANE) {
+      readVersion++
+      cancelInitialRead()
+      stopTimer()
+    }
     return next(e)
   })
 
@@ -106,6 +127,7 @@ export function register(on) {
     // Leave other mods' panes alone
     if (e.requestId !== PANE) return next(e)
     wasDrawn = true
+    const version = readVersion
     const { Box, Text, Button } = $.ui.resolve(e)
 
     const textLine = (item) =>
@@ -150,7 +172,7 @@ export function register(on) {
               label: 'Refresh',
               hotkey: 'r',
               plain: true,
-              onPress: () => refresh($),
+              onPress: () => refresh($, version),
             }),
             Text({
               dimColor: true,

@@ -2052,7 +2052,7 @@ fn runner_start(
         } else {
             life::transition(repo, id, "working", "", "runner-working", &cleanup)?;
         }
-        let mut heartbeat = Instant::now() + Duration::from_secs(10);
+        let mut heartbeat = Instant::now() + Duration::from_secs(60);
         loop {
             let current = store.load(id)?;
             cancelled |= text(&current, "runtime_state") == "cancel_requested";
@@ -2077,7 +2077,7 @@ fn runner_start(
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs()
-                    / 10;
+                    / 60;
                 life::report(
                     repo,
                     id,
@@ -2086,7 +2086,7 @@ fn runner_start(
                     &format!("heartbeat-{epoch}"),
                     &cleanup,
                 )?;
-                heartbeat = Instant::now() + Duration::from_secs(10);
+                heartbeat = Instant::now() + Duration::from_secs(60);
             }
             match reactor.poll(handle, Duration::from_millis(50))? {
                 Progress::Pending(snapshot) => {
