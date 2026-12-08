@@ -25,6 +25,7 @@ pub const MAX_DEPTH: i64 = 3;
 pub const MAX_EDGES: usize = 180;
 pub const MAX_SELECTION_NEIGHBORS: usize = 32;
 pub const MAX_SCAN_PATHS: usize = 20_000;
+const MAX_FRESHNESS_READ_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TREE_ENTRIES: usize = 30_000;
 
 const MAX_GIT_STDOUT_BYTES: usize = 4 * 1024 * 1024;
@@ -305,6 +306,7 @@ enum IndexAttempt {
         graph: Box<Graph>,
         revision: String,
         freshness: &'static str,
+        consistent: bool,
         indexed_at: Option<String>,
         coverage: Value,
     },
@@ -438,7 +440,7 @@ fn try_read_indexed(repo: &Path, tracked: &[String], cancel: &AtomicBool) -> Res
         .ok()
         .flatten()
         .filter(Value::is_object);
-    let (freshness, indexed_at, coverage) = match manifest.as_ref() {
+    let (freshness, consistent, indexed_at, coverage) = match manifest.as_ref() {
         Some(m) => {
             let indexed_at = m["generated_at"]
                 .as_str()
@@ -456,11 +458,24 @@ fn try_read_indexed(repo: &Path, tracked: &[String], cancel: &AtomicBool) -> Res
             let matches_current = m["schema"] == build::SCHEMA
                 && s(m, "revision") == revision
                 && m["parser_version"] == build::VERSION;
-            let freshness = if matches_current { "cached" } else { "stale" };
-            (freshness, indexed_at, coverage)
+            // Matching versions only show the index is internally consistent;
+            // a bounded comparison of this same manifest with the tracked tree
+            // decides whether it still describes the checkout. Definitions
+            // verify their own file digest, so an edit elsewhere keeps them.
+            let freshness = if !matches_current {
+                "stale"
+            } else {
+                match build::tree_matches(repo, m, tracked, MAX_FRESHNESS_READ_BYTES, cancel) {
+                    Ok(Some(true)) => "cached",
+                    Ok(Some(false)) => "stale",
+                    _ => "unverified",
+                }
+            };
+            (freshness, matches_current, indexed_at, coverage)
         }
-        None => ("unverified", None, json!({})),
+        None => ("unverified", false, None, json!({})),
     };
+    check(cancel)?;
     if array(&raw_graph, "nodes").is_empty() {
         return Ok(IndexAttempt::Empty {
             indexed_at,
@@ -472,6 +487,7 @@ fn try_read_indexed(repo: &Path, tracked: &[String], cancel: &AtomicBool) -> Res
             graph: Box::new(graph),
             revision,
             freshness,
+            consistent,
             indexed_at,
             coverage,
         }),
@@ -509,6 +525,7 @@ fn build_projection(
             graph,
             revision,
             freshness,
+            consistent,
             indexed_at,
             coverage,
         } => {
@@ -535,6 +552,7 @@ fn build_projection(
                 &graph,
                 &revision,
                 freshness,
+                consistent,
                 indexed_at,
                 &coverage,
                 node,
@@ -656,13 +674,13 @@ fn selected_definition(
     repo: &Path,
     graph: &Graph,
     symbol: &Value,
-    freshness: &str,
+    consistent: bool,
     cancel: &AtomicBool,
     packaged_helper: Option<&Path>,
 ) -> Option<Value> {
     let path = s(symbol, "path");
     let metadata = &symbol["metadata"];
-    if freshness != "cached"
+    if !consistent
         || !s(symbol, "id").starts_with("symbol:")
         || is_excluded_path(path)
         || metadata["span_complete"] == false
@@ -806,6 +824,7 @@ fn build_indexed_projection(
     graph: &Graph,
     revision: &str,
     freshness: &'static str,
+    consistent: bool,
     indexed_at: Option<String>,
     coverage: &Value,
     node: &str,
@@ -859,7 +878,7 @@ fn build_indexed_projection(
             selection = json!({"status":"found","node":selected,"breadcrumbs":crumbs,"neighbors":neighbors,"omittedNeighbors":rows.len().saturating_sub(neighbors.len())});
             if node.starts_with("symbol:")
                 && let Some(detail) =
-                    selected_definition(repo, graph, record, freshness, cancel, packaged_helper)
+                    selected_definition(repo, graph, record, consistent, cancel, packaged_helper)
             {
                 selection["definition"] = detail;
             }

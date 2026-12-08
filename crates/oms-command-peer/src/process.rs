@@ -18,7 +18,25 @@ pub struct AttemptHeartbeat {
 /// changes the completed result or its proof.
 #[derive(Clone)]
 pub struct StreamTap(pub std::sync::Arc<StreamFn>);
-pub type StreamFn = dyn Fn(&[u8]) + Send + Sync;
+#[derive(Clone, Copy)]
+pub enum StreamPhase {
+    Pending,
+    Final,
+}
+pub type StreamFn = dyn Fn(&[u8], StreamPhase) + Send + Sync;
+pub fn final_output_eligible(done: &oms_supervisor::process::Completion) -> bool {
+    done.stop.is_none()
+        && done.exit.is_some_and(|exit| exit.shell_code() == 0)
+        && done.output_complete()
+        && done.cleanup_complete()
+        && done.supervision_error.is_none()
+        && !done.stdout.limited
+        && !done.stdout.cutoff
+        && done
+            .stderr
+            .as_ref()
+            .is_none_or(|stderr| !stderr.limited && !stderr.cutoff)
+}
 impl std::fmt::Debug for StreamTap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("StreamTap")
@@ -607,6 +625,9 @@ impl TeamLaunchBinding<'_> {
     }
 }
 pub trait Executor: Sync {
+    fn graph_helper(&self) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
     /// Maximum independent Council seats whose child cleanup this host can
     /// preserve concurrently. Sync alone does not grant process-wide subreaper
     /// ownership; embedded/default executors retain serial calls.
@@ -776,7 +797,7 @@ impl Native {
                     if let Some(tap) = &stream
                         && !snapshot.stdout.limited
                     {
-                        (tap.0)(&snapshot.stdout.bytes);
+                        (tap.0)(&snapshot.stdout.bytes, StreamPhase::Pending);
                     }
                     if !cancelled && stall.poll(&snapshot, Instant::now()) {
                         reactor.stop(job, StopReason::Deadline)?;
@@ -793,6 +814,13 @@ impl Native {
                         && result.output_complete()
                         && result.cleanup_complete()
                         && result.supervision_error.is_none();
+                    if final_output_eligible(&result)
+                        && !cancelled
+                        && !interrupted.load(Ordering::Acquire)
+                        && let Some(tap) = &stream
+                    {
+                        (tap.0)(&result.stdout.bytes, StreamPhase::Final);
+                    }
                     let stalled = stall.finish(result.stop);
                     let cleanup_complete = Some(result.cleanup_complete());
                     let owned_cleanup = result.owned_cleanup().cloned();
@@ -918,6 +946,35 @@ pub(crate) fn git_input(
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn final_output_eligibility_rejects_capped_exit_zero_streams() {
+        for script in ["printf 123456789", "printf 123456789 >&2", "printf ok"] {
+            let mut request = Request::new(vec!["/bin/sh".into(), "-c".into(), script.into()]);
+            request.streams = Streams::Separate;
+            request.capture.max_bytes = 4;
+            let mut reactor = Reactor::new();
+            let job = reactor.start(request).unwrap();
+            let done = loop {
+                match reactor.poll(job, Duration::from_millis(50)).unwrap() {
+                    Progress::Complete(done) => break done,
+                    Progress::Pending(_) => {}
+                }
+            };
+            assert!(done.output_complete() && done.cleanup_complete());
+            assert_eq!(done.stop, None);
+            assert_eq!(done.exit.unwrap().shell_code(), 0);
+            assert_eq!(final_output_eligible(&done), script == "printf ok");
+            if script == "printf ok" {
+                let mut stdout_cutoff = done.clone();
+                stdout_cutoff.stdout.cutoff = true;
+                assert!(!final_output_eligible(&stdout_cutoff));
+                let mut stderr_cutoff = done;
+                stderr_cutoff.stderr.as_mut().unwrap().cutoff = true;
+                assert!(!final_output_eligible(&stderr_cutoff));
+            }
+        }
+    }
 
     #[test]
     fn explicit_team_locators_preserve_large_generations_and_reject_ambiguous_metadata() {

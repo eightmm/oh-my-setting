@@ -1542,7 +1542,8 @@ for review; no source notes are deleted. Acceptance does not verify a claim.
 
 `oms state` reports the bounded pending-review count and skipped invalid rows;
 `oms inbox` provides a `pending-memory-review` action pointing to
-`oms agent-memory review`. Unsafe or oversized review sources remain unavailable
+`oms agent-memory review`; automatic proposals a week old or more move to a
+deferred P3 `aged-memory-review` row. Unsafe or oversized review sources remain unavailable
 with an unknown count.
 The prompt state hint appears once per session and when a new candidate arrives,
 without repeating merely because an existing candidate was decided. Neither the

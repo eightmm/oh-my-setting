@@ -1153,9 +1153,11 @@ fn listing_skips_uncommitted_strays_and_concurrent_cleanup() {
 fn compiled_process_fixture(f: &Fixture) -> PathBuf {
     let bin = f.0.join("bin");
     fs::create_dir(&bin).unwrap();
+    let source = f.0.join("fake_git.rs");
+    fs::write(&source, include_str!("support/fake_git.rs")).unwrap();
     let result = Command::new("rustc")
         .args(["+1.99.1", "--edition=2024"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake_git.rs"))
+        .arg(&source)
         .arg("-o")
         .arg(bin.join("git"))
         .output()

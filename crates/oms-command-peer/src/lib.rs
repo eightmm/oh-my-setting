@@ -33,7 +33,7 @@ mod review_red;
 pub mod safety;
 mod session;
 #[doc(hidden)]
-pub use session::CodexHookTranscript;
+pub use session::{CodexHookTranscript, claude_machine_entry};
 pub mod storage;
 mod thread;
 mod usage;

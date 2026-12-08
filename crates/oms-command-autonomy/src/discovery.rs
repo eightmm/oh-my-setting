@@ -43,27 +43,111 @@ pub fn validate_packet(packet: &Value) -> Result<()> {
 fn section(items: Vec<Value>, coverage: Value, reason: Option<&str>) -> Value {
     json!({"status": if reason.is_none() { "available" } else { "unavailable" }, "reason": reason, "coverage": coverage, "items": items})
 }
+/// An available section holding the leading `items` that fit the named budget;
+/// coverage records `selected` and whether every item made it, so a cut is
+/// partial evidence and never reads as absence.
+fn fitted(name: &str, items: Vec<Value>, mut coverage: Value) -> Result<Value> {
+    let cap = BUDGETS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(0, |(_, c)| *c);
+    let total = items.len();
+    // Trim by per-item size first: the whole untrimmed section may exceed what
+    // the canonical encoder accepts.
+    let mut used = 0;
+    let mut kept = vec![];
+    for item in items {
+        used += value::canonical(&item)?.len() + 1;
+        if used > cap {
+            break;
+        }
+        kept.push(item);
+    }
+    loop {
+        coverage["selected"] = kept.len().into();
+        coverage["complete"] = (kept.len() == total).into();
+        let fitted = section(kept, coverage.clone(), None);
+        if value::canonical(&fitted)?.len() <= cap
+            || fitted["items"].as_array().is_none_or(Vec::is_empty)
+        {
+            return Ok(fitted);
+        }
+        kept = fitted["items"].as_array().unwrap().clone();
+        kept.pop();
+    }
+}
+/// The 16 most frequent verdicts, the rest summed under `other`: verdicts are
+/// free text, so their tally must not outgrow the section budget.
+fn bounded_counts(counts: BTreeMap<String, u64>) -> BTreeMap<String, u64> {
+    let mut ranked = counts.into_iter().collect::<Vec<_>>();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let rest = ranked.split_off(ranked.len().min(16));
+    let mut kept = ranked.into_iter().collect::<BTreeMap<_, _>>();
+    if !rest.is_empty() {
+        *kept.entry("other".into()).or_default() += rest.iter().map(|(_, n)| n).sum::<u64>();
+    }
+    kept
+}
+/// Disposition of a candidate matching rejected-hypothesis `line`. A line the
+/// budget cut cannot be disproved, so it is held report-only; a line missing
+/// from a complete section is an invented citation.
+fn rejected_match(section: &Value, line: u64) -> Result<&'static str> {
+    let items = section["items"].as_array().into_iter().flatten();
+    match items.into_iter().find(|r| r["line"].as_u64() == Some(line)) {
+        Some(r) if value::text(r, "verdict") == "rejected" => Ok("suppressed_rejected_hypothesis"),
+        Some(_) => Ok("held_uncertain_match"),
+        None if section["coverage"]["complete"] == false => Ok("held_uncertain_match"),
+        None => Err(Error::new(
+            3,
+            "candidate cites unknown rejected-hypothesis line",
+        )),
+    }
+}
+/// Every task id in the authoritative plan: duplicate suppression must not
+/// depend on which tasks fit the packet budget.
+fn known_task_ids(plan: &Value, packet: &Value) -> BTreeSet<String> {
+    let listed = packet["sections"]["tasks"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    plan["tasks"]
+        .as_object()
+        .into_iter()
+        .flat_map(|tasks| tasks.keys().cloned())
+        .chain(listed.map(|r| value::text(r, "id").to_owned()))
+        .collect()
+}
 pub(crate) fn collect(ctx: &Context<'_>) -> Result<Value> {
     let plan = ctx.plan_value()?;
     let tasks = plan["tasks"]
         .as_object()
         .ok_or_else(|| Error::new(3, "corrupt tasks evidence"))?;
+    let terminal = |t: &Value| ["done", "cancelled"].contains(&value::text(t, "state"));
+    // Open work first: when the budget cuts, finished tasks go before live ones.
     let task_items = tasks
         .values()
+        .filter(|t| !terminal(t))
+        .chain(tasks.values().filter(|t| terminal(t)))
         .map(|task| {
             let mut selected = serde_json::Map::new();
             for key in ["id", "state", "title", "depends", "claim_expired", "reason"] {
-                selected.insert(key.into(), task.get(key).cloned().unwrap_or(Value::Null));
+                let field = match task.get(key) {
+                    Some(Value::String(text)) if key == "title" || key == "reason" => {
+                        oms_contract_markdown::bounded_line(text, 160).into()
+                    }
+                    other => other.cloned().unwrap_or(Value::Null),
+                };
+                selected.insert(key.into(), field);
             }
             Value::Object(selected)
         })
         .collect::<Vec<_>>();
     let mut sections = json!({});
-    sections["tasks"] = section(
+    sections["tasks"] = fitted(
+        "tasks",
         task_items,
-        json!({"count": tasks.len(), "open": tasks.values().filter(|t| !["done", "cancelled"].contains(&value::text(t, "state"))).count(), "terminal": tasks.values().filter(|t| ["done", "cancelled"].contains(&value::text(t, "state"))).count()}),
-        None,
-    );
+        json!({"count": tasks.len(), "open": tasks.values().filter(|t| !terminal(t)).count(), "terminal": tasks.values().filter(|t| terminal(t)).count()}),
+    )?;
     let memory = invoke(
         ctx,
         "agent-memory",
@@ -94,15 +178,22 @@ pub(crate) fn collect(ctx: &Context<'_>) -> Result<Value> {
             .split_whitespace()
             .next()
             .unwrap_or("unknown")
+            .chars()
+            .take(32)
+            .collect::<String>()
             .to_lowercase();
         *verdicts.entry(verdict.clone()).or_default() += 1;
-        rejected.push(json!({"ref": format!("line-{}-{}", index + 1, &value::hash(line)[..16]), "line": index + 1, "text": line, "verdict": verdict}));
+        rejected.push(json!({"ref": format!("line-{}-{}", index + 1, &value::hash(line)[..16]), "line": index + 1, "text": oms_contract_markdown::bounded_line(line, 1000), "verdict": verdict}));
     }
-    sections["rejected"] = section(
-        rejected.clone(),
-        json!({"complete": true, "hypotheses": rejected.len(), "verdict_counts": verdicts}),
-        None,
-    );
+    let verdicts = bounded_counts(verdicts);
+    // Newest hypotheses first when the budget cuts.
+    let hypotheses = rejected.len();
+    rejected.reverse();
+    sections["rejected"] = fitted(
+        "rejected",
+        rejected,
+        json!({"hypotheses": hypotheses, "verdict_counts": verdicts}),
+    )?;
     match invoke(
         ctx,
         "fail-ledger",
@@ -212,22 +303,7 @@ pub(crate) fn normalize(
     let tasks = answer["tasks"]
         .as_array()
         .ok_or_else(|| Error::new(3, "discover answer requires tasks array"))?;
-    let existing = packet["sections"]["tasks"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| value::text(r, "id"))
-        .collect::<BTreeSet<_>>();
-    let rejected = packet["sections"]["rejected"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|r| {
-            r["line"]
-                .as_u64()
-                .map(|line| (line, value::text(r, "verdict")))
-        })
-        .collect::<BTreeMap<_, _>>();
+    let existing = known_task_ids(&ctx.plan_value()?, packet);
     let refs = packet["sections"]
         .as_object()
         .unwrap()
@@ -289,14 +365,7 @@ pub(crate) fn normalize(
                 .captures(&disposition)
                 .and_then(|m| m[1].parse::<u64>().ok())
                 .ok_or_else(|| Error::new(3, "candidate cites unknown rejected-hypothesis line"))?;
-            let verdict = rejected
-                .get(&line)
-                .ok_or_else(|| Error::new(3, "candidate cites unknown rejected-hypothesis line"))?;
-            if *verdict == "rejected" {
-                "suppressed_rejected_hypothesis"
-            } else {
-                "held_uncertain_match"
-            }
+            rejected_match(&packet["sections"]["rejected"], line)?
         } else {
             "held_uncertain_match"
         };
@@ -351,4 +420,92 @@ pub(crate) fn normalize(
     }
     let report = json!({"schema": 1, "kind": "work-discovery-candidate-report", "packet_sha256": value::hash(value::canonical(packet)?), "candidates": normalized});
     Ok((eligible, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_sections_keep_a_truthful_prefix_within_budget() {
+        let tasks = (0..67)
+            .map(|i| json!({"id": format!("task-{i:02}"), "state": "done", "title": "x".repeat(60), "depends": [], "claim_expired": null, "reason": null}))
+            .collect::<Vec<_>>();
+        let mut unbounded = json!({"schema": 1, "sections": {}, "bytes": 0});
+        for (name, _) in BUDGETS {
+            unbounded["sections"][name] = section(vec![], json!({}), None);
+        }
+        unbounded["sections"]["tasks"] = section(tasks.clone(), json!({}), None);
+        assert!(
+            validate_packet(&unbounded).is_err(),
+            "every task unbounded overflows the cap"
+        );
+        let cut = fitted("tasks", tasks, json!({"count": 67})).unwrap();
+        let kept = cut["items"].as_array().unwrap();
+        assert!(value::canonical(&cut).unwrap().len() <= 4096, "{cut}");
+        assert!(!kept.is_empty() && kept.len() < 67);
+        assert_eq!(kept[0]["id"], "task-00", "prefix order kept");
+        assert_eq!(cut["coverage"]["selected"], kept.len());
+        assert_eq!(cut["coverage"]["complete"], false);
+        assert_eq!(cut["coverage"]["count"], 67);
+        let small = fitted("tasks", vec![json!({"id": "a"})], json!({})).unwrap();
+        assert_eq!(
+            (
+                small["coverage"]["selected"].as_u64(),
+                small["coverage"]["complete"].as_bool()
+            ),
+            (Some(1), Some(true))
+        );
+        let mut packet = json!({"schema": 1, "sections": {}, "bytes": 0});
+        for (name, _) in BUDGETS {
+            packet["sections"][name] = section(vec![], json!({}), None);
+        }
+        packet["sections"]["tasks"] = cut.clone();
+        validate_packet(&packet).unwrap();
+        let plan = json!({"tasks": {"task-66": {}, "task-00": {}}});
+        let known = known_task_ids(&plan, &packet);
+        assert!(
+            known.contains("task-66"),
+            "omitted plan task still suppresses duplicates"
+        );
+        assert!(known.contains("task-00"));
+        let verdicts = (0..3000)
+            .map(|i| (format!("verdict-{i:04}-{}", "v".repeat(40)), 1))
+            .collect();
+        let verdicts = bounded_counts(verdicts);
+        assert_eq!((verdicts.len(), verdicts["other"]), (17, 2984));
+        let hypotheses = (1..=400)
+            .map(|line| json!({"ref": format!("line-{line}"), "line": line, "text": "hypothesis: x".repeat(10), "verdict": "rejected"}))
+            .collect();
+        let cut = fitted("rejected", hypotheses, json!({"verdict_counts": verdicts})).unwrap();
+        assert_eq!(cut["coverage"]["complete"], false);
+        assert!(value::canonical(&cut).unwrap().len() <= 32768);
+        assert_eq!(
+            rejected_match(&cut, 1).unwrap(),
+            "suppressed_rejected_hypothesis"
+        );
+        assert_eq!(
+            rejected_match(&cut, 400).unwrap(),
+            "held_uncertain_match",
+            "cut line is held, not fatal"
+        );
+        let huge = (1..=5000)
+            .map(|line| json!({"line": line, "text": "x".repeat(1000), "verdict": "rejected"}))
+            .collect::<Vec<_>>();
+        assert!(serde_json::to_vec(&huge).unwrap().len() > 4 << 20);
+        let cut = fitted("rejected", huge, json!({})).unwrap();
+        assert!(value::canonical(&cut).unwrap().len() <= 32768);
+        assert_eq!(cut["items"][0]["line"], 1);
+        let whole = fitted(
+            "rejected",
+            vec![json!({"line": 1, "verdict": "inconclusive"})],
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(rejected_match(&whole, 1).unwrap(), "held_uncertain_match");
+        assert!(
+            rejected_match(&whole, 2).is_err(),
+            "invented line in a complete section"
+        );
+    }
 }

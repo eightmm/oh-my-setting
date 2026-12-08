@@ -48,7 +48,10 @@ This patch alone does not make an installed invocation Python-free.
 8. For existing private select/dispatch entrypoints use
    `ValidatedPayload::private(root, revision, inventory)` once, then retain the
    returned `Discovery` and `ValidatedPayload`. It checks current revision,
-   content and executable identity. Do not call `load` again before dispatch.
+   content and executable identity. The installed front door may assert its verified
+   digest; native dispatch accepts it only when the running executable and staged
+   file have the same inode. Same-user tampering remains out of scope. Do not call
+   `load` again before dispatch.
 9. Only a selected legacy route may call `Prepared::into_legacy`. Its checked
    script, raw local args, `PythonRequirement`, and `replace_process` preserve
    the old dispatcher policy: doctor/uninstall and any `-h`/`--help` do not
@@ -105,7 +108,9 @@ No runtime path writes or repairs an entry.
   duplicate names, nonfinite numbers and malformed required fields fail.
 - Checksum: require exactly 64 lowercase hex bytes plus LF, matching manifest
   `artifacts.oms`; hash the executable once before any exec. Hash each listed
-  companion once too. The native binary never authenticates an unstarted verifier.
+  companion when full payload validation is requested. The front door defers
+  companion byte verification to the native binary, which verifies each helper
+  when it is needed for execution.
 - Source content: the build follows local dependencies from `oms`, bootstrap,
   runtime, graph, peer and landing native roots plus the `oms-command-state` and
   `oms-mcp-server` producers of the state-queue and MCP companions. It embeds their `src` trees,

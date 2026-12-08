@@ -890,7 +890,7 @@ fn listing(repo: &Path, args: &Args) -> Result<Output> {
         });
     } else if args.has("stale") {
         output.push_str(&format!(
-            "{} stale open thread(s), idle over {}. Nothing is closed automatically:\n",
+            "{} stale open thread(s), idle over {}. oms tick closes idle non-room threads after OMS_TICK_THREAD_IDLE_DAYS; rooms stay open:\n",
             entries.len(),
             human(Some(ttl))
         ));
