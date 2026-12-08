@@ -58,11 +58,11 @@ fn io(e: impl std::fmt::Display) -> Error {
 pub fn same(a: &Stat, b: &Stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
+fn same_custody(a: &Stat, b: &Stat) -> bool {
+    same(a, b) && a.st_mode == b.st_mode && a.st_uid == b.st_uid && a.st_nlink == b.st_nlink
+}
 pub fn stable(a: &Stat, b: &Stat) -> bool {
-    same(a, b)
-        && a.st_mode == b.st_mode
-        && a.st_uid == b.st_uid
-        && a.st_nlink == b.st_nlink
+    same_custody(a, b)
         && a.st_size == b.st_size
         && a.st_mtime == b.st_mtime
         && a.st_mtime_nsec == b.st_mtime_nsec
@@ -467,6 +467,43 @@ impl<'a> LogReader<'a> {
         self.verify_stable(expected)?;
         Ok(last)
     }
+    pub(crate) fn prefilter_complete(
+        &mut self,
+        expected: &Stat,
+        pattern: &regex::bytes::Regex,
+        overlap: usize,
+        streamed: &mut usize,
+        limit: usize,
+    ) -> Result<bool> {
+        const CHUNK: usize = 64 * 1024;
+        self.file.seek(SeekFrom::Start(0)).map_err(io)?;
+        let mut remaining = expected.st_size as usize;
+        let mut buffer = vec![0; CHUNK + overlap];
+        let mut carried = 0;
+        let mut last = None;
+        while remaining > 0 {
+            let count = remaining.min(CHUNK);
+            if count > limit.saturating_sub(*streamed) {
+                return Err(Error::new("room discovery byte limit"));
+            }
+            self.file
+                .read_exact(&mut buffer[carried..carried + count])
+                .map_err(io)?;
+            #[cfg(test)]
+            record_test_read_bytes(count);
+            *streamed += count;
+            remaining -= count;
+            let end = carried + count;
+            last = Some(buffer[end - 1]);
+            if pattern.is_match(&buffer[..end]) {
+                return Ok(false);
+            }
+            carried = overlap.min(end);
+            buffer.copy_within(end - carried..end, 0);
+        }
+        self.verify_stable(expected)?;
+        Ok(last == Some(b'\n'))
+    }
     pub(crate) fn read_all(&mut self, expected: &Stat) -> Result<Vec<u8>> {
         self.file.seek(SeekFrom::Start(0)).map_err(io)?;
         let mut bytes = Vec::with_capacity(expected.st_size as usize);
@@ -482,20 +519,13 @@ impl<'a> LogReader<'a> {
         Ok(bytes)
     }
     fn stat(&self) -> Result<Stat> {
-        self.directory.check()?;
-        let opened = fs::fstat(&self.file).map_err(io)?;
-        let named =
-            fs::statat(&self.directory.fd, &self.name, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
-        if !regular(&named) || named.st_size < 0 || named.st_size as u64 > MAX_FILE as u64 {
-            return Err(Error::new("unsafe or oversized room log"));
-        }
-        if !same(&opened, &named) {
-            return Ok(named);
-        }
-        if !regular(&opened) || !stable(&opened, &named) {
-            return Err(Error::new("room input changed during stat"));
-        }
-        Ok(opened)
+        observe_log_stat(|| {
+            self.directory.check()?;
+            let opened = fs::fstat(&self.file).map_err(io)?;
+            let named = fs::statat(&self.directory.fd, &self.name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(io)?;
+            Ok((opened, named))
+        })
     }
     pub(crate) fn poll(&mut self, old: &Snapshot) -> Result<Option<Snapshot>> {
         let stat = self.stat()?;
@@ -568,6 +598,36 @@ impl<'a> LogReader<'a> {
         }
         Ok(snapshot)
     }
+}
+
+fn bounded_log(stat: &Stat) -> bool {
+    regular(stat) && stat.st_size >= 0 && stat.st_size as u64 <= MAX_FILE as u64
+}
+
+fn observe_log_stat(mut observe: impl FnMut() -> Result<(Stat, Stat)>) -> Result<Stat> {
+    let (opened, named) = observe()?;
+    if !bounded_log(&named) {
+        return Err(Error::new("unsafe or oversized room log"));
+    }
+    if !same(&opened, &named) {
+        return Ok(named);
+    }
+    if regular(&opened) && stable(&opened, &named) {
+        return Ok(opened);
+    }
+    // The two metadata reads can straddle growth of the same file. A fresh
+    // pair must settle without changing custody or moving back from that size.
+    if same_custody(&opened, &named) && opened.st_size >= 0 && opened.st_size < named.st_size {
+        let (after, current) = observe()?;
+        if same_custody(&named, &after)
+            && bounded_log(&after)
+            && after.st_size >= named.st_size
+            && stable(&after, &current)
+        {
+            return Ok(after);
+        }
+    }
+    Err(Error::new("room input changed during stat"))
 }
 
 pub struct Store {
@@ -754,6 +814,68 @@ impl Snapshot {
 #[cfg(test)]
 mod optimization_tests {
     use super::*;
+
+    #[test]
+    fn log_stat_reobserves_same_custody_growth_once() {
+        let mut original =
+            fs::statat(fs::CWD, std::env::current_exe().unwrap(), AtFlags::empty()).unwrap();
+        original.st_mode = 0o100600;
+        original.st_uid = rustix::process::geteuid().as_raw();
+        original.st_nlink = 1;
+        original.st_size = 8;
+        let mut grown = original;
+        grown.st_size = 16;
+        grown.st_mtime += 1;
+        let mut further = grown;
+        further.st_size = 24;
+        further.st_ctime += 1;
+        let mut replacement = grown;
+        replacement.st_ino ^= 1;
+        let mut mode_changed = grown;
+        mode_changed.st_mode = 0o100400;
+        let mut rewritten = original;
+        rewritten.st_ctime += 1;
+        let mut settling = [(original, grown), (further, further)].into_iter();
+        let result = observe_log_stat(|| Ok(settling.next().unwrap())).unwrap();
+        assert!(stable(&result, &further));
+        assert!(settling.next().is_none());
+
+        for pair in [
+            (grown, original),
+            (original, rewritten),
+            (original, mode_changed),
+        ] {
+            let mut reads = [pair].into_iter();
+            let error = observe_log_stat(|| Ok(reads.next().unwrap())).unwrap_err();
+            assert_eq!(error.message, "room input changed during stat");
+            assert!(reads.next().is_none());
+        }
+        let mut linked = grown;
+        linked.st_nlink = 2;
+        let mut writable = grown;
+        writable.st_mode = 0o100620;
+        let mut foreign = grown;
+        foreign.st_uid ^= 1;
+        let mut oversized = grown;
+        oversized.st_size = MAX_FILE as i64 + 1;
+        for unsafe_log in [linked, writable, foreign, oversized] {
+            let mut reads = [(original, unsafe_log)].into_iter();
+            let error = observe_log_stat(|| Ok(reads.next().unwrap())).unwrap_err();
+            assert_eq!(error.message, "unsafe or oversized room log");
+            assert!(reads.next().is_none());
+        }
+        for pair in [
+            (grown, further),
+            (replacement, replacement),
+            (original, original),
+            (mode_changed, mode_changed),
+        ] {
+            let mut reads = [(original, grown), pair].into_iter();
+            let error = observe_log_stat(|| Ok(reads.next().unwrap())).unwrap_err();
+            assert_eq!(error.message, "room input changed during stat");
+            assert!(reads.next().is_none());
+        }
+    }
 
     #[test]
     fn unchanged_ticks_read_nothing_and_growth_seeks_to_tail() {

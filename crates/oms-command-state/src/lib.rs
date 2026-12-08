@@ -93,6 +93,9 @@ pub enum GcHookResult {
 pub trait PanelSnapshotScope {}
 
 pub trait HostServices {
+    fn queue_worker(&self) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
     /// Enter a scope for a view's collectors after command validation.
     fn begin_panel_snapshot(&self) -> Option<Box<dyn PanelSnapshotScope + '_>> {
         None
@@ -170,7 +173,7 @@ pub fn run_with_host(
             "gc" => gc::run(args, &context, host),
             "run-capsule" => capsule::run(args, &context, services),
             "run-claims" => claims::run(args, &context),
-            "tsp-queue" => queue::run(args, &context, services),
+            "tsp-queue" => queue::run(args, &context, services, host),
             "recipe" => recipe::run(args, &context, services),
             "run" => match args.first().and_then(|s| s.to_str()) {
                 Some("capsule") => capsule::run(&args[1..], &context, services),

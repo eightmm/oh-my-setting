@@ -16,8 +16,7 @@ borrowed for the duration of a call.
 ## Integration
 
 The parent supplies the absolute packaged `oms-graph-python-helper` path to
-`run_with_helper`. The fallback is the explicitly configured
-`OMS_GRAPH_PYTHON_HELPER` environment value. Both require an absolute regular
+`run_with_helper`. The supplied path must be an absolute regular
 executable owned by the current user or root, with no group/other write bits.
 The session owns and reuses the helper, and receives cancellation while a
 parse is pending. Parser failures propagate rather than becoming empty graphs.

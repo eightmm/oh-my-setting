@@ -242,7 +242,7 @@ fn repair_feedback(
         if show(ctx, id).is_ok_and(|t| {
             t["repair_count"].as_u64() == Some(1) && value::text(&t, "lease_id") == lease
         }) {
-            terminalize_repair(ctx, id, lease)?;
+            terminalize_repair(ctx, id, lease, None)?;
         }
         return Err(error);
     }
@@ -267,7 +267,7 @@ fn repair_feedback(
         }
     };
     if out.code != 0 {
-        let blocked = terminalize_repair(ctx, id, lease)?;
+        let blocked = terminalize_repair(ctx, id, lease, None)?;
         feedback_record(ctx, &claim, if blocked { "failed" } else { "unknown" })?;
         return Ok(Some(out));
     }
@@ -513,6 +513,12 @@ fn delegate(
         ),
     ];
     environment.push(("OMS_OPERATION_ID".into(), operation.clone().into()));
+    if args.has("resume-repair-seed") {
+        environment.push((
+            "OMS_PLAN_SEED_PATCH_SHA256".into(),
+            args.values["resume-repair-seed"].clone(),
+        ));
+    }
     let output = invoke_provider(ctx, "peer-delegate", call, wall, environment)?;
     if !dispatch.is_null() {
         dispatch["phase"] = "returned".into();
@@ -586,7 +592,123 @@ fn land(
     Ok(output)
 }
 pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
+    if args.flag("resume-repair") {
+        return resume_repair(ctx, args);
+    }
     execute_bound(ctx, args, None)
+}
+
+/// Read one retained Plan snapshot through canonical owner storage and prove
+/// it against the digest the task recorded.
+fn retained(ctx: &Context<'_>, reference: &Value, limit: usize) -> Result<Vec<u8>> {
+    let path = value::text(reference, "path");
+    require(
+        path.starts_with(".oms/plan/") && value::digest(value::text(reference, "sha256")),
+        "retained repair evidence is missing",
+    )?;
+    let bytes = ctx.store.read(path, limit)?;
+    require(
+        !bytes.is_empty() && value::hash(&bytes) == value::text(reference, "sha256"),
+        "retained repair evidence changed",
+    )?;
+    Ok(bytes)
+}
+
+/// Argument contract of `--resume-repair`, enforced before any dispatch.
+pub(crate) fn validate_resume_repair(args: &Args) -> Result<()> {
+    for flag in [
+        "land",
+        "auto-repair",
+        "next",
+        "parallel",
+        "verify-combined",
+        "dry-run",
+        "retry-known",
+        "allow-verifier-change",
+    ] {
+        require(
+            !args.flag(flag),
+            format!("--{flag} cannot be combined with --resume-repair"),
+        )?;
+    }
+    for name in [
+        "repair",
+        "model",
+        "fallback-model",
+        "reasoning-effort",
+        "context-pack",
+        "expected-context-pack-sha256",
+        "allow-floor-change",
+        "max-writers",
+        "max-review-backlog",
+        "base-ref",
+        "base-sha",
+        "candidates",
+        "verify-cmd",
+    ] {
+        require(
+            !args.has(name),
+            format!("--{name} cannot be combined with --resume-repair"),
+        )?;
+    }
+    require(
+        args.has("id") && args.has("to") && args.has("expected-task-sha256"),
+        "--resume-repair requires --id, --to and --expected-task-sha256",
+    )
+}
+
+/// Serial, parent-only continuation of a marker-approved repair. The exact
+/// prior candidate seeds the new checkout; the result returns to Review under
+/// the same lease and never reaches landing.
+fn resume_repair(ctx: &Context<'_>, args: &Args) -> Result<Output> {
+    ctx.parent()?;
+    validate_resume_repair(args)?;
+    let wall = preflight(ctx, args)?;
+    let task = show(ctx, args.required("id")?)?;
+    let lease = value::text(&task, "lease_id");
+    require(
+        value::text(&task, "task_sha256") == args.required("expected-task-sha256")?
+            && value::text(&task, "state") == "claimed"
+            && task["repair_count"].as_u64() == Some(1)
+            && !lease.is_empty()
+            && value::text(&task, "review_lease_id") == lease
+            && value::text(&task, "provider")
+                == ctx.services.normalize_provider(args.required("to")?)?
+            && task["contract_stale"] == false
+            && task["claim_expired"] == false
+            && value::digest(value::text(&task, "repair_feedback_sha256")),
+        "no exact marker-approved claimed repair matches this task; legacy or stale consent is refused",
+    )?;
+    let feedback_path = value::text(&task, "repair_artifact");
+    require(
+        feedback_path.starts_with(".oms/plan/decision-artifacts-v1/")
+            && value::hash(ctx.store.read(feedback_path, 64 * 1024)?)
+                == value::text(&task, "repair_feedback_sha256"),
+        "sealed repair feedback changed after approval",
+    )?;
+    let result = &task["delegate_result"];
+    let patch = retained(ctx, &result["patch"], oms_command_plan::storage::MAX_PATCH)?;
+    let index = value::parse(&retained(ctx, &result["index"], 64 * 1024)?)?;
+    let base = ctx.git(&["rev-parse", "HEAD"])?;
+    let binding = &index["plan_binding"];
+    require(
+        value::text(&index, "kind") == "delegate"
+            && value::text(&index, "task_id") == value::text(&task, "id")
+            && value::text(&index, "provider") == value::text(&task, "provider")
+            && value::text(&index, "base_sha") == base
+            && value::text(&index, "patch_sha256") == value::hash(&patch)
+            && value::text(&index, "state") == "review"
+            && value::text(&index, "verification") == "passed"
+            && index["exit"] == 0
+            && index["no_change"] == false
+            && value::text(binding, "plan_id") == value::text(&task, "plan_id")
+            && value::text(binding, "lease_id") == lease
+            && binding["lease_epoch"] == task["lease_epoch"],
+        "retained prior candidate does not match this task's provider, base, lease and epoch",
+    )?;
+    let mut seeded = args.clone();
+    seeded.set("resume-repair-seed", value::hash(&patch));
+    run_task(ctx, &seeded, None, task, false, &base, wall)
 }
 fn context_pack(
     ctx: &Context<'_>,
@@ -735,6 +857,15 @@ pub(crate) fn run_task(
             ctx.git(&["rev-parse", "HEAD"])? == base,
             "Plan selection base moved before preflight",
         )?;
+        require(
+            value::text(&task, "repair_feedback_sha256").is_empty() || !args.flag("auto-repair"),
+            "parent-approved repair feedback cannot use --land --auto-repair",
+        )?;
+        // The seed marker exists only after resume_repair proved the candidate.
+        require(
+            args.flag("resume-repair") == args.has("resume-repair-seed"),
+            "--resume-repair is serial plan-run only",
+        )?;
         let review = value::text(&task, "state") == "review" && args.flag("land");
         // A legacy review task without a brief may still land, but never reach a provider repair.
         require(
@@ -790,9 +921,16 @@ pub(crate) fn run_task(
             format!("task {id} is {state}, not ready; release it or continue review with --land"),
         )?;
         if resume {
+            let sealed = args.has("resume-repair-seed");
             require(
-                args.flag("land") && args.flag("auto-repair"),
+                sealed && !value::text(&task, "repair_feedback_sha256").is_empty()
+                    || !sealed && args.flag("land") && args.flag("auto-repair"),
                 "interrupted bounded repair requires --land --auto-repair",
+            )?;
+        } else {
+            require(
+                !args.has("resume-repair-seed"),
+                "--resume-repair requires its exact claimed repair",
             )?;
         }
         if review || resume {
@@ -893,6 +1031,8 @@ pub(crate) fn run_task(
             };
             let late_before = ctx.rows(LATE_RESULTS).map(|rows| rows.len()).unwrap_or(0);
             let operation = value::random("op_")?;
+            // Only a seeded repair can prove its own concluded failure.
+            let proof = (resume && args.has("resume-repair-seed")).then_some(operation.as_str());
             let (delegated, reviewed) = match delegate(
                 ctx,
                 args,
@@ -942,12 +1082,12 @@ pub(crate) fn run_task(
                             .as_bytes(),
                     );
                     if resume {
-                        terminalize_repair(ctx, &id, &lease)?;
+                        terminalize_repair(ctx, &id, &lease, proof)?;
                     }
                     return Ok(output);
                 }
                 if resume {
-                    terminalize_repair(ctx, &id, &lease)?;
+                    terminalize_repair(ctx, &id, &lease, proof)?;
                 } else if claimed {
                     recover_running_lease(ctx, &id, &lease, Some(&operation));
                 }
@@ -1054,7 +1194,7 @@ pub(crate) fn run_task(
                     let expected = review_fence(ctx, &task, &land_base)?;
                     landed = land(ctx, args, &task, &expected, wall)?;
                 } else {
-                    terminalize_repair(ctx, &id, &lease)?;
+                    terminalize_repair(ctx, &id, &lease, None)?;
                     output.code = repair_code;
                     return Ok(output);
                 }
@@ -1388,7 +1528,67 @@ pub(crate) fn recover_orphaned_running_leases(ctx: &Context<'_>, include_expired
     }
     let _ = ctx.action(&reclaim);
 }
-fn terminalize_repair(ctx: &Context<'_>, id: &str, lease: &str) -> Result<bool> {
+/// Exact proof that a seeded repair's provider leg ended: the delegate's own
+/// failed row for this lease, epoch and operation carrying its typed terminal
+/// disposition (native peer result complete with supervision cleanup, for the
+/// recorded outcome round) and a `verifier_custody` of not-started or terminal,
+/// no live marker or pending landing intent, and the
+/// exact physical+usage join closed with confirmed cleanup. Accounting cleanup
+/// alone, a missing, partial or unknown join, an exit code or silence never
+/// qualifies; the failed checkout stays with the owner then.
+fn concluded_seed_failure(ctx: &Context<'_>, current: &Value, lease: &str, op: &str) -> bool {
+    let id = value::text(current, "id");
+    let Ok(Some(raw)) = ctx
+        .source
+        .optional(".oms/artifacts/index.jsonl", MAX_LEDGER)
+    else {
+        return false;
+    };
+    if op.is_empty() || !raw.ends_with(b"\n") {
+        return false;
+    }
+    let mut matched = 0;
+    for line in raw.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let Ok(row) = value::parse(line) else {
+            return false;
+        };
+        if value::text(&row, "kind") == "delegate" && value::text(&row, "operation_id") == op {
+            let binding = &row["plan_binding"];
+            if value::text(&row, "task_id") != id
+                || value::text(binding, "lease_id") != lease
+                || binding["lease_epoch"] != current["lease_epoch"]
+                || !value::digest(value::text(&row, "seed_patch_sha256"))
+                || row["exit"].as_i64().is_none_or(|exit| exit == 0)
+                || row["provider_terminal"] != true
+                // The separate verifier is its own prerequisite: never started
+                // or terminal; unknown, missing or malformed keeps custody.
+                || !matches!(
+                    row["verifier_custody"].as_str(),
+                    Some("not-started" | "terminal")
+                )
+                || row["outcome_round"].as_u64().is_none()
+            {
+                return false;
+            }
+            matched += 1;
+        }
+    }
+    matched == 1
+        && !has_open_commit_intent(ctx, id, lease).unwrap_or(true)
+        && inspect_delegation_markers(ctx, id, lease).unwrap_or(MarkerCustody::Blocked)
+            != MarkerCustody::Blocked
+        && operation_cleanup_complete(ctx, id, op).unwrap_or(false)
+}
+
+/// Block a failed one-shot repair. With `proof` (the seeded operation id) a
+/// still-running lease is blocked only when its failure is provably concluded;
+/// otherwise running custody and the checkout stay with the owner.
+fn terminalize_repair(
+    ctx: &Context<'_>,
+    id: &str,
+    lease: &str,
+    proof: Option<&str>,
+) -> Result<bool> {
     let current = show(ctx, id)?;
     require(
         current["repair_count"].as_u64() == Some(1)
@@ -1400,7 +1600,10 @@ fn terminalize_repair(ctx: &Context<'_>, id: &str, lease: &str) -> Result<bool> 
             value::text(&current, "lease_id") == lease,
             "failed repair cannot be blocked without its current lease",
         )?;
-        if value::text(&current, "state") != "claimed" {
+        let state = value::text(&current, "state");
+        let concluded = state == "running"
+            && proof.is_some_and(|op| concluded_seed_failure(ctx, &current, lease, op));
+        if state != "claimed" && !concluded {
             return Ok(false);
         }
         ctx.action(
@@ -1408,7 +1611,14 @@ fn terminalize_repair(ctx: &Context<'_>, id: &str, lease: &str) -> Result<bool> 
                 .with("id", id)
                 .with("lease-id", lease)
                 .with("expected-task-sha256", value::text(&current, "task_sha256"))
-                .with("reason", "bounded landing repair failed before Start"),
+                .with(
+                    "reason",
+                    if concluded {
+                        "bounded landing repair failed after a recorded concluded attempt"
+                    } else {
+                        "bounded landing repair failed before Start"
+                    },
+                ),
         )?;
     }
     let current = show(ctx, id)?;

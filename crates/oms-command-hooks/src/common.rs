@@ -492,6 +492,48 @@ pub fn read(path: &Path, max: usize) -> Result<Vec<u8>, String> {
     }
     Ok(raw)
 }
+pub fn first_line(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| "cannot open regular file")?;
+    let info = rustix::fs::fstat(&fd).map_err(|_| "cannot inspect regular file")?;
+    if rustix::fs::FileType::from_raw_mode(info.st_mode) != rustix::fs::FileType::RegularFile
+        || info.st_size < 0
+    {
+        return Err("file is unsafe".into());
+    }
+    let mut file = fs::File::from(fd);
+    let mut raw = Vec::new();
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        let limit = chunk
+            .len()
+            .min(max.saturating_sub(raw.len()).saturating_add(1));
+        let n = file
+            .read(&mut chunk[..limit])
+            .map_err(|_| "cannot read file")?;
+        if n == 0 {
+            return Ok(raw);
+        }
+        if let Some(end) = chunk[..n].iter().position(|b| *b == b'\n') {
+            if end > max - raw.len() {
+                return Err("file is oversized".into());
+            }
+            raw.extend_from_slice(&chunk[..end]);
+            return Ok(raw);
+        }
+        if n > max - raw.len() {
+            return Err("file is oversized".into());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+}
 /// The last `max` bytes of an append-only log, starting at a line boundary,
 /// with the number of bytes read: a log that outgrew the bound still shows
 /// its newest rows.
@@ -591,6 +633,32 @@ pub fn write(path: &Path, value: &Value) -> Result<(), String> {
     let raw = json_line(value);
     mutate(path, INPUT_MAX, false, |_| Ok((raw, ())))
 }
+pub(crate) fn write_volatile(path: &Path, value: &Value) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("state path must be absolute".into());
+    }
+    let anchor = Path::new("/");
+    let base = Root::open(anchor).map_err(|_| "unsafe file root")?;
+    let relative = path.strip_prefix(anchor).map_err(|_| "external file")?;
+    let _guard = lock(path, base.physical_root())?;
+    let raw = json_line(value);
+    base.atomic_mutate_volatile(
+        relative,
+        MutationOptions {
+            read: ByteReadOptions {
+                missing_ok: true,
+                max_bytes: INPUT_MAX,
+            },
+            create_parent: true,
+            max_output: INPUT_MAX,
+            preserve_existing: false,
+            expected_exists: None,
+        },
+        |_| Ok::<_, String>(raw),
+    )
+    .map_err(|_| "atomic state publication failed; reconcile before retrying")?;
+    Ok(())
+}
 pub fn backup(path: &Path, original: &[u8], max: usize, exact: bool) -> Result<(), String> {
     let base = Root::open("/").map_err(|_| "unsafe backup root")?;
     let relative = path
@@ -665,14 +733,24 @@ fn open_parent(path: &Path) -> Result<std::os::fd::OwnedFd, String> {
     Ok(parent)
 }
 pub fn append(path: &Path, row: &Value, max: usize) -> Result<(), String> {
-    append_record(path, row, max, false)
+    append_record(path, row, max, false, true)
+}
+
+fn append_event(path: &Path, row: &Value, max: usize) -> Result<(), String> {
+    append_record(path, row, max, false, false)
 }
 
 pub(crate) fn append_private_diagnostic(path: &Path, row: &Value) -> Result<(), String> {
-    append_record(path, row, STATE_MAX, true)
+    append_record(path, row, STATE_MAX, true, false)
 }
 
-fn append_record(path: &Path, row: &Value, max: usize, diagnostic: bool) -> Result<(), String> {
+fn append_record(
+    path: &Path,
+    row: &Value,
+    max: usize,
+    diagnostic: bool,
+    durable: bool,
+) -> Result<(), String> {
     use rustix::fs::{self as rfs, AtFlags, Mode, OFlags};
     if !path.is_absolute() {
         return Err("append path must be absolute".into());
@@ -772,12 +850,12 @@ fn append_record(path: &Path, row: &Value, max: usize, diagnostic: bool) -> Resu
     check()?;
     file.write_all(&encoded)
         .map_err(|_| "append incomplete; reconcile before retrying")?;
-    if !diagnostic {
+    if durable {
         file.sync_all()
             .map_err(|_| "append incomplete; reconcile before retrying")?;
     }
     check()?;
-    if !diagnostic {
+    if durable {
         rfs::fsync(&parent).map_err(|_| "append published; directory sync failed")?;
     }
     Ok(())
@@ -1009,7 +1087,7 @@ pub fn event_row(ctx: &Context<'_>, repo: &Path, v: &Value, fields: Value) {
         row.as_object_mut().unwrap().extend(fields.clone());
     }
     if let Ok(_held) = EventLock::acquire(&path) {
-        let _ = append(&path, &row, 64 * INPUT_MAX);
+        let _ = append_event(&path, &row, 64 * INPUT_MAX);
     }
 }
 pub fn injection(ctx: &Context<'_>, repo: &Path, v: &Value, kind: &str, raw: &[u8]) {

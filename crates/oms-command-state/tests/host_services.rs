@@ -112,6 +112,30 @@ struct Dummy;
 impl oms_command_runs::Services for Dummy {}
 
 #[test]
+fn unbounded_execution_does_not_resolve_rlimit_helper() {
+    struct UnexpectedHelper;
+    impl oms_command_runs::Services for UnexpectedHelper {
+        fn rlimit_helper(&self) -> oms_command_runs::Result<Option<PathBuf>> {
+            panic!("unbounded execution must not resolve the helper")
+        }
+    }
+    let repo = TempRepo::new();
+    let interrupted = AtomicBool::new(false);
+    let result = oms_command_state::helpers::bounded(
+        &["/bin/true".into()],
+        repo.path(),
+        &interrupted,
+        std::time::Duration::from_secs(5),
+        &oms_command_runs::process::ProcessPolicy::default(),
+        &UnexpectedHelper,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(result.code, 0);
+}
+
+#[test]
 fn view_collections_enter_and_release_host_scope() {
     struct CountingHost(AtomicU64, AtomicU64);
     struct Scope<'a>(&'a AtomicU64);
@@ -1633,6 +1657,46 @@ fn state_verify_survives_more_than_fifty_thousand_nonjsonl_artifacts() {
 }
 
 #[test]
+fn failure_ledger_list_warns_when_invalid_rows_are_skipped() {
+    let repo = TempRepo::new();
+    seed(repo.path());
+    let valid = "{\"schema\":2,\"event\":\"fail\",\"ts\":\"2026-01-01T00:00:00Z\",\"agent\":\"a\",\"fingerprint\":\"okfp\",\"kind\":\"cmd\",\"cmd\":\"run-it\",\"exit\":1}\n";
+    let bad = "not json\n";
+    let warning = "fail-ledger: skipped 1 invalid ledger row(s)\n";
+    let list = |json: bool| {
+        let extra: &[&str] = if json { &["list", "--json"] } else { &["list"] };
+        view("fail-ledger", repo.path(), extra)
+    };
+    let seed_rows = |rows: &str| put(repo.path(), ".oms/failures.jsonl", rows, 0o600);
+
+    seed_rows(valid);
+    let (code, out, err) = list(false);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert!(out.contains("okfp"), "{out}");
+
+    seed_rows(bad);
+    let (code, out, err) = list(false);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "no failures\n", warning)
+    );
+    let (code, out, err) = list(true);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let report = json::parse(out.as_bytes()).unwrap();
+    assert_eq!(report.get("invalid_rows").int().unwrap(), 1);
+
+    seed_rows(&format!("{bad}{valid}"));
+    let (code, out, err) = list(false);
+    assert_eq!((code, err.as_str()), (0, warning));
+    assert!(out.contains("okfp") && !out.contains("not json"), "{out}");
+    let (_, out, err) = list(true);
+    assert_eq!(err, "");
+    let report = json::parse(out.as_bytes()).unwrap();
+    assert_eq!(report.get("invalid_rows").int().unwrap(), 1);
+    assert_eq!(report.get("failures").array().unwrap().len(), 1);
+}
+
+#[test]
 fn inbox_warns_on_recent_failure_repeat_without_command_text() {
     let repo = TempRepo::new();
     seed(repo.path());
@@ -2955,4 +3019,33 @@ fn partial_receipts_survive_compaction_until_the_fingerprint_retires() {
     put(repo.path(), ".oms/failures.jsonl", &closed, 0o600);
     assert_eq!(open(repo.path()), 0);
     assert!(apply().is_empty());
+}
+
+#[test]
+fn bounded_execution_propagates_helper_verification_error() {
+    struct Rejected;
+    impl oms_command_runs::Services for Rejected {
+        fn rlimit_helper(&self) -> oms_command_runs::Result<Option<PathBuf>> {
+            Err(oms_command_runs::Error::usage("helper verification failed"))
+        }
+    }
+    let repo = TempRepo::new();
+    let stop = AtomicBool::new(false);
+    let policy = oms_command_runs::process::ProcessPolicy {
+        rlimit_as: Some(1024),
+        ..Default::default()
+    };
+    let err = oms_command_state::helpers::bounded(
+        &["/bin/true".into()],
+        repo.path(),
+        &stop,
+        std::time::Duration::from_secs(5),
+        &policy,
+        &Rejected,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .err()
+    .expect("verification must fail");
+    assert!(err.message.contains("helper verification failed"));
 }
