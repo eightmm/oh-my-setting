@@ -12,6 +12,157 @@ pub enum V {
     Obj(BTreeMap<Vec<u8>, V>),
 }
 pub static NULL: V = V::Null;
+
+// Recognize the ASCII JSON subset directly; all other inputs use the shared parser.
+struct Fast<'a> {
+    input: &'a [u8],
+    pos: usize,
+    depth_limit: usize,
+}
+impl Fast<'_> {
+    fn whitespace(&mut self) {
+        while matches!(self.input.get(self.pos), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+    fn string(&mut self) -> Option<Vec<u8>> {
+        if self.input.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let start = self.pos;
+        loop {
+            match *self.input.get(self.pos)? {
+                b'"' => {
+                    let value = self.input[start..self.pos].to_vec();
+                    self.pos += 1;
+                    return Some(value);
+                }
+                b'\\' | 0..=31 | 128..=255 => return None,
+                _ => self.pos += 1,
+            }
+        }
+    }
+    fn value(&mut self, depth: usize) -> Option<V> {
+        self.whitespace();
+        match *self.input.get(self.pos)? {
+            b'"' => Some(V::Str(self.string()?)),
+            b'[' | b'{' if depth < self.depth_limit && depth < 128 => {
+                let object = self.input[self.pos] == b'{';
+                self.pos += 1;
+                self.whitespace();
+                let close = if object { b'}' } else { b']' };
+                let mut values = Vec::new();
+                let mut fields = BTreeMap::new();
+                if self.input.get(self.pos) != Some(&close) {
+                    loop {
+                        if object {
+                            if fields.len() >= 32 {
+                                return None;
+                            }
+                            self.whitespace();
+                            let key = self.string()?;
+                            self.whitespace();
+                            if self.input.get(self.pos) != Some(&b':') {
+                                return None;
+                            }
+                            self.pos += 1;
+                            let value = self.value(depth + 1)?;
+                            fields.insert(key, value);
+                        } else {
+                            values.push(self.value(depth + 1)?);
+                        }
+                        self.whitespace();
+                        if self.input.get(self.pos) == Some(&close) {
+                            break;
+                        }
+                        if self.input.get(self.pos) != Some(&b',') {
+                            return None;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                self.pos += 1;
+                Some(if object {
+                    V::Obj(fields)
+                } else {
+                    V::Arr(values)
+                })
+            }
+            b't' if self.input[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Some(V::Bool(true))
+            }
+            b'f' if self.input[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Some(V::Bool(false))
+            }
+            b'n' if self.input[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Some(V::Null)
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = self.pos;
+                if self.input[self.pos] == b'-' {
+                    self.pos += 1;
+                }
+                match *self.input.get(self.pos)? {
+                    b'0' => self.pos += 1,
+                    b'1'..=b'9' => {
+                        self.pos += 1;
+                        while matches!(self.input.get(self.pos), Some(b'0'..=b'9')) {
+                            self.pos += 1;
+                        }
+                    }
+                    _ => return None,
+                }
+                let integer_end = self.pos;
+                if self.input.get(self.pos) == Some(&b'.') {
+                    self.pos += 1;
+                    let before = self.pos;
+                    while matches!(self.input.get(self.pos), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                    if self.pos == before {
+                        return None;
+                    }
+                }
+                if matches!(self.input.get(self.pos), Some(b'e' | b'E')) {
+                    self.pos += 1;
+                    if matches!(self.input.get(self.pos), Some(b'+' | b'-')) {
+                        self.pos += 1;
+                    }
+                    let before = self.pos;
+                    while matches!(self.input.get(self.pos), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                    if self.pos == before {
+                        return None;
+                    }
+                }
+                if integer_end == self.pos
+                    && integer_end - start - usize::from(self.input[start] == b'-') > 4300
+                {
+                    return None;
+                }
+                let number = std::str::from_utf8(&self.input[start..self.pos]).ok()?;
+                Some(V::Num(if number == "-0" { "0" } else { number }.to_owned()))
+            }
+            _ => None,
+        }
+    }
+}
+fn fast_parse(input: &[u8], depth_limit: usize) -> Option<V> {
+    let mut parser = Fast {
+        input,
+        pos: 0,
+        depth_limit,
+    };
+    let value = parser.value(0)?;
+    parser.whitespace();
+    (parser.pos == input.len()).then_some(value)
+}
+
 impl V {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         Self::parse_with_depth(bytes, 1024)
@@ -35,6 +186,11 @@ impl V {
         }
         if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
             return Err("invalid JSON".into());
+        }
+        if depth <= 16384
+            && let Some(value) = fast_parse(bytes, depth)
+        {
+            return Ok(value);
         }
         oms_context::parse_experiment_json_with_depth(bytes, usize::MAX, depth)
             .map(convert)

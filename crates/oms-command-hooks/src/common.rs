@@ -633,6 +633,32 @@ pub fn write(path: &Path, value: &Value) -> Result<(), String> {
     let raw = json_line(value);
     mutate(path, INPUT_MAX, false, |_| Ok((raw, ())))
 }
+pub(crate) fn write_volatile(path: &Path, value: &Value) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("state path must be absolute".into());
+    }
+    let anchor = Path::new("/");
+    let base = Root::open(anchor).map_err(|_| "unsafe file root")?;
+    let relative = path.strip_prefix(anchor).map_err(|_| "external file")?;
+    let _guard = lock(path, base.physical_root())?;
+    let raw = json_line(value);
+    base.atomic_mutate_volatile(
+        relative,
+        MutationOptions {
+            read: ByteReadOptions {
+                missing_ok: true,
+                max_bytes: INPUT_MAX,
+            },
+            create_parent: true,
+            max_output: INPUT_MAX,
+            preserve_existing: false,
+            expected_exists: None,
+        },
+        |_| Ok::<_, String>(raw),
+    )
+    .map_err(|_| "atomic state publication failed; reconcile before retrying")?;
+    Ok(())
+}
 pub fn backup(path: &Path, original: &[u8], max: usize, exact: bool) -> Result<(), String> {
     let base = Root::open("/").map_err(|_| "unsafe backup root")?;
     let relative = path

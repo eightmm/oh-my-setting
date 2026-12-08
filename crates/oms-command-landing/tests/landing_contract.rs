@@ -1344,6 +1344,63 @@ fn checkpoint_and_scratch_worktree_are_local() {
 }
 
 #[test]
+fn scratch_worktree_list_resolves_each_repository_once() {
+    let iso = Isolated::new();
+    let (good, gone, invalid) = (iso.repo("good"), iso.repo("gone"), iso.repo("invalid"));
+    let pid = std::process::id().to_string();
+    let add = |repo: &Path| {
+        let (code, out, err) = iso.run("scratch-worktree", repo, &["add", "--owner-pid", &pid]);
+        assert_eq!(code, 0, "{err}");
+        out.trim().to_owned()
+    };
+    let listed: Vec<_> = (0..3).map(|_| add(&good)).collect();
+    let skipped: Vec<_> = (0..2).map(|_| add(&gone)).collect();
+    let invalid_worktree = add(&invalid);
+    let marker = Path::new(&invalid_worktree)
+        .parent()
+        .unwrap()
+        .join(".oh-my-setting-tmp");
+    let contents = fs::read_to_string(&marker).unwrap();
+    fs::write(
+        &marker,
+        contents.replace(&format!("worktree={invalid_worktree}"), "worktree=/invalid"),
+    )
+    .unwrap();
+    fs::remove_dir_all(gone.join(".git")).unwrap();
+    let shim = iso.home.path().join("shim");
+    fs::create_dir_all(&shim).unwrap();
+    let log = iso.home.path().join("git.log");
+    fs::write(
+        shim.join("git"),
+        format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"$PWD\" \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            which("git").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(shim.join("git"), fs::Permissions::from_mode(0o700)).unwrap();
+    strip_group_world_write(&shim);
+    let path = format!("{}:{}", shim.display(), iso.bin.display());
+    let (code, out, err) = iso.run_env("scratch-worktree", &good, &["list"], &[("PATH", &path)]);
+    assert_eq!(code, 0, "{err}");
+    assert!(listed.iter().all(|w| out.contains(w.as_str())), "{out}");
+    assert!(!skipped.iter().any(|w| out.contains(w.as_str())), "{out}");
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(
+        !calls
+            .lines()
+            .any(|line| line.contains(&invalid.display().to_string())
+                && line.contains("--show-toplevel")),
+        "{calls}"
+    );
+    let count = |needle: &str| calls.lines().filter(|l| l.contains(needle)).count();
+    // one resolution per repository, including the one that fails
+    assert_eq!(count("worktree list --porcelain"), 1, "{calls}");
+    assert_eq!(count("--show-toplevel"), 2, "{calls}");
+}
+
+#[test]
 fn group_writable_git_dir_requires_account_proof() {
     let iso = Isolated::new();
     let repo = iso.repo("proof");

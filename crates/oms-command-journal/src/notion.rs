@@ -97,6 +97,11 @@ static REQUEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
 pub enum LiveTransport {
+    #[cfg(test)]
+    Test {
+        api_version: String,
+        state: TestTransport,
+    },
     Curl {
         bearer_cred: String,
         api_version: String,
@@ -106,6 +111,22 @@ pub enum LiveTransport {
         keyring: String,
         api_version: String,
     },
+}
+
+#[cfg(test)]
+type TestCalls = std::rc::Rc<std::cell::RefCell<Vec<(String, String, Option<Value>)>>>;
+#[cfg(test)]
+#[derive(Clone)]
+pub struct TestTransport {
+    calls: TestCalls,
+    listed: std::rc::Rc<Value>,
+    interrupt_after_create: bool,
+}
+#[cfg(test)]
+impl std::fmt::Debug for TestTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestTransport")
+    }
 }
 
 struct RequestTempDir {
@@ -837,7 +858,166 @@ fn sleep_interruptible(duration: StdDuration, interrupted: &AtomicBool) -> bool 
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedBlock {
+    id: String,
+    hash: String,
+    edited: String,
+}
+#[derive(Clone, Debug)]
+struct ListedChild {
+    id: String,
+    edited: String,
+}
+#[derive(Debug, PartialEq, Eq)]
+struct InsertionRun {
+    range: std::ops::Range<usize>,
+    anchor: Option<String>,
+}
+#[derive(Debug, PartialEq, Eq)]
+struct BlockPlan {
+    deletes: Vec<String>,
+    inserts: Vec<InsertionRun>,
+    kept: Vec<(usize, usize)>,
+}
+
+fn plan_block_sync(
+    recorded: &[RecordedBlock],
+    listed: &[ListedChild],
+    hashes: &[String],
+) -> Option<BlockPlan> {
+    if recorded.len() != listed.len()
+        || recorded
+            .iter()
+            .zip(listed)
+            .any(|(a, b)| a.id != b.id || a.edited != b.edited)
+    {
+        return None;
+    }
+    let (n, m) = (recorded.len(), hashes.len());
+    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if recorded[i].hash == hashes[j] {
+                1 + lcs[i + 1][j + 1]
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut kept = Vec::new();
+    while i < n && j < m {
+        if recorded[i].hash == hashes[j] {
+            kept.push((i, j));
+            i += 1;
+            j += 1;
+        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let mut deletes = Vec::new();
+    for (i, block) in recorded.iter().enumerate() {
+        if !kept.iter().any(|&(old, _)| old == i) {
+            deletes.push(block.id.clone());
+        }
+    }
+    let mut inserts = Vec::new();
+    let mut start = 0;
+    let mut anchor = None;
+    for &(old, new) in &kept {
+        if start < new {
+            inserts.push(InsertionRun {
+                range: start..new,
+                anchor: anchor.clone(),
+            });
+        }
+        start = new + 1;
+        anchor = Some(recorded[old].id.clone());
+    }
+    if start < m {
+        inserts.push(InsertionRun {
+            range: start..m,
+            anchor,
+        });
+    }
+    Some(BlockPlan {
+        deletes,
+        inserts,
+        kept,
+    })
+}
+
+/// A positioned append answers with the inserted blocks followed by the
+/// existing siblings after them, so only its leading `children.len()` rows
+/// are the new blocks; an append at the end must answer exactly. Row types
+/// must match what was sent.
+fn recorded_from_results(
+    response: &Value,
+    children: &[Value],
+    hashes: &[String],
+    positioned: bool,
+) -> Option<Vec<RecordedBlock>> {
+    let results = response.get("results")?.as_array()?;
+    if results.len() < hashes.len() || (!positioned && results.len() != hashes.len()) {
+        return None;
+    }
+    results
+        .iter()
+        .zip(children.iter().zip(hashes))
+        .map(|(v, (child, hash))| {
+            if v.get("type")?.as_str()? != child.get("type")?.as_str()? {
+                return None;
+            }
+            Some(RecordedBlock {
+                id: v.get("id")?.as_str()?.to_string(),
+                hash: hash.clone(),
+                edited: v.get("last_edited_time")?.as_str()?.to_string(),
+            })
+            .filter(|b| !b.id.is_empty() && !b.edited.is_empty())
+        })
+        .collect()
+}
+fn parse_recorded(value: &Value) -> Option<Vec<RecordedBlock>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|v| {
+            let id = v.get("id")?.as_str()?.to_string();
+            let hash = v.get("hash")?.as_str()?.to_string();
+            let edited = v.get("edited")?.as_str()?.to_string();
+            if id.is_empty()
+                || edited.is_empty()
+                || hash.len() != 16
+                || !hash
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return None;
+            }
+            Some(RecordedBlock { id, hash, edited })
+        })
+        .collect()
+}
+fn recorded_json(blocks: &[RecordedBlock]) -> Value {
+    crate::json::json!(
+        blocks
+            .iter()
+            .map(|b| crate::json::json!({"id":b.id,"hash":b.hash,"edited":b.edited}))
+            .collect::<Vec<_>>()
+    )
+}
+
 impl LiveTransport {
+    fn api_version(&self) -> &str {
+        match self {
+            Self::Curl { api_version, .. } | Self::NtnCli { api_version, .. } => api_version,
+            #[cfg(test)]
+            Self::Test { api_version, .. } => api_version,
+        }
+    }
     pub fn from_settings(settings: &NotionSettings) -> Result<Self, String> {
         validate_target_id(&settings.data_source_id)?;
         validate_target_id(&settings.database_id)?;
@@ -888,6 +1068,39 @@ impl LiveTransport {
         validate_method(method)?;
         validate_api_path(path)?;
         match self {
+            #[cfg(test)]
+            LiveTransport::Test { state, .. } => {
+                let mut calls = state.calls.borrow_mut();
+                calls.push((method.into(), path.into(), payload.map(Value::copy)));
+                if method == "POST" && path == "/v1/pages" {
+                    if state.interrupt_after_create {
+                        interrupted.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(crate::json::json!({"id":"created"}));
+                }
+                if method == "POST" && path.ends_with("/query") {
+                    return Ok(crate::json::json!({"results":[]}));
+                }
+                if method == "GET" {
+                    return Ok(state.listed.copy());
+                }
+                if method == "PATCH" && path.ends_with("/children") {
+                    let sent = payload
+                        .and_then(|p| p.get("children"))
+                        .and_then(Value::as_array)
+                        .unwrap_or_default();
+                    let batch = calls.len();
+                    let mut results: Vec<Value> = sent.iter().enumerate().map(|(i, child)| crate::json::json!({"id":format!("new{batch}_{i}"),"type":child.at("type").copy(),"last_edited_time":"new-edit"})).collect();
+                    // Like Notion, a positioned append also returns the siblings after it.
+                    if payload
+                        .is_some_and(|p| p.get("position").is_some() || p.get("after").is_some())
+                    {
+                        results.push(crate::json::json!({"id":"sibling","type":"paragraph","last_edited_time":"old"}));
+                    }
+                    return Ok(crate::json::json!({"results":results}));
+                }
+                Ok(crate::json::json!({}))
+            }
             LiveTransport::Curl {
                 bearer_cred,
                 api_version,
@@ -1572,8 +1785,10 @@ impl NotionExporter {
         has_blocker: bool,
         aggregates: &Value,
         known_page_id: Option<&str>,
+        recorded: Option<&[RecordedBlock]>,
+        record_blocks: bool,
         interrupted: &AtomicBool,
-    ) -> Result<String, TransportError> {
+    ) -> Result<(String, Vec<RecordedBlock>), TransportError> {
         let redact = |value: &str| {
             if self.settings.auth_value.is_empty() {
                 value.to_owned()
@@ -1648,17 +1863,25 @@ impl NotionExporter {
         }
 
         if existing_page_id.is_some() && !remote_hash.is_empty() && remote_hash == content_hash {
-            return Ok(existing_page_id.unwrap_or_default());
+            return Ok((existing_page_id.unwrap_or_default(), Vec::new()));
         }
 
         let children = markdown_to_notion_blocks(markdown);
+        let hashes: Vec<String> = children
+            .iter()
+            .map(|block| {
+                crate::sanitize::canonical_json_bytes(block)
+                    .map(|bytes| crate::sanitize::sha256_hex(&bytes)[..16].to_string())
+            })
+            .collect::<Result<_, _>>()
+            .map_err(TransportError::Io)?;
         let icon = if kind == "weekly" { "📚" } else { "📔" };
 
         if let Some(page_id) = existing_page_id {
             let base_path = format!("/v1/blocks/{}/children", url_quote(&page_id));
             let mut list_path = base_path.clone();
             let mut cursors = std::collections::HashSet::new();
-            let mut child_ids = Vec::new();
+            let mut listed = Vec::new();
             loop {
                 let response = self.request("GET", &list_path, None, interrupted)?;
                 let results = response
@@ -1676,7 +1899,14 @@ impl NotionExporter {
                         .ok_or_else(|| {
                             TransportError::Io("Notion API response did not include an id".into())
                         })?;
-                    child_ids.push(crate::schema::python_str(id));
+                    listed.push(ListedChild {
+                        id: crate::schema::python_str(id),
+                        edited: child
+                            .get("last_edited_time")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    });
                 }
                 if response.at("has_more").as_bool() != Some(true) {
                     break;
@@ -1697,19 +1927,92 @@ impl NotionExporter {
                 }
                 list_path = format!("{base_path}?start_cursor={}", url_quote(&cursor));
             }
-            for id in child_ids {
-                self.request(
-                    "DELETE",
-                    &format!("/v1/blocks/{}", url_quote(&id)),
-                    None,
-                    interrupted,
-                )?;
-            }
-
-            for chunk in children.chunks(NOTION_CHILD_BATCH) {
-                let patch_path = format!("/v1/blocks/{}/children", url_quote(&page_id));
-                let body = crate::json::json!({ "children": chunk });
-                self.request("PATCH", &patch_path, Some(&body), interrupted)?;
+            let plan = recorded
+                .and_then(|old| plan_block_sync(old, &listed, &hashes))
+                .filter(|plan| {
+                    self.transport.api_version() == NOTION_API_VERSION
+                        || (self.transport.api_version() == "2022-06-28"
+                            && plan.inserts.iter().all(|run| run.anchor.is_some()))
+                });
+            let mut final_blocks = Vec::new();
+            if let Some(plan) = plan {
+                let old = recorded.expect("plan requires recorded blocks");
+                let mut placed: Vec<Option<RecordedBlock>> = vec![None; children.len()];
+                for &(old_index, new_index) in &plan.kept {
+                    placed[new_index] = Some(old[old_index].clone());
+                }
+                for run in &plan.inserts {
+                    let mut anchor = run.anchor.clone();
+                    for start in (run.range.start..run.range.end).step_by(NOTION_CHILD_BATCH) {
+                        let end = (start + NOTION_CHILD_BATCH).min(run.range.end);
+                        let mut body = crate::json::json!({"children": &children[start..end]});
+                        if self.transport.api_version() == NOTION_API_VERSION {
+                            *body.at_mut("position") = match &anchor {
+                                Some(id) => {
+                                    crate::json::json!({"type":"after_block","after_block":{"id":id}})
+                                }
+                                None => crate::json::json!({"type":"start"}),
+                            };
+                        } else if let Some(id) = &anchor {
+                            *body.at_mut("after") = crate::json::json!(id);
+                        }
+                        let response =
+                            self.request("PATCH", &base_path, Some(&body), interrupted)?;
+                        let appended = recorded_from_results(
+                            &response,
+                            &children[start..end],
+                            &hashes[start..end],
+                            true,
+                        )
+                        .ok_or_else(|| {
+                            TransportError::Io("Notion append response has invalid children".into())
+                        })?;
+                        anchor = appended.last().map(|b| b.id.clone());
+                        for (index, block) in (start..end).zip(appended) {
+                            placed[index] = Some(block);
+                        }
+                    }
+                }
+                for id in plan.deletes {
+                    self.request(
+                        "DELETE",
+                        &format!("/v1/blocks/{}", url_quote(&id)),
+                        None,
+                        interrupted,
+                    )?;
+                }
+                final_blocks = placed
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .expect("plan covers all blocks");
+            } else {
+                for child in listed {
+                    self.request(
+                        "DELETE",
+                        &format!("/v1/blocks/{}", url_quote(&child.id)),
+                        None,
+                        interrupted,
+                    )?;
+                }
+                let mut reliable = true;
+                for (index, chunk) in children.chunks(NOTION_CHILD_BATCH).enumerate() {
+                    let body = crate::json::json!({"children": chunk});
+                    let response = self.request("PATCH", &base_path, Some(&body), interrupted)?;
+                    let start = index * NOTION_CHILD_BATCH;
+                    if let Some(blocks) = recorded_from_results(
+                        &response,
+                        chunk,
+                        &hashes[start..start + chunk.len()],
+                        false,
+                    ) {
+                        final_blocks.extend(blocks);
+                    } else {
+                        reliable = false;
+                    }
+                }
+                if !reliable {
+                    final_blocks.clear();
+                }
             }
 
             let props = self.properties(
@@ -1730,7 +2033,14 @@ impl NotionExporter {
                 "icon": {"type": "emoji", "emoji": icon}
             });
             self.request("PATCH", &page_path, Some(&body), interrupted)?;
-            return Ok(page_id);
+            return Ok((
+                page_id,
+                if record_blocks {
+                    final_blocks
+                } else {
+                    Vec::new()
+                },
+            ));
         }
 
         // Create page: if > 1 child batch, defer setting final hash until all batches append cleanly
@@ -1802,7 +2112,73 @@ impl NotionExporter {
             )?;
         }
 
-        Ok(page_id)
+        if !record_blocks || children.is_empty() {
+            return Ok((page_id, Vec::new()));
+        }
+        let mut final_blocks = Vec::new();
+        let mut list_path = format!("/v1/blocks/{}/children", url_quote(&page_id));
+        let base_path = list_path.clone();
+        let mut cursors = std::collections::HashSet::new();
+        loop {
+            let response = match self.request("GET", &list_path, None, interrupted) {
+                Ok(response) => response,
+                Err(_) => {
+                    final_blocks.clear();
+                    break;
+                }
+            };
+            let Some(results) = response.get("results").and_then(Value::as_array) else {
+                final_blocks.clear();
+                break;
+            };
+            for child in results {
+                let Some(id) = child
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    final_blocks.clear();
+                    return Ok((page_id, final_blocks));
+                };
+                let Some(edited) = child
+                    .get("last_edited_time")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    final_blocks.clear();
+                    return Ok((page_id, final_blocks));
+                };
+                let Some(hash) = hashes.get(final_blocks.len()) else {
+                    final_blocks.clear();
+                    return Ok((page_id, final_blocks));
+                };
+                final_blocks.push(RecordedBlock {
+                    id: id.to_string(),
+                    hash: hash.clone(),
+                    edited: edited.to_string(),
+                });
+            }
+            if response.at("has_more").as_bool() != Some(true) {
+                break;
+            }
+            let Some(cursor) = response
+                .at("next_cursor")
+                .as_str()
+                .filter(|s| !s.is_empty())
+            else {
+                final_blocks.clear();
+                break;
+            };
+            if !cursors.insert(cursor.to_string()) {
+                final_blocks.clear();
+                break;
+            }
+            list_path = format!("{base_path}?start_cursor={}", url_quote(&cursor));
+        }
+        if final_blocks.len() != hashes.len() {
+            final_blocks.clear();
+        }
+        Ok((page_id, final_blocks))
     }
 }
 
@@ -2283,6 +2659,32 @@ pub struct SyncOptions {
     pub max_per_tick: Option<usize>,
 }
 
+fn prune_closed_blocks(state: &mut Value, today_string: &str, week: &str) -> bool {
+    let mut changed = false;
+    if let Some(summaries) = state.at_mut("summaries").as_object_mut() {
+        for (_, entry) in summaries.iter_mut() {
+            let keep = (entry.at("kind").as_str().as_deref() == Some("daily")
+                && entry.at("period").as_str().as_deref() == Some(today_string))
+                || (entry.at("kind").as_str().as_deref() == Some("weekly")
+                    && entry.at("period").as_str().as_deref() == Some(week));
+            if !keep
+                && let Some(object) = entry.as_object()
+                && object.get("blocks").is_some()
+            {
+                changed = true;
+                let mut filtered = Map::new();
+                for (key, value) in object.iter() {
+                    if key != &"blocks".into() {
+                        filtered.insert(key.clone(), value.copy());
+                    }
+                }
+                *entry = Value::Object(filtered);
+            }
+        }
+    }
+    changed
+}
+
 pub fn sync_notion(
     store: &JournalStore,
     opts: &SyncOptions,
@@ -2332,6 +2734,8 @@ pub fn sync_notion(
         })
         .clamp(1, 200);
     let (today, today_string, week) = store.tz.local_date_and_week(now);
+    let pruned = prune_closed_blocks(&mut state, &today_string, &week);
+    let mut wrote_state = false;
     let range = if let Some(days) = opts.recent_days {
         let start = today
             .checked_sub_signed(Duration::days(days - 1))
@@ -2399,7 +2803,7 @@ pub fn sync_notion(
             return Err("interrupted".into());
         }
         report.attempted += 1;
-        let result = (|| -> Result<String, TransportError> {
+        let result = (|| -> Result<(String, Vec<RecordedBlock>), TransportError> {
             let aggregates = store
                 .period_aggregates(&row.kind, &row.period)
                 .map_err(TransportError::Io)?;
@@ -2424,13 +2828,23 @@ pub fn sync_notion(
                 row.has_blocker,
                 &aggregates,
                 previous.at("page_id").as_str().as_deref(),
+                parse_recorded(previous.at("blocks")).as_deref(),
+                (row.kind == "daily" && row.period == today_string)
+                    || (row.kind == "weekly" && row.period == week),
                 interrupted,
             )
         })();
         let entry = match result {
-            Ok(page) => {
+            Ok((page, blocks)) => {
                 report.exported += 1;
-                crate::json::json!({"status":"synced","page_id":if page.is_empty(){previous.at("page_id").copy()}else{Value::String(page.as_str().into())},"content_hash":hash,"period":row.period,"kind":row.kind})
+                let mut entry = crate::json::json!({"status":"synced","page_id":if page.is_empty(){previous.at("page_id").copy()}else{Value::String(page.as_str().into())},"content_hash":hash,"period":row.period,"kind":row.kind});
+                if !blocks.is_empty()
+                    && ((row.kind == "daily" && row.period == today_string)
+                        || (row.kind == "weekly" && row.period == week))
+                {
+                    *entry.at_mut("blocks") = recorded_json(&blocks);
+                }
+                entry
             }
             Err(error) => {
                 let error_name = match &error {
@@ -2484,6 +2898,10 @@ pub fn sync_notion(
             }
         };
         *state.at_mut("summaries").at_mut(&key) = entry;
+        atomic_write_bytes(&path, &pretty_json_bytes(&state)?)?;
+        wrote_state = true;
+    }
+    if pruned && !wrote_state {
         atomic_write_bytes(&path, &pretty_json_bytes(&state)?)?;
     }
     Ok(report)
