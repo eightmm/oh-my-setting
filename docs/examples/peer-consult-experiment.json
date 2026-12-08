@@ -1,0 +1,27 @@
+{
+  "schema": 2,
+  "question": "Does project-authorized consultation reduce human relays while preserving verified completion?",
+  "hypothesis": "The agent can resolve some ambiguous tasks by asking a peer without a user relay.",
+  "prediction": "Fewer human relays per task with at least the baseline verified completion rate.",
+  "baseline": {"mode": "OMS with optional automatic consultation disabled"},
+  "treatment": {"independent_change": "Enable project-authorized optional consultation"},
+  "controlled_variables": {
+    "task_manifest": "Use the same frozen mapping from seed to task, acceptance check and starting revision in each arm.",
+    "providers": "Pin the same primary model, peer model, effort, account and physical-call budget in each arm.",
+    "prompt": "Use identical prompts that give the goal without mentioning collaboration, provider names or review.",
+    "review": "Use the same independent review and completion policy in each arm."
+  },
+  "seeds": [0, 1, 2],
+  "metrics": {
+    "primary": {"name": "human_relays", "direction": "minimize"},
+    "secondary": [
+      {"name": "verified_completion", "direction": "maximize"},
+      {"name": "elapsed_seconds", "direction": "minimize"},
+      {"name": "optional_calls", "direction": "observe"},
+      {"name": "required_reviews", "direction": "observe"},
+      {"name": "total_tokens", "direction": "observe"}
+    ]
+  },
+  "success": {"min_improvement": 0.33, "no_regression": {"verified_completion": 0}},
+  "invariant_pack": []
+}

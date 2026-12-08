@@ -65,6 +65,7 @@ pub(crate) fn run(
     args: &[OsString],
     ctx: &Context<'_>,
     services: &mut dyn oms_command_runs::Services,
+    host: &dyn crate::HostServices,
 ) -> Result<Output> {
     if args.first().is_some_and(|s| s == "--help" || s == "-h") {
         return Ok(success(HELP));
@@ -149,7 +150,7 @@ pub(crate) fn run(
                         || std::env::var("OMS_TSP_ALLOW_FALLBACK").unwrap_or_default() == "1",
                     "tsp is unavailable; pass --allow-noqueue for unqueued execution",
                 )?;
-                return fallback_enqueue(ctx, &opts, command);
+                return fallback_enqueue(ctx, &opts, command, host);
             }
             let mut argv = Vec::new();
             if !opts.get("label").is_empty() {
@@ -462,15 +463,15 @@ fn fallback_dir(ctx: &Context<'_>) -> Result<PathBuf> {
             ),
     ))
 }
-fn fallback_enqueue(ctx: &Context<'_>, opts: &Options, command: &[OsString]) -> Result<Output> {
+fn fallback_enqueue(
+    ctx: &Context<'_>,
+    opts: &Options,
+    command: &[OsString],
+    host: &dyn crate::HostServices,
+) -> Result<Output> {
     use std::os::unix::process::CommandExt;
-    let helper = std::env::var_os("OMS_TSP_WORKER")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|p| p.join("oms-state-queue-worker")))
-        })
+    let helper = host
+        .queue_worker()?
         .ok_or_else(|| error(2, "native queue worker is unavailable"))?;
     require(
         helper.is_file() && rustix::fs::access(&helper, rustix::fs::Access::EXEC_OK).is_ok(),
@@ -771,4 +772,24 @@ fn shell_words(raw: &str) -> Result<Vec<String>> {
         result.push(word);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Rejected;
+    impl crate::HostServices for Rejected {
+        fn queue_worker(&self) -> Result<Option<PathBuf>> {
+            Err(error(2, "worker verification failed"))
+        }
+    }
+    #[test]
+    fn queue_worker_verification_error_is_returned() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let ctx = Context::new(&std::env::current_dir().unwrap(), &stop).unwrap();
+        let opts = Options::parse(&[], &[], &[]).unwrap();
+        let err = fallback_enqueue(&ctx, &opts, &["true".into()], &Rejected).unwrap_err();
+        assert_eq!(err.code, 2);
+        assert!(err.message.contains("worker verification failed"));
+    }
 }

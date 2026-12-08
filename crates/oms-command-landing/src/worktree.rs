@@ -6,6 +6,10 @@ use std::{
     ffi::OsStr,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 pub(crate) fn common(git: &Git<'_>) -> Result<PathBuf> {
@@ -120,12 +124,41 @@ fn owner(c: &Context<'_>, o: &Options) -> Result<u32> {
     }
     last.ok_or_else(|| Error::new(2, "cannot find a session process to own the worktree"))
 }
+/// Root, common directory and `worktree list --porcelain` of one marker
+/// `repo` value; `None` records a repository that failed to resolve.
+type RepoFacts = BTreeMap<String, Option<Arc<(PathBuf, PathBuf, String)>>>;
+fn repo_facts(
+    interrupted: &AtomicBool,
+    facts: &mut RepoFacts,
+    raw: &str,
+) -> Result<Arc<(PathBuf, PathBuf, String)>> {
+    if !facts.contains_key(raw) {
+        let resolved = Git::root(Path::new(raw), interrupted).and_then(|repo| {
+            let git = Git::new(&repo, interrupted);
+            let common = common(&git)?;
+            let listing = git.text(&["worktree", "list", "--porcelain"])?;
+            Ok((repo, common, listing))
+        });
+        // An interrupted lookup says nothing about the repository: do not record it.
+        match resolved {
+            Err(error) if interrupted.load(Ordering::Relaxed) => {
+                return Err(error);
+            }
+            resolved => facts.insert(raw.to_owned(), resolved.ok().map(Arc::new)),
+        };
+    }
+    facts[raw]
+        .clone()
+        .ok_or_else(|| Error::new(2, "scratch repository does not resolve"))
+}
+/// `facts` lets `list` resolve each repository once instead of once per entry.
 fn validate(
-    c: &Context<'_>,
+    interrupted: &AtomicBool,
     base: &Path,
     dir: &Path,
     fields: &BTreeMap<String, String>,
     existing: bool,
+    facts: Option<&Mutex<RepoFacts>>,
 ) -> Result<(PathBuf, PathBuf)> {
     let physical = std::fs::canonicalize(dir)?;
     require(
@@ -145,8 +178,20 @@ fn validate(
         worktree == physical.join(format!("wt-{suffix}")) || worktree == physical.join("wt"),
         "marker does not describe the scratch worktree",
     )?;
-    let repo = Git::root(Path::new(value(fields, "repo")?), c.interrupted)?;
-    let git = Git::new(&repo, c.interrupted);
+    let raw = value(fields, "repo")?;
+    let known = match facts {
+        Some(facts) => Some(repo_facts(
+            interrupted,
+            &mut facts.lock().expect("scratch facts lock poisoned"),
+            raw,
+        )?),
+        None => None,
+    };
+    let repo = match known.as_deref() {
+        Some((repo, _, _)) => repo.clone(),
+        None => Git::root(Path::new(raw), interrupted)?,
+    };
+    let git = Git::new(&repo, interrupted);
     if existing {
         require(
             std::fs::canonicalize(&worktree)? == worktree
@@ -163,7 +208,10 @@ fn validate(
             .strip_prefix("gitdir: ")
             .ok_or_else(|| Error::new(2, "scratch .git must be a registry pointer"))?;
         let gitmeta = std::fs::canonicalize(worktree.join(pointer))?;
-        let common_path = common(&git)?;
+        let common_path = match known.as_deref() {
+            Some((_, common_path, _)) => common_path.clone(),
+            None => common(&git)?,
+        };
         require(
             gitmeta.parent() == Some(common_path.join("worktrees").as_path()),
             "scratch gitmeta leaves the worktree registry",
@@ -178,16 +226,18 @@ fn validate(
             "marker and Git registration disagree",
         )?;
         require(
-            common(&Git::new(&worktree, c.interrupted))? == common_path,
+            common(&Git::new(&worktree, interrupted))? == common_path,
             "scratch belongs to another Git common directory",
         )?;
+        let listing = match known.as_deref() {
+            Some((_, _, listing)) => std::borrow::Cow::Borrowed(listing.as_str()),
+            None => std::borrow::Cow::Owned(git.text(&["worktree", "list", "--porcelain"])?),
+        };
         require(
-            git.text(&["worktree", "list", "--porcelain"])?
-                .lines()
-                .any(|l| {
-                    l.strip_prefix("worktree ")
-                        .is_some_and(|p| Path::new(p) == worktree)
-                }),
+            listing.lines().any(|l| {
+                l.strip_prefix("worktree ")
+                    .is_some_and(|p| Path::new(p) == worktree)
+            }),
             "scratch is not registered",
         )?;
     }
@@ -370,7 +420,8 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         } else {
             None
         };
-        let mut out = String::new();
+        let facts = Mutex::new(RepoFacts::new());
+        let mut candidates = Vec::new();
         let mut entries: Vec<_> = std::fs::read_dir(&base)?.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -395,16 +446,48 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             {
                 continue;
             }
-            if let Ok((repo, worktree)) = validate(c, &base, &entry.path(), &fields, true)
-                && filter.as_ref().is_none_or(|p| p == &repo)
-            {
-                out += &format!(
-                    "{}\towner={pid}\trepo={}\n",
-                    worktree.display(),
-                    repo.display()
-                );
-            }
+            candidates.push((entry.path(), fields, pid));
         }
+        let next = AtomicUsize::new(0);
+        let mut slots = vec![None; candidates.len()];
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..candidates.len().min(8) {
+                let (base, facts, candidates, next, filter) =
+                    (&base, &facts, &candidates, &next, &filter);
+                let interrupted = c.interrupted;
+                handles.push(scope.spawn(move || {
+                    let mut results = Vec::new();
+                    while !interrupted.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((path, fields, pid)) = candidates.get(index) else {
+                            break;
+                        };
+                        if let Ok((repo, worktree)) =
+                            validate(interrupted, base, path, fields, true, Some(facts))
+                            && filter.as_ref().is_none_or(|p| p == &repo)
+                        {
+                            results.push((
+                                index,
+                                format!(
+                                    "{}\towner={pid}\trepo={}\n",
+                                    worktree.display(),
+                                    repo.display()
+                                ),
+                            ));
+                        }
+                    }
+                    results
+                }));
+            }
+            for handle in handles {
+                for (index, line) in handle.join().expect("scratch validation worker panicked") {
+                    slots[index] = Some(line);
+                }
+            }
+        });
+        crate::check(c.interrupted)?;
+        let out = slots.into_iter().flatten().collect::<String>();
         return Ok(Output::text(out));
     }
     require(
@@ -430,7 +513,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     };
     let fields = marker(&dir)?;
     let exists = Path::new(value(&fields, "worktree")?).exists();
-    let (repo, worktree) = validate(c, &base, &dir, &fields, exists)?;
+    let (repo, worktree) = validate(c.interrupted, &base, &dir, &fields, exists, None)?;
     require(
         target == dir || target == worktree,
         "requested path disagrees with its scratch marker",
@@ -477,7 +560,20 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         std::fs::remove_file(dir.join(".oh-my-setting-tmp"))?;
         std::fs::remove_dir(&dir)?;
     }
-    Ok(Output::text(format!("removed: {}\n", worktree.display())))
+    drop(_registry);
+    let roots = oms_command_operations::cargo_slot::cargo_slot_roots();
+    let release = oms_command_operations::cargo_slot::release_cargo_slots(&worktree, &roots);
+    let mut stderr = Vec::new();
+    for error in release.errors {
+        stderr.extend_from_slice(
+            format!("scratch-worktree: cargo slot cleanup warning: {error}\n").as_bytes(),
+        );
+    }
+    Ok(Output {
+        code: 0,
+        stdout: format!("removed: {}\n", worktree.display()).into_bytes(),
+        stderr,
+    })
 }
 
 /// Independent exact-commit checkout: no source registry/index mutation.

@@ -111,6 +111,84 @@ fn state(repo: &Path, host: &dyn HostServices) -> json::Value {
 struct Dummy;
 impl oms_command_runs::Services for Dummy {}
 
+#[test]
+fn unbounded_execution_does_not_resolve_rlimit_helper() {
+    struct UnexpectedHelper;
+    impl oms_command_runs::Services for UnexpectedHelper {
+        fn rlimit_helper(&self) -> oms_command_runs::Result<Option<PathBuf>> {
+            panic!("unbounded execution must not resolve the helper")
+        }
+    }
+    let repo = TempRepo::new();
+    let interrupted = AtomicBool::new(false);
+    let result = oms_command_state::helpers::bounded(
+        &["/bin/true".into()],
+        repo.path(),
+        &interrupted,
+        std::time::Duration::from_secs(5),
+        &oms_command_runs::process::ProcessPolicy::default(),
+        &UnexpectedHelper,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(result.code, 0);
+}
+
+#[test]
+fn view_collections_enter_and_release_host_scope() {
+    struct CountingHost(AtomicU64, AtomicU64);
+    struct Scope<'a>(&'a AtomicU64);
+    impl oms_command_state::PanelSnapshotScope for Scope<'_> {}
+    impl Drop for Scope<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    impl HostServices for CountingHost {
+        fn begin_panel_snapshot(
+            &self,
+        ) -> Option<Box<dyn oms_command_state::PanelSnapshotScope + '_>> {
+            assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 0);
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Some(Box::new(Scope(&self.0)))
+        }
+        fn task_status(&self, _: &Path, _: &AtomicBool) -> Option<oms_command_state::Output> {
+            assert_eq!(self.0.load(Ordering::SeqCst), 1);
+            None
+        }
+    }
+    let repo = TempRepo::new();
+    let host = CountingHost(AtomicU64::new(0), AtomicU64::new(0));
+    for (tool, extra, expected) in [
+        ("state", vec!["--json"], 1),
+        ("inbox", vec!["--json"], 1),
+        ("inbox", vec!["--json", "--fix-safe"], 1),
+        ("dashboard", vec!["--json"], 1),
+        ("dashboard", vec!["--json", "--panel-snapshot"], 1),
+        (
+            "dashboard",
+            vec!["--watch", "--count", "2", "--interval", "2"],
+            2,
+        ),
+    ] {
+        let mut arguments = vec!["--repo", repo.path().to_str().unwrap()];
+        arguments.extend(extra);
+        let before = host.1.load(Ordering::SeqCst);
+        let (code, _, err) = run_with_host(
+            tool,
+            &args(&arguments),
+            repo.path(),
+            &AtomicBool::new(false),
+            &mut Dummy,
+            &host,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(host.0.load(Ordering::SeqCst), 0);
+        assert_eq!(host.1.load(Ordering::SeqCst) - before, expected, "{tool}");
+    }
+}
+
 fn verify_findings(repo: &Path, host: &dyn HostServices) -> Vec<String> {
     let flag = AtomicBool::new(false);
     let (_, out, err) = run_with_host(
@@ -831,6 +909,89 @@ fn inbox_codes(repo: &Path) -> Vec<String> {
         .collect()
 }
 
+fn blocked_attempt(id: &str, provider: &str, tool: &str, reason: &str, ts: &str) -> String {
+    let att = format!("att_{id:0>32}");
+    let event = |seq: u32, extra: &str| {
+        format!(
+            r#"{{"schema":1,"attempt_id":"{att}","event_id":"aevt_{id:0>28}{seq:04}","seq":{seq},"ts":"{ts}","actor":{{"kind":"owner","name":"agent-events"}},{extra}}}"#
+        )
+    };
+    [
+        event(1, &format!(r#""event_type":"attempt.created","from_state":null,"to_state":"queued","provider":"{provider}","tool":"{tool}","run_id":"run_{id}","task_id":"t-{id}","refs":{{}}"#)),
+        event(2, r#""event_type":"attempt.state_changed","from_state":"queued","to_state":"starting""#),
+        event(3, r#""event_type":"attempt.state_changed","from_state":"starting","to_state":"working""#),
+        event(4, &format!(r#""event_type":"attempt.state_changed","from_state":"working","to_state":"blocked","reason_code":"{reason}""#)),
+    ]
+    .join("\n")
+}
+
+#[test]
+fn inbox_defers_week_old_expired_agent_attempts_and_counts_only_p1_p2() {
+    let repo = TempRepo::new();
+    seed(repo.path());
+    let day = |days: i64| {
+        (oms_command_journal::tz::current_utc_now() - chrono::Duration::days(days))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    };
+    let rows = [
+        blocked_attempt("a1", "codex", "peer-delegate", "heartbeat_expired", &day(8)),
+        blocked_attempt(
+            "a2",
+            "claude",
+            "peer-delegate",
+            "heartbeat_expired",
+            &day(6),
+        ),
+        blocked_attempt("a3", "local", "patch-admit", "heartbeat_expired", &day(30)),
+        blocked_attempt("a4", "claude", "peer-delegate", "provider-failed", &day(30)),
+        blocked_attempt(
+            "a5",
+            "codex",
+            "peer-delegate",
+            "heartbeat_expired",
+            "2999-01-01T00:00:00Z",
+        ),
+        blocked_attempt("a6", "", "peer-delegate", "heartbeat_expired", &day(30)),
+    ];
+    let ledger = repo.path().join(".oms/lifecycle/events.jsonl");
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    fs::write(&ledger, rows.join("\n") + "\n").unwrap();
+
+    let inbox = view_json("inbox", repo.path());
+    let items = inbox.get("items").array().unwrap();
+    let item = |code: &str| items.iter().find(|i| i.text("code") == code).cloned();
+    let live = item("attempts-needing-attention").expect("live attempts stay P1");
+    assert_eq!(live.text("priority"), "P1");
+    // Fresh, local, other-reason, unnamed-provider and future-stamped attempts never age out.
+    assert_eq!(live.get("count").int().unwrap(), 5, "{items:?}");
+    let expired = item("expired-attempts").expect("aged agent attempt is P3");
+    assert_eq!(expired.text("priority"), "P3");
+    assert_eq!(expired.get("count").int().unwrap(), 1);
+    // The unfiltered list returns every attempt ever recorded.
+    for row in [&live, &expired] {
+        assert!(
+            row.text("command")
+                .ends_with(" list --state blocked --json"),
+            "{row:?}"
+        );
+    }
+    let urgent = items
+        .iter()
+        .filter(|i| ["P1", "P2"].contains(&i.text("priority")))
+        .count();
+    assert_eq!(inbox.get("actionable").int().unwrap() as usize, urgent);
+    assert!(urgent < items.len(), "{items:?}");
+    let (_, text, _) = view("inbox", repo.path(), &[]);
+    assert!(
+        text.starts_with(&format!(
+            "oms inbox: {urgent} item(s) (+{} deferred P3)\n",
+            items.len() - urgent
+        )),
+        "{text}"
+    );
+}
+
 #[test]
 fn inbox_recommends_sealing_only_eligible_live_journal_rows() {
     use oms_command_journal::store::JournalStore;
@@ -864,6 +1025,45 @@ fn inbox_recommends_sealing_only_eligible_live_journal_rows() {
     assert_eq!(observed(), (1, true));
     assert_eq!(store.seal(true, now).unwrap(), 1);
     assert_eq!(observed(), (0, false));
+}
+
+#[test]
+fn inbox_defers_week_old_automatic_memory_proposals() {
+    let repo = TempRepo::new();
+    seed(repo.path());
+    let flag = AtomicBool::new(false);
+    let shared = repo.path().join(".oms/memory/shared.md");
+    // Rewrite the newest note's header stamp; the event id keeps its identity.
+    let note = |body: &str, stamp: Option<&str>| {
+        let (code, _, error) = oms_command_memory::append_project_note(
+            repo.path(),
+            "agent",
+            "task_close",
+            body,
+            &flag,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&error));
+        if let Some(stamp) = stamp {
+            let mut text = fs::read_to_string(&shared).unwrap();
+            let at = text.rfind("\n## ").unwrap() + 4;
+            text.replace_range(at..at + stamp.len(), stamp);
+            fs::write(&shared, text).unwrap();
+        }
+    };
+    note("old-close", Some("2026-01-01T00:00:00Z"));
+    note("older-close", Some("2025-06-01T00:00:00Z"));
+    note("future-close", Some("2999-01-01T00:00:00Z"));
+    note("fresh-close", None);
+    let memory = view_json("state", repo.path()).get("memory_review").clone();
+    assert!(memory.get("pending").is_int(4), "{memory:?}");
+    assert!(memory.get("aged").is_int(2), "{memory:?}");
+    let inbox = view_json("inbox", repo.path());
+    let items = inbox.get("items").array().unwrap();
+    let item = |code: &str| items.iter().find(|i| i.text("code") == code).unwrap();
+    assert_eq!(item("pending-memory-review").text("priority"), "P2");
+    assert!(item("pending-memory-review").get("count").is_int(2));
+    assert_eq!(item("aged-memory-review").text("priority"), "P3");
+    assert!(item("aged-memory-review").get("count").is_int(2));
 }
 
 #[test]
@@ -1246,6 +1446,40 @@ fn fleet_valid_records_project_across_every_view_without_leaking() {
         unknown.text("command").contains("reconcile") && unknown.text("command").contains("op-unk")
     );
     assert_eq!(unknown.text("priority"), "P1");
+    let late = inbox
+        .get("items")
+        .array()
+        .unwrap()
+        .iter()
+        .find(|i| i.text("code") == "quarantined-late-results")
+        .unwrap();
+    assert_eq!(late.text("priority"), "P3");
+    // The hint must name a view that shows the quarantined task, not plan status.
+    assert!(
+        late.text("command").starts_with("oms state --repo "),
+        "{late:?}"
+    );
+    let (code, rendered, err) = view("state", repo.path(), &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        rendered.contains("late results: 1 total, latest: t1 (stale_lease)")
+            && !rendered.contains("SECRET-PATCH"),
+        "{rendered}"
+    );
+    // Newest first, three shown; the overflow counts every other record.
+    let rows: String = (1..=6)
+        .map(|i| format!("{{\"schema\":1,\"task_id\":\"t{i}\",\"reason\":\"stale_lease\"}}\n"))
+        .collect();
+    let late_path = repo.path().join(".oms/plan/late-results.jsonl");
+    let original = fs::read(&late_path).unwrap();
+    put(repo.path(), ".oms/plan/late-results.jsonl", &rows, 0o600);
+    let (code, rendered, err) = view("state", repo.path(), &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        rendered.contains("late results: 6 total, latest: t6 (stale_lease), t5 (stale_lease), t4 (stale_lease) +3 more"),
+        "{rendered}"
+    );
+    fs::write(&late_path, original).unwrap();
 
     let verify = verify_findings(repo.path(), &CustomHost { plan: GroupPlan });
     assert!(
@@ -1420,6 +1654,46 @@ fn state_verify_survives_more_than_fifty_thousand_nonjsonl_artifacts() {
             .array()
             .is_ok()
     );
+}
+
+#[test]
+fn failure_ledger_list_warns_when_invalid_rows_are_skipped() {
+    let repo = TempRepo::new();
+    seed(repo.path());
+    let valid = "{\"schema\":2,\"event\":\"fail\",\"ts\":\"2026-01-01T00:00:00Z\",\"agent\":\"a\",\"fingerprint\":\"okfp\",\"kind\":\"cmd\",\"cmd\":\"run-it\",\"exit\":1}\n";
+    let bad = "not json\n";
+    let warning = "fail-ledger: skipped 1 invalid ledger row(s)\n";
+    let list = |json: bool| {
+        let extra: &[&str] = if json { &["list", "--json"] } else { &["list"] };
+        view("fail-ledger", repo.path(), extra)
+    };
+    let seed_rows = |rows: &str| put(repo.path(), ".oms/failures.jsonl", rows, 0o600);
+
+    seed_rows(valid);
+    let (code, out, err) = list(false);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert!(out.contains("okfp"), "{out}");
+
+    seed_rows(bad);
+    let (code, out, err) = list(false);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "no failures\n", warning)
+    );
+    let (code, out, err) = list(true);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let report = json::parse(out.as_bytes()).unwrap();
+    assert_eq!(report.get("invalid_rows").int().unwrap(), 1);
+
+    seed_rows(&format!("{bad}{valid}"));
+    let (code, out, err) = list(false);
+    assert_eq!((code, err.as_str()), (0, warning));
+    assert!(out.contains("okfp") && !out.contains("not json"), "{out}");
+    let (_, out, err) = list(true);
+    assert_eq!(err, "");
+    let report = json::parse(out.as_bytes()).unwrap();
+    assert_eq!(report.get("invalid_rows").int().unwrap(), 1);
+    assert_eq!(report.get("failures").array().unwrap().len(), 1);
 }
 
 #[test]
@@ -2083,6 +2357,49 @@ fn state_projects_stale_task_packet_and_bounded_dated_plan() {
         "{rendered}"
     );
     assert!(!rendered.contains("t6"), "{rendered}");
+    // The same plan untouched for 72h is dormant: no actionable ids, and the
+    // runtime next action is a read, not a landing or dispatch.
+    let mut idle_json = plan_json.replace(&plan_updated, &stamp(4 * 86400 + 60));
+    for i in 1..=7 {
+        idle_json = idle_json.replace(&stamp(7200 - i * 60), &stamp(4 * 86400 + 7200 - i * 60));
+    }
+    fs::write(repo.path().join(".oms/plan/tasks.json"), &idle_json).unwrap();
+    let idle_state = state(repo.path(), &host);
+    assert_eq!(
+        idle_state.get("plan").get("dormant"),
+        &json::Value::Bool(true)
+    );
+    let (code, out, err) = run_with_host(
+        "state",
+        &args(&["--repo", &repo.path().to_string_lossy()]),
+        repo.path(),
+        &flag,
+        &mut Dummy,
+        &host,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let idle_rendered = String::from_utf8(out).unwrap();
+    assert!(
+        idle_rendered.contains("dormant: no activity for 4d;")
+            && !idle_rendered.contains("actionable now:")
+            && !idle_rendered.contains("next: oms plan-run"),
+        "{idle_rendered}"
+    );
+    let (code, out, err) = run_with_host(
+        "dashboard",
+        &args(&["--repo", &repo.path().to_string_lossy()]),
+        repo.path(),
+        &flag,
+        &mut Dummy,
+        &host,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let idle_dashboard = String::from_utf8(out).unwrap();
+    assert!(
+        idle_dashboard.contains("ready=7  DORMANT") && !idle_dashboard.contains("actionable="),
+        "{idle_dashboard}"
+    );
+    fs::write(repo.path().join(".oms/plan/tasks.json"), &plan_json).unwrap();
     assert_eq!(
         fs::read_to_string(&packet_path).unwrap(),
         dormant_packet,
@@ -2277,6 +2594,12 @@ fn state_projects_stale_task_packet_and_bounded_dated_plan() {
         inbox_codes(repo.path())
             .iter()
             .any(|c| c == "stale-threads")
+    );
+    let rendered = view("state", repo.path(), &[]).1;
+    assert!(
+        rendered.contains("oms tick closes idle non-room threads; rooms stay open")
+            && !rendered.contains("nothing auto-closes"),
+        "{rendered}"
     );
 
     // Unreadable, symlinked, oversized, or concurrently removed packets must fail closed
@@ -2696,4 +3019,33 @@ fn partial_receipts_survive_compaction_until_the_fingerprint_retires() {
     put(repo.path(), ".oms/failures.jsonl", &closed, 0o600);
     assert_eq!(open(repo.path()), 0);
     assert!(apply().is_empty());
+}
+
+#[test]
+fn bounded_execution_propagates_helper_verification_error() {
+    struct Rejected;
+    impl oms_command_runs::Services for Rejected {
+        fn rlimit_helper(&self) -> oms_command_runs::Result<Option<PathBuf>> {
+            Err(oms_command_runs::Error::usage("helper verification failed"))
+        }
+    }
+    let repo = TempRepo::new();
+    let stop = AtomicBool::new(false);
+    let policy = oms_command_runs::process::ProcessPolicy {
+        rlimit_as: Some(1024),
+        ..Default::default()
+    };
+    let err = oms_command_state::helpers::bounded(
+        &["/bin/true".into()],
+        repo.path(),
+        &stop,
+        std::time::Duration::from_secs(5),
+        &policy,
+        &Rejected,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .err()
+    .expect("verification must fail");
+    assert!(err.message.contains("helper verification failed"));
 }
