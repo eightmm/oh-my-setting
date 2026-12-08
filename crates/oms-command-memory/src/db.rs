@@ -323,20 +323,49 @@ pub(crate) fn ranked(db: &Connection, query: &str, agent: &str) -> Result<Vec<En
         [],
         |r| r.get(0),
     )?;
-    let mut found = if !tokens.is_empty() && fts > 0 {
+    // `whole` counts the leading whole-token tier; access history reorders
+    // entries only within a tier.
+    let (mut found, whole) = if !tokens.is_empty() && fts > 0 {
         let fields = FIELDS
             .split(", ")
             .map(|s| format!("entries.{s}"))
             .collect::<Vec<_>>()
             .join(", ");
         let mut q=db.prepare(&format!("select {fields} from memory_fts join memory_entries entries on entries.id=memory_fts.rowid where memory_fts match ? and (?='' or entries.agent=?) order by bm25(memory_fts),entries.occurred_at desc,entries.id desc"))?;
-        let query = tokens
-            .iter()
-            .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        q.query_map(params![query, agent, agent], row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+        // unicode61 keeps a word glued to Hangul particles (`scratch에서`) as
+        // one token and does not expand `ß`, so each word goes raw and folded.
+        // Whole-token matches rank first; prefixes of words long enough to
+        // mean something alone only extend the list, so a flood of longer
+        // words never pushes an exact match past the caller's limit.
+        let (mut exact, mut prefix) = (Vec::new(), Vec::new());
+        for word in regex::Regex::new(r"[^\W_]+").unwrap().find_iter(query) {
+            for form in [word.as_str().to_owned(), fold(word.as_str())] {
+                let quoted = format!("\"{}\"", form.replace('"', "\"\""));
+                let letters = form.chars().filter(|c| c.is_alphanumeric()).count();
+                if letters >= 3 || (letters >= 2 && !form.is_ascii()) {
+                    prefix.push(format!("{quoted}*"));
+                }
+                exact.push(quoted);
+            }
+        }
+        let (mut found, mut seen, mut whole) = (Vec::new(), std::collections::HashSet::new(), 0);
+        for (tier, terms) in [exact, prefix].into_iter().enumerate() {
+            if terms.is_empty() {
+                continue;
+            }
+            for e in q
+                .query_map(params![terms.join(" OR "), agent, agent], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            {
+                if seen.insert(e.event_id.clone()) {
+                    found.push(e);
+                }
+            }
+            if tier == 0 {
+                whole = found.len();
+            }
+        }
+        (found, whole)
     } else {
         let repeated: Vec<_> = regex::Regex::new(r"[^\W_]+")
             .unwrap()
@@ -356,7 +385,7 @@ pub(crate) fn ranked(db: &Connection, query: &str, agent: &str) -> Result<Vec<En
                 .then(b.1.occurred_at.cmp(&a.1.occurred_at))
                 .then(b.1.ordinal.cmp(&a.1.ordinal))
         });
-        found.into_iter().map(|(_, e)| e).collect()
+        (found.into_iter().map(|(_, e)| e).collect(), usize::MAX)
     };
     let access = receipts(db).unwrap_or_default();
     let span = found.len() as f64;
@@ -378,7 +407,9 @@ pub(crate) fn ranked(db: &Connection, query: &str, agent: &str) -> Result<Vec<En
         adjusted.push((score, pos, e));
     }
     adjusted.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
+        (a.1 >= whole)
+            .cmp(&(b.1 >= whole))
+            .then(b.0.total_cmp(&a.0))
             .then(a.2.occurred_at.cmp(&b.2.occurred_at))
             .then(a.1.cmp(&b.1))
     });

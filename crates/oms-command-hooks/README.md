@@ -58,6 +58,11 @@ number from 0 to 1, and the absolute RFC3339 `reset_time` falls within the next
 seven days. The quota segment reserves `0%` and `100%` for exact endpoints,
 shows `<1%` or `>99%` near them, and rounds the remaining values to whole percentages.
 
+The Codex relay card considers sessions in date-partitioned rollout
+directories created within about 32 days plus `OMS_RELAY_MAX_AGE_SEC` (UTC,
+with no upper bound on future-dated directories). A Codex session resumed
+later than that shows no card.
+
 `assignment` reuses the task crate's complete assignment validation and
 collaboration checks. `surfaces` provides native Claude hook ownership,
 convergence, removal, fail-closed policy and drift-audit helpers. Other modules
@@ -74,9 +79,9 @@ Runtime write behavior is deliberately explicit:
 
 | Files/records | Concurrent call and interruption behavior |
 | --- | --- |
-| `.oms/hooks/events.jsonl`, `.oms/usage.jsonl`, `.oms/handoffs/consumed.jsonl` | Canonical native file locks serialize appends. Event appends also use the legacy `.events-lockdir`. Appends read only the final byte, use no-follow descriptor-relative opens and fsync. A killed append may leave a torn row; the next append begins on a fresh line. Size limits refuse further appends. |
+| `.oms/hooks/events.jsonl`, `.oms/usage.jsonl`, `.oms/handoffs/consumed.jsonl` | Canonical native file locks serialize appends. Event appends also use the legacy `.events-lockdir`. Appends read only the final byte and use no-follow descriptor-relative opens. Usage and consumed appends fsync; event appends do not, so a crash can lose trailing rows. A killed append may leave a torn row; the next append begins on a fresh line. Size limits refuse further appends. |
 | `.oms/hooks/codex-trace.jsonl` | `OMS_CODEX_HOOK_TRACE=1` enables a private 1 MiB diagnostic sidecar for configured Codex callbacks in the adopted command checkout. The writer skips busy or unsafe files, takes no lock across dispatch, and omits fsync. At the limit it skips later rows without rotating, so a full sidecar records no new failures until the operator removes it. |
-| `.oms/hooks/sessions/*.json`, panel-activity rows, HUD `ctx-*`/`git-*` cache files, daily hint/skill-dedupe state, notify session state | oms-lock plus oms-safe-fs publishes complete replacement bytes. Budget counters and per-turn skill dedupe transform under the lock; room delivery holds a separate event-directory lock across its cursor read/write. Derived hints may repeat after a crash. Independent last-writer cache updates may supersede one another. An interrupted atomic publication can leave its exclusive temporary file; destination bytes remain old or complete new bytes. |
+| `.oms/hooks/sessions/*.json`, panel-activity rows, HUD `ctx-*`/`git-*` cache files, daily hint/skill-dedupe state, notify session state | oms-lock plus oms-safe-fs publishes complete replacement bytes. Budget counters and per-turn skill dedupe transform under the lock; room delivery holds a separate event-directory lock across its cursor read/write. Derived hints may repeat after a crash. Independent last-writer cache updates may supersede one another. An interrupted atomic publication can leave its exclusive temporary file; destination bytes remain old or complete new bytes. The notify turn marker is also written without publication fsyncs, so a crash can lose that turn's timing marker and skip its notification. |
 | Config, `.oms-bak`, bridge digest backup | One outer transaction protects backup plus replacement; exact original bytes are checked again before replacement. Existing first-touch backups, including empty files, are preserved. Bridge backups must match exactly. A kill between backup and replacement leaves the backup and original config. A kill after replacement leaves the backup and the complete new config. |
 | Handoff digests and `.hook-capture-*.tmp` | Claude/Codex capture stages into a hidden non-digest file, then publishes a complete digest with task/verification/dissent context. Antigravity publishes the complete digest atomically. A kill before publication can leave a hidden staging file; it does not become the newest visible digest. Concurrent same-session captures within a second may replace the same complete digest. Journal observation follows publication, so interruption can leave a digest without its advisory journal event. |
 | Native task packets, checkpoints, failures, operation references and journal projections | The owning native producer supplies its locks, validation, CAS and recovery behavior. A later task-step failure can leave an earlier valid packet update; the hook does not fabricate a completion receipt. |
