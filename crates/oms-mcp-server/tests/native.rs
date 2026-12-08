@@ -2093,6 +2093,36 @@ fn packaged_remote_catalog(source: &Path, repo: &Path, home: &Path) {
         registry_summary(&projects(&mut catalog)),
         json!({"projects":["operator"],"binding":"catalog","readOnly":true,"leadChat":true})
     );
+
+    // Duplicate decoded aliases and unusable NUL paths are invalid maps through
+    // either inline configuration or a file (including the explicit file path).
+    let before = std::fs::read(source.join("last-call.json")).ok();
+    let duplicates = ["operator", r"\u006fperator"].map(|second_alias| {
+        format!(
+            "{{\"operator\":{},\"{second_alias}\":{}}}",
+            json!(repo),
+            json!(source)
+        )
+    });
+    let nul_path = json!({"operator":format!("{}\0suffix", repo.display())}).to_string();
+    for raw in duplicates.into_iter().chain([nul_path]) {
+        std::fs::write(&map, &raw).unwrap();
+        std::fs::set_permissions(&map, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut inline = open(generic, &[("OMS_PANEL_PROJECTS", &raw)]);
+        for client in [&mut desktop, &mut readonly, &mut inline] {
+            for args in [json!({}), json!({"cards":true})] {
+                bad(
+                    &client.tool("oms_list_projects", args),
+                    "Invalid OMS project map",
+                );
+            }
+            bad(
+                &client.tool("oms_panel_snapshot", json!({"project":"operator"})),
+                "Invalid OMS project map",
+            );
+        }
+        assert_eq!(std::fs::read(source.join("last-call.json")).ok(), before);
+    }
 }
 
 fn mcp_app_binding_boundaries() {
@@ -3087,6 +3117,33 @@ fn desktop_lead_conversations() {
             "leadRequestId":initial["leads"][seat]["requestId"],"turnId":format!("10000000-0000-4000-8000-{n:012x}"),
             "text":format!("Private fixture follow-up {n}")})
     };
+    let closes_during_action = |c: &mut Client, name: &str, args: &Value| {
+        let provider = args["provider"].as_str().unwrap();
+        let fixture = source.join(format!("lead-fixture-{provider}"));
+        let receipt: Value = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+        let op = receipt["operation"].as_str().unwrap();
+        let thread = source.join(format!("thread-{op}"));
+        let ledger = || {
+            lead_state(&source, &repo)
+                .into_iter()
+                .filter(|(path, _)| {
+                    let file = path.file_name().unwrap().to_string_lossy();
+                    file.starts_with("lead-turn-") || file.starts_with("cancel-request")
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = ledger();
+        let started = runs();
+        assert_eq!(std::fs::read_to_string(&thread).unwrap(), "open");
+        // The initial ready proof and action's first check succeed. Closure
+        // becomes visible during the final check before the write.
+        std::fs::write(&thread, "open-before-close:2").unwrap();
+        bad(&call(c, name, args, owner), "original Lead receipt changed");
+        assert_eq!(std::fs::read_to_string(&thread).unwrap(), "archived");
+        assert_eq!(ledger(), before, "closed action wrote the turn ledger");
+        assert_eq!(runs(), started, "closed action launched a provider");
+        std::fs::write(&thread, "open").unwrap();
+    };
     let lookup = |c: &mut Client, m: &Value| {
         call(
             c,
@@ -3326,6 +3383,7 @@ fn desktop_lead_conversations() {
         bad(&call(&mut c, change, &set, owner), "settings changed");
         let m = message(seat, seat + 1);
         if seat == 0 {
+            closes_during_action(&mut c, send, &m);
             fixture_settings(&source, json!({"leadRoom":true,"gate":true}));
         }
         let ack = call(&mut c, send, &m, owner);
@@ -3336,6 +3394,9 @@ fn desktop_lead_conversations() {
             let pending = payload(&call(&mut c, read, &args, owner));
             assert_eq!(pending["leads"][0]["latestTurn"]["turnId"], m["turnId"]);
             assert_eq!(pending["leads"][0]["latestTurn"]["status"], "running");
+            let mut stop = m.clone();
+            stop.as_object_mut().unwrap().remove("text");
+            closes_during_action(&mut c, "oms_stop_lead_message", &stop);
             assert!(!pending.to_string().contains("Private fixture"));
             bad(
                 &call(
@@ -3778,6 +3839,198 @@ fn desktop_lead_conversations() {
     held["mode"] = json!("write");
     bad(&call(&mut c, send, &held, owner), "stays read-only");
     assert_eq!(runs(), 9);
+    fixture_settings(&source, json!({"leadRoom":true}));
+    closed_lead_history(&mut c, &source, &repo, &message(1, 13), owner);
+    assert_eq!(runs(), 9, "closed history started a peer");
+}
+
+/// Every byte of repository state and of the fixture's Room and thread records.
+fn lead_state(source: &Path, repo: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut pending = vec![repo.join(".oms")];
+    pending.extend(
+        std::fs::read_dir(source)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                name.starts_with("lead-fixture-") || name.starts_with("thread-")
+            }),
+    );
+    let mut files = Vec::new();
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            files.push((path, bytes));
+        }
+    }
+    files.sort();
+    files
+}
+
+fn closed_lead_history(c: &mut Client, source: &Path, repo: &Path, last: &Value, owner: &str) {
+    let read = "oms_lead_conversation_status";
+    let call = |c: &mut Client, name: &str, params: &Value, thread: &str| {
+        c.call(
+            "tools/call",
+            json!({"name":name,"arguments":params,"_meta":{"threadId":thread}}),
+        )
+    };
+    let record = source.join("lead-fixture-claude");
+    let receipt: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let op = receipt["operation"].as_str().unwrap();
+    let thread = source.join(format!("thread-{op}"));
+    let scope = json!({"room":"lead-room","projectKey":last["projectKey"],"provider":"claude",
+        "leadRequestId":last["leadRequestId"]});
+    let with = |key: &str, value: Value| {
+        let mut args = scope.clone();
+        args[key] = value;
+        args
+    };
+    let asked = source.join("closed-witness-asked");
+    // Require the real frontdoor's exact refusal shape before asking for custody.
+    for state in ["closed", "archived:unexpected-stdout"] {
+        std::fs::write(&thread, state).unwrap();
+        let plain = call(c, read, &scope, owner);
+        assert!(payload(&plain)["leads"][0].get("threadState").is_none());
+        assert!(plain["result"]["_meta"]["leadConversation"]["transcript"].is_null());
+        assert!(!asked.exists(), "{state}");
+    }
+    for fault in [
+        ":unproven",
+        ":id",
+        ":state",
+        ":schema",
+        ":kind",
+        ":extra",
+        ":malformed",
+        ":empty",
+    ] {
+        std::fs::write(&thread, format!("archived{fault}")).unwrap();
+        let refused = call(c, read, &scope, owner);
+        let row = &payload(&refused)["leads"][0];
+        assert_eq!(row["status"], "unconfirmed", "{fault}");
+        assert!(row.get("threadState").is_none(), "{fault}");
+        assert!(
+            refused["result"]["_meta"]["leadConversation"]["transcript"].is_null(),
+            "{fault}"
+        );
+        bad(
+            &call(c, read, &with("turnId", last["turnId"].clone()), owner),
+            "could not be verified",
+        );
+    }
+    std::fs::write(&thread, "archived").unwrap();
+    let before = lead_state(source, repo);
+    let roster = payload(&call(c, read, &json!({"room":"lead-room"}), owner));
+    assert_eq!(roster["leads"][1]["status"], "unconfirmed");
+    assert_eq!(roster["leads"][1]["threadState"], "closed");
+    assert_eq!(roster["leads"][1]["latestTurn"], Value::Null);
+    let reopened = payload(&call(
+        c,
+        "oms_open_lead_conversations",
+        &json!({"room":"lead-room"}),
+        owner,
+    ));
+    assert_eq!(reopened["leads"][1]["threadState"], "closed");
+    // Without the exact project and request, nothing private is returned.
+    for key in ["projectKey", "leadRequestId"] {
+        let mut args = scope.clone();
+        args.as_object_mut().unwrap().remove(key);
+        let partial = call(c, read, &args, owner);
+        good(&partial);
+        let private = &partial["result"]["_meta"]["leadConversation"];
+        assert!(private["transcript"].is_null() && private.get("threadState").is_none());
+    }
+    let view = call(c, read, &scope, owner);
+    good(&view);
+    let private = &view["result"]["_meta"]["leadConversation"];
+    assert_eq!(private["status"], "unconfirmed");
+    assert_eq!(private["threadState"], "closed");
+    assert!(private.get("session").is_none());
+    let turns = private["transcript"]["turns"].as_array().unwrap();
+    assert!(!turns.is_empty() && turns.iter().all(|t| t["turnId"].is_string()));
+    assert!(!private.to_string().contains("fixture answer"));
+    for public in ["structuredContent", "content"] {
+        assert!(
+            !view["result"][public]
+                .to_string()
+                .contains("Private fixture")
+        );
+    }
+    let older = call(
+        c,
+        read,
+        &with("before", private["transcript"]["cursor"].clone()),
+        owner,
+    );
+    good(&older);
+    assert!(
+        !older["result"]["_meta"]["leadConversation"]["transcript"]
+            .to_string()
+            .contains("fixture answer"),
+        "the oldest page must not add the kickoff answer"
+    );
+    good(&call(
+        c,
+        read,
+        &with("turnId", last["turnId"].clone()),
+        owner,
+    ));
+    let mut full = with("turnId", last["turnId"].clone());
+    full["answerPage"] = json!("");
+    bad(&call(c, read, &full, owner), "could not be verified");
+    let mut stream = with("turnId", last["turnId"].clone());
+    stream["cursor"] = json!(0);
+    for (name, args) in [
+        ("oms_send_lead_message", {
+            let mut send = last.clone();
+            send["turnId"] = json!("10000000-0000-4000-8000-0000000000ff");
+            send
+        }),
+        (
+            "oms_stop_lead_message",
+            with("turnId", last["turnId"].clone()),
+        ),
+        ("oms_read_lead_stream", stream),
+        ("oms_lead_settings", scope.clone()),
+        ("oms_update_lead_settings", {
+            let mut update = scope.clone();
+            update["revision"] = json!("0".repeat(64));
+            update["model"] = Value::Null;
+            update["effort"] = Value::Null;
+            update
+        }),
+    ] {
+        bad(&call(c, name, &args, owner), "could not be verified");
+    }
+    bad(
+        &call(c, read, &scope, "01900000-0000-7000-8000-0000000000aa"),
+        "current Main",
+    );
+    bad(
+        &call(c, read, &with("projectKey", json!("f".repeat(64))), owner),
+        "project changed",
+    );
+    assert_eq!(lead_state(source, repo), before, "closed reads wrote state");
+    // Archive custody still needs the original owned kickoff and live receipt.
+    let answer = repo
+        .join(".oms/artifacts/mcp")
+        .join(op)
+        .join("answers/fixture.md");
+    let saved = std::fs::read(&answer).unwrap();
+    std::fs::write(&answer, "## Output\nempty failure\n## Exit\n7\n").unwrap();
+    let lost = call(c, read, &scope, owner);
+    assert!(payload(&lost)["leads"][0].get("threadState").is_none());
+    assert!(lost["result"]["_meta"]["leadConversation"]["transcript"].is_null());
+    std::fs::write(&answer, saved).unwrap();
+    let mut foreign = receipt.clone();
+    foreign["room"] = json!("foreign");
+    std::fs::write(&record, foreign.to_string()).unwrap();
+    let lost = call(c, read, &scope, owner);
+    assert!(lost["result"]["_meta"]["leadConversation"]["transcript"].is_null());
+    std::fs::write(&record, receipt.to_string()).unwrap();
 }
 
 fn lead_turn_failure_degrades_per_row() {
@@ -11184,8 +11437,58 @@ fn fake_oms() {
             return;
         }
         if args.iter().any(|a| a == "context") {
+            // "archived[:fault]" refuses like the native closed log, then answers the typed witness.
+            let state = std::fs::read_to_string(&thread).unwrap_or_default();
+            let archived = state.strip_prefix("archived");
+            if args.iter().any(|a| a == "--closed-witness") {
+                let fault = archived.expect("witness asked without the closed refusal");
+                std::fs::write(source.join("closed-witness-asked"), fault).unwrap();
+                let mut proof =
+                    json!({"schema":1,"kind":"closed-live-thread","thread":id,"state":"closed"});
+                match fault {
+                    "" => (),
+                    ":id" => proof["thread"] = json!("op-other"),
+                    ":state" => proof["state"] = json!("open"),
+                    ":schema" => proof["schema"] = json!(2),
+                    ":kind" => proof["kind"] = json!("closed-thread"),
+                    ":extra" => proof["text"] = json!("cause"),
+                    ":malformed" => proof = json!("closed"),
+                    ":empty" => return,
+                    // Closed-only, missing or bad-live logs fail in the thread owner.
+                    ":unproven" => {
+                        eprintln!("error: thread has no closed live witness");
+                        std::process::exit(2);
+                    }
+                    other => panic!("unknown witness fault {other}"),
+                }
+                println!("{proof}");
+                return;
+            }
             assert!(args.iter().any(|a| a == "--require-open"));
-            if std::fs::read_to_string(thread).ok().as_deref() != Some("open") {
+            if let Some(remaining) = state.strip_prefix("open-before-close:") {
+                let remaining: usize = remaining.parse().unwrap();
+                let next = if remaining == 1 {
+                    "archived".into()
+                } else {
+                    format!("open-before-close:{}", remaining - 1)
+                };
+                std::fs::write(&thread, next).unwrap();
+                println!("Open collaboration note");
+                return;
+            }
+            if let Some(fault) = archived {
+                if fault == ":unexpected-stdout" {
+                    println!(" ");
+                }
+                eprintln!("error: thread is closed");
+                eprintln!("hint: run `oms thread --help` for usage");
+                std::process::exit(2);
+            }
+            if state == "closed" {
+                eprintln!("error: thread is closed");
+                std::process::exit(2);
+            }
+            if state != "open" {
                 std::process::exit(2);
             }
             println!("Open collaboration note");

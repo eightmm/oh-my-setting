@@ -1391,8 +1391,15 @@ fn configured_projects_with_map_path() -> PanelResult<(BTreeMap<String, PathBuf>
     if raw.len() > 16384 {
         return Err(invalid.into());
     }
+    // Reject duplicate decoded aliases before BTreeMap deserialization can
+    // replace their earlier target, matching the desktop registry writer.
+    oms_context::parse_json_bounded(raw.as_bytes(), 16384).map_err(|_| invalid)?;
     let map: BTreeMap<String, PathBuf> = serde_json::from_str(&raw).map_err(|_| invalid)?;
-    if map.is_empty() || map.len() > 128 || map.iter().any(|(id, p)| !alias(id) || !p.is_absolute())
+    if map.is_empty()
+        || map.len() > 128
+        || map.iter().any(|(id, p)| {
+            !alias(id) || !p.is_absolute() || p.as_os_str().as_encoded_bytes().contains(&0)
+        })
     {
         return Err(invalid.into());
     }
@@ -3103,8 +3110,17 @@ impl Server<'_> {
     }
 
     fn lead_thread_open(&self, repo: &Path, operation: &str) -> PanelResult<bool> {
+        let witness = self.require_open_thread(repo, operation)?;
+        Ok(witness.code == 0 && !witness.stdout.is_empty())
+    }
+
+    fn require_open_thread(
+        &self,
+        repo: &Path,
+        operation: &str,
+    ) -> PanelResult<crate::command::Captured> {
         let path = repo.to_str().ok_or("Repository path is not UTF-8.")?;
-        let witness = self.command(
+        self.command(
             &[
                 "thread",
                 "--repo",
@@ -3121,9 +3137,32 @@ impl Server<'_> {
             ],
             repo,
             Duration::from_secs(5),
-        )?;
+        )
+    }
 
-        Ok(witness.code == 0 && !witness.stdout.is_empty())
+    /// Archive custody comes only from the thread owner's typed proof of the
+    /// original native opening; a `--require-open` refusal merely asks for it.
+    fn lead_thread_closed(&self, repo: &Path, operation: &str) -> PanelResult<bool> {
+        let path = repo.to_str().ok_or("Repository path is not UTF-8.")?;
+        let proof = self.command(
+            &[
+                "thread",
+                "--repo",
+                path,
+                "--id",
+                operation,
+                "context",
+                "--closed-witness",
+            ],
+            repo,
+            Duration::from_secs(5),
+        )?;
+        Ok(proof.code == 0
+            && proof.stdout_bytes == proof.stdout.len()
+            && oms_context::parse_json_bounded(proof.stdout.as_bytes(), 512).is_ok()
+            && crate::value::from_str(&proof.stdout).is_ok_and(|v: Value| {
+                v == json!({"schema":1,"kind":"closed-live-thread","thread":operation,"state":"closed"})
+            }))
     }
 
     fn lead_conversations(
@@ -3417,14 +3456,33 @@ impl Server<'_> {
                 // validates the log's exact ID and closed marker. A live thread
                 // created by start_bound_peer has its opening collaboration note.
                 bound()?;
-                if !self.lead_thread_open(repo, &operation)? {
-                    return Ok(("unconfirmed", None));
+                let thread = self.require_open_thread(repo, &operation)?;
+                if thread.code != 0 || thread.stdout.is_empty() {
+                    // "closed" stays internal: the public status remains unconfirmed.
+                    let archived = prior["status"] == "started"
+                        && thread.code == 2
+                        && thread.stdout_bytes == 0
+                        && thread.stderr
+                            == "error: thread is closed\nhint: run `oms thread --help` for usage\n"
+                        && self.lead_thread_closed(repo, &operation)?;
+                    return Ok((if archived { "closed" } else { "unconfirmed" }, None));
                 }
                 let kickoff_answer =
                     (selected.is_some() && !settings && !full_answer).then_some(answer);
                 Ok(("ready", kickoff_answer))
             };
-            let (status, kickoff_answer) = resolve().unwrap_or(("unconfirmed", None));
+            let (mut status, kickoff_answer) = resolve().unwrap_or(("unconfirmed", None));
+            let archived = status == "closed";
+            if archived {
+                status = "unconfirmed";
+            }
+            // Closed history is readable only for the exact selection the viewer holds.
+            let view = archived
+                && name == LEAD_STATUS
+                && selected.is_some()
+                && !full_answer
+                && args["projectKey"].is_string()
+                && args["leadRequestId"] == request;
             if (settings || matches!(name, SEND_LEAD | STOP_LEAD) || full_answer)
                 && args["leadRequestId"] != request
             {
@@ -3432,13 +3490,14 @@ impl Server<'_> {
             }
             if (settings
                 || matches!(name, SEND_LEAD | STOP_LEAD)
-                || args.get("turnId").is_some()
-                || args.get("before").is_some())
+                || !view && (args.get("turnId").is_some() || args.get("before").is_some()))
                 && status != "ready"
             {
                 return Err("The original Lead conversation could not be verified.".into());
             }
-            let mut transcript = if let Some(answer) = kickoff_answer {
+            let mut transcript = if view {
+                json!({"turns":[],"cursor":Value::Null,"hasMore":false})
+            } else if let Some(answer) = kickoff_answer {
                 oms_scrub::outbound_page(
                     &answer,
                     crate::MAX_ANSWER,
@@ -3473,7 +3532,7 @@ impl Server<'_> {
                         if !valid(&live)
                             || live["operation"] != kickoff
                             || live["assignedAt"] != prior["assignedAt"]
-                            || ((settings || full_answer)
+                            || ((settings || full_answer || matches!(name, SEND_LEAD | STOP_LEAD))
                                 && !self.lead_thread_open(repo, kickoff)?)
                         {
                             return Err("The original Lead receipt changed.".into());
@@ -3529,9 +3588,32 @@ impl Server<'_> {
                     }
                 }
             }
+            if view {
+                let kickoff = prior["operation"]
+                    .as_str()
+                    .ok_or("The original Lead receipt is unavailable.")?;
+                let binding =
+                    crate::storage::hash(json!([&digest[..32], room, request]).to_string());
+                let conversation =
+                    lead_turns::Conversation::open(repo, kickoff, &binding, &prior, provider)?;
+                // Stored app turns only. Every proof, including the closed
+                // witness, is repeated after the last private read.
+                turn = conversation.exchange(self, LEAD_STATUS, args, &mut transcript, || {
+                    if !matches!(resolve(), Ok(("closed", _))) {
+                        return Err("The original Lead receipt changed.".into());
+                    }
+                    bound()
+                })?;
+            }
             row["status"] = json!(status);
+            if archived {
+                row["threadState"] = json!("closed");
+            }
             if selected.is_some() && private.is_none() {
                 let mut conv = json!({"room":room,"provider":provider,"requestId":request,"status":status,"transcript":transcript});
+                if view {
+                    conv["threadState"] = json!("closed");
+                }
                 if let Some(session) = session {
                     conv["session"] = session;
                 }

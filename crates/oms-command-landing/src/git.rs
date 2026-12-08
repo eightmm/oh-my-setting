@@ -64,10 +64,6 @@ pub(crate) fn process(
         match reactor.poll(id, Duration::from_millis(25))? {
             Progress::Pending(_) => {}
             Progress::Complete(done) => {
-                require(
-                    done.cleanup_complete() && done.output_complete(),
-                    "command cleanup or output is incomplete",
-                )?;
                 let code = match done.stop {
                     Some(StopReason::Cancelled) => 130,
                     Some(StopReason::Deadline) => 124,
@@ -75,6 +71,20 @@ pub(crate) fn process(
                     Some(_) => 2,
                     None => done.exit.map_or(2, |v| v.shell_code()),
                 };
+                if !done.cleanup_complete() || !done.output_complete() {
+                    // Cancellation can cut capture before EOF. Preserve its
+                    // classification without admitting incomplete evidence.
+                    let cancelled =
+                        code == 130 || interrupted.load(std::sync::atomic::Ordering::Relaxed);
+                    return Err(Error::new(
+                        if cancelled { 130 } else { 2 },
+                        if cancelled {
+                            "command interrupted; cleanup or output is incomplete"
+                        } else {
+                            "command cleanup or output is incomplete"
+                        },
+                    ));
+                }
                 return Ok(Execution {
                     code,
                     stdout: done.stdout.bytes,
@@ -312,6 +322,10 @@ impl<'a> Git<'a> {
                 None,
                 &[],
             )?;
+            check(self.interrupted)?;
+            if output.code == 130 {
+                return Err(Error::new(130, "Git transport inspection interrupted"));
+            }
             if output.code != 0 && kind == "--worktree" {
                 continue;
             }
