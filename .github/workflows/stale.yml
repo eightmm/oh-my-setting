@@ -25,19 +25,19 @@ jobs:
           debug-only: ${{ github.event_name != 'schedule' }}
           days-before-stale: 60
           days-before-close: 14
+          # Issues are only marked, never closed automatically: maintained work
+          # such as roadmap epics can lack every exemption signal below, and the
+          # pinned action has no Projects check. Maintainers close issues by hand.
+          days-before-issue-close: -1
           stale-issue-message: >-
             This issue has had no activity for 60 days and is marked stale.
-            It will be closed after 14 more days without activity. Comment or
-            update it to remove the stale status; you can request reopening if
-            it is closed and still relevant.
+            It will not be closed automatically. Comment or update it to remove
+            the stale status, or close it if it is no longer relevant.
           stale-pr-message: >-
             This pull request has had no activity for 60 days and is marked
             stale. It will be closed after 14 more days without activity. Comment
             or update it to remove the stale status; you can reopen it if it is
             closed and still relevant.
-          close-issue-message: >-
-            Closed after 14 days without activity while marked stale. Please
-            request reopening if this issue is still relevant.
           close-pr-message: >-
             Closed after 14 days without activity while marked stale. Please
             reopen this pull request if it is still relevant.
