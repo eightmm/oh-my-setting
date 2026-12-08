@@ -868,13 +868,56 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
         section: &str,
         interrupted: &AtomicBool,
     ) -> oms_command_autonomy::Result<Value> {
-        if section != "acceptance" {
+        if !["acceptance", "ci"].contains(&section) {
             return Err(autonomy_error(2, "native discovery section unavailable"));
         }
         let services =
             crate::services_runtime::RuntimeServices::new(self.interrupted, &self.source)
                 .map_err(|e| autonomy_error(2, e))?;
         let roots = oms_runtime::Services::resolve_roots(&services, repo, repo.as_os_str())?;
+        if section == "ci" {
+            let observed =
+                oms_command_landing::ci::discovery::rows(&roots.state_repo, 16, interrupted)
+                    .map_err(|e| autonomy_error(e.code, e.message))?;
+            let mut rejected = observed.rejected;
+            let mut complete = observed.complete;
+            let mut items = Vec::new();
+            for row in observed.items {
+                match row
+                    .json(false)
+                    .ok()
+                    .and_then(|raw| oms_command_autonomy::value::parse(&raw).ok())
+                {
+                    Some(row) => items.push(row),
+                    None => {
+                        rejected += 1;
+                        complete = false;
+                    }
+                }
+            }
+            loop {
+                let unavailable = items.is_empty() && (!complete || observed.scanned > 0);
+                let projection = serde_json::json!({
+                    "status": if unavailable { "unavailable" } else { "available" },
+                    "reason": if unavailable { Some("no usable recorded CI evidence") } else { None },
+                    "coverage": {
+                        "complete": complete,
+                        "scanned": observed.scanned,
+                        "rejected": rejected,
+                        "selected": items.len(),
+                        "scope": "recorded-observations",
+                        "current_head_verified": false,
+                        "gap": observed.gap,
+                    },
+                    "items": items,
+                });
+                if oms_command_autonomy::value::canonical(&projection)?.len() <= 4096 {
+                    return Ok(projection);
+                }
+                items.pop();
+                complete = false;
+            }
+        }
         let runtime = oms_runtime::storage::Runtime::open(
             &roots.execution_repo,
             &roots.state_repo,
@@ -7774,6 +7817,187 @@ done
                 .code,
             130
         );
+    }
+
+    #[test]
+    fn autonomy_ci_discovery_reports_evidence_and_gaps() {
+        let launch = |case: &str, ledger: Option<&Path>, state: Option<&Path>| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "services_control::tests::autonomy_ci_discovery_reports_evidence_and_gaps",
+                    "--nocapture",
+                ])
+                .env("OMS_CI_DISCOVERY_TEST_ISOLATED", "1")
+                .env("OMS_CI_DISCOVERY_TEST_CASE", case)
+                .env_remove("OMS_CI_LEDGER")
+                .env_remove("OMS_STATE_REPO");
+            if let Some(ledger) = ledger {
+                command.env("OMS_CI_LEDGER", ledger);
+            }
+            if let Some(state) = state {
+                command.env("OMS_STATE_REPO", state);
+            }
+            let out = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stdout}{stderr}");
+            assert!(stdout.contains("1 passed;"), "{stdout}{stderr}");
+        };
+        if std::env::var_os("OMS_CI_DISCOVERY_TEST_ISOLATED").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+        {
+            launch("", None, None);
+            return;
+        }
+        let repo = Tmp::repo(&[("a", "x")]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let control = services(&stop, repo.path(), Vec::new());
+        let read = || control.discovery_section(repo.path(), "ci", &stop);
+        match std::env::var("OMS_CI_DISCOVERY_TEST_CASE")
+            .unwrap_or_default()
+            .as_str()
+        {
+            "reject-override" => {
+                assert!(read().is_err());
+                return;
+            }
+            "state-root" => {
+                let evidence = read().unwrap();
+                assert_eq!(evidence["items"][0]["branch"], "shared-state");
+                assert_eq!(evidence["coverage"]["complete"], true);
+                assert!(!repo.path().join(".oms/ci.jsonl").exists());
+                return;
+            }
+            // ci-status writes the override; exact attempts always land in
+            // the state ledger, so an override never hides that ledger.
+            "override-and-state" => {
+                let evidence = read().unwrap();
+                assert_eq!(evidence["status"], "available", "{evidence}");
+                assert_eq!(evidence["items"][0]["kind"], "exact-run-attempt");
+                assert_eq!(evidence["coverage"]["complete"], true);
+                return;
+            }
+            "override-state-unread" => {
+                let evidence = read().unwrap();
+                assert_eq!(evidence["items"][0]["branch"], "override");
+                assert_eq!(evidence["coverage"]["complete"], false);
+                assert_eq!(evidence["coverage"]["gap"], "state CI ledger unreadable");
+                return;
+            }
+            _ => {}
+        }
+        assert!(read().is_err());
+        std::fs::create_dir_all(repo.path().join(".oms")).unwrap();
+        let ledger = repo.path().join(".oms/ci.jsonl");
+        let row = |branch: &str, status: &str| {
+            serde_json::json!({
+                "schema": 1,
+                "branch": branch,
+                "sha": "a".repeat(40),
+                "status": status,
+                "conclusion": "failure",
+            })
+        };
+        let write = |rows: &[Value]| {
+            let raw = rows
+                .iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>();
+            std::fs::write(&ledger, raw).unwrap();
+        };
+        let withheld = ["gh", "p_", &"x".repeat(36)].concat();
+        write(&[
+            row("main", "completed"),
+            row("empty-status", ""),
+            row(&withheld, "completed"),
+        ]);
+        let evidence = read().unwrap();
+        assert_eq!(evidence["status"], "available");
+        assert_eq!(evidence["items"].as_array().unwrap().len(), 1);
+        assert_eq!(evidence["items"][0]["branch"], "main");
+        assert_eq!(evidence["coverage"]["rejected"], 2);
+        assert_eq!(evidence["coverage"]["complete"], false);
+        assert_eq!(evidence["coverage"]["current_head_verified"], false);
+        assert!(!evidence.to_string().contains(&withheld));
+
+        // A corrupt ledger is different from a successful empty observation.
+        std::fs::write(&ledger, b"invalid\n").unwrap();
+        assert_eq!(read().unwrap()["status"], "unavailable");
+        std::fs::write(&ledger, b"").unwrap();
+        let empty = read().unwrap();
+        assert_eq!(empty["status"], "available");
+        assert_eq!(empty["coverage"]["complete"], true);
+
+        let many = (0..32)
+            .map(|n| row(&format!("branch-{n}"), "completed"))
+            .collect::<Vec<_>>();
+        write(&many);
+        let bounded = read().unwrap();
+        assert!(
+            oms_command_autonomy::value::canonical(&bounded)
+                .unwrap()
+                .len()
+                <= 4096
+        );
+        assert_eq!(bounded["coverage"]["complete"], false);
+        assert!(!bounded["items"].as_array().unwrap().is_empty());
+
+        // Read a real file larger than the producer bound, not just a sliced
+        // parser input. Its final complete observation must still be usable.
+        let mut large = vec![b'x'; 256 * 1024 + 32];
+        large.push(b'\n');
+        large.extend(format!("{}\n", row("tail", "completed")).as_bytes());
+        std::fs::write(&ledger, large).unwrap();
+        let tail = read().unwrap();
+        assert_eq!(tail["items"][0]["branch"], "tail");
+        assert_eq!(tail["coverage"]["complete"], false);
+
+        write(&[row("shared-state", "completed")]);
+        launch("state-root", None, Some(repo.path()));
+        let exact = serde_json::json!({
+            "schema": 1,
+            "kind": "exact-run-attempt",
+            "status": "queued",
+            "conclusion": null,
+            "identity": {
+                "repository": "example/repository",
+                "head_sha": "b".repeat(40),
+                "workflow_id": 1,
+                "run_id": 2,
+                "run_attempt": 1,
+            },
+        });
+        write(&[exact]);
+        let override_ledger = repo.path().join("override.jsonl");
+        std::fs::write(&override_ledger, b"").unwrap();
+        launch(
+            "override-and-state",
+            Some(&override_ledger),
+            Some(repo.path()),
+        );
+        launch("reject-override", Some(Path::new("")), None);
+        launch("reject-override", Some(Path::new("relative.jsonl")), None);
+        let linked = repo.path().join("linked-ledger-parent");
+        std::os::unix::fs::symlink(repo.path().join(".oms"), &linked).unwrap();
+        launch("reject-override", Some(&linked.join("ci.jsonl")), None);
+
+        std::fs::remove_file(&ledger).unwrap();
+        std::os::unix::fs::symlink(repo.path().join("a"), &ledger).unwrap();
+        assert!(read().is_err());
+        std::fs::write(
+            &override_ledger,
+            format!("{}\n", row("override", "completed")),
+        )
+        .unwrap();
+        launch(
+            "override-state-unread",
+            Some(&override_ledger),
+            Some(repo.path()),
+        );
+        stop.store(true, Ordering::Release);
+        assert_eq!(read().unwrap_err().code, 130);
     }
 
     #[test]

@@ -3291,6 +3291,7 @@ mod tests {
         calls: std::sync::atomic::AtomicUsize,
         worker_return: AtomicBool,
         cleanup: AtomicBool,
+        ci_interrupted: AtomicBool,
     }
     impl oms_command_plan::Services for AdaptiveHost {
         fn group_membership_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
@@ -3350,6 +3351,13 @@ mod tests {
             Ok(work.into())
         }
         fn discovery_section(&self, _: &Path, section: &str, _: &AtomicBool) -> Result<Value> {
+            if section == "ci"
+                && self
+                    .ci_interrupted
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(Error::new(130, "interrupted"));
+            }
             require(section == "acceptance", "unsupported fixture discovery")?;
             Ok(self.coverage.lock().unwrap().clone())
         }
@@ -3369,6 +3377,10 @@ mod tests {
             stop: &AtomicBool,
         ) -> Result<crate::CommandResult> {
             if call.tool == "fail-ledger" {
+                // Only the discovery listing reads stdout; an empty ledger.
+                return Ok((0, b"[]".to_vec(), vec![]));
+            }
+            if call.tool == "agent-memory" {
                 return Ok((0, vec![], vec![]));
             }
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3881,6 +3893,20 @@ mod tests {
             "stop preserves evidence"
         );
         assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Inspection reports an unavailable producer as a gap, but an
+        // interrupted producer cancels the public command.
+        let mut inspect = Args::default();
+        inspect.set("action", "inspect");
+        inspect.set("expected-decision-sha256", stopped.sha256());
+        let shown = decide(&ctx, &inspect, &mut row, &raw, None).unwrap();
+        assert!(
+            String::from_utf8_lossy(&shown.stdout)
+                .contains("native producer projection unavailable")
+        );
+        host.ci_interrupted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = decide(&ctx, &inspect, &mut row, &raw, None).err().unwrap();
+        assert_eq!(err.code, 130, "{}", err.message);
     }
 
     #[test]
