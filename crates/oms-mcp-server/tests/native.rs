@@ -2093,6 +2093,36 @@ fn packaged_remote_catalog(source: &Path, repo: &Path, home: &Path) {
         registry_summary(&projects(&mut catalog)),
         json!({"projects":["operator"],"binding":"catalog","readOnly":true,"leadChat":true})
     );
+
+    // Duplicate decoded aliases and unusable NUL paths are invalid maps through
+    // either inline configuration or a file (including the explicit file path).
+    let before = std::fs::read(source.join("last-call.json")).ok();
+    let duplicates = ["operator", r"\u006fperator"].map(|second_alias| {
+        format!(
+            "{{\"operator\":{},\"{second_alias}\":{}}}",
+            json!(repo),
+            json!(source)
+        )
+    });
+    let nul_path = json!({"operator":format!("{}\0suffix", repo.display())}).to_string();
+    for raw in duplicates.into_iter().chain([nul_path]) {
+        std::fs::write(&map, &raw).unwrap();
+        std::fs::set_permissions(&map, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut inline = open(generic, &[("OMS_PANEL_PROJECTS", &raw)]);
+        for client in [&mut desktop, &mut readonly, &mut inline] {
+            for args in [json!({}), json!({"cards":true})] {
+                bad(
+                    &client.tool("oms_list_projects", args),
+                    "Invalid OMS project map",
+                );
+            }
+            bad(
+                &client.tool("oms_panel_snapshot", json!({"project":"operator"})),
+                "Invalid OMS project map",
+            );
+        }
+        assert_eq!(std::fs::read(source.join("last-call.json")).ok(), before);
+    }
 }
 
 fn mcp_app_binding_boundaries() {
@@ -11920,6 +11950,23 @@ fn main() {
         ("start_forwards_resolved_oms", start_forwards_resolved_oms),
         ("path_resolution_runs_native", path_resolution_runs_native),
     ];
+    // In-process servers read the host's desktop project map when no project is
+    // pinned; a real map would redirect their calls away from the fixture. Rerun
+    // once with that configuration withheld instead of mutating this process.
+    if std::env::var_os("OMS_NATIVE_MCP_ISOLATED").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(&args[1..])
+            .env("OMS_NATIVE_MCP_ISOLATED", "1")
+            .env_remove("OMS_PANEL_PROJECTS")
+            .env_remove("OMS_PANEL_PROJECTS_FILE")
+            .env(
+                "XDG_CONFIG_HOME",
+                std::env::temp_dir().join(format!("oms-native-mcp-config-{}", std::process::id())),
+            )
+            .status()
+            .unwrap();
+        std::process::exit(status.code().unwrap_or(1));
+    }
     let mut failed = 0;
     for (name, test) in cases {
         if args.get(1).is_some_and(|s| s != "--case") || args.get(2).is_some_and(|s| s != name) {

@@ -1034,29 +1034,28 @@ not imply a panel quota or context reader. Hook activity and reported usage rema
 observations: a recent activity write is not process liveness, task ownership, a lease
 or acceptance evidence.
 
-`oms panel --metrics` reports retained owner decisions for write tasks by provider and
-model, counting a task once per model it touched and grouping attempts without a
-recorded model as `unknown`.
+`oms panel --metrics` aggregates the retained lifecycle projection for write workers,
+excluding task IDs that start with `preflight-`. It uses the full retained projection,
+independently of the Board's recent display window. The plain-text summary reports
+implementation calls, completed calls, failed calls and additional rounds. Additional
+rounds count attempts after the first for each task ID; they do not establish why a
+task was repeated.
 
-`oms panel --metrics` also carries `route_history` (in `--json` and as `route` lines): write
-attempts grouped by role (`panel_purpose`) x provider x model x effort (`panel_effort`,
-`unrecorded` when absent) with attempts, admitted, rejected, reworked, admit rate over
-decided tasks and median reported tokens. `--min-samples N` (default 3) hides groups with
-fewer than N decided tasks and says how many. Per role, a `suggest` line names the best
-admit rate among shown groups; it is reported history for a person to weigh, never a
-routing decision, and nothing is applied or stored.
+`--json` adds the number of distinct implementation task IDs and call counts by
+provider. It also reports the number of task IDs with a recorded `peer-review` or
+`review` artifact, completed Plan tasks, and p50/p90 elapsed seconds for terminal
+attempts with valid timestamps.
+Implementation completion means state `done`; failure counts `failed`, `timed_out`
+and `abandoned`. The success rate is completed calls divided by completed plus failed
+calls. It stays `null` below `--min-samples N` (default 3); duration samples are counted
+separately. A recorded review does not establish a passed review or owner acceptance.
 
-From the same rows, `--metrics` adds `role_fold_audit` and `model_preference` (JSON keys next
-to `route_history`; `fold ...` and `model preference ...` text lines after the `route` lines).
-The fold audit lists per role attempts, decided tasks and admit rate (withheld under
-`--min-samples`), the roles from `roles/` never used in the window, and role pairs whose
-rarer member shares a task at least 80% of the time (`OMS_FOLD_CO_OCCURRENCE`, with at least
-`--min-samples` tasks). It is headed "fold candidates (reported history, not a decision)":
-fold one role at a time and keep it only if the folded version measures worse. The model
-preference puts a role's provider/model groups side by side (each with at least
-`--min-samples` decided tasks; two groups needed) with admit rate, median reported tokens
-and the best-to-worst admit-rate gap, or "no clear difference" under 15 points
-(`OMS_MODEL_GAP_NOISE`). Both thresholds are estimates.
+`--since DURATION` filters implementation attempts by creation time, review artifacts
+by their recorded timestamp, and completed Plan tasks by their last update time.
+Those counts therefore describe different recorded events. Retention and source
+acquisition still limit the available history; reading the retained projection does
+not certify a lifetime total or recover removed records. Metrics are historical
+observations and confer no routing, approval or publication authority.
 
 On a capable terminal the sidebar animates live-state indicators at four frames per
 second using the cached snapshot. Borders and role dividers stay still. Only changed
@@ -1453,8 +1452,11 @@ accounts by active `provider:id` cooldown, decayed error penalty, 10-point weekl
 buckets (unknown readings placed after measured ones), `spread` running worker counts
 (`panel_account`) in the current repository, and registry order (`policy: spread` applies
 even when `--to PROVIDER` is given as long as no account is pinned). Accounts at 90% weekly
-usage are ineligible during implicit/tier selection (explicit `--to` / `--account`
-waives the 90% quota cap); missing, stale or malformed readings remain eligible. Pass
+usage are ineligible during implicit/tier selection, and so is a Codex account whose latest
+rate-limit observation (by its timestamp, among the four most recently written rollouts) shows
+its 5-hour window at 100% or more, observed within the last 5 hours and resetting inside that
+window (explicit `--to` / `--account` waives both caps); missing,
+stale or malformed readings remain eligible. Pass
 `--account ID` (with `--to PROVIDER` or `--continue`) or `--to PROVIDER:account=ID` on
 `panel --dispatch`, `peer-ask`, `peer-review`, `peer-delegate`, `consult`, `advise`, or
 `agent-call` to pin a registered account (`antigravity` rejects account selectors with
@@ -3270,6 +3272,9 @@ New event kinds need a current reader: install the same SHA and restart panel pr
 
 Installed prompt/edit hooks deliver at the next safe point. Idle sessions must
 poll or reach a safe point; there is no vendor-independent push/wakeup promise.
+An edit hook searches rooms only for a session with a binding signal (`OMS_ROOM_ID`,
+`OMS_ROOM_PARTICIPANT`, or a thread its prompt hook recorded); a session enrolled
+without one gets its first mail at the next prompt.
 Provider inventory reports native hook wiring as unverified. MCP reuses the
 existing twelve core tools: `oms_peer_start` message/ack with `thread` and
 `participant`, plus `to_participant`, `reply_to`, `message_id`, `message_kind`

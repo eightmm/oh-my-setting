@@ -144,13 +144,12 @@ fn publish(
                     "memory source changed during journal publication; retry the batch",
                 );
             }
-            let mut next = if source.is_empty() && !s.shared.exists() {
+            let next = if source.is_empty() && !s.shared.exists() {
                 s.initial().into_bytes()
             } else {
                 source.clone()
             };
-            next.extend(records);
-            Ok(next)
+            Ok(store::appended(next, &records))
         })?;
     }
     drop(_guard);

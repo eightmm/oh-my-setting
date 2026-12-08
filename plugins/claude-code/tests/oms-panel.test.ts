@@ -1,6 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { MAX_STDOUT_CHARS, bodyLines, clean, headerLines, parseDashboard, shown } from '../hooks/view.js'
+import { register } from '../hooks/register.js'
 import { DASHBOARD, DEGRADED } from './fixture.ts'
 
 // What Claude Code passes to a ui.render hook for this pane, apart from the app
@@ -248,6 +249,109 @@ test('a pane drawn before any read says so and reads on r', async ($, on) => {
   await ui.press({ key: 'refresh' })
   expect(runs.length).toBe(1)
   expect(await ui.find({ type: 'Text', text: 'Goal: operator fixture' })).toBeDefined()
+})
+
+// The native test app cannot fire ui.close directly. Capture the real hooks and
+// control callback delivery, including callbacks already queued when cancelled.
+function lifecycleHarness(
+  cwd: () => Promise<string> = async () => '/work',
+  reply: () => Promise<unknown> = async () => ok(DASHBOARD).value,
+) {
+  const handlers = new Map<string, any>()
+  const scheduled: Array<{ callback: () => unknown; cancelled: boolean; cancel: () => void }> = []
+  const polling: typeof scheduled = []
+  const runs: string[][] = []
+  const buttons = new Map<string, () => unknown>()
+  const clock = (queue: typeof scheduled) => (_delay: number, callback: () => unknown) => {
+    const handle = { callback, cancelled: false, cancel() { this.cancelled = true } }
+    queue.push(handle)
+    return handle
+  }
+  register((name: string, ...args: any[]) => handlers.set(name, args.at(-1)))
+  const app = {
+    session: { cwd },
+    clock: { after: clock(scheduled), every: clock(polling) },
+    process: { run: async (argv: string[]) => { runs.push(argv); return reply() } },
+    ui: {
+      open: async () => ({}), invalidate() {},
+      resolve: () => ({
+        Box: (props: unknown) => props, Text: (props: unknown) => props,
+        Button: (props: any) => { buttons.set(props.key, props.onPress); return props },
+      }),
+    },
+  }
+  return {
+    scheduled, polling, runs, buttons,
+    open: () => handlers.get('command.run')(app),
+    close: (id = 'oms-panel') => handlers.get('ui.close')(app, { id }, async (e: unknown) => e),
+    draw: () => handlers.get('ui.render')(app, PANE, async () => ({})),
+  }
+}
+
+test('closing the pane cancels deferred reads and rejects callbacks already queued', async () => {
+  const h = lifecycleHarness()
+  await h.close()
+  await h.open()
+  await h.draw()
+  const initial = h.scheduled[0], poll = h.polling[0], oldRefresh = h.buttons.get('refresh')!
+  await h.close('another-pane')
+  expect(initial.cancelled).toBe(false)
+  expect(poll.cancelled).toBe(false)
+  await h.close()
+  expect(initial.cancelled).toBe(true)
+  expect(poll.cancelled).toBe(true)
+  await initial.callback()
+  await poll.callback()
+  await oldRefresh()
+  expect(h.runs.length).toBe(0)
+
+  await h.open()
+  await h.scheduled[1].callback()
+  expect(h.runs.length).toBe(1)
+  await h.draw()
+  await h.buttons.get('refresh')!()
+  expect(h.runs.length).toBe(2)
+  expect(h.runs[0]).toEqual(['oms', 'dashboard', '--repo', '/work', '--json'])
+  await h.close()
+})
+
+test('closing while the session directory is pending prevents a process launch', async () => {
+  let release!: (cwd: string) => void
+  const directory = new Promise<string>(resolve => { release = resolve })
+  const h = lifecycleHarness(() => directory)
+  await h.close()
+  await h.open()
+  const pending = h.scheduled[0].callback()
+  await h.close()
+  release('/work')
+  await pending
+  expect(h.runs.length).toBe(0)
+
+  await h.open()
+  await h.scheduled[1].callback()
+  expect(h.runs.length).toBe(1)
+  await h.close()
+})
+
+test('closing leaves a process already started to finish and allows reopening', async () => {
+  let launched!: () => void, finish!: (value: unknown) => void
+  const started = new Promise<void>(resolve => { launched = resolve })
+  const result = new Promise<unknown>(resolve => { finish = resolve })
+  const h = lifecycleHarness(async () => '/work', () => { launched(); return result })
+  await h.close()
+  await h.open()
+  const pending = h.scheduled[0].callback()
+  await started
+  expect(h.runs.length).toBe(1)
+  await h.close()
+  await h.polling[0].callback()
+  expect(h.runs.length).toBe(1)
+  finish(ok(DASHBOARD).value)
+  await pending
+  await h.open()
+  await h.scheduled[1].callback()
+  expect(h.runs.length).toBe(2)
+  await h.close()
 })
 
 test("another mod's pane is left alone", async ($, on) => {
