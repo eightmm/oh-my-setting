@@ -1,6 +1,6 @@
 use crate::completion::{CommitLanding, reference, relative};
 use crate::json::{self, Value, number, object, string};
-use crate::storage::{MAX_JSON, Store};
+use crate::storage::{MAX_JSON, MAX_PATCH, Store};
 use crate::{Plan, Result, error, require};
 use std::collections::BTreeSet;
 use std::os::unix::ffi::OsStrExt;
@@ -496,6 +496,232 @@ pub fn completed_patch_landing<'a>(
 }
 
 impl Plan<'_> {
+    /// Read-only local landing proof for ordinary done tasks. `expected` pins each
+    /// task to the generation the caller displayed; `rows` is one ledger snapshot
+    /// and `frozen` the canonical managed-capture reader. A task that cannot prove
+    /// every binding is omitted (unknown), never reported as failed.
+    pub fn local_patch_landings(
+        &self,
+        plan_id: &str,
+        expected: &[(String, String)],
+        rows: &[Value],
+        frozen: &dyn Fn(&Path, usize) -> Result<Vec<u8>>,
+    ) -> Result<Vec<(String, String)>> {
+        let snapshot = self.load()?;
+        let raw = json::parse_legacy(
+            snapshot
+                .raw
+                .as_deref()
+                .ok_or_else(|| error("plan missing"))?,
+            MAX_JSON,
+        )?;
+        require(
+            snapshot.plan.text("plan_id") == plan_id && raw.text("plan_id") == plan_id,
+            "Plan lineage changed",
+        )?;
+        // Index every landing event once; a retry has its own landing id.
+        let mut attempts = std::collections::BTreeMap::<&str, Vec<&Value>>::new();
+        for row in rows
+            .iter()
+            .filter(|r| matches!(r.text("event"), "intent" | "complete" | "abandoned"))
+        {
+            attempts
+                .entry(row.text("landing_id"))
+                .or_default()
+                .push(row);
+        }
+        // Cheap exact-identity index over intents, built once. Only groups under
+        // a task's exact (plan, task, lease, done digest) key are ever validated,
+        // so unrelated history costs no hashing per displayed task.
+        let mut by_key = std::collections::BTreeMap::<[&str; 4], Vec<&str>>::new();
+        for (landing, group) in &attempts {
+            for intent in group.iter().filter(|r| r.text("event") == "intent") {
+                let ids = by_key
+                    .entry([
+                        intent.text("plan_id"),
+                        intent.text("task"),
+                        intent.text("lease"),
+                        intent.text("plan_done_receipt_sha"),
+                    ])
+                    .or_default();
+                if !ids.contains(landing) {
+                    ids.push(landing);
+                }
+            }
+        }
+        let mut proven = Vec::new();
+        for (id, task_sha256) in expected {
+            self.checkpoint()?;
+            let found = (|| {
+                let stored = raw.get("tasks").opt(id).ok_or_else(|| error("task"))?;
+                require(
+                    crate::stored_task_revision(&json::canonical(stored)?)? == *task_sha256,
+                    "task generation changed",
+                )?;
+                let task = snapshot.task(id)?;
+                let done = json::receipt_digest(task)?;
+                // Count every structurally valid exact-key success before looking at
+                // any capture path; abandoned or malformed attempts are skipped.
+                let key = [plan_id, task.text("id"), task.text("lease_id"), &*done];
+                let mut pairs = by_key
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|landing| {
+                        let group = attempts.get(landing)?;
+                        let (intent, complete) =
+                            completed_patch_landing(group.iter().copied(), landing).ok()?;
+                        (intent.text("plan_id") == plan_id
+                            && intent.get("task") == task.get("id")
+                            && intent.text("lease") == task.text("lease_id")
+                            && intent.text("plan_done_receipt_sha") == done)
+                            .then_some((*landing, intent, complete))
+                    });
+                match (pairs.next(), pairs.next()) {
+                    (Some((landing, intent, complete)), None) => {
+                        self.local_landing(plan_id, task, landing, (intent, complete), frozen)
+                    }
+                    _ => Err(error("unique successful landing unavailable")),
+                }
+            })();
+            if let Ok(receipt) = found {
+                proven.push((id.clone(), receipt));
+            }
+        }
+        Ok(proven)
+    }
+    fn local_landing(
+        &self,
+        plan_id: &str,
+        task: &Value,
+        landing_id: &str,
+        (intent, complete): (&Value, &Value),
+        frozen: &dyn Fn(&Path, usize) -> Result<Vec<u8>>,
+    ) -> Result<String> {
+        let lease = task.text("lease_id");
+        require(
+            task.text("state") == "done"
+                && !lease.is_empty()
+                && task.get("review_lease_id") == task.get("lease_id")
+                && !task.get("landing").truth()
+                && !task.get("landed_commit").truth(),
+            "task is not a done patch landing",
+        )?;
+        let digest = json::digest(intent.get("patch_sha"))?;
+        // Both original refs are compared and read through Store before any
+        // verifier that can open a path outside the selected repository.
+        let review = task.get("review_evidence");
+        let delegate = task.get("delegate_result");
+        require(
+            review.get("schema").is_int(1)
+                && review.get("task_id") == task.get("id")
+                && review.text("lease_id") == lease,
+            "original review evidence belongs to another task or lease",
+        )?;
+        for (field, limit) in [("artifact", MAX_JSON), ("patch", MAX_PATCH)] {
+            let original = |value: &Value| -> Result<(String, String)> {
+                Ok((
+                    legacy_relative(self, value.get("path").str()?)?,
+                    json::digest(value.get("sha256"))?.to_owned(),
+                ))
+            };
+            let (path, sha) = original(review.get(field))?;
+            require(
+                original(delegate.get(field))? == (path.clone(), sha.clone())
+                    && json::sha(self.store.read(&path, limit)?) == sha
+                    && (field == "patch" && sha == digest
+                        || field == "artifact"
+                            && legacy_relative(self, task.get("artifact").str()?)? == path),
+                "original review refs disagree or changed",
+            )?;
+        }
+        self.require_delegate_provenance(task, plan_id, intent.text("base_sha"))?;
+        let capture = legacy_relative(self, intent.text("patch"))?;
+        require(
+            legacy_relative(self, task.get("patch").str()?)? == capture
+                && capture == format!(".oms/landing-patches/{landing_id}.patch"),
+            "done task is not bound to the frozen landing capture",
+        )?;
+        let bytes = frozen(&self.context.state_repo.join(&capture), MAX_PATCH)?;
+        require(
+            json::sha(&bytes) == digest && !bytes.iter().all(u8::is_ascii_whitespace),
+            "frozen landing capture differs from the landed digest",
+        )?;
+        // Either ReviewFence marker demands the strict, fully paired proof.
+        let binding = intent
+            .opt("plan_review_binding")
+            .map(|value| crate::ReviewFence::parse(&json::canonical(value)?))
+            .transpose()?;
+        let plan_identity = object([("plan_id", string(plan_id))]);
+        self.check_landing_result(&plan_identity, task, binding.as_ref(), digest)?;
+        crate::approval::landing_authority(self, intent, complete)?;
+        Ok(intent.text("receipt_sha").to_owned())
+    }
+    /// The retained native delegate provenance must still match the review it
+    /// produced: schema, sealed successful index, identity, base, and both
+    /// reference digests.
+    fn require_delegate_provenance(
+        &self,
+        task: &Value,
+        plan_id: &str,
+        land_base: &str,
+    ) -> Result<()> {
+        let result = task.get("delegate_result");
+        json::keys(
+            result,
+            &[
+                "schema", "kind", "plan_id", "lease_id", "index", "artifact", "patch",
+            ],
+            &[],
+        )?;
+        require(
+            result.get("schema").is_int(1)
+                && result.text("kind") == "native-delegate-review"
+                && result.text("plan_id") == plan_id
+                && result.text("lease_id") == task.text("review_lease_id"),
+            "invalid native delegate review provenance",
+        )?;
+        let index_ref = result.get("index");
+        let index_path = legacy_relative(self, index_ref.get("path").str()?)?;
+        let index_raw = self.store.read(&index_path, 64 * 1024)?;
+        require(
+            json::sha(&index_raw) == json::digest(index_ref.get("sha256"))?,
+            "retained native delegate index changed",
+        )?;
+        let index = json::parse(&index_raw)?;
+        let base = index.text("base_sha");
+        let binding = index.get("plan_binding");
+        // Same acceptance as the producer: a successful, review-bound, changed run.
+        crate::DelegateBinding::parse(&json::canonical(binding)?)?;
+        require(
+            index.get("schema").is_int(1)
+                && index.text("kind") == "delegate"
+                && index.get("exit").is_int(0)
+                && index.get("verify_exit").is_int(0)
+                && index.text("verification") == "passed"
+                && index.text("state") == "review"
+                && index.get("no_change") == &Value::Bool(false)
+                && index.text("task_id") == task.text("id")
+                && !index.text("operation_id").is_empty()
+                && !task.text("provider").is_empty()
+                && index.text("provider") == task.text("provider")
+                && !base.is_empty()
+                && binding.text("base_sha") == base
+                && binding.text("task_id") == task.text("id")
+                && binding.get("lease_epoch") == task.get("lease_epoch")
+                && binding.get("plan_id") == result.get("plan_id")
+                && binding.get("lease_id") == result.get("lease_id")
+                && (base == land_base || self.git().ancestor(base, land_base).is_ok()),
+            "retained native delegate index changed identity",
+        )?;
+        for (field, digest) in [("artifact", "artifact_sha256"), ("patch", "patch_sha256")] {
+            require(
+                result.get(field).get("sha256") == index.get(digest),
+                "retained native delegate review bytes or paths changed",
+            )?;
+        }
+        Ok(())
+    }
     pub fn patch_landing_rows(&self) -> Result<Vec<Value>> {
         self.store.rows(".oms/landings.jsonl", true)
     }
@@ -928,5 +1154,339 @@ mod tests {
         assert_eq!(ORDINARY_QUERIES.load(Ordering::Relaxed), 0);
         assert!(entries(&directory.0, false, None, Some(ordinary), None).is_err());
         assert_eq!(ORDINARY_QUERIES.load(Ordering::Relaxed), 1);
+    }
+    #[test]
+    fn local_landing_proof_binds_distinct_original_and_frozen_patches() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let root = std::env::temp_dir().join(format!(
+            "oms-local-landing-{}-{}",
+            std::process::id(),
+            crate::storage::random_hex(8).unwrap()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Temp(std::fs::canonicalize(root).unwrap());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let context = crate::Context::from_selected_state_before(
+            &crate::Request::new(crate::Action::Status),
+            &root.0,
+            &root.0,
+            &root.0,
+            &stop,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let plan = Plan::open(context, &crate::UnavailableServices, &stop).unwrap();
+        let body = b"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n";
+        let seal = |bytes: &[u8], suffix: &str| {
+            plan.store
+                .immutable(".oms/plan/delegate-results", bytes, suffix, MAX_PATCH)
+                .unwrap()
+                .0
+        };
+        let (original, report) = (seal(body, ".patch"), seal(b"reviewed\n", ".md"));
+        let (digest, plan_id) = (json::sha(body), format!("plan_{}", "a".repeat(32)));
+        let lease = format!("lease_{}", "c".repeat(32));
+        let (base, landing) = ("b".repeat(40), "land-20261202T000000Z-abcdef12");
+        let frozen_path = format!(".oms/landing-patches/{landing}.patch");
+        // The real producer's successful, review-bound index, with one field varied.
+        let index_value = |operation: &str, tweak: Option<(&str, Value)>| {
+            let mut index = object([
+                ("schema", number(1)),
+                ("kind", string("delegate")),
+                ("task_id", string("task")),
+                ("provider", string("codex")),
+                ("operation_id", string(operation)),
+                ("base_sha", string(&base)),
+                ("exit", number(0)),
+                ("verify_exit", number(0)),
+                ("verification", string("passed")),
+                ("state", string("review")),
+                ("no_change", Value::Bool(false)),
+                (
+                    "plan_binding",
+                    object([
+                        ("schema", number(1)),
+                        ("plan_id", string(&plan_id)),
+                        ("task_id", string("task")),
+                        ("task_sha256", string("d".repeat(64))),
+                        ("lease_id", string(&lease)),
+                        ("lease_epoch", number(1)),
+                        ("base_sha", string(&base)),
+                    ]),
+                ),
+                ("artifact_sha256", report.get("sha256").clone()),
+                ("patch_sha256", original.get("sha256").clone()),
+            ]);
+            if let Some((key, value)) = tweak {
+                index.set(key, value).unwrap();
+            }
+            seal(&json::pretty(&index).unwrap(), ".json")
+        };
+        let index = index_value("op", None);
+        let other_index = index_value("", None);
+        let mut missing_index = index.clone();
+        missing_index
+            .set("path", string(".oms/plan/delegate-results/missing.json"))
+            .unwrap();
+        let mut changed_index = index.clone();
+        changed_index.set("sha256", string("0".repeat(64))).unwrap();
+        let original_path = original.text("path").to_owned();
+        let build = |delegate_lease: &str, original_path: &str, index: &Value| {
+            let mut review_patch = original.clone();
+            review_patch.set("path", string(original_path)).unwrap();
+            object([
+                ("id", string("task")),
+                ("title", string("fixture")),
+                ("state", string("done")),
+                ("provider", string("codex")),
+                ("lease_id", string(&lease)),
+                ("lease_epoch", number(1)),
+                ("review_lease_id", string(&lease)),
+                ("artifact", report.get("path").clone()),
+                ("patch", string(&frozen_path)),
+                (
+                    "review_evidence",
+                    object([
+                        ("schema", number(1)),
+                        ("task_id", string("task")),
+                        ("lease_id", string(&lease)),
+                        ("artifact", report.clone()),
+                        ("patch", review_patch),
+                    ]),
+                ),
+                (
+                    "delegate_result",
+                    object([
+                        ("schema", number(1)),
+                        ("kind", string("native-delegate-review")),
+                        ("lease_id", string(delegate_lease)),
+                        ("plan_id", string(&plan_id)),
+                        ("index", index.clone()),
+                        ("artifact", report.clone()),
+                        ("patch", original.clone()),
+                    ]),
+                ),
+            ])
+        };
+        let write_plan = |task: &Value| {
+            let plan = object([
+                ("schema", number(3)),
+                ("goal", string("")),
+                ("accept", string("")),
+                ("plan_id", string(&plan_id)),
+                ("tasks", object([("task", task.clone())])),
+            ]);
+            let file = root.0.join(".oms/plan/tasks.json");
+            let _ = std::fs::remove_file(&file);
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(file)
+                .unwrap();
+            std::io::Write::write_all(&mut out, &json::pretty(&plan).unwrap()).unwrap();
+        };
+        // Writes the Plan and returns its exact pair of landing rows plus the
+        // generation a caller would have displayed.
+        let landed = |task: &Value, id: &str, fence: Option<&Value>| {
+            write_plan(task);
+            let done = plan.load().unwrap().task("task").unwrap().clone();
+            let mut intent = object([
+                ("schema", number(1)),
+                ("event", string("intent")),
+                ("landing_id", string(id)),
+                ("patch", string(format!(".oms/landing-patches/{id}.patch"))),
+                ("patch_sha", string(&digest)),
+                ("base_sha", string(&base)),
+                ("task", string("task")),
+                ("lease", string(&lease)),
+                ("plan_receipt_sha", string("c".repeat(64))),
+                (
+                    "plan_done_receipt_sha",
+                    string(json::receipt_digest(&done).unwrap()),
+                ),
+                ("approval", string("")),
+                ("approval_version", string("")),
+                ("worktree", string("workspace")),
+                ("plan_id", string(&plan_id)),
+            ]);
+            if let Some(fence) = fence {
+                intent.set("plan_review_binding", fence.clone()).unwrap();
+            }
+            let hash = patch_landing_receipt_digest(&intent).unwrap();
+            intent.set("receipt_sha", string(&hash)).unwrap();
+            let mut complete = intent.clone();
+            complete.set("event", string("complete")).unwrap();
+            let expected = vec![(
+                "task".to_owned(),
+                crate::stored_task_revision(&json::canonical(&done).unwrap()).unwrap(),
+            )];
+            (vec![intent, complete], expected, hash)
+        };
+        let capture = root.0.join(&frozen_path);
+        let frozen: &dyn Fn(&Path, usize) -> Result<Vec<u8>> = &|path, _| {
+            require(path == capture, "unexpected frozen path")?;
+            Ok(body.to_vec())
+        };
+        let run = |rows: &[Value], expected: &[(String, String)], frozen| {
+            plan.local_patch_landings(&plan_id, expected, rows, frozen)
+                .unwrap()
+        };
+        let task = build(&lease, &original_path, &index);
+        let (rows, expected, hash) = landed(&task, landing, None);
+        assert_ne!(original.text("path"), frozen_path);
+        assert_eq!(
+            run(&rows, &expected, frozen),
+            [("task".into(), hash.clone())]
+        );
+        // Stale generation, unpaired/duplicate/contradictory rows and a divergent capture are unknown.
+        assert!(run(&rows, &[("task".into(), "f".repeat(64))], frozen).is_empty());
+        assert!(run(&rows[..1], &expected, frozen).is_empty());
+        let mut abandoned = rows[1].clone();
+        abandoned.set("event", string("abandoned")).unwrap();
+        for bad in [
+            vec![rows[0].clone(), rows[0].clone(), rows[1].clone()],
+            vec![rows[0].clone(), rows[1].clone(), rows[1].clone()],
+            vec![rows[0].clone(), rows[1].clone(), abandoned.clone()],
+        ] {
+            assert!(run(&bad, &expected, frozen).is_empty());
+        }
+        let other: &dyn Fn(&Path, usize) -> Result<Vec<u8>> = &|_, _| Ok(b"other\n".to_vec());
+        assert!(run(&rows, &expected, other).is_empty());
+        let refused: &dyn Fn(&Path, usize) -> Result<Vec<u8>> =
+            &|_, _| Err(error("two-link shape"));
+        assert!(run(&rows, &expected, refused).is_empty());
+        // An older abandoned attempt neither masks nor competes with the completed retry.
+        let retried = |id: &str, event: &str| {
+            let mut row = rows[0].clone();
+            row.set("landing_id", string(id)).unwrap();
+            row.set("event", string(event)).unwrap();
+            row
+        };
+        let old = "land-20261201T000000Z-abcdef12";
+        let retry = [
+            retried(old, "intent"),
+            retried(old, "abandoned"),
+            rows[0].clone(),
+            rows[1].clone(),
+        ];
+        assert_eq!(
+            run(&retry, &expected, frozen),
+            [("task".into(), hash.clone())]
+        );
+        // A second independent exact success is ambiguous even though only one
+        // pair can match the task's canonical frozen path.
+        let rival = "land-20261201T000000Z-fedcba98";
+        let rival_pair = |row: &Value, task: &str| {
+            let mut row = row.clone();
+            row.set("landing_id", string(rival)).unwrap();
+            row.set("task", string(task)).unwrap();
+            row.set(
+                "patch",
+                string(format!(".oms/landing-patches/{rival}.patch")),
+            )
+            .unwrap();
+            let receipt = patch_landing_receipt_digest(&row).unwrap();
+            row.set("receipt_sha", string(receipt)).unwrap();
+            row
+        };
+        let mut competing = rows.clone();
+        competing.extend(rows.iter().map(|r| rival_pair(r, "task")));
+        assert!(run(&competing, &expected, frozen).is_empty());
+        // A fully valid completion for another task is unrelated history: it is
+        // outside the exact identity key, so it neither competes nor is validated.
+        let mut unrelated = rows.clone();
+        unrelated.extend(rows.iter().map(|r| rival_pair(r, "other")));
+        assert_eq!(
+            run(&unrelated, &expected, frozen),
+            [("task".into(), hash.clone())]
+        );
+        // Ownership: another lease, an original outside the repository, or an
+        // unreadable, changed, foreign or unsuccessful delegate index never proves landing.
+        let failed = |key: &str, value: Value| {
+            build(
+                &lease,
+                &original_path,
+                &index_value("op", Some((key, value))),
+            )
+        };
+        for variant in [
+            build("other", &original_path, &index),
+            build(&lease, "/etc/passwd", &index),
+            build(&lease, &original_path, &missing_index),
+            build(&lease, &original_path, &changed_index),
+            build(&lease, &original_path, &other_index),
+            failed("exit", number(1)),
+            failed("verify_exit", number(2)),
+            failed("verification", string("failed")),
+            failed("state", string("blocked")),
+            failed("no_change", Value::Bool(true)),
+            failed("kind", string("other")),
+            failed("plan_binding", object([("schema", number(1))])),
+        ] {
+            let (rows, expected, _) = landed(&variant, landing, None);
+            assert!(run(&rows, &expected, frozen).is_empty());
+        }
+        // An absent outcome is not a proof either.
+        let sparse = index_value("op", None);
+        let mut value =
+            json::parse(&plan.store.read(sparse.text("path"), 64 * 1024).unwrap()).unwrap();
+        for key in ["exit", "verify_exit", "verification", "state", "no_change"] {
+            value.remove(key).unwrap();
+            let sealed = seal(&json::pretty(&value).unwrap(), ".json");
+            let task = build(&lease, &original_path, &sealed);
+            let (rows, expected, _) = landed(&task, landing, None);
+            assert!(run(&rows, &expected, frozen).is_empty());
+        }
+        // Either ReviewFence marker requires the strict paired proof.
+        let fence = |report_sha: &str| {
+            json::parse(
+                &json::canonical(&object([
+                    (
+                        "binding",
+                        object([
+                            ("schema", number(1)),
+                            ("plan_id", string(&plan_id)),
+                            ("task_id", string("task")),
+                            ("task_sha256", string("d".repeat(64))),
+                            ("lease_id", string(&lease)),
+                            ("lease_epoch", number(1)),
+                            ("base_sha", string(&base)),
+                        ]),
+                    ),
+                    ("report_sha256", string(report_sha)),
+                    ("patch_sha256", string(&digest)),
+                ]))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let good = fence(report.text("sha256"));
+        let mut stamped = task.clone();
+        crate::ReviewFence::parse(&json::canonical(&good).unwrap())
+            .unwrap()
+            .stamp_landing_task(&mut stamped)
+            .unwrap();
+        let (rows, expected, hash) = landed(&stamped, landing, Some(&good));
+        assert_eq!(run(&rows, &expected, frozen), [("task".into(), hash)]);
+        let (rows, expected, _) = landed(&stamped, landing, None);
+        assert!(run(&rows, &expected, frozen).is_empty());
+        let (rows, expected, _) = landed(&task, landing, Some(&good));
+        assert!(run(&rows, &expected, frozen).is_empty());
+        let (rows, expected, _) = landed(&stamped, landing, Some(&fence(&"9".repeat(64))));
+        assert!(run(&rows, &expected, frozen).is_empty());
+        let mut review = task.clone();
+        review.set("state", string("review")).unwrap();
+        let (rows, expected, _) = landed(&review, landing, None);
+        assert!(run(&rows, &expected, frozen).is_empty());
     }
 }

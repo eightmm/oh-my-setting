@@ -275,10 +275,14 @@ pub fn work_repository(path: &Path) -> Result<PathBuf> {
         .spawn()
         .map_err(|_| Error::new("native Git repository query unavailable"))?;
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delay = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(10));
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();

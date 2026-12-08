@@ -18,9 +18,10 @@ its existence is not a fresh execution result from this documentation audit.
 
 `state` exposes a bounded `memory_review` health/count projection from the
 existing memory review owner, including `skipped` counts when partial invalid
-rows are ignored. `inbox` adds `pending-memory-review` with the read-only
-`oms agent-memory review` action and `memory-review-partial` when invalid rows
-were skipped. Unreadable or oversized sources produce `memory-review-unavailable`
+rows are ignored. `inbox` adds `pending-memory-review` (P2) with the read-only
+`oms agent-memory review` action, `aged-memory-review` (P3) for task-close and
+distill proposals recorded at least 7 days ago, and `memory-review-partial` when
+invalid rows were skipped. Unreadable or oversized sources produce `memory-review-unavailable`
 and an unknown count. No proposal text is copied into state, and `--fix-safe`
 never accepts memory proposals.
 
@@ -47,7 +48,7 @@ Edition 2024, Rust 1.99.1 and `forbid(unsafe_code)` are preserved. `oms-toml`
 is the only dependency added by the combined candidate. External versions
 and the root lockfile are unchanged; no arbitrary-precision serde feature
 is enabled. The standalone queue worker must be installed beside the parent
-executable, or selected explicitly by `OMS_TSP_WORKER`.
+executable supplied by the host.
 
 Ordinary native `state`, `state-verify`, `inbox` and `dashboard` views obtain
 the canonical schema-2 envelope through `HostServices::runtime_envelope`.

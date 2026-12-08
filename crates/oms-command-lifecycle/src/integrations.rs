@@ -658,10 +658,38 @@ fn toml_block(
     let end = "# END oh-my-setting native";
     let a = raw.match_indices(begin).collect::<Vec<_>>();
     let b = raw.match_indices(end).collect::<Vec<_>>();
-    let (mut base, managed_without_env) = match (a.as_slice(), b.as_slice()) {
-        ([], []) => (raw.to_owned(), false),
+    let (mut base, managed_without_env, unmarked) = match (a.as_slice(), b.as_slice()) {
+        ([], []) => (raw.to_owned(), false, true),
+        ([], [(b, _)]) => {
+            let start = raw[..*b].rfind('\n').map_or(0, |i| i + 1);
+            let finish = raw[*b..].find('\n').map_or(raw.len(), |i| b + i + 1);
+            if raw[start..finish].trim() != end {
+                return r::fail("malformed native TOML ownership block");
+            }
+            (format!("{}{}", &raw[..start], &raw[finish..]), false, true)
+        }
         ([(a, _)], [(b, _)]) if a < b => {
-            let inner = crate::config::toml(&raw.as_bytes()[*a + begin.len()..*b])?;
+            // Codex appends its own servers right before the end marker. A
+            // header that is not ours ends the owned span, and TOML scoping
+            // keeps every later line with that table, so those bytes stay.
+            let start = *a + begin.len();
+            let mut owned_end = *b;
+            let mut offset = start;
+            for line in raw[start..*b].split_inclusive('\n') {
+                // A header is classified by the table path it parses to, so
+                // spacing, quoting and trailing comments do not matter.
+                let header = line.trim();
+                if header.starts_with('[')
+                    && let Ok(table) = crate::config::toml(header.as_bytes())
+                    && table != json!({"mcp_servers":{"oh-my-setting":{}}})
+                    && table != json!({"mcp_servers":{"oh-my-setting":{"env":{}}}})
+                {
+                    owned_end = offset;
+                    break;
+                }
+                offset += line.len();
+            }
+            let inner = crate::config::toml(&raw.as_bytes()[start..owned_end])?;
             let owned_without_env = if inner.as_object().is_some_and(|o| o.len() == 1)
                 && inner["mcp_servers"]
                     .as_object()
@@ -675,15 +703,15 @@ fn toml_block(
             };
             let finish = b + end.len();
             (
-                format!("{}{}", &raw[..*a], &raw[finish..]),
+                format!("{}{}{}", &raw[..*a], &raw[owned_end..*b], &raw[finish..]),
                 owned_without_env,
+                false,
             )
         }
         _ => return r::fail("malformed native TOML ownership block"),
     };
     let mut parsed = crate::config::toml(base.as_bytes())?;
-    if a.is_empty()
-        && b.is_empty()
+    if unmarked
         && let Some(entry) = parsed
             .get("mcp_servers")
             .and_then(|m| m.get("oh-my-setting"))
@@ -1329,6 +1357,44 @@ mod tests {
         // setting OMS_MCP_TOOL_PROFILE = core|full, then remove cleanly without
         // dropping any unrelated lines or comments.
         let native = json!(paths.home.join(".local/bin/oms"));
+        let prefix = "# user prefix\ncustom = true\n\n";
+        let suffix = "\n[mcp_servers.other]\ncommand = \"user-mcp\"\n# user suffix\n";
+        let owned =
+            format!("[mcp_servers.oh-my-setting]\ncommand = {native}\nargs = [\"mcp-server\"]\n");
+        let orphan = format!("{prefix}{owned}  # END oh-my-setting native  \n{suffix}");
+        fs::write(&codex, &orphan).unwrap();
+        converge(&[]).unwrap();
+        let recovered = fs::read_to_string(&codex).unwrap();
+        assert!(recovered.starts_with(&format!("{prefix}{suffix}")));
+        assert_eq!(recovered.matches("# BEGIN oh-my-setting native").count(), 1);
+        assert_eq!(recovered.matches("# END oh-my-setting native").count(), 1);
+        let recovered_bytes = bytes();
+        converge(&[]).unwrap();
+        assert_eq!(bytes(), recovered_bytes);
+
+        for (input, error) in [
+            (
+                orphan.replace(&native.to_string(), "\"other-mcp\""),
+                "an unmanaged TOML table already occupies this registration",
+            ),
+            (
+                format!("{prefix}# BEGIN oh-my-setting native\n{owned}{suffix}"),
+                "malformed native TOML ownership block",
+            ),
+            (
+                orphan.replace(
+                    "  # END oh-my-setting native  ",
+                    "  # END oh-my-setting native extra",
+                ),
+                "malformed native TOML ownership block",
+            ),
+        ] {
+            fs::write(&codex, input).unwrap();
+            let before = bytes();
+            assert_eq!(converge(&[]).unwrap_err().1, error);
+            assert_eq!(bytes(), before);
+        }
+        fs::write(&codex, &saved.1).unwrap();
         let note = "# preserve trailing user comment\n";
         for profile in ["core", "full"] {
             let split_managed = format!(

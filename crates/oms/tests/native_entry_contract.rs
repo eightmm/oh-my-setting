@@ -370,6 +370,27 @@ fn native_state_views_use_fresh_canonical_runtime_evidence() {
         assert_eq!(std::fs::read_to_string(&packet).unwrap(), raw);
         assert_eq!(std::fs::read_to_string(&plan).unwrap(), active_plan);
     }
+    // An untouched open plan is dormant through the canonical runtime; a fresh
+    // history entry (amend leaves `updated` alone) is activity.
+    let actions = |history: &str| {
+        let raw = format!(
+            r#"{{"schema":3,"goal":"Plan objective","tasks":{{"one":{{"id":"one","title":"Task one","state":"ready","depends":[],"created":"2000-01-01T00:00:00Z","updated":"2000-01-01T00:00:00Z","history":[{history}]}}}}}}"#
+        );
+        std::fs::write(&plan, raw).unwrap();
+        let envelope = run(&["runtime", "envelope", "show", "--repo", path]);
+        envelope["next_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(actions("").contains(&"inspect_dormant_plan".to_owned()));
+    let amended = actions(&format!(r#"{{"kind":"amended","ts":"{recent}"}}"#));
+    assert!(
+        !amended.contains(&"inspect_dormant_plan".to_owned()),
+        "{amended:?}"
+    );
     let empty_plan = r#"{"schema":3,"goal":"Original plan objective","tasks":{}}"#;
     std::fs::write(&plan, empty_plan).unwrap();
     let envelope = run(&["runtime", "envelope", "show", "--repo", path]);
@@ -2153,6 +2174,41 @@ fn public_slurm_lint_preserves_static_modes_source_roots_and_raw_arguments() {
     assert!(!f.0.join("executed").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn dispatch_digest_assertion_is_bound_to_manifest_and_running_inode() {
+    let fixture = Fixture::new();
+    let rev = "1111111111111111111111111111111111111111";
+    let fake = "a".repeat(64);
+    let dir = fixture.binary().parent().unwrap().to_owned();
+    std::fs::write(
+        dir.join("manifest.json"),
+        format!(
+            "{{\"schema\":1,\"source_commit\":\"{rev}\",\"artifacts\":{{\"oms\":\"{fake}\"}}}}"
+        ),
+    )
+    .unwrap();
+    let run = |assertion: Option<&str>| {
+        let mut cmd = Command::new(fixture.binary());
+        cmd.args(["--oms-dispatch"]).arg(&fixture.0).arg(rev);
+        if let Some(digest) = assertion {
+            cmd.args(["--verified-oms", digest]);
+        }
+        cmd.args(["--", "list"]).output().unwrap()
+    };
+    assert!(run(Some(&fake)).status.success());
+    for digest in [None, Some("b".repeat(64).as_str())] {
+        let output = run(digest);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("digest mismatch"));
+    }
+    let output = run(Some("BAD"));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid private dispatch invocation")
+    );
+}
+
 #[test]
 fn private_dispatch_accepts_verified_companions() {
     let fixture = Fixture::new();
@@ -2167,17 +2223,65 @@ fn private_dispatch_accepts_verified_companions() {
         ],
     );
     let dir = fixture.binary().parent().unwrap().to_owned();
-    let run = || {
+    let run = |route: &str, tool: &[&str]| {
         Command::new(fixture.binary())
-            .arg("--oms-select")
+            .current_dir(&fixture.0)
+            .arg(route)
             .arg(&fixture.0)
-            .args(["1111111111111111111111111111111111111111", "--", "list"])
+            .args(["1111111111111111111111111111111111111111", "--"])
+            .args(tool)
             .output()
             .unwrap()
     };
-    assert!(run().status.success());
+    assert!(run("--oms-select", &["list"]).status.success());
     std::fs::write(dir.join("oms-supervisor"), "changed").unwrap();
-    assert_eq!(run().status.code(), Some(2));
+    // Companion bytes are proven when the companion runs, not at startup.
+    assert!(run("--oms-select", &["list"]).status.success());
+    let output = run("--oms-dispatch", &["agent-supervisor", "status"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed verification"));
+}
+
+#[test]
+fn companions_are_verified_only_when_used() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let fixture = Fixture::new();
+    add_companions(
+        &fixture,
+        &["oms-state-queue-worker", "oms-graph-python-helper"],
+    );
+    let dir = fixture.binary().parent().unwrap().to_owned();
+    std::fs::write(dir.join("oms-state-queue-worker"), b"corrupt").unwrap();
+    let run = |tool: &str| {
+        let mut cmd = Command::new(fixture.binary());
+        cmd.current_dir(&fixture.0)
+            .arg("--oms-dispatch")
+            .arg(&fixture.0)
+            .args(["1111111111111111111111111111111111111111", "--", tool]);
+        cmd
+    };
+    assert!(run("--version").output().unwrap().status.success());
+    std::fs::write(dir.join("oms-graph-python-helper"), b"corrupt").unwrap();
+    std::fs::create_dir(fixture.0.join(".oms")).unwrap();
+    let file = fixture.0.join("module.py");
+    std::fs::write(&file, b"x = 1\n").unwrap();
+    let payload = serde_json::json!({"tool_name": "Write", "tool_input": {"file_path": file}, "cwd": fixture.0});
+    let mut child = run("syntax-guard-hook")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("verification"));
 }
 
 #[test]
@@ -3614,7 +3718,7 @@ fn sample(pid: u32) -> (u32, String) {
     (fields[1].parse().unwrap(), fields[19].into())
 }
 fn main() -> io::Result<()> {
-    assert!(!env::args_os().any(|v| v == "--panel-custody"));
+    assert!(!env::args_os().any(|v| v == "--panel-custody" || v == "--verified-oms"));
     assert!(!fs::read_dir("/proc/self/fd")?.flatten().any(|fd| {
         fs::read_link(fd.path()).ok().is_some_and(|path| path.to_string_lossy().starts_with("socket:"))
     }));
@@ -5261,7 +5365,7 @@ fn landing_report_from_failure_drafts_only_allowlisted_fields() {
         "fail-ledger",
         "record",
         "--cmd",
-        "bash -c thing",
+        "bash -c 'timeout 60 cas-check'",
         "--exit",
         "7",
     ]);
@@ -5297,7 +5401,11 @@ fn landing_report_from_failure_drafts_only_allowlisted_fields() {
     let (code, out, _) = draft(&fp("bash "));
     assert_eq!(code, 0);
     assert!(
-        out.contains("Verb: unavailable\n") && out.contains("Exit: 7\n"),
+        // The label comes from the failure's text, never from words in the
+        // command (a `timeout` wrapper that exited 7 did not time out).
+        out.contains("Verb: unavailable\n")
+            && out.contains("Exit: 7\n")
+            && out.contains("Failure code: unknown_failure\n"),
         "{out}"
     );
     for (fp, message) in [
