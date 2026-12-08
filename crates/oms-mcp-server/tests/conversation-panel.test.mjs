@@ -1051,6 +1051,183 @@ test('a running Claude reply streams scanned partial Markdown and a failed strea
   assert.ok(partial.hidden);
 });
 
+test('a settled verified Lead turn keeps its final tool rows once, on settlement and cold reopen, and never across turns',async()=>{
+  let state='running',turnId,reads=[],unconfirmed=false;const timers=new Map();
+  const p=await panel(['one'],dashboard,{locale:'en',timers:{
+    setTimeout(fn,ms){const id=Symbol();timers.set(id,{fn,ms});return id;},clearTimeout(id){timers.delete(id);}
+  },tools:{
+    [managedRead]:a=>{const v=leadStatus(a,'ready');
+      if(a.provider)v._private={room:a.room,...v.leads[0],transcript:{turns:turnId?[{role:'user',text:'Go',turnId,status:unconfirmed?'unconfirmed':state},...(state==='replied'&&!unconfirmed?[{role:a.provider==='agy'?'antigravity':a.provider,text:'Done',turnId}]:[])]:[]}};
+      if(a.turnId)v.turn={turnId:a.turnId,status:state};return v;},
+    oms_send_lead_message:a=>{turnId=a.turnId;return {...leadStatus(a,'ready'),turn:{turnId:a.turnId,status:state}};},
+    oms_read_lead_stream:a=>{reads.push({provider:a.provider,turnId:a.turnId,cursor:a.cursor});
+      const live=state==='running',tools=live?['Read a.rs']:a.cursor?['Run final check']:['Read a.rs','Run final check'];
+      return {...leadStatus(a,'ready'),_private:{room:a.room,...leadStatus(a,'ready').leads[0],stream:{turnId:a.turnId,status:state,text:live?'partial':'',tool:null,tools,end:live?null:true,cursor:live?10:20}}};}
+  }});
+  const open=i=>p.get('leads').children[i].children[1].children.find(e=>e.type==='button').dispatchEvent(new Event('click'));
+  const polls=()=>[...timers.values()].filter(v=>v.ms===1200||v.ms===4000);
+  open(0);await setImmediate();
+  p.get('chat-text').value='Go';await p.event('chat-text','input');await p.event('chat-compose','submit');await setImmediate();
+  assert.deepEqual(p.get('chat-tools').children.map(e=>e.textContent),['Read a.rs']);assert.ok(!p.get('chat-partial').hidden);
+  // Status-first settlement: the status read sees replied before the stream read that carries the final-only row.
+  state='replied';polls().find(v=>v.ms===4000).fn();await setImmediate();await setImmediate();await setImmediate();
+  assert.deepEqual(p.get('chat-tools').children.map(e=>e.textContent),['Read a.rs','Run final check']);
+  assert.ok(p.get('chat-partial').hidden);assert.ok(p.get('chat-typing').hidden);assert.equal(polls().length,0);
+  assert.equal(reads.at(-1).cursor,10);
+  const count=reads.length;await p.event('chat-check','click');await setImmediate();await setImmediate();
+  assert.equal(reads.length,count);assert.equal(p.get('chat-tools').children.length,2);
+  // Cold reopen of the exact replied turn loads one tail from the start.
+  await p.event('chat-back','click');assert.equal(p.get('chat-tools').hidden,true);
+  reads=[];open(0);await setImmediate();await setImmediate();await setImmediate();
+  assert.deepEqual(reads.map(r=>[r.provider,r.turnId,r.cursor]),[['codex',turnId,0]]);
+  assert.deepEqual(p.get('chat-tools').children.map(e=>e.textContent),['Read a.rs','Run final check']);assert.equal(polls().length,0);
+  // A settled AGY chat has its own reply and does not request a tool stream.
+  await p.event('chat-back','click');turnId=randomUUID();reads=[];open(2);await setImmediate();
+  assert.match(p.get('chat-messages').textContent,/Done/);
+  assert.equal(p.get('chat-tools').hidden,true);
+  assert.equal(reads.length,0);
+  await p.event('chat-back','click');
+  // An unconfirmed turn is not a verified replied turn.
+  turnId=randomUUID();unconfirmed=true;reads=[];open(0);await setImmediate();await setImmediate();await setImmediate();
+  assert.equal(reads.length,0);assert.equal(p.get('chat-tools').hidden,true);
+});
+
+for (const rotate of [false,true]) {
+  test(rotate?'a capped Lead tool list repaints when its contents rotate':'an empty final Lead tail keeps the existing tool rows',async()=>{
+    const initial=Array.from({length:rotate?40:1},(_,i)=>'Tool '+(i+1));
+    const turnId=randomUUID(),timers=new Map(),reads=[];
+    let state='running';
+    const p=await panel(['one'],dashboard,{locale:'en',timers:{
+      setTimeout(fn,ms){const id=Symbol();timers.set(id,{fn,ms});return id;},clearTimeout(id){timers.delete(id);}
+    },tools:{
+      [managedRead]:a=>{
+        const v=leadStatus(a,'ready');
+        if(a.provider)v._private={room:a.room,...v.leads[0],transcript:{turns:[{role:'user',text:'Go',turnId,status:state},
+          ...(state==='replied'?[{role:a.provider,text:'Done',turnId}]:[])]}};
+        return v;
+      },
+      oms_read_lead_stream:a=>{
+        reads.push(a.cursor);
+        const v=leadStatus(a,'ready');
+        const tools=a.cursor===0?initial:state==='running'?['Tool 41']:[];
+        v._private={room:a.room,...v.leads[0],stream:{turnId:a.turnId,status:state,text:'',tools,cursor:a.cursor+(tools.length?10:0)}};
+        return v;
+      }
+    }});
+    const tick=async ms=>{[...timers.values()].find(t=>t.ms===ms).fn();await setImmediate();await setImmediate();};
+    const rows=()=>p.get('chat-tools').children.map(e=>e.textContent);
+    p.get('leads').children[0].children[1].children.find(e=>e.type==='button').dispatchEvent(new Event('click'));
+    await setImmediate();
+    assert.deepEqual(rows(),initial);
+    if(rotate){
+      await tick(1200);
+      assert.deepEqual(rows(),[...initial.slice(1),'Tool 41']);
+    }else{
+      state='replied';await tick(4000);
+      assert.deepEqual(reads,[0,10]);
+      assert.deepEqual(rows(),initial);
+      assert.equal(p.get('chat-tools').hidden,false);
+      assert.equal(p.get('chat-typing').hidden,true);
+      assert.ok(![...timers.values()].some(t=>t.ms===1200||t.ms===4000));
+    }
+  });
+}
+
+test('a Lead final read waits for its live page and discards obsolete turn responses',async()=>{
+  let state='running',turnId=randomUUID();
+  const first=turnId,timers=new Map(),reads=[];
+  const p=await panel(['one'],dashboard,{locale:'en',timers:{
+    setTimeout(fn,ms){const id=Symbol();timers.set(id,{fn,ms});return id;},clearTimeout(id){timers.delete(id);}
+  },tools:{
+    [managedRead]:a=>{
+      const v=leadStatus(a,'ready');
+      if(a.provider)v._private={room:a.room,...v.leads[0],transcript:{turns:[{role:'user',text:'Go',turnId,status:state},
+        ...(state==='replied'?[{role:a.provider,text:'Done',turnId}]:[])]}};
+      return v;
+    },
+    oms_read_lead_stream:a=>{
+      reads.push([a.turnId,a.cursor]);
+      const value=leadStatus(a,'ready');
+      value._private={room:a.room,...value.leads[0],stream:{turnId:a.turnId,status:state,text:'',
+        tools:[a.turnId===first?state==='running'?'First live':'First final':a.turnId],cursor:a.cursor+10}};
+      return value;
+    }
+  }});
+  const rows=()=>p.get('chat-tools').children.map(e=>e.textContent);
+  p.host.delayTool='oms_read_lead_stream';
+  p.get('leads').children[0].children[1].children.find(e=>e.type==='button').dispatchEvent(new Event('click'));
+  await setImmediate();
+  assert.deepEqual(reads,[[first,0]]);
+  state='replied';
+  [...timers.values()].find(t=>t.ms===4000).fn();await setImmediate();
+  assert.deepEqual(reads,[[first,0]]);
+  p.host.release();await setImmediate();await setImmediate();
+  assert.deepEqual(reads,[[first,0],[first,10]]);
+  assert.deepEqual(rows(),['First live','First final']);
+  assert.ok(![...timers.values()].some(t=>t.ms===1200||t.ms===4000));
+
+  const obsolete=turnId=randomUUID();
+  p.host.delayTool='oms_read_lead_stream';
+  await p.event('chat-check','click');
+  assert.deepEqual(reads.at(-1),[obsolete,0]);
+  const current=turnId=randomUUID();
+  await p.event('chat-check','click');await setImmediate();
+  assert.deepEqual(reads.slice(-2),[[obsolete,0],[current,0]]);
+  assert.deepEqual(rows(),[current]);
+
+  const count=reads.length,rowsBefore=rows();
+  p.host.release();await setImmediate();await setImmediate();
+  assert.deepEqual(rows(),rowsBefore);
+  assert.equal(reads.length,count);
+  assert.ok(![...timers.values()].some(t=>t.ms===1200||t.ms===4000));
+});
+
+test('a final Lead tool page requires the exact public project and private replied turn binding',async()=>{
+  const turnId=randomUUID(),reads=[],timers=new Map();
+  let modify;
+  const p=await panel(['one'],dashboard,{locale:'en',timers:{
+    setTimeout(fn,ms){const id=Symbol();timers.set(id,{fn,ms});return id;},clearTimeout(id){timers.delete(id);}
+  },tools:{
+    [managedRead]:a=>{
+      const v=leadStatus(a,'ready');
+      if(a.provider)v._private={room:a.room,...v.leads[0],transcript:{turns:[
+        {role:'user',text:'Go',turnId,status:'replied'},{role:a.provider,text:'Done',turnId}]}};
+      return v;
+    },
+    oms_read_lead_stream:a=>{
+      reads.push(a.cursor);
+      const value=leadStatus(a,'ready');
+      value._private={room:a.room,...value.leads[0],stream:{turnId:a.turnId,status:'replied',text:'',tools:['Foreign tool'],cursor:10}};
+      modify(value,value._private,value._private.stream);
+      return value;
+    }
+  }});
+  const open=p.get('leads').children[0].children[1].children.find(e=>e.type==='button');
+  for(const [label,change] of [
+    ['project',v=>{v.projectKey='a'.repeat(64);}],
+    ['public request',v=>{v.leads[0].requestId='12345678-1234-8234-9234-123456789ab9';}],
+    ['room',(_v,page)=>{page.room='foreign-room';}],
+    ['provider',(_v,page)=>{page.provider='claude';}],
+    ['private request',(_v,page)=>{page.requestId='12345678-1234-8234-9234-123456789ab9';}],
+    ['private status',(_v,page)=>{page.status='unconfirmed';}],
+    ['turn',(_v,_page,stream)=>{stream.turnId=randomUUID();}],
+    ['unsettled stream',(_v,_page,stream)=>{stream.status='running';}],
+    ['failed stream',(_v,_page,stream)=>{stream.status='failed';}]
+  ]){
+    modify=change;
+    const count=reads.length;
+    open.dispatchEvent(new Event('click'));await setImmediate();await setImmediate();
+    assert.equal(reads.length,count+1,label);
+    assert.equal(p.get('chat-tools').hidden,true,label);
+    assert.equal(p.get('chat-tools').children.length,0,label);
+    assert.match(p.get('chat-messages').textContent,/Done/,label);
+    assert.ok(![...timers.values()].some(t=>t.ms===1200||t.ms===4000),label);
+    await p.event('chat-check','click');await setImmediate();
+    assert.equal(reads.length,count+1,label);
+    await p.event('chat-back','click');
+  }
+});
+
 test('a verified unresolved message from another view blocks a new dispatch until its turn settles',async()=>{
   const id=randomUUID();let state='unconfirmed';
   const p=await panel(['one'],dashboard,{locale:'en',tools:{[managedRead]:a=>{
@@ -2846,6 +3023,118 @@ test('initial open renders _meta.dashboard without a second snapshot read until 
     assert.equal(omitted.get('goal').textContent,'Fetched after '+reason);
     assert.equal([...omittedJobs.values()].filter(j=>j.ms===20000).length,1);
   }
+});
+
+const snapshotBusy={code:-32000,message:'OMS panel is busy. The request was not executed.'};
+
+async function busyFirstSnapshot(error=()=>snapshotBusy, key='b'.repeat(64), explicit=true){
+  const requests=[], jobs=new Map();
+  const view=await panel(['one','two'],{goal:'Snapshot loaded'},{locale:'en',
+    timers:{setTimeout(fn,ms){const id=Symbol();jobs.set(id,{fn,ms});return id;},clearTimeout(id){jobs.delete(id);}},
+    tools:{oms_list_projects:()=>({binding:'catalog',projects:explicit?['one','two']:['one'],projectKeys:{one:key,two:'c'.repeat(64)}})},
+    initialOpen:explicit?[
+      ['input',{arguments:{project:'one'}}],
+      ['result',{structuredContent:{panel:'OMS',project:'one',snapshotOmitted:'busy'}}]
+    ]:undefined,
+    toolError(params){
+      if(params.name!=='oms_panel_snapshot')return;
+      requests.push({...params.arguments});
+      return error(requests.length,params.arguments);
+    }
+  });
+  const timersFor=ms=>[...jobs].filter(([,job])=>job.ms===ms);
+  return {view,requests,retries:()=>timersFor(150),async retry(ms=150){
+    assert.equal(timersFor(ms).length,1);
+    const [id,job]=timersFor(ms)[0];
+    jobs.delete(id);
+    job.fn();
+    await setImmediate();
+  }};
+}
+
+test('the first verified snapshot retries exact server overload once without reloading the project list',async()=>{
+  const {view,requests,retries,retry}=await busyFirstSnapshot(n=>n===1||n===3?snapshotBusy:null);
+  assert.deepEqual(requests,[{project:'one'}]);
+  assert.deepEqual(view.calls.map(call=>call.name),['oms_list_projects']);
+  assert.equal(view.get('view').ariaBusy,'true');
+  await retry();
+  assert.deepEqual(requests,[{project:'one'},{project:'one'}]);
+  assert.deepEqual(view.calls.map(call=>call.name),['oms_list_projects','oms_panel_snapshot','oms_list_approvals']);
+  assert.equal(view.get('goal').textContent,'Snapshot loaded');
+  assert.equal(view.get('view').ariaBusy,'false');
+  assert.equal(retries().length,0);
+  await view.event('auto-refresh','click');
+  await retry(20000);
+  assert.deepEqual(requests,[{project:'one'},{project:'one'},{project:'one'}]);
+  assert.equal(retries().length,0);
+});
+
+test('persistent or unrelated snapshot errors keep manual recovery and do not schedule more retries',async()=>{
+  const {view,requests,retries,retry}=await busyFirstSnapshot();
+  await retry();
+  assert.equal(requests.length,2);
+  assert.equal(retries().length,0);
+  assert.equal(view.get('refresh').disabled,false);
+  assert.equal(view.get('view').hidden,true);
+  await view.event('refresh','click');
+  assert.equal(requests.length,3);
+  assert.equal(retries().length,0);
+
+  for(const error of [
+    {...snapshotBusy,message:'unrelated -32000 error'},
+    {...snapshotBusy,code:'-32000'},
+    {...snapshotBusy,code:-32603},
+    {code:-32603,message:'IPC not available for MCP tool call'}
+  ]){
+    const rejected=await busyFirstSnapshot(()=>error);
+    assert.equal(rejected.requests.length,1);
+    assert.equal(rejected.retries().length,0);
+    assert.equal(rejected.view.get('refresh').disabled,false);
+  }
+  for(const [key,explicit] of [['malformed',true],['b'.repeat(64),false]]){
+    const unverified=await busyFirstSnapshot(undefined,key,explicit);
+    assert.equal(unverified.requests.length,1);
+    assert.equal(unverified.retries().length,0);
+  }
+});
+
+test('an incoming dashboard, a new project or disposal supersedes the delayed first snapshot retry',async()=>{
+  const attached=await busyFirstSnapshot();
+  await attached.view.open('result',{
+    structuredContent:{panel:'OMS',project:'one',snapshot:'attached'},
+    _meta:{dashboard:{project:'one',goal:'Live attached snapshot'}}
+  });
+  await attached.retry();
+  assert.deepEqual(attached.requests,[{project:'one'}]);
+  assert.equal(attached.view.get('goal').textContent,'Live attached snapshot');
+  assert.equal(attached.retries().length,0);
+
+  const switched=await busyFirstSnapshot((_,args)=>args.project==='one'?snapshotBusy:null);
+  switched.view.get('project-choice').value='two';
+  await switched.view.event('project-choice','change');
+  await switched.retry();
+  assert.deepEqual(switched.requests,[{project:'one'},{project:'two'}]);
+  assert.equal(switched.view.get('project-choice').value,'two');
+  assert.equal(switched.view.get('goal').textContent,'Snapshot loaded');
+  assert.equal(switched.retries().length,0);
+
+  const inFlight=await busyFirstSnapshot(n=>n===1?snapshotBusy:null);
+  inFlight.view.host.delay='one';
+  await inFlight.retry();
+  inFlight.view.get('project-choice').value='two';
+  await inFlight.view.event('project-choice','change');
+  inFlight.view.host.release();
+  await setImmediate();
+  assert.deepEqual(inFlight.requests,[{project:'one'},{project:'one'},{project:'two'}]);
+  assert.equal(inFlight.view.get('project').textContent,'two');
+  assert.deepEqual(inFlight.view.calls.filter(call=>call.name==='oms_list_approvals').map(call=>({...call.args})),[{project:'two'}]);
+
+  const closed=await busyFirstSnapshot();
+  closed.view.window.dispatchEvent(new Event('pagehide'));
+  await closed.retry();
+  assert.deepEqual(closed.requests,[{project:'one'}]);
+  assert.equal(closed.view.get('view').hidden,true);
+  assert.equal(closed.retries().length,0);
 });
 
 test('mcp-app hosts open direct Lead chat without a Room or kickoff round and keep chat open across refresh',async()=>{

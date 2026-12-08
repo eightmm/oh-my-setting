@@ -120,7 +120,7 @@ reference operation and packet lock while validating each input before its
 write. Independent file mutations retain separate operation records.
 Each foreground writer owns a native process generation and a private heartbeat
 monitor. While that exact scope and process remain valid, the monitor renews
-its operation every ten seconds, including admission report and outcome writes.
+its operation every sixty seconds, including admission report and outcome writes.
 This supports the default stale threshold; a shorter explicit threshold can
 still expire live work. Closing the scope stops the monitor with bounded waits;
 unknown identity or shutdown keeps unresolved evidence and returns failure.

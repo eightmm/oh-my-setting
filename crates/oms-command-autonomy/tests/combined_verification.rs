@@ -219,7 +219,7 @@ fn verified_combination_reports_identity_and_leaves_no_trace() {
                 let xdg_cache = PathBuf::from(std::env::var_os("XDG_CACHE_HOME").unwrap());
                 let repo_hash = format!("{:x}", Sha256::digest(repo.to_string_lossy().as_bytes()));
                 let slot_base = xdg_cache
-                    .join("oh-my-setting/cargo-slots")
+                    .join("oh-my-setting/cargo-slots-v2")
                     .join(&repo_hash[..16]);
                 let slot0_dir = slot_base.join("slot-0");
                 let expected_slot0 = slot0_dir.join("target");
@@ -243,14 +243,14 @@ fn verified_combination_reports_identity_and_leaves_no_trace() {
                             std::thread::sleep(std::time::Duration::from_millis(5));
                         }
                         let mut busy = false;
-                        if ready.exists() {
-                            let mut settings = oms_lock::Settings::from_env().unwrap();
-                            settings.cwd = repo.clone();
-                            if let Ok(lock) =
-                                oms_lock::Lock::for_file(&slot0_dir.join("slot.lock"), settings)
-                            {
-                                busy = matches!(lock.try_acquire(), Err(oms_lock::Error::Busy));
-                            }
+                        if ready.exists()
+                            && let Ok(lock_file) = fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .open(slot0_dir.join("slot.lock"))
+                        {
+                            busy =
+                                matches!(lock_file.try_lock(), Err(fs::TryLockError::WouldBlock));
                         }
                         let _ = fs::write(&go, b"1");
                         busy
@@ -280,23 +280,29 @@ fn verified_combination_reports_identity_and_leaves_no_trace() {
                     slot_busy_during_verify,
                     "cargo slot lock must be held while verify runs"
                 );
-                let mut settings = oms_lock::Settings::from_env().unwrap();
-                settings.cwd = repo.clone();
-                let slot0_lock =
-                    oms_lock::Lock::for_file(&slot0_dir.join("slot.lock"), settings.clone())
-                        .unwrap();
-                let released = slot0_lock
-                    .try_acquire()
+                let slot0_lock = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(slot0_dir.join("slot.lock"))
+                    .unwrap();
+                slot0_lock
+                    .try_lock()
                     .expect("cargo slot lock must be released after verify ends");
-                drop(released);
+                drop(slot0_lock);
 
                 let mut held = Vec::new();
                 for idx in 0..12 {
                     let dir = slot_base.join(format!("slot-{idx}"));
                     dir_0700.create(&dir).unwrap();
-                    let lock =
-                        oms_lock::Lock::for_file(&dir.join("slot.lock"), settings.clone()).unwrap();
-                    held.push(lock.try_acquire().unwrap());
+                    let lock_file = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(dir.join("slot.lock"))
+                        .unwrap();
+                    lock_file.lock().unwrap();
+                    held.push(lock_file);
                 }
                 let busy_script = format!(
                     "printf '%s' \"${{CARGO_TARGET_DIR-<unset>}}\" > '{}' && pwd -P > '{}'",

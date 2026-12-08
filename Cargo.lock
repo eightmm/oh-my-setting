@@ -524,6 +524,7 @@ version = "0.1.0"
 dependencies = [
  "oms-context",
  "oms-reference",
+ "oms-safe-fs",
  "rustix",
  "sha2",
 ]
@@ -792,7 +793,6 @@ dependencies = [
  "oms-command-attempt-bundle",
  "oms-context",
  "oms-json",
- "oms-lock",
  "oms-safe-fs",
  "regex",
  "rustix",

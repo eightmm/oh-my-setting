@@ -2,7 +2,8 @@
 use crate::storage::{Runtime, random_id, safe_id};
 use crate::value::*;
 use crate::{Result, error, require};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 const INDEX: &str = ".oms/artifacts/index.jsonl";
 const BINDINGS: &str = ".oms/evidence/bindings.jsonl";
@@ -492,9 +493,9 @@ pub fn coverage(rt: &Runtime<'_>, base: &Value) -> Result<Value> {
         .map(|r| (r.text("id"), r.text("verify_digest")))
         .collect::<BTreeMap<_, _>>();
     let mut links = BTreeMap::<String, Vec<Value>>::new();
-    let mut unbound = vec![];
+    let mut unbound = VecDeque::new();
     for original in &artifacts {
-        let mut row = original.clone();
+        let mut row = Cow::Borrowed(original);
         if row.text("kind").eq_ignore_ascii_case("patch-admit") && outcome(&row) == Some("verified")
         {
             let digest = admission_digest(rt, &row)?;
@@ -502,7 +503,7 @@ pub fn coverage(rt: &Runtime<'_>, base: &Value) -> Result<Value> {
                 || !row.text("task_id").is_empty()
                     && Some(&digest.as_str()) != verifiers.get(row.text("task_id"))
             {
-                row.set("status", string("inconclusive"))?
+                row.to_mut().set("status", string("inconclusive"))?
             }
         }
         let mut matched = refs(&row)
@@ -520,7 +521,7 @@ pub fn coverage(rt: &Runtime<'_>, base: &Value) -> Result<Value> {
                         && verifiers.get(c.text("plan_task_id")).copied() != Some(digest.as_str())
                 })
             {
-                row.set("status", string("inconclusive"))?;
+                row.to_mut().set("status", string("inconclusive"))?;
             }
         }
         let mut support = "explicit-artifact";
@@ -560,7 +561,10 @@ pub fn coverage(rt: &Runtime<'_>, base: &Value) -> Result<Value> {
         }
         if matched.is_empty() {
             if outcome(&row).is_some() {
-                unbound.push(item(rt, &row, support, &resolved, "")?)
+                if unbound.len() == 50 {
+                    unbound.pop_front();
+                }
+                unbound.push_back((row, support));
             }
         } else {
             let ev = item(rt, &row, support, &resolved, "")?;
@@ -674,9 +678,10 @@ pub fn coverage(rt: &Runtime<'_>, base: &Value) -> Result<Value> {
     }
     let complete =
         !projected.is_empty() && projected.iter().all(|c| c.text("status") == "verified");
-    if unbound.len() > 50 {
-        unbound.drain(..unbound.len() - 50);
-    }
+    let unbound = unbound
+        .into_iter()
+        .map(|(row, support)| item(rt, &row, support, &resolved, ""))
+        .collect::<Result<Vec<_>>>()?;
     Ok(object([
         ("schema", number(1)),
         ("criteria", a(projected)),
@@ -855,4 +860,95 @@ pub fn revoke(rt: &Runtime<'_>, id: &str, reason: &str) -> Result<Value> {
     ]);
     rt.append_locked(Path::new(BINDINGS), &row, &_guard)?;
     Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+    use crate::services::RepositoryView;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    struct TestServices;
+    impl Services for TestServices {
+        fn repository_view(&self, _: &Path) -> Result<RepositoryView> {
+            Ok(RepositoryView {
+                head: String::new(),
+                branch: String::new(),
+                worktree_state: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn unbound_projection_matches_previous_unbounded_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "oms-evidence-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(dir.join(".oms/artifacts")).unwrap();
+        std::fs::write(dir.join("dependency"), b"changed").unwrap();
+        let mut input = Vec::new();
+        for i in 0..65 {
+            let mut row = serde_json::json!({
+                "event_id": format!("event-{i}"), "kind": "artifact",
+                "status": (["verified", "failed", "inconclusive", "skipped"][i % 4])
+            });
+            if i == 40 {
+                row["dependency_digests"] = serde_json::json!({"dependency": "old-digest"});
+            }
+            if i == 60 {
+                row = serde_json::json!({"event_id":"patch", "kind":"patch-admit", "status":"verified", "exit":0, "verify_exit":0, "artifact":"dependency", "artifact_sha256":"mismatch"});
+            }
+            input.push(format!("{row}\n"));
+        }
+        std::fs::write(dir.join(INDEX), input.concat()).unwrap();
+        for path in [&dir, &dir.join(".oms"), &dir.join(".oms/artifacts")] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for path in [dir.join(INDEX), dir.join("dependency")] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        let rt = Runtime::open(&dir, &dir, &dir, &TestServices, &stop).unwrap();
+        let artifacts = artifacts(&rt).unwrap();
+        let resolved = resolved_ids(&artifacts);
+        let mut previous = Vec::new();
+        for original in &artifacts {
+            let mut row = original.clone();
+            if row.text("kind").eq_ignore_ascii_case("patch-admit")
+                && outcome(&row) == Some("verified")
+                && admission_digest(&rt, &row).unwrap().is_empty()
+            {
+                row.set("status", string("inconclusive")).unwrap();
+            }
+            if outcome(&row).is_some() {
+                previous.push(item(&rt, &row, "explicit-artifact", &resolved, "").unwrap());
+            }
+        }
+        previous.drain(..previous.len() - 50);
+        let expected = object([
+            ("schema", number(1)),
+            ("criteria", a([])),
+            ("counts", empty()),
+            ("coverage", number(0.0)),
+            ("risk_score", number(1.0)),
+            ("complete", b(false)),
+            ("unbound_evidence", a(previous)),
+            ("artifact_rows_seen", number(65)),
+        ]);
+        let actual = coverage(&rt, &empty()).unwrap();
+        assert_eq!(to_native(&actual), to_native(&expected));
+        assert_eq!(
+            rows(actual.get("unbound_evidence"))[25].text("status"),
+            "stale"
+        );
+        assert_eq!(
+            rows(actual.get("unbound_evidence"))[45].text("status"),
+            "inconclusive"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
