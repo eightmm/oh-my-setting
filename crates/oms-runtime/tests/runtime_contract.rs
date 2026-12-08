@@ -131,6 +131,56 @@ fn artifact_resolution_replay_keeps_source_and_ordinal_boundaries() {
 }
 
 #[test]
+fn peer_pilot_pairs_only_matching_valid_seed_measurements() {
+    if child_test("peer_pilot_pairs_only_matching_valid_seed_measurements") {
+        return;
+    }
+    use oms_runtime::value::{from_serde, parse, rows};
+    use serde_json::json;
+    let f = Fixture::new();
+    let stop = AtomicBool::new(false);
+    let rt = oms_runtime::storage::Runtime::open(&f.0, &f.0, &f.0, &Native, &stop).unwrap();
+    let contract = parse(include_bytes!(
+        "../../../docs/examples/peer-consult-experiment.json"
+    ))
+    .unwrap();
+    let registered = oms_runtime::experiment::register(&rt, &contract, "pilot").unwrap();
+    let digest = registered.text("contract_digest");
+    let record = |arm, seed, exit, relays| {
+        let row = json!({"experiment_id":"pilot","contract_digest":digest,"arm":arm,"seed":seed,"exit":exit,
+            "metrics":{"human_relays":relays,"verified_completion":1}});
+        rt.append(
+            Path::new(".oms/experiments/runs.jsonl"),
+            &from_serde(&row).unwrap(),
+        )
+        .unwrap();
+    };
+    record("baseline", 0, 0, 2);
+    record("treatment", 0, 0, 0);
+    record("baseline", 1, 0, 2);
+    record("treatment", 2, 0, 1);
+    record("treatment", 1, 4, 0);
+    let summary = oms_runtime::experiment::summarize(&rt, "pilot").unwrap();
+    assert_eq!(summary.text("verdict"), "inconclusive");
+    let paired = summary.get("paired_metrics").get("human_relays");
+    assert_eq!(rows(paired.get("pairs")).len(), 1);
+    assert_eq!(
+        oms_runtime::value::finite(paired.get("mean_treatment_minus_baseline")),
+        Some(-2.0)
+    );
+    let missing = rows(paired.get("missing"));
+    assert_eq!(missing.len(), 2);
+    assert!(missing[0].get("treatment_missing").truth());
+    assert!(missing[1].get("baseline_missing").truth());
+    let tokens = summary.get("paired_metrics").get("total_tokens");
+    assert!(rows(tokens.get("pairs")).is_empty());
+    assert_eq!(
+        tokens.get("mean_treatment_minus_baseline"),
+        &oms_runtime::value::Value::Null
+    );
+}
+
+#[test]
 fn external_wait_relations_refuse_foreign_late_results_and_keep_negative_experiments() {
     if child_test(
         "external_wait_relations_refuse_foreign_late_results_and_keep_negative_experiments",

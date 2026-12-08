@@ -611,6 +611,60 @@ pub fn record_run(rt: &Runtime<'_>, r: &Request) -> Result<(Value, i32)> {
 pub fn reconcile(rt: &Runtime<'_>, r: &Request) -> Result<(Value, i32)> {
     remote::reconcile(rt, r)
 }
+fn run_metric(row: Option<&Value>, metric: &str) -> Result<Option<f64>> {
+    let candidate = row
+        .filter(|r| r.get("exit") == &b(false) || finite(r.get("exit")) == Some(0.0))
+        .map(|r| r.get("metrics").get(metric));
+    let found = candidate.and_then(finite);
+    require(
+        found.is_some() || !matches!(candidate, Some(Value::Number(_))),
+        "experiment metric cannot be represented as a finite float",
+    )?;
+    Ok(found)
+}
+
+// Keep missing pairs visible even when the two arms have the same sample count.
+fn paired_summary(
+    latest: &[BTreeMap<String, Value>; 2],
+    seeds: &[Value],
+    metric: &str,
+) -> Result<Value> {
+    let mut paired = Vec::new();
+    let mut missing = Vec::new();
+    let mut differences = Vec::new();
+    for seed in seeds {
+        let key = String::from_utf8(canonical(seed)?).map_err(error)?;
+        let baseline = run_metric(latest[0].get(&key), metric)?;
+        let treatment = run_metric(latest[1].get(&key), metric)?;
+        if let Some((left, right)) = baseline.zip(treatment) {
+            let difference = right - left;
+            require(
+                difference.is_finite(),
+                "paired experiment delta exceeds the finite range",
+            )?;
+            paired.push(object([
+                ("seed", seed.clone()),
+                ("baseline", number(left)),
+                ("treatment", number(right)),
+                ("treatment_minus_baseline", number(difference)),
+            ]));
+            differences.push(difference);
+        } else {
+            missing.push(object([
+                ("seed", seed.clone()),
+                ("baseline_missing", b(baseline.is_none())),
+                ("treatment_missing", b(treatment.is_none())),
+            ]));
+        }
+    }
+    Ok(object([
+        ("n", number(paired.len())),
+        ("pairs", a(paired)),
+        ("missing", a(missing)),
+        ("mean_treatment_minus_baseline", numeric(mean(&differences))),
+    ]))
+}
+
 fn arm_summary(
     latest: &BTreeMap<String, Value>,
     seeds: &[Value],
@@ -621,15 +675,7 @@ fn arm_summary(
     let mut missing = vec![];
     for seed in seeds {
         let key = String::from_utf8(canonical(seed)?).map_err(error)?;
-        let candidate = latest
-            .get(&key)
-            .filter(|r| r.get("exit") == &b(false) || finite(r.get("exit")) == Some(0.0))
-            .map(|r| r.get("metrics").get(metric));
-        let found = candidate.and_then(finite);
-        require(
-            found.is_some() || !matches!(candidate, Some(Value::Number(_))),
-            "experiment metric cannot be represented as a finite float",
-        )?;
+        let found = run_metric(latest.get(&key), metric)?;
         if let Some(v) = found {
             values.push(v)
         } else {
@@ -755,11 +801,19 @@ pub fn summarize(rt: &Runtime<'_>, name: &str) -> Result<Value> {
     } else {
         "not_supported"
     };
+    let mut paired_metrics = empty();
+    for metric in std::iter::once(c.get("metrics").get("primary"))
+        .chain(rows(c.get("metrics").get("secondary")))
+    {
+        let name = metric.text("name");
+        paired_metrics.set(name, paired_summary(&latest, seeds, name)?)?;
+    }
     let mut out = object([
         ("schema", number(1)),
         ("experiment_id", string(name)),
         ("contract_digest", string(digest)),
         ("metric", string(primary)),
+        ("paired_metrics", paired_metrics),
         ("direction", string(direction)),
         (
             "arms",
