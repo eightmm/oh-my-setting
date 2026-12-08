@@ -47,11 +47,9 @@ leader exit, deadlines, signals and cancellation remain monitored.
 
 Address-space bounds require the dedicated `oms-run-bounded-helper BYTES
 COMMAND...` executable. `Services::rlimit_helper()` defaults to `None`; adapters
-can copy its path into the policy override without changing `Context`. Otherwise
-resolution checks the current executable's sibling, then strictly absolute
-entries in the effective child `PATH`. Empty and relative `PATH` entries are
-skipped, so the target working directory cannot implicitly supply the helper.
-An explicit helper override can name a relative path under `Context::cwd`.
+provide its verified path in the policy override. The OMS host verifies the
+packaged companion when it is needed for execution. An explicit helper override
+can name a relative path under `Context::cwd`.
 An explicit unavailable override, missing helper, zero limit or a limit above
 the inherited hard limit refuses execution. The helper validates decimal bytes,
 lowers its own soft and hard `RLIMIT_AS`, and immediately execs the command.

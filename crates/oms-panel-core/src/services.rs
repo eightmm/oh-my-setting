@@ -276,6 +276,18 @@ pub trait Services: PeerExecutor {
     ) -> Result<Vec<u8>> {
         Err(Error::new("native publication receipt adapter unavailable"))
     }
+    /// Read-only exact local Plan landing proof for done tasks, each pinned to
+    /// the displayed `(task id, task_sha256)`. Returns `(task id, landing
+    /// receipt sha256)` only for fully proven tasks; others are unknown.
+    fn plan_local_landings(
+        &self,
+        _repo: &Path,
+        _plan_id: &str,
+        _tasks: &[(String, String)],
+        _stop: &AtomicBool,
+    ) -> Result<Vec<(String, String)>> {
+        Err(Error::new("native Plan landing proof service unavailable"))
+    }
     fn room_call_result(
         &self,
         repo: &Path,

@@ -30,18 +30,15 @@ mod snapshot_race_tests {
     }
 
     fn group(gid: u32) -> oms_command_plan::Result<GroupMembership> {
-        READER.with(|reader| match reader.get() {
-            1 => reader.set(2),
-            2 => {
-                reader.set(0);
-                let mut state = STATE.lock().unwrap();
-                state.0 = true;
-                WAKE.notify_all();
-                let (state, _) = WAKE.wait_timeout_while(state, timeout(), |s| !s.1).unwrap();
-                assert!(state.1, "publisher did not release reader");
-            }
-            _ => {}
-        });
+        // Each Store operation proves a gid once, so the first proof is the
+        // one taken while the reader holds the Plan writer lock.
+        if READER.with(|reader| reader.replace(0)) == 1 {
+            let mut state = STATE.lock().unwrap();
+            state.0 = true;
+            WAKE.notify_all();
+            let (state, _) = WAKE.wait_timeout_while(state, timeout(), |s| !s.1).unwrap();
+            assert!(state.1, "publisher did not release reader");
+        }
         let uid = rustix::process::getuid().as_raw();
         Ok(GroupMembership {
             gid,
