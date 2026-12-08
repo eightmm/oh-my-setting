@@ -2,6 +2,7 @@ Usage: thread.sh new     [--id ID] [--topic TEXT] [--live [--no-current]] [--rep
        thread.sh append  [--id ID] --role ROLE (--text TEXT | --text-file F)
                                [--provider P] [--model M] [--artifact PATH]
        thread.sh context [--id ID] [--max-bytes N] [--turns N] [--notes-only] [--require-open]
+       thread.sh context --id ID --closed-witness
        thread.sh show    [--id ID] [--json]
        thread.sh list    [--all] [--stale] [--stale-ttl SECONDS] [--json]
        thread.sh stats   [--stale-ttl SECONDS] [--json]
@@ -56,6 +57,11 @@ Options:
                   or provider failure notes; useful between council rounds.
   --require-open  context: reject a closed thread before another model call.
                   Without this flag, closed history stays readable.
+  --closed-witness context: read only a typed JSON proof (schema, kind,
+                  thread, state) that the named log has the native live
+                  Council opening and one final close; no turn text. Exits 2
+                  when that cannot be proven. Requires --id; takes no other
+                  context option.
   --after CURSOR   updates/ack: cursor from a previous updates response.
   --wait SECONDS   updates: bounded wait for a change (default 0, maximum 30).
   --consumer NAME  ack: caller's session identifier, not an authenticated identity.

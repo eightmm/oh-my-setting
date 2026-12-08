@@ -866,6 +866,73 @@ test('managed Lead composes privately, keeps scoped drafts and reconciles a lost
   assert.ok(!p.get('conversation').open);
 });
 
+test('a closed Lead offers only its exact stored turns and rejects every other binding',async()=>{
+  const turnId=randomUUID(),older=randomUUID(),delays=[],id=leadStatus({provider:'claude'}).leads[0].requestId;
+  let closed=false,fault=()=>{};
+  const p=await panel(['one','two'],dashboard,{locale:'en',visibility:true,
+    timers:{setTimeout:(fn,ms)=>{delays.push(ms);return setTimeout(fn,ms);}},
+    tools:{[managedRead]:a=>{
+      const v=leadStatus(a,'ready');
+      if(closed)v.leads=v.leads.map(r=>r.provider==='claude'?{...r,status:'unconfirmed',threadState:'closed',latestTurn:null}:r);
+      if(a.provider)v._private={room:a.room,...v.leads[0],transcript:closed?{turns:a.before?[{role:'user',text:'Earlier question',turnId:older,status:'replied'}]:
+        [{role:'user',text:'Stored question',turnId,status:'running'},{role:'claude',text:'Stored answer',turnId}],cursor:a.before?null:older,hasMore:!a.before}:{turns:[{role:'claude',text:'Kickoff'}]}};
+      if(closed)fault(v);
+      return v;
+    }}});
+  await p.open('input',{arguments:{project:'one'}});
+  const slot=()=>p.get('leads').children[1].children[1];
+  const opener=()=>slot().children.find(e=>e.type==='button');
+  const open=async()=>{opener().dispatchEvent(new Event('click'));await setImmediate();};
+  await p.event('lead-refresh','click');await open();
+  p.get('chat-text').value='Saved draft';await p.event('chat-text','input');await p.event('chat-back','click');
+  closed=true;await p.event('lead-refresh','click');
+  assert.equal(p.get('leads').children.length,3);
+  assert.match(slot().textContent,/Closed · read-only.*View closed chat/);
+  const before=p.calls.length;delays.length=0;await open();
+  const scope={project:'one',room:main.room,projectKey:'b'.repeat(64),provider:'claude',leadRequestId:id};
+  assert.deepEqual({...p.calls.at(-1).args},scope);
+  const readOnly=()=>{
+    for(const key of ['chat-compose','chat-session-bar','chat-settings','settings-toggle','full-answer'])assert.equal(p.get(key).hidden,true,key);
+  };
+  readOnly();assert.equal(p.get('chat-text').value,'');
+  assert.match(p.get('chat-messages').textContent,/Stored question.*Stored answer/);
+  assert.doesNotMatch(p.get('chat-messages').textContent,/Kickoff|full output/i);
+  assert.ok(!descendants(p.get('chat-messages')).some(e=>e.tagName==='button'));
+  assert.equal(p.get('chat-status').textContent,'Closed · read-only');
+  await p.event('chat-older','click');assert.deepEqual({...p.calls.at(-1).args},{...scope,before:older});
+  assert.match(p.get('chat-messages').textContent,/Earlier question.*Stored question/);
+  for(const [key,type] of [['chat-compose','submit'],['chat-stop','click'],['settings-toggle','click'],['chat-mode','click'],['chat-model-pill','click'],['chat-check','click'],['chat-resume-copy','click'],['chat-result-full','click']])await p.event(key,type);
+  readOnly();
+  assert.deepEqual([...new Set(p.calls.slice(before).map(c=>c.name))],[managedRead]);
+  assert.ok(!delays.some(ms=>ms===4000||ms===1200),'closed history never polls');
+  const shown=p.calls.length;p.document.show(false);p.document.show(true);await setImmediate();
+  assert.ok(!p.calls.slice(shown).some(c=>c.name===managedRead||c.name==='oms_read_lead_stream'),'returning to a closed Lead never reads it');
+  assert.ok(!delays.some(ms=>ms===4000||ms===1200));readOnly();
+  await choose(p,'ko');assert.equal(p.get('chat-status').textContent,'대화 종료 · 읽기 전용');await choose(p,'en');
+  for(const [name,change] of [
+    ['room',v=>{v._private.room='wrong';}],['project',v=>{v.projectKey='c'.repeat(64);}],
+    ['provider',v=>{v._private.provider='codex';}],['request',v=>{v._private.requestId=randomUUID();}],
+    ['private status',v=>{v._private.status='ready';}],['private marker',v=>{delete v._private.threadState;}],
+    ['row marker',v=>{delete v.leads[0].threadState;}],['row status',v=>{v.leads[0].status='ready';}],
+    ['unknown marker',v=>{v.leads[0].threadState=v._private.threadState='open';}],
+    ['session',v=>{v._private.session={};}],['answer',v=>{v._private.answer={};}],['stream',v=>{v._private.stream={};}],
+    ['kickoff',v=>{v._private.transcript.turns=[{role:'claude',text:'Kickoff'}];}],
+  ]){
+    fault=()=>{};await p.event('chat-refresh','click');assert.match(p.get('chat-messages').textContent,/Stored answer/,name);
+    fault=change;await p.event('chat-refresh','click');
+    assert.equal(p.get('chat-messages').textContent,'',name);assert.match(p.get('chat-status').textContent,/Could not load/,name);readOnly();
+  }
+  fault=()=>{};await p.event('chat-refresh','click');
+  closed=false;await p.event('lead-refresh','click');
+  assert.ok(!p.get('conversation').open,'a changed Lead is never replaced in place');
+  assert.equal(p.get('chat-messages').textContent,'');
+  closed=true;await p.event('lead-refresh','click');
+  p.host.delayTool=managedRead;await open();
+  await p.open('input',{arguments:{project:'two'}});p.host.release();await setImmediate();
+  assert.ok(!p.get('conversation').open);assert.equal(p.get('chat-messages').textContent,'');
+  assert.ok(p.calls.every(c=>c.name!==managedOpen&&!/send|stop|settings|stream|prepare/.test(c.name)));
+});
+
 test('Lead settings are private and lazy, with model-specific effort and explicit revision-checked saves',async()=>{
   const read='oms_lead_settings',write='oms_update_lead_settings';
   let revision='1'.repeat(64),selection={model:null,effort:null},lost=false,conflict=false;
