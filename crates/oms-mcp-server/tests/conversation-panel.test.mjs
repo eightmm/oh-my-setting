@@ -869,7 +869,7 @@ test('managed Lead composes privately, keeps scoped drafts and reconciles a lost
 test('a closed Lead offers only its exact stored turns and rejects every other binding',async()=>{
   const turnId=randomUUID(),older=randomUUID(),delays=[],id=leadStatus({provider:'claude'}).leads[0].requestId;
   let closed=false,fault=()=>{};
-  const p=await panel(['one','two'],dashboard,{locale:'en',
+  const p=await panel(['one','two'],dashboard,{locale:'en',visibility:true,
     timers:{setTimeout:(fn,ms)=>{delays.push(ms);return setTimeout(fn,ms);}},
     tools:{[managedRead]:a=>{
       const v=leadStatus(a,'ready');
@@ -905,6 +905,9 @@ test('a closed Lead offers only its exact stored turns and rejects every other b
   readOnly();
   assert.deepEqual([...new Set(p.calls.slice(before).map(c=>c.name))],[managedRead]);
   assert.ok(!delays.some(ms=>ms===4000||ms===1200),'closed history never polls');
+  const shown=p.calls.length;p.document.show(false);p.document.show(true);await setImmediate();
+  assert.ok(!p.calls.slice(shown).some(c=>c.name===managedRead||c.name==='oms_read_lead_stream'),'returning to a closed Lead never reads it');
+  assert.ok(!delays.some(ms=>ms===4000||ms===1200));readOnly();
   await choose(p,'ko');assert.equal(p.get('chat-status').textContent,'대화 종료 · 읽기 전용');await choose(p,'en');
   for(const [name,change] of [
     ['room',v=>{v._private.room='wrong';}],['project',v=>{v.projectKey='c'.repeat(64);}],
