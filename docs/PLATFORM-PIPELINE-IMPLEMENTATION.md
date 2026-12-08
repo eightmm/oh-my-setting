@@ -1,9 +1,9 @@
 # OMS 작업 접수부터 결과 전달까지: 구현 인계서
 
 > **구현할 내용과 수용 기준을 등록한 문서다. 기능 구현·실행·배포 완료 보고가 아니다.**
-> 작성일: 2026-11-26 KST. 공개 소스 기준:
-> [`57d026a5071b9a3949925833cf29f6428544fd1a`](https://github.com/eightmm/oh-my-setting/commit/57d026a5071b9a3949925833cf29f6428544fd1a).
-> PR 상태는 같은 날 확인한 기록이며, 구현 에이전트는 착수 시 다시 확인한다.
+> 갱신: 2026-12-01. 공개 소스 기준:
+> [`1d81f5f87b2501da502d3c66c807fdd6b2b8f17d`](https://github.com/eightmm/oh-my-setting/commit/1d81f5f87b2501da502d3c66c807fdd6b2b8f17d).
+> 이번 변경은 잔여 작업의 설계 갱신이며 runtime 코드나 live 계정 연결을 변경하지 않는다.
 
 ## 1. 목표, 소유권과 첫 완료 범위
 
@@ -18,13 +18,14 @@
 delivery view다. `PIPE-00`~`PIPE-11`은 이 문서의 추적 번호이며 새 runtime 작업 큐가 아니다.
 기존 Issue의 완료 조건을 새 체크리스트로 덮어쓰거나, 문서 병합만으로 Issue를 닫지 않는다.
 단계별 구현 PR·검증·재개 지점은 [추적 Issue #619](https://github.com/eightmm/oh-my-setting/issues/619)에 연결한다.
-문서가 main에 없으면 [#608](https://github.com/eightmm/oh-my-setting/pull/608)의 현재 head SHA를 확인하고
-그 커밋의 문서를 읽는다. 문서 기준 commit과 실제 구현 기반 main은 별도로 기록한다.
+설계 [#608](https://github.com/eightmm/oh-my-setting/pull/608)은 병합되어 있다.
+문서 기준 commit과 실제 구현 기반 main은 별도로 기록한다.
 
 첫 완주 범위는 등록 프로젝트 1개, 실행 호스트 1개, 사용자 문맥 1개,
 검증 가능한 에이전트 실행 경로 1개, 명시한 결과 형태 1개다.
 기존 GitHub intake·Plan·landing 경로로 로컬 완주를 확인하고,
-첫 외부 사용처가 Jira이면 최소 A2A 어댑터를 연결한다.
+현재 병합된 Linear intake를 보존하고, 새 외부 연동 확대는 보류한다. Jira adapter는
+단일 프로젝트 자율 실행 → UI → 전역 관리 이후 실제 사용처가 선택될 때의 조건부 범위다.
 모든 provider·host·플랫폼의 기능 동등성이 첫 성공의 선행 조건은 아니다.
 
 이번 문서 등록의 범위는 설계·구현 지침이다. 실제 구현 에이전트는 자신에게 위임된
@@ -41,16 +42,119 @@ delivery view다. `PIPE-00`~`PIPE-11`은 이 문서의 추적 번호이며 새 r
 | [#611](https://github.com/eightmm/oh-my-setting/pull/611) | 병합 | Memory 검토 알림과 목표 기반 선택적 recall. 후보 메모리 자동 수용은 아님 |
 | [#614](https://github.com/eightmm/oh-my-setting/pull/614) | 병합 | Claude native child 관측·wake. 관리형 실행·cleanup 동등성의 근거로 확대하지 않음 |
 | [#618](https://github.com/eightmm/oh-my-setting/pull/618) | 병합 | Context dependency의 graph index 재사용. 전체 파이프라인 성능 측정은 별도 |
-| [#600](https://github.com/eightmm/oh-my-setting/pull/600) | Open, head `4a0b3279` | 목표·증거·readiness·후속 대화·복구 UI. 문맥 갱신은 Main 메시지 전달 receipt가 아님 |
-| [#612](https://github.com/eightmm/oh-my-setting/pull/612) | Open, head `cf8b3a34` | 관리형 MCP Core/Full 선택 유지. discovery profile은 원격 실행 권한이 아님 |
-| [#613](https://github.com/eightmm/oh-my-setting/pull/613) | Open, head `2b479f9a` | 선택한 결과 발췌의 명시적 공유·Inspect. 공유는 작업 배정·실행·승인 아님; #600 위에 쌓임 |
-| [#616](https://github.com/eightmm/oh-my-setting/pull/616) | Open, head `df9babbb` | Lead 발췌를 기존 Claude/AGY 관리형 Plan 경로의 고정 context pack으로 연결. 준비만으로 실행하지 않으며 native Lead 동등성을 구현하지 않음; #600 위에 쌓임 |
-| [#608](https://github.com/eightmm/oh-my-setting/pull/608) | 설계 PR | Core·API 경계와 이 인계서. 실제 endpoint·adapter·새 runtime 구현은 없음 |
+| [#600](https://github.com/eightmm/oh-my-setting/pull/600) | 병합 | 목표·증거·readiness·후속 대화·복구 UI. 문맥 갱신은 Main 메시지 전달 receipt가 아님 |
+| [#612](https://github.com/eightmm/oh-my-setting/pull/612) | 병합 | 관리형 MCP Core/Full 선택 유지. discovery profile은 원격 실행 권한이 아님 |
+| [#613](https://github.com/eightmm/oh-my-setting/pull/613) | 병합 | 선택한 결과 발췌의 명시적 공유·Inspect. 공유는 작업 배정·실행·승인 아님 |
+| [#616](https://github.com/eightmm/oh-my-setting/pull/616) | 병합 | Lead 발췌를 기존 Claude/AGY 관리형 Plan 경로의 고정 context pack으로 연결. 준비만으로 실행하지 않으며 native Lead 동등성을 구현하지 않음 |
+| [#608](https://github.com/eightmm/oh-my-setting/pull/608) | 병합된 설계 PR | Core·API 경계와 이 인계서. 실제 endpoint·adapter·새 runtime 구현은 없음 |
+| [#659](https://github.com/eightmm/oh-my-setting/pull/659) | 병합 | source-neutral intake와 Linear session webhook/reply. Room 접수는 Plan 채택·실행이 아님 |
+| [#721](https://github.com/eightmm/oh-my-setting/pull/721) | 병합 | 외부 team → 기존 repo/Room route, private ancestry·lock·입력 검증. 설치/인증 wizard는 아님 |
+| [#738](https://github.com/eightmm/oh-my-setting/pull/738) | 병합 | caller가 지정한 session plan·summary·link 갱신. OMS Plan의 자동 projection은 미구현 |
 
-Open PR은 최신 main에 있는 기능으로 세지 않는다. 후속 PR은 필요한 선행 PR의 실제
+후속 PR은 필요한 선행 PR의 실제
 merge/tree 상태를 확인한 뒤 기반을 선택하고, 아직 열려 있으면 dependency 또는 stacked base를
 명시한다. 같은 파일을 별도 구현으로 다시 쓰지 않는다. PR 본문의 테스트 보고는 해당 revision의
 기록이며, 현재 조합과 실제 설치 환경을 검증한 것으로 전용하지 않는다.
+
+### 병합된 intake 이후의 잔여 구현 계약
+
+아래 네 slice는 **설계 제안**이다. `oms intake session`의 실제 사용법은
+[INTAKE.md](INTAKE.md)를 따른다. 이 계획을 병합해도 자동 projection·연결 wizard·Jira 지원이
+생기지 않으며 #619의 runtime 수용 조건을 완료 처리하지 않는다.
+
+| 현재 owner와 source | 확인한 동작 | 후속에서 보존할 경계 |
+|---|---|---|
+| [source.rs](../crates/oms-command-intake/src/source.rs) `Source`·`SOURCE_FACTORIES` | 실제 registry는 Linear adapter 하나; second-adapter fixture는 대역 | fixture adapter를 Jira runtime 지원으로 표시하지 않음 |
+| [serve.rs](../crates/oms-command-intake/src/serve.rs), [routes.rs](../crates/oms-command-intake/src/routes.rs) | 서명·조직 binding 뒤 기존 Room question으로 접수; route table은 serve 시작 때 읽음 | route 변경은 재시작 이후 적용. webhook은 worker 실행·Plan 채택·process cancel을 직접 수행하지 않음 |
+| [session.rs](../crates/oms-command-intake/src/session.rs) `execute_session` | 검증·outbound scan한 caller 입력을 전송하고 content-free Room receipt 기록 | OMS Plan을 읽지 않음. 같은 입력 재호출도 HTTP mutation을 다시 보내며 receipt만 같은 ID를 사용 |
+| [reply.rs](../crates/oms-command-intake/src/reply.rs) `execute_reply` | deterministic delivery ID와 query-before-create | session whole-plan replacement와 reply create의 재시도 방식을 섞지 않음 |
+| [status.rs](../crates/oms-command-intake/src/status.rs) `status_report` | 환경 입력 준비와 route의 Room/최근 접수 참조를 읽음 | `ready`는 로그인·endpoint 연결·serve 실행·live delivery 성공 증거가 아님 |
+
+#### PIPE-02/06 후속 A — session과 선택한 Plan task의 명시적 연결
+
+첫 구현은 **한 project/Room/session에 명시적으로 선택한 task 집합**만 연결한다.
+입력은 확인된 intake request/session, physical project binding, Room·현재 Main,
+canonical Plan identity와 task ID/digest 목록이다. issue 제목·자연어 메시지·같은 Room이라는 이유로
+관련 task를 추측하지 않는다. 다른 session의 작업이나 전체 repository Plan을 자동 공개하지 않는다.
+
+- 연결 전 source/session이 현재 route·조직 문맥에서 접수됐고 caller가 해당 Room과 결과 공개 범위를
+  사용할 수 있는지 확인한다. 외부 payload가 보낸 repo·participant 문자열은 권한으로 쓰지 않는다.
+- 기존 Room owner에 검증 가능한 연결 record를 추가하고, Plan task는 원래 owner가 계속 소유한다.
+  record는 참조·digest·연결 revision만 담는다. 새 tracker task 원장이나 자동 Plan mutation을 만들지 않는다.
+- 같은 연결 retry는 같은 record를 읽는다. 동일 연결 ID의 다른 project/Room/session/task digest는
+  거부한다. 재계획·task 교체는 명시적 새 연결 revision이며 오래된 대상에 조용히 덮어쓰지 않는다.
+- 연결과 preview는 외부 전송을 하지 않는다. writer가 반환한 revision·정렬된 task 참조·payload digest를
+  현재 Main이 검토한 후 기존 session delivery owner로 전달한다. 연결 writer의 저장 schema와 CLI는
+  이 slice의 코드 리뷰에서 확정하며 본 문서의 명칭은 공개 API가 아니다.
+
+#### PIPE-02/06 후속 B — bounded Plan projection과 순서가 보존되는 전송
+
+projection은 canonical Plan reader가 반환한 현재 task·검증 상태를 읽는 순수 함수로 먼저 만든다.
+표시용 `completed`는 해당 task의 검증된 `done`에만 대응한다. 외부 전체 session 완료나 issue Done을
+자동 변경하지 않는다. 기존 `SessionUpdate`와 `Source::update_session`을 재사용한다.
+
+| OMS source 상태 | 제안 session plan 상태 | 함께 보존할 의미 |
+|---|---|---|
+| `ready`, `blocked` | `pending` | blocked 이유는 허용된 요약에만 표시; 없는 상태를 임의 성공으로 채우지 않음 |
+| `claimed`, `running`, `review`, `landing` | `inProgress` | 배정·실행·검토·landing은 서로 다른 내부 단계이며 모델 실행 성공을 뜻하지 않음 |
+| canonical reader가 증거를 확인한 `done` | `completed` | 단일 task 완료이며 PR 병합·전체 목표 수용·delivery 완료와 별개 |
+| owner가 확정한 `cancelled` | `canceled` | stop 요청이나 실행 여부 불명을 취소 완료로 바꾸지 않음 |
+| 누락·부정합·알 수 없는 상태 | 전송 보류 | 기존 외부 plan을 빈 값으로 덮지 않고 원래 근거를 확인 |
+
+- task 순서를 안정적으로 고정한다. 현재 parser 한도(1~100 entries, 파일 256 KiB, content 10,000자,
+  summary 255자)를 넘으면 전송을 거부하고 범위를 줄인 새 연결을 검토한다. 조용히 일부를 잘라
+  whole-plan replacement로 보내지 않는다. 빈 연결도 현재 API의 빈 plan 거부를 우회하지 않는다.
+- 생성한 모든 문자열은 현재 outbound scan을 통과해야 한다. 링크는 이미 허용된 결과 URL만
+  `addedExternalUrls`로 보낸다. unrelated link를 지우는 `externalUrls` replacement는 만들지 않는다.
+- binding과 fence의 기준 키는 Room이 아니라 외부 session identity(source·조직/workspace·session ID)다.
+  현재 `oms intake session`은 호출자가 고른 repo·Room만 확인하고(`open_target_room`) mutation은
+  외부 session ID만으로 보내므로, 공급된 Room 안에서만 찾으면 다른 Room의 binding을 놓친다.
+  따라서 이 identity로 찾는 **권위 있는 binding 조회 하나**와 같은 키의 lock을 두고, 전송 전 그 binding이
+  가리키는 소유 Room에 session binding revision·Plan snapshot/task digest·payload digest의 의도를
+  기록하며 **외부 session별 한 writer**로 직렬화한다. 이미 더 새 revision을 보낸 뒤 오래된 payload의
+  identical retry를 허용하면 plan이 후퇴하므로, superseded 전송은 거부한다.
+- 자동 연결된 session의 명시적 `session --update-file`도 어느 repo·Room에서 호출하든 같은 identity
+  조회·lock·fence를 거쳐야 한다. binding 조회를 확인할 수 없으면 미연결로 간주해 보내지 않고 거부한다.
+  자동 writer와 수동 writer가 따로 whole plan을 덮지 않도록 하되, 어느 Room에도 binding이 없는
+  미연결 session의 현재 CLI는 보존한다. Room A에 binding된 session에 Room B에서 보낸 수동 update가
+  fence에 막히고 외부 mutation이 일어나지 않음을 보이는 두-Room 테스트를 수용 기준에 포함한다.
+- HTTP 결과가 불명이면 해당 update intent와 점유를 유지하고 새 revision 전송을 보류한다.
+  현재 replacement API가 허용하는 동일 입력 retry와 외부 현재값 대조 중 지원되는 복구를 선택한다.
+  응답을 받지 못한 예전 전송이 나중에 도착하는 경우까지 검증하지 못하면 자동 재개를 지원으로 광고하지 않는다.
+- 성공한 원격 mutation 뒤 Room receipt 기록 실패는 실행 실패가 아니라 전달 기록 문제다.
+  Plan 실행을 다시 시작하거나 다른 session에 재전송하지 않는다. 기존 update ID와 원격 상태로 reconcile한다.
+
+#### PIPE-01/08/10 후속 C — 현재 Linear 경로의 실제 연결 근거
+
+새 one-command connect는 별도 후속이다. 먼저 [기존 live smoke](INTAKE.md#live-smoke-steps)의
+한 계정·한 route·한 Room에서 webhook 접수, reply 재시도, session plan array의 실제 수용을 확인한다.
+현재 fixture가 보내는 plan array와 외부 schema 설명의 차이를 live 근거 없이 해결됐다고 표시하지 않는다.
+`status`의 환경 준비나 과거 사용자의 setup 기록을 현재 인증·연결 성공으로 전용하지 않는다.
+
+필요 증거는 설치된 OMS commit, adapter/host version, 실제 확인한 기능, 가린 외부 객체 참조,
+중복/응답 유실/철회 시 결과다. credential·원문 이슈·비공개 대화는 공개 PR에 복제하지 않는다.
+OAuth/PKCE·polling transport·token refresh·tunnel 제거를 원하면 공식 지원 계약과 실제 요구를
+확인한 별도 PR로 범위를 정한다. 기존 webhook·서명·조직 binding을 약화해 설정 단계를 줄이지 않는다.
+
+#### PIPE-09 후속 D — Jira는 선택한 소비자가 있을 때만
+
+현재 compiled source에는 Jira가 없다. 실제 Jira 사용처가 선택되면 PIPE-09의 공식 계약을
+그 시점에 다시 확인하고 기존 `Source`/Room/Plan/결과 owner와 연결한다. transport 차이를 이유로
+별도 task/approval 원장을 만들지 않는다. 공개 ingress와 private runner 연결은 선택한 환경에서만
+검증하고, 이 문서나 Draft PR의 등록은 계정 연결·공개 endpoint 배포 권한이 아니다.
+
+#### 후속 구현의 최소 수용 fixture
+
+| 경계 | 기존 fixture 확장 위치 | 통과 조건 |
+|---|---|---|
+| 연결·task 선택 | [intake contract](../crates/oms-command-intake/tests/intake_contract.rs), Plan의 기존 CLI fixture | 같은 session의 exact retry, 다른 repo/Room/task digest 거부, source drift 뒤 기존 연결 보존 |
+| 순수 projection | session parser unit + intake contract | 모든 canonical 상태, stale/missing task, 0/100/101 entries, 안정된 순서·한도·outbound refusal |
+| whole-plan delivery | `session_update_scans_decoded_text_replaces_plan_and_records_content_free_receipt` 확장 | 최신 revision 뒤 오래된 retry 거부, 동시 writer 직렬화, 전송 중 crash·unknown 뒤 새 전송 보류 |
+| 결과 전달 | reply contract와 session contract | 성공 후 receipt 실패 복구; 실행/검증 재수행 없음; 기존 외부 링크 보존 |
+| stop·취소 | serve contract와 실제 Plan/Peer/supervisor owner fixture | stop는 요청으로 남고 owner 종료 근거가 있어야 canceled 표시; 완료와 취소 경쟁에서도 결과 보존 |
+| live | 선택 계정의 별도 smoke 기록 | 실제 webhook·reply·plan shape·취소 가능 범위를 확인; fake GraphQL 성공을 live로 계산하지 않음 |
+
+이 표는 실행해야 할 검증이며 이번 문서 변경에서 통과한 runtime test 목록이 아니다.
 
 ## 2. 완주 흐름과 상태의 연결
 
@@ -360,9 +464,9 @@ flowchart TD
 
 ### PIPE-11 — 실제 수요가 확인된 후의 확장
 
-- **상태:** 조건부 후속 목록. PIPE-00~10의 첫 파일럿 완료 조건이 아니다.
+- **상태:** 조건부 후속 목록. 기존 Linear adapter는 이미 병합되어 있으며 확대 범위만 조건부다. PIPE-00~10의 첫 로컬 파일럿 완료 조건이 아니다.
 - 두 번째 소비자가 동일 의미를 요구할 때 최소 client/SDK와 공통 schema 생성 범위를 정한다.
-- 실제 Linear 위임 흐름이 필요하면 [공식 Agents 계약](https://linear.app/developers/agents)의
+- 기존 Linear 경로를 확대할 실제 수요가 있으면 [공식 Agents 계약](https://linear.app/developers/agents)의
   app/session/activity와 사람 assignee·agent delegate 차이를 보존한다. GitHub App은 기존 intake·landing 위에서 검토한다.
 - 필요한 지연·복구 요구를 snapshot으로 충족하지 못하면 event stream의 durable cursor·gap·retention·재인가를 구현한다.
   기존 attempt-local sequence나 메모리 diff를 전역 재생 로그로 광고하지 않는다.
@@ -450,7 +554,6 @@ OMS의 이슈 접수→현재 Main→Plan→배정/실행→검증/수용→결�
 
 1. AGENTS.md, global rules, 현재 PROJECT.md와 관련 OMS skill을 읽는다.
    최신 main/관련 PR의 head·merge 상태를 확인하고 이 인계서의 상태 표를 그대로 신뢰하지 않는다.
-   #608이 미병합이면 현재 PR head commit에서 문서를 읽고 main에 이미 있다고 가정하지 않는다.
    #600/#612/#613/#616의 구현을 재사용하고, #607/#609/#610/#611/#614/#618의 병합 기능을 중복 구현하지 않는다.
 2. 첫 파일럿의 프로젝트·host·provider 경로·산출물·게시 범위를 현재 사용자 위임 안에서 고정한다.
    기존 계약을 재사용하고 허용된 범위에서는 계속 진행한다. 범위 밖 권한이 필요할 때만 구체적으로 질문한다.
@@ -463,8 +566,8 @@ OMS의 이슈 접수→현재 Main→Plan→배정/실행→검증/수용→결�
    같은 요청을 재발견하며 unknown 효과를 새 실행으로 덮지 않는다.
 6. 작은 구현 PR마다 기존 owner와 가장 가까운 fixture를 확장한다. 정확한 변경 tree에서 affected gate를 실행한다.
    완료 보고 전 root ./verify를 실행하고 실패·환경 차단·미실행 범위를 기록한다. 필수 gate를 우회하지 않는다.
-7. 로컬 완주 Gate A를 확인한 뒤, 또는 독립 작업으로 준비한 PIPE-08/09를 합쳐 Jira Gate B를 검증한다.
-   Jira는 공식 최소 A2A JSON-RPC 계약을 따르고 REST를 선행 조건으로 만들지 않는다.
+7. 단일 프로젝트 자율 실행 → UI → 전역 관리 순서를 지킨다. 기존 Linear는 보존하고 새 외부 확대는 보류한다.
+   실제 Jira 사용처가 선택된 뒤 Gate A와 PIPE-08/09 근거로 Gate B를 검증한다. 공식 계약을 다시 확인한다.
    원격 제어는 기존 #437 조건 또는 명시적으로 검토한 동등한 pilot 증거를 충족한다.
 8. PR에는 기존 Issue, 변경 이유, 실제 동작, exact head/tree, 검증, 복구/rollback, 남은 조건을 적는다.
    이 작업에서 별도로 허용되지 않은 병합·release·설치·외부 배포는 실행하지 않는다.
@@ -487,12 +590,12 @@ OMS의 이슈 접수→현재 Main→Plan→배정/실행→검증/수용→결�
 | OMS-07 권한/approval | PIPE-00/01/03/04/08 | 질문·grant·사전조건과 실제 effect 분리 |
 | OMS-08 SDK | PIPE-11 | 반복 소비가 확인된 뒤 |
 | OMS-09 Forge Remote | PIPE-09/10 | Jira 선택 시 최소 A2A·인증·실제 결과 전달 |
-| OMS-10 Linear | PIPE-11 | 두 번째 실제 사용처 수요에 따라 |
+| OMS-10 Linear | PIPE-02/06/08, 확장은 11 | intake/route/명시적 session update 재사용; 자동 projection·live 근거는 잔여 |
 | OMS-11 GitHub App | PIPE-02/06, 확장은 11 | 기존 GitHub 경로 우선; 별도 App 도입은 조건부 |
 | OMS-12 runner/broker | PIPE-01/04/09, 확장은 11 | 필요한 최소 `oms-host` 연결과 custody 유지 |
-| OMS-13 dashboard | PIPE-07 | 기존 네 화면과 Open PR 확장 |
+| OMS-13 dashboard | PIPE-07 | 병합된 현행 패널과 owner-bound 결과 동선 확장 |
 | OMS-14 multi-tenant | PIPE-11 | 다조직 운영 필요 시 |
-| OMS-15 A2A | PIPE-09와 11 | Jira 최소 계약은 초기; 일반 federation은 조건부 |
+| OMS-15 A2A | PIPE-09와 11 | Jira 사용처가 선택되면 최소 계약; 일반 federation은 조건부 |
 | OMS-16 registry/marketplace | PIPE-11 | 검증된 adapter의 설치·발견 수요 이후 |
 
 ## 8. 근거를 사용하는 범위

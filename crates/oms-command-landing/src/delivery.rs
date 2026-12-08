@@ -1338,6 +1338,7 @@ fn observe_pr_ci(
         })();
         let found = match lookup {
             Ok(found) => found,
+            Err(e) if e.code == 130 => return Err(e),
             Err(e) => {
                 crate::check(c.interrupted)?;
                 row.set("ci", obj([("conclusion", "unknown".into())]));
@@ -1376,6 +1377,7 @@ fn observe_pr_ci(
                 });
                 state = match confirmed {
                     Ok(state) => state,
+                    Err(e) if e.code == 130 => return Err(e),
                     Err(e) => {
                         row.set(
                             "ci",
@@ -2912,6 +2914,7 @@ fn execute_pass(
                 }
             }
             Ok(None) => {}
+            Err(e) if e.code == 130 => return Err(e),
             Err(e) => {
                 return finish(
                     &receipt,
