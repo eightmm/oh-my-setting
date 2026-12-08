@@ -1294,7 +1294,9 @@ fn call_routed(
         })
         .map(|stream| {
             let stream = std::sync::Arc::new(stream);
-            process::StreamTap(std::sync::Arc::new(move |raw: &[u8]| stream.observe(raw)))
+            process::StreamTap(std::sync::Arc::new(move |raw: &[u8], phase| {
+                stream.observe(raw, phase)
+            }))
         });
     let result = providers::execute_with_fallback_output(
         &mut route,

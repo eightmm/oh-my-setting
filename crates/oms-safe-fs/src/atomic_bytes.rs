@@ -702,6 +702,22 @@ impl Root {
         self.mutate_with(path, options, transform, |_| Ok(()))
     }
 
+    /// Like [`Self::atomic_mutate`], preserving locking/no-follow, ancestry
+    /// and authority checks, bounds, temp cleanup, atomic rename, and newly
+    /// created parent directory fsync, except it skips both publication fsyncs
+    /// (the temporary file fsync before rename and the post-rename directory
+    /// fsync).
+    ///
+    /// For disposable markers only — never for state that must survive a crash.
+    pub fn atomic_mutate_volatile<E>(
+        &self,
+        path: &Path,
+        options: MutationOptions,
+        transform: impl FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+    ) -> Result<MutationOutcome, MutationError<E>> {
+        self.mutate_volatile_with(path, options, transform, |_| Ok(()))
+    }
+
     /// Publish complete private bytes under a name that must not exist, even
     /// when a competing writer creates it at the moment of publication.
     pub fn create_private(
@@ -729,6 +745,7 @@ impl Root {
             None::<fn() -> Result<(), std::convert::Infallible>>,
             |_| Ok(()),
             true,
+            true,
         )
         .map(|_| ())
     }
@@ -753,6 +770,7 @@ impl Root {
             Some(before_publish),
             |_| Ok(()),
             false,
+            true,
         )
     }
 
@@ -793,9 +811,29 @@ impl Root {
             None::<fn() -> Result<(), E>>,
             hook,
             false,
+            true,
         )
     }
 
+    fn mutate_volatile_with<E>(
+        &self,
+        path: &Path,
+        options: MutationOptions,
+        transform: impl FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+        hook: impl FnMut(Stage) -> Result<(), Errno>,
+    ) -> Result<MutationOutcome, MutationError<E>> {
+        self.mutate_with_publication(
+            path,
+            options,
+            transform,
+            None::<fn() -> Result<(), E>>,
+            hook,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn mutate_with_publication<E>(
         &self,
         path: &Path,
@@ -804,6 +842,7 @@ impl Root {
         before_publish: Option<impl FnOnce() -> Result<(), E>>,
         mut hook: impl FnMut(Stage) -> Result<(), Errno>,
         exclusive: bool,
+        durable: bool,
     ) -> Result<MutationOutcome, MutationError<E>> {
         let anchor = Anchor::open(self, path, options.create_parent, &mut hook)?;
         let (old, stats) = anchor.read::<ByteError>(options.read, false, &mut hook, |_| Ok(()))?;
@@ -862,8 +901,10 @@ impl Root {
         if let Some(before) = &before {
             let _ = fs::fchmod(&temp.file, Mode::from_raw_mode(before.st_mode & 0o1777));
         }
-        hook(Stage::BeforeFileSync).map_err(io_error)?;
-        fs::fsync(&temp.file).map_err(io_error)?;
+        if durable {
+            hook(Stage::BeforeFileSync).map_err(io_error)?;
+            fs::fsync(&temp.file).map_err(io_error)?;
+        }
         hook(Stage::BeforePublish).map_err(io_error)?;
         let staged = if let Some(before_publish) = before_publish {
             let staged = fs::fstat(&temp.file).map_err(io_error)?;
@@ -913,11 +954,15 @@ impl Root {
             }
         }
         temp.published = true;
-        directory_sync(hook(Stage::BeforeDirectorySync).and_then(|()| fs::fsync(anchor.parent())))
+        if durable {
+            directory_sync(
+                hook(Stage::BeforeDirectorySync).and_then(|()| fs::fsync(anchor.parent())),
+            )
             .map_err(|error| MutationError::Storage {
                 phase: MutationPhase::Published,
                 error,
             })?;
+        }
         Ok(MutationOutcome {
             bytes: new,
             disposition: if before.is_some() {

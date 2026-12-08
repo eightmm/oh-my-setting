@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub(crate) fn gh(c: &Context<'_>, args: &[&str], timeout: Duration) -> Result<V> {
     let bin = std::env::var_os("OMS_GH_BIN").unwrap_or_else(|| OsString::from("gh"));
@@ -35,6 +35,10 @@ pub(crate) fn gh(c: &Context<'_>, args: &[&str], timeout: Duration) -> Result<V>
     V::parse(&out.stdout).map_err(Error::from)
 }
 pub(crate) fn api(c: &Context<'_>, endpoint: &str) -> Result<V> {
+    api_with_timeout(c, endpoint, Duration::from_secs(30))
+}
+
+fn api_with_timeout(c: &Context<'_>, endpoint: &str, timeout: Duration) -> Result<V> {
     gh(
         c,
         &[
@@ -45,7 +49,7 @@ pub(crate) fn api(c: &Context<'_>, endpoint: &str) -> Result<V> {
             "Accept: application/vnd.github+json",
             endpoint,
         ],
-        Duration::from_secs(30),
+        timeout,
     )
 }
 
@@ -758,6 +762,246 @@ pub(crate) fn latest(
     } else {
         Ok(None)
     }
+}
+const RECOVERY_PAGE: usize = 30;
+
+/// Recover only from a valid empty filtered PR listing and only with an
+/// explicit run-to-PR association. A branch or head SHA can be shared by PRs.
+pub(crate) fn recover_pr(
+    c: &Context<'_>,
+    destination: &str,
+    sha: &str,
+    branch: &str,
+    target: &str,
+    admitted_base: &str,
+    number: &V,
+) -> Result<Option<V>> {
+    let destination = query_repo(destination)?;
+    let Some((owner, repo)) = destination
+        .strip_prefix("github.com/")
+        .and_then(|s| s.split_once('/'))
+    else {
+        return Ok(None);
+    };
+    let slug = crate::report::github_slug(owner, repo)?;
+    require(number.integer(true), "invalid recovery pull request number")?;
+    let prefix = format!("repos/{slug}");
+    let endpoint = format!("{prefix}/actions/workflows/test.yml/runs?per_page={RECOVERY_PAGE}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let get = |endpoint: &str| {
+        crate::check(c.interrupted)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        require(!remaining.is_zero(), "PR CI recovery deadline expired")?;
+        api_with_timeout(c, endpoint, remaining)
+    };
+    let listing = get(&endpoint)?;
+    let Some(run) = recovery_winner(&listing, &slug, sha, branch, target, number)? else {
+        return Ok(None);
+    };
+    let pull = get(&format!("{prefix}/pulls/{}", number.py()))?;
+    let base_sha = run.get("pull_requests").array()[0].get("base").get("sha");
+    let repo_id = run.get("repository").get("id");
+    require(
+        pull.get("number") == number
+            && string(&pull, "state") == "open"
+            && string(pull.get("head"), "sha") == sha
+            && string(pull.get("head"), "ref") == branch
+            && string(pull.get("base"), "ref") == target
+            && [pull.get("head"), pull.get("base")].iter().all(|side| {
+                side.get("repo").get("id") == repo_id
+                    && side.get("repo").get("full_name").text() == Some(slug.as_str())
+            }),
+        "recovered CI is not bound to the exact open pull request",
+    )?;
+    require(
+        base_sha.text() == Some(admitted_base)
+            && pull.get("base").get("sha").text() == Some(admitted_base),
+        "recovered CI base differs from the admitted target",
+    )?;
+
+    let id = run.get("id");
+    let attempt = run.get("run_attempt");
+    let mut result = recovery_observation(run);
+    if conclusion(&result, sha)? != "success" {
+        return Ok(Some(result));
+    }
+
+    // Query only the selected attempt. Then recheck both the run and the
+    // workflow winner so neither a rerun nor a new run can reuse these jobs.
+    let response = get(&format!(
+        "{prefix}/actions/runs/{}/attempts/{}/jobs?per_page=100",
+        id.py(),
+        attempt.py()
+    ))?;
+    let V::Arr(jobs) = response.get("jobs") else {
+        return Err(Error::new(2, "recovered CI jobs unavailable"));
+    };
+    require(
+        jobs.len() <= 100
+            && response.get("total_count") == &V::from(jobs.len())
+            && jobs.iter().all(|job| {
+                job.get("run_id") == id
+                    && job.get("head_sha").text() == Some(sha)
+                    && matches!(
+                        job.get("status").text(),
+                        Some(
+                            "completed"
+                                | "queued"
+                                | "in_progress"
+                                | "pending"
+                                | "waiting"
+                                | "requested"
+                        )
+                    )
+                    && job.get("run_attempt") == attempt
+            }),
+        "unbound or incomplete recovered CI jobs",
+    )?;
+    let same_run = |observed: &V| {
+        [
+            "id",
+            "workflow_id",
+            "run_number",
+            "run_attempt",
+            "pull_requests",
+        ]
+        .iter()
+        .all(|field| observed.get(field) == run.get(field))
+            && observed.get("repository").get("id") == repo_id
+    };
+    let current = get(&format!("{prefix}/actions/runs/{}", id.py()))?;
+    require(
+        select_recovery(
+            std::slice::from_ref(&current),
+            &slug,
+            sha,
+            branch,
+            target,
+            number,
+        )?
+        .is_some()
+            && same_run(&current),
+        "recovered workflow run changed during observation",
+    )?;
+    result = recovery_observation(&current);
+    let verdict = conclusion(&result, sha)?;
+    let latest = get(&endpoint)?;
+    let winner = recovery_winner(&latest, &slug, sha, branch, target, number)?
+        .ok_or_else(|| Error::new(2, "recovered workflow winner disappeared"))?;
+    require(
+        same_run(winner) && conclusion(&recovery_observation(winner), sha)? == verdict,
+        "recovered workflow winner changed during observation",
+    )?;
+    result.set("jobs", response.get("jobs").clone());
+    Ok(Some(result))
+}
+
+fn recovery_winner<'a>(
+    listing: &'a V,
+    slug: &str,
+    sha: &str,
+    branch: &str,
+    target: &str,
+    number: &V,
+) -> Result<Option<&'a V>> {
+    let V::Arr(rows) = listing.get("workflow_runs") else {
+        return Err(Error::new(2, "invalid PR workflow run list"));
+    };
+    select_recovery(rows, slug, sha, branch, target, number)
+}
+
+fn recovery_observation(run: &V) -> V {
+    obj([
+        ("databaseId", run.get("id").clone()),
+        ("headSha", run.get("head_sha").clone()),
+        ("status", run.get("status").clone()),
+        ("conclusion", run.get("conclusion").clone()),
+    ])
+}
+
+fn select_recovery<'a>(
+    rows: &'a [V],
+    slug: &str,
+    sha: &str,
+    branch: &str,
+    target: &str,
+    number: &V,
+) -> Result<Option<&'a V>> {
+    require(
+        rows.len() <= RECOVERY_PAGE,
+        "PR workflow run list exceeds bound",
+    )?;
+    let mut runs = BTreeMap::new();
+    let mut workflow = None;
+    for row in rows {
+        require(matches!(row, V::Obj(_)), "malformed PR workflow run")?;
+        let identities = [
+            (row.get("head_sha"), sha),
+            (row.get("head_branch"), branch),
+            (row.get("event"), "pull_request"),
+            (row.get("path"), ".github/workflows/test.yml"),
+            (row.get("repository").get("full_name"), slug),
+            (row.get("head_repository").get("full_name"), slug),
+        ];
+        if identities
+            .iter()
+            .any(|(field, exact)| field.text().is_some_and(|s| s != *exact))
+        {
+            continue;
+        }
+        require(
+            identities
+                .iter()
+                .all(|(field, exact)| field.text() == Some(*exact)),
+            "incomplete exact-head workflow identity",
+        )?;
+        let V::Arr(linked) = row.get("pull_requests") else {
+            return Err(Error::new(2, "missing PR association"));
+        };
+        require(
+            !linked.is_empty() && linked.iter().all(|pr| pr.get("number").integer(true)),
+            "ambiguous PR association on exact-head workflow run",
+        )?;
+        if !linked.iter().any(|pr| pr.get("number") == number) {
+            continue;
+        }
+        let [pr] = linked.as_slice() else {
+            return Err(Error::new(2, "ambiguous workflow association"));
+        };
+        let repo = row.get("repository").get("id");
+        let linked_base = string(pr.get("base"), "sha");
+        require(
+            repo.integer(true)
+                && row.get("head_repository").get("id") == repo
+                && pr.get("head").get("repo").get("id") == repo
+                && pr.get("base").get("repo").get("id") == repo
+                && string(pr.get("head"), "sha") == sha
+                && string(pr.get("head"), "ref") == branch
+                && string(pr.get("base"), "ref") == target
+                && linked_base.len() == 40
+                && linked_base.bytes().all(|b| b.is_ascii_hexdigit()),
+            "recovered workflow PR binding differs",
+        )?;
+        let workflow_id = row.get("workflow_id");
+        require(
+            workflow_id.integer(true)
+                && workflow.is_none_or(|id| id == workflow_id)
+                && row.get("id").integer(true)
+                && row.get("run_attempt").integer(true)
+                && row.get("run_number").integer(true),
+            "malformed or mixed exact PR workflow runs",
+        )?;
+        workflow = Some(workflow_id);
+        let order: u64 = row
+            .get("run_number")
+            .py()
+            .parse()
+            .map_err(|_| Error::new(2, "malformed exact PR workflow run number"))?;
+        if let Some(prior) = runs.insert(order, row) {
+            require(prior == row, "conflicting exact PR workflow runs")?;
+        }
+    }
+    Ok(runs.last_key_value().map(|(_, run)| *run))
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JobDetail {
@@ -1752,6 +1996,78 @@ mod tests {
     use super::*;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn exact(id: u64, number: u64, status: &str, conclusion: &str) -> V {
+        V::parse(
+            format!(
+                r#"{{"id":{id},"workflow_id":42,"run_number":{number},"run_attempt":1,"head_sha":"{SHA}","head_branch":"b","event":"pull_request","path":".github/workflows/test.yml","status":"{status}","conclusion":"{conclusion}","repository":{{"id":3,"full_name":"o/r"}},"head_repository":{{"id":3,"full_name":"o/r"}},"pull_requests":[{{"number":7,"head":{{"ref":"b","sha":"{SHA}","repo":{{"id":3}}}},"base":{{"ref":"main","sha":"{SHA}","repo":{{"id":3}}}}}}]}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn recovery_prefers_newest_exact_run_over_older_success_and_mismatches() {
+        let pick = |rows: &[V]| {
+            select_recovery(rows, "o/r", SHA, "b", "main", &V::from(7usize))
+                .map(|r| r.map(|r| r.get("id").py()))
+        };
+        let mut other_head = exact(5, 9, "completed", "success");
+        other_head.set("head_sha", "f".repeat(40).as_str());
+        let mut fork = exact(6, 9, "completed", "success");
+        fork.set("head_repository", obj([("full_name", "x/r".into())]));
+        let mut other_pr = exact(8, 9, "completed", "success");
+        other_pr.set(
+            "pull_requests",
+            V::Arr(vec![obj([("number", 3usize.into())])]),
+        );
+        let old = exact(1, 1, "completed", "success");
+        for new in [
+            exact(2, 2, "completed", "failure"),
+            exact(2, 2, "queued", ""),
+        ] {
+            assert_eq!(
+                pick(&[
+                    new,
+                    other_head.clone(),
+                    fork.clone(),
+                    other_pr.clone(),
+                    old.clone()
+                ])
+                .unwrap()
+                .as_deref(),
+                Some("2")
+            );
+        }
+        assert_eq!(pick(&[other_head, fork, other_pr]).unwrap(), None);
+
+        let bad_order = |mut row: V| {
+            row.set("run_number", "x");
+            row
+        };
+        let no_pr = |mut row: V| {
+            row.set("pull_requests", V::Arr(vec![]));
+            row
+        };
+        let wrong_base = |mut row: V| {
+            let mut pr = row.get("pull_requests").array()[0].clone();
+            pr.set("base", obj([("ref", "different".into())]));
+            row.set("pull_requests", V::Arr(vec![pr]));
+            row
+        };
+        for newer in [
+            bad_order(exact(2, 2, "queued", "")),
+            no_pr(exact(2, 2, "queued", "")),
+            wrong_base(exact(2, 2, "queued", "")),
+        ] {
+            assert!(pick(&[old.clone(), newer]).is_err());
+        }
+        let green = exact(3, 3, "completed", "success");
+        let mut rerun = exact(3, 3, "queued", "");
+        rerun.set("run_attempt", 2usize);
+        assert!(pick(&[green, rerun]).is_err(), "conflicting attempt");
+    }
 
     fn run(jobs: &[(&str, &str)]) -> V {
         let jobs: Vec<String> = jobs

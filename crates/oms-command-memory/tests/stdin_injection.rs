@@ -142,12 +142,32 @@ fn review_controls_context_without_hiding_source_notes() {
     };
     run(&["init"]);
     let shared = repo.join(".oms/memory/shared.md");
-    // Existing metadata-free records remain distinct before native appends.
+    // Existing metadata-free records remain distinct before native appends,
+    // even when a hand edit dropped the final newline of either source.
     let mut legacy = std::fs::read(&shared).unwrap();
-    legacy.extend_from_slice(b"\n## 2025-01-01T00:00:00Z agent\n\nlegacyframe first note\n\n## 2025-01-02T00:00:00Z agent\n\nlegacyframe second note\n");
+    legacy.extend_from_slice(b"\n## 2025-01-01T00:00:00Z agent\n\nlegacyframe first note\n\n## 2025-01-02T00:00:00Z agent\n\nlegacyframe second note");
     std::fs::write(&shared, legacy).unwrap();
     run(&["append", "--text", "curationtopic manual note"]);
     run(&["pin", "--text", "curationtopic explicit pin"]);
+    let pins = repo.join(".oms/memory/pins.md");
+    let mut unterminated = std::fs::read(&pins).unwrap();
+    while unterminated.pop_if(|b| *b == b'\n').is_some() {}
+    std::fs::write(&pins, unterminated).unwrap();
+    run(&["pin", "--text", "newlinetopic second pin"]);
+    for (query, kind) in [
+        ("manual", "note"),
+        ("explicit", "pin"),
+        ("newlinetopic", "pin"),
+    ] {
+        let found: serde_json::Value =
+            serde_json::from_str(run(&["search", query, "--json"]).trim()).unwrap();
+        assert!(
+            found["kind"] == kind
+                && !found["event_id"].as_str().unwrap().starts_with("legacy:")
+                && !found["body"].as_str().unwrap().contains("oms-memory"),
+            "{query}: {found}"
+        );
+    }
     let legacy = run(&["search", "legacyframe", "--json"]);
     let legacy: Vec<serde_json::Value> = legacy
         .lines()
@@ -397,6 +417,12 @@ fn review_controls_context_without_hiding_source_notes() {
     };
     assert_context(&[]);
     run(&["review", "--accept", &ids[0]]);
+    // A ledger whose last row ends in a bare CR still keeps both decisions.
+    let ledger = repo.join(".oms/memory/reviews.jsonl");
+    let mut row = std::fs::read(&ledger).unwrap();
+    assert_eq!(row.pop(), Some(b'\n'));
+    row.push(b'\r');
+    std::fs::write(&ledger, row).unwrap();
     run(&["review", "--accept", &ids[3]]);
     run(&["review", "--accept", "pend-interrupted"]);
     assert_eq!(std::fs::read(&shared).unwrap(), original);
@@ -450,6 +476,28 @@ fn review_controls_context_without_hiding_source_notes() {
         context.contains("journal-distill: failureonly remains visible"),
         "{context}"
     );
+    // The FTS tokenizer keeps a word glued to Hangul particles whole and does
+    // not expand `ß`; recall still finds what `search` finds.
+    run(&[
+        "append",
+        "--text",
+        "panel dispatch는 scratch에서 실패한다 Straße",
+    ]);
+    for query in ["scratch", "dispatch", "실패", "Straße"] {
+        for command in ["search", "recall"] {
+            let found = run(&[command, query]);
+            assert!(found.contains("scratch에서"), "{command} {query}: {found}");
+        }
+    }
+    // Prefixes only extend whole-token matches: a flood of longer, recently
+    // recalled words never pushes the exact note past the default limit.
+    run(&["append", "--text", "git exact note"]);
+    for n in 0..80 {
+        run(&["append", "--text", &format!("github distractor {n}")]);
+    }
+    run(&["recall", "github", "--limit", "100"]);
+    let found = run(&["recall", "git"]);
+    assert!(found.contains("git exact note"), "{found}");
 }
 
 #[test]
@@ -953,6 +1001,22 @@ fn health_distinguishes_syncable_lag_from_duplicate_ids_and_unwritable_store() {
     assert_eq!(code, 0, "{after_sync}");
     assert_eq!(after_sync["status"], "healthy");
     assert_eq!(after_sync["index"]["current"], true);
+
+    // An external-content FTS index that lost its rows reads empty to recall;
+    // health reports it, and an explicit rebuild restores it.
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute(
+        "insert into memory_fts(memory_fts) values('delete-all')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let (code, lost) = health(false);
+    assert_eq!(code, 1, "{lost}");
+    assert_eq!(lost["status"], "degraded");
+    assert_eq!(lost["index"]["fts_current"], false);
+    assert_eq!(call(&["rebuild"]).0, 0);
+    assert_eq!(health(false).0, 0);
 
     // Malformed failure rows surface as failure-ledger-invalid / degraded, never stale.
     std::fs::write(&ledger, format!("{failure_one}not-json\n")).unwrap();

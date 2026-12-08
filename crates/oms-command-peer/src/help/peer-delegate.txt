@@ -143,6 +143,15 @@ Environment:
   OH_MY_SETTING_DELEGATE_DRY_RUN=1  Same as --dry-run.
   OMS_DELEGATE_ROLE_WRITE=1  Keep write access for a bundled read-only --role
                              (default: such a role launches as --read-only).
+  OMS_PLAN_SEED_PATCH_SHA256  Internal plan-run contract for a parent-approved
+                             sealed repair (with --terminalize-resumed-repair).
+                             Must equal the retained native candidate patch of
+                             the same lease, provider, base and scope (read
+                             through Plan storage, 16 MiB patch limit); only the
+                             new checkout is seeded with those bytes (index at
+                             base). A result whose tree equals base or the
+                             candidate is refused; a failed seeded checkout is
+                             retained for the owner.
   OMS_ADVISE_ON_REPEAT=1     Permit one extra advisor call after a failed repair.
                              Default: off; set only within user-authorized scope.
   OMS_REPAIR_REPLAY=0        Keep the explicit repair budget; still record outcomes.

@@ -578,6 +578,37 @@ impl ProductIndex {
         Ok(r.stdout)
     }
 }
+/// Whether `candidate` leaves a tree different from both `base` and `base`
+/// plus the retained `seed`, judged by tree identity under the same immutable
+/// base. Byte-different encodings of the same result compare equal. Only the
+/// private index and object directory are written.
+pub fn seeded_change(git: &Git<'_>, base: &str, seed: &[u8], candidate: &[u8]) -> Result<bool> {
+    require(
+        commit(base),
+        "seeded comparison requires a full base commit",
+    )?;
+    require(
+        !seed.is_empty() && seed.len() <= MAX_PATCH && candidate.len() <= MAX_PATCH,
+        "seeded comparison requires bounded non-empty retained bytes",
+    )?;
+    if candidate.is_empty() {
+        return Ok(false);
+    }
+    let product = ProductIndex::new(git)?;
+    let tree = |patch: &[u8]| -> Result<Vec<u8>> {
+        product.run(git, &["read-tree", base], None)?;
+        product.run(
+            git,
+            &["apply", "--cached", "--binary", "--whitespace=nowarn", "-"],
+            Some(patch),
+        )?;
+        Ok(trim(&product.run(git, &["write-tree"], None)?).to_vec())
+    };
+    product.run(git, &["read-tree", base], None)?;
+    let unchanged = trim(&product.run(git, &["write-tree"], None)?).to_vec();
+    let candidate = tree(candidate)?;
+    Ok(candidate != unchanged && candidate != tree(seed)?)
+}
 impl Drop for ProductIndex {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.directory);
