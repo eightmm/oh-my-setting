@@ -216,7 +216,8 @@ fn lifecycle_attempt_row(
     now_epoch: i64,
 ) -> Option<Value> {
     let tool = text(attempt, "tool");
-    if !PEER_TOOLS.contains(&tool.as_str()) {
+    let automatic = crate::consultations::automatic(attempt);
+    if !automatic && !PEER_TOOLS.contains(&tool.as_str()) {
         return None;
     }
     let refs = &attempt["refs"];
@@ -233,9 +234,10 @@ fn lifecycle_attempt_row(
         || (!room_id.is_empty() && rooms.iter().any(|r| r == room_id))
         || (room_id.is_empty() && rooms.iter().any(|r| !r.is_empty()));
     let origin = if bound_to_panel { "panel" } else { "external" };
-    let (canonical_tool, default_role) = canonical_tool_and_role(&tool);
+    let (canonical_tool, default_role) =
+        canonical_tool_and_role(if automatic { "consult" } else { &tool });
     let ref_role = text(refs, "panel_role");
-    let role = if ref_role.is_empty() {
+    let role = if automatic || ref_role.is_empty() {
         default_role.to_owned()
     } else {
         ref_role
@@ -281,19 +283,27 @@ fn lifecycle_attempt_row(
         }
     };
     let elapsed = elapsed_secs.map(format_elapsed).unwrap_or_default();
-    let title = [text(attempt, "title"), text(refs, "panel_label")]
+    let title = if automatic {
+        "Peer consultation".to_owned()
+    } else {
+        [text(attempt, "title"), text(refs, "panel_label")]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or_default()
+    };
+    let caller = if automatic {
+        crate::consultations::requester(attempt).map(str::to_owned)
+    } else {
+        [
+            text(refs, "caller_provider"),
+            text(refs, "main_provider"),
+            text(refs, "panel_owner"),
+        ]
         .into_iter()
         .find(|s| !s.is_empty())
-        .unwrap_or_default();
-    let caller = [
-        text(refs, "caller_provider"),
-        text(refs, "main_provider"),
-        text(refs, "panel_owner"),
-    ]
-    .into_iter()
-    .find(|s| !s.is_empty())
-    .and_then(|s| safe_worktree_name(&s));
-    Some(json!({
+        .and_then(|s| safe_worktree_name(&s))
+    };
+    let mut row = json!({
         "id": format!("attempt:{attempt_id}"),
         "source": "lifecycle",
         "origin": origin,
@@ -313,7 +323,11 @@ fn lifecycle_attempt_row(
         "elapsed": elapsed,
         "title": title,
         "caller": caller,
-    }))
+    });
+    if automatic {
+        row["consultation_kind"] = json!("automatic");
+    }
+    Some(row)
 }
 
 fn scratch_peer_row(run: &ScratchPeerRun, now_epoch: i64) -> Value {
@@ -602,17 +616,19 @@ fn project_main(
     activity: &[Value],
     now_epoch: i64,
 ) -> Value {
-    let external_running_count = activity
-        .iter()
-        .filter(|row| row["origin"] == "external" && is_active_peer_state(&text(row, "state")))
-        .count();
+    // Any worker can ask a peer. A recorded requester is not evidence of an
+    // external Main, even when its provider matches a recent session hook.
+    let external_main_work = activity.iter().filter(|row| {
+        row["origin"] == "external"
+            && row["consultation_kind"] != "automatic"
+            && is_active_peer_state(&text(row, "state"))
+    });
+    let external_running_count = external_main_work.clone().count();
     let has_panel_peer_work = activity
         .iter()
         .any(|row| row["origin"] == "panel" && is_active_peer_state(&text(row, "state")));
     let external_work_active = external_running_count > 0;
-    let recorded_caller = activity
-        .iter()
-        .filter(|row| row["origin"] == "external" && is_active_peer_state(&text(row, "state")))
+    let recorded_caller = external_main_work
         .filter_map(|row| row["caller"].as_str().filter(|s| !s.is_empty()))
         .next()
         .map(normalize_provider);
@@ -842,7 +858,10 @@ pub(crate) fn project_with_scratch(
             if aid.is_empty() {
                 continue;
             }
-            if let Some(mcp_op) = attempt_mcp_operation(attempt)
+            // Nested automatic calls can inherit the outer operation's cancel
+            // directory. Its operation ID cannot identify the nested call.
+            if !crate::consultations::automatic(attempt)
+                && let Some(mcp_op) = attempt_mcp_operation(attempt)
                 && let Some(&idx) = mcp_index_by_op.get(&mcp_op)
             {
                 seen_attempts.insert(aid.clone());
@@ -998,6 +1017,38 @@ mod tests {
                 ..Default::default()
             })
         }
+    }
+
+    #[test]
+    fn automatic_consultation_is_activity_without_a_plan_binding() {
+        let mut attempt = json!({"attempt_id":"att_advice","tool":"agent-call","state":"done","provider":"claude","title":"private question","refs":{
+            "consultation_kind":"automatic","consultation_request_id":"q1","consultation_requester":"codex","panel_role":"researcher","panel_owner":"coordinator"}});
+        let project = |a: &Value| lifecycle_attempt_row(a, "room-a", "", "project", 10);
+        let activity = project(&attempt).unwrap();
+        assert_eq!(activity["tool"], "consult");
+        assert_eq!(activity["caller"], "codex");
+        assert_eq!(activity["state"], "done");
+        assert_eq!(activity["role"], "advisor");
+        assert!(!activity.to_string().contains("private question"));
+        attempt["state"] = json!("working");
+        let repo = TempRepo::new("auto-peer-is-not-main");
+        let projection = super::project(
+            &repo.0,
+            &json!({}),
+            &json!({"active":[attempt.clone()]}),
+            &Default::default(),
+            &Store::open(&repo.0).unwrap(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(projection["activity"][0]["caller"], "codex");
+        assert_eq!(projection["main"]["external_work_active"], false);
+        assert!(projection["main"]["active_main"].is_null());
+        attempt["refs"]["consultation_requester"] = Value::Null;
+        assert!(project(&attempt).unwrap()["caller"].is_null());
+        attempt["refs"]["panel_room_id"] = json!("other");
+        assert!(project(&attempt).is_none());
+        attempt["refs"] = json!({});
+        assert!(project(&attempt).is_none());
     }
 
     #[test]

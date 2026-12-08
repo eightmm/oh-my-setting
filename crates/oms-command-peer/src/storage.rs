@@ -345,21 +345,27 @@ pub fn log<T>(
         .map_err(|_| Error::new(2, "log lock ownership changed after append"))?;
     Ok(value)
 }
+fn checkout_path(context: &crate::Context<'_>, path: &Path) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = crate::process::git(context, path, &["rev-parse", "--show-toplevel"])?;
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    Ok(Path::new(std::ffi::OsStr::from_bytes(trimmed)).to_owned())
+}
+
+pub(crate) fn checkout(context: &crate::Context<'_>, path: &Path) -> Result<PathBuf> {
+    checkout_path(context, &context.cwd.join(path))?
+        .canonicalize()
+        .map_err(Error::from)
+}
+
 pub(crate) fn repository(context: &crate::Context<'_>, raw: &Path) -> Result<PathBuf> {
     let path = context
         .cwd
         .join(raw)
         .canonicalize()
         .map_err(|_| Error::new(2, "repository directory is unavailable"))?;
-    let result = crate::process::git(context, &path, &["rev-parse", "--show-toplevel"]);
-    match result {
-        Ok(bytes) => {
-            use std::os::unix::ffi::OsStrExt;
-            let trimmed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-            Path::new(std::ffi::OsStr::from_bytes(trimmed))
-                .canonicalize()
-                .map_err(Error::from)
-        }
+    match checkout_path(context, &path) {
+        Ok(root) => root.canonicalize().map_err(Error::from),
         Err(_) => Ok(path),
     }
 }

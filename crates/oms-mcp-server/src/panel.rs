@@ -18,7 +18,8 @@ mod lead_plan_context;
 mod lead_turns;
 pub(crate) use lead_turns::LeadTurnCache;
 
-const URI: &str = "ui://oms/conversation-panel/v48.html";
+const URI: &str = "ui://oms/conversation-panel/v49.html";
+const V48: &str = "ui://oms/conversation-panel/v48.html";
 const V47: &str = "ui://oms/conversation-panel/v47.html";
 const V46: &str = "ui://oms/conversation-panel/v46.html";
 const HOME_URI: &str = "ui://oms/home/v2.html";
@@ -1093,6 +1094,7 @@ fn valid_work_items_receipt(data: &Value) -> bool {
     };
     let optional = [
         "claimExpired",
+        "consultations",
         "issueCache",
         "prReviewCandidate",
         "planSelection",
@@ -1123,6 +1125,28 @@ fn valid_work_items_receipt(data: &Value) -> bool {
                             Some(expired) => expired.as_bool() == Some(row["state"] == "stale"),
                             None => row["state"] != "stale",
                         }
+                        && row.get("consultations").is_none_or(|v| {
+                            v.as_array().is_some_and(|calls| {
+                                (1..=3).contains(&calls.len())
+                                    && calls.iter().all(|call| {
+                                        call.as_object().is_some_and(|fields| {
+                                            fields.keys().count() == 3
+                                                && ["requester", "provider", "state"]
+                                                    .iter()
+                                                    .all(|key| fields.contains_key(key))
+                                        }) && (call["requester"].is_null()
+                                            || call["requester"].as_str().is_some_and(id))
+                                            && call["provider"].as_str().is_some_and(id)
+                                            && call["state"].as_str().is_some_and(|state| {
+                                                state == "running"
+                                                    || oms_command_operations::NONTERMINAL_STATES
+                                                        .contains(&state)
+                                                    || oms_command_operations::TERMINAL_STATES
+                                                        .contains(&state)
+                                            })
+                                    })
+                            })
+                        })
                         && row.get("issueCache").is_none_or(|cache| {
                             row["issue"].is_string() && valid_issue_cache(cache)
                         })
@@ -1675,6 +1699,7 @@ impl Server<'_> {
                             | V45
                             | V46
                             | V47
+                            | V48
                     )
                 ) =>
             {
@@ -6430,6 +6455,16 @@ mod work_items_tests {
             edit(&mut items[index]);
             inconsistent
         };
+        let valid = change_item(1, |item| {
+            item["consultations"] =
+                json!([{"requester":null,"provider":"claude","state":"working"}])
+        });
+        assert!(valid_work_items_receipt(&valid));
+        let extra = change_item(
+            1,
+            |item| item["consultations"] = json!([{"requester":"codex","provider":"claude","state":"done","question":"private"}]),
+        );
+        assert!(!valid_work_items_receipt(&extra));
         let inconsistent = change_item(2, |item| item["state"] = json!("stale"));
         assert!(!valid_work_items_receipt(&inconsistent));
         let mut selection = task("selected", "ready", false);

@@ -7,6 +7,7 @@ mod acceptance;
 pub mod activity;
 pub mod board;
 pub mod cache;
+pub mod consultations;
 mod control;
 pub mod dispatch;
 pub mod eventlog;

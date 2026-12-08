@@ -97,15 +97,20 @@ Default: concise, scoped, evidence-driven.
 
 ## Multi-Agent Work
 
-- One Provider Lead holds Main: scope, admission, verification and
-  publication. New native panels make that provider's Lead the Main; retained
-  sessions and Pi keep their topology. Running a team, Main routes repository
-  edits to OMS-managed workers or another Lead; a session without a team does
-  its own work. Native children need host-proven leaf isolation, else use
-  managed workers. Other Leads own one assignment within inherited scope,
-  permissions, provider and spending limits. Main never reviews itself; Leaf
-  Workers cannot delegate or widen authority; a role label grants no
-  capability. Change Main only through the checked swap.
+- Choose collaborators by the evidence a task needs. When another perspective
+  could change the next action, Main or a solo session may use an enabled
+  project grant: check `oms consult --auto-status` and send a bounded question
+  with `oms consult --auto --request-id ID --prompt BRIEF`. A Plan worker on
+  the optional peer route can request another perspective and continue with
+  its answer. Verify peer evidence. Honor solo requests. Only the operator
+  enables or extends the budget.
+- One Provider Lead holds Main for scope, admission, verification and publication.
+  New native panels use that provider's Lead as Main; retained sessions and Pi
+  keep their topology. During team work, route edits to managed workers or an
+  assigned Lead within scope and spending limits. A session without a team does
+  its own work. Native children need host-proven leaf isolation. Keep review
+  independent. Leaf Workers cannot delegate or widen authority. Change Main
+  only through the checked swap.
 - Delegate when parallel work, independent review or noisy source reading
   justifies it within existing authority; keep small lookups local. Reading
   workers return coverage, gaps and source anchors; their parent checks decisive

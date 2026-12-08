@@ -1,12 +1,57 @@
 # Cross-Agent Consultation
 
-Use this route only when peer consultation or delegation is explicitly authorized;
-uncertainty alone is not permission to call another model. Ask when its judgment
+Use a project grant for automatic advice or the user's explicit authority for
+a threaded consultation. Ask when its judgment
 can change the next action. Preserve the
 requested council participants; save tokens by removing redundant context,
 not independent viewpoints. Reuse a live thread when only a message is needed.
 
-## One command
+## Project-authorized automatic advice
+
+When conflicting evidence or a design choice could change the next action,
+check `oms consult --auto-status`. If the grant is enabled, send one brief
+question. Choose a provider from the grant for its relevant perspective, or
+omit `--to` to use the first eligible peer. Include the current Plan task ID
+when applicable so the work panel can attribute the call to that revision.
+Honor an explicit request to work solo. Verify the answer against the source.
+In the task result, note the decision the answer changed, the check you ran
+and its outcome. If you discarded the advice, record why. During a pilot,
+link this decision to the request in the existing Work Journal. For example,
+after a passing check that produced a repository-relative evidence file:
+
+```bash
+oms journal observe --repo . --source-type oms-run --event-type annotation \
+  --source-id "consult-$REQUEST_ID" --source-file "$CHECK_ARTIFACT" \
+  --decision "Task $TASK_ID: $DECISION_AND_REASON" --outcome "$CHECK_RESULT" \
+  --verification-status passed
+```
+
+Add `--operation-id` when the attempt supplies its actual operation ID.
+Use the observed status for a failed, skipped or unverified check. The journal
+records the owner's assessment. Completion and review use their existing gates.
+
+```bash
+oms consult --auto --to claude --request-id parser-order --task-id parser --prompt "Which ordering preserves the public parser contract?"
+```
+
+The operator provisions the checkout once, from their terminal, using
+`oms consult --allow-auto --share-project --to PROVIDER:model=MODEL --max-calls N`.
+This allows the approved peer to read a disposable checkout including tracked
+edits. It receives the bounded question without the calling conversation or
+shared memory. Reuse the same request ID on recovery. If the grant is disabled,
+spent or awaiting reconciliation, continue the work locally. Only the operator
+can replace the budget. Use `oms consult --disable-auto` to revoke it.
+
+For a current Plan task with two relevant specialists, the owner can choose
+both from the grant with `oms consult --auto --to WORKER --peer-if-needed PEER
+--task-id TASK --request-id ID --prompt GOAL`. The first worker can finish in
+one call or request one bounded question to the peer. A peer request consumes
+two more calls, including a fresh read-only turn on the original worker model
+with the peer answer. The owner checks both routes before the first call and
+holds a return slot before asking the peer. A failed helper or expired worker
+receipt releases that slot.
+
+## Threaded consultation
 
 ```bash
 oms consult --to codex "question"      # one pinned peer, with context
@@ -126,7 +171,7 @@ repo answers, or in a loop — one consult, then act on it.
 
 ## Conversations, not one-shot questions
 
-Every consult joins a thread, so the next question starts from what was already
+A threaded consult joins a thread, so the next question starts from what was already
 said and any provider can pick it up in a later session.
 
 ```bash

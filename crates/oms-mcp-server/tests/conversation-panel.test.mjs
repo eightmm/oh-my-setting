@@ -2365,6 +2365,32 @@ function inspectionTools(state){
   };
 }
 
+test('project navigation opens existing scoped reads on demand and returns graph focus',async()=>{
+  const fixture=moreFixture({key:'b'.repeat(64)});
+  for(const [locale,labels] of [['en',['Now','Work','Results','Graph']],['ko',['지금','작업','결과','관계도']]]){
+    const p=await panel(['one','two'],dashboard,{locale,tools:{...fixture.tools,...inspectionTools({key:'b'.repeat(64)})}});
+    await p.open('input',{arguments:{project:'one'}});
+    assert.deepEqual(['now','work','results','graph'].map(k=>p.get('nav-'+k).textContent),labels);
+    const readers=['oms_panel_work_items','oms_panel_tui_view','oms_panel_project_graph'];
+    assert.ok(!p.calls.some(c=>readers.includes(c.name)));
+    await p.event('nav-now','click');assert.ok(p.get('goal-label').focused);
+    for(const k of ['work','results']){
+      await p.event('nav-'+k,'click');await settle();
+      assert.ok(p.get('more-'+k).focused);assert.equal(p.get('more-'+k).getAttribute('aria-expanded'),'true');
+    }
+    await p.event('nav-graph','click');await settle();
+    assert.equal(p.get('inspect-kind').value,'graph');
+    assert.equal(p.get('inspection').open,true);
+    assert.equal(p.calls.filter(c=>c.name==='oms_panel_project_graph').length,1);
+    p.get('inspect-kind').value='peers';await p.event('inspect-kind','change');await settle();
+    assert.match(p.get('inspect-content').textContent,/Running oneCodex → Claude/);
+    assert.match(p.get('inspect-content').textContent,/→ Pi/);
+    assert.equal(p.get('inspect-graph-form').hidden,true);
+    await p.event('inspect-close','click');
+    assert.ok(p.get('nav-graph').focused);
+  }
+});
+
 test('Inspect reads only the selected view and renders usage, paged routes, catalog evidence and graph neighborhoods',async()=>{
   const state={key:'b'.repeat(64)},p=await panel(['one','two'],dashboard,{locale:'en',tools:inspectionTools(state)});
   await p.open('input',{arguments:{project:'one'}});
@@ -2533,7 +2559,7 @@ function moreFixture(state){
       pullRequests:[{number:1,title:'Pass',checks:{passed:2},url:'https://github.com/o/r/pull/1'},
         {number:2,title:'Broken',baseBranch:'dev',checks:{failed:1,passed:1,items:[{name:'lint',status:'failed'}]},url:'https://evil.example/o/r/pull/2'},
         {number:3,title:'Running',checks:{pending:1}}]}}),
-    oms_panel_work_items:()=>({schema:1,availability:'partial',items:[{id:'t1',title:'Running one',state:'running',owner:null},{id:'bad id',title:'Spaced',state:'running'},
+    oms_panel_work_items:()=>({schema:1,availability:'partial',items:[{id:'t1',title:'Running one',state:'running',owner:null,consultations:[{requester:'codex',provider:'claude',state:'done'},{requester:null,provider:'pi',state:'failed'}]},{id:'bad id',title:'Spaced',state:'running'},
       {id:'t2',title:'Stuck',state:'blocked'},{id:'t3',state:'weird'},{id:'t4',state:'cancelled'},{id:'t5',title:'Old',state:'done'}]}),
     oms_panel_tui_view:a=>({view:'results',page:a.page,status:'ready',nextPage:null,incomplete:false,rows:[
       {taskId:'t1',implement:'passed',verify:'failed',review:'not_run',delivery:'not_run'},
@@ -2608,7 +2634,7 @@ test('v34 More sections read on first expand, sort PRs by failure and join resul
   kids(kids(pr)[0])[1].dispatchEvent(new Event('click'));await settle();assert.equal(count(p,'oms_panel_git_status'),2);
   await p.event('more-work','click');await settle();
   const work=p.get('more-work-body').textContent;assert.match(work,/ · partial/);assert.match(work,/1 cancelled/);
-  assert.match(work,/Active●Running oneUnassigned/);assert.match(work,/Other○t3/);assert.doesNotMatch(work,/Old/);
+  assert.match(work,/Active●Running oneUnassigned.*Recent peer consultations · Codex → Claude/);assert.match(work,/Other○t3/);assert.doesNotMatch(work,/Old/);
   assert.match(p.get('more-work-chip').textContent,/Blocked 1/);
   // A draft from a work row names the task only when its id is a valid task id.
   const rowOf=title=>{const walk=e=>e.row && e.head?.textContent===title?e:(e.children?kids(e):[]).map(walk).find(Boolean);return walk(p.get('more-work-body'));};
@@ -2616,6 +2642,7 @@ test('v34 More sections read on first expand, sort PRs by failure and join resul
     // A real empty element has no children; the fake DOM keeps an empty text child that would block the first open.
     const li=rowOf(title);kids(li)[1].children=[];li.row.dispatchEvent(new Event('click'));await settle();
     kids(kids(kids(li)[1])[1])[0].dispatchEvent(new Event('click'));await settle();
+    if(task)assert.match(li.textContent,/→ Pi · /);
     const text=p.get('followup-text').value;assert.match(text,new RegExp(title));
     if(task)assert.match(text,/^Task: t1$/m);else assert.doesNotMatch(text,/^Task:|bad id/m);}
   await p.event('more-results','click');await settle();assert.equal(count(p,'oms_panel_work_items'),1);

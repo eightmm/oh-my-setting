@@ -148,6 +148,23 @@ oh-my-setting 업데이트하고 doctor 다시 돌려줘.
 
 ---
 
+### 작업 중 동료에게 물어보기
+
+현재 체크아웃에서 자동 자문을 쓰려면 본인 터미널에서 읽기를 허용할 공급자와 모델, 최대 호출 수를 한 번 정합니다. 예를 들어 Codex가 필요할 때 Claude에게 물을 수 있게 하려면 다음처럼 설정합니다. `MODEL`에는 해당 계정에서 사용할 실제 모델 ID를 넣습니다.
+
+```bash
+oms consult --allow-auto --share-project --to "claude:model=$MODEL" --max-calls 4
+oms consult --auto-status
+```
+
+이후에는 평소처럼 목표만 주면 됩니다. 담당 모델은 짧은 로컬 확인으로 충분하면 직접 진행하고, 별도의 관점이 다음 결정을 바꿀 때 허용된 동료에게 물을 수 있습니다. 동료는 격리된 worktree에서 추적 중인 파일과 그 파일의 로컬 변경을 읽을 수 있습니다. 추가 호출은 `oms consult --disable-auto`로 중단합니다. 작업에 연결된 자문은 패널의 **작업**에서 확인할 수 있습니다.
+
+실제 호출 없이 선택만 관찰하려면 다음처럼 제안 기록을 남깁니다. 같은 요청 ID로 다시 실행하면 기존 기록을 돌려줍니다.
+
+```bash
+oms consult --observe-auto --request-id trial-1 --to claude --reason conflicting-evidence
+```
+
 ## 저장소 구조
 
 ```text

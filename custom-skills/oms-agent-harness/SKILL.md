@@ -8,8 +8,10 @@ description: >
 
 # Agent Harness
 
-OMS is an agent-side control plane. Treat Main as the sole authority held by one
-Provider Lead: scope, admission, verification, commit, push, release and synthesis.
+Choose a collaborator for the question or task. Under a project grant, a
+read-only worker may ask a peer and continue with its answer through the
+owner. One Provider Lead holds Main for scope, admission, verification, commit,
+push, release and synthesis.
 New native panel sessions use that Main Lead for its own provider; retained
 sessions and gateway-backed Pi keep their existing topology. Route the Main
 Lead's work directly to OMS-managed Plan or role workers. Spawn native children
@@ -40,7 +42,7 @@ approvals, commit intents, or publication intents.
 |---|---|
 | State | `oms inbox --repo .`; runtime envelope/next/evidence for detail, not another full dashboard by default. |
 | Panel status in chat | On the installed OMS Core/Full MCP server call `oms_panel_snapshot` with the current trusted project checkout as `repo`. For the standalone `@OMS` connection, use `project` only when it lists aliases. Refresh on request. |
-| Collaboration | Existing live `thread` for active collaborators; `oms consult` for explicitly authorized new peer judgment. |
+| Collaboration | Use an existing live `thread` for active collaborators. For a consequential uncertainty, Main or a solo session may use `oms consult --auto` under a project grant, or `oms consult` on explicit request. See [consultation](references/cross-agent-consultation.md). |
 | Context | Use `oms graph project context --task "..."` when relationships or change impact are unclear; reuse a current pack. Direct search suffices for known local scope. Outline a large file with `oms graph project api PATH` before reading it whole. `oms runtime context --target PATH` supplies bounded source bytes. |
 | Delegation | When authorized: `oms panel --dispatch ROLE`, `oms peer-delegate --to NAME` (one write). For multi-slice terminal panel control-tower work use `oms-panel-orchestrator`. Load [roles.md](references/roles.md), [model-routing.md](references/model-routing.md), [delegation-artifacts.md](references/delegation-artifacts.md) as needed. |
 | Verification and landing | Run local checks directly. For creating a project verification skill, see [verification skill guidance](references/verification-skill.md). `oms peer-review --gate` is for authorized peer review, not every edit. `patch-land` admits/applies worker patches; `oms land` gates a committed worktree and opens a GitHub PR when authorized; it merges and updates only with `--merge`. |
