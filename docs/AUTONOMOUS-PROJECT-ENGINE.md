@@ -1,18 +1,25 @@
 # 단일 프로젝트 자율 실행 엔진
 
+> 상태 대조: 2026-12-03, main
+> [`53ee3b57e38e89b636c37276bd0eec8c776fb1cd`](https://github.com/eightmm/oh-my-setting/commit/53ee3b57e38e89b636c37276bd0eec8c776fb1cd).
+> [#849](https://github.com/eightmm/oh-my-setting/pull/849)의 seeded repair는 병합됐고,
+> [#768](https://github.com/eightmm/oh-my-setting/issues/768)의 후보별 semantic review 연결은 잔여 설계다.
+> 이 문서 갱신은 runtime 구현·독립 review gate·live 자율 실행의 완료 기록이 아니다.
+
 이 문서는 **승인된 한 프로젝트의 목표를 계획·실행·검증·교정·종료까지 이어가는
 기존 OMS 실행 경로**와 그 완료 기준을 설명한다. 구현 경로는 `autopilot →
 goal-drive → plan-run → peer-delegate → patch-land`이며, canonical Plan이
 task·lease·완료를 소유한다. UI와 상주 서비스는 이 엔진의 별도 소비자다.
 
-여기서 자율 실행은 Main 에이전트가 사용자의 범위와 권한 안에서 다음 행동을
+여기서 자율 실행은 Provider Lead 중 하나가 맡은 Main이 사용자의 범위와 권한 안에서 다음 행동을
 판단하고 진행하는 방식이다. 제안 검토와 복구는 Main의 일이며 매 단계 사용자의
 확인을 요구하지 않는다. 새 목표, 권한 확대, 별도로 승인하지 않은 외부 게시가
 필요할 때만 사용자 판단으로 돌아간다.
 
-아래 표는 **소스에 구현된 계약과 이를 검사하는 테스트**를 연결한다. 테스트가
-정의되어 있다는 사실과 해당 변경의 검증 통과는 다르므로, 통과 여부는 그
-commit의 `./verify`와 CI 기록으로 확인한다.
+현재 실행 경로에는 verifier repair와 goal/milestone의 semantic review가 있다.
+**각 delegate 후보를 land 전에 semantic review하고 재작업하는 경로는 아직 완성되지 않았다.**
+아래 표는 현재 source·fixture와 목표를 구분한다. 테스트 정의와 해당 변경의 검증 통과는
+다르므로 실제 통과 여부는 그 commit의 `./verify`와 CI 기록으로 확인한다.
 
 ## 실행 흐름과 책임
 
@@ -42,7 +49,7 @@ native Lead의 자식 실행·격리·cleanup은 해당 provider/host의 확인�
 따른다. 기본 자율 실행 경로에 항상 세 Lead나 재귀적인 agent 조직이 필요한 것은
 아니다. 자세한 역할 경계는 [Feature scope](FEATURE-SCOPE.md#roles-and-authority)를 따른다.
 
-## 이번에 연결한 경계
+## 현재 구현된 경계
 
 | 경계 | 동작 |
 |---|---|
@@ -51,6 +58,7 @@ native Lead의 자식 실행·격리·cleanup은 해당 provider/host의 확인�
 | 완료 판정 | acceptance가 먼저 통과해도 canonical Plan의 미완료 task를 남긴 채 성공하지 않는다. task는 `done` 또는 정식 `cancelled` 상태여야 하며, 취소 자체는 criterion을 만족했다는 증거가 아니다. |
 | 재시작과 cycle 예산 | worker 호출 전에 task attempt를 예약한다. 병렬 실행도 작업 수만큼 같은 한도를 사용하고 중단된 예약은 환불하지 않는다. standalone의 동일한 `--run-id`는 Plan·task 계약·acceptance·branch·route·한도를 고정한다. autopilot은 원래 owner의 누적 한도를 유지한다. |
 | campaign의 남은 시간 | candidate용 scratch 생성과 verifier도 저장된 `started_at + deadline_s`의 남은 시간으로 제한한다. 만료 후 통과 응답이 와도 solved handoff를 발행하지 않는다. scratch 소유권 해제를 위한 제한된 cleanup은 계속 수행한다. |
+| 승인된 후보 수정 | `plan-run --resume-repair`는 봉인된 feedback과 retained candidate를 같은 lease에 결속하고, 그 후보가 적용된 checkout에서 one-shot 수정을 실행한다. 변경·검증된 결과는 Review에 돌아오며 이 명령 자체는 land하지 않는다. |
 
 일반 `plan-run --parallel`은 기존처럼 빈 slot을 채우는 독립 진입점이다.
 goal-drive는 그 실행기를 재사용하면서 review를 먼저 통합하는 window와 목표의
@@ -61,16 +69,41 @@ goal-drive는 그 실행기를 재사용하면서 review를 먼저 통합하는 
 
 | 능력 | 구현과 완료 판정 | 대표 소스·회귀 근거 |
 |---|---|---|
-| Autonomous Main | 확인된 계약에서 제안하고, Main이 검토한 digest만 적용한다. 초기·교정 작업, acceptance, 최종 review가 동일 owner 아래 이어져야 한다. | [receipt][receipt], [native fixture][native-tests]의 `native_autopilot_review_repair_calls_the_worker_after_acceptance_passes` |
+| Autonomous Main | 확인된 계약의 검토한 digest, 초기·교정 작업, acceptance와 최종 review를 연결한다. 아래 fixture는 최종 FAIL 뒤 Main의 revision 경로이며 후보별 pre-land gate의 증거는 아니다. | [receipt][receipt], [native fixture][native-tests]의 `native_autopilot_review_repair_calls_the_worker_after_acceptance_passes` |
 | Lead Council | 선택한 seat·round의 native artifact와 synthesis를 검증하고 대안·반론·불일치를 보존한다. 미완성 Council은 계획 실행을 승인하지 못한다. | [planning][planning], [autonomy contract][autonomy-tests]의 `council_evidence_requires_exact_rounds_and_native_output_bindings`, `reviewed_lead_context_is_pinned_before_claim_and_again_before_dispatch` |
 | Dynamic Swarm | 준비된 독립 작업을 정해진 slot 상한 안에서 수행하고 scope·resource 충돌을 배제한다. review 중인 결과도 충돌 영역을 점유한다. | [parallel][parallel], [parallel fixture][parallel-tests]의 `goal_drive_parallel_windows_hold_review_scopes_until_serial_integration`, `overlapping_resources_never_run_together` |
-| Task Lifecycle | Plan의 의존성·claim·lease·review·landing·완료 전이를 사용한다. acceptance 통과만으로 남은 task를 건너뛰지 못한다. | [Plan engine][plan], [parallel fixture][parallel-tests]의 `goal_drive_closes_reviewed_work_before_success_and_preserves_lifetime_budget` |
+| Task Lifecycle | Plan의 의존성·claim·lease·review·landing·완료 전이를 사용한다. Plan의 `review` 상태 자체는 semantic PASS가 아니다. acceptance 통과만으로 남은 task를 건너뛰지 못한다. | [Plan engine][plan], [parallel fixture][parallel-tests]의 `goal_drive_closes_reviewed_work_before_success_and_preserves_lifetime_budget` |
 | Execution Contract | task·lease·frozen base·scope·검증 증거를 재확인한다. 오래된 결과나 다른 작업의 근거를 현재 완료로 바꾸지 못한다. | [runner][runner], [autonomy contract][autonomy-tests]의 `plan_run_never_rebinds_a_selected_review_or_worker_operation`, [combined verification][combined-tests] |
 | Persistent Memory | goal/Plan/progress/receipt가 실행 상태를 보존한다. journal·eligible memory는 출처와 현재 적용 가능성을 검사한 계획 참고 자료다. | [adaptive][adaptive], [native fixture][native-tests]의 위 review-repair 시나리오가 source-checked experience 전달과 stale 문맥 배제를 확인한다. |
 | Self-recovery | 같은 owner·lease·commit intent를 재조정한다. 전송 결과가 불명확하면 재전송하지 않고, 재시작해도 예약·교정 한도를 보존한다. | [receipt tests][receipt]의 `adaptive_revision_reservation_crash_replays_without_refund_or_provider_resend`, [autonomy contract][autonomy-tests]의 `plan_run_retains_exact_running_lease_on_unknown_worker_outcome` |
 | Adaptive Reasoning | Main은 계획 Council 필요성을 선택한다. 지원되는 writer route에서는 기존 risk 기반 adaptive review를 사용하되 gate의 독립 reviewer와 기계 검증을 유지한다. | [peer review][peer-review], [peer contract][peer-tests]의 `adaptive_review_bounds_calls_and_keeps_gate_requirements` |
 | Budget Management | goal attempt, 동시 writer, provider wall, campaign call/deadline과 선택적 usage admission을 각각 검사한다. 한도의 종류를 혼동하지 않는다. | [goal][goal], [campaign usage fixture][campaign-tests]의 `campaign_deadline_bounds_verifiers_and_keeps_cleanup_after_expiry`, `timeout_abandonment_and_unpriced_calls_keep_liabilities_across_restart` |
 | Human Escalation | Main이 최신 decision digest의 허용 행동을 선택한다. 권한 밖의 판단은 사용자에게 돌리고, 명시한 stop은 자동으로 깨우지 않는다. | [receipt tests][receipt]의 `adaptive_decision_cas_stop_and_consumed_experiment_keep_existing_authority`, `reentry_refusal_orders_stage_digest_gate_and_controller_lock` |
+
+## 남은 핵심: 정확한 후보 review와 bounded semantic rework
+
+[#768](https://github.com/eightmm/oh-my-setting/issues/768)의 구현 배정은
+[후보 리뷰·재작업 구현 명세](AUTONOMOUS-CANDIDATE-REVIEW-IMPLEMENTATION.md)를 따른다.
+상세 source binding, canonical guard, 실패 주입, PR별 반환 조건은 그 문서에서 관리한다.
+이 절은 현재 동작과 다음 순서만 요약한다.
+
+| 경계 | 기준 SHA에서 확인한 상태 | 구현 순서 |
+|---|---|---|
+| 후보 review producer | panel은 candidate 옵션을 구성하지만 peer-review는 명시 거부한다. | CR-01: indexed 후보를 private checkout에서 검토하고 원래 owner에 증거를 보존 |
+| 후보 review consumer | panel acceptance는 candidate-bound outcome을 요구한다. | CR-01: 실제 producer와 공통 provenance validator를 함께 연결 |
+| Plan landing 조건 | ReviewFence는 task·lease·artifact·patch·base를 고정한다. Review 상태는 semantic PASS가 아니다. | CR-02: 기존 review_mode에서 온 required gate를 canonical land/finish에서 강제 |
+| 후보 수정 | #849의 parent-approved one-shot seeded repair는 같은 lease로 Review에 복귀한다. | CR-03: semantic FAIL→봉인한 feedback→기존 repair→새 review→허용된 land |
+| 전체 완주와 복구 | 기존 fixture는 final whole-change FAIL 이후 reviewed revision 경로를 검사한다. | CR-04: 후보 pre-land gate와 두 task 연속 실행, crash·병렬 base drift 검증 |
+
+첫 구현 PR은 CR-01의 producer와 strict consumer를 함께 완성한다.
+새 scheduler나 task ledger를 만들지 않고 기존 Plan·Peer·Autonomy owner를 사용한다.
+새 unattended 보장 계약은 candidate gate를 필수로 결속하고, 기존 receipt/manual 및
+명시적 shadow/off의 의미는 보존한다. 전체 변경의 최종 review와 acceptance도 유지한다.
+
+후보 PASS는 외부 Draft PR·ready·merge·install 권한을 추가하지 않는다.
+로컬 전용 실행과 승인된 publish-only 실행을 유지하며 전달 후속은
+[기존 PR #779](https://github.com/eightmm/oh-my-setting/pull/779)에서 별도로 다룬다.
+구현 명세의 fixture와 live matrix는 수용 조건이며, 이 문서 PR의 runtime 실행 결과가 아니다.
 
 ## Main 내부 운영 예시
 
