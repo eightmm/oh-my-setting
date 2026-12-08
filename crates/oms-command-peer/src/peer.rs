@@ -1333,22 +1333,35 @@ fn call_routed(
                 stream.observe(raw, phase)
             }))
         });
-    let result = providers::execute_with_fallback_output(
-        &mut route,
-        args.get("fallback-model"),
-        body,
-        workdir,
-        lead_write,
-        timeouts,
-        repo,
-        &usage_env,
-        if scope.is_some() {
-            providers::OutputMode::Observed(&observed, stream.as_ref())
-        } else {
-            output_mode(args)
-        },
-        &live_context,
-    );
+    // The admitted Plan revision can move during route, worktree and attempt
+    // setup; a stale consultation settles as failed without a provider launch.
+    let stale_plan = args.has("_consult-plan")
+        && !crate::auto_consult::plan_binding(repo, args.get("task-id")).is_ok_and(
+            |(plan, sha)| plan == args.get("_consult-plan") && sha == args.get("_consult-task-sha"),
+        );
+    let result = if stale_plan {
+        Err(Error::new(
+            2,
+            "consultation Plan revision changed before launch; no provider call was made",
+        ))
+    } else {
+        providers::execute_with_fallback_output(
+            &mut route,
+            args.get("fallback-model"),
+            body,
+            workdir,
+            lead_write,
+            timeouts,
+            repo,
+            &usage_env,
+            if scope.is_some() {
+                providers::OutputMode::Observed(&observed, stream.as_ref())
+            } else {
+                output_mode(args)
+            },
+            &live_context,
+        )
+    };
     drop(cargo_guard);
     let mut result = match result {
         Ok(r) => r,

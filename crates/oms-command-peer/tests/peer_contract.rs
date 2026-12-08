@@ -11582,6 +11582,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             repo: PathBuf,
             probe: ProviderProbe,
             answers: Mutex<VecDeque<(&'static str, &'static str, i32)>>,
+            advance_plan_in_worktree_add: AtomicBool,
         }
         impl Executor for WorkerFixture {
             fn execute(
@@ -11590,6 +11591,21 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                 stop: &AtomicBool,
             ) -> oms_command_peer::Result<Completed> {
                 if req.argv[0] == "git" {
+                    if req
+                        .argv
+                        .windows(2)
+                        .any(|w| w[0] == "worktree" && w[1] == "add")
+                        && self
+                            .advance_plan_in_worktree_add
+                            .swap(false, Ordering::SeqCst)
+                    {
+                        let plan = serde_json::json!({
+                            "plan_id": format!("plan_{}", "a".repeat(32)),
+                            "tasks": {"t1":{"id":"t1","title":"Read the proposal","state":"ready","revision":3}}
+                        });
+                        fs::write(self.repo.join(".oms/plan/tasks.json"), plan.to_string())
+                            .unwrap();
+                    }
                     return self.probe.execute(req, stop);
                 }
                 let bin = Path::new(&req.argv[0]).file_name().unwrap().to_owned();
@@ -11642,7 +11658,12 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                 ("claude", QUESTION, 0),
                 ("claude", "Direct answer with one slot left.", 0),
                 ("claude", "revoke during worker turn", 0),
+                ("claude", QUESTION, 0),
+                ("codex", ANSWER, 0),
+                ("claude", FINAL, 0),
+                ("claude", "Direct answer replayed after an hour.", 0),
             ])),
+            advance_plan_in_worktree_add: AtomicBool::new(false),
         };
         let assign = |id: &str, goal: &str, worker: &str, peer: &str| {
             oms_command_peer::run_with_executor(
@@ -11744,6 +11765,77 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             0
         );
         assert_eq!(fixture.probe.calls.lock().unwrap().len(), 10);
+
+        // A completed workflow replays its recorded result at any age; only a
+        // new helper admission requires a fresh originating answer.
+        provision();
+        let rewrite_grant = |edit: &dyn Fn(&mut Vec<serde_json::Value>)| {
+            let state = home.join(".local/state/oh-my-setting/auto-consult");
+            let path = fs::read_dir(&state)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .unwrap();
+            let mut grant: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let serde_json::Value::Array(calls) = &mut grant["calls"] else {
+                panic!("grant calls");
+            };
+            edit(calls);
+            fs::write(&path, serde_json::to_vec(&grant).unwrap()).unwrap();
+        };
+        let age_all = |calls: &mut Vec<serde_json::Value>| {
+            for settled in calls.iter_mut().map(|c| &mut c["result"]["settled_at"]) {
+                *settled = (settled.as_u64().unwrap() - 3601).into();
+            }
+        };
+        assert_eq!(
+            checked(call("flow-h", "Review the proposal later.", "codex")).trim(),
+            FINAL
+        );
+        assert_eq!(
+            checked(call("flow-i", "Answer directly later.", "codex")).trim(),
+            "Direct answer replayed after an hour."
+        );
+        assert_eq!(fixture.probe.calls.lock().unwrap().len(), 14);
+        rewrite_grant(&age_all);
+        assert_eq!(
+            checked(call("flow-h", "Review the proposal later.", "codex")).trim(),
+            FINAL
+        );
+        assert_eq!(
+            checked(call("flow-i", "Answer directly later.", "codex")).trim(),
+            "Direct answer replayed after an hour."
+        );
+        assert_eq!(fixture.probe.calls.lock().unwrap().len(), 14);
+        // Without its recorded helper stages, the aged question is a new admission.
+        rewrite_grant(&|calls| {
+            calls.retain(|c| {
+                let id = c["request_id"].as_str().unwrap();
+                !id.ends_with("-ask") && !id.ends_with("-resume")
+            })
+        });
+        let expired = call("flow-h", "Review the proposal later.", "codex");
+        assert_ne!(expired.0, 0);
+        assert!(
+            String::from_utf8_lossy(&expired.2).contains("no current originating worker"),
+            "{}",
+            String::from_utf8_lossy(&expired.2)
+        );
+        assert_eq!(fixture.probe.calls.lock().unwrap().len(), 14);
+
+        // A Plan update after admission refuses before any provider launch.
+        fixture
+            .advance_plan_in_worktree_add
+            .store(true, Ordering::SeqCst);
+        assert_ne!(call("flow-j", "Plan moves before launch.", "codex").0, 0);
+        assert!(!fixture.advance_plan_in_worktree_add.load(Ordering::SeqCst));
+        assert_eq!(fixture.probe.calls.lock().unwrap().len(), 14);
+        let leftover = fs::read_dir(repo.0.join(".oms/tmp"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.path().join("tree").exists());
+        assert!(!leftover, "the refused call left its read worktree");
         assert!(fixture.answers.lock().unwrap().is_empty());
     });
 }

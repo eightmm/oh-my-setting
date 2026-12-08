@@ -76,10 +76,14 @@ fn unix_seconds() -> u64 {
 }
 
 impl Settlement {
+    // Replaying a recorded answer does not depend on its age.
+    fn succeeded(&self) -> bool {
+        self.code == 0 && !self.attempt_id.is_empty() && self.settled_at != 0
+    }
+
+    // Only a fresh answer can admit a new helper or worker-return call.
     fn usable_origin(&self) -> bool {
-        self.code == 0
-            && !self.attempt_id.is_empty()
-            && self.settled_at != 0
+        self.succeeded()
             && unix_seconds()
                 .checked_sub(self.settled_at)
                 .is_some_and(|age| age <= 3600)
@@ -430,7 +434,7 @@ pub(crate) fn completed_origin(
         .find(|c| c.request_id == request_id && c.task_id == task_id);
     let Some((call, result)) = receipt
         .and_then(|c| c.result.as_ref().map(|r| (c, r)))
-        .filter(|(_, r)| grant.enabled && r.usable_origin())
+        .filter(|(_, r)| grant.enabled && r.succeeded())
     else {
         return fail("no completed consultation in the active grant");
     };
@@ -519,27 +523,6 @@ fn automatic(
     }) {
         return fail("optional helper is outside the project grant");
     }
-    if let Some(o) = origin {
-        let same_task = |call: &Call| {
-            call.task_id == task_id && call.plan_id == plan_id && call.task_sha256 == task_sha
-        };
-        let fresh_attempt = |id: &str| {
-            grant.calls.iter().filter(|c| same_task(c)).find(|call| {
-                call.result
-                    .as_ref()
-                    .is_some_and(|r| r.usable_origin() && r.attempt_id == id)
-            })
-        };
-        let parent = fresh_attempt(o.attempt_id);
-        let root = fresh_attempt(o.root_attempt_id);
-        let same_workflow = parent.is_some_and(|p| {
-            p.target.split(':').next() == Some(o.provider)
-                && p.root_attempt_id.as_deref().unwrap_or(o.attempt_id) == o.root_attempt_id
-        }) && root.is_some_and(|r| r.root_attempt_id.is_none());
-        if !same_workflow {
-            return fail("no current originating worker and peer attempt in the active grant");
-        }
-    }
     let target = grant
         .targets
         .iter()
@@ -573,6 +556,28 @@ fn automatic(
     }
     if grant.calls.iter().any(|c| c.fingerprint == fingerprint) {
         return fail("this consultation already has a request id");
+    }
+    // A recorded request replays above; a new helper or return call needs fresh origins.
+    if let Some(o) = origin {
+        let same_task = |call: &Call| {
+            call.task_id == task_id && call.plan_id == plan_id && call.task_sha256 == task_sha
+        };
+        let fresh_attempt = |id: &str| {
+            grant.calls.iter().filter(|c| same_task(c)).find(|call| {
+                call.result
+                    .as_ref()
+                    .is_some_and(|r| r.usable_origin() && r.attempt_id == id)
+            })
+        };
+        let parent = fresh_attempt(o.attempt_id);
+        let root = fresh_attempt(o.root_attempt_id);
+        let same_workflow = parent.is_some_and(|p| {
+            p.target.split(':').next() == Some(o.provider)
+                && p.root_attempt_id.as_deref().unwrap_or(o.attempt_id) == o.root_attempt_id
+        }) && root.is_some_and(|r| r.root_attempt_id.is_none());
+        if !same_workflow {
+            return fail("no current originating worker and peer attempt in the active grant");
+        }
     }
     state.update(context.interrupted, |current| {
         if !current.enabled || current.id != grant.id {
