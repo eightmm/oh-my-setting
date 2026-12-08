@@ -406,10 +406,16 @@ HP ID는 [#668](https://github.com/eightmm/oh-my-setting/issues/668)의 구현 �
 - 제출 직전 MCP가 catalog/physical key/caller binding을 다시 확인하고, Room writer가 질문의
   version/digest·답변 상태를 원래 lock 아래 검사한다. 새 generic request DB를 두지 않는다.
   이 동작의 replay identity는 기존 질문·답변 receipt다. §8의 제안 requestId를 억지로 추가하지 않는다.
+- 제자리 `main-swap`은 Room participant와 그 seq를 유지하고, 현재 desktop request digest는 repo와
+  질문 필드만 묶는다. 따라서 기존 writer만으로는 swap 전에 검토한 미응답 질문이 swap 뒤에도 검증·응답된다.
+  판단은 검토 시점의 Main attempt(또는 swap 세대)에 결속하고, Room append lock 아래에서 현재
+  Main attempt/세대와 다르면 거부한다.
 - 완료: 현재 binding/Room/owner 확인 → 접수 receipt → 실제 효과 재조회까지 이어진다. global pause는 hold/drain 의미다.
 - 검증: 기존 native/panel parity에서 stale version, rebind, 중복 요청, 같은 key의 다른 action/대상/fence/payload, 응답 유실을 시험한다.
-- exact retry는 같은 질문의 같은 답변 근거를 재조회한다. 반대 답변·다른 digest·owner 교체는
-  기존 writer의 거부 의미를 보존하고, 응답 유실 뒤 새 질문이나 새 Main을 만들지 않는다.
+  기존 decision fixture의 필수 사례에 stale version·반대 답변·exact retry와 함께 같은 participant의
+  제자리 main-swap(검토 뒤 swap, 응답 시 거부)을 추가한다.
+- exact retry는 같은 질문의 같은 답변 근거를 재조회한다. 반대 답변·다른 digest·owner 교체와
+  Main attempt/swap 세대 변경은 거부하고, 응답 유실 뒤 새 질문이나 새 Main을 만들지 않는다.
 - 전체 hold/drain·재개·process 취소·batch는 후속이다. 질문 응답을 이 동작들의 허가로 사용하지 않는다.
   Main-as-Lead의 send/stop/settings 거부 경계를 global UI에서 우회하지 않는다.
 
@@ -470,7 +476,7 @@ HP ID는 [#668](https://github.com/eightmm/oh-my-setting/issues/668)의 구현 �
 1. 최신 main/PR/claim을 확인한다. #715의 card read/UI, #667 proof, #762 Main-as-Lead를 재사용한다.
 2. HP-01의 duplicate-key 차이를 먼저 별도 PR로 좁히고, HP-02의 현행 cards와 목표 계약 차이를 기록한다.
 3. HP-05 첫 동작은 현재 질문 응답 owner를 사용한다. card 알림을 질문으로 만들거나 새 task DB를 만들지 않는다.
-4. caller/project/Room/question version/digest를 제출 직전 재검증하고 exact retry·반대 답변·rebind·응답 유실을 시험한다.
+4. caller/project/Room/question version/digest와 Main attempt/swap 세대를 제출 직전 재검증하고 exact retry·반대 답변·rebind·같은 participant swap·응답 유실을 시험한다.
 5. HP-03 logical identity/tiers는 area sidecar와 구분하고 표시·정렬부터 별도 구현한다.
 6. HP-06은 실제 launch caller의 shared reservation과 crash reconciliation이 있어야 enforced로 표시한다.
 7. HP-07은 opt-in public 관측부터 시작하고 Main wake·tick·모델 호출을 읽기에 섞지 않는다.
