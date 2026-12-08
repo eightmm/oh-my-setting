@@ -2685,14 +2685,14 @@ test('starting Lead polling suspends while hidden without extending its observat
 });
 
 test('open Lead status and stream reads pause while hidden and retain the draft and cursor on return',async()=>{
-  let now=0;const turn=randomUUID(),jobs=new Map(),timers={Date:class extends Date{static now(){return now;}},
+  let now=0,status='running';const turn=randomUUID(),jobs=new Map(),timers={Date:class extends Date{static now(){return now;}},
     setTimeout(fn,ms){const id=Symbol();jobs.set(id,{fn,ms});return id;},clearTimeout:id=>jobs.delete(id)};
   const p=await panel(['one'],dashboard,{locale:'en',visibility:true,timers,tools:{
     [managedRead]:a=>{const v=leadStatus(a,'ready');
-      if(a.provider)v._private={room:a.room,...v.leads[0],transcript:{turns:[{role:'user',text:'Recorded question',turnId:turn,status:'running'}]}};
+      if(a.provider)v._private={room:a.room,...v.leads[0],transcript:{turns:[{role:'user',text:'Recorded question',turnId:turn,status}]}};
       return v;},
     oms_read_lead_stream:a=>({...leadStatus(a,'ready'),_private:{room:a.room,...leadStatus(a,'ready').leads[0],
-      stream:{turnId:turn,status:'running',text:'More ',cursor:a.cursor+1,end:false}}})
+      stream:{turnId:turn,status,text:'More ',cursor:a.cursor+1,end:false}}})
   }});
   p.get('leads').children[1].children[1].children.find(e=>e.type==='button').dispatchEvent(new Event('click'));
   await setImmediate();
@@ -2720,6 +2720,11 @@ test('open Lead status and stream reads pause while hidden and retain the draft 
   assert.equal(p.get('chat-text').value,'Next draft');assert.equal(p.run('mC.until'),deadline);
   await p.event('chat-check','click');assert.equal(polls().length,2);
   assert.ok(p.run('mC.until')>deadline);assert.ok(!p.calls.some(c=>c.name==='oms_send_lead_message'));
+  status='replied';p.host.delayTool=managedRead;await fire(4000);p.document.show(false);const tail=reads().length;
+  p.host.release();await setImmediate();assert.equal(reads().length,tail,'a hidden replied status cannot fetch the final tail');
+  p.document.show(true);await setImmediate();assert.equal(polls().length,0);assert.equal(reads().length,tail+1);
+  assert.equal(reads().at(-1).args.cursor,reads().at(-2).args.cursor+1,'the final tail resumes at the retained cursor');
+  status='running';await p.event('chat-check','click');assert.equal(polls().length,2);
   const oldPolls=polls().map(([,j])=>j.fn);p.host.delayTool=managedRead;await fire(4000);
   p.document.show(false);await p.open('input',{arguments:{project:'unknown'}});
   const switched=p.calls.length;p.host.release();p.document.show(true);
