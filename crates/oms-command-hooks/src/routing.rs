@@ -271,7 +271,7 @@ pub fn run(raw: &[u8], ctx: &Context<'_>) -> Output {
     if agent(&v, ctx) == "claude" && on("OMS_CODEX_NOTIFY") && crate::notify::socket_path().exists()
     {
         let path = crate::notify::turn_state_path(&session_hash(&v));
-        let _ = write(
+        let _ = write_volatile(
             &path,
             &json!({"schema":1,"prompt_at":ctx.snapshot.seconds()}),
         );
@@ -899,13 +899,35 @@ fn pressure(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
     }
     hint
 }
+fn has_thread_signal(path: &Path) -> bool {
+    let state = load(path);
+    identifier(text(&state, "thread"), 160)
+}
+fn legacy_current_id(repo: &Path) -> Option<String> {
+    let raw = read(&repo.join(".oms/threads/CURRENT"), 4096).ok()?;
+    let id = String::from_utf8_lossy(&raw).trim().to_owned();
+    identifier(&id, 160).then_some(id)
+}
 pub(crate) fn collaboration(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
+    collaboration_mode(v, repo, ctx, true)
+}
+pub(crate) fn collaboration_after_edit(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
+    collaboration_mode(v, repo, ctx, false)
+}
+fn collaboration_mode(v: &Value, repo: &Path, ctx: &Context<'_>, prompt: bool) -> String {
     lifecycle::activity(v, repo, ctx);
     if child() || off("OMS_LIVE_COLLAB") || session(v).is_empty() {
         return String::new();
     }
     let selected = env_path("OMS_ROOM_REPO").unwrap_or_else(|| repo.into());
     if !selected.join(".oms/threads").is_dir() {
+        return String::new();
+    }
+    let preferred = env("OMS_ROOM_ID");
+    let who = env("OMS_ROOM_PARTICIPANT");
+    let path = state_path(repo, v, ".thread");
+    let scan_rooms = prompt || !preferred.is_empty() || !who.is_empty() || has_thread_signal(&path);
+    if !scan_rooms && legacy_current_id(repo).is_none() {
         return String::new();
     }
     let services = oms_command_room::LocalServices;
@@ -919,8 +941,9 @@ pub(crate) fn collaboration(v: &Value, repo: &Path, ctx: &Context<'_>) -> String
     ) else {
         return String::new();
     };
-    let preferred = env("OMS_ROOM_ID");
-    let who = env("OMS_ROOM_PARTICIPANT");
+    if !scan_rooms {
+        return legacy_collaboration(v, repo, ctx, &room);
+    }
     let selected = room.selected(
         Some(&session_hash(v)),
         (!preferred.is_empty()).then_some(preferred.as_str()),
@@ -964,13 +987,13 @@ pub(crate) fn collaboration(v: &Value, repo: &Path, ctx: &Context<'_>) -> String
                 .unwrap_or(member);
         }
     }
-    let path = state_path(repo, v, ".thread");
     let held = EventLock::acquire(&path);
     let Ok(_held) = held else {
         return String::new();
     };
     let old = load(&path);
-    let after = if text(&old, "thread") == id && text(&old, "participant") == who {
+    let same_binding = text(&old, "thread") == id && text(&old, "participant") == who;
+    let after = if same_binding {
         text(&old, "cursor")
     } else {
         ""
@@ -1038,7 +1061,7 @@ pub(crate) fn collaboration(v: &Value, repo: &Path, ctx: &Context<'_>) -> String
             questions.len()
         ));
     }
-    if delta.text("cursor") != after {
+    if !same_binding || delta.text("cursor") != after {
         let value = json!({"thread":id,"participant":who,"cursor":delta.text("cursor")});
         if write(&path, &value).is_err() {
             return String::new();
@@ -1056,13 +1079,9 @@ fn legacy_collaboration(
     if !env("OMS_ROOM_ID").is_empty() {
         return String::new();
     }
-    let Ok(raw) = read(&repo.join(".oms/threads/CURRENT"), 4096) else {
+    let Some(id) = legacy_current_id(repo) else {
         return String::new();
     };
-    let id = String::from_utf8_lossy(&raw).trim().to_owned();
-    if !identifier(&id, 160) {
-        return String::new();
-    }
     let Ok(rows) = room.records(&id) else {
         return String::new();
     };
@@ -1310,14 +1329,15 @@ pub(crate) fn relay_hint(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
     if !old["seen"].is_object() {
         old["seen"] = json!({});
     }
-    let max = cap("OMS_RELAY_MAX_AGE_SEC", 86400, 60, u64::MAX) as f64;
+    let max_sec = cap("OMS_RELAY_MAX_AGE_SEC", 86400, 60, u64::MAX);
+    let max = max_sec as f64;
     let mut lines = Vec::new();
     for other in ["claude", "codex"] {
         if other == agent(v, ctx) {
             continue;
         }
         let card = if other == "codex" {
-            codex_card(repo, max, ctx)
+            codex_card(repo, max_sec, ctx)
         } else {
             load(&repo.join(".oms/hooks/relay/claude.json"))
         };
@@ -1401,10 +1421,138 @@ pub(crate) fn relay_hint(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
     lines.push("[oms relay] Tell the user this first; continue that work only if they ask.".into());
     lines.join("\n")
 }
-fn codex_card(repo: &Path, max_age: f64, ctx: &Context<'_>) -> Value {
-    let now_secs = ctx.snapshot.seconds();
+const RELAY_SCAN_SLACK_SECS: u64 = 32 * 86400;
+const RELAY_SCAN_LIMIT: usize = 20000;
+
+fn codex_sessions_dir() -> PathBuf {
+    env_path("CODEX_HOME")
+        .or_else(|| env_path("OMS_CODEX_HOME"))
+        .unwrap_or_else(|| home().join(".codex"))
+        .join("sessions")
+}
+
+fn relay_cutoff_date(now_secs: u64, max_age_secs: u64) -> Option<chrono::NaiveDate> {
+    let cutoff_secs = now_secs.saturating_sub(max_age_secs.saturating_add(RELAY_SCAN_SLACK_SECS));
+    if cutoff_secs == 0 {
+        return None;
+    }
+    let ts = i64::try_from(cutoff_secs).ok()?;
+    Some(chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)?.date_naive())
+}
+
+#[derive(Clone, Copy)]
+enum RelayDirLevel {
+    Root,
+    Year(i32),
+    Month(i32, u32),
+    Other,
+}
+
+fn parse_fixed_digits(name: &OsStr, len: usize) -> Option<u32> {
+    let s = name.to_str()?;
+    if s.len() != len || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn is_jsonl_name(name: &OsStr) -> bool {
+    Path::new(name).extension() == Some(OsStr::new("jsonl"))
+}
+
+fn classify_relay_subdir(
+    level: RelayDirLevel,
+    name: &OsStr,
+    cutoff: Option<chrono::NaiveDate>,
+) -> Option<(Option<u32>, RelayDirLevel)> {
+    match level {
+        RelayDirLevel::Root => {
+            let Some(year) = parse_fixed_digits(name, 4) else {
+                return Some((None, RelayDirLevel::Other));
+            };
+            let Ok(year_i32) = i32::try_from(year) else {
+                return Some((None, RelayDirLevel::Other));
+            };
+            Some((Some(year), RelayDirLevel::Year(year_i32)))
+        }
+        RelayDirLevel::Year(year) => {
+            let Some(month) = parse_fixed_digits(name, 2) else {
+                return Some((None, RelayDirLevel::Other));
+            };
+            if !(1..=12).contains(&month) {
+                return Some((None, RelayDirLevel::Other));
+            }
+            Some((Some(month), RelayDirLevel::Month(year, month)))
+        }
+        RelayDirLevel::Month(year, month) => {
+            let Some(day) = parse_fixed_digits(name, 2) else {
+                return Some((None, RelayDirLevel::Other));
+            };
+            let Some(date) = chrono::NaiveDate::from_ymd_opt(year, month, day) else {
+                return Some((None, RelayDirLevel::Other));
+            };
+            if cutoff.is_some_and(|c| date < c) {
+                return None;
+            }
+            Some((Some(day), RelayDirLevel::Other))
+        }
+        RelayDirLevel::Other => Some((None, RelayDirLevel::Other)),
+    }
+}
+
+fn relay_rollout_files_bounded(
+    root: &Path,
+    now_secs: u64,
+    max_age_secs: u64,
+    limit: usize,
+) -> Vec<PathBuf> {
+    let cutoff = relay_cutoff_date(now_secs, max_age_secs);
+    let mut stack = vec![(root.to_owned(), RelayDirLevel::Root)];
+    let mut out = Vec::new();
+    let mut visited = 0usize;
+    while let Some((dir, level)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<(Option<u32>, OsString, PathBuf, RelayDirLevel)> = Vec::new();
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > limit {
+                return out;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            if kind.is_dir() {
+                if let Some((key, next_level)) = classify_relay_subdir(level, &name, cutoff) {
+                    subdirs.push((key, name, entry.path(), next_level));
+                }
+            } else if kind.is_file() && is_jsonl_name(&name) {
+                out.push(entry.path());
+            }
+        }
+        subdirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, _, path, next_level) in subdirs {
+            stack.push((path, next_level));
+        }
+    }
+    out
+}
+
+fn relay_rollout_files(root: &Path, now_secs: u64, max_age_secs: u64) -> Vec<PathBuf> {
+    relay_rollout_files_bounded(root, now_secs, max_age_secs, RELAY_SCAN_LIMIT)
+}
+
+fn codex_card(repo: &Path, max_age: u64, ctx: &Context<'_>) -> Value {
+    let now = ctx
+        .snapshot
+        .time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let now_secs = now.as_secs_f64();
     let notify = crate::notify::thread_id();
-    let mut files = crate::notify::rollout_files()
+    let mut files = relay_rollout_files(&codex_sessions_dir(), now.as_secs(), max_age)
         .into_iter()
         .filter(|p| {
             notify.is_empty()
@@ -1415,15 +1563,17 @@ fn codex_card(repo: &Path, max_age: f64, ctx: &Context<'_>) -> Value {
                     .contains(&notify)
         })
         .filter_map(|p| {
-            let t = p
-                .metadata()
-                .ok()?
+            let meta = std::fs::symlink_metadata(&p).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let t = meta
                 .modified()
                 .ok()?
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()?
                 .as_secs_f64();
-            (now_secs - t <= max_age).then_some((t, p))
+            (now_secs - t <= max_age as f64).then_some((t, p))
         })
         .collect::<Vec<_>>();
     files.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -2136,5 +2286,122 @@ mod tests {
             after_8d_text.contains("Start fixing the parser bug"),
             "8-day rotated packet should record the new prompt:\n{after_8d_text}"
         );
+    }
+
+    #[test]
+    fn relay_rollout_files_prunes_old_dates_and_handles_edge_cases() {
+        let tmp = TempDir::new("relay-rollout-prune");
+        let sessions = tmp.0.join("sessions");
+        let external = tmp.0.join("external");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&external).unwrap();
+
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 20)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp() as u64;
+        let fresh_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now);
+
+        let write_fresh = |path: PathBuf| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let file = fs::File::create(&path).unwrap();
+            file.set_modified(fresh_mtime).unwrap();
+            path
+        };
+
+        // Cutoff at now=2026-03-20T12:00:00Z, max=86400, slack=32d is 2026-02-15.
+        let resumed_9d = write_fresh(sessions.join("2026/03/11/resumed.jsonl"));
+        let on_cutoff = write_fresh(sessions.join("2026/02/15/on_cutoff.jsonl"));
+        let old_day = write_fresh(sessions.join("2026/02/14/old_day.jsonl"));
+        let old_month = write_fresh(sessions.join("2026/01/20/old_month.jsonl"));
+        let old_year = write_fresh(sessions.join("2025/12/31/old_year.jsonl"));
+        let future = write_fresh(sessions.join("2026/03/21/future.jsonl"));
+        let non_date = write_fresh(sessions.join("misc/non_date.jsonl"));
+        let invalid_date = write_fresh(sessions.join("2026/02/30/invalid_date.jsonl"));
+        let invalid_in_old_month = write_fresh(sessions.join("2026/01/32/fresh.jsonl"));
+        let non_date_in_old_year = write_fresh(sessions.join("2025/misc/fresh.jsonl"));
+        let _zst = write_fresh(sessions.join("2026/03/20/archive.jsonl.zst"));
+
+        let ext_dir = external.join("linked");
+        let _ext_dir_file = write_fresh(ext_dir.join("inside_symlink_dir.jsonl"));
+        let ext_file = write_fresh(external.join("outside.jsonl"));
+        let today_dir = sessions.join("2026/03/20");
+        fs::create_dir_all(&today_dir).unwrap();
+        std::os::unix::fs::symlink(&ext_dir, today_dir.join("linked_dir")).unwrap();
+        std::os::unix::fs::symlink(&ext_file, today_dir.join("linked.jsonl")).unwrap();
+
+        let pruned: BTreeSet<PathBuf> = relay_rollout_files(&sessions, now, 86400)
+            .into_iter()
+            .collect();
+        let expected_pruned: BTreeSet<PathBuf> = [
+            resumed_9d.clone(),
+            on_cutoff.clone(),
+            future.clone(),
+            non_date.clone(),
+            invalid_date.clone(),
+            invalid_in_old_month.clone(),
+            non_date_in_old_year.clone(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(pruned, expected_pruned);
+
+        let all: BTreeSet<PathBuf> = relay_rollout_files(&sessions, now, u64::MAX)
+            .into_iter()
+            .collect();
+        let expected_all: BTreeSet<PathBuf> = [
+            resumed_9d,
+            on_cutoff,
+            old_day,
+            old_month,
+            old_year,
+            future,
+            non_date,
+            invalid_date,
+            invalid_in_old_month,
+            non_date_in_old_year,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(all, expected_all);
+    }
+
+    #[test]
+    fn relay_rollout_files_walks_newest_first_without_opening_pruned_dirs() {
+        let tmp = TempDir::new("relay-rollout-order");
+        let sessions = tmp.0.join("sessions");
+
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 20)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp() as u64;
+
+        let pruned_dir = sessions.join("2025/12/31");
+        fs::create_dir_all(&pruned_dir).unwrap();
+        for i in 0..20 {
+            fs::write(pruned_dir.join(format!("old-{i:02}.jsonl")), b"").unwrap();
+        }
+        let older = sessions.join("2026/03/10/older.jsonl");
+        let newest = sessions.join("2026/03/20/newest.jsonl");
+        let late = sessions.join("misc/late.jsonl");
+        fs::create_dir_all(older.parent().unwrap()).unwrap();
+        fs::create_dir_all(newest.parent().unwrap()).unwrap();
+        fs::create_dir_all(late.parent().unwrap()).unwrap();
+        fs::write(&older, b"").unwrap();
+        fs::write(&newest, b"").unwrap();
+        fs::write(&late, b"").unwrap();
+
+        // Budget of 7 reads: root(3: 2025, 2026, misc) + 2026(1: 03) + 03(2: 10, 20) + 20(1: newest).
+        let found = relay_rollout_files_bounded(&sessions, now, 86400, 7);
+        assert_eq!(found, vec![newest.clone()]);
+
+        // Budget of 11 reads: previous 7 + 10(1: older) + 2025(1: 12) + 12(1: 31, pruned) + misc(1: late).
+        // If 2025/12/31 were opened, its 20 entries would exhaust the budget before reaching misc/late.jsonl.
+        let found = relay_rollout_files_bounded(&sessions, now, 86400, 11);
+        assert_eq!(found, vec![newest, older, late]);
     }
 }

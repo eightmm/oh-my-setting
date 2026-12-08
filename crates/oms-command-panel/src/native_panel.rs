@@ -1146,7 +1146,11 @@ fn split_panel<'a>(
             stop,
         )?;
         // Cosmetic and best effort: a refused option never blocks the launch.
-        let status = hud_status_right(prefix, repo);
+        let front_door = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join(".local/bin/oms"))
+            .filter(|path| is_exec(path));
+        let status = hud_status_right(prefix, repo, front_door.as_deref());
         for (option, value) in [("status-right-length", "90"), ("status-right", &status)] {
             let _ = tmux_quiet(
                 services,
@@ -6146,23 +6150,32 @@ fn new_uuid() -> String {
 
 /// tmux `status-right` for a managed session: the live OMS HUD, refreshed by
 /// tmux's own `status-interval`, with plain `oms` when the HUD cannot run.
-/// tmux expands `#` and `%` (and balances parentheses) inside `#( )`, so a repo
+/// Prefers an executable `front_door` path over the staged `prefix`.
+/// tmux expands `#` and `%` (and balances parentheses) inside `#( )`, so a
 /// path containing them is not interpolated at all.
-fn hud_status_right(prefix: &[String], repo: &Path) -> String {
+fn hud_status_right(prefix: &[String], repo: &Path, front_door: Option<&Path>) -> String {
     const FALLBACK: &str = "oms";
+    const FORBIDDEN: [char; 6] = ['#', '%', '(', ')', '\n', '\r'];
     let repo = repo.to_string_lossy();
-    if repo.contains(['#', '%', '(', ')', '\n', '\r'])
-        || prefix
-            .iter()
-            .any(|p| p.contains(['#', '%', '(', ')', '\n', '\r']))
-    {
+    if repo.contains(FORBIDDEN) {
         return FALLBACK.into();
     }
-    let program = prefix
-        .iter()
-        .map(|p| crate::commands::shell_quote(p))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let program = if let Some(path) = front_door.filter(|path| is_exec(path)) {
+        let path = path.to_string_lossy();
+        if path.contains(FORBIDDEN) {
+            return FALLBACK.into();
+        }
+        crate::commands::shell_quote(&path)
+    } else {
+        if prefix.iter().any(|p| p.contains(FORBIDDEN)) {
+            return FALLBACK.into();
+        }
+        prefix
+            .iter()
+            .map(|p| crate::commands::shell_quote(p))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let repo = crate::commands::shell_quote(&repo);
     format!("#({program} hud --tmux --repo {repo} 2>/dev/null || printf {FALLBACK})")
 }
@@ -6188,26 +6201,110 @@ pub(crate) fn test_entry_matches(repo: &Path, prefix: &[String]) -> bool {
 #[cfg(test)]
 mod hud_status {
     use super::hud_status_right;
-    use std::path::Path;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "oms-hud-status-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn write_file(&self, rel: &str, mode: u32) -> PathBuf {
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&path, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            path
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn hud_status_runs_the_entry_with_a_plain_fallback() {
         let prefix = vec!["/opt/oms bin/oms".to_string()];
+        let expected_prefix =
+            "#('/opt/oms bin/oms' hud --tmux --repo '/work/it'\\''s' 2>/dev/null || printf oms)";
         assert_eq!(
-            hud_status_right(&prefix, Path::new("/work/it's")),
-            "#('/opt/oms bin/oms' hud --tmux --repo '/work/it'\\''s' 2>/dev/null || printf oms)"
+            hud_status_right(&prefix, Path::new("/work/it's"), None),
+            expected_prefix
+        );
+
+        let tmp = TempDir::new();
+        let non_exec = tmp.write_file("non-exec/oms", 0o644);
+        assert_eq!(
+            hud_status_right(&prefix, Path::new("/work/it's"), Some(&non_exec)),
+            expected_prefix
+        );
+        assert_eq!(
+            hud_status_right(&prefix, Path::new("/work/it's"), Some(&tmp.0)),
+            expected_prefix
+        );
+        assert_eq!(
+            hud_status_right(
+                &prefix,
+                Path::new("/work/it's"),
+                Some(&tmp.0.join("missing"))
+            ),
+            expected_prefix
+        );
+
+        let front_door = tmp.write_file("bin/oms", 0o755);
+        assert_eq!(
+            hud_status_right(&prefix, Path::new("/work/it's"), Some(&front_door)),
+            format!(
+                "#({} hud --tmux --repo '/work/it'\\''s' 2>/dev/null || printf oms)",
+                crate::commands::shell_quote(&front_door.to_string_lossy())
+            )
+        );
+
+        let quoted_door = tmp.write_file("it's bin/oms", 0o755);
+        assert_eq!(
+            hud_status_right(&prefix, Path::new("/work/it's"), Some(&quoted_door)),
+            format!(
+                "#({} hud --tmux --repo '/work/it'\\''s' 2>/dev/null || printf oms)",
+                crate::commands::shell_quote(&quoted_door.to_string_lossy())
+            )
         );
     }
 
     #[test]
     fn hud_status_never_interpolates_tmux_metacharacters() {
         for repo in ["/w/a#b", "/w/50%", "/w/(x)", "/w/a\nb"] {
-            assert_eq!(hud_status_right(&["oms".into()], Path::new(repo)), "oms");
+            assert_eq!(
+                hud_status_right(&["oms".into()], Path::new(repo), None),
+                "oms"
+            );
         }
         assert_eq!(
-            hud_status_right(&["/o/#oms".into()], Path::new("/w")),
+            hud_status_right(&["/o/#oms".into()], Path::new("/w"), None),
             "oms"
         );
+
+        let tmp = TempDir::new();
+        for bad in ["a#b/oms", "(x)/oms"] {
+            let front_door = tmp.write_file(bad, 0o755);
+            assert_eq!(
+                hud_status_right(&["oms".into()], Path::new("/w"), Some(&front_door)),
+                "oms"
+            );
+        }
     }
 }
 
@@ -10255,9 +10352,17 @@ exec /bin/sleep 30
             Some(false)
         );
 
-        let hud = super::hud_status_right(&prefix, &dir.0);
+        let hud = super::hud_status_right(&prefix, &dir.0, None);
         assert!(hud.contains("--oms-dispatch"));
         assert!(hud.contains("hud --tmux --repo"));
+
+        let front_door = dir.0.join("front-door-oms");
+        fs::write(&front_door, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&front_door, fs::Permissions::from_mode(0o755)).unwrap();
+        let front_hud = super::hud_status_right(&prefix, &dir.0, Some(&front_door));
+        assert!(!front_hud.contains("--oms-dispatch"));
+        assert!(front_hud.contains(&crate::commands::shell_quote(&front_door.to_string_lossy())));
+        assert!(front_hud.contains("hud --tmux --repo"));
 
         // Incomplete --oms-dispatch prefix is rejected instead of misreading flags.
         let malformed = format!(

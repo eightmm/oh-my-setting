@@ -2661,6 +2661,81 @@ test('pending-turn polling pauses visibly and slot badges change only after a co
   assert.ok(!p.calls.some(c=>c.name==='oms_send_lead_message'));
 });
 
+test('starting Lead polling suspends while hidden without extending its observation deadline',async()=>{
+  let now=0;const jobs=new Map(),timers={Date:class extends Date{static now(){return now;}},
+    setTimeout(fn,ms){const id=Symbol();jobs.set(id,{fn,ms});return id;},clearTimeout:id=>jobs.delete(id)};
+  const p=await panel(['one'],dashboard,{locale:'en',visibility:true,timers,tools:{[managedRead]:a=>leadStatus(a,'starting')}});
+  const polls=()=>[...jobs].filter(([,j])=>j.ms>=8000&&j.ms<=15000);
+  const deadline=p.run('lCtl.pollUntil'),queued=polls()[0][1].fn;
+  p.document.show(false);const hidden=p.calls.length;
+  assert.equal(polls().length,0);queued();await setImmediate();assert.equal(p.calls.length,hidden);
+  now=1000;p.document.show(true);
+  assert.equal(polls().length,1);assert.equal(p.run('lCtl.pollUntil'),deadline);
+  const [id,job]=polls()[0];jobs.delete(id);p.host.delayTool=managedRead;job.fn();await setImmediate();
+  p.document.show(false);p.host.release();await setImmediate();
+  assert.equal(polls().length,0,'a read completed while hidden cannot rearm the poll');
+  now=deadline+1;const expired=p.calls.length;p.document.show(true);await setImmediate();
+  assert.equal(p.calls.length,expired);assert.equal(polls().length,0);
+  assert.match(p.get('lead-control-status').textContent,/Automatic checks paused/);
+  assert.equal(p.run('lCtl.pollUntil'),deadline);
+  await p.event('lead-refresh','click');assert.equal(polls().length,1);
+  assert.ok(p.run('lCtl.pollUntil')>deadline,'an explicit refresh starts a new bounded observation');
+  assert.ok(p.calls.every(c=>c.name!==managedOpen));
+  p.notify({method:'ui/resource-teardown',id:'close-hidden-startup',params:{}});
+});
+
+test('open Lead status and stream reads pause while hidden and retain the draft and cursor on return',async()=>{
+  let now=0,status='running';const turn=randomUUID(),jobs=new Map(),timers={Date:class extends Date{static now(){return now;}},
+    setTimeout(fn,ms){const id=Symbol();jobs.set(id,{fn,ms});return id;},clearTimeout:id=>jobs.delete(id)};
+  const p=await panel(['one'],dashboard,{locale:'en',visibility:true,timers,tools:{
+    [managedRead]:a=>{const v=leadStatus(a,'ready');
+      if(a.provider)v._private={room:a.room,...v.leads[0],transcript:{turns:[{role:'user',text:'Recorded question',turnId:turn,status}]}};
+      return v;},
+    oms_read_lead_stream:a=>({...leadStatus(a,'ready'),_private:{room:a.room,...leadStatus(a,'ready').leads[0],
+      stream:{turnId:turn,status,text:'More ',cursor:a.cursor+1,end:false}}})
+  }});
+  p.get('leads').children[1].children[1].children.find(e=>e.type==='button').dispatchEvent(new Event('click'));
+  await setImmediate();
+  const polls=()=>[...jobs].filter(([,j])=>j.ms===4000||j.ms===1200);
+  const fire=async ms=>{const [id,job]=polls().find(([,j])=>j.ms===ms);jobs.delete(id);job.fn();await setImmediate();};
+  const reads=()=>p.calls.filter(c=>c.name==='oms_read_lead_stream');
+  assert.equal(polls().length,2);assert.deepEqual(reads().map(c=>c.args.cursor),[0]);
+  p.get('chat-text').value='Next draft';await p.event('chat-text','input');
+  const deadline=p.run('mC.until'),queued=polls().map(([,j])=>j.fn);
+  p.document.show(false);const hidden=p.calls.length;
+  assert.equal(polls().length,0);for(const fn of queued)fn();await setImmediate();assert.equal(p.calls.length,hidden);
+  now=1000;p.document.show(true);await setImmediate();
+  assert.equal(polls().length,2);assert.deepEqual(reads().map(c=>c.args.cursor),[0,1]);
+  assert.equal(p.get('chat-text').value,'Next draft');assert.equal(p.run('mC.until'),deadline);
+  p.host.delayTool='oms_read_lead_stream';await fire(1200);
+  p.document.show(false);p.host.release();await setImmediate();
+  assert.equal(polls().length,0,'a hidden stream completion cannot rearm either read');
+  now=2000;p.document.show(true);await setImmediate();
+  assert.deepEqual(reads().map(c=>c.args.cursor),[0,1,2,3]);
+  p.host.delayTool=managedRead;await fire(4000);
+  p.document.show(false);p.host.release();await setImmediate();assert.equal(polls().length,0);
+  now=deadline+1;const expired=p.calls.length;p.document.show(true);await setImmediate();
+  assert.equal(p.calls.length,expired);assert.equal(polls().length,0);
+  assert.match(p.get('chat-delivery').textContent,/Automatic checks paused/);
+  assert.equal(p.get('chat-text').value,'Next draft');assert.equal(p.run('mC.until'),deadline);
+  await p.event('chat-check','click');assert.equal(polls().length,2);
+  assert.ok(p.run('mC.until')>deadline);assert.ok(!p.calls.some(c=>c.name==='oms_send_lead_message'));
+  status='replied';p.host.delayTool=managedRead;await fire(4000);p.document.show(false);const tail=reads().length;
+  p.host.release();await setImmediate();assert.equal(reads().length,tail,'a hidden replied status cannot fetch the final tail');
+  p.document.show(true);await setImmediate();assert.equal(polls().length,0);assert.equal(reads().length,tail+1);
+  assert.equal(reads().at(-1).args.cursor,reads().at(-2).args.cursor+1,'the final tail resumes at the retained cursor');
+  status='running';await p.event('chat-check','click');assert.equal(polls().length,2);
+  const oldPolls=polls().map(([,j])=>j.fn);p.host.delayTool=managedRead;await fire(4000);
+  p.document.show(false);await p.open('input',{arguments:{project:'unknown'}});
+  const switched=p.calls.length;p.host.release();p.document.show(true);
+  for(const fn of oldPolls)fn();await setImmediate();
+  assert.equal(p.calls.length,switched);assert.equal(polls().length,0);
+  assert.equal(p.get('conversation').open,false);assert.equal(p.get('chat-text').value,'');
+  p.document.show(false);p.notify({method:'ui/resource-teardown',id:'close-hidden-chat',params:{}});
+  const closed=p.calls.length;p.document.show(true);await setImmediate();assert.equal(p.calls.length,closed);
+  assert.equal(polls().length,0);
+});
+
 test('auto-refresh pauses while the follow-up preview or finding Share is active and resumes on close without weakening rechecks',async()=>{
   let now=1000;
   const jobs=new Map(),memory=new Map([['oms.panel.auto-refresh.v1','on']]),key='b'.repeat(64),digest='d'.repeat(64),body='Scoped worker finding';

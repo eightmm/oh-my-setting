@@ -16,7 +16,7 @@ pub fn run(raw: &[u8], ctx: &Context<'_>) -> Output {
     let Some(repo) = repo(&v, ctx).filter(|r| adopted(r)) else {
         return empty();
     };
-    let collaboration = crate::routing::collaboration(&v, &repo, ctx);
+    let collaboration = crate::routing::collaboration_after_edit(&v, &repo, ctx);
     let tool = text(&v, "tool_name");
     let cwd = absolute(ctx.cwd, payload_cwd(&v, ctx.cwd));
     let mut paths = Vec::new();
