@@ -299,9 +299,13 @@ impl Navigation {
         Action::None
     }
 }
-/// Lowercased, whitespace-split filter words, computed once per filter.
+/// Lowercased filter words; underscores match the spaces used in row text.
 pub fn words(query: &str) -> Vec<String> {
-    query.split_whitespace().map(str::to_lowercase).collect()
+    query
+        .split(|c: char| c.is_whitespace() || c == '_')
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 pub fn matches(call: &serde_json::Value, query: &str) -> bool {
     matches_words(call, &words(query))
@@ -435,6 +439,59 @@ mod tests {
                 "state": state,
             })
         };
+        let mut searchable = make_call(
+            "call-query",
+            "att-query",
+            "Release_Build",
+            "waiting_approval",
+        );
+        searchable["model"] = serde_json::json!("Model_V2");
+        let search_report = serde_json::json!({"room": {
+            "id": "R1",
+            "participants": [searchable, make_call("call-other", "att-other", "Unrelated", "working")]
+        }});
+        for query in [
+            "WAITING_APPROVAL",
+            "waiting approval",
+            "release_build model_v2",
+            "  waiting__approval\tMODEL_v2\n",
+        ] {
+            let filtered = crate::render::visible(
+                &search_report,
+                &Navigation {
+                    filter: query.into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(filtered.len(), 1, "{query:?}");
+            assert_eq!(
+                call_identity(&filtered[0]),
+                ("call-query".into(), "att-query".into())
+            );
+        }
+        for query in ["claude waiting_approval", "model_v2 missing", "call-query"] {
+            assert!(
+                crate::render::visible(
+                    &search_report,
+                    &Navigation {
+                        filter: query.into(),
+                        ..Default::default()
+                    },
+                )
+                .is_empty(),
+                "{query:?}"
+            );
+        }
+        for query in ["", " \t\n", "___"] {
+            let filtered = crate::render::visible(
+                &search_report,
+                &Navigation {
+                    filter: query.into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(filtered.len(), 2, "{query:?}");
+        }
         let mut report = serde_json::json!({
             "room": {
                 "id": "R1",
