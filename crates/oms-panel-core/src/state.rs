@@ -485,7 +485,7 @@ pub fn snapshot_with_cache(
     stop: &AtomicBool,
     cache: Option<&AttemptCache>,
 ) -> Result<Snapshot> {
-    snapshot_scoped(repo, room_id, service, stop, cache, None).map(|(snapshot, _)| snapshot)
+    snapshot_scoped(repo, room_id, service, stop, cache, None).map(|(snapshot, _, _)| snapshot)
 }
 
 /// Collect display-only WIP alongside the same snapshot inputs. The Board
@@ -498,6 +498,20 @@ pub fn snapshot_with_write_slots(
     cache: &AttemptCache,
     main: Option<&str>,
 ) -> Result<(Snapshot, Option<WriteSlots>)> {
+    snapshot_with_projection(repo, room_id, service, stop, cache, main)
+        .map(|(snapshot, slots, _)| (snapshot, slots))
+}
+
+/// Also return the full lifecycle projection the snapshot was built from, so
+/// consumers needing more than the display window never re-acquire it.
+pub fn snapshot_with_projection(
+    repo: &Path,
+    room_id: Option<&str>,
+    service: &dyn Services,
+    stop: &AtomicBool,
+    cache: &AttemptCache,
+    main: Option<&str>,
+) -> Result<(Snapshot, Option<WriteSlots>, Value)> {
     snapshot_scoped(repo, room_id, service, stop, Some(cache), main)
 }
 
@@ -508,7 +522,7 @@ fn snapshot_scoped(
     stop: &AtomicBool,
     cache: Option<&AttemptCache>,
     main: Option<&str>,
-) -> Result<(Snapshot, Option<WriteSlots>)> {
+) -> Result<(Snapshot, Option<WriteSlots>, Value)> {
     let result = snapshot_inner(repo, room_id, service, stop, cache, main);
     if result.is_err()
         && let Some(cache) = cache
@@ -538,7 +552,7 @@ fn snapshot_inner(
     stop: &AtomicBool,
     cache: Option<&AttemptCache>,
     main: Option<&str>,
-) -> Result<(Snapshot, Option<WriteSlots>)> {
+) -> Result<(Snapshot, Option<WriteSlots>, Value)> {
     let (attempts, ledger) = if let Some(cache) = cache {
         cache.attempts_with_generation(repo, service, stop)?
     } else {
@@ -669,7 +683,7 @@ fn snapshot_inner(
         "collection": {"ok": true},
         "capacity_stale": false
     });
-    Ok((Snapshot { report, status: 0 }, write_slots))
+    Ok((Snapshot { report, status: 0 }, write_slots, attempts))
 }
 /// Native mains join the room with their attempt id unless an explicit participant is recorded.
 pub fn main_participant(attempt: &Value) -> &str {

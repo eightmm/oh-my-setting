@@ -249,6 +249,8 @@ fn json_out(value: Value) -> CommandOutput {
 struct Fake {
     attempts: RefCell<Vec<Value>>,
     events_list_unavailable: std::cell::Cell<bool>,
+    /// One-shot ledger write after the next served `events list`: (ledger, next projection, fail later lists).
+    ledger_change_after_list: RefCell<Option<(PathBuf, Vec<Value>, bool)>>,
     telemetry: RefCell<Vec<Value>>,
     room: RefCell<Value>,
     plan: RefCell<Value>,
@@ -413,7 +415,20 @@ impl Services for Fake {
                         row["terminal"] = json!(true);
                     }
                 }
-                Ok(json_out(Value::Array(self.attempts.borrow().clone())))
+                let served = json_out(Value::Array(self.attempts.borrow().clone()));
+                if args == ["list", "--json"]
+                    && let Some((ledger, next, fail)) = self.ledger_change_after_list.take()
+                {
+                    use std::io::Write;
+                    let mut file = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(ledger)
+                        .unwrap();
+                    file.write_all(b"{}\n").unwrap();
+                    *self.attempts.borrow_mut() = next;
+                    self.events_list_unavailable.set(fail);
+                }
+                Ok(served)
             }
             NativeCommand::Room => Ok(json_out(self.room.borrow().clone())),
             NativeCommand::Telemetry => {
@@ -2861,6 +2876,71 @@ fn usage_sessions_compare_and_routes_parity() {
                     .count(),
                 1,
                 "metrics should reuse the proven lifecycle generation"
+            );
+        }
+    }
+    // One acquisition feeds snapshot and metrics: a ledger change (or a failed
+    // re-read) after collection cannot mix in, or discard, that projection.
+    let ledger = repo.path().join(".oms/lifecycle/events.jsonl");
+    let first = services.attempts.borrow().clone();
+    for fail in [false, true] {
+        for desktop in [false, true] {
+            *services.attempts.borrow_mut() = first.clone();
+            let next: Vec<Value> = first
+                .iter()
+                .take(3)
+                .map(|row| {
+                    let mut row = row.clone();
+                    row["state"] = json!("done");
+                    row
+                })
+                .collect();
+            *services.ledger_change_after_list.borrow_mut() = Some((ledger.clone(), next, fail));
+            services.native_seen.borrow_mut().clear();
+            let mut args = os(&["--repo", &repo.path().to_string_lossy(), "--json"]);
+            args.extend(if desktop {
+                os(&["--desktop-view", "metrics"])
+            } else {
+                os(&["--metrics"])
+            });
+            let (code, out, err) =
+                run_with_services("panel", &args, repo.path(), repo.path(), &STOP, &services);
+            services.events_list_unavailable.set(false);
+            assert!(services.ledger_change_after_list.borrow().is_none());
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+            let report: Value = serde_json::from_slice(&out).unwrap();
+            let (calls, failed) = if desktop {
+                assert_eq!(report["status"], "ready");
+                let metric = |name: &str| {
+                    report["rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|row| row["metric"] == name)
+                        .unwrap()["value"]
+                        .clone()
+                };
+                (metric("구현 호출"), metric("실패 호출"))
+            } else {
+                (
+                    report["implementation"]["calls"].clone(),
+                    report["implementation"]["failed"].clone(),
+                )
+            };
+            assert_eq!(
+                (calls, failed),
+                (json!(first.len()), json!(1)),
+                "fail={fail}"
+            );
+            assert_eq!(
+                services
+                    .native_seen
+                    .borrow()
+                    .iter()
+                    .filter(|(cmd, _)| *cmd == NativeCommand::Events)
+                    .count(),
+                1,
+                "metrics must not re-acquire the lifecycle projection"
             );
         }
     }
