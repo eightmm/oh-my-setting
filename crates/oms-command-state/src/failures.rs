@@ -587,11 +587,10 @@ fn run_observed(
                 ));
             }
         }
-        let classification = oms_failure::classify(
-            &format!("{cmd} {summary}"),
-            i64::try_from(exit).ok(),
-            opts.get("failure-code"),
-        );
+        // Rules match failure output; a command's own words (`timeout 60 …`,
+        // `grep cas`) say nothing about why it failed.
+        let classification =
+            oms_failure::classify(&summary, i64::try_from(exit).ok(), opts.get("failure-code"));
         let state_fp = oms_command_task::state_fingerprint(&repo, ctx.interrupted)
             .map_err(|e| error(e.code, e))?;
         let mut row = object([
@@ -812,7 +811,12 @@ fn run_observed(
     if text.is_empty() {
         text.push_str("no failures\n");
     }
-    Ok(success(text))
+    let mut output = success(text);
+    let invalid = report.get("invalid_rows").int().unwrap_or(0);
+    if invalid > 0 {
+        output.2 = format!("fail-ledger: skipped {invalid} invalid ledger row(s)\n").into_bytes();
+    }
+    Ok(output)
 }
 
 fn display(v: &Value) -> String {

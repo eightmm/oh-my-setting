@@ -2044,6 +2044,36 @@ fn incremental_events_107k_append_vs_cold_measurement() {
 }
 
 #[test]
+fn ledger_parser_preserves_nested_json_edge_cases() {
+    fn previous(v: &oms_context::Json) -> V {
+        use oms_context::Json;
+        match v {
+            Json::Null => V::Null,
+            Json::Bool(b) => V::Bool(*b),
+            Json::Number(n) => V::Num(if n == "-0" { "0".into() } else { n.clone() }),
+            Json::String(s) => V::Str(s.clone()),
+            Json::Array(a) => V::Arr(a.iter().map(previous).collect()),
+            Json::Object(o) => V::Obj(o.iter().map(|(k, v)| (k.clone(), previous(v))).collect()),
+        }
+    }
+    let path = std::path::Path::new("rows");
+    let bytes = br#"{"nested":[{"duplicate":1,"duplicate":2},-0,-0.0,1e3,true,null,"\ud800"],"\udfff":{"x":[]}}
+{"nested":{},"escaped":"\n\u0000"}
+"#;
+    let parsed = storage::parse_rows(path, bytes).unwrap();
+    let expected: Vec<_> = bytes
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            previous(
+                &oms_context::parse_experiment_json_with_depth(line, usize::MAX, 1024).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
+}
+
+#[test]
 fn lf_parser_borrows_and_batch_uses_verified_snapshot() {
     use std::borrow::Cow;
     assert!(matches!(storage::normalized(b"{}\n"), Cow::Borrowed(_)));
@@ -2071,4 +2101,119 @@ fn lf_parser_borrows_and_batch_uses_verified_snapshot() {
     stale.read().unwrap();
     storage::append_row(&path, &mut obj([]), false).unwrap();
     assert!(stale.append_batch(&mut [obj([])], &history).is_err());
+}
+
+#[test]
+fn ledger_projection_compatibility_fixture() {
+    let f = Fixture::new();
+    let path = event_path(&f.0);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut data = Vec::new();
+    for i in 0..2 {
+        data.extend_from_slice(format!("{{\"schema\":1,\"event_id\":\"e{i}\",\"attempt_id\":\"a{i}\",\"ts\":\"2026-01-02T03:04:05Z\",\"seq\":1,\"event_type\":\"attempt.created\",\"to_state\":\"queued\",\"budget\":{{\"nested\":[null,true,false,-0,1.5,\"한글\",{{\"x\":2}}]}},\"refs\":{{\"log\":\"logs/한글\"}}}}\r\n").as_bytes());
+    }
+    data.extend_from_slice(b"\x1c\x1d\r\n \t\r");
+    std::fs::write(&path, &data).unwrap();
+    let projected = project_attempts(&read_rows(&path).unwrap()).unwrap();
+    let item = |id: &str| {
+        format!(
+            r#"{{"attempt_id":"{id}","base_sha":"","budget":{{"nested":[null,true,false,0,1.5,"한글",{{"x":2}}]}},"created_at":"2026-01-02T03:04:05Z","last_heartbeat_at":"2026-01-02T03:04:05Z","parent_attempt_id":"","provider":"","reason_code":"","refs":{{"log":"logs/한글"}},"run_id":"","schema":1,"sequence":1,"state":"queued","task_id":"","terminal":false,"tool":"","updated_at":"2026-01-02T03:04:05Z","usage":{{"cost_microusd":0,"duration_ms":0,"tokens":0}},"usage_reports":{{"cost_microusd":0,"duration_ms":0,"tokens":0}}}}"#
+        )
+    };
+    let expected = V::parse(format!("[{},{}]", item("a0"), item("a1")).as_bytes()).unwrap();
+    assert_eq!(
+        V::Arr(projected).json(false).unwrap(),
+        expected.json(false).unwrap()
+    );
+    let (code, out, err) = f.call(App::Events, &["list", "--json"]);
+    assert_eq!(code, 0);
+    assert!(err.is_empty());
+    let mut expected_json = expected.json(true).unwrap();
+    expected_json.push(b'\n');
+    assert_eq!(out, expected_json);
+
+    let malformed = [data.as_slice(), b"{\r\n"].concat();
+    let err = storage::parse_rows(&path, &malformed).unwrap_err();
+    assert!(err.contains(":5 is not valid JSON:"), "{err}");
+    let mut rows = read_rows(&path).unwrap();
+    if let V::Obj(fields) = &mut rows[1] {
+        fields.remove(b"event_id".as_slice());
+    }
+    assert_eq!(
+        project_attempts(&rows).unwrap_err(),
+        "event_id must match [A-Za-z0-9][A-Za-z0-9._:-]{0,159}"
+    );
+    rows[1].set("event_id", "e0");
+    assert_eq!(
+        project_attempts(&rows).unwrap_err(),
+        "duplicate lifecycle event_id: e0"
+    );
+    rows[1].set("event_id", "e1");
+    rows[1].set("seq", 2usize);
+    assert_eq!(
+        project_attempts(&rows).unwrap_err(),
+        "attempt a1 sequence is 2, expected 1"
+    );
+    rows[1].set("seq", 1usize);
+    rows[1].set("ts", "2026-02-30T03:04:05Z");
+    assert_eq!(
+        project_attempts(&rows).unwrap_err(),
+        "invalid UTC timestamp: 2026-02-30T03:04:05Z"
+    );
+}
+
+#[test]
+fn ledger_round2_compatibility() {
+    let row = |event: &str, attempt: &str, seq: &str, kind: &str| {
+        V::parse(format!(r#"{{"schema":1,"event_id":{event},"attempt_id":{attempt},"ts":"2026-01-02T03:04:05Z","seq":{seq},"event_type":"{kind}","to_state":"queued"}}"#).as_bytes()).unwrap()
+    };
+    for seq in ["1.0", "1e0", "\"1\"", "999999999999999999999999999999999"] {
+        let result = project_attempts(&[row("\"e\"", "\"a\"", seq, "attempt.created")]);
+        let expected = if seq.starts_with('9') {
+            "attempt a sequence is 999999999999999999999999999999999, expected 1"
+        } else {
+            "event row 1 has invalid seq"
+        };
+        assert_eq!(result.unwrap_err(), expected);
+    }
+    let rows = [
+        row("1", "\"a\"", "1", "attempt.created"),
+        row("1.0", "\"a\"", "2", "attempt.heartbeat"),
+    ];
+    assert_eq!(
+        project_attempts(&rows).unwrap_err(),
+        "duplicate lifecycle event_id: 1.0"
+    );
+    let duplicate = V::parse(br#"{"x":1,"x":2,"z":-0}"#).unwrap();
+    assert_eq!(duplicate.json(false).unwrap(), br#"{"x":2,"z":0}"#);
+    assert!(matches!(duplicate.get("z"), V::Num(n) if n == "0"));
+    assert_eq!(projection::stamp(&"0000-01-02T03:04:05Z".into()), None);
+    assert_eq!(
+        projection::stamp(&"2026-1-2t3:4:5z".into()),
+        projection::stamp(&"2026-01-02T03:04:05Z".into())
+    );
+    assert!(V::parse(b"\xef\xbb\xbf{}").is_err());
+    assert!(V::parse(b"\xff").is_err());
+    let escaped = V::parse(br#"{"z":"\uD55C","n":1e0,"x":1,"x":2}"#).unwrap();
+    assert_eq!(
+        escaped.json(false).unwrap(),
+        "{\"n\":1.0,\"x\":2,\"z\":\"한\"}".as_bytes()
+    );
+    assert!(V::parse_with_depth(b"{\"x\":[]}", 1).is_err());
+    assert!(V::parse_with_depth(b"{\"x\":[]}", 2).is_ok());
+    let mut rows = vec![row("\"e1\"", "\"a\"", "1", "attempt.created")];
+    for seq in 2..=10 {
+        let (event, seq) = (format!("\"e{seq}\""), seq.to_string());
+        rows.push(row(&event, "\"a\"", &seq, "attempt.heartbeat"));
+    }
+    assert_eq!(
+        project_attempts(&rows).unwrap()[0].get("sequence").py(),
+        "10"
+    );
+    rows.truncate(3);
+    rows[1].set("seq", V::Num("999999999999999999999999999999999".into()));
+    assert_eq!(
+        project_attempts(&rows).unwrap_err(),
+        "attempt a sequence is 999999999999999999999999999999999, expected 2"
+    );
 }

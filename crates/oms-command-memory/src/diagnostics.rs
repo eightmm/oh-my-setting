@@ -194,10 +194,16 @@ pub(crate) fn health(s: &Store, sync: bool, as_json: bool, flag: &AtomicBool) ->
             let fts = tables.contains("memory_fts");
             ix["fts"] = fts.into();
             if fts {
-                let count: i64 =
-                    db.query_row("select count(*) from memory_fts", [], |r| r.get(0))?;
+                // memory_fts takes its content from memory_entries, so counting
+                // it counts the rows; indexed documents live in its docsize
+                // shadow table, which must cover exactly the entry ids.
+                let (count, covered): (i64, i64) = db.query_row(
+                    "select (select count(*) from memory_fts_docsize), (select count(*) from memory_entries e join memory_fts_docsize d on d.id=e.id)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
                 ix["fts_entries"] = count.into();
-                ix["fts_current"] = (ix["entries"] == count).into();
+                ix["fts_current"] = (ix["entries"] == count && ix["entries"] == covered).into();
                 if ix["fts_current"] != true {
                     push(&mut ix["problems"], "fts-entry-mismatch");
                 }

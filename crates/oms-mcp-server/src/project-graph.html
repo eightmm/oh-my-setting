@@ -976,6 +976,7 @@
   let focusHotId = '';
   let keyboardMode = false;
   let tipId = '';
+  let pendingSend = false, draftRevision = 0;
   const draftsByNode = new Map();
   const customDraftNodes = new Set();
 
@@ -1615,6 +1616,7 @@
   }
   function selectNode(id) {
     const changed = id !== selectedId;
+    if (changed) draftRevision += 1;
     selectedId = byId.has(id) ? id : '';
     tabStopId = selectedId;
     node.classed('is-selected', row => row.id === selectedId)
@@ -1638,7 +1640,7 @@
   }
   function updateHostActions() {
     ask.hidden = !(selectedId && canSend());
-    ask.disabled = !draft.value.trim();
+    ask.disabled = pendingSend || !draft.value.trim();
     copy.disabled = !draft.value.trim();
   }
   function updateNotice(visibleCount, matchedCount, hasFilters) {
@@ -1979,13 +1981,13 @@
     if (row._pinned) { setPinned(row, false); settle(.3, 90); }
   });
   listen(draft, 'input', () => {
+    draftRevision += 1;
     if (selectedId) {
       draftsByNode.set(selectedId, draft.value);
       customDraftNodes.add(selectedId);
     }
     actionStatus.textContent = '';
-    ask.disabled = !draft.value.trim();
-    copy.disabled = !draft.value.trim();
+    updateHostActions();
   });
   listen(copy, 'click', async () => {
     const text = draft.value.trim();
@@ -2007,18 +2009,21 @@
   });
   listen(ask, 'click', async () => {
     const row = byId.get(selectedId);
-    if (!row || !canSend()) return;
+    if (pendingSend || !row || !canSend()) return;
     const prompt = draft.value.trim();
     if (!prompt) return;
-    ask.disabled = true;
+    const revision = draftRevision;
+    pendingSend = true;
+    updateHostActions();
     actionStatus.textContent = t('sending');
     try {
       await sendDraft(prompt, data.kind === 'project' ? 'Continue from selected graph node' : 'Continue from graph node');
-      if (active) actionStatus.textContent = t('sent');
+      if (active && draftRevision === revision) actionStatus.textContent = t('sent');
     } catch (_error) {
-      if (active) actionStatus.textContent = t('sendFail');
+      if (active && draftRevision === revision) actionStatus.textContent = t('sendFail');
     } finally {
-      if (active) ask.disabled = !draft.value.trim();
+      pendingSend = false;
+      if (active) updateHostActions();
     }
   });
   let lastWidth = measuredWidth;

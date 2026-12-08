@@ -1399,11 +1399,77 @@ fn panel_projection_covers_unindexed_indexed_bounds_and_no_writes() {
     }
     fs::write(&graph_path, original).unwrap();
 
+    // An indexed untracked file is outside the tracked view.
+    let sentinel = indexed.0.join("src/untracked_sentinel.sh");
+    let freshness = || run_panel(&indexed.0, &[]).1["provenance"]["indexFreshness"].clone();
+    fs::write(&sentinel, "untracked_sentinel() { echo changed; }").unwrap();
+    assert_eq!(freshness(), "cached");
+    fs::remove_file(&sentinel).unwrap();
+    assert_eq!(freshness(), "cached");
+    fs::write(&sentinel, "untracked_sentinel() { echo ok; }").unwrap();
+    fs::write(indexed.0.join("src/loose.sh"), "loose() { :; }\n").unwrap();
+    assert_eq!(freshness(), "cached");
+    fs::remove_file(indexed.0.join("src/loose.sh")).unwrap();
+
+    // A source skipped as binary is reconsidered once it could be indexed.
+    let manifest_path = indexed.state().join("manifest.json");
+    let original_manifest = fs::read(&manifest_path).unwrap();
+    let mut skipped: Value = serde_json::from_slice(&original_manifest).unwrap();
+    skipped["skipped"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":"src/blob.sh","reason":"binary"}));
+    indexed.manifest(&skipped);
+    fs::write(indexed.0.join("src/blob.sh"), b"blob\0\n").unwrap();
+    git(&indexed.0, &["add", "src/blob.sh"]);
+    assert_eq!(freshness(), "cached");
+    fs::write(indexed.0.join("src/blob.sh"), "blob() { :; }\n").unwrap();
+    assert_eq!(freshness(), "stale");
+    git(&indexed.0, &["rm", "-q", "-f", "--cached", "src/blob.sh"]);
+    fs::remove_file(indexed.0.join("src/blob.sh")).unwrap();
+
+    // So is one skipped as unreadable once it can be read, whatever its stat.
+    let locked = indexed.0.join("src/locked.sh");
+    fs::write(&locked, "locked() { :; }\n").unwrap();
+    git(&indexed.0, &["add", "src/locked.sh"]);
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(&locked).unwrap();
+    let mut unreadable: Value = serde_json::from_slice(&original_manifest).unwrap();
+    unreadable["build_started_sec"] = json!(i64::MAX);
+    unreadable["skipped"].as_array_mut().unwrap().push(json!({
+        "path":"src/locked.sh","reason":"excluded","bytes":meta.len(),"ino":meta.ino(),
+        "mtime_sec":meta.mtime(),"mtime_nsec":meta.mtime_nsec()}));
+    indexed.manifest(&unreadable);
+    assert_eq!(freshness(), "stale");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&locked).is_err() {
+        assert_eq!(freshness(), "cached");
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    git(&indexed.0, &["rm", "-q", "-f", "--cached", "src/locked.sh"]);
+    fs::remove_file(&locked).unwrap();
+    fs::write(&manifest_path, original_manifest).unwrap();
+    assert_eq!(freshness(), "cached");
+
+    // A new tracked source moves the tree.
+    fs::write(indexed.0.join("src/extra.sh"), "extra() { :; }\n").unwrap();
+    git(&indexed.0, &["add", "src/extra.sh"]);
+    assert_eq!(freshness(), "stale");
+    git(&indexed.0, &["rm", "-q", "-f", "--cached", "src/extra.sh"]);
+    fs::remove_file(indexed.0.join("src/extra.sh")).unwrap();
+    assert_eq!(freshness(), "cached");
+
     // Matching manifest versions cannot authorize text from an edited file.
     fs::write(indexed.0.join("src/lib.sh"), "helper() { echo changed; }\n").unwrap();
     let (_, edited, _) = run_panel(&indexed.0, &[helper_id]);
     assert_eq!(edited["selection"]["status"], "found");
     assert!(edited["selection"].get("definition").is_none());
+    // An internally consistent index still describes an older tree.
+    assert_eq!(edited["provenance"]["indexFreshness"], "stale");
+    assert_eq!(edited["status"], "partial");
+    // Each definition verifies its own file, so an unedited one stays shown.
+    let (_, other, _) = run_panel(&indexed.0, &[rust_id]);
+    assert!(other["selection"]["definition"].is_object(), "{other}");
 
     let mut stale: Value =
         serde_json::from_slice(&fs::read(indexed.state().join("manifest.json")).unwrap()).unwrap();
