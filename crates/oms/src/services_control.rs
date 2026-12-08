@@ -902,6 +902,7 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
                         "selected": items.len(),
                         "scope": "recorded-observations",
                         "current_head_verified": false,
+                        "gap": observed.gap,
                     },
                     "items": items,
                 });
@@ -7857,6 +7858,22 @@ done
                 assert!(!repo.path().join(".oms/ci.jsonl").exists());
                 return;
             }
+            // ci-status writes the override; exact attempts always land in
+            // the state ledger, so an override never hides that ledger.
+            "override-and-state" => {
+                let evidence = read().unwrap();
+                assert_eq!(evidence["status"], "available", "{evidence}");
+                assert_eq!(evidence["items"][0]["kind"], "exact-run-attempt");
+                assert_eq!(evidence["coverage"]["complete"], true);
+                return;
+            }
+            "override-state-unread" => {
+                let evidence = read().unwrap();
+                assert_eq!(evidence["items"][0]["branch"], "override");
+                assert_eq!(evidence["coverage"]["complete"], false);
+                assert_eq!(evidence["coverage"]["gap"], "state CI ledger unreadable");
+                return;
+            }
             _ => {}
         }
         assert!(read().is_err());
@@ -7927,6 +7944,27 @@ done
 
         write(&[row("shared-state", "completed")]);
         launch("state-root", None, Some(repo.path()));
+        let exact = serde_json::json!({
+            "schema": 1,
+            "kind": "exact-run-attempt",
+            "status": "queued",
+            "conclusion": null,
+            "identity": {
+                "repository": "example/repository",
+                "head_sha": "b".repeat(40),
+                "workflow_id": 1,
+                "run_id": 2,
+                "run_attempt": 1,
+            },
+        });
+        write(&[exact]);
+        let override_ledger = repo.path().join("override.jsonl");
+        std::fs::write(&override_ledger, b"").unwrap();
+        launch(
+            "override-and-state",
+            Some(&override_ledger),
+            Some(repo.path()),
+        );
         launch("reject-override", Some(Path::new("")), None);
         launch("reject-override", Some(Path::new("relative.jsonl")), None);
         let linked = repo.path().join("linked-ledger-parent");
@@ -7936,6 +7974,16 @@ done
         std::fs::remove_file(&ledger).unwrap();
         std::os::unix::fs::symlink(repo.path().join("a"), &ledger).unwrap();
         assert!(read().is_err());
+        std::fs::write(
+            &override_ledger,
+            format!("{}\n", row("override", "completed")),
+        )
+        .unwrap();
+        launch(
+            "override-state-unread",
+            Some(&override_ledger),
+            Some(repo.path()),
+        );
         stop.store(true, Ordering::Release);
         assert_eq!(read().unwrap_err().code, 130);
     }

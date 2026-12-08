@@ -7,12 +7,14 @@ use std::{collections::BTreeMap, path::Path, sync::atomic::AtomicBool};
 const TAIL_BYTES: usize = 256 * 1024;
 const ROW_BYTES: usize = 16 * 1024;
 
-/// Coverage describes the selected ledger, not a live GitHub scan.
+/// Coverage describes the read ledgers, not a live GitHub scan. `gap` names a
+/// producer ledger that was not read; its rows are absent, not negative.
 pub struct Rows {
     pub items: Vec<V>,
     pub scanned: usize,
     pub rejected: usize,
     pub complete: bool,
+    pub gap: Option<&'static str>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -21,65 +23,111 @@ enum Key {
     Run(String, u64),
 }
 
+fn read(root: &Root, ledger: &Path) -> std::result::Result<(Vec<u8>, bool), oms_safe_fs::Error> {
+    let relative = ledger
+        .strip_prefix(Path::new("/"))
+        .map_err(|_| oms_safe_fs::Error::InvalidPath)?;
+    let tail =
+        root.read_head_and_tail_os(relative.as_os_str(), 0, TAIL_BYTES, Policy::manifest())?;
+    Ok((tail.tail, tail.truncated))
+}
+
 /// Read the state-repository ledger shared by `ci-status record` and
-/// `observe_attempt`. An override selects only that explicit ledger; it is an
-/// absolute, no-follow file, never an alternate repository or a GitHub scan.
-/// Missing, unsafe and unreadable ledgers remain unavailable to the caller.
+/// `observe_attempt`. `OMS_CI_LEDGER` redirects only `ci-status record`, so an
+/// override is read together with the state ledger that `observe_attempt`
+/// always writes. The override is an absolute, no-follow file, never an
+/// alternate repository or a GitHub scan. A missing, unsafe or unreadable
+/// selected ledger is unavailable to the caller; under an override, an absent
+/// state ledger holds no attempts and an unreadable one is a coverage gap.
 pub fn rows(state: &Path, limit: usize, interrupted: &AtomicBool) -> Result<Rows> {
     crate::check(interrupted)?;
     require((1..=32).contains(&limit), "invalid CI discovery row limit")?;
-    let ledger = std::env::var_os("OMS_CI_LEDGER")
+    let canonical = state.join(".oms/ci.jsonl");
+    let selected = std::env::var_os("OMS_CI_LEDGER")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| state.join(".oms/ci.jsonl"));
-    require(ledger.is_absolute(), "CI discovery ledger must be absolute")?;
+        .unwrap_or_else(|| canonical.clone());
+    require(
+        selected.is_absolute(),
+        "CI discovery ledger must be absolute",
+    )?;
     // Root at / so every component of an external override is checked without
     // canonicalizing a symlinked parent into apparently trusted storage.
     let root =
         Root::open(Path::new("/")).map_err(|_| Error::new(2, "CI discovery root unavailable"))?;
-    let relative = ledger
-        .strip_prefix(Path::new("/"))
-        .map_err(|_| Error::new(2, "invalid CI discovery path"))?;
-    let tail = root
-        .read_head_and_tail_os(relative.as_os_str(), 0, TAIL_BYTES, Policy::manifest())
-        .map_err(|_| Error::new(2, "CI discovery ledger unavailable"))?;
-    let rows = from_tail(&tail.tail, tail.truncated, limit, interrupted)?;
+    let primary =
+        read(&root, &selected).map_err(|_| Error::new(2, "CI discovery ledger unavailable"))?;
+    let mut sources = Vec::new();
+    let mut gap = None;
+    if selected != canonical {
+        crate::check(interrupted)?;
+        match read(&root, &canonical) {
+            Ok(source) => sources.push(source),
+            Err(oms_safe_fs::Error::Missing) => {}
+            Err(_) => gap = Some("state CI ledger unreadable"),
+        }
+    }
+    sources.push(primary);
+    let mut rows = from_tails(&sources, limit, interrupted)?;
+    if gap.is_some() {
+        rows.complete = false;
+        rows.gap = gap;
+    }
     crate::check(interrupted)?;
     Ok(rows)
 }
 
-fn from_tail(raw: &[u8], truncated: bool, limit: usize, stop: &AtomicBool) -> Result<Rows> {
+/// Sources are ordered oldest first. Append order is recency only inside one
+/// ledger, so a key observed with different rows in two ledgers keeps the
+/// later source's row and marks coverage incomplete.
+fn from_tails(sources: &[(Vec<u8>, bool)], limit: usize, stop: &AtomicBool) -> Result<Rows> {
     let mut result = Rows {
         items: Vec::new(),
         scanned: 0,
         rejected: 0,
-        complete: !truncated,
-    };
-    // A cut prefix and an unterminated append are not complete observations.
-    let start = if truncated {
-        raw.iter()
-            .position(|b| *b == b'\n')
-            .map_or(raw.len(), |n| n + 1)
-    } else {
-        0
+        complete: true,
+        gap: None,
     };
     let mut latest = BTreeMap::new();
-    for (order, line) in raw[start..].split_inclusive(|b| *b == b'\n').enumerate() {
-        crate::check(stop)?;
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        result.scanned += 1;
-        let selected = line
-            .strip_suffix(b"\n")
-            .filter(|line| line.len() <= ROW_BYTES)
-            .and_then(|line| project(line).ok());
-        if let Some((key, row)) = selected {
-            // Append order is the ledger's recency. Timestamps are evidence,
-            // never mixed with ids or used to reorder producer observations.
-            latest.insert(key, (order, row));
+    let mut order = 0usize;
+    for (raw, truncated) in sources {
+        result.complete &= !truncated;
+        let mut own = BTreeMap::new();
+        // A cut prefix and an unterminated append are not complete observations.
+        let start = if *truncated {
+            raw.iter()
+                .position(|b| *b == b'\n')
+                .map_or(raw.len(), |n| n + 1)
         } else {
-            result.rejected += 1;
-            result.complete = false;
+            0
+        };
+        for line in raw[start..].split_inclusive(|b| *b == b'\n') {
+            crate::check(stop)?;
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            result.scanned += 1;
+            order += 1;
+            let selected = line
+                .strip_suffix(b"\n")
+                .filter(|line| line.len() <= ROW_BYTES)
+                .and_then(|line| project(line).ok());
+            if let Some((key, row)) = selected {
+                // Append order is the ledger's recency. Timestamps are evidence,
+                // never mixed with ids or used to reorder producer observations.
+                own.insert(key, (order, row));
+            } else {
+                result.rejected += 1;
+                result.complete = false;
+            }
+        }
+        for (key, (order, row)) in own {
+            if latest
+                .get(&key)
+                .is_some_and(|(_, earlier): &(usize, V)| earlier != &row)
+            {
+                result.complete = false;
+            }
+            latest.insert(key, (order, row));
         }
     }
     let mut rows = latest.into_values().collect::<Vec<_>>();
@@ -272,15 +320,37 @@ mod tests {
         after.set("conclusion", "success");
         let mut raw = lines(&[first, other, after, row("feature", "", "failure")]);
         raw.extend_from_slice(b"{\"schema\":1,\"status\":NaN}\nunfinished");
-        let result = from_tail(&raw, false, 16, &AtomicBool::new(false)).unwrap();
+        let result = from_tails(&[(raw.clone(), false)], 16, &AtomicBool::new(false)).unwrap();
         assert!(!result.complete);
         assert_eq!(result.rejected, 3);
         assert_eq!(result.items.len(), 2);
         assert_eq!(result.items[0].get("workflow").text(), Some("security"));
         assert_eq!(result.items[1].get("conclusion").text(), Some("success"));
-        let limited = from_tail(&raw, false, 1, &AtomicBool::new(false)).unwrap();
+        let limited = from_tails(&[(raw.clone(), false)], 1, &AtomicBool::new(false)).unwrap();
         assert!(!limited.complete);
         assert_eq!(limited.items.len(), 1);
+        // Two ledgers have no shared append order: an identical row is one
+        // observation, while a differing row keeps the later source's value
+        // and cannot claim complete coverage.
+        let state = lines(&[row("main", "completed", "failure")]);
+        let selected = lines(&[row("main", "completed", "success")]);
+        let same = from_tails(
+            &[(state.clone(), false), (state.clone(), false)],
+            16,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(same.complete);
+        assert_eq!(same.items.len(), 1);
+        let merged = from_tails(
+            &[(state, false), (selected, false)],
+            16,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(!merged.complete);
+        assert_eq!(merged.scanned, 2);
+        assert_eq!(merged.items[0].get("conclusion").text(), Some("success"));
     }
 
     #[test]
@@ -296,7 +366,7 @@ mod tests {
         let mut sensitive = row("other", "completed", "failure");
         sensitive.set("branch", ["gh", "p_", &"x".repeat(36)].concat());
         raw.extend(lines(&[sensitive]));
-        let result = from_tail(&raw, false, 16, &AtomicBool::new(false)).unwrap();
+        let result = from_tails(&[(raw.clone(), false)], 16, &AtomicBool::new(false)).unwrap();
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.rejected, 5);
         assert!(!result.complete);
@@ -322,7 +392,7 @@ mod tests {
             ),
         ]);
         let raw = lines(&[row("cut", "completed", "success"), exact]);
-        let result = from_tail(&raw[3..], true, 16, &AtomicBool::new(false)).unwrap();
+        let result = from_tails(&[(raw[3..].to_vec(), true)], 16, &AtomicBool::new(false)).unwrap();
         assert_eq!(result.items.len(), 1);
         assert_eq!(
             result.items[0].get("kind").text(),
@@ -330,7 +400,7 @@ mod tests {
         );
         assert!(!result.complete);
         assert_eq!(
-            from_tail(&raw, false, 16, &AtomicBool::new(true))
+            from_tails(&[(raw.clone(), false)], 16, &AtomicBool::new(true))
                 .err()
                 .unwrap()
                 .code,
