@@ -223,6 +223,7 @@ pub(crate) fn collect(ctx: &Context<'_>) -> Result<Value> {
                 None,
             );
         }
+        Err(error) if error.code == 130 => return Err(error),
         _ => {
             sections["failures"] = section(
                 vec![],
@@ -239,6 +240,8 @@ pub(crate) fn collect(ctx: &Context<'_>) -> Result<Value> {
             .discovery_section(&ctx.repo, name, ctx.interrupted)
         {
             Ok(section) => section,
+            // Cancellation is not a producer gap; it ends the command.
+            Err(error) if error.code == 130 => return Err(error),
             Err(_) => section(
                 vec![],
                 json!({"complete": false}),

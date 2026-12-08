@@ -1,5 +1,7 @@
 //! CI observations. An unreadable lookup is unknown, and an old green run or
 //! maintenance observation never certifies an unpushed or different commit.
+pub mod discovery;
+
 use crate::{
     Context, Error, Output, Result, V,
     cli::Options,
