@@ -106,11 +106,18 @@ projection은 canonical Plan reader가 반환한 현재 task·검증 상태를 �
   whole-plan replacement로 보내지 않는다. 빈 연결도 현재 API의 빈 plan 거부를 우회하지 않는다.
 - 생성한 모든 문자열은 현재 outbound scan을 통과해야 한다. 링크는 이미 허용된 결과 URL만
   `addedExternalUrls`로 보낸다. unrelated link를 지우는 `externalUrls` replacement는 만들지 않는다.
-- 전송 전 원래 Room에 session binding revision·Plan snapshot/task digest·payload digest의 의도를
-  기록하고 **session별 한 writer**로 직렬화한다. 이미 더 새 revision을 보낸 뒤 오래된 payload의
+- binding과 fence의 기준 키는 Room이 아니라 외부 session identity(source·조직/workspace·session ID)다.
+  현재 `oms intake session`은 호출자가 고른 repo·Room만 확인하고(`open_target_room`) mutation은
+  외부 session ID만으로 보내므로, 공급된 Room 안에서만 찾으면 다른 Room의 binding을 놓친다.
+  따라서 이 identity로 찾는 **권위 있는 binding 조회 하나**와 같은 키의 lock을 두고, 전송 전 그 binding이
+  가리키는 소유 Room에 session binding revision·Plan snapshot/task digest·payload digest의 의도를
+  기록하며 **외부 session별 한 writer**로 직렬화한다. 이미 더 새 revision을 보낸 뒤 오래된 payload의
   identical retry를 허용하면 plan이 후퇴하므로, superseded 전송은 거부한다.
-- 자동 연결된 session의 명시적 `session --update-file`도 동일한 소유권·fence를 거쳐야 한다.
-  자동 writer와 수동 writer가 따로 whole plan을 덮지 않도록 하되, 미연결 session의 현재 CLI는 보존한다.
+- 자동 연결된 session의 명시적 `session --update-file`도 어느 repo·Room에서 호출하든 같은 identity
+  조회·lock·fence를 거쳐야 한다. binding 조회를 확인할 수 없으면 미연결로 간주해 보내지 않고 거부한다.
+  자동 writer와 수동 writer가 따로 whole plan을 덮지 않도록 하되, 어느 Room에도 binding이 없는
+  미연결 session의 현재 CLI는 보존한다. Room A에 binding된 session에 Room B에서 보낸 수동 update가
+  fence에 막히고 외부 mutation이 일어나지 않음을 보이는 두-Room 테스트를 수용 기준에 포함한다.
 - HTTP 결과가 불명이면 해당 update intent와 점유를 유지하고 새 revision 전송을 보류한다.
   현재 replacement API가 허용하는 동일 입력 retry와 외부 현재값 대조 중 지원되는 복구를 선택한다.
   응답을 받지 못한 예전 전송이 나중에 도착하는 경우까지 검증하지 못하면 자동 재개를 지원으로 광고하지 않는다.
