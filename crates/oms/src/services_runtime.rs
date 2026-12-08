@@ -3698,11 +3698,13 @@ impl oms_command_hooks::HostServices for RuntimeServices<'_> {
         if self.native.is_empty() || !native_verb(tool) {
             return Err(format!("detached launch for '{tool}' is unavailable"));
         }
-        let mut command = std::process::Command::new(&self.native[0]);
+        let mut argv = self.native.clone();
+        argv.push(tool.into());
+        argv.extend_from_slice(args);
+        let argv = oms_safe_fs::splice_verified_self(argv);
+        let mut command = std::process::Command::new(&argv[0]);
         command
-            .args(&self.native[1..])
-            .arg(tool)
-            .args(args)
+            .args(&argv[1..])
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

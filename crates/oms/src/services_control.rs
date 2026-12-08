@@ -162,7 +162,7 @@ fn run_child_started(
     if argv.is_empty() || wall.is_zero() || limit == 0 {
         return Err("execution requires a command and positive wall and output bounds".into());
     }
-    let mut request = Request::new(argv);
+    let mut request = Request::new(oms_safe_fs::splice_verified_self(argv));
     request.cwd = cwd.map(Path::to_owned);
     request.stdin = Some(stdin);
     request.clear_environment = clear_environment;
@@ -760,7 +760,12 @@ impl oms_command_plan::Services for ControlServices<'_> {
 }
 
 impl<'a> ControlServices<'a> {
-    fn run_supervised(&self, spawn: Spawn<'_>, interrupted: &AtomicBool) -> Result<Child, String> {
+    fn run_supervised(
+        &self,
+        mut spawn: Spawn<'_>,
+        interrupted: &AtomicBool,
+    ) -> Result<Child, String> {
+        spawn.argv = oms_safe_fs::splice_verified_self(spawn.argv);
         #[cfg(target_os = "linux")]
         if spawn.scope == Scope::WholeTree
             && !self.supervise_worker.is_empty()

@@ -75,6 +75,25 @@ pub(crate) fn transition(old: &str, new: &str) -> bool {
 
 pub fn stamp(value: &V) -> Option<i64> {
     let text = value.text()?;
+    let b = text.as_bytes();
+    if b.len() == 20
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && matches!(b[10], b'T' | b't')
+        && b[13] == b':'
+        && b[16] == b':'
+        && matches!(b[19], b'Z' | b'z')
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+            .iter()
+            .all(|&i| b[i].is_ascii_digit())
+    {
+        let two = |i: usize| u32::from(b[i] - b'0') * 10 + u32::from(b[i + 1] - b'0');
+        let year = (two(0) * 100 + two(2)) as i32;
+        return (year >= 1)
+            .then(|| NaiveDate::from_ymd_opt(year, two(5), two(8)))?
+            .and_then(|d| d.and_hms_opt(two(11), two(14), two(17)))
+            .map(|v| v.and_utc().timestamp());
+    }
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         regex::Regex::new(
@@ -92,7 +111,7 @@ pub fn stamp(value: &V) -> Option<i64> {
         .map(|v: NaiveDateTime| v.and_utc().timestamp())
 }
 pub(crate) fn safe(value: &V, label: &str) -> Result<(), String> {
-    if id(&value.py()) {
+    if value.text().map_or_else(|| id(&value.py()), id) {
         Ok(())
     } else {
         Err(format!(
@@ -129,16 +148,27 @@ pub(crate) fn hex(v: &V, len: usize, nonzero: bool) -> bool {
     })
 }
 pub(crate) fn validate(row: &V, number: usize) -> Result<(), String> {
-    let w = if number == 0 {
-        "event row".into()
-    } else {
-        format!("event row {number}")
-    };
+    struct RowLabel(usize);
+    impl std::fmt::Display for RowLabel {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            if self.0 == 0 {
+                f.write_str("event row")
+            } else {
+                write!(f, "event row {}", self.0)
+            }
+        }
+    }
+    let w = RowLabel(number);
     if identity(row.get("schema")) != "n:1" {
         return Err(format!("{w} has unsupported schema"));
     }
     for key in ["event_id", "attempt_id"] {
-        safe(&row.default(key, ""), key)?;
+        static EMPTY: V = V::Str(Vec::new());
+        let value = match row {
+            V::Obj(fields) => fields.get(key.as_bytes()).unwrap_or(&EMPTY),
+            _ => &EMPTY,
+        };
+        safe(value, key)?;
     }
     if stamp(row.get("ts")).is_none() {
         return Err(format!(
@@ -282,6 +312,24 @@ pub(crate) fn dictionary(value: &V) -> Result<V, String> {
         _ => Err("value is not a dictionary".into()),
     }
 }
+// Compare the decimal successor without constructing it; validated sequences are
+// nonempty digit strings, including manually constructed values with leading zeroes.
+fn is_successor(previous: &str, next: &str) -> bool {
+    let mut carry = 1;
+    let mut digits = next.bytes().rev();
+    for digit in previous.bytes().rev() {
+        let sum = digit - b'0' + carry;
+        if digits.next() != Some(b'0' + sum % 10) {
+            return false;
+        }
+        carry = sum / 10;
+    }
+    if carry != 0 && digits.next() != Some(b'1') {
+        return false;
+    }
+    digits.next().is_none()
+}
+
 /// Validate every event before the caller selects an attempt. Values retain their Python JSON types.
 pub fn project_values(rows: &[V]) -> Result<BTreeMap<String, V>, String> {
     let mut projection = Projection::default();
@@ -314,6 +362,7 @@ impl Projection {
             keys,
             count,
         } = self;
+        let mut attempt_key = String::new();
         for row in rows {
             crate::checkpoint(interrupted)?;
             *count += 1;
@@ -324,20 +373,38 @@ impl Projection {
                 return Err(format!("duplicate lifecycle event_id: {}", event.py()));
             }
             let raw = row.get("attempt_id");
-            let key = identity(raw);
-            let current = attempts.get_mut(&key);
-            let expected = current
-                .as_ref()
-                .map_or("1".into(), |v| add(&v.get("sequence").py(), "1"));
-            if row.get("seq").py() != expected {
+            attempt_key.clear();
+            if let Some(text) = raw.text() {
+                attempt_key.push_str("s:");
+                attempt_key.push_str(text);
+            } else {
+                attempt_key.push_str(&identity(raw));
+            }
+            let key = &attempt_key;
+            let current = attempts.get_mut(key);
+            let sequence = row.get("seq");
+            let matches = match (current.as_ref(), sequence) {
+                (None, V::Num(next)) => next == "1",
+                (Some(current), V::Num(next)) => match current.get("sequence") {
+                    V::Num(previous) if previous.bytes().all(|b| b.is_ascii_digit()) => {
+                        is_successor(previous, next)
+                    }
+                    previous => sequence.py() == add(&previous.py(), "1"),
+                },
+                _ => false,
+            };
+            if !matches {
+                let expected = current
+                    .as_ref()
+                    .map_or("1".into(), |v| add(&v.get("sequence").py(), "1"));
                 return Err(format!(
                     "attempt {} sequence is {}, expected {expected}",
                     raw.py(),
-                    row.get("seq").py()
+                    sequence.py()
                 ));
             }
             let idem = row.get("idempotency_key");
-            if idem.truth() && !keys.insert((key.clone(), identity(idem))) {
+            if idem.truth() && !keys.insert((key.to_owned(), identity(idem))) {
                 return Err(format!(
                     "duplicate idempotency key was appended: {}",
                     idem.py()
@@ -382,8 +449,8 @@ impl Projection {
                 ] {
                     attempt.set(k, row.default(k, ""));
                 }
-                order.push(key.clone());
-                attempts.insert(key, attempt);
+                order.push(key.to_owned());
+                attempts.insert(key.to_owned(), attempt);
                 continue;
             }
             let a = current
