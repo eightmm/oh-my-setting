@@ -8,6 +8,7 @@ Draft PR 작성 권한과 실제 PR merge·설치·예약 실행의 권한은 �
 이번 갱신은 source와 기존 fixture 정의를 조사한 결과이며 runtime/live 검증 결과가 아니다.
 [#849](https://github.com/eightmm/oh-my-setting/pull/849)의 seeded Plan repair는 병합됐지만
 candidate semantic review나 아래 delivery 복구까지 구현한 변경은 아니다.
+landing의 DL-01/DL-02 근거는 그 뒤 #854가 병합된 main `c187ea0c9`에서 다시 확인했고, 해당 line은 그 SHA 기준이다.
 
 ## 1. 이미 구현된 경계
 
@@ -18,6 +19,7 @@ candidate semantic review나 아래 delivery 복구까지 구현한 변경은 �
 | [#773](https://github.com/eightmm/oh-my-setting/pull/773), `recorded_merge` | 같은 request의 private `passed` + `MERGED` receipt를 idle lock 아래 확인해 저장된 성공 반환 | merge 후 receipt 저장 전 crash는 이 빠른 경로의 증거가 부족함 |
 | [#831](https://github.com/eightmm/oh-my-setting/pull/831), [#845](https://github.com/eightmm/oh-my-setting/pull/845) | sibling 대기 중 PR·HEAD·CI 보존, 기존 PR identity 고정 | outer receipt에서 같은 delivery를 재개 |
 | [#847](https://github.com/eightmm/oh-my-setting/pull/847), [reconcile.rs](../crates/oms-command-landing/src/reconcile.rs) | saved receipt, 정확한 PR head, target reachability, 동일 tree, full CI 관측; 일부 publish-only `running` receipt 수용 | merge dispatch가 기록된 중간 receipt 판별과 typed consumer 필요 |
+| [#854](https://github.com/eightmm/oh-my-setting/pull/854)(병합, main `c187ea0c9`), `verified_request_shape` | `--existing-pr N`으로 고정된 request stamp를 `pr_number`와 함께 인식 | push 기록 요구와 `running + merge.requested` 제외는 유지되므로 DL-01 receipt shape 필요 |
 | [review.rs](../crates/oms-command-landing/src/review.rs), `prepare`/`execute` | create-only Draft intent와 동일 intent의 publish 관측·재개 | outer receipt가 이미 만든 intent를 정확히 연결해야 함 |
 | [receipt.rs](../crates/oms-command-autonomy/src/receipt.rs) | acceptance/review 뒤 draft prepare/publish, 이후 `done`; `live()`는 frozen base 일치를 먼저 요구 | prepare/publish 결과 binding, base 이동 뒤 결과 관측·복구 |
 | [delivery.rs](../crates/oms-command-landing/src/delivery.rs), `land_pr` | merge 후 proof 부족 시 `merge-commit-pending-ci` 또는 `full-ci-required` 기록 | 보류 설치를 다음 유지보수에서 정확한 SHA로 재시도 |
@@ -136,27 +138,63 @@ publication intent digest, land request)`다. publication 이후 identity는 바
 
 | 제안하는 typed 결과 | 의미 | 다음 동작 |
 |---|---|---|
-| `open-at-reviewed-head` | 기존 PR과 local/remote head가 frozen identity에 일치 | DL-02의 명시적 intent로 한 번의 pinned land dispatch |
+| `open-at-reviewed-head` | 기존 PR과 local/remote head가 frozen identity에 일치하고 그 head의 full PR CI가 성공 | DL-02의 명시적 intent로 한 번의 pinned land dispatch |
 | `merged-verified` | receipt, 원격 PR, reviewed head/tree, target 포함 관계, 필요한 CI가 검증됨 | 같은 delivery 완료 기록; 재merge 없음 |
-| `pending` | CI 진행 중 또는 아직 불충분한 관측 | 기존 bounded wait/resume; 새 publication 없음 |
-| `unknown` | network 오류, 필요한 object/receipt 부재, 호출 결과 미확인 | 이름 있는 park; 성공이나 재시도로 추정하지 않음 |
+| `pending` | CI 진행 중, dispatch 뒤 PR이 아직 OPEN, 또는 아직 불충분한 관측 | 기존 bounded wait/resume; 새 publication 없음 |
+| `unknown` | network 오류, 필요한 object/receipt 부재, 호출 결과 미확인, 완료된 PR CI가 full이 아님(`ci-not-full`) | 이름 있는 park; 성공이나 재시도로 추정하지 않음 |
 | `identity-changed` | PR head/branch/target/destination 또는 frozen intent 불일치 | refuse; 새 검토·권한 없이 head 변경 없음 |
 
 현재 `land reconcile`의 JSON verdict는 `verified`, `superseded`, `refused`,
 `unverified`다. 위 이름은 새 typed 계약 제안이며 현재 API라고 주장하지 않는다.
 `recorded_merge`는 **같은 완료 request의 saved success replay**다.
 receipt가 없거나 `running`만 남은 모든 crash를 해결하는 일반 원격 복구가 아니다.
-기준 `delivery.rs` 1917–1929는 `merge.state=requested`를 저장한 뒤 `gh pr merge`를
-호출한다. 그런데 현재 `reconcile.rs` 229–257의 `published_running`은 `merge` 필드가 없고
-CI pending이며 push가 기록된 형태만 허용한다. 실제 merge 직후 crash가 남기는
-`running + merge.requested`는 그 예외에 해당하지 않는다. #847을 이 복구의 완료로 보지 않는다.
-기존 observer가 허용하지 않는 중간 receipt는 최소 증거를 명세한 후 확장하거나
-`unknown`으로 남긴다. “PR가 merged이므로 성공”이라는 receipt 없는 경로는 추가하지 않는다.
+main `c187ea0c9`(#854 병합 후)의 `delivery.rs` 1940–1951은 `merge.state=requested`를
+저장한 뒤 `gh pr merge`를 호출한다. `reconcile.rs` 316–343의 `published_running`은 `merge`
+필드가 없고 CI pending이며 `push.moved=1`인 형태만 허용하고, 모든 비-superseded receipt에
+`push.rc=0`, `push.head_branch`, `push.base`(`recorded_base`)를 요구한다. #854는 pinned
+request stamp를 인식하도록 했지만 이 두 검사는 그대로다. #847과 #854 모두 이 복구의 완료가 아니다.
+
+**이미 게시된 branch의 exact-head receipt.** autopilot의 merge는 DL-00이 게시한 branch를
+`--expected-head`로 land하므로 remote head가 이미 그 SHA다. `delivery.rs` 1517은 이때
+push를 건너뛰어 초기값 `push.rc=pending`(2699)이 남고 `push.base`와 `push.moved`가 없다.
+merge 직후 crash하면 `running + merge.requested + push.rc=pending` receipt가 남으며 현재
+reconciler는 이를 `receipt-identity-mismatch`로 거절한다. DL-01은 다음을 **모두** 만족할 때만
+이 shape를 받아들이고, 그 외의 push 누락·실패·`moved` 없는 pending은 계속 거절한다.
+
+- request stamp가 `Pinned(N)` shape이고 `pr_number=N`, 저장된 `expected_head`가 reviewed head와 같다.
+- `push`는 정확히 `{rc: "pending"}`이다(`moved`·`base`·숫자 rc 없음). push 시도 흔적이 있으면 기존 규칙.
+- base 증거는 `push.base` 대신 `gate.rc=0`인 `gate.base`(full hex)에서 얻는다.
+- state가 `awaiting-merge`/`passed`이거나, `finished_at` 없는 `running`이며 `merge.state=requested`와
+  `merge.method`가 있다. `running`인데 `merge`가 없거나 `not-requested`면 `pending`/`unknown`이다.
+- 원격 PR이 같은 number·`headRefOid=expected_head`·head branch·target이고, 이후 기존 MERGED,
+  merge commit target 포함, 동일 tree, full PR CI 검사를 그대로 통과한다.
+
+`merge.requested`는 merge 발생의 증거가 아니라 dispatch 기록일 뿐이다. 원격 MERGED가 확인되지
+않으면 `pending`(PR OPEN, bounded 재관측) 또는 `unknown`(그 밖)이며 재merge하지 않는다.
+“PR가 merged이므로 성공”이라는 receipt 없는 경로는 추가하지 않는다.
+
+**merge CI 정책.** `land --pr --merge`는 exact-head PR CI가 성공하면 scope와 무관하게 merge한다.
+`observe_pr_ci`는 `ci::successful_scope`로 scope를 정하며, 이는 `full_scope`가 full을 인정하지 않으면
+`unknown`(affected 등)을 돌려주고 merge는 진행된다(full이 아니면 `update.reason=full-ci-required`).
+반면 reconciler는 `ci::reconciled_pr`가 `.github/workflows/test.yml`의 `pull_request` run과 그 jobs에
+`full_scope == "full"`을 요구할 때만 `verified`다. 같은 head의 PR CI는 merge 뒤 자동으로 다시 돌
+근거가 없으므로(추론; 확인하지 않음) affected-only로 merge된 delivery는 재시작 후 검증되지 않은 채 남는다.
+따라서 DL-01 관측은 dispatch 전 PR CI를 셋으로 구분한다: 진행 중이면 `pending`, full 성공이면
+`open-at-reviewed-head`, 완료됐지만 full이 아니면 `unknown`(`ci-not-full`)이다. 마지막 경우는 대기로
+풀리지 않으므로 새 CI 실행 권한이나 owner 결정 없이 dispatch하지 않는다. full 증거의 durable 기록과
+dispatch 조건은 DL-02 3단계가 소유한다. land 자체의 affected 기준은 바꾸지 않는다(수동 land 호환).
+dispatch 뒤 재관측에서 `pr-ci-pending`은 bounded wait, 그 뒤에도 full 증거가 없으면 `done`으로 만들지 않고
+`unknown`(`merged-ci-unverified`) park로 남긴다.
 
 검증은 [landing_contract.rs](../crates/oms-command-landing/tests/landing_contract.rs)의
-reconcile/expected-head fixture를 확장한다. merge 직후 종료, saved success replay,
-unrelated target advance, force rewrite, 다른 PR number, head 교체, CI 대기/실패,
+reconcile/expected-head fixture(#854의 pinned reconcile fixture 포함)를 확장한다. merge 직후 종료,
+saved success replay, unrelated target advance, force rewrite, 다른 PR number, head 교체, CI 대기/실패,
 remote 오류를 구분한다. 관측 경로의 write/merge 호출 수는 0이어야 한다.
+**필수 fixture:** remote branch가 이미 exact head로 push된 상태에서 `--existing-pr N --expected-head`
+land를 시작해 push 0회를 확인하고, `merge.requested` 저장과 `gh pr merge` 호출 직후 종료시킨다.
+재시작한 reconciler는 (a) PR MERGED + full PR CI면 `verified`, (b) affected-only CI면 `verified`가
+아님, (c) PR OPEN이면 제안 typed 결과 `pending`(현재 verdict는 `refused`/`pr-not-merged`), (d) `pr_number`/`expected_head`/`push` 변조나 unpinned stamp면 refuse를
+반환하고 merge 재호출은 0이다.
 
 ## 5. DL-02: autopilot delivery intent와 복구
 
@@ -189,7 +227,16 @@ CAS는 기존 receipt digest와 owner를 확인한다. 실제 wire 이름과 sch
 2. `draft_pr=false`면 기존 local completion으로 끝낸다. `draft_pr=true`일 때만 DL-00으로
    진행한다. 미확인 dispatch 또는 기존 intent는 먼저 관측·재개하고 완료 publication만 DL-01로 넘긴다.
 3. frozen merge opt-in과 exact head의 열린 PR 확인 후 durable dispatch intent를 먼저 저장한다.
-   호출은 기존 `land --pr --merge --expected-head` 경로만 사용한다.
+   dispatch 전 DL-01이 같은 PR number·exact head의 full PR CI 성공(`open-at-reviewed-head`)을 관측해야 하며,
+   그 run id/attempt를 dispatch intent에 함께 기록한다. affected-only 성공에서는 dispatch하지 않는다.
+   호출은 기존 land 경로만 사용하며 binding의 값을 모두 넘긴다:
+   `land --pr --merge --head-branch BRANCH --existing-pr NUMBER --expected-head SHA --no-update`.
+   `--existing-pr`가 없으면 `open_pr`(main `c187ea0c9`의 `delivery.rs` 1102)가 branch·target으로
+   열린 PR을 다시 찾으므로, 같은 SHA로 교체된 다른 PR도 head 검사를 통과한다. frozen PR number를
+   넘기면 그 PR만 `pr view`로 확인하고 #854가 인식하는 pinned request stamp가 생긴다.
+   merge-only 권한에는 `--no-update`가 필수다. 없으면 성공한 merge 뒤 `after_land`(같은 파일 2051–2065)가
+   OMS 자체 update를 실행할 수 있다. 설치는 DL-03/04의 별도 권한이다.
+   `--ci-full`은 PR 모드와 `--no-update`에서 거절되므로 full CI 요구는 위 dispatch 전 관측으로 지킨다.
 4. 결과 기록 전 crash는 unknown dispatch를 재관측한다. `merged-verified`이면 완료하고,
    불명확하면 park한다. 무조건 재호출하지 않는다.
 5. `done`은 `draft_pr=false`인 local-only 완료, `draft_pr=true`이고 merge opt-in이 없는
@@ -313,8 +360,10 @@ DL-03/04는 재개가 허용되는 시점에 parked round 4 diff와 회귀부터
 기존 `landing_contract.rs`의 `expected_head_*`, `land_pr_draft_readiness_*`,
 `land_reconcile_*`, `land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved`
 fixture를 재사용한다. saved-success replay, CI 중 head 이동, private receipt/lock 검증을
-새 테스트로 복제하지 않는다. DL-01에는 `merge.requested` 저장 후 crash를 추가하고,
-read-only observer의 write/merge/install 호출 0을 확인한다. DL-02에는 재시작 전후 합쳐
+새 테스트로 복제하지 않는다. DL-01에는 이미 push된 branch에서 시작한 pinned exact-head land의
+`merge.requested` 저장 후 crash(4절 필수 fixture)를 추가하고,
+read-only observer의 write/merge/install 호출 0을 확인한다. DL-02 E2E는 land argv에
+`--existing-pr`·`--expected-head`·`--no-update`가 있고 install 호출이 0임을 확인한다. DL-02에는 재시작 전후 합쳐
 하나의 publication/merge identity만 유지되는 native CLI E2E를 추가한다.
 
 각 구현 PR은 단위별 회귀 테스트, affected gate, root `./verify`, 독립 cross-family
