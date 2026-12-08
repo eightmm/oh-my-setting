@@ -30,6 +30,7 @@ Choose an OMS guide by task. Follow the linked sections for detailed contracts a
 | Reference | For |
 |---|---|
 | [Contributing](../CONTRIBUTING.md) | Scoped checks, publication, style and compatibility |
+| [Phase 1 autonomous execution implementation](AUTONOMOUS-PHASE1-IMPLEMENTATION.md) | Single-project completion priority, CR/DL integration order, recovery, optimization and exact-head exit criteria |
 | [OMS self-hosted development](OMS-SELF-HOSTED-DEVELOPMENT.md) | Assessment of scoped OMS preference, bounded dogfooding goals and reuse of existing development workflows |
 | [GitHub Workflow (Wiki)](https://github.com/eightmm/oh-my-setting/wiki/GitHub-Workflow) | From an issue and OMS plan to a verified PR and merge evidence |
 | [OMS runtime](OMS-RUNTIME.md) | Typed contracts, backends, evidence and adapters |
@@ -38,6 +39,7 @@ Choose an OMS guide by task. Follow the linked sections for detailed contracts a
 | [Control-plane evolution](CONTROL-PLANE-EVOLUTION.md) | Proposed panel/observation work, acceptance criteria and implementation slices |
 | [Control surface and plugins roadmap](CONTROL-SURFACE-ROADMAP.md) | One-repository delivery plan for shared UI, provider session adapters, host plugins and GitHub Project tracking over existing owners |
 | [Platform API architecture](PLATFORM-API-ARCHITECTURE.md) | Design only: typed facade over existing producers, remote API and platform adapter boundaries, staged acceptance and conditional infrastructure |
+| [Candidate review implementation](AUTONOMOUS-CANDIDATE-REVIEW-IMPLEMENTATION.md) | Design handoff for CR-01–04: exact-candidate review, canonical Plan gate, one-shot seeded repair, native E2E and recovery |
 | [Issue-to-result pipeline implementation](PLATFORM-PIPELINE-IMPLEMENTATION.md) | Agent handoff: existing PR reuse, PIPE-00–11 dependencies, native owners, acceptance/fault tests, local and Jira pilot gates |
 | [MCP host compatibility](MCP-HOST-COMPATIBILITY.md) | Official Codex/ChatGPT, Claude and Antigravity UI paths, host-specific limits and separate document/fixture/live evidence |
 | [Multi-agent and multi-host plan](MULTI-AGENT-MULTI-HOST-PLAN.md) | Proposed behavior, staged delivery and acceptance for parallel agents, Git integration and remote clusters and opt-in Stages A–F runtime implementation |

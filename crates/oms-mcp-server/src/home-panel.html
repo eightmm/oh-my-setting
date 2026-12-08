@@ -365,7 +365,7 @@ const safe=v=>typeof v==='string'&&v.length<=200&&!/[\\;{}]|\b(?:url|expression|
 function appearance(ctx){
   if(!ctx||typeof ctx!=='object')return;const root=document.documentElement;
   if('theme' in ctx){if(ctx.theme==='light'||ctx.theme==='dark')root.setAttribute('data-theme',ctx.theme);else root.removeAttribute('data-theme')}
-  if('locale' in ctx&&typeof ctx.locale==='string')setLang(ctx.locale);
+  if('locale' in ctx&&typeof ctx.locale==='string')setLang(storedLang||ctx.locale);
   if(Array.isArray(ctx.availableDisplayModes)){hostModes=ctx.availableDisplayModes;el('expand').hidden=!hostModes.includes('fullscreen')||ctx.displayMode==='fullscreen'}
   if('displayMode' in ctx&&ctx.displayMode==='fullscreen')el('expand').hidden=true;
   const vars=ctx.styles?.variables;if(!vars)return;
@@ -442,8 +442,8 @@ function setLang(loc,explicit=false){
   if(next===lang&&el('title').textContent){el('lang').value=lang;return}
   lang=next;L=T[lang];document.documentElement.lang=lang;el('lang').value=lang;
   el('title').textContent=L.title;document.title=L.title;
-  el('refresh').textContent=L.refresh;el('expand').textContent=L.expand;el('find').placeholder=L.find;el('find').setAttribute('aria-label',L.find);
-  if(cards)render();else{hud();if(refreshBlocked())status('')}
+  el('refresh').textContent=loading?L.refreshing:L.refresh;el('expand').textContent=L.expand;el('find').placeholder=L.find;el('find').setAttribute('aria-label',L.find);
+  if(cards)render();else{hud();if(refreshBlocked())status('');else if(loading)status(L.loading)}
 }
 function wire(){
   el('list').addEventListener('click',e=>{const b=e.target.closest?.('[data-alias]');if(!b)return;b.focus({preventScroll:true});select(b.dataset.alias===picked?null:b.dataset.alias,false)});
@@ -454,9 +454,9 @@ function wire(){
   el('expand').onclick=async()=>{try{const r=await request('ui/request-display-mode',{mode:'fullscreen'},5000);if(!disposed&&r?.mode==='fullscreen')el('expand').hidden=true}catch{}};
   el('find').addEventListener('input',e=>{query=e.target.value.trim();render()});
   el('find').addEventListener('keydown',e=>{if(e.key!=='Enter')return;const b=el('list').querySelector('[data-alias]');if(b){e.preventDefault();select(b.dataset.alias,false);el('list').querySelector('[data-alias][aria-expanded="true"]')?.focus()}});
-  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){due();scheduleWarmup()}else{clearTimeout(warmupTimer);warmupTimer=null}});
+  document.addEventListener('visibilitychange',()=>{if(disposed)return;if(document.visibilityState==='visible'){due();age();tick();scheduleWarmup()}else{clearTimeout(warmupTimer);warmupTimer=null}});
   // Row ages tick in place so an unchanged payload never leaves them frozen.
-  pollTimer=setInterval(()=>{if(!disposed){due();age();tick()}},15000);
+  pollTimer=setInterval(()=>{if(!disposed&&document.visibilityState==='visible'){due();age();tick()}},15000);
 }
 setLang(storedLang||navigator.language);wire();
 if(window.parent===window)status(L.openApp);else refresh();
