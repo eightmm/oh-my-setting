@@ -4,8 +4,8 @@
 사용자의 실제 앱·계정에서 설치하거나 live rendering을 시험한 결과가 아니다.
 상위 결정과 작업 순서는 [공통 제어 화면 로드맵](CONTROL-SURFACE-ROADMAP.md),
 진행 추적은 [#438](https://github.com/eightmm/oh-my-setting/issues/438)을 따른다.
-8절의 **2026-11-29 소스·fixture 점검**은 별도 범위이며, 위 확인일과 host matrix의
-live 검증 상태를 갱신한 기록이 아니다.
+8절의 **2026-11-29 소스·fixture 점검**과 10절의 **2026-12-01 refresh 실증 계획**은
+별도 범위이며, 위 확인일과 host matrix의 live 검증 상태를 갱신한 기록이 아니다.
 
 ## 1. 공통으로 공유하는 부분
 
@@ -361,6 +361,100 @@ app version / resource URI / observed date + timezone / case / PASS|FAIL|NOT_RUN
 설치 build의 source SHA를 입증할 수 없으면 `UNKNOWN`으로 남긴다. 앱 version만으로 source
 SHA를 추정하지 않는다. 증거는 민감한 내용이 없는 screenshot·재현 단계·fixture/CI 링크다.
 실행하지 못한 경우 이유와 다음 실행 환경을 기록하고, source·fixture·live 결과를 분리한다.
+
+## 10. 기존 대화의 update·handoff 실증 패킷
+
+**상태: DESIGN / LIVE NOT_RUN.** 기준 소스는
+`1d81f5f87b2501da502d3c66c807fdd6b2b8f17d` (2026-12-01)다. 이 절은
+[#505](https://github.com/eightmm/oh-my-setting/issues/505)의 열린 검증 항목을
+[#438](https://github.com/eightmm/oh-my-setting/issues/438)의 host matrix와
+[#445](https://github.com/eightmm/oh-my-setting/issues/445)의 release 증거에 연결한다.
+새 refresh daemon이나 별도 install 경로를 제안하지 않으며, 이 문서 변경은
+설치·계정 연결·process signal·live UI 시험을 수행하지 않는다.
+
+### 이미 구현된 범위와 남은 증거
+
+| 항목 | 현재 근거 | 이 근거가 입증하지 않는 것 |
+|---|---|---|
+| 설치 후 stale server 처리 | [#748](https://github.com/eightmm/oh-my-setting/pull/748), [doctor의 `retire_stale_mcp_servers`](../crates/oms-command-lifecycle/src/doctor.rs): Linux의 이 install 소유 idle server만 검사. SIGUSR1 수신 capability를 pidfd 고정 뒤 다시 확인하며, older server의 TERM은 인식한 redial host에 한정 | 특정 live Codex 대화가 새 resource를 받았음; macOS의 자동 sweep |
+| In-place handoff | [main의 `mcp_handoff`](../crates/oms/src/main.rs): owned install receipt와 payload 검사 후 같은 pid/stdio에서 새 build로 exec. 같은 build·invalid payload·exec 실패 시 기존 server 계속 실행 | Host의 resource cache나 이미 그린 iframe도 자동 교체됨 |
+| Protocol 보존 | [server](../crates/oms-mcp-server/src/lib.rs)와 [native `handoff_protocols` fixture](../crates/oms-mcp-server/tests/native.rs): frame 경계, 이미 받은 작업 drain, legacy 협상 상태, tools/resources list-changed 알림 | 실제 host가 알림을 소비했음; modern 요청별 metadata 검사를 생략할 수 있음 |
+| Apps·취소 경계 | [#750](https://github.com/eightmm/oh-my-setting/pull/750), 8–9절의 owner와 fixtures | 실행 중 native 동작의 즉시 중단, 실제 host rendering·접근성 통과 |
+| 과거 live 관측 | [#505 기록](https://github.com/eightmm/oh-my-setting/issues/505): 이전 versioned update의 대화 resource 회복과 동일 version의 stale 사례가 모두 있음 | 현재 build의 handoff 성공이나 모든 host의 일관된 refresh |
+
+현재 source의 동작과 fixture가 존재한다는 사실을 기록한 표다. 이 Draft에서 Rust
+fixture를 새로 통과시킨 기록이 아니다. #748 이후 두 build 사이의 **원래 대화** 검증은
+아래 절차로 새로 수행해야 한다.
+
+### 같은 업데이트를 세 관측 경로에서 비교한다
+
+격리한 install과 fixture 프로젝트에서, handoff가 들어 있는 old/new 두 build를
+준비한다. 실제 host·설치 변경 권한과 대상이 정해진 시점에 실행한다. 두 build의
+동일-SHA gate와 install proof는 기존 landing/lifecycle 경로를 따른다.
+
+| 경로 | 수집 대상 | 목적 |
+|---|---|---|
+| A: 업데이트 전부터 열어 둔 원래 대화 | 해당 conversation에 실제로 전달된 `resources/list`, `resources/read`, project graph, panel snapshot | #505의 핵심 판정 대상. 새 대화의 성공을 A의 결과로 대신 쓰지 않음 |
+| B: 같은 host의 host-wide discovery | Host가 공표한 tool/resource와 resource digest | Announced 상태와 A가 실제 사용하는 connection을 구분 |
+| C: 설치된 build에서 새로 시작한 disposable MCP process | Source/build identity, 같은 resource bytes, 같은 fixture repo의 graph/snapshot | 설치 결과의 비교 기준. 이 process만 성공한 경우 A의 refresh는 미확인 |
+
+실행 순서는 다음과 같다.
+
+1. Old build에서 A의 resource URI·SHA-256과 graph mode/revision, repo/Room/run,
+   Main binding 및 기존 Lead 결과의 읽기 가능 여부를 기록한다. 별도 대화를 control로
+   두고 그 대화의 Main/run도 비교할 수 있게 한다. 기록에는 raw transcript를 넣지 않는다.
+2. 기존 update 경로로 new build를 설치하고 native install receipt와 sweep 결과를
+   보존한다. `signalled` 또는 `ended` 개수는 전달 결과이며 handoff 성공 판정이 아니다.
+   Signal을 반복하거나 전체 MCP process를 kill하는 재시도는 하지 않는다.
+3. A의 다음 정상 사용자 turn에서 **conversation-scoped** 요청을 보낸다. Host-wide
+   요청만 가능한 환경이면 A는 NOT_RUN으로 남긴다. Goal continuation이나 새 대화만
+   시험했다면 그 경로를 별도 기록하고 정상 사용자 turn 증거와 구분한다.
+4. A/B/C의 실제 bytes digest와 source/build identity를 비교한다. URI가 같거나
+   version 문자열만 바뀐 것으로 성공 판정하지 않는다. Graph는 같은 fixture repo의
+   기대 mode/revision과 대조하며, update 자체가 index revision 변경을 보장한다고
+   가정하지 않는다. Alias URI도 현재 resource와 일관되게 읽혀야 한다.
+5. A의 Main/run/Lead 결과가 보존되고 update·reopen으로 duplicate attempt가 생기지
+   않았는지 확인한다. Control 대화도 기존 작업이 유지되고 호출이 계속 성공해야 한다.
+   Sweep가 다른 idle server를 적법하게 handoff한 사실과 작업 중단을 구분한다.
+6. HTML surface가 있는 경우에만 이미 열린 view, 닫고 다시 연 view의 rendering을
+   각각 확인한다. Resource fetch PASS와 iframe rendering PASS는 별도 결과다.
+   내용 성장·축소와 focus·teardown 확인은 9절의 기존 case를 재사용한다.
+
+### 실패·복구 matrix
+
+| 조건 | 기대 동작 및 기록 | 완료 판단 |
+|---|---|---|
+| Handoff 지원 old → 지원 new, idle Linux server | 같은 pid/stdio의 새 native build, protocol 유지와 list 알림. A/B/C 비교 | A의 새 bytes·graph·binding·Lead 읽기까지 확인해야 PASS |
+| Busy 또는 partial input | Accepted work를 잃지 않음; sweep는 busy server를 남길 수 있음. Native fixture로 frame/drain 경계 재현 | 아직 old build이면 PENDING; 무조건 실패나 refresh 성공으로 보고하지 않음 |
+| Old server에 handoff capability 없음 | 인식한 host별 TERM-or-leave 경로와 doctor 안내. Codex의 reconnect를 추측하지 않음 | 실제 supported recovery 후 A를 다시 측정; 해당 row에 host/version을 기록 |
+| Owned receipt 없음, payload invalid, exec 실패 | 기존 server가 계속 요청을 처리하며 skip 이유를 남김 | 설치 성공/refresh 실패를 분리. 반복 update나 새 Main 생성으로 감추지 않음 |
+| Handoff 없는 build로 rollback | Target의 실제 protocol·resource 계약과 TERM-or-leave 제한 재확인 | Rollback install, 대화 연결, resource, Main continuity를 각각 판정 |
+| macOS 또는 다른 unprobed host | 자동 Linux sweep 성공을 전이하지 않음. 해당 host의 지원 reconnect 경로 확인 | 실행 전까지 NOT_RUN; 문서 지원만으로 PASS 채우지 않음 |
+
+AGY의 과거 TERM 관측은
+[어느 server가 종료됐는지 특정하지 못했다는 정정](https://github.com/eightmm/oh-my-setting/issues/505#issuecomment-7255511737)을
+포함해 읽는다. 새 실증은 server identity·profile·host parent를 연결해 기록해야 하며,
+“새 process가 생겼다”만으로 종료한 server의 호출이 복구됐다고 판정하지 않는다.
+
+### PR·release에 남길 최소 증거와 종료 조건
+
+9절의 공통 host key에 다음 필드를 추가한다. 새 runtime schema가 아니라 review용
+evidence record이며, private process/session 식별자는 공개 가능한 별칭으로 치환한다.
+
+| 필드 | 내용 |
+|---|---|
+| Input identity | Old/new source SHA, install/build digest, bundle version, host surface/version, transport, 실제 사용한 MCP revision |
+| Observation path | A/B/C, 원래 conversation 또는 새 process 여부, 정상 turn/continuation, 관측 시각·timezone |
+| Served identity | Resource URI와 SHA-256, graph mode/revision, host-announced identity와의 일치 여부 |
+| Continuity | 같은 repo/Room/run/Main 여부, Lead 결과 읽기, duplicate attempt 유무, control 대화 결과 |
+| Outcome | Install/connection/resource/rendering을 각각 PASS·FAIL·NOT_RUN·PENDING으로 기록; 실패 원인과 supported recovery의 별도 결과 |
+| Evidence | Sanitized receipt·fixture/CI 링크·화면 증거. Credential, home path, raw provider transcript는 제외 |
+
+#505는 최신 대상 host의 원래 대화에서 새 resource와 graph가 확인되고 Main/Lead
+continuity 및 alias 호환이 보존됐을 때만 종료한다. #438은 그 host/surface 행의
+rendering·fallback·접근성 증거가 추가로 필요하고, #445는 선택한 transport의
+upgrade/rollback/remove 증거가 별도로 필요하다. 하나의 handoff PASS로 세 issue를
+동시에 닫지 않는다. 공개 배포나 새로운 상주 서비스는 이 패킷의 범위가 아니다.
 
 [mcp-apps]: https://apps.extensions.modelcontextprotocol.io/api/documents/overview.html
 [mcp-apps-stable]: https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx

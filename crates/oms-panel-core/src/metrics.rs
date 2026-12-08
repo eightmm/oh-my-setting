@@ -473,6 +473,7 @@ pub struct MetricInputs<'a> {
     pub since: Option<&'a str>,
     pub now: f64,
     pub min_samples: usize,
+    /// Acquisition owners report truncation; a row count alone cannot prove it.
     pub incomplete_reasons: Vec<String>,
 }
 pub fn aggregate(input: &MetricInputs<'_>) -> Result<Value> {
@@ -540,10 +541,7 @@ pub fn aggregate(input: &MetricInputs<'_>) -> Result<Value> {
         .iter()
         .filter(|v| v["state"] == "done" && in_window(&v["updated_at"]))
         .count();
-    let mut incomplete = input.incomplete_reasons.clone();
-    if input.attempts.len() >= 1000 {
-        incomplete.push("lifecycle history reached bounded acquisition limit".into());
-    }
+    let incomplete = &input.incomplete_reasons;
     let rate = (terminal >= input.min_samples).then(|| done as f64 / terminal as f64);
     Ok(
         serde_json::json!({"schema":1,"kind":"oms-panel-metrics","generated_at":crate::now(),"since":input.since,
