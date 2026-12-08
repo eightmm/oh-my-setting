@@ -47,6 +47,89 @@ pub(super) fn successor_request(row: &V) -> Option<&str> {
     .then_some(successor)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RequestShape {
+    Unflagged,
+    Pinned(String),
+}
+
+impl RequestShape {
+    fn parts<'a>(
+        &'a self,
+        destination: &'a str,
+        remote: &'a str,
+        target: &'a str,
+        gate: &'a str,
+        head_branch: &'a str,
+    ) -> Vec<&'a str> {
+        delivery::pr_request_parts(
+            destination,
+            remote,
+            target,
+            gate,
+            head_branch,
+            match self {
+                Self::Unflagged => None,
+                Self::Pinned(number) => Some(number.as_str()),
+            },
+        )
+    }
+}
+
+fn canonical_pr_number(value: &V) -> Option<String> {
+    if !value.integer(true) {
+        return None;
+    }
+    let number = value.py();
+    number
+        .parse::<u64>()
+        .is_ok_and(|n| n > 0 && n.to_string() == number)
+        .then_some(number)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verified_request_shape(
+    row: &V,
+    head: &str,
+    stamp: &str,
+    destination: &str,
+    remote: &str,
+    target: &str,
+    gate: &str,
+    head_branch: &str,
+) -> Result<Option<RequestShape>> {
+    let unflagged = RequestShape::Unflagged.parts(destination, remote, target, gate, head_branch);
+    if delivery::request_stamp(head, &unflagged)? == stamp {
+        return Ok(Some(RequestShape::Unflagged));
+    }
+    if let Some(number) = canonical_pr_number(row.get("pr_number")) {
+        let shape = RequestShape::Pinned(number);
+        let pinned = shape.parts(destination, remote, target, gate, head_branch);
+        if delivery::request_stamp(head, &pinned)? == stamp {
+            return Ok(Some(shape));
+        }
+    }
+    Ok(None)
+}
+
+fn verified_successor_request<'a>(
+    row: &'a V,
+    shape: &RequestShape,
+    destination: &str,
+    remote: &str,
+    target: &str,
+    gate: &str,
+    head_branch: &str,
+) -> Result<Option<&'a str>> {
+    let Some(successor) = successor_request(row) else {
+        return Ok(None);
+    };
+    let commit = string(row.get("superseding_update"), "commit");
+    let parts = shape.parts(destination, remote, target, gate, head_branch);
+    let expected = delivery::request_stamp(&commit, &parts)?;
+    Ok((successor == expected).then_some(successor))
+}
+
 const ALLOWED: [&str; 6] = [
     "repo",
     "remote",
@@ -270,37 +353,48 @@ fn observe(
         R,
         "receipt-head-branch-invalid"
     );
-    let parts = [
-        destination.trim(),
-        remote,
-        target,
-        gate,
-        "pr",
-        &head_branch,
-        "",
-    ];
-    let expected = tri!(
+    let shape = tri!(
         c,
-        delivery::request_stamp(head, &parts),
+        verified_request_shape(
+            &row,
+            head,
+            &stamp,
+            &destination,
+            remote,
+            target,
+            gate,
+            &head_branch,
+        ),
         R,
         "receipt-identity-mismatch"
     );
-    need!(expected == stamp, R, "request-identity-mismatch");
+    let Some(shape) = shape else {
+        return Ok(Err(Refusal {
+            verdict: R,
+            reason: "request-identity-mismatch",
+        }));
+    };
     if superseded {
         let successor = tri!(
             c,
-            successor_request(&row).ok_or(()),
+            verified_successor_request(
+                &row,
+                &shape,
+                &destination,
+                remote,
+                target,
+                gate,
+                &head_branch,
+            ),
             R,
             "receipt-successor-invalid"
         );
-        let commit = string(row.get("superseding_update"), "commit");
-        let expected = tri!(
-            c,
-            delivery::request_stamp(&commit, &parts),
-            R,
-            "receipt-successor-invalid"
-        );
-        need!(successor == expected, R, "receipt-successor-invalid");
+        let Some(successor) = successor else {
+            return Ok(Err(Refusal {
+                verdict: R,
+                reason: "receipt-successor-invalid",
+            }));
+        };
         return Ok(Ok(obj([
             ("verdict", "superseded".into()),
             ("reason", "target-updated".into()),
@@ -478,4 +572,352 @@ fn observe(
         ("local_gate_scope", row.get("gate").get("scope").clone()),
         ("ci", evidence),
     ])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEST: &str = "https://github.com/owner/repo.git";
+    const REMOTE: &str = "origin";
+    const TARGET: &str = "main";
+    const GATE: &str = "bash scripts/check.sh";
+    const BRANCH: &str = "oms/fix/pin";
+
+    fn sha(ch: &str) -> String {
+        ch.repeat(40)
+    }
+
+    #[test]
+    fn canonical_pr_number_accepts_only_positive_canonical_integers() {
+        assert_eq!(canonical_pr_number(&7usize.into()), Some("7".into()));
+        assert_eq!(canonical_pr_number(&849usize.into()), Some("849".into()));
+        assert_eq!(
+            canonical_pr_number(&V::Num(u64::MAX.to_string())),
+            Some(u64::MAX.to_string())
+        );
+        for bad in [
+            V::Null,
+            V::Bool(true),
+            V::from("7"),
+            V::Num("0".into()),
+            V::Num("07".into()),
+            V::Num("-7".into()),
+            V::Num("7.0".into()),
+            V::Num("18446744073709551616".into()),
+        ] {
+            assert_eq!(canonical_pr_number(&bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn verified_request_shape_distinguishes_unflagged_and_pinned_stamps() {
+        let head = sha("a");
+        let unflagged_parts = delivery::pr_request_parts(DEST, REMOTE, TARGET, GATE, BRANCH, None);
+        let unflagged_stamp = delivery::request_stamp(&head, &unflagged_parts).unwrap();
+        let pinned_parts =
+            delivery::pr_request_parts(DEST, REMOTE, TARGET, GATE, BRANCH, Some("849"));
+        let pinned_stamp = delivery::request_stamp(&head, &pinned_parts).unwrap();
+        assert_ne!(unflagged_stamp, pinned_stamp);
+
+        let no_pr = obj([]);
+        assert_eq!(
+            verified_request_shape(
+                &no_pr,
+                &head,
+                &unflagged_stamp,
+                DEST,
+                REMOTE,
+                TARGET,
+                GATE,
+                BRANCH
+            )
+            .unwrap(),
+            Some(RequestShape::Unflagged)
+        );
+        let with_pr = obj([("pr_number", 849usize.into())]);
+        assert_eq!(
+            verified_request_shape(
+                &with_pr,
+                &head,
+                &unflagged_stamp,
+                DEST,
+                REMOTE,
+                TARGET,
+                GATE,
+                BRANCH
+            )
+            .unwrap(),
+            Some(RequestShape::Unflagged)
+        );
+        assert_eq!(
+            verified_request_shape(
+                &with_pr,
+                &head,
+                &pinned_stamp,
+                DEST,
+                REMOTE,
+                TARGET,
+                GATE,
+                BRANCH
+            )
+            .unwrap(),
+            Some(RequestShape::Pinned("849".into()))
+        );
+
+        // Wrong, missing, or malformed pr_number must refuse pinned stamp.
+        for bad in [
+            obj([]),
+            obj([("pr_number", 850usize.into())]),
+            obj([("pr_number", "849".into())]),
+            obj([("pr_number", 0usize.into())]),
+            obj([("pr_number", V::Num("-849".into()))]),
+            obj([("pr_number", V::Num("849.0".into()))]),
+            obj([("pr_number", true.into())]),
+        ] {
+            assert_eq!(
+                verified_request_shape(
+                    &bad,
+                    &head,
+                    &pinned_stamp,
+                    DEST,
+                    REMOTE,
+                    TARGET,
+                    GATE,
+                    BRANCH
+                )
+                .unwrap(),
+                None,
+                "{bad:?}"
+            );
+        }
+
+        // Mismatched request parts must refuse.
+        assert_eq!(
+            verified_request_shape(
+                &with_pr,
+                &head,
+                &pinned_stamp,
+                "https://github.com/owner/other.git",
+                REMOTE,
+                TARGET,
+                GATE,
+                BRANCH,
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            verified_request_shape(
+                &with_pr,
+                &head,
+                &pinned_stamp,
+                DEST,
+                "upstream",
+                TARGET,
+                GATE,
+                BRANCH
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            verified_request_shape(
+                &with_pr,
+                &head,
+                &pinned_stamp,
+                DEST,
+                REMOTE,
+                "release",
+                GATE,
+                BRANCH
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            verified_request_shape(
+                &with_pr,
+                &head,
+                &pinned_stamp,
+                DEST,
+                REMOTE,
+                TARGET,
+                "true",
+                BRANCH
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            verified_request_shape(
+                &with_pr,
+                &head,
+                &pinned_stamp,
+                DEST,
+                REMOTE,
+                TARGET,
+                GATE,
+                "other-branch"
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn verified_successor_request_enforces_same_variant_and_pin() {
+        let head = sha("a");
+        let tip = sha("b");
+        let commit = sha("c");
+
+        let unflagged_parts = delivery::pr_request_parts(DEST, REMOTE, TARGET, GATE, BRANCH, None);
+        let unflagged_pred = delivery::request_stamp(&head, &unflagged_parts).unwrap();
+        let unflagged_succ = delivery::request_stamp(&commit, &unflagged_parts).unwrap();
+
+        let pinned_849 =
+            delivery::pr_request_parts(DEST, REMOTE, TARGET, GATE, BRANCH, Some("849"));
+        let pinned_pred = delivery::request_stamp(&head, &pinned_849).unwrap();
+        let pinned_succ = delivery::request_stamp(&commit, &pinned_849).unwrap();
+
+        let pinned_850 =
+            delivery::pr_request_parts(DEST, REMOTE, TARGET, GATE, BRANCH, Some("850"));
+        let other_pin_succ = delivery::request_stamp(&commit, &pinned_850).unwrap();
+
+        let make_row = |pred: &str, succ: &str, pr: Option<usize>| {
+            let mut row = obj([
+                ("state", "superseded".into()),
+                ("sha", head.clone().into()),
+                ("request", pred.into()),
+                ("successor_request", succ.into()),
+                (
+                    "superseding_update",
+                    obj([
+                        ("commit", commit.clone().into()),
+                        (
+                            "parents",
+                            V::Arr(vec![head.clone().into(), tip.clone().into()]),
+                        ),
+                        ("predecessor_request", pred.into()),
+                    ]),
+                ),
+            ]);
+            if let Some(n) = pr {
+                row.set("pr_number", n);
+            }
+            row
+        };
+
+        // Unflagged predecessor accepts only unflagged successor, even when pr_number is recorded.
+        let unflagged_ok = make_row(&unflagged_pred, &unflagged_succ, Some(849));
+        let shape = verified_request_shape(
+            &unflagged_ok,
+            &head,
+            &unflagged_pred,
+            DEST,
+            REMOTE,
+            TARGET,
+            GATE,
+            BRANCH,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(shape, RequestShape::Unflagged);
+        assert_eq!(
+            verified_successor_request(&unflagged_ok, &shape, DEST, REMOTE, TARGET, GATE, BRANCH)
+                .unwrap(),
+            Some(unflagged_succ.as_str())
+        );
+
+        let unflagged_to_pinned = make_row(&unflagged_pred, &pinned_succ, Some(849));
+        assert_eq!(
+            verified_successor_request(
+                &unflagged_to_pinned,
+                &shape,
+                DEST,
+                REMOTE,
+                TARGET,
+                GATE,
+                BRANCH
+            )
+            .unwrap(),
+            None
+        );
+
+        // Pinned predecessor accepts only same-pin successor.
+        let pinned_ok = make_row(&pinned_pred, &pinned_succ, Some(849));
+        let pinned_shape = verified_request_shape(
+            &pinned_ok,
+            &head,
+            &pinned_pred,
+            DEST,
+            REMOTE,
+            TARGET,
+            GATE,
+            BRANCH,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(pinned_shape, RequestShape::Pinned("849".into()));
+        assert_eq!(
+            verified_successor_request(
+                &pinned_ok,
+                &pinned_shape,
+                DEST,
+                REMOTE,
+                TARGET,
+                GATE,
+                BRANCH
+            )
+            .unwrap(),
+            Some(pinned_succ.as_str())
+        );
+
+        let pinned_to_unflagged = make_row(&pinned_pred, &unflagged_succ, Some(849));
+        assert_eq!(
+            verified_successor_request(
+                &pinned_to_unflagged,
+                &pinned_shape,
+                DEST,
+                REMOTE,
+                TARGET,
+                GATE,
+                BRANCH
+            )
+            .unwrap(),
+            None
+        );
+
+        let pinned_to_other_pin = make_row(&pinned_pred, &other_pin_succ, Some(849));
+        assert_eq!(
+            verified_successor_request(
+                &pinned_to_other_pin,
+                &pinned_shape,
+                DEST,
+                REMOTE,
+                TARGET,
+                GATE,
+                BRANCH
+            )
+            .unwrap(),
+            None
+        );
+
+        // Pre-open_pr superseded pinned receipt without pr_number fails request shape check.
+        let pinned_no_pr = make_row(&pinned_pred, &pinned_succ, None);
+        assert_eq!(
+            verified_request_shape(
+                &pinned_no_pr,
+                &head,
+                &pinned_pred,
+                DEST,
+                REMOTE,
+                TARGET,
+                GATE,
+                BRANCH
+            )
+            .unwrap(),
+            None
+        );
+    }
 }

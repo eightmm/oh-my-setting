@@ -78,6 +78,26 @@ fn parse_log(bytes: &[u8], ident: &str) -> Result<Vec<V>> {
     }
     Ok(rows)
 }
+/// Whether one log snapshot shows the native `new --live --topic Council`
+/// opening followed by exactly one terminal close. A closed marker alone, or a
+/// log that merely refuses `--require-open`, proves neither.
+fn closed_live(rows: &[V], ident: &str) -> bool {
+    let opening = |at: usize, role: &str, body: &str| {
+        rows.get(at).is_some_and(|row| {
+            text(row, "role") == role && text(row, "text") == body && !row.has("provider")
+        })
+    };
+    opening(0, "topic", "Council")
+        && opening(1, "note", "Live collaboration")
+        && matches!(rows[1].get("live"), V::Bool(true))
+        && rows.iter().enumerate().all(|(at, row)| {
+            // `V` equality equates booleans with numbers; match the exact kinds.
+            matches!(row.get("schema"), V::Num(n) if n == "1")
+                && text(row, "thread") == ident
+                && matches!(row.get("seq"), V::Num(n) if *n == (at + 1).to_string())
+                && (text(row, "role") == "closed") == (at + 1 == rows.len())
+        })
+}
 fn room_log(ident: &str, rows: &[V]) -> bool {
     cached_regex!(r"(?i)\Aroom-[0-9a-f]{12}\z").is_match(ident)
         || rows
@@ -432,6 +452,7 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
             "no-current",
             "notes-only",
             "require-open",
+            "closed-witness",
         ],
     )?;
     if args.has("help") {
@@ -440,6 +461,15 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
     args.exact_operands(1)?;
     if args.has("no-current") && !(args.action() == "new" && args.has("id") && args.has("live")) {
         return fail("--no-current requires thread new --live --id ID");
+    }
+    if args.has("closed-witness")
+        && !(args.action() == "context"
+            && args.has("id")
+            && !["require-open", "notes-only", "max-bytes", "turns"]
+                .iter()
+                .any(|key| args.has(key)))
+    {
+        return fail("--closed-witness requires only thread context --id ID");
     }
     if args.has("room-event") && args.action() != "append" {
         return fail("--room-event applies to append");
@@ -521,6 +551,17 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
     let ident =
         ident.ok_or_else(|| Error::new(2, "no current thread; create one with thread new"))?;
     match args.action() {
+        "context" if args.has("closed-witness") => {
+            if !closed_live(&load(&repo, &ident)?, &ident) {
+                return fail("thread has no closed live witness");
+            }
+            Ok(out(json(&obj([
+                ("schema", 1usize.into()),
+                ("kind", "closed-live-thread".into()),
+                ("thread", ident.into()),
+                ("state", "closed".into()),
+            ]))?))
+        }
         "context" => Ok(out(self::context(
             &repo,
             &ident,
@@ -1053,4 +1094,117 @@ fn stale_line(row: &V) -> String {
             format!("  {}", text(row, "topic"))
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(seq: usize, role: &str, body: &str) -> V {
+        obj([
+            ("schema", 1usize.into()),
+            ("thread", "op".into()),
+            ("seq", V::Num(seq.to_string())),
+            ("role", role.into()),
+            ("text", body.into()),
+        ])
+    }
+
+    #[test]
+    fn closed_witness_requires_the_native_live_opening_and_one_terminal_close() {
+        let mut note = row(2, "note", "Live collaboration");
+        note.set("live", true);
+        let valid = vec![
+            row(1, "topic", "Council"),
+            note,
+            row(3, "answer", "kept private"),
+            row(4, "closed", "cause"),
+        ];
+        assert!(closed_live(&valid, "op"));
+        assert!(!closed_live(&valid, "other"));
+        assert!(!closed_live(&[], "op"));
+        assert!(!closed_live(&[row(1, "closed", "")], "op"));
+        assert!(!closed_live(&valid[..3], "op"), "still open");
+        for (at, key, value) in [
+            (0, "text", "Other".into()),
+            (0, "role", "note".into()),
+            (0, "provider", "codex".into()),
+            (1, "live", V::Bool(false)),
+            (1, "live", "true".into()),
+            (1, "live", V::Num("1".into())),
+            (0, "schema", V::Bool(true)),
+            (0, "seq", V::Bool(true)),
+            (1, "live", V::Null),
+            (1, "text", "Other".into()),
+            (2, "schema", V::Num("2".into())),
+            (2, "thread", "other".into()),
+            (2, "seq", V::Num("9".into())),
+            (2, "role", "closed".into()),
+            (3, "role", "note".into()),
+        ] {
+            let mut rows = valid.clone();
+            rows[at].set(key, value);
+            assert!(!closed_live(&rows, "op"), "row {at} {key}");
+        }
+        let mut trailing = valid.clone();
+        trailing.push(row(5, "note", "late"));
+        assert!(!closed_live(&trailing, "op"));
+    }
+
+    #[test]
+    fn closed_witness_reads_the_log_the_native_commands_wrote() {
+        let repo = std::env::temp_dir().join(crate::id("oms-closed-witness-").unwrap());
+        std::fs::create_dir(&repo).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let interrupted = std::sync::atomic::AtomicBool::new(false);
+        let context = Context {
+            cwd: &repo,
+            source: &repo,
+            interrupted: &interrupted,
+            executor: &crate::process::Native,
+            heartbeat: None,
+        };
+        let thread = |args: &[&str]| {
+            let argv: Vec<OsString> = args
+                .iter()
+                .chain(&["--id", "op-witness"])
+                .map(OsString::from)
+                .collect();
+            run(&argv, &context)
+        };
+        thread(&["new", "--live", "--topic", "Council", "--no-current"]).unwrap();
+        assert!(thread(&["context", "--closed-witness"]).is_err());
+        thread(&["close", "--summary", "private cause"]).unwrap();
+        let log = repo.join(".oms/threads/op-witness.jsonl");
+        let before = std::fs::read(&log).unwrap();
+        // The panel prefilters on exactly this refusal.
+        let refused = thread(&["context", "--require-open"]).err().unwrap();
+        assert_eq!((refused.code, &*refused.message), (2, "thread is closed"));
+        let (code, stdout, _) = thread(&["context", "--closed-witness"]).unwrap();
+        let proof: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            proof,
+            serde_json::json!({"schema":1,"kind":"closed-live-thread","thread":"op-witness","state":"closed"})
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), before);
+        assert!(thread(&["context", "--closed-witness", "--require-open"]).is_err());
+        assert!(thread(&["show", "--closed-witness"]).is_err());
+        assert!(
+            run(
+                &["context", "--closed-witness"].map(OsString::from),
+                &context
+            )
+            .is_err(),
+            "the witness never selects the current thread"
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
 }

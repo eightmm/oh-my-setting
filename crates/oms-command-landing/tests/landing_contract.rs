@@ -1443,6 +1443,104 @@ fn ci_status_fails_closed_without_gh() {
         assert!(out.is_empty());
         assert!(err.contains("launch failed"), "{err}");
     }
+    fs::create_dir(repo.join(".oms")).unwrap();
+    let gh = iso.bin.join("gh");
+    fs::write(
+        &gh,
+        format!(
+            "#!{}\n{}",
+            which("bash").display(),
+            r#"if [[ -n "$OMS_CT_INTERRUPT_AT" ]]; then
+    printf x > "$OMS_CT_INTERRUPT_AT"
+    while :; do :; done
+fi
+[[ "$OMS_CT_PROBE_CODE" != 0 ]] || echo '[]'
+exit "$OMS_CT_PROBE_CODE"
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+    for action in ["status", "record", "tick"] {
+        for code in ["2", "130"] {
+            let result = iso.run_env(
+                "ci-status",
+                &repo,
+                &[action],
+                &[("OMS_CT_PROBE_CODE", code), ("OMS_CI_TICK_INTERVAL", "0")],
+            );
+            let expected = if code == "130" {
+                130
+            } else if action == "tick" {
+                0
+            } else {
+                2
+            };
+            assert_eq!(result.0, expected, "{action}/{code}: {result:?}");
+            assert!(result.1.is_empty(), "{result:?}");
+            assert!(!repo.join(".oms/ci.jsonl").exists());
+        }
+    }
+    let marker = iso.home.path().join("interrupt-ci-tick");
+    let result = iso.run_env(
+        "ci-status",
+        &repo,
+        &["tick"],
+        &[
+            ("OMS_CT_PROBE_CODE", "0"),
+            ("OMS_CT_INTERRUPT_AT", marker.to_str().unwrap()),
+            ("OMS_CI_TICK_INTERVAL", "0"),
+        ],
+    );
+    assert_eq!(result.0, 130, "{result:?}");
+    assert!(!repo.join(".oms/ci.jsonl").exists());
+    // Optional branch, head and upstream facts fall back on ordinary Git
+    // failure, but a Git exit 130 stops tick even when CI lists no runs. Only
+    // the first matching call fails, so each lookup site is isolated.
+    let git = iso.bin.join("git");
+    fs::remove_file(&git).unwrap();
+    fs::write(
+        &git,
+        format!(
+            "#!{}\n{}\nexec '{}' \"$@\"\n",
+            which("bash").display(),
+            r#"if [[ " $* " == *" $OMS_CT_GIT_FAIL "* && ! -e "$OMS_CT_GIT_ONCE" ]]; then
+    : > "$OMS_CT_GIT_ONCE"
+    exit "$OMS_CT_GIT_CODE"
+fi"#,
+            which("git").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let once = iso.home.path().join("git-failed-once");
+    for (lookup, branch) in [
+        ("rev-parse --abbrev-ref HEAD", None),
+        ("rev-parse --verify --quiet", None),
+        ("rev-list --count @{upstream}..HEAD", None),
+        ("rev-parse --abbrev-ref HEAD", Some("main")),
+    ] {
+        for code in ["1", "130"] {
+            let args: Vec<&str> = ["tick"].into_iter().chain(branch).collect();
+            let result = iso.run_env(
+                "ci-status",
+                &repo,
+                &args,
+                &[
+                    ("OMS_CT_PROBE_CODE", "0"),
+                    ("OMS_CT_GIT_FAIL", lookup),
+                    ("OMS_CT_GIT_CODE", code),
+                    ("OMS_CT_GIT_ONCE", once.to_str().unwrap()),
+                    ("OMS_CI_TICK_INTERVAL", "0"),
+                ],
+            );
+            fs::remove_file(&once).expect("the selected Git lookup ran");
+            let expected = if code == "130" { 130 } else { 0 };
+            assert_eq!(result.0, expected, "{lookup}/{branch:?}/{code}: {result:?}");
+            assert!(result.1.is_empty(), "{result:?}");
+            assert!(!repo.join(".oms/ci.jsonl").exists());
+        }
+    }
 }
 
 #[test]
@@ -2769,6 +2867,7 @@ case "$1 $2" in
     else exit 1; fi ;;
   "api --method")
     [ -f '{state}.empty-filter' ] || exit 1
+    [ ! -f '{state}.cancel-recovery' ] || exit 130
     ep=${{args[${{#args[@]}}-1]}}
     IFS= read -r sha < '{state}.ci-head' || exit 1
     br=oms/feat/add-feature-x-now
@@ -4087,6 +4186,19 @@ fn check_publish_then_merge(flock: bool, recover_ci: bool) {
             );
             fs::remove_file(marker).unwrap();
         }
+        // Cancellation during exact-PR recovery is not an unknown CI result.
+        let cancel = iso.home.path().join("gh.pr.cancel-recovery");
+        fs::write(&cancel, "").unwrap();
+        let r = iso.run_with_services("land", &repo, &args, &env);
+        assert_eq!(r.0, 130, "{r:?}");
+        assert!(!format!("{}{}", r.1, r.2).contains("CI unknown"), "{r:?}");
+        let calls = fs::read_to_string(&log).expect("gh log for cancelled recovery");
+        assert!(!calls.contains("pr merge"), "{calls}");
+        assert_eq!(
+            iso.git_out(&bare, &["rev-parse", "refs/heads/main"]),
+            main_before
+        );
+        fs::remove_file(cancel).unwrap();
     }
     // the default on a GitHub destination opens a PR and never merges
     let r = iso.run_with_services("land", &repo, &args, &env);
@@ -5343,6 +5455,337 @@ fn check_read_only_reconciliation(squash_during_ci: bool) {
 }
 
 #[test]
+fn land_reconcile_verifies_existing_pr_receipt_and_refuses_wrong_or_malformed_pin() {
+    let iso = Isolated::new();
+    let (repo, bare) = iso.with_github_remote("recon");
+    let main_before = iso.git_out(&bare, &["rev-parse", "refs/heads/main"]);
+    iso.git(&repo, &["checkout", "-qb", "feature"]);
+    iso.git(&repo, &["push", "-q", "origin", "HEAD:refs/heads/feature"]);
+    let head = iso.commit_as(&repo, "feat.txt", "feat\n", &["feat: recover", "Reason."]);
+    let (gh, log) = iso.fake_gh(&bare, "success");
+    let public = "https://github.com/owner/recon.git";
+    iso.use_canonical_github_transport(&repo, &bare, public);
+    std::os::unix::fs::symlink(which("cat"), iso.bin.join("cat")).unwrap();
+    let fake = fs::read_to_string(&gh)
+        .unwrap()
+        .replace(
+            "https://example.invalid/pull/7",
+            "https://github.com/owner/recon/pull/7",
+        )
+        .replace(
+            "case \"$1 $2\" in",
+            r#"case "$1 $2" in
+  "api --method")
+     case "${!#}" in
+       repos/owner/recon/actions/workflows/test.yml/runs*event=pull_request*) cat "$HOME/gh.run";;
+       repos/owner/recon/actions/runs/99/attempts/1/jobs*) cat "$HOME/gh.jobs";;
+       repos/owner/recon/pulls*) cat "$HOME/gh.pulls";;
+       *) exit 1;;
+     esac ;;"#,
+        );
+    fs::write(&gh, fake).unwrap();
+    let home = iso.home.path();
+    fs::write(home.join("gh.pr"), "").unwrap();
+    fs::write(home.join("gh.pr.squash"), "").unwrap();
+    let env = [("OMS_GH_BIN", gh.to_str().unwrap())];
+    let land = iso.run_with_services(
+        "land",
+        &repo,
+        &[
+            "--pr",
+            "--head-branch",
+            "feature",
+            "--existing-pr",
+            "7",
+            "--merge",
+            "--gate",
+            "true",
+            "--ignore-siblings",
+            "--no-update",
+        ],
+        &env,
+    );
+    assert_eq!(land.0, 0, "{land:?}");
+
+    let (_, status, _) = iso.run("land", &repo, &["status", "--json"]);
+    let receipt = V::parse(status.as_bytes()).expect("status json");
+    assert_eq!(receipt.get("state").text(), Some("passed"));
+    assert_eq!(receipt.get("pr_number"), &7usize.into());
+    assert!(!receipt.has("existing_pr"));
+    let stamp = receipt.get("request").text().unwrap();
+
+    let merge = iso.git_out(&bare, &["rev-parse", "refs/heads/main"]);
+    iso.git(&repo, &["fetch", "-q", "origin", "main"]);
+    strip_group_world_write(&repo);
+
+    let view = |state: &str, view_head: &str, cross: bool, view_merge: &str| {
+        fs::write(
+            home.join("gh.pr.view"),
+            format!(
+                r#"{{"number":7,"state":"{state}","url":"https://github.com/owner/recon/pull/7","statusCheckRollup":[{{"__typename":"CheckRun","name":"gate","conclusion":"SUCCESS","detailsUrl":"https://github.com/owner/recon/actions/runs/99/job/101"}}],"headRefOid":"{view_head}","headRefName":"feature","baseRefName":"main","isCrossRepository":{cross},"mergeCommit":{{"oid":"{view_merge}"}}}}"#
+            ),
+        )
+        .expect("view");
+    };
+    let prefix = "https://github.com/owner/recon/actions/runs/99/job";
+    let run = format!(
+        r#"{{"workflow_runs":[{{"id":99,"run_attempt":1,"head_sha":"{head}","head_branch":"feature","status":"completed","conclusion":"success","event":"pull_request","path":".github/workflows/test.yml","repository":{{"full_name":"owner/recon","id":11}},"head_repository":{{"full_name":"owner/recon","id":11}},"pull_requests":[]}}]}}"#
+    );
+    let pulls = format!(
+        r#"[{{"number":7,"head":{{"sha":"{head}","ref":"feature","repo":{{"full_name":"owner/recon"}}}},"base":{{"ref":"main","repo":{{"full_name":"owner/recon"}}}}}}]"#
+    );
+    let jobs = ["gate", "lint", "focused", "native (ubuntu-latest, copy)"]
+        .iter()
+        .enumerate()
+        .map(|(n, name)| {
+            let id = 101 + n;
+            format!(
+                r#"{{"id":{id},"run_id":99,"run_attempt":1,"head_sha":"{head}","status":"completed","name":"{name}","conclusion":"success","html_url":"{prefix}/{id}"}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let jobs = format!(r#"{{"total_count":4,"jobs":[{jobs}]}}"#);
+    fs::write(home.join("gh.run"), &run).unwrap();
+    fs::write(home.join("gh.jobs"), &jobs).unwrap();
+    fs::write(home.join("gh.pulls"), &pulls).unwrap();
+    view("MERGED", &head, false, &merge);
+
+    let reconcile = |extra: &[&str]| {
+        let mut a = vec!["reconcile", "--reviewed-head", head.as_str(), "--json"];
+        a.extend(extra);
+        let r = iso.run_with_services("land", &repo, &a, &env);
+        (r.0, V::parse(r.1.as_bytes()).unwrap_or(V::Null), r)
+    };
+    let observed = || {
+        (
+            iso.run("land", &repo, &["status", "--json"]).1,
+            iso.git_out(&repo, &["for-each-ref"]),
+            iso.git_out(&bare, &["for-each-ref"]),
+            iso.git_out(&repo, &["status", "--porcelain"]),
+        )
+    };
+    let before = observed();
+    let directory = fs::read_dir(home.join(".local/state/oh-my-setting/land"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = directory.join(format!("{stamp}.json"));
+    let saved = fs::read(&path).unwrap();
+
+    for extra in [&[][..], &["--request", stamp][..]] {
+        let (code, row, r) = reconcile(extra);
+        assert_eq!(code, 0, "{r:?}");
+        assert_eq!(row.get("verdict").text(), Some("verified"), "{r:?}");
+        assert_eq!(row.get("reason").text(), Some("same-tree"), "{r:?}");
+        assert_eq!(row.get("writes").text(), Some("none"), "{r:?}");
+        assert_eq!(
+            row.get("merge_commit").text(),
+            Some(merge.as_str()),
+            "{r:?}"
+        );
+        assert_eq!(row.get("pr").get("number"), &7usize.into(), "{r:?}");
+        assert_eq!(observed(), before);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+    }
+
+    // Closed and CI-unverified behavior remain preserved on pinned receipts.
+    view("CLOSED", &head, false, &merge);
+    let (code, row, r) = reconcile(&[]);
+    assert_eq!(
+        (code, row.get("verdict").text(), row.get("reason").text()),
+        (1, Some("refused"), Some("pr-not-merged")),
+        "{r:?}"
+    );
+    view("MERGED", &head, false, &merge);
+    fs::write(home.join("gh.run"), run.replace("pull_request\"", "push\"")).unwrap();
+    let (code, row, r) = reconcile(&[]);
+    assert_eq!(
+        (code, row.get("verdict").text(), row.get("reason").text()),
+        (1, Some("unverified"), Some("pr-ci-unverified")),
+        "{r:?}"
+    );
+    fs::write(home.join("gh.run"), &run).unwrap();
+    assert_eq!(reconcile(&[]).1.get("verdict").text(), Some("verified"));
+
+    // Wrong, missing, or malformed pr_number must refuse before forge proof.
+    let log_before = fs::read_to_string(&log).unwrap();
+    let mut wrong_pin = V::parse(&saved).unwrap();
+    wrong_pin.set("pr_number", 8usize);
+    wrong_pin.set("pr_url", "https://github.com/owner/recon/pull/8");
+    fs::write(&path, wrong_pin.json(false).unwrap()).unwrap();
+    let (code, row, r) = reconcile(&["--request", stamp]);
+    assert_eq!(
+        (code, row.get("verdict").text(), row.get("reason").text()),
+        (1, Some("refused"), Some("request-identity-mismatch")),
+        "{r:?}"
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), log_before);
+
+    let mut missing_pin = V::parse(&saved).unwrap();
+    if let V::Obj(fields) = &mut missing_pin {
+        fields.remove(b"pr_number".as_slice());
+    }
+    fs::write(&path, missing_pin.json(false).unwrap()).unwrap();
+    let (code, row, r) = reconcile(&["--request", stamp]);
+    assert_eq!(
+        (code, row.get("verdict").text(), row.get("reason").text()),
+        (1, Some("refused"), Some("request-identity-mismatch")),
+        "{r:?}"
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), log_before);
+
+    for bad_pin in [
+        V::from("7"),
+        0usize.into(),
+        V::Num("-7".into()),
+        V::Num("7.0".into()),
+        V::Bool(true),
+    ] {
+        let mut malformed = V::parse(&saved).unwrap();
+        malformed.set("pr_number", bad_pin.clone());
+        fs::write(&path, malformed.json(false).unwrap()).unwrap();
+        let (code, row, r) = reconcile(&["--request", stamp]);
+        assert_eq!(
+            (code, row.get("verdict").text(), row.get("reason").text()),
+            (1, Some("refused"), Some("request-identity-mismatch")),
+            "{bad_pin:?}: {r:?}"
+        );
+        assert_eq!(fs::read_to_string(&log).unwrap(), log_before);
+    }
+
+    fs::write(&path, &saved).unwrap();
+    assert_eq!(
+        reconcile(&["--request", stamp]).1.get("reason").text(),
+        Some("same-tree")
+    );
+    assert_eq!(main_before.len(), head.len());
+}
+
+#[test]
+fn land_reconcile_superseded_existing_pr_preserves_variant_rules() {
+    // Part A: post-open_pr superseded pinned receipt records pr_number and reconciles via same pin.
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{}:refs/heads/feature", f.base),
+        ],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    f.advance_during_ci(2);
+    let landed = f.land(&[
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--existing-pr",
+        "7",
+        "--merge",
+    ]);
+    assert_eq!(landed.0, 0, "{landed:?}");
+    let successor_head = f.checkout_head();
+    let old = f.receipt(&f.head);
+    let new = f.receipt(&successor_head);
+    assert_eq!(old.get("state").text(), Some("superseded"));
+    assert_eq!(old.get("pr_number"), &7usize.into());
+    assert_eq!(old.get("successor_request"), new.get("request"));
+
+    let stamp = old.get("request").text().unwrap();
+    let reconcile_req = [
+        "reconcile",
+        "--reviewed-head",
+        &f.head,
+        "--request",
+        stamp,
+        "--json",
+    ];
+    let reconciled = f.iso.run("land", &f.repo, &reconcile_req);
+    assert_eq!(reconciled.0, 1, "{reconciled:?}");
+    let observed = V::parse(reconciled.1.as_bytes()).unwrap();
+    assert_eq!(observed.get("verdict").text(), Some("superseded"));
+    assert_eq!(observed.get("reason").text(), Some("target-updated"));
+    assert_eq!(observed.get("successor_request"), new.get("request"));
+
+    let directory = fs::read_dir(f.iso.home.path().join(".local/state/oh-my-setting/land"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = directory.join(format!("{stamp}.json"));
+    let saved = fs::read(&path).unwrap();
+
+    let mut wrong_successor = V::parse(&saved).unwrap();
+    wrong_successor.set(
+        "successor_request",
+        format!("{successor_head}-{}", "0".repeat(24)),
+    );
+    fs::write(&path, wrong_successor.json(false).unwrap()).unwrap();
+    let bad_succ = f.iso.run("land", &f.repo, &reconcile_req);
+    assert_eq!(bad_succ.0, 1, "{bad_succ:?}");
+    assert_eq!(
+        V::parse(bad_succ.1.as_bytes())
+            .unwrap()
+            .get("reason")
+            .text(),
+        Some("receipt-successor-invalid")
+    );
+
+    let mut wrong_pin = V::parse(&saved).unwrap();
+    wrong_pin.set("pr_number", 8usize);
+    fs::write(&path, wrong_pin.json(false).unwrap()).unwrap();
+    let bad_pin = f.iso.run("land", &f.repo, &reconcile_req);
+    assert_eq!(bad_pin.0, 1, "{bad_pin:?}");
+    assert_eq!(
+        V::parse(bad_pin.1.as_bytes()).unwrap().get("reason").text(),
+        Some("request-identity-mismatch")
+    );
+
+    // Part B: pre-open_pr superseded pinned receipt has no recorded pr_number and refuses fail-closed.
+    let f = TargetMoveFixture::new(1, false);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    fs::write(f.iso.home.path().join("gh.pr"), "").unwrap();
+    f.advance_target();
+    let landed = f.land(&[
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--existing-pr",
+        "7",
+        "--merge",
+    ]);
+    assert_eq!(landed.0, 0, "{landed:?}");
+    let old = f.receipt(&f.head);
+    assert_eq!(old.get("state").text(), Some("superseded"));
+    assert!(!old.has("pr_number"));
+    let stamp = old.get("request").text().unwrap();
+    let refused = f.iso.run(
+        "land",
+        &f.repo,
+        &[
+            "reconcile",
+            "--reviewed-head",
+            &f.head,
+            "--request",
+            stamp,
+            "--json",
+        ],
+    );
+    assert_eq!(refused.0, 1, "{refused:?}");
+    let row = V::parse(refused.1.as_bytes()).unwrap();
+    assert_eq!(row.get("verdict").text(), Some("refused"));
+    assert_eq!(row.get("reason").text(), Some("request-identity-mismatch"));
+}
+
+#[test]
 fn land_wait_follows_only_the_exact_private_receipt_and_holder() {
     let iso = Isolated::new();
     let (repo, _) = iso.with_remote("observe");
@@ -5984,6 +6427,147 @@ fn land_direct_still_gates_then_pushes_the_target() {
     let r = iso.run_with_services("land", &repo, &[&args[..], &["--direct"]].concat(), &[]);
     assert_eq!(r.0, 0, "{r:?}");
     assert_eq!(iso.git_out(&bare, &["rev-parse", "refs/heads/main"]), head);
+}
+
+#[test]
+fn land_transport_inspection_preserves_cancellation() {
+    for (kind, code, signal, expected) in [
+        ("--local", "130", false, 130),
+        ("--worktree", "130", false, 130),
+        ("--local", "2", false, 2),
+        ("--worktree", "2", false, 1),
+        ("--worktree", "0", true, 130),
+    ] {
+        let iso = Isolated::new();
+        let (repo, bare) = iso.with_remote("cancel-transport");
+        let base = iso.git_out(&bare, &["rev-parse", "main"]);
+        iso.commit_file(&repo, "next.txt");
+        let git = iso.bin.join("git");
+        fs::remove_file(&git).unwrap();
+        fs::write(
+            &git,
+            format!(
+                "#!{}\n{}\nexec '{}' \"$@\"\n",
+                which("bash").display(),
+                r#"if [[ " $*" == *" config $OMS_CT_CONFIG_KIND --no-includes --null --name-only --list" ]]; then
+    if [[ -n "$OMS_CT_INTERRUPT_AT" ]]; then
+        printf x > "$OMS_CT_INTERRUPT_AT"
+        while :; do :; done
+    fi
+    exit "$OMS_CT_PROBE_CODE"
+fi"#,
+                which("git").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = iso.home.path().join("interrupt-transport");
+        let mut env = vec![("OMS_CT_CONFIG_KIND", kind), ("OMS_CT_PROBE_CODE", code)];
+        if signal {
+            env.push(("OMS_CT_INTERRUPT_AT", marker.to_str().unwrap()));
+        }
+        let result = iso.run_with_services(
+            "land",
+            &repo,
+            &[
+                "--gate",
+                "printf x > \"$HOME/probe-gate\"; exit 1",
+                "--ignore-siblings",
+                "--ci-wait",
+                "0",
+            ],
+            &env,
+        );
+        assert_eq!(result.0, expected, "{kind}/{code}/{signal}: {result:?}");
+        assert_eq!(
+            iso.home.path().join("probe-gate").exists(),
+            kind == "--worktree" && code == "2",
+            "only the ordinary optional-config failure reaches the gate"
+        );
+        assert_eq!(iso.git_out(&bare, &["rev-parse", "main"]), base);
+    }
+}
+
+#[test]
+fn land_ci_lookup_cancellation_never_falls_back_or_becomes_failure() {
+    for phase in [
+        "gh-list",
+        "gh-detail",
+        "curl-list",
+        "curl-detail",
+        "fallback",
+    ] {
+        let iso = Isolated::new();
+        let (repo, bare) = iso.with_remote("cancel-ci");
+        let head = iso.commit_as(&repo, "README.md", "note\n", &["docs: note"]);
+        iso.use_canonical_github_transport(
+            &repo,
+            &bare,
+            "https://github.com/eightmm/oh-my-setting.git",
+        );
+        let gh = iso.bin.join("gh");
+        fs::write(
+            &gh,
+            format!(
+                "#!{}\n{}",
+                which("bash").display(),
+                r#"case "$1 $2" in
+"run list")
+    [[ "$OMS_CT_PHASE" != gh-list ]] || exit 130
+    [[ "$OMS_CT_PHASE" != curl-list && "$OMS_CT_PHASE" != fallback ]] || exit 2
+    printf '[{"databaseId":7,"headSha":"%s","status":"completed","conclusion":"success"}]\n' "$OMS_CT_HEAD";;
+"run view")
+    [[ "$OMS_CT_PHASE" != gh-detail ]] || exit 130
+    [[ "$OMS_CT_PHASE" != curl-detail ]] || exit 2
+    exit 94;;
+*) exit 95;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        let curl = iso.bin.join("curl");
+        fs::write(
+            &curl,
+            format!(
+                "#!{}\n{}",
+                which("bash").display(),
+                r#"printf '%s\n' "$*" >> "$HOME/curl.calls"
+[[ "$OMS_CT_PHASE" == fallback ]] || exit 130
+printf '{"workflow_runs":[]}\n'
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = iso.run_with_services(
+            "land",
+            &repo,
+            &[
+                "--direct",
+                "--gate",
+                "true",
+                "--ignore-siblings",
+                "--no-update",
+                "--ci-wait",
+                "1",
+            ],
+            &[("OMS_CT_PHASE", phase), ("OMS_CT_HEAD", &head)],
+        );
+        assert_eq!(
+            result.0,
+            if phase == "fallback" { 1 } else { 130 },
+            "{phase}: {result:?}"
+        );
+        let calls = iso.home.path().join("curl.calls");
+        if phase.starts_with("gh-") {
+            assert!(!calls.exists(), "cancelled gh must not start public lookup");
+        } else {
+            assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 1);
+        }
+        assert_eq!(iso.git_out(&bare, &["rev-parse", "main"]), head);
+    }
 }
 
 /// Multi-repo manifest fixture: repo-app depends on repo-core, repo-docs is

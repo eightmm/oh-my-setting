@@ -24,6 +24,7 @@ pub(crate) fn gh(c: &Context<'_>, args: &[&str], timeout: Duration) -> Result<V>
         c.interrupted,
         &[("GH_HOST".into(), "github.com".into())],
     )?;
+    crate::check(c.interrupted)?;
     if out.code == 130 {
         return Err(Error::new(130, "CI lookup interrupted"));
     }
@@ -415,6 +416,10 @@ fn public_json(c: &Context<'_>, endpoint: &str) -> Result<V> {
         c.interrupted,
         &[],
     )?;
+    crate::check(c.interrupted)?;
+    if result.code == 130 {
+        return Err(Error::new(130, "CI lookup interrupted"));
+    }
     require(
         result.code == 0 && result.stdout.len() <= 1024 * 1024,
         "public CI API unavailable or exceeds bound",
@@ -440,7 +445,7 @@ pub(crate) fn run_details(c: &Context<'_>, destination: &str, id: &V, sha: &str)
             conclusion(&row, sha)?;
             Ok(row)
         }
-        Err(e) if !public_destination(destination) => Err(e),
+        Err(e) if e.code == 130 || !public_destination(destination) => Err(e),
         Err(_) => {
             require(id.integer(true), "invalid CI run id")?;
             let run = public_json(c, &format!("actions/runs/{}", id.py()))?;
@@ -710,7 +715,7 @@ pub(crate) fn latest(
     );
     let rows = match queried {
         Ok(rows) => rows,
-        Err(e) if !public_destination(destination) => return Err(e),
+        Err(e) if e.code == 130 || !public_destination(destination) => return Err(e),
         Err(_) => {
             let payload = public_json(
                 c,
@@ -1134,6 +1139,15 @@ pub fn full_scope(run: &V, sha: &str) -> Result<&'static str> {
     )?;
     Ok("affected")
 }
+/// Optional Git facts fall back on ordinary failure, but cancellation stops.
+fn unless_cancelled<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.code == 130 => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     let known = [
         "status",
@@ -1190,10 +1204,11 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             o.has("json"),
         );
     }
-    let branch = words.first().cloned().unwrap_or_else(|| {
-        git.text(&["rev-parse", "--abbrev-ref", "HEAD"])
-            .unwrap_or_else(|_| "main".into())
-    });
+    let branch = match words.first() {
+        Some(branch) => branch.clone(),
+        None => unless_cancelled(git.text(&["rev-parse", "--abbrev-ref", "HEAD"]))?
+            .unwrap_or_else(|| "main".into()),
+    };
     if action == "record" {
         storage::ensure_ignore(&state, c.interrupted)?;
     }
@@ -1289,7 +1304,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     if action == "triage" {
         return triage(c, &git, &branch, o.get("sha"));
     }
-    let head = git.commit(&branch).unwrap_or_default();
+    let head = unless_cancelled(git.commit(&branch))?.unwrap_or_default();
     let ledger = std::env::var_os("OMS_CI_LEDGER")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| state.join(".oms/ci.jsonl"));
@@ -1350,6 +1365,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     );
     let rows = match query {
         Ok(rows) => rows,
+        Err(e) if e.code == 130 => return Err(e),
         Err(_) if action == "tick" => return Ok(Output::default()),
         Err(e) => return Err(e),
     };
@@ -1357,14 +1373,10 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         matches!(rows, V::Arr(_)),
         "gh returned an unreadable run list (lookup failed)",
     )?;
-    let ahead = if git
-        .text(&["rev-parse", "--abbrev-ref", "HEAD"])
-        .ok()
-        .as_deref()
+    let ahead = if unless_cancelled(git.text(&["rev-parse", "--abbrev-ref", "HEAD"]))?.as_deref()
         == Some(&branch)
     {
-        git.text(&["rev-list", "--count", "@{upstream}..HEAD"])
-            .ok()
+        unless_cancelled(git.text(&["rev-list", "--count", "@{upstream}..HEAD"]))?
             .and_then(|s| s.parse::<usize>().ok())
     } else {
         None

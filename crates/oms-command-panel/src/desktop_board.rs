@@ -610,10 +610,19 @@ fn read_snapshot(
     services: &dyn Services,
     stop: &AtomicBool,
 ) -> Result<Option<state::Snapshot>> {
+    Ok(read_snapshot_projection(repo, room_id, services, stop)?.map(|(snapshot, _)| snapshot))
+}
+
+/// The snapshot plus the full lifecycle projection it was built from.
+fn read_snapshot_projection(
+    repo: &Path,
+    room_id: Option<(&str, &str)>,
+    services: &dyn Services,
+    stop: &AtomicBool,
+) -> Result<Option<(state::Snapshot, Value)>> {
     checkpoint(stop)?;
-    let session = Session::new();
-    match commands::snapshot_for(
-        &session,
+    match commands::snapshot_for_projection(
+        &Session::new(),
         repo,
         room_id.map(|(id, _)| id),
         None,
@@ -621,7 +630,7 @@ fn read_snapshot(
         stop,
         false,
     ) {
-        Ok((mut snap, _, _)) => {
+        Ok((mut snap, _, _, attempts)) => {
             if let Some((id, digest)) = room_id {
                 if !crate::desktop_history::confirms_room(&snap.report, id, digest) {
                     return Ok(None);
@@ -637,7 +646,7 @@ fn read_snapshot(
                     }
                 }
             }
-            Ok(Some(snap))
+            Ok(Some((snap, attempts)))
         }
         Err(err) if err.code == 130 => Err(err),
         Err(_) => Ok(None),
@@ -1476,7 +1485,7 @@ fn project_metrics(
     services: &dyn Services,
     stop: &AtomicBool,
 ) -> Result<BoardResponse> {
-    let Some(snap) = read_snapshot(repo, room_id, services, stop)? else {
+    let Some((snap, attempts)) = read_snapshot_projection(repo, room_id, services, stop)? else {
         return Ok(unavailable(DesktopView::Metrics, page));
     };
     checkpoint(stop)?;
@@ -1492,7 +1501,12 @@ fn project_metrics(
         _ => return Ok(unavailable(DesktopView::Metrics, page)),
     };
     let report = &snap.report;
-    let attempts = rows(&report["attempts"]["recent"]).to_vec();
+    // The display's recent window is not the lifecycle acquisition boundary.
+    let attempts: Vec<_> = rows(&attempts)
+        .iter()
+        .filter(|a| room_id.is_none_or(|(id, _)| crate::desktop_history::in_room(a, id)))
+        .cloned()
+        .collect();
     let tasks: Vec<Value> = report["plan"]["tasks"]
         .as_object()
         .map(|v| v.values().cloned().collect())

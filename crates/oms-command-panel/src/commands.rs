@@ -504,24 +504,6 @@ fn codex_registry_stamp() -> String {
         )
 }
 
-pub(crate) fn snapshot(
-    repo: &Path,
-    options: &Options,
-    services: &dyn Services,
-    stop: &AtomicBool,
-) -> Result<state::Snapshot> {
-    clear_codex_quota_receipt();
-    snapshot_for(
-        &Session::new(),
-        repo,
-        room(options).as_deref(),
-        options.get("owner-attempt"),
-        services,
-        stop,
-        false,
-    )
-    .map(|(snapshot, _, _)| snapshot)
-}
 pub(crate) fn snapshot_with(
     session: &Session,
     repo: &Path,
@@ -529,9 +511,20 @@ pub(crate) fn snapshot_with(
     services: &dyn Services,
     stop: &AtomicBool,
 ) -> Result<state::Snapshot> {
+    snapshot_with_projection(session, repo, options, services, stop).map(|(snapshot, _)| snapshot)
+}
+
+/// `snapshot_with` plus the full lifecycle projection the snapshot used.
+fn snapshot_with_projection(
+    session: &Session,
+    repo: &Path,
+    options: &Options,
+    services: &dyn Services,
+    stop: &AtomicBool,
+) -> Result<(state::Snapshot, Value)> {
     clear_codex_quota_receipt();
     let main = options.get("owner-attempt");
-    let (snapshot, sources, _) = snapshot_for(
+    let (snapshot, sources, _, attempts) = snapshot_for_projection(
         session,
         repo,
         room(options).as_deref(),
@@ -543,7 +536,7 @@ pub(crate) fn snapshot_with(
     if options.has("watch") && !options.has("log") {
         publish_codex_quota_receipt(repo, main, &snapshot, sources);
     }
-    Ok(snapshot)
+    Ok((snapshot, attempts))
 }
 
 pub(crate) fn snapshot_for(
@@ -559,7 +552,35 @@ pub(crate) fn snapshot_for(
     metrics::CodexQuotaSources,
     Option<oms_panel_core::dispatch::WriteSlots>,
 )> {
-    let (mut snapshot, write_slots) = state::snapshot_with_write_slots(
+    snapshot_for_projection(
+        session,
+        repo,
+        room_id,
+        main_attempt,
+        services,
+        stop,
+        include_write_slots,
+    )
+    .map(|(snapshot, sources, slots, _)| (snapshot, sources, slots))
+}
+
+/// `snapshot_for` plus the full lifecycle projection the snapshot used, so
+/// metrics never mix it with a second, possibly newer or failed, acquisition.
+pub(crate) fn snapshot_for_projection(
+    session: &Session,
+    repo: &Path,
+    room_id: Option<&str>,
+    main_attempt: Option<&str>,
+    services: &dyn Services,
+    stop: &AtomicBool,
+    include_write_slots: bool,
+) -> Result<(
+    state::Snapshot,
+    metrics::CodexQuotaSources,
+    Option<oms_panel_core::dispatch::WriteSlots>,
+    Value,
+)> {
+    let (mut snapshot, write_slots, attempts) = state::snapshot_with_projection(
         repo,
         room_id,
         services,
@@ -657,7 +678,7 @@ pub(crate) fn snapshot_for(
         };
         snapshot.report["plan_attention"] = projected;
     }
-    Ok((snapshot, quota_sources, write_slots))
+    Ok((snapshot, quota_sources, write_slots, attempts))
 }
 
 fn bind_plan_attention(plan: &Value, list: &Value) -> Value {
@@ -1224,7 +1245,8 @@ pub(crate) fn run_mode(
             stop,
         ));
     }
-    let state = snapshot(&repo, options, services, stop)?;
+    let (state, attempts) =
+        snapshot_with_projection(&Session::new(), &repo, options, services, stop)?;
     if options.has("health") {
         let mut health =
             oms_panel_core::health::project(&state.report, oms_panel_core::timestamp() as f64);
@@ -1236,7 +1258,7 @@ pub(crate) fn run_mode(
         };
     }
     if options.has("metrics") {
-        let attempts: Vec<_> = rows(&state.report["attempts"]["recent"]).to_vec();
+        // The display's recent window is not the lifecycle acquisition boundary.
         let artifacts = query(
             services,
             NativeCommand::Telemetry,
@@ -1249,7 +1271,7 @@ pub(crate) fn run_mode(
             .map(|v| v.values().cloned().collect())
             .unwrap_or_else(|| rows(&state.report["plan"]["tasks"]).to_vec());
         let metrics = oms_panel_core::metrics::aggregate(&oms_panel_core::metrics::MetricInputs {
-            attempts: &attempts,
+            attempts: rows(&attempts),
             artifacts: artifact_rows(&artifacts)?,
             tasks: &tasks,
             since: options.get("since"),

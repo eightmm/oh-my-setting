@@ -74,6 +74,28 @@ pub(crate) fn state_directory(git: &Git<'_>) -> Result<PathBuf> {
         .join("oh-my-setting/land")
         .join(format!("{name}-{crc}-{size}")))
 }
+pub(crate) fn pr_request_parts<'a>(
+    destination: &'a str,
+    remote: &'a str,
+    target: &'a str,
+    gate: &'a str,
+    head_branch: &'a str,
+    existing_pr: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut parts = vec![
+        destination.trim(),
+        remote,
+        target,
+        gate,
+        "pr",
+        head_branch,
+        "",
+    ];
+    if let Some(number) = existing_pr {
+        parts.extend(["existing-pr", number]);
+    }
+    parts
+}
 pub(crate) fn request_stamp(head: &str, parts: &[&str]) -> Result<String> {
     let request = V::Arr(parts.iter().map(|s| V::from(*s)).collect());
     let value = oms_command_plan::json::parse(&request.json(false)?)?;
@@ -1316,6 +1338,7 @@ fn observe_pr_ci(
         })();
         let found = match lookup {
             Ok(found) => found,
+            Err(e) if e.code == 130 => return Err(e),
             Err(e) => {
                 crate::check(c.interrupted)?;
                 row.set("ci", obj([("conclusion", "unknown".into())]));
@@ -1354,6 +1377,7 @@ fn observe_pr_ci(
                 });
                 state = match confirmed {
                     Ok(state) => state,
+                    Err(e) if e.code == 130 => return Err(e),
                     Err(e) => {
                         row.set(
                             "ci",
@@ -2520,13 +2544,26 @@ fn execute_pass(
     crate::safe(gate.as_bytes())?;
     // Merge choices stay out of the identity: a later `--merge` resumes the
     // awaiting-merge receipt and reuses its exact-head gate.
-    let mut request_parts = vec![destination.trim(), remote, target, &gate];
-    if mode != Mode::Direct {
-        request_parts.extend([mode.name(), head_branch.as_str(), from_sha.as_str()]);
-    }
-    if o.has("existing-pr") {
-        request_parts.extend(["existing-pr", o.get("existing-pr")]);
-    }
+    let request_parts = match mode {
+        Mode::Pr => pr_request_parts(
+            &destination,
+            remote,
+            target,
+            &gate,
+            &head_branch,
+            o.has("existing-pr").then(|| o.get("existing-pr")),
+        ),
+        Mode::Direct => vec![destination.trim(), remote, target, &gate],
+        Mode::LocalMerge => vec![
+            destination.trim(),
+            remote,
+            target,
+            &gate,
+            mode.name(),
+            head_branch.as_str(),
+            from_sha.as_str(),
+        ],
+    };
     let stamp = request_stamp(&snapshot.head, &request_parts)?;
     if previous_update.is_none()
         && mode == Mode::Pr
@@ -2877,6 +2914,7 @@ fn execute_pass(
                 }
             }
             Ok(None) => {}
+            Err(e) if e.code == 130 => return Err(e),
             Err(e) => {
                 return finish(
                     &receipt,
