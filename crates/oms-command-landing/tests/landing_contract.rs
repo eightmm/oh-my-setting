@@ -1454,6 +1454,7 @@ fn ci_status_fails_closed_without_gh() {
     printf x > "$OMS_CT_INTERRUPT_AT"
     while :; do :; done
 fi
+[[ "$OMS_CT_PROBE_CODE" != 0 ]] || echo '[]'
 exit "$OMS_CT_PROBE_CODE"
 "#
         ),
@@ -1493,6 +1494,53 @@ exit "$OMS_CT_PROBE_CODE"
     );
     assert_eq!(result.0, 130, "{result:?}");
     assert!(!repo.join(".oms/ci.jsonl").exists());
+    // Optional branch, head and upstream facts fall back on ordinary Git
+    // failure, but a Git exit 130 stops tick even when CI lists no runs. Only
+    // the first matching call fails, so each lookup site is isolated.
+    let git = iso.bin.join("git");
+    fs::remove_file(&git).unwrap();
+    fs::write(
+        &git,
+        format!(
+            "#!{}\n{}\nexec '{}' \"$@\"\n",
+            which("bash").display(),
+            r#"if [[ " $* " == *" $OMS_CT_GIT_FAIL "* && ! -e "$OMS_CT_GIT_ONCE" ]]; then
+    : > "$OMS_CT_GIT_ONCE"
+    exit "$OMS_CT_GIT_CODE"
+fi"#,
+            which("git").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let once = iso.home.path().join("git-failed-once");
+    for (lookup, branch) in [
+        ("rev-parse --abbrev-ref HEAD", None),
+        ("rev-parse --verify --quiet", None),
+        ("rev-list --count @{upstream}..HEAD", None),
+        ("rev-parse --abbrev-ref HEAD", Some("main")),
+    ] {
+        for code in ["1", "130"] {
+            let args: Vec<&str> = ["tick"].into_iter().chain(branch).collect();
+            let result = iso.run_env(
+                "ci-status",
+                &repo,
+                &args,
+                &[
+                    ("OMS_CT_PROBE_CODE", "0"),
+                    ("OMS_CT_GIT_FAIL", lookup),
+                    ("OMS_CT_GIT_CODE", code),
+                    ("OMS_CT_GIT_ONCE", once.to_str().unwrap()),
+                    ("OMS_CI_TICK_INTERVAL", "0"),
+                ],
+            );
+            fs::remove_file(&once).expect("the selected Git lookup ran");
+            let expected = if code == "130" { 130 } else { 0 };
+            assert_eq!(result.0, expected, "{lookup}/{branch:?}/{code}: {result:?}");
+            assert!(result.1.is_empty(), "{result:?}");
+            assert!(!repo.join(".oms/ci.jsonl").exists());
+        }
+    }
 }
 
 #[test]
@@ -2819,6 +2867,7 @@ case "$1 $2" in
     else exit 1; fi ;;
   "api --method")
     [ -f '{state}.empty-filter' ] || exit 1
+    [ ! -f '{state}.cancel-recovery' ] || exit 130
     ep=${{args[${{#args[@]}}-1]}}
     IFS= read -r sha < '{state}.ci-head' || exit 1
     br=oms/feat/add-feature-x-now
@@ -4137,6 +4186,19 @@ fn check_publish_then_merge(flock: bool, recover_ci: bool) {
             );
             fs::remove_file(marker).unwrap();
         }
+        // Cancellation during exact-PR recovery is not an unknown CI result.
+        let cancel = iso.home.path().join("gh.pr.cancel-recovery");
+        fs::write(&cancel, "").unwrap();
+        let r = iso.run_with_services("land", &repo, &args, &env);
+        assert_eq!(r.0, 130, "{r:?}");
+        assert!(!format!("{}{}", r.1, r.2).contains("CI unknown"), "{r:?}");
+        let calls = fs::read_to_string(&log).expect("gh log for cancelled recovery");
+        assert!(!calls.contains("pr merge"), "{calls}");
+        assert_eq!(
+            iso.git_out(&bare, &["rev-parse", "refs/heads/main"]),
+            main_before
+        );
+        fs::remove_file(cancel).unwrap();
     }
     // the default on a GitHub destination opens a PR and never merges
     let r = iso.run_with_services("land", &repo, &args, &env);

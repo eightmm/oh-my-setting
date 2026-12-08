@@ -1316,6 +1316,7 @@ fn observe_pr_ci(
         })();
         let found = match lookup {
             Ok(found) => found,
+            Err(e) if e.code == 130 => return Err(e),
             Err(e) => {
                 crate::check(c.interrupted)?;
                 row.set("ci", obj([("conclusion", "unknown".into())]));

@@ -1139,6 +1139,15 @@ pub fn full_scope(run: &V, sha: &str) -> Result<&'static str> {
     )?;
     Ok("affected")
 }
+/// Optional Git facts fall back on ordinary failure, but cancellation stops.
+fn unless_cancelled<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.code == 130 => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     let known = [
         "status",
@@ -1195,10 +1204,11 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             o.has("json"),
         );
     }
-    let branch = words.first().cloned().unwrap_or_else(|| {
-        git.text(&["rev-parse", "--abbrev-ref", "HEAD"])
-            .unwrap_or_else(|_| "main".into())
-    });
+    let branch = match words.first() {
+        Some(branch) => branch.clone(),
+        None => unless_cancelled(git.text(&["rev-parse", "--abbrev-ref", "HEAD"]))?
+            .unwrap_or_else(|| "main".into()),
+    };
     if action == "record" {
         storage::ensure_ignore(&state, c.interrupted)?;
     }
@@ -1294,7 +1304,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     if action == "triage" {
         return triage(c, &git, &branch, o.get("sha"));
     }
-    let head = git.commit(&branch).unwrap_or_default();
+    let head = unless_cancelled(git.commit(&branch))?.unwrap_or_default();
     let ledger = std::env::var_os("OMS_CI_LEDGER")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| state.join(".oms/ci.jsonl"));
@@ -1363,14 +1373,10 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         matches!(rows, V::Arr(_)),
         "gh returned an unreadable run list (lookup failed)",
     )?;
-    let ahead = if git
-        .text(&["rev-parse", "--abbrev-ref", "HEAD"])
-        .ok()
-        .as_deref()
+    let ahead = if unless_cancelled(git.text(&["rev-parse", "--abbrev-ref", "HEAD"]))?.as_deref()
         == Some(&branch)
     {
-        git.text(&["rev-list", "--count", "@{upstream}..HEAD"])
-            .ok()
+        unless_cancelled(git.text(&["rev-list", "--count", "@{upstream}..HEAD"]))?
             .and_then(|s| s.parse::<usize>().ok())
     } else {
         None
