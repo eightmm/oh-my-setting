@@ -231,8 +231,11 @@ journal, CI, thread/task/plan, artifact, failure, and plugin-cache producers wit
 all their own authority checks and retirement thresholds. It must not reacquire
 that receipt mutex. On success, stdout is a JSON object with exactly these fields:
 
-- `journal_rc`, `ci_rc`, `plugin_rc`, `plan_retire_rc`, `artifact_resolve_rc`, and
-  `artifact_supersede_rc`: zero or the explicit string `skipped`.
+- `journal_rc`, `ci_rc`, `plugin_rc`, `plan_retire_rc`, `task_close_rc`,
+  `artifact_resolve_rc`, and `artifact_supersede_rc`: zero or the explicit
+  string `skipped`. A goal-less task packet whose close fails after marking it
+  closed is never retried by tick, so its exit code fails the receipt; a packet that
+  changed under the sweep is `skipped`.
 - `threads_closed`: an array of safe identifiers.
 - `tasks_closed`, `plans_retired`, `artifacts_resolved`, `artifacts_superseded`,
   and `failures_retired`: unsigned counts.

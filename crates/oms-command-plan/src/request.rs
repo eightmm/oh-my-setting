@@ -161,6 +161,7 @@ pub(crate) const NAMES: &[&str] = &[
     "executor-id",
     "executor-soul-sha256",
     "expected-review-binding",
+    "expected-repair-feedback-sha256",
     "expected-review-patch",
     "expected-review-artifact-sha256",
     "expected-review-patch-sha256",
@@ -445,6 +446,17 @@ impl Request {
                 || self.action == Release && self.has("expected-landing-receipt-sha256"),
             "--expected-review-binding requires land, repair or a patch landing transition",
         )?;
+        if self.has("expected-repair-feedback-sha256") {
+            require(
+                self.action == Repair
+                    && crate::json::hex(self.text("expected-repair-feedback-sha256")?, 64)
+                    && crate::json::hex(self.text("expected-task-sha256")?, 64)
+                    && !self.text("lease-id")?.is_empty()
+                    && !self.text("artifact")?.is_empty()
+                    && !self.has("expected-review-binding"),
+                "--expected-repair-feedback-sha256 requires repair with exact --expected-task-sha256, --lease-id and --artifact, and no review binding",
+            )?;
+        }
         let completion_options = [
             "completion-bundle",
             "expected-completion-bundle-sha256",
