@@ -388,6 +388,8 @@ pub fn plan(rt: &Runtime<'_>) -> Result<Value> {
             "unfinished_count",
             "actionable",
             "contract",
+            "dormant",
+            "idle_seconds",
         ],
     );
     for (k, v) in [

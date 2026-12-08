@@ -28,13 +28,6 @@ pub struct ProcessPolicy {
     pub rlimit_helper: Option<PathBuf>,
 }
 impl ProcessPolicy {
-    fn variable(&self, ctx: &Context<'_>, name: &str) -> Option<OsString> {
-        self.env
-            .get(OsStr::new(name))
-            .or_else(|| ctx.env.get(OsStr::new(name)))
-            .cloned()
-            .or_else(|| (!self.env_clear).then(|| std::env::var_os(name)).flatten())
-    }
     fn helper(&self, ctx: &Context<'_>) -> Result<PathBuf> {
         fn executable(path: PathBuf) -> Option<PathBuf> {
             let path = path.canonicalize().ok()?;
@@ -47,21 +40,9 @@ impl ProcessPolicy {
             return executable(ctx.cwd.join(path))
                 .ok_or_else(|| Error::io("configured RLIMIT_AS helper is not executable"));
         }
-        let sibling = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|p| p.join("oms-run-bounded-helper")));
-        let paths = self.variable(ctx, "PATH");
-        sibling
-            .into_iter()
-            .chain(
-                paths
-                    .iter()
-                    .flat_map(std::env::split_paths)
-                    .filter(|p| p.is_absolute())
-                    .map(|p| p.join("oms-run-bounded-helper")),
-            )
-            .find_map(executable)
-            .ok_or_else(|| Error::io("RLIMIT_AS requires an executable oms-run-bounded-helper"))
+        Err(Error::io(
+            "RLIMIT_AS requires an executable oms-run-bounded-helper",
+        ))
     }
 }
 

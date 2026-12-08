@@ -921,6 +921,141 @@ fn confirm_eof(file: &mut std::fs::File) -> Result<(), ReadDetail> {
     }
 }
 
+/// Parse a launcher digest and its optional forwarded executable identity.
+pub fn parse_verified_self(value: &std::ffi::OsStr) -> Option<(&str, Option<(u64, u64)>)> {
+    let value = value.to_str()?;
+    #[cfg(not(target_os = "linux"))]
+    if value.contains(':') {
+        return None;
+    }
+    let mut parts = value.split(':');
+    let digest = parts.next()?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let identity = match parts.next() {
+        None => None,
+        Some(dev) => {
+            let ino = parts.next()?;
+            if dev.is_empty()
+                || ino.is_empty()
+                || !dev.bytes().all(|b| b.is_ascii_digit())
+                || !ino.bytes().all(|b| b.is_ascii_digit())
+                || parts.next().is_some()
+            {
+                return None;
+            }
+            Some((dev.parse().ok()?, ino.parse().ok()?))
+        }
+    };
+    Some((digest, identity))
+}
+
+#[cfg(target_os = "linux")]
+static VERIFIED_SELF: std::sync::OnceLock<(String, u64, u64)> = std::sync::OnceLock::new();
+
+/// Record an identity established by validation of the running executable.
+#[cfg(target_os = "linux")]
+pub fn record_verified_self(digest: String, dev: u64, ino: u64) {
+    let _ = VERIFIED_SELF.set((digest, dev, ino));
+}
+
+/// Maximum argument count supported when forwarding a verified identity.
+pub const VERIFIED_SELF_MAX_ARGV: usize = 256;
+
+/// Forward a verified identity only to the same executable at a dispatch boundary.
+pub fn splice_verified_self(argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    #[cfg(target_os = "linux")]
+    {
+        splice_verified_self_with(argv, VERIFIED_SELF.get())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        argv
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn splice_verified_self_with(
+    mut argv: Vec<std::ffi::OsString>,
+    identity: Option<&(String, u64, u64)>,
+) -> Vec<std::ffi::OsString> {
+    use std::os::unix::fs::MetadataExt;
+    let Some((digest, dev, ino)) = identity else {
+        return argv;
+    };
+    if argv.len() < 5
+        || argv.len() > VERIFIED_SELF_MAX_ARGV - 2
+        || !std::path::Path::new(&argv[0]).is_absolute()
+        || argv[1] != "--oms-dispatch"
+        || !std::fs::metadata(&argv[0]).is_ok_and(|m| m.dev() == *dev && m.ino() == *ino)
+    {
+        return argv;
+    }
+    if let Ok(prefix) = parse_dispatch_prefix(&argv[1..])
+        && prefix.verified_oms.is_none()
+    {
+        argv.splice(
+            prefix.delimiter + 1..prefix.delimiter + 1,
+            [
+                "--verified-oms".into(),
+                format!("{digest}:{dev}:{ino}").into(),
+            ],
+        );
+    }
+    argv
+}
+
+/// Parsed private dispatch prefix. Indices refer to the argument slice beginning
+/// with `--oms-dispatch`; the caller retains ownership of the arguments.
+pub struct DispatchPrefix {
+    pub delimiter: usize,
+    pub verified_oms: Option<usize>,
+    pub panel_custody: Option<usize>,
+}
+
+/// Invalid private dispatch prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidDispatchPrefix;
+
+/// Parse a private dispatch prefix, rejecting malformed optional fields.
+pub fn parse_dispatch_prefix(
+    args: &[std::ffi::OsString],
+) -> Result<DispatchPrefix, InvalidDispatchPrefix> {
+    if args.len() < 5 || args[0] != "--oms-dispatch" {
+        return Err(InvalidDispatchPrefix);
+    }
+    let mut index = 3;
+    let mut verified_oms = None;
+    let mut panel_custody = None;
+    while args.get(index).is_some_and(|v| v != "--") {
+        let value = args.get(index + 1).ok_or(InvalidDispatchPrefix)?;
+        if args[index] == "--verified-oms" && verified_oms.is_none() {
+            if parse_verified_self(value).is_none() {
+                return Err(InvalidDispatchPrefix);
+            }
+            verified_oms = Some(index + 1);
+        } else if args[index] == "--panel-custody" && panel_custody.is_none() {
+            panel_custody = Some(index + 1);
+        } else {
+            return Err(InvalidDispatchPrefix);
+        }
+        index += 2;
+    }
+    if args.get(index).is_none_or(|v| v != "--") || args.len() <= index + 1 {
+        return Err(InvalidDispatchPrefix);
+    }
+    Ok(DispatchPrefix {
+        delimiter: index,
+        verified_oms,
+        panel_custody,
+    })
+}
+
 /// Return `(--oms-dispatch, <source>, <rev>, --)` args when `exe` is a verified
 /// staged payload under `<source>/target/oms-native/<rev>/oms`, so child processes
 /// carry source authority rather than failing as bare direct binary calls.
@@ -990,6 +1125,114 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn dispatch_prefix_accepts_optional_fields_and_rejects_bad_digests() {
+        let digest = "a".repeat(64);
+        let make = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        let plain = make(&["--oms-dispatch", "/root", "rev", "--", "panel"]);
+        assert_eq!(parse_dispatch_prefix(&plain).unwrap().delimiter, 3);
+        let verified = make(&[
+            "--oms-dispatch",
+            "/root",
+            "rev",
+            "--verified-oms",
+            &digest,
+            "--panel-custody",
+            "locator",
+            "--",
+            "panel",
+        ]);
+        let parsed = parse_dispatch_prefix(&verified).unwrap();
+        assert_eq!(
+            (parsed.delimiter, parsed.verified_oms, parsed.panel_custody),
+            (7, Some(4), Some(6))
+        );
+        let long = format!("{digest}:123:456");
+        let args = make(&[
+            "--oms-dispatch",
+            "/root",
+            "rev",
+            "--verified-oms",
+            &long,
+            "--",
+            "panel",
+        ]);
+        #[cfg(target_os = "linux")]
+        assert!(parse_dispatch_prefix(&args).is_ok());
+        #[cfg(not(target_os = "linux"))]
+        assert!(parse_dispatch_prefix(&args).is_err());
+        for invalid in [
+            "abc",
+            &"A".repeat(64),
+            &"g".repeat(64),
+            &format!("{digest}:1"),
+            &format!("{digest}:x:2"),
+            &format!("{digest}:1:2:3"),
+            &format!("{digest}:+1:2"),
+        ] {
+            let args = make(&[
+                "--oms-dispatch",
+                "/root",
+                "rev",
+                "--verified-oms",
+                invalid,
+                "--",
+                "panel",
+            ]);
+            assert!(parse_dispatch_prefix(&args).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verified_self_splice_requires_matching_identity() {
+        use std::os::unix::fs::MetadataExt;
+        let exe = std::env::current_exe().unwrap();
+        let meta = std::fs::metadata(&exe).unwrap();
+        let argv = vec![
+            exe.into_os_string(),
+            "--oms-dispatch".into(),
+            "src".into(),
+            "rev".into(),
+            "--".into(),
+            "verb".into(),
+        ];
+        let identity = ("a".repeat(64), meta.dev(), meta.ino());
+        assert_eq!(splice_verified_self_with(argv.clone(), None), argv);
+        let different = (identity.0.clone(), meta.dev(), meta.ino().wrapping_add(1));
+        assert_eq!(
+            splice_verified_self_with(argv.clone(), Some(&different)),
+            argv
+        );
+        let mut relative = argv.clone();
+        let mut relative_exe = std::path::PathBuf::new();
+        for _ in std::env::current_dir().unwrap().components().skip(1) {
+            relative_exe.push("..");
+        }
+        relative_exe.push(std::path::Path::new(&argv[0]).strip_prefix("/").unwrap());
+        assert_eq!(std::fs::metadata(&relative_exe).unwrap().ino(), meta.ino());
+        relative[0] = relative_exe.into_os_string();
+        assert_eq!(
+            splice_verified_self_with(relative.clone(), Some(&identity)),
+            relative
+        );
+        for len in [VERIFIED_SELF_MAX_ARGV - 1, VERIFIED_SELF_MAX_ARGV] {
+            let mut bounded = argv.clone();
+            bounded.resize(len, "arg".into());
+            assert_eq!(
+                splice_verified_self_with(bounded.clone(), Some(&identity)),
+                bounded
+            );
+        }
+        let result = splice_verified_self_with(argv, Some(&identity));
+        assert_eq!(result[4], "--verified-oms");
+        assert_eq!(
+            result[5],
+            OsString::from(format!("{}:{}:{}", identity.0, identity.1, identity.2))
+        );
+        assert_eq!(result[6], "--");
     }
 
     #[cfg(target_os = "linux")]
