@@ -948,6 +948,22 @@ oms runtime experiment summarize --id local-channel-ablation
 oms runtime experiment invariants experiment.json
 ```
 
+For a collaboration pilot, register the [example peer consultation contract](examples/peer-consult-experiment.json)
+after freezing the task manifest, provider versions, budgets and sampling plan.
+Assign one seed per task and repetition, and run both arms from fresh copies of the
+same revision. Record verified completion as 0 or 1 using the same acceptance
+check. An unsuccessful task is a measured 0 when the measurement harness
+finishes successfully. A broken harness produces a failed or missing measurement.
+Count user relays, elapsed wall time, optional calls and required reviews
+separately. Omit total tokens when any provider's usage is unknown.
+A successful local-only task has zero optional calls.
+
+The JSON summary includes `paired_metrics` for every declared metric. Each entry
+lists the two measurements for the same seed and their treatment-minus-baseline
+difference. The mean covers complete pairs only. Missing or failed measurements
+are listed by seed and arm. A partial mean leaves the existing experiment verdict
+subject to its full primary and no-regression coverage requirements.
+
 ### Remote experiment runs
 
 A registered experiment can use an approved target and an execution snapshot:
