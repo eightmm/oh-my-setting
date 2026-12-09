@@ -90,6 +90,13 @@ fn gap(
     });
 }
 
+fn is_consultation_reservation(row: &Value) -> bool {
+    value::text(row, "kind") != "consult-observation"
+        && value::text(row, "tool") != "agent-call"
+        && row.get("fingerprint").is_some()
+        && row.get("request_id").is_some()
+}
+
 /// Extend the projection with durable consultation observations and attempts.
 /// Rows without a recorded operation binding remain coverage gaps.
 pub fn goal_projection_with_consultations(
@@ -110,7 +117,7 @@ pub fn goal_projection_with_consultations(
         let observation = value::text(row, "kind") == "consult-observation";
         let attempt = value::text(row, "tool") == "agent-call"
             && value::text(&row["refs"], "consultation_kind") == "automatic";
-        let reservation = row.get("fingerprint").is_some() && row.get("request_id").is_some();
+        let reservation = is_consultation_reservation(row);
         if !observation && !attempt && !reservation {
             continue;
         }
@@ -121,7 +128,7 @@ pub fn goal_projection_with_consultations(
         };
         if attempt
             && consultations.iter().any(|candidate| {
-                candidate.get("fingerprint").is_some()
+                is_consultation_reservation(candidate)
                     && !request.is_empty()
                     && value::text(candidate, "request_id") == request
                     && !value::text(row, "attempt_id").is_empty()
@@ -136,7 +143,7 @@ pub fn goal_projection_with_consultations(
         } else {
             request.to_owned()
         };
-        if !seen.insert((attempt, key)) {
+        if !seen.insert((observation, attempt, key)) {
             continue;
         }
         let task = value::text(row, "task_id");
@@ -162,7 +169,14 @@ pub fn goal_projection_with_consultations(
                 .iter()
                 .position(|o| o.operation_id == id)
         });
-        let reason = if op.is_none() {
+        let reason = if attempt
+            && !request.is_empty()
+            && consultations.iter().any(|candidate| {
+                is_consultation_reservation(candidate)
+                    && value::text(candidate, "request_id") == request
+            }) {
+            Some("consultation attempt not settled into its reservation")
+        } else if op.is_none() {
             Some("consultation has no recorded operation identity")
         } else if let Some(index) = matching {
             let operation = &projection.operations[index];
@@ -861,6 +875,83 @@ mod tests {
         )
         .unwrap();
         assert_eq!(projection.operations[0].consultations.len(), 0);
+        assert!(
+            projection
+                .gaps
+                .iter()
+                .any(|gap| gap.request_id.as_deref() == Some("obs")
+                    && gap.reason == "consultation task revision does not match operation")
+        );
+    }
+
+    #[test]
+    fn observation_and_settled_reservation_with_same_request_are_preserved() {
+        let observation = json!({"kind":"consult-observation", "request_id":"ask", "task_id":"task",
+            "provider_calls":0, "operation_id":"op", "lease_id":"lease", "lease_epoch":1});
+        let reservation = json!({"request_id":"ask", "fingerprint":"f", "task_id":"task",
+            "operation_id":"op", "lease_id":"lease", "lease_epoch":1,
+            "result":{"attempt_id":"att", "settled_at":1, "code":0}});
+        let id = usage::Identity {
+            call_id: "peer-call".into(),
+            operation_id: "op".into(),
+            provider: "claude".into(),
+            task_id: Some("task".into()),
+            attempt_id: Some("att".into()),
+            ..Default::default()
+        };
+        for rows in [
+            vec![observation.clone(), reservation.clone()],
+            vec![reservation.clone(), observation.clone()],
+        ] {
+            let projection = goal_projection_with_consultations(
+                "owner",
+                &[worker("owner", "op", "intent", 0)],
+                &[],
+                &[intent(id.clone())],
+                &usage::Projection::default(),
+                &rows,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let mut entries: Vec<_> = projection.operations[0]
+                .consultations
+                .iter()
+                .map(|c| (c.classification, c.call_ids.clone()))
+                .collect();
+            entries.sort();
+            assert_eq!(
+                entries,
+                [
+                    ("physical peer call", vec!["peer-call".to_string()]),
+                    ("zero-call observation", vec![])
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_settlement_explains_unabsorbed_attempt() {
+        let reservation = json!({"request_id":"ask", "fingerprint":"f", "task_id":"task",
+            "operation_id":"op", "lease_id":"lease", "result":{"attempt_id":"", "code":1}});
+        let attempt = json!({"attempt_id":"att", "tool":"agent-call", "task_id":"task", "state":"failed",
+            "refs":{"consultation_kind":"automatic", "consultation_request_id":"ask"}});
+        let projection = goal_projection_with_consultations(
+            "owner",
+            &[worker("owner", "op", "intent", 0)],
+            &[],
+            &[],
+            &usage::Projection::default(),
+            &[reservation, attempt],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(
+            projection
+                .gaps
+                .iter()
+                .any(|gap| gap.attempt_id.as_deref() == Some("att")
+                    && gap.reason == "consultation attempt not settled into its reservation")
+        );
     }
 
     #[test]
