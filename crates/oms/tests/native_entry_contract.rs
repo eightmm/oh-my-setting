@@ -3365,6 +3365,26 @@ fn native_autopilot_parks_a_stale_parallel_candidate_with_insufficient_budget() 
 }
 
 #[test]
+fn native_autopilot_fixed_policy_runs_the_frozen_pair_with_one_writer() {
+    unattended_candidate("fixed-1");
+}
+
+#[test]
+fn native_autopilot_fixed_policy_overlaps_two_writers_with_deterministic_admission() {
+    unattended_candidate("fixed-2");
+}
+
+#[test]
+fn native_autopilot_fixed_policy_never_dispatches_conflicting_scopes_together() {
+    unattended_candidate("fixed-conflict");
+}
+
+#[test]
+fn native_autopilot_fixed_policy_publishes_one_bound_draft_and_replays_locally() {
+    unattended_candidate("fixed-publish");
+}
+
+#[test]
 fn native_autopilot_replays_an_old_pass_only_to_close_its_base_drift_reservation() {
     unattended_candidate("reviewed-drift");
 }
@@ -3393,16 +3413,37 @@ fn unattended_candidate(mode: &str) {
     } else {
         mode
     };
+    // AE-08 fixed-policy pair: `fixed-1`/`fixed-2` differ only in --max-writers;
+    // `fixed-conflict` overlaps the two scopes; `fixed-publish` adds --draft-pr.
+    let fixed = mode.starts_with("fixed-");
     let f = Landing::new();
     f.provider_config();
     std::fs::create_dir(f.repo.join("tests")).unwrap();
     std::fs::write(f.repo.join("b.txt"), "b\n").unwrap();
-    std::fs::write(
-        f.repo.join("tests/check.sh"),
-        "test \"$(cat a.txt)\" != a || test \"$(cat b.txt)\" != b\n",
-    )
-    .unwrap();
-    std::fs::write(f.repo.join("PROJECT.md"), "# Project\n## Status\n- State: confirmed\n## Project\n- Goal: deliver a semantically correct result\n## Verification\n- Required checks: `bash tests/check.sh`\n- Required check files: tests/check.sh\n## Scope\n- Scope defaults: a.txt, b.txt\n## Acceptance\n- The native checks pass and the result is correct\n").unwrap();
+    let verifier_log = f.f.0.join("candidate-verifier.jsonl");
+    if fixed {
+        // Every verifier invocation, pass or fail, records its script, tree and outputs.
+        let logger = f.f.0.join("candidate-verifier.sh");
+        std::fs::write(&logger, format!("printf '{{\"script\":\"%s\",\"cwd\":\"%s\",\"a\":\"%s\",\"b\":\"%s\",\"exit\":%s}}\\n' \"$1\" \"$PWD\" \"$(cat a.txt)\" \"$(cat b.txt)\" \"$2\" >> '{}'\n", verifier_log.display())).unwrap();
+        let trap = format!("trap 'bash {} \"$0\" $?' EXIT\n", logger.display());
+        for (name, check) in [
+            ("a.sh", "test \"$(cat a.txt)\" = good\n"),
+            ("b.sh", "test \"$(cat b.txt)\" = good\n"),
+            (
+                "check.sh",
+                "test \"$(cat a.txt)\" = good && test \"$(cat b.txt)\" = good\n",
+            ),
+        ] {
+            std::fs::write(f.repo.join("tests").join(name), format!("{trap}{check}")).unwrap();
+        }
+    } else {
+        std::fs::write(
+            f.repo.join("tests/check.sh"),
+            "test \"$(cat a.txt)\" != a || test \"$(cat b.txt)\" != b\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(f.repo.join("PROJECT.md"), format!("# Project\n## Status\n- State: confirmed\n## Project\n- Goal: deliver a semantically correct result\n## Verification\n- Required checks: `bash tests/check.sh`\n- Required check files: tests/check.sh{}\n## Scope\n- Scope defaults: a.txt, b.txt\n## Acceptance\n- The native checks pass and the result is correct\n", if fixed { ", tests/a.sh, tests/b.sh" } else { "" })).unwrap();
     f.git(&["add", "PROJECT.md", "tests", "b.txt"]);
     f.git(&["commit", "-qm", "freeze the unattended fixture"]);
     let base = f.git(&["rev-parse", "HEAD"]);
@@ -3413,13 +3454,19 @@ fn unattended_candidate(mode: &str) {
     let script = format!(
         "#!{}\n{}",
         python.display(),
-        r#"import json, os, pathlib, sys
+        r#"import json, os, pathlib, sys, time
 prompt=sys.stdin.read()
+mode=os.environ['CANDIDATE_CASE']
+role='review' if pathlib.Path(sys.argv[0]).name=='codex' else 'planner' if 'Decompose remaining work into at most' in prompt else 'worker'
+target='b.txt' if 'Write the correct result to b.txt.' in prompt else 'a.txt'
+def mark(event):
+    with open(os.environ['CANDIDATE_STARTS'],'a') as out: out.write(json.dumps({'event':event,'role':role,'target':target if role=='worker' else None})+'\n')
+mark('start')
 file=pathlib.Path('a.txt')
 prior=file.read_text().strip()
 owner=pathlib.Path(os.environ['CANDIDATE_OWNER'])
 outer=(owner/'a.txt').read_text().strip()
-mode=os.environ['CANDIDATE_CASE']
+fixed=mode.startswith('fixed-')
 log=pathlib.Path(os.environ['CANDIDATE_LOG'])
 plan=owner/'.oms/plan/tasks.json'
 tasks=json.loads(plan.read_text())['tasks'] if plan.exists() else {}
@@ -3451,11 +3498,30 @@ if pathlib.Path(sys.argv[0]).name=='codex':
     print(json.dumps({'type':'turn.completed','usage':{'input_tokens':1,'output_tokens':1}}))
 elif 'Decompose remaining work into at most' in prompt:
     role='planner'
-    planned=[{'id':'t1','title':'Fix the first output','brief':'Write the correct result to a.txt.','allowed':['a.txt'],'verify':'bash tests/check.sh','depends':[]}]
-    if mode in ('pass','parallel','parallel-budget','malformed-seat','reviewed-drift','repaired-drift','second-failure'):
+    planned=[{'id':'t1','title':'Fix the first output','brief':'Write the correct result to a.txt.','allowed':['a.txt'],'verify':'bash tests/a.sh' if fixed else 'bash tests/check.sh','depends':[]}]
+    if fixed:
+        # The frozen independent pair; the conflict variant only widens t2's paths onto t1's.
+        planned.append({'id':'t2','title':'Fix the second output','brief':'Write the correct result to b.txt.','allowed':['a.txt','b.txt'] if mode=='fixed-conflict' else ['b.txt'],'verify':'bash tests/b.sh','depends':[]})
+    elif mode in ('pass','parallel','parallel-budget','malformed-seat','reviewed-drift','repaired-drift','second-failure'):
         planned.append({'id':'t2','title':'Fix the second output','brief':'Write the correct result to b.txt.','allowed':['b.txt'],'verify':'bash tests/check.sh','depends':[] if mode.startswith('parallel') or mode=='second-failure' else ['t1']})
     answer=json.dumps({'tasks':planned})
     print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':answer}))
+elif fixed:
+    if mode=='fixed-2':
+        deadline=time.monotonic()+float(os.environ['CANDIDATE_WAIT'])
+        pathlib.Path(str(log)+'.'+target+'.started').write_text('started\n')
+        peer=pathlib.Path(str(log)+'.'+('a.txt' if target=='b.txt' else 'b.txt')+'.started')
+        while not peer.exists() and time.monotonic()<deadline: time.sleep(.02)
+        assert peer.exists(), 'both writers must start before either finishes'
+        def sibling():
+            try: return json.loads(plan.read_text())['tasks']['t2']['state']
+            except (OSError, ValueError, KeyError): return None
+        # Invert the finish order: the first-dispatched writer ends only after
+        # the controller has recorded its later sibling's finished candidate.
+        while target=='a.txt' and sibling() not in ('review','done') and time.monotonic()<deadline: time.sleep(.02)
+        assert target=='b.txt' or sibling() in ('review','done'), 'the second writer must finish first'
+    pathlib.Path(target).write_text('good\n')
+    print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'wrote the task result'}))
 else:
     role='worker'
     if 'Write the correct result to b.txt.' in prompt:
@@ -3470,6 +3536,7 @@ else:
     print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'wrote the task result'}))
 with log.open('a') as out:
     out.write(json.dumps({'role':role,'prior':prior,'outer':outer,'landings':landing_rows,'acceptances':acceptances,'states':{i:t['state'] for i,t in tasks.items()}})+'\n')
+mark('exit')
 if role=='review' and mode=='cancelled-seat':
     sys.exit(130)
 "#
@@ -3479,7 +3546,22 @@ if role=='review' and mode=='cancelled-seat':
         std::fs::write(&file, &script).unwrap();
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    let gh = f.f.0.join("fake-gh");
+    let gh_log = f.f.0.join("gh-calls.log");
+    if mode == "fixed-publish" {
+        f.publication_transport(&python, &gh, &gh_log);
+    }
     let log = f.f.0.join("candidate-calls.jsonl");
+    let starts = f.f.0.join("candidate-starts.jsonl");
+    // The fixed pair pins one provider wall from the suite call bound; the
+    // rendezvous wait stays below it so a missed overlap fails visibly.
+    let bound = std::env::var("OMS_TEST_CALL_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(120);
+    let wait = (bound / 2).max(1).to_string();
+    let wall = format!("{bound}s");
     let invoke = |args: &[&str]| {
         f.oms_env(
             args,
@@ -3487,14 +3569,22 @@ if role=='review' and mode=='cancelled-seat':
                 ("CANDIDATE_OWNER", f.repo.to_str().unwrap()),
                 ("CANDIDATE_CASE", mode),
                 ("CANDIDATE_LOG", log.to_str().unwrap()),
+                ("CANDIDATE_STARTS", starts.to_str().unwrap()),
+                ("CANDIDATE_WAIT", &wait),
+                ("OMS_GH_BIN", gh.to_str().unwrap()),
             ],
         )
     };
     let parallel = mode.starts_with("parallel");
     let fallback = mode.starts_with("route-");
     let serial = matches!(mode, "pass" | "reviewed-drift" | "repaired-drift");
-    let success = serial || mode == "parallel";
-    let (code, out, err) = invoke(&[
+    let success = serial || mode == "parallel" || fixed;
+    let writers = if parallel || matches!(mode, "fixed-2" | "fixed-conflict") {
+        "2"
+    } else {
+        "1"
+    };
+    let mut propose = vec![
         "autopilot",
         "propose",
         "--unattended",
@@ -3524,19 +3614,24 @@ if role=='review' and mode=='cancelled-seat':
             "parallel" => "7",
             "parallel-budget" => "6",
             "repair-budget" => "2",
+            _ if fixed => "6",
             _ => "4",
         },
         "--max-writers",
-        if parallel { "2" } else { "1" },
+        writers,
         "--initial-tasks",
-        if serial || parallel || matches!(mode, "malformed-seat" | "second-failure") {
+        if serial || parallel || fixed || matches!(mode, "malformed-seat" | "second-failure") {
             "2"
         } else {
             "1"
         },
         "--provider-timeout",
-        "30s",
-    ]);
+        if fixed { &wall } else { "30s" },
+    ];
+    if mode == "fixed-publish" {
+        propose.push("--draft-pr");
+    }
+    let (code, out, err) = invoke(&propose);
     assert_eq!(code, 4, "{out}{err}");
     let read = |path: &str| -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(f.repo.join(path)).unwrap()).unwrap()
@@ -3570,6 +3665,317 @@ if role=='review' and mode=='cancelled-seat':
         .filter(|r| r["review"]["proof"].is_object())
         .collect();
     let workers: Vec<_> = index.iter().filter(|r| r["kind"] == "delegate").collect();
+    if fixed {
+        let writers: i64 = writers.parse().unwrap();
+        let by_role = |rows: &[serde_json::Value]| {
+            let mut tally = std::collections::BTreeMap::<String, usize>::new();
+            for row in rows.iter().filter(|r| r["event"] == "start") {
+                *tally
+                    .entry(row["role"].as_str().unwrap().into())
+                    .or_default() += 1;
+            }
+            tally
+        };
+        // Purpose from the verifier's tree: owner tree (acceptance, goal review,
+        // draft), candidate checkout (worker and candidate gate) or landing admission.
+        let verifiers = |rows: &[serde_json::Value]| {
+            let mut tally = std::collections::BTreeMap::<String, [usize; 2]>::new();
+            for row in rows {
+                let cwd = std::path::Path::new(row["cwd"].as_str().unwrap());
+                let place = if cwd == f.repo {
+                    "owner"
+                } else if cwd.starts_with(f.repo.join(".oms/tmp")) {
+                    "candidate"
+                } else if cwd.starts_with(f.f.0.join("tmp")) {
+                    "landing"
+                } else {
+                    "unknown"
+                };
+                let script = row["script"].as_str().unwrap().trim_start_matches("tests/");
+                tally.entry(format!("{place}:{script}")).or_default()
+                    [usize::from(row["exit"] != 0)] += 1;
+            }
+            tally
+                .into_iter()
+                .map(|(k, [pass, fail])| (k, serde_json::json!({"pass": pass, "fail": fail})))
+                .collect::<serde_json::Map<_, _>>()
+        };
+        let gh_calls = || -> Vec<String> {
+            std::fs::read_to_string(&gh_log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+        let started = rows(&starts);
+        let checked = rows(&verifier_log);
+        let published = gh_calls();
+        let (mut live, mut peak) = (0i64, 0i64);
+        let worker_events: Vec<_> = started.iter().filter(|r| r["role"] == "worker").collect();
+        for row in &worker_events {
+            live += if row["event"] == "start" { 1 } else { -1 };
+            peak = peak.max(live);
+        }
+        assert_eq!(
+            peak,
+            writers.min(if mode == "fixed-conflict" { 1 } else { 2 }),
+            "{started:?}"
+        );
+        assert_eq!(live, 0, "every writer ended: {started:?}");
+        assert_eq!(receipt["contract"]["max_writers"], writers);
+        // The two-writer window really ran; the conflicting task was held out of it.
+        let window = |n: usize| format!("plan-run: parallel started={n} failed=0 writers=2");
+        match mode {
+            "fixed-2" => assert!(out.contains(&window(2)), "{out}{err}"),
+            "fixed-conflict" => assert!(
+                out.contains(&window(1)) && !out.contains(&window(2)),
+                "{out}{err}"
+            ),
+            _ => assert!(!out.contains("plan-run: parallel"), "{out}{err}"),
+        }
+        let expected = [
+            ("planner", 1),
+            ("review", 3),
+            ("worker", if mode == "fixed-2" { 3 } else { 2 }),
+        ];
+        assert_eq!(
+            by_role(&started),
+            expected.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            "{out}{err}"
+        );
+        assert!(
+            !checked.is_empty()
+                && checked
+                    .iter()
+                    .all(|r| !r["cwd"].as_str().unwrap().is_empty())
+        );
+        let last = checked.last().unwrap();
+        assert_eq!(last["cwd"], f.repo.to_str().unwrap());
+        assert_eq!(
+            (&last["script"], &last["a"], &last["b"], &last["exit"]),
+            (
+                &"tests/check.sh".into(),
+                &"good".into(),
+                &"good".into(),
+                &0.into()
+            ),
+            "final combined verification sees both outputs at the owner: {checked:?}"
+        );
+        assert_eq!(f.git(&["show", "HEAD:a.txt"]), "good");
+        assert_eq!(f.git(&["show", "HEAD:b.txt"]), "good");
+        let ledger = rows(&f.repo.join(".oms/plan/progress.jsonl"))
+            .iter()
+            .filter(|r| r["kind"] == "acceptance")
+            .count();
+        let logged = checked
+            .iter()
+            .filter(|r| r["cwd"] == f.repo.to_str().unwrap())
+            .count();
+        // Owner-tree runs without an acceptance row (goal-review and draft
+        // verification) are counted too; no recorded acceptance goes unlogged.
+        assert!(
+            ledger <= logged,
+            "every recorded acceptance has a logged verifier: {ledger} > {logged}"
+        );
+        let landed: Vec<_> = rows(&f.repo.join(".oms/landings.jsonl"))
+            .into_iter()
+            .filter(|row| row["event"] == "complete")
+            .map(|row| row["task"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            landed,
+            ["t1", "t2"],
+            "admission follows task id, not finish order"
+        );
+        let commits = f.git(&["rev-list", "--count", &format!("{base}..HEAD")]);
+        assert_eq!(commits, "2");
+        let delegated = |id: &str| -> Vec<&serde_json::Value> {
+            workers
+                .iter()
+                .copied()
+                .filter(|r| r["task_id"] == id)
+                .collect()
+        };
+        let (a, b) = (delegated("t1"), delegated("t2"));
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0]["base_sha"], base);
+        let b_review = reviews.iter().rev().find(|r| r["task_id"] == "t2").unwrap();
+        assert_eq!(
+            b_review["review"]["candidate"]["base"],
+            f.git(&["rev-parse", "HEAD^"])
+        );
+        assert_eq!(
+            b_review["review"]["candidate"]["result_tree"],
+            f.git(&["rev-parse", "HEAD^{tree}"])
+        );
+        assert_eq!(
+            plan["tasks"]["t2"]["candidate_review_acceptance"]["outcome_event_id"],
+            b_review["event_id"]
+        );
+        if mode == "fixed-2" {
+            // Physical overlap, then the inverted finish: t2's writer ends first.
+            assert_eq!(
+                worker_events
+                    .iter()
+                    .take(3)
+                    .map(|r| (r["event"].as_str().unwrap(), r["target"].as_str().unwrap()))
+                    .filter(|(event, _)| *event == "exit")
+                    .collect::<Vec<_>>(),
+                [("exit", "b.txt")],
+                "{started:?}"
+            );
+            // The sibling candidate proven on the old base is never admitted:
+            // the same patch is re-proven on t1's landed commit.
+            assert_eq!(b.len(), 2, "{out}{err}");
+            assert_eq!(b[0]["base_sha"], base);
+            assert_eq!(b[1]["base_sha"], f.git(&["rev-parse", "HEAD^"]));
+            assert_eq!(b[0]["patch_sha256"], b[1]["patch_sha256"]);
+            assert!(
+                !reviews
+                    .iter()
+                    .any(|r| r["review"]["candidate"]["base"] == base && r["task_id"] == "t2")
+            );
+        } else {
+            assert_eq!(b.len(), 1, "{out}{err}");
+            assert_eq!(b[0]["base_sha"], f.git(&["rev-parse", "HEAD^"]));
+        }
+        let receipt_path = f.repo.join(".oms/plan/autopilot-run.json");
+        let terminal = std::fs::read(&receipt_path).unwrap();
+        let finished: serde_json::Value = serde_json::from_slice(&terminal).unwrap();
+        assert_eq!(finished["stage"], "done");
+        let creates = published
+            .iter()
+            .filter(|c| c.starts_with("pr create "))
+            .count();
+        if mode == "fixed-publish" {
+            assert_eq!(creates, 1, "{published:?}");
+            assert!(
+                published.iter().all(|c| [
+                    "repo view ",
+                    "api --method GET ",
+                    "pr list ",
+                    "pr create "
+                ]
+                .iter()
+                .any(|verb| c.starts_with(verb))),
+                "no ready, merge or other GitHub effect: {published:?}"
+            );
+            assert!(
+                published
+                    .iter()
+                    .any(|c| c.starts_with("pr create ") && c.contains(" --draft "))
+            );
+            assert!(finished["contract"].get("land").is_none());
+            let publication = &finished["publication"];
+            let head = f.git(&["rev-parse", "HEAD"]);
+            assert_eq!(publication["request"]["head_sha"], head);
+            assert_eq!(
+                publication["request"]["tree_sha"],
+                f.git(&["rev-parse", "HEAD^{tree}"])
+            );
+            assert_eq!(publication["request"]["branch"], finished["branch"]);
+            assert_eq!(
+                publication["pr"],
+                serde_json::json!({"number": 1, "url": "https://github.com/example/project/pull/1"})
+            );
+            let intents: Vec<_> = std::fs::read_dir(f.repo.join(".oms/publish"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+                .collect();
+            assert_eq!(intents.len(), 1, "{intents:?}");
+            let intent =
+                oms_command_landing::V::parse(&std::fs::read(&intents[0]).unwrap()).unwrap();
+            assert_eq!(
+                publication["intent_sha256"],
+                oms_command_landing::review::immutable_digest(&intent).unwrap()
+            );
+            let intent: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&intents[0]).unwrap()).unwrap();
+            assert_eq!(
+                (&intent["phase"], &intent["pr_number"], &intent["head_sha"]),
+                (&"complete".into(), &1.into(), &head.clone().into())
+            );
+            assert_eq!(
+                f.git_in(&f.f.0.join("remote.git"), &["rev-parse", "refs/heads/main"]),
+                base,
+                "publication never moves the target branch"
+            );
+            let pr: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(gh_log.with_extension("log.pr")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                (&pr["isDraft"], &pr["headRefOid"]),
+                (&true.into(), &head.clone().into())
+            );
+            let branch = format!("refs/heads/{}", finished["branch"].as_str().unwrap());
+            assert_eq!(
+                f.git_in(&f.f.0.join("remote.git"), &["rev-parse", &branch]),
+                head,
+                "the pushed source is exactly the reviewed head"
+            );
+        } else {
+            assert!(published.is_empty() && finished.get("publication").is_none());
+        }
+        let (code, again, again_err) = run();
+        assert_eq!(
+            code, 0,
+            "completed-owner replay succeeds: {again}{again_err}"
+        );
+        assert!(again.contains("autopilot: done"), "{again}{again_err}");
+        let stale = invoke(&[
+            "autopilot",
+            "run",
+            "--proposal",
+            receipt["proposal"]["path"].as_str().unwrap(),
+            "--expected-proposal-sha256",
+            &"0".repeat(64),
+        ]);
+        assert_eq!(stale.0, 2, "{stale:?}");
+        assert!(
+            stale
+                .2
+                .contains("differs from the exact parent-reviewed binding"),
+            "{stale:?}"
+        );
+        assert_eq!(
+            std::fs::read(&receipt_path).unwrap(),
+            terminal,
+            "same terminal receipt"
+        );
+        let replayed = rows(&starts);
+        assert_eq!(
+            replayed, started,
+            "replay adds no planner, worker or review start"
+        );
+        let rechecked = rows(&verifier_log);
+        assert_eq!(gh_calls(), published, "replay adds no GitHub call");
+        assert!(
+            !verifiers(&rechecked)
+                .keys()
+                .any(|k| k.starts_with("unknown:")),
+            "every verifier invocation has a derivable purpose: {rechecked:?}"
+        );
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "fixture": "ae08-fixed-policy",
+                "run": mode,
+                "max_writers": writers,
+                "provider_starts": by_role(&started),
+                "replay_provider_starts": by_role(&replayed[started.len()..]),
+                "verifier_invocations": verifiers(&checked),
+                "replay_verifier_invocations": verifiers(&rechecked[checked.len()..]),
+                "acceptance_ledger_rows": ledger,
+                "peak_writers": peak,
+                "admitted_order": landed,
+                "commits": 2,
+                "pr_creates": creates,
+                "github_calls": published.len(),
+            })
+        );
+        return;
+    }
     if fallback {
         assert_eq!(
             (workers.len(), reviews.len(), calls.len()),
@@ -5032,6 +5438,56 @@ impl Landing {
                 .unwrap();
             }
         }
+    }
+    /// Fake GitHub transport for native draft publication: `origin` names a
+    /// GitHub URL whose Git traffic reaches a local bare clone, and `gh`
+    /// (`OMS_GH_BIN`) logs argv and answers from one created-PR state file.
+    /// Any other `gh` verb is an unexpected effect and fails.
+    fn publication_transport(
+        &self,
+        python: &std::path::Path,
+        gh: &std::path::Path,
+        log: &std::path::Path,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let url = "https://github.com/example/project.git";
+        let bare = self.f.0.join("remote.git");
+        self.git(&["clone", "-q", "--bare", ".", bare.to_str().unwrap()]);
+        self.git(&["remote", "add", "origin", url]);
+        let git = self.tools.join("git");
+        let real = std::fs::canonicalize(&git).unwrap();
+        std::fs::remove_file(&git).unwrap();
+        std::fs::write(&git, format!("#!{bash}\nargs=()\nfor a in \"$@\"; do if [ \"$a\" = '{url}' ]; then args+=('{bare}'); else args+=(\"$a\"); fi; done\nexec '{real}' \"${{args[@]}}\"\n", bash = std::fs::canonicalize(self.tools.join("bash")).unwrap().display(), bare = bare.display(), real = real.display())).unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!(
+            "#!{}\n{}",
+            python.display(),
+            r#"import json, pathlib, subprocess, sys
+args=sys.argv[1:]
+with open(LOG,'a') as out: out.write(' '.join(args)+'\n')
+pr=pathlib.Path(LOG+'.pr')
+value=lambda name: args[args.index(name)+1]
+tip=lambda ref: subprocess.run([GIT,'--git-dir',BARE,'rev-parse',ref],capture_output=True,text=True,check=True).stdout.strip()
+verb=' '.join(args[:2])
+if verb=='repo view':
+    print(json.dumps({'nameWithOwner':'example/project','viewerPermission':'WRITE'}))
+elif verb=='api --method' and args[-1]=='user':
+    print(json.dumps({'login':'fixture'}))
+elif verb=='pr list':
+    print('['+pr.read_text()+']' if pr.exists() else '[]')
+elif verb=='pr create' and '--draft' in args and not pr.exists():
+    head,base=value('--head'),value('--base')
+    pr.write_text(json.dumps({'number':1,'url':'https://github.com/example/project/pull/1','state':'OPEN','isDraft':True,'isCrossRepository':False,'headRefName':head,'headRefOid':tip('refs/heads/'+head),'baseRefName':base,'baseRefOid':tip('refs/heads/'+base),'title':value('--title'),'body':pathlib.Path(value('--body-file')).read_text(),'author':{'login':'fixture'}}))
+    print('https://github.com/example/project/pull/1')
+else:
+    sys.exit(57)
+"#
+            .replace("LOG", &format!("{:?}", log.display().to_string()))
+            .replace("GIT", &format!("{:?}", real.display().to_string()))
+            .replace("BARE", &format!("{:?}", bare.display().to_string()))
+        );
+        std::fs::write(gh, script).unwrap();
+        std::fs::set_permissions(gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     fn env(&self, command: &mut Command) {
         command
