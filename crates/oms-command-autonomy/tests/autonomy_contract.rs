@@ -348,7 +348,15 @@ impl oms_command_plan::Services for FeedbackMock {
         &self,
         _: &oms_command_plan::services::SupervisedCommand,
     ) -> oms_command_plan::Result<oms_command_plan::services::Execution> {
-        if self.mode.starts_with("base-drift-wall") || self.mode == "goal-orphan-recovery" {
+        if self.mode.starts_with("base-drift-wall")
+            || matches!(
+                self.mode,
+                "goal-orphan-recovery"
+                    | "goal-cut-after-reserve"
+                    | "unknown-after-start-stop"
+                    | "base-drift-ff-lost"
+            )
+        {
             return Ok(oms_command_plan::services::Execution {
                 exit: 1,
                 runner_exit: 1,
@@ -490,7 +498,7 @@ impl Services for FeedbackMock {
     fn invoke(
         &self,
         call: &Invocation,
-        _: &AtomicBool,
+        stop: &AtomicBool,
     ) -> oms_command_autonomy::Result<CommandResult> {
         let peer_timeout = call
             .environment
@@ -502,6 +510,11 @@ impl Services for FeedbackMock {
             .push((call.tool.clone(), call.wall, peer_timeout));
         match call.tool.as_str() {
             "fail-ledger" => {
+                if self.mode == "goal-cut-after-reserve"
+                    && call.args.first().is_some_and(|arg| arg == "check")
+                {
+                    panic!("fixture cut after the cycle reserve, before claim and launch");
+                }
                 if self.mode == "review-replaced"
                     && call.args.first().is_some_and(|arg| arg == "check")
                 {
@@ -893,6 +906,10 @@ impl Services for FeedbackMock {
                         &running,
                         Some(&parsed),
                     ) {
+                        // The durable review result is retained; only the response is lost.
+                        Ok(_) if self.mode == "base-drift-ff-lost" => Err(
+                            oms_command_autonomy::Error::new(2, "worker response unavailable"),
+                        ),
                         Ok(_) => Ok((0, vec![], vec![])),
                         Err(e) => Ok((
                             e.code,
@@ -920,6 +937,38 @@ impl Services for FeedbackMock {
                             binding["lease_id"].as_str().unwrap(),
                         ],
                     );
+                    if self.mode == "unknown-after-start-stop" {
+                        // The physical call has started and has no durable result.
+                        use oms_command_telemetry::store::physical;
+                        let operation = call
+                            .environment
+                            .iter()
+                            .find_map(|(k, v)| (k == "OMS_OPERATION_ID").then_some(v))
+                            .and_then(|v| v.to_str())
+                            .unwrap()
+                            .to_owned();
+                        let identity = oms_command_telemetry::store::usage::Identity {
+                            call_id: "call_stop".into(),
+                            operation_id: operation,
+                            provider: "codex".into(),
+                            task_id: Some(arg("--plan-task")),
+                            attempt_id: Some("att_stop".into()),
+                            ..Default::default()
+                        };
+                        let physical::Registration::New(_) = physical::begin(
+                            &call.cwd,
+                            identity,
+                            None,
+                            true,
+                            stop,
+                            std::time::Instant::now() + std::time::Duration::from_secs(10),
+                        )
+                        .unwrap() else {
+                            panic!("new physical telemetry");
+                        };
+                        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Err(oms_command_autonomy::Error::new(130, "interrupted"));
+                    }
                     if self.mode == "unknown-after-start-error"
                         || self.mode == "goal-orphan-recovery"
                     {
@@ -1191,6 +1240,10 @@ impl Services for FeedbackMock {
                         .with("expected-review-binding", &encoded)
                         .with("expected-landing-done-receipt-sha256", &done_sha);
                     assert_eq!(plan.execute(&finish_req).unwrap().code, 0);
+                    if self.mode == "base-drift-ff-lost" {
+                        // Real patch-land applies the reviewed patch to the worktree.
+                        write_private(&call.cwd.join("src/lib.rs"), b"pub fn ok() {}\n");
+                    }
                     let mut intent_row = json!({
                         "schema": 1, "ts": "2026-11-27T04:00:00Z", "landing_id": "land-ff",
                         "event": "intent", "patch": frozen.to_str().unwrap(),
@@ -2009,6 +2062,220 @@ fn goal_drive_reclaims_expired_claim_for_open_commit_intent() {
         unknown_before["lease_id"]
     );
 
+    // AE-08 interruption cuts over one frozen standalone goal run. Each resume
+    // reuses the run id, so the frozen contract and its spent cycles carry over.
+    let progress = |repo: &Repo| {
+        fs::read_to_string(repo.0.join(".oms/plan/progress.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let rows_of = |repo: &Repo, kind: &str, run: &str| {
+        progress(repo)
+            .into_iter()
+            .filter(|row| row["kind"] == kind && row["run_id"] == run)
+            .collect::<Vec<_>>()
+    };
+    let last_reason = |repo: &Repo, run: &str| {
+        rows_of(repo, "terminal", run)
+            .last()
+            .map(|row| row["reason"].clone())
+    };
+    let drive = |mock: &FeedbackMock, repo: &Repo, run: &str, max: &str| {
+        run_with_services(
+            "goal-drive",
+            &["--run-id", run, "--max-cycles", max].map(OsString::from),
+            &repo.0,
+            &AtomicBool::new(false),
+            mock,
+        )
+    };
+    let git_out = |repo: &Repo, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    // (a) Cut after the ordinary cycle reserve, before the claim and launch:
+    // the spend stays, the task is never claimed, and resume launches nothing.
+    let (mock, repo) = drive_fixture("goal-cut-after-reserve");
+    let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drive(&mock, &repo, "cut-run", "1")
+    }));
+    assert!(cut.is_err());
+    let reserved = rows_of(&repo, "goal-cycle", "cut-run");
+    assert_eq!(reserved.len(), 1, "{reserved:?}");
+    assert_eq!(
+        (
+            &reserved[0]["cycle"],
+            &reserved[0]["task_id"],
+            &reserved[0]["lease_id"]
+        ),
+        (&json!(1), &json!("work"), &json!(""))
+    );
+    let unclaimed = mock.plan(&repo.0, &["show", "--id", "work"]);
+    assert_eq!(
+        (&unclaimed["state"], &unclaimed["lease_id"]),
+        (&json!("ready"), &json!(""))
+    );
+    assert_eq!(last_reason(&repo, "cut-run"), None);
+    let resumed = FeedbackMock::new("base-drift-wall-unpinned");
+    let out = drive(&resumed, &repo, "cut-run", "1");
+    assert_eq!(out.0, 3, "{out:?}");
+    assert_eq!(
+        last_reason(&repo, "cut-run"),
+        Some(json!("cycles-exhausted"))
+    );
+    assert_eq!(rows_of(&repo, "goal-cycle", "cut-run"), reserved);
+    assert_eq!(mock.plan(&repo.0, &["show", "--id", "work"]), unclaimed);
+    for mock in [&mock, &resumed] {
+        assert_eq!(FeedbackMock::count(&mock.sends), 0);
+        assert_eq!(FeedbackMock::count(&mock.lands), 0);
+    }
+
+    // (b) Interrupt after physical worker start, before a durable result: the
+    // run keeps its call, lease and spent cycle, and resume never resends.
+    let (mock, repo) = drive_fixture("unknown-after-start-stop");
+    let out = drive(&mock, &repo, "stop-run", "2");
+    // Cancellation stays 130: never a parked generic task failure.
+    assert_eq!(out.0, 130, "{out:?}");
+    assert_eq!(last_reason(&repo, "stop-run"), None);
+    assert_eq!(FeedbackMock::count(&mock.sends), 1);
+    let spent = rows_of(&repo, "goal-cycle", "stop-run");
+    assert_eq!(spent.len(), 1, "{spent:?}");
+    let started = mock.plan(&repo.0, &["show", "--id", "work"]);
+    assert_eq!(started["state"], "running");
+    assert_eq!(spent[0]["task_id"], "work");
+    let physical = || {
+        oms_command_telemetry::store::physical::load(&repo.0, &AtomicBool::new(false))
+            .unwrap()
+            .into_iter()
+            .map(|call| call.identity)
+            .collect::<Vec<_>>()
+    };
+    let call = physical();
+    assert_eq!(call.len(), 1);
+    let resumed = FeedbackMock::new("base-drift-wall-unpinned");
+    let out = drive(&resumed, &repo, "stop-run", "2");
+    assert_eq!(out.0, 3, "{out:?}");
+    assert_eq!(FeedbackMock::count(&resumed.sends), 0);
+    assert_eq!(FeedbackMock::count(&resumed.lands), 0);
+    assert_eq!(rows_of(&repo, "goal-cycle", "stop-run"), spent);
+    assert_eq!(physical(), call);
+    let held = mock.plan(&repo.0, &["show", "--id", "work"]);
+    assert_eq!(
+        (&held["state"], &held["lease_id"]),
+        (&json!("running"), &started["lease_id"])
+    );
+
+    // (c) The worker's durable review survives a lost response. Resume admits
+    // that retained result into landing: no second worker, exactly one landing
+    // review, the original reservation, and one local commit.
+    let (mock, repo) = drive_fixture("base-drift-ff-lost");
+    // The native commit ignores global Git config; the identity is repo-local.
+    git_out(&repo, &["config", "user.name", "t"]);
+    git_out(&repo, &["config", "user.email", "t@example.invalid"]);
+    let base = git_out(&repo, &["rev-parse", "HEAD"]);
+    let out = drive(&mock, &repo, "result-run", "1");
+    assert_eq!(out.0, 3, "{out:?}");
+    assert_eq!(last_reason(&repo, "result-run"), Some(json!("task-failed")));
+    assert_eq!(FeedbackMock::count(&mock.sends), 1);
+    assert_eq!(FeedbackMock::count(&mock.lands), 0);
+    let retained = mock.plan(&repo.0, &["show", "--id", "work"]);
+    assert_eq!(retained["state"], "review");
+    let spent = rows_of(&repo, "goal-cycle", "result-run");
+    assert_eq!(spent.len(), 1, "{spent:?}");
+    let resumed = FeedbackMock::new("base-drift-ff-lost");
+    let out = drive(&resumed, &repo, "result-run", "1");
+    assert_eq!(out.0, 3, "{out:?}");
+    assert_eq!(
+        last_reason(&repo, "result-run"),
+        Some(json!("cycles-exhausted"))
+    );
+    assert_eq!(FeedbackMock::count(&resumed.sends), 0);
+    assert_eq!(FeedbackMock::count(&resumed.lands), 1);
+    assert_eq!(rows_of(&repo, "goal-cycle", "result-run"), spent);
+    let landed = mock.plan(&repo.0, &["show", "--id", "work"]);
+    assert_eq!(
+        (&landed["state"], &landed["lease_id"]),
+        (&json!("done"), &retained["lease_id"])
+    );
+    let commit = git_out(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(git_out(&repo, &["rev-parse", "HEAD^"]), base);
+    assert_eq!(git_out(&repo, &["status", "--porcelain"]), "");
+    let committed = |repo: &Repo| {
+        progress(repo)
+            .into_iter()
+            .filter(|row| row["kind"] == "commit-intent" && row["phase"] == "committed")
+            .count()
+    };
+    assert_eq!(committed(&repo), 1);
+
+    // (d) Cut after the ref CAS, before the index publish and the committed
+    // receipt: the same-base recovery adopts that commit without another
+    // commit, landing or review.
+    let raw = fs::read_to_string(repo.0.join(".oms/plan/progress.jsonl")).unwrap();
+    let lines = raw.lines().collect::<Vec<_>>();
+    let cut_at = lines
+        .iter()
+        .position(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            row["kind"] == "commit-intent" && row["phase"] == "committed"
+        })
+        .unwrap();
+    let cas: serde_json::Value = serde_json::from_str(lines[cut_at - 1]).unwrap();
+    assert_eq!(
+        (&cas["phase"], &cas["commit"]),
+        (&json!("landed"), &json!(commit))
+    );
+    repo.write(
+        ".oms/plan/progress.jsonl",
+        format!("{}\n", lines[..cut_at].join("\n")),
+    );
+    git_out(&repo, &["read-tree", &base]);
+    assert_ne!(git_out(&repo, &["status", "--porcelain"]), "");
+    // The killed committer also left the index lock it held.
+    let index_lock = repo.0.join(".git/index.lock");
+    fs::write(&index_lock, b"").unwrap();
+    let locked = FeedbackMock::new("base-drift-ff-lost");
+    let out = drive(&locked, &repo, "result-run", "1");
+    assert_eq!(out.0, 3, "{out:?}");
+    assert_eq!(
+        last_reason(&repo, "result-run"),
+        Some(json!("commit-recovery-failed"))
+    );
+    assert!(String::from_utf8_lossy(&out.2).contains("intent-index-locked"));
+    assert!(index_lock.exists(), "the foreign index lock is preserved");
+    assert_eq!(git_out(&repo, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(committed(&repo), 0);
+    assert_eq!(FeedbackMock::count(&locked.sends), 0);
+    assert_eq!(FeedbackMock::count(&locked.lands), 0);
+    // Once the operator clears the stale lock, the same intent is adopted.
+    fs::remove_file(&index_lock).unwrap();
+    let recovered = FeedbackMock::new("base-drift-ff-lost");
+    let out = drive(&recovered, &repo, "result-run", "1");
+    assert_eq!(out.0, 3, "{out:?}");
+    assert_eq!(
+        last_reason(&repo, "result-run"),
+        Some(json!("cycles-exhausted"))
+    );
+    assert_eq!(git_out(&repo, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(
+        git_out(&repo, &["rev-list", "--count", &format!("{base}..HEAD")]),
+        "1"
+    );
+    assert_eq!(git_out(&repo, &["status", "--porcelain"]), "");
+    assert_eq!(committed(&repo), 1);
+    assert_eq!(FeedbackMock::count(&recovered.sends), 0);
+    assert_eq!(FeedbackMock::count(&recovered.lands), 0);
+    assert_eq!(rows_of(&repo, "goal-cycle", "result-run"), spent);
+
     for (subcase, env_timeout) in [("env-90s", "90s"), ("env-2h", "2h"), ("env-bad", "bad")] {
         let mut child = Command::new(std::env::current_exe().unwrap());
         for (key, _) in std::env::vars_os().filter(|(k, _)| ambient(k)) {
@@ -2040,6 +2307,8 @@ fn plan_run_retains_exact_running_lease_on_unknown_worker_outcome() {
         ("unknown-after-start-error", true),
         ("unknown-after-start-timeout", false),
         ("unknown-after-start-timeout", true),
+        ("unknown-after-start-stop", false),
+        ("unknown-after-start-stop", true),
     ] {
         let mock = FeedbackMock::new(mode);
         let repo = mock.fixture();
@@ -2077,6 +2346,36 @@ fn plan_run_retains_exact_running_lease_on_unknown_worker_outcome() {
             run(&["--id", "fresh"])
         };
         assert_ne!(out.0, 0, "{out:?}");
+        let stopped = mode == "unknown-after-start-stop";
+        if stopped {
+            // An interrupt after physical start is a cancellation, not a failure.
+            assert_eq!(out.0, 130, "{out:?}");
+        }
+        let started_calls = || {
+            oms_command_telemetry::store::physical::load(&repo.0, &AtomicBool::new(false))
+                .unwrap()
+                .iter()
+                .filter(|call| call.identity.task_id.as_deref() == Some("fresh"))
+                .map(|call| call.identity.clone())
+                .collect::<Vec<_>>()
+        };
+        let receipts = || {
+            oms_command_telemetry::store::usage::load(&repo.0)
+                .unwrap()
+                .calls
+                .into_iter()
+                .map(|call| call.receipt)
+                .collect::<Vec<_>>()
+        };
+        let calls = started_calls();
+        assert_eq!(calls.len(), usize::from(stopped), "{mode}");
+        let accounted = receipts();
+        assert!(
+            accounted
+                .iter()
+                .all(|receipt| receipt.cleanup_complete != Some(true)),
+            "{mode}: {accounted:?}"
+        );
         let running = mock.plan(&repo.0, &["show", "--id", "fresh"]);
         assert_eq!(running["state"], "running");
         assert!(!running["lease_id"].as_str().unwrap().is_empty());
@@ -2087,6 +2386,9 @@ fn plan_run_retains_exact_running_lease_on_unknown_worker_outcome() {
         assert_eq!(held["lease_id"], running["lease_id"]);
         assert_eq!(held["delegate_result"], running["delegate_result"]);
         assert_eq!(FeedbackMock::count(&mock.lands), 0);
+        // The started call stays open: no usage closure or cleanup is invented.
+        assert_eq!(started_calls(), calls, "{mode}");
+        assert_eq!(receipts(), accounted, "{mode}");
     }
 }
 

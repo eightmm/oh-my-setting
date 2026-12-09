@@ -2431,10 +2431,22 @@ esac
 
     let after_push = run("publish", &request, "after-push", Some(&intent_sha));
     assert_ne!(after_push.0, 0, "{after_push:?}");
+    let verified_push = fs::read(repo.join(".oms/verify-count")).unwrap();
     assert_eq!(load_intent().get("phase").text(), Some("pushing"));
     assert_eq!(fs::read_to_string(home.join("push")).unwrap(), head);
     assert!(!home.join("pr-created").exists());
+    // The remote push effect landed before producer completion.
     assert_eq!(run("observe", &request, "", Some(&intent_sha)), prepared);
+    assert_eq!(load_intent().get("phase").text(), Some("pushing"));
+    assert_eq!(
+        fs::read_to_string(home.join("push-calls")).unwrap(),
+        "push\n"
+    );
+    assert!(!home.join("pr-create-calls").exists());
+    assert_eq!(
+        fs::read(repo.join(".oms/verify-count")).unwrap(),
+        verified_push
+    );
     fs::write(home.join("base-tip"), &head).unwrap();
     let drift = run("publish", &request, "", Some(&intent_sha));
     assert_ne!(drift.0, 0, "{drift:?}");
@@ -2468,6 +2480,11 @@ esac
         0
     );
     assert!(!home.join("pr-created").exists());
+    // Refused retries after the push effect never verify.
+    assert_eq!(
+        fs::read(repo.join(".oms/verify-count")).unwrap(),
+        verified_push
+    );
     let after_create = run("publish", &request, "", Some(&intent_sha));
     assert_ne!(after_create.0, 0, "{after_create:?}");
     assert_eq!(load_intent().get("phase").text(), Some("creating"));
@@ -2476,10 +2493,23 @@ esac
         fs::read_to_string(home.join("pr-create-calls")).unwrap(),
         "create\n"
     );
+    // The PR exists remotely, but the producer never completed its intent:
+    // later recovery replays it without another verification or effect.
+    assert_eq!(
+        fs::read_to_string(home.join("push-calls")).unwrap(),
+        "push\n"
+    );
+    // The armed retry verified once more, before its create effect only.
+    let verified_intent = fs::read(repo.join(".oms/verify-count")).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&verified_intent).lines().count(),
+        String::from_utf8_lossy(&verified_push).lines().count() + 1
+    );
     assert_ne!(
         run("publish", &request, "hidden-pr", Some(&intent_sha)).0,
         0
     );
+    assert_eq!(load_intent().get("phase").text(), Some("creating"));
     let attempt_path = PathBuf::from(format!("{}.pr-attempted", intent_path.display()));
     let held_attempt = home.join("held-pr-attempt");
     fs::rename(&attempt_path, &held_attempt).unwrap();
@@ -2508,6 +2538,7 @@ esac
         fs::read(repo.join(".oms/verify-count")).unwrap(),
         verifies_before
     );
+    assert_eq!(verifies_before, verified_intent);
     advanced.set("number", 20usize);
     advanced.set("url", "https://github.com/example/project/pull/20");
     response(&advanced);

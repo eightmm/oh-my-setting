@@ -3872,6 +3872,9 @@ mod tests {
         worker_return: AtomicBool,
         cleanup: AtomicBool,
         ci_interrupted: AtomicBool,
+        /// Dies at the first worker failure-ledger check: after the cycle
+        /// reserve, before the claim, the worker-call intent and launch.
+        cut_before_claim: AtomicBool,
     }
     impl oms_command_plan::Services for AdaptiveHost {
         fn group_membership_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
@@ -3957,6 +3960,13 @@ mod tests {
             stop: &AtomicBool,
         ) -> Result<crate::CommandResult> {
             if call.tool == "fail-ledger" {
+                assert!(
+                    !(call.args.first().is_some_and(|arg| arg == "check")
+                        && self
+                            .cut_before_claim
+                            .swap(false, std::sync::atomic::Ordering::SeqCst)),
+                    "fixture cut after the autopilot cycle reserve"
+                );
                 // Only the discovery listing reads stdout; an empty ledger.
                 return Ok((0, b"[]".to_vec(), vec![]));
             }
@@ -4281,6 +4291,22 @@ mod tests {
                 .contains("outcome unknown")
         );
         assert_eq!(std::fs::read(&active).unwrap(), stored);
+        // Budget accounting for a cut right after the one-unit repair
+        // reservation, before any Plan repair claim: that unit stays spent.
+        ctx.append(
+            PROGRESS,
+            &json!({
+                "schema":1,"kind":"autopilot-candidate-repair-reserved",
+                "owner_id":row["owner_id"],"run_id":"prior-drive","budget_units":1,
+                "binding":{"task_id":"t1","task_sha256":"a".repeat(64)},
+            }),
+        )
+        .unwrap();
+        assert_eq!(crate::goal::spent_attempts(&restarted).unwrap(), 3);
+        assert_eq!(
+            adaptive::budget(&restarted, &row).unwrap()["cycles_spent"],
+            3
+        );
 
         tasks["tasks"]["t1"]
             .as_object_mut()
@@ -4616,6 +4642,70 @@ mod tests {
                 .count(),
             1
         );
+
+        // An ordinary first owner cycle cut after its reserve, before the claim
+        // and the worker-call intent: the spend stays and nothing launches.
+        let host = AdaptiveHost::default();
+        let (dir, row) = adaptive_fixture(&host, &stop);
+        let mut ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        ctx.owner_id = value::text(&row, "owner_id").into();
+        private(
+            &dir.plan("fixture-brief"),
+            b"Implement the scoped behavior.",
+        );
+        let added = Request::new(Action::Add)
+            .with("id", "t1")
+            .with("title", "one")
+            .with("brief-file", dir.plan("fixture-brief"))
+            .with("allowed", "src")
+            .with("verify", "bash tests/check.sh");
+        assert_eq!(ctx.action(&added).unwrap().code, 0);
+        let count = |kind: &str| {
+            ctx.rows(PROGRESS)
+                .unwrap()
+                .iter()
+                .filter(|r| {
+                    r["kind"] == kind
+                        && (r["contract_id"] == ctx.owner_id || r["owner_id"] == ctx.owner_id)
+                })
+                .count()
+        };
+        let ready = ctx.plan_value().unwrap()["tasks"]["t1"].clone();
+        host.cut_before_claim
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut drive = Args::default();
+        drive.set("to", "codex");
+        drive.set("max-cycles", "10");
+        drive.set("contract-id", &ctx.owner_id);
+        drive.set("run-id", "cut-worker");
+        drive.set(
+            "expected-ref",
+            format!("refs/heads/{}", value::text(&row, "branch")),
+        );
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::goal::execute(&ctx, &drive)
+        }));
+        assert!(cut.is_err());
+        assert_eq!(count("autopilot-cycle"), 1);
+        assert_eq!(count("autopilot-worker-call"), 0);
+        assert_eq!(adaptive::budget(&ctx, &row).unwrap()["cycles_spent"], 1);
+        assert_eq!(ctx.plan_value().unwrap()["tasks"]["t1"], ready);
+        assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Resume neither refunds the cut cycle nor relaunches on its own: the
+        // spent attempt holds for a parent decision with zero extra launch.
+        drive.set("run-id", "after-cut");
+        let resumed = crate::goal::execute(&ctx, &drive).unwrap();
+        assert_eq!(resumed.code, 3);
+        assert!(
+            String::from_utf8_lossy(&resumed.stdout).contains("reason=stuck"),
+            "{}",
+            String::from_utf8_lossy(&resumed.stdout)
+        );
+        assert_eq!(count("autopilot-cycle"), 1);
+        assert_eq!(count("autopilot-worker-call"), 0);
+        assert_eq!(adaptive::budget(&ctx, &row).unwrap()["cycles_spent"], 1);
+        assert_eq!(ctx.plan_value().unwrap()["tasks"]["t1"], ready);
+        assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -6963,6 +7053,21 @@ mod tests {
         let after_wake = load_checked_receipt(&dir.0).unwrap().unwrap().row;
         assert_eq!(after_wake["stage"], "driving");
         assert_eq!(ctx.plan_value().unwrap()["tasks"]["t1"]["state"], "ready");
+        // A legacy local receipt replays under its frozen contract: no silent
+        // upgrade to the strict candidate gate or another delivery mode.
+        assert_eq!(after_wake["contract"], row["contract"]);
+        assert_eq!(contract_digest(&after_wake), contract_digest(&row));
+        assert!(candidate_requirement(&after_wake).unwrap().is_none());
+        assert_eq!(after_wake["contract"]["review_mode"], "shadow");
+        assert_eq!(after_wake["contract"]["draft_pr"], false);
+        assert!(after_wake["contract"].get("land").is_none());
+        assert!(
+            ctx.plan_value().unwrap()["tasks"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|task| task.get("candidate_review_requirement").is_none())
+        );
         let reentries = std::fs::read_to_string(dir.plan("autopilot-reentries.jsonl")).unwrap();
         assert!(
             reentries.lines().any(|line| {
@@ -7070,6 +7175,36 @@ mod tests {
         );
         assert_eq!(services.provider_calls.load(SeqCst), provider_calls);
         assert_eq!(ctx.store.read(ACTIVE, 8 * MAX_FILE).unwrap(), plan_before);
+        // Its wake continuation never wakes either: the scheduler refuses it,
+        // and a direct continuation run records no approval and no effect.
+        let checked = load_checked_receipt(&dir.0).unwrap().unwrap();
+        assert!(
+            reentry_refusal(&dir.0, &checked, &services, &stop)
+                .unwrap()
+                .contains("parked")
+        );
+        let approvals_before =
+            std::fs::read(dir.plan("autopilot-approvals.jsonl")).unwrap_or_default();
+        let wake_argv: Vec<std::ffi::OsString> = approved_continuation(&stopped)
+            .unwrap()
+            .into_iter()
+            .skip(2)
+            .map(Into::into)
+            .collect();
+        let wake = Args::parse("autopilot", &wake_argv).unwrap();
+        let refused = execute(&ctx, &wake).err().unwrap();
+        assert!(refused.message.contains("parked"), "{}", refused.message);
+        assert!(services.draft_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(dir.plan("autopilot-run.json")).unwrap(),
+            stopped_before
+        );
+        assert_eq!(
+            std::fs::read(dir.plan("autopilot-approvals.jsonl")).unwrap_or_default(),
+            approvals_before
+        );
+        assert_eq!(services.provider_calls.load(SeqCst), provider_calls);
+        assert_eq!(ctx.store.read(ACTIVE, 8 * MAX_FILE).unwrap(), plan_before);
         dir.write_receipt(&publishing);
 
         services.cancel_next.store(true, SeqCst);
@@ -7148,6 +7283,14 @@ mod tests {
             publishing["publication"]["request"]
         );
         assert_eq!(done["publication"]["pr"]["number"], 19);
+        // The bound publish-only receipt keeps its frozen review/delivery mode.
+        assert_eq!(done["contract"], publishing["contract"]);
+        assert_eq!(contract_digest(&done), contract_digest(&publishing));
+        assert!(candidate_requirement(&done).unwrap().is_none());
+        assert_eq!(done["contract"]["review_mode"], "off");
+        assert_eq!(done["contract"]["draft_pr"], true);
+        assert!(done["contract"].get("land").is_none());
+        assert!(done["publication"].get("delivery").is_none());
         assert_eq!(
             *services.draft_calls.lock().unwrap(),
             [
