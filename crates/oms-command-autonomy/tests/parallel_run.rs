@@ -949,6 +949,37 @@ fn goal_drive_drains_external_reviews_without_spending_new_worker_attempts() {
     assert!(reservations(&repo).is_empty());
 }
 
+#[test]
+fn strict_review_holds_scope_and_resources_across_parallel_windows() {
+    if scrubbed_child("strict_review_holds_scope_and_resources_across_parallel_windows") {
+        return;
+    }
+    let repo = goal_fixture(&[
+        ("a", "src/"),
+        ("b", "src/"),
+        ("c", "docs/"),
+        ("d", "config/"),
+    ]);
+    let active = repo.0.join(ACTIVE);
+    let mut plan: Value = serde_json::from_slice(&fs::read(&active).unwrap()).unwrap();
+    plan["tasks"]["a"]["candidate_review_requirement"] = json!({
+        "version": 1, "mode": "gate", "admission_contract_sha256": "d".repeat(64)
+    });
+    plan["tasks"]["a"]["state"] = "review".into();
+    for id in ["a", "c"] {
+        plan["tasks"][id]["resources"] = json!(["workspace-cache"]);
+    }
+    fs::write(active, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let mock = Mock::default();
+    let (code, out, err) = run(&repo, &mock, &["--parallel", "--max-writers", "3"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(mock.started.lock().unwrap().as_slice(), ["d"]);
+    assert_eq!(state(&repo, "a")["state"], "review");
+    assert_eq!(state(&repo, "b")["state"], "ready");
+    assert_eq!(state(&repo, "c")["state"], "ready");
+    assert_eq!(state(&repo, "d")["state"], "review");
+}
+
 fn autopilot_parallel_fixture(tasks: &[(&str, &str, Option<&str>)]) -> Repo {
     let bare = tasks
         .iter()
