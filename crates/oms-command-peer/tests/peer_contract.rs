@@ -3732,6 +3732,31 @@ exec "$real_git" "$@"
                     }
                     fs::write(&active, review_plan).unwrap();
                     plan.execute(&land).unwrap();
+                    // Discovery reads gate proof only through the Plan's own check.
+                    let gate_basis = |snapshot: &oms_command_plan::Snapshot| {
+                        oms_command_plan::candidate_review::gate_projection(
+                            snapshot,
+                            snapshot.task("t1").unwrap(),
+                        )
+                        .unwrap()
+                        .unwrap()
+                        .text("basis")
+                        .to_owned()
+                    };
+                    let discovered = || {
+                        let section = oms_command_peer::review_discovery(
+                            &host.repo, &host.repo, host, 65536, &STOP,
+                        )
+                        .unwrap();
+                        section["items"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|item| item["kind"] == "candidate-review-gate")
+                            .cloned()
+                            .unwrap_or_else(|| panic!("no gate item in {section}"))
+                    };
+                    assert_eq!(gate_basis(&plan.load().unwrap()), "accepted-not-completed");
                     let landing = plan.load().unwrap().task("t1").unwrap().clone();
                     let receipt = json::receipt_digest(&landing).unwrap();
                     let landing_proof = host.repo.join(
@@ -3775,6 +3800,17 @@ exec "$real_git" "$@"
                     plan.execute(&finish).unwrap();
                     let done = plan.load().unwrap();
                     assert!(done.verified_done(done.task("t1").unwrap()));
+                    assert_eq!(gate_basis(&done), "exact-gate-proof");
+                    let exact = discovered();
+                    assert_eq!(exact["authority"], "exact-gate-proof");
+                    assert_eq!(
+                        exact["proof_sha256"],
+                        done.task("t1")
+                            .unwrap()
+                            .get("candidate_review_acceptance")
+                            .get("proof")
+                            .text("sha256")
+                    );
                     plan.check_landing_done(&done, "t1", Some(&fence), sha, base)
                         .unwrap();
                     assert!(
@@ -3785,6 +3821,13 @@ exec "$real_git" "$@"
                     assert!(plan.execute(&finish).is_err());
                     let done = plan.load().unwrap();
                     assert!(!done.verified_done(done.task("t1").unwrap()));
+                    assert_eq!(gate_basis(&done), "completion-unverified");
+                    let changed = discovered();
+                    assert_eq!(changed["authority"], "unverified-gate-record");
+                    assert_eq!(
+                        changed["ref"], exact["ref"],
+                        "same recorded proof reference"
+                    );
                     fs::write(&landing_proof, proof_bytes).unwrap();
                 }
             }

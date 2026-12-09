@@ -3992,6 +3992,7 @@ struct Planner {
     issue_reads: std::sync::atomic::AtomicUsize,
     acceptance_checks: std::sync::atomic::AtomicUsize,
     discovery_metrics: Option<oms_command_autonomy::Result<serde_json::Value>>,
+    discovery_reviews: Option<serde_json::Value>,
 }
 /// Treats every gid as the caller's private group, as a host account proof would
 /// for a default user, so group-writable Git metadata under umask 0002 is trusted.
@@ -4038,6 +4039,11 @@ impl Services for Planner {
             && let Some(observed) = &self.discovery_metrics
         {
             return observed.clone();
+        }
+        if section == "reviews"
+            && let Some(observed) = &self.discovery_reviews
+        {
+            return Ok(observed.clone());
         }
         Err(oms_command_autonomy::Error::new(
             2,
@@ -4240,6 +4246,7 @@ impl Repo {
             issue_reads: 0.into(),
             acceptance_checks: 0.into(),
             discovery_metrics: None,
+            discovery_reviews: None,
         }
     }
 }
@@ -4262,9 +4269,10 @@ fn intake(tool: &str, repo: &Repo, services: &Planner, args: &[&str]) -> (i32, S
     )
 }
 
-/// Consumer contract only: a fixed metrics section reaches the packet, prompt
-/// and citation check. Producer regressions are anchored by the native test
-/// `autonomy_metrics_discovery_reports_retained_evidence_and_gaps` in oms.
+/// Consumer contract only: fixed metrics and reviews sections reach the
+/// packet, prompt and citation check. Producer regressions are anchored by the
+/// native tests `autonomy_metrics_discovery_reports_retained_evidence_and_gaps`
+/// and `autonomy_reviews_discovery_binds_findings_to_current_sources` in oms.
 #[test]
 fn discovery_metrics_reach_the_planner_prompt_and_citation_check() {
     if scrubbed_child("discovery_metrics_reach_the_planner_prompt_and_citation_check") {
@@ -4280,8 +4288,14 @@ fn discovery_metrics_reach_the_planner_prompt_and_citation_check() {
             "expected_cost": "One check", "duplicate_disposition": "new",
         })
     };
+    let finding = "review:0123456789abcdef";
     let answer = json!({
-        "candidates": [candidate("recorded", &reference), candidate("invented", "metrics:unknown")],
+        "candidates": [
+            candidate("recorded", &reference),
+            candidate("invented", "metrics:unknown"),
+            candidate("reviewed", finding),
+            candidate("unreviewed", "review:fedcba9876543210"),
+        ],
         "tasks": [],
     });
     let mut planner = repo.planner(&answer.to_string());
@@ -4290,6 +4304,12 @@ fn discovery_metrics_reach_the_planner_prompt_and_citation_check() {
         "items": [{"kind": "retained-panel-aggregate", "ref": reference, "implementation":{"failed":1}}],
     });
     planner.discovery_metrics = Some(Ok(metrics.clone()));
+    let reviews = json!({
+        "status": "available", "reason": null, "coverage": {"complete": false, "selected": 1},
+        "items": [{"kind": "historical-review-finding", "authority": "advisory-history",
+            "ref": finding, "basis": "stale", "severity": "blocking"}],
+    });
+    planner.discovery_reviews = Some(reviews.clone());
     let (code, out, err) = intake("plan-from-spec", &repo, &planner, &["--discover"]);
     assert_eq!(code, 0, "{out}{err}");
     let report_path = |label| {
@@ -4299,15 +4319,22 @@ fn discovery_metrics_reach_the_planner_prompt_and_citation_check() {
     };
     let packet = json_file(report_path("plan-from-spec: evidence packet: "));
     assert_eq!(packet["sections"]["metrics"], metrics);
-    assert_eq!(packet["sections"]["reviews"]["status"], "unavailable");
+    assert_eq!(packet["sections"]["reviews"], reviews);
     let report = json_file(report_path("plan-from-spec: candidate report: "));
+    let statuses = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["disposition_status"].as_str().unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(
-        report["candidates"][0]["disposition_status"],
-        "eligible_no_task"
-    );
-    assert_eq!(
-        report["candidates"][1]["disposition_status"],
-        "unresolved_evidence_report_only"
+        statuses,
+        [
+            "eligible_no_task",
+            "unresolved_evidence_report_only",
+            "eligible_no_task",
+            "unresolved_evidence_report_only",
+        ]
     );
     let plan_dir = repo.0.join(".oms/plan");
     let transported = fs::read_dir(plan_dir).unwrap().any(|entry| {
