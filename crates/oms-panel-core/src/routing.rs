@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 mod enumerate;
 pub use enumerate::{
     DEFAULT_CATALOG_MAX_AGE_SECONDS, EnumerationOutcome, EnumerationRequest, MAX_TUPLE_CANDIDATES,
-    PhysicalRoute, PoolRow, StrictEffortMode, StrictRoute, TupleEnumeration, TuplePins, TupleRow,
-    TupleStatus, enumerate_tuples, resolve_strict_route,
+    PhysicalRoute, PlannedLaunch, PoolRow, ShadowCheck, ShadowStatus, StrictEffortMode,
+    StrictRoute, TupleEnumeration, TuplePins, TupleRow, TupleStatus, enumerate_tuples,
+    resolve_strict_route, shadow_strict_route, shadow_unresolved, strict_entry_id,
 };
 
 pub const TIERS: &[&str] = &["light", "routine", "deep", "frontier"];
@@ -3389,6 +3390,194 @@ mod tests {
         .unwrap();
         assert_eq!(strict.resolved.effort.as_deref(), Some("high"));
         assert!(strict.served.is_none());
+    }
+    #[test]
+    fn strict_shadow_identifies_entry_and_compares_planned_launch() {
+        let now = crate::timestamp();
+        let policy = enum_policy("routine", enum_routine());
+        let mut inputs = enum_inputs(now);
+        inputs.accounts = Some(Accounts {
+            providers: BTreeMap::from([(
+                "claude".into(),
+                ProviderAccounts {
+                    policy: "ordered".into(),
+                    accounts: vec![Account {
+                        id: "seat".into(),
+                        home: PathBuf::from("/nonexistent"),
+                    }],
+                },
+            )]),
+        });
+        // Identification only: the legacy tuple names one entry or none.
+        assert_eq!(
+            strict_entry_id(&policy, "worker", "claude", "claude-opus-5-5", "medium").unwrap(),
+            "opus-medium"
+        );
+        for (model, effort) in [("claude-opus-5-5", "high"), ("claude-opus-5-5", "auto")] {
+            assert_eq!(
+                strict_entry_id(&policy, "worker", "claude", model, effort)
+                    .unwrap_err()
+                    .to_string(),
+                "strict_entry_unmatched"
+            );
+        }
+        let mut twins = enum_routine();
+        twins
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"opus-read","provider":"claude",
+            "model":"claude-opus-5-5","effort":"medium","access":"read"}));
+        let twins = enum_policy("routine", twins);
+        assert_eq!(
+            strict_entry_id(&twins, "worker", "claude", "claude-opus-5-5", "medium")
+                .unwrap_err()
+                .to_string(),
+            "strict_entry_ambiguous"
+        );
+        assert!(
+            strict_entry_id(
+                &Policy::bundled().unwrap(),
+                "worker",
+                "codex",
+                "gpt-6.1-terra",
+                "medium"
+            )
+            .is_err()
+        );
+        let mut request = enum_request("worker", now);
+        assert_eq!(
+            shadow_strict_route(
+                &policy,
+                &request,
+                &inputs,
+                "claude",
+                "claude-opus-5-5",
+                "medium"
+            )
+            .unwrap_err()
+            .to_string(),
+            "account_unbound_before_launch"
+        );
+        request.pins.account = Some("seat".into());
+        let strict = shadow_strict_route(
+            &policy,
+            &request,
+            &inputs,
+            "claude",
+            "claude-opus-5-5",
+            "medium",
+        )
+        .unwrap();
+        assert_eq!(
+            strict,
+            resolve_strict_route(&policy, &request, &inputs, "opus-medium", "seat").unwrap()
+        );
+        let planned = |account: Option<&str>, access: &str| PlannedLaunch {
+            provider: "claude".into(),
+            model: Some("claude-opus-5-5".into()),
+            effort: Some("medium".into()),
+            account: account.map(str::to_owned),
+            access: access.into(),
+        };
+        let check = strict.shadow_planned(&planned(Some("seat"), "read"));
+        assert_eq!(
+            (
+                check.status,
+                check.observation,
+                check.differs.len(),
+                check.unknown.len()
+            ),
+            (ShadowStatus::Match, "planned_launch", 0, 0)
+        );
+        let check = strict.shadow_planned(&planned(Some("other"), "read"));
+        assert_eq!(
+            (check.status, check.differs),
+            (ShadowStatus::Mismatch, vec!["account"])
+        );
+        let check = strict.shadow_planned(&planned(None, "read"));
+        assert_eq!(
+            (check.status, check.unknown),
+            (ShadowStatus::Unknown, vec!["account"])
+        );
+        let check = strict.shadow_planned(&planned(None, "write"));
+        assert_eq!(
+            (check.status, check.differs, check.unknown),
+            (ShadowStatus::Mismatch, vec!["access"], vec!["account"])
+        );
+        let mut omitted = planned(Some("seat"), "read");
+        omitted.model = None;
+        omitted.effort = None;
+        assert_eq!(
+            strict.shadow_planned(&omitted).differs,
+            vec!["model", "effort"]
+        );
+        // Served observation stays distinct from nothing observed.
+        let unseen = strict.shadow_served(None);
+        assert_eq!(
+            (unseen.status, unseen.observation, unseen.unknown),
+            (ShadowStatus::Unknown, "not_observed", vec!["served"])
+        );
+        let served = strict.shadow_served(Some(&strict.resolved));
+        assert_eq!(
+            (served.status, served.observation),
+            (ShadowStatus::Match, "served_receipt")
+        );
+        let mut drifted = strict.resolved.clone();
+        drifted.model = "claude-sonnet-5-6".into();
+        let served = strict.shadow_served(Some(&drifted));
+        assert_eq!(
+            (served.status, served.differs),
+            (ShadowStatus::Mismatch, vec!["model"])
+        );
+        let evidence = strict
+            .shadow_evidence(&planned(Some("seat"), "read"), None)
+            .unwrap();
+        assert_eq!(evidence["status"], "match");
+        assert_eq!(evidence["served"]["observation"], "not_observed");
+        assert_eq!(
+            serde_json::from_value::<StrictRoute>(evidence["route"].clone()).unwrap(),
+            strict
+        );
+        assert_eq!(shadow_unresolved("x")["status"], "unknown");
+    }
+    #[test]
+    fn strict_shadow_fixed_profile_takes_no_explicit_effort() {
+        let policy = enum_policy(
+            "routine",
+            json!([{"id":"orchestrator","provider":"antigravity","model":"gemini-pro-orchestrator","access":"read"},
+                   {"id":"carbon","provider":"antigravity","model":"gemini-4-carbon-high","access":"read"}]),
+        );
+        assert_eq!(
+            strict_entry_id(
+                &policy,
+                "worker",
+                "antigravity",
+                "gemini-pro-orchestrator",
+                "auto"
+            )
+            .unwrap(),
+            "orchestrator"
+        );
+        assert!(
+            strict_entry_id(
+                &policy,
+                "worker",
+                "antigravity",
+                "gemini-pro-orchestrator",
+                "high"
+            )
+            .is_err()
+        );
+        // A base model plus effort and its exact selector name the same entry.
+        for (model, effort) in [("gemini-4-carbon", "high"), ("gemini-4-carbon-high", "")] {
+            assert_eq!(
+                strict_entry_id(&policy, "worker", "antigravity", model, effort).unwrap(),
+                "carbon"
+            );
+        }
+        assert!(
+            strict_entry_id(&policy, "worker", "antigravity", "gemini-4-carbon", "low").is_err()
+        );
     }
     #[test]
     fn tuple_enumeration_keeps_distinct_tuples_and_filters_exact_pins() {

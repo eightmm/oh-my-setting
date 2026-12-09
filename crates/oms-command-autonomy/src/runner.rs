@@ -1,8 +1,9 @@
 //! One authorized plan task, with an exact lease and one durable landing repair.
 use crate::cli::Args;
 use crate::planning::{ProviderWall, invoke, invoke_provider, strings};
+use crate::services::{PlannedLaunch, StrictRouteRequest, StrictRouteShadow};
 use crate::storage::{Context, MAX_FILE, MAX_LEDGER, PROGRESS};
-use crate::{Error, Output, Result, require, value, verify};
+use crate::{Error, ModelRoute, Output, Result, require, value, verify};
 use oms_command_plan::{Action, Request};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -162,12 +163,14 @@ fn feedback_claim(
 /// Feedback consumption is opt-in on an already reviewed task. The durable
 /// claim precedes Repair and every possible provider send; an interrupted claim
 /// remains spent even when the send acknowledgement was lost.
+#[allow(clippy::too_many_arguments)]
 fn repair_feedback(
     ctx: &Context<'_>,
     args: &Args,
     task: &Value,
     expected: &oms_command_plan::ReviewFence,
     route: &Value,
+    strict: Option<&StrictRouteShadow>,
     wall: ProviderWall,
     intent: Option<&Value>,
 ) -> Result<Option<Output>> {
@@ -254,6 +257,7 @@ fn repair_feedback(
         args,
         &repair_task,
         route,
+        strict,
         0,
         absolute.to_str(),
         head,
@@ -408,12 +412,53 @@ fn route(ctx: &Context<'_>, task: &Value, args: &Args) -> Result<Value> {
     let raw = oms_command_task::json::encode(&resolved);
     value::parse(&raw)
 }
+/// Shadow only: a host error becomes unresolved evidence, never a refusal.
+fn strict_route(ctx: &Context<'_>, role: &str, resolved: &ModelRoute) -> Option<StrictRouteShadow> {
+    let request = StrictRouteRequest {
+        role: if role.is_empty() { "worker" } else { role },
+        route: resolved,
+        // No plan-run surface pins an account; the launcher binds one later.
+        account: None,
+    };
+    ctx.services
+        .resolve_strict_route(&ctx.repo, &request, ctx.interrupted)
+        .unwrap_or_else(|error| Some(StrictRouteShadow::Unresolved(error.message)))
+}
+/// Compare the strict shadow route with the exact argv about to be sent.
+/// The result is evidence only; the call, its argv and environment are unchanged.
+fn strict_preflight(
+    ctx: &Context<'_>,
+    call: &[std::ffi::OsString],
+    strict: &StrictRouteShadow,
+) -> Value {
+    let option = |name: &str| {
+        call.windows(2)
+            .find(|pair| pair[0] == name)
+            .map_or("", |pair| pair[1].to_str().unwrap_or_default())
+    };
+    let launch = PlannedLaunch {
+        provider: option("--to"),
+        model: option("--model"),
+        reasoning_effort: option("--reasoning-effort"),
+        // Plan delegation refuses read-only roles and routes as a writer.
+        role: "worker",
+        account: None,
+        // Strict routes are read-only; this launch writes, which is recorded.
+        access: "write",
+    };
+    ctx.services
+        .strict_route_preflight(strict, &launch, ctx.interrupted)
+        .unwrap_or_else(
+            |error| json!({"schema":1,"mode":"shadow","status":"unknown","reason":error.message}),
+        )
+}
 #[allow(clippy::too_many_arguments)]
 fn delegate(
     ctx: &Context<'_>,
     args: &Args,
     task: &Value,
     route: &Value,
+    strict: Option<&StrictRouteShadow>,
     repair: u64,
     artifact: Option<&str>,
     head: &str,
@@ -482,11 +527,15 @@ fn delegate(
         ]);
     }
     let operation = operation.to_owned();
+    let shadow = strict.map(|strict| strict_preflight(ctx, &call, strict));
     let mut dispatch = Value::Null;
     if !ctx.owner_id.is_empty() {
         dispatch = json!({"schema":1,"kind":"autopilot-worker-call","phase":"intent","owner_id":ctx.owner_id,"run_id":ctx.run_id,
             "operation_id":operation,"plan_id":task["plan_id"],"task_id":id,"task_sha256":crate::adaptive::worker_contract(task)?,
             "lease_id":task["lease_id"],"lease_epoch":task["lease_epoch"],"head":head,"route":route,"ts":value::now()});
+        if let Some(shadow) = &shadow {
+            dispatch["strict_route"] = shadow.clone();
+        }
         let _lock = ctx.lock(PROGRESS)?;
         ctx.append(PROGRESS, &dispatch)?;
     }
@@ -522,7 +571,7 @@ fn delegate(
             args.values["resume-repair-seed"].clone(),
         ));
     }
-    let output = invoke_provider(ctx, "peer-delegate", call, wall, environment)?;
+    let mut output = invoke_provider(ctx, "peer-delegate", call, wall, environment)?;
     if !dispatch.is_null() {
         dispatch["phase"] = "returned".into();
         dispatch["exit"] = output.code.into();
@@ -538,6 +587,14 @@ fn delegate(
         dispatch["ts"] = value::now().into();
         let _lock = ctx.lock(PROGRESS)?;
         ctx.append(PROGRESS, &dispatch)?;
+    }
+    // Shown only after failure classification read the provider's own text.
+    if let Some(shadow) = &shadow {
+        let line = format!(
+            "plan-run: strict-route shadow status={}\n",
+            value::text(shadow, "status")
+        );
+        output.stdout.splice(0..0, line.into_bytes());
     }
     let review = if output.code == 0 {
         crate::checkpoint(ctx.interrupted)?;
@@ -955,6 +1012,9 @@ pub(crate) fn run_task(
                 "seeded repair route changed after reservation",
             )?;
         }
+        // Kept beside the route: the route Value, its digest and reserved
+        // repair equality stay byte-identical with or without a strict policy.
+        let strict = strict_route(ctx, value::text(&task, "role"), &resolved);
         let provider = value::text(&route, "provider");
         if let Some(excerpt) = context_pack(ctx, args)? {
             excerpt.check_task(&ctx.state, &value::plan(&task)?, provider, true)?;
@@ -1096,6 +1156,7 @@ pub(crate) fn run_task(
                 args,
                 &task,
                 &route,
+                strict.as_ref(),
                 if resume { 0 } else { repair },
                 review_artifact,
                 base,
@@ -1190,8 +1251,16 @@ pub(crate) fn run_task(
         };
         if let Some(expected) = expected.as_ref()
             && task.get("candidate_review_requirement").is_none()
-            && let Some(repaired) =
-                repair_feedback(ctx, args, &task, expected, &route, wall, intent)?
+            && let Some(repaired) = repair_feedback(
+                ctx,
+                args,
+                &task,
+                expected,
+                &route,
+                strict.as_ref(),
+                wall,
+                intent,
+            )?
         {
             output.append(repaired);
             return Ok(output);
@@ -1234,6 +1303,7 @@ pub(crate) fn run_task(
                     args,
                     &repair_task,
                     &route,
+                    strict.as_ref(),
                     0,
                     absolute.to_str(),
                     &land_base,
@@ -1710,4 +1780,186 @@ pub(crate) fn terminalize_repair(
         "failed repair did not converge to the blocked receipt",
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::Invocation;
+    use crate::{CommandResult, Services};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Default)]
+    struct Host {
+        calls: Mutex<Vec<Invocation>>,
+        launches: Mutex<Vec<String>>,
+        classified: Mutex<Vec<String>>,
+        seam_down: bool,
+    }
+    impl oms_command_plan::Services for Host {}
+    impl Services for Host {
+        fn invoke(&self, call: &Invocation, _: &AtomicBool) -> Result<CommandResult> {
+            self.calls.lock().unwrap().push(call.clone());
+            Ok((1, b"peer output\n".to_vec(), Vec::new()))
+        }
+        fn classify_autonomy_failure(&self, text: &str, exit: i32) -> Result<Value> {
+            self.classified
+                .lock()
+                .unwrap()
+                .push(format!("{exit}:{text}"));
+            Ok(json!({"code":"unknown_failure","retryable":false}))
+        }
+        fn strict_route_preflight(
+            &self,
+            strict: &StrictRouteShadow,
+            launch: &PlannedLaunch<'_>,
+            _: &AtomicBool,
+        ) -> Result<Value> {
+            self.launches.lock().unwrap().push(format!(
+                "{}|{}|{}|{}|{:?}|{}",
+                launch.provider,
+                launch.model,
+                launch.reasoning_effort,
+                launch.role,
+                launch.account,
+                launch.access
+            ));
+            if self.seam_down {
+                return Err(Error::new(2, "seam down"));
+            }
+            Ok(match strict {
+                StrictRouteShadow::Resolved(_) => {
+                    json!({"schema":1,"mode":"shadow","status":"mismatch"})
+                }
+                StrictRouteShadow::Unresolved(reason) => {
+                    json!({"schema":1,"mode":"shadow","status":"unknown","reason":reason})
+                }
+            })
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// One delegation per strict shadow state: the provider launch, its argv
+    /// and environment never change; only evidence is added when opted in.
+    #[test]
+    fn strict_shadow_records_evidence_without_changing_the_single_launch() {
+        let dir = std::env::temp_dir().join(value::random("oms-runner-strict-").unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let repo = std::fs::canonicalize(&dir).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let hex = |n: usize| "a".repeat(n);
+        let task = json!({"id":"t1","plan_id":format!("plan_{}", hex(32)),"task_sha256":hex(64),
+            "lease_id":format!("lease_{}", hex(32)),"lease_epoch":1,"role":"builder","title":"t"});
+        let route = json!({"provider":"codex","model":"gpt-6.1-terra","fallback_model":"",
+            "reasoning_effort":"medium","workload":"standard","fallback_effort":""});
+        let args = Args::default();
+        let stop = AtomicBool::new(false);
+        let resolved = StrictRouteShadow::Resolved(json!({"schema":2}));
+        let unresolved = StrictRouteShadow::Unresolved("account_unbound_before_launch".into());
+        let cases: [(&str, Option<&StrictRouteShadow>, bool); 4] = [
+            ("legacy", None, false),
+            ("resolved", Some(&resolved), false),
+            ("unresolved", Some(&unresolved), false),
+            ("seam-down", Some(&resolved), true),
+        ];
+        let mut launches = Vec::new();
+        for (case, (run, strict, seam_down)) in cases.into_iter().enumerate() {
+            let host = Host {
+                seam_down,
+                ..Host::default()
+            };
+            let mut ctx = Context::new(repo.clone(), repo.clone(), &host, &stop).unwrap();
+            ctx.owner_id = "owner".into();
+            ctx.run_id = "run".into();
+            let (output, review) = delegate(
+                &ctx,
+                &args,
+                &task,
+                &route,
+                strict,
+                0,
+                None,
+                &head,
+                ProviderWall::Unpinned,
+                "op_fixed",
+            )
+            .unwrap();
+            assert_eq!((output.code, review.is_none()), (1, true), "{run}");
+            let calls = host.calls.lock().unwrap().clone();
+            assert_eq!(calls.len(), 1, "{run}: exactly one physical call");
+            assert_eq!(calls[0].tool, "peer-delegate");
+            // Failure classification never sees the shadow evidence.
+            let classified = host.classified.lock().unwrap().clone();
+            assert_eq!(classified, ["1:peer output\n"], "{run}");
+            launches.push((
+                calls[0].args.clone(),
+                calls[0].environment.clone(),
+                classified,
+            ));
+            let rows = ctx.rows(PROGRESS).unwrap();
+            assert_eq!(rows.len(), 2 * (case + 1), "{run}");
+            let rows = &rows[2 * case..];
+            assert_eq!(rows[0]["route"], route, "{run}: route is never rewritten");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let checked = host.launches.lock().unwrap().clone();
+            match strict {
+                None => {
+                    assert!(checked.is_empty());
+                    assert!(rows.iter().all(|r| r.get("strict_route").is_none()));
+                    assert_eq!(stdout, "peer output\n");
+                }
+                Some(_) => {
+                    // The comparison reads the argv about to be sent; the
+                    // launcher binds the account later and always writes.
+                    assert_eq!(checked, ["codex|gpt-6.1-terra|medium|worker|None|write"]);
+                    let expected = match (run, seam_down) {
+                        (_, true) => {
+                            json!({"schema":1,"mode":"shadow","status":"unknown","reason":"seam down"})
+                        }
+                        ("unresolved", _) => json!({"schema":1,"mode":"shadow","status":"unknown",
+                            "reason":"account_unbound_before_launch"}),
+                        _ => json!({"schema":1,"mode":"shadow","status":"mismatch"}),
+                    };
+                    assert_eq!(rows[0]["strict_route"], expected, "{run}");
+                    assert_eq!(
+                        stdout,
+                        format!(
+                            "plan-run: strict-route shadow status={}\npeer output\n",
+                            value::text(&expected, "status")
+                        )
+                    );
+                }
+            }
+        }
+        assert!(
+            launches.windows(2).all(|pair| pair[0] == pair[1]),
+            "strict shadow changed the physical argv, environment or failure input"
+        );
+        let host = Host::default();
+        let ctx = Context::new(repo.clone(), repo.clone(), &host, &stop).unwrap();
+        let legacy = ModelRoute {
+            provider: "codex".into(),
+            model_class: "explicit".into(),
+            primary: "gpt-6.1-terra".into(),
+            fallback: String::new(),
+            effort: "medium".into(),
+            fallback_effort: String::new(),
+        };
+        // A host without a strict policy keeps the legacy path.
+        assert_eq!(strict_route(&ctx, "", &legacy), None);
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
 }

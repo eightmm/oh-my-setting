@@ -330,6 +330,92 @@ fn text_of(value: &Value, key: &str) -> String {
         .to_owned()
 }
 
+/// Read-only enumeration request for a strict shadow route. The legacy launch
+/// already sends this task to its provider, so that provider is the only
+/// approved data destination; nothing here widens access.
+fn strict_enumeration_request(
+    request: &oms_command_autonomy::StrictRouteRequest<'_>,
+) -> oms_panel_core::routing::EnumerationRequest {
+    let provider = &request.route.provider;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut enumeration =
+        oms_panel_core::routing::EnumerationRequest::new(provider, request.role, "read", now);
+    enumeration.pins.provider = Some(provider.clone());
+    enumeration.pins.account = request.account.map(str::to_owned);
+    enumeration.data_destinations = Some([provider.clone()].into());
+    enumeration
+}
+/// Identify the strict route of an already resolved legacy route; every
+/// refusal is kept as an unresolved reason, never a reselection.
+fn strict_shadow_route(
+    policy: &oms_panel_core::routing::Policy,
+    request: &oms_panel_core::routing::EnumerationRequest,
+    inputs: &oms_panel_core::routing::RoutingInputs,
+    route: &oms_command_autonomy::ModelRoute,
+) -> oms_command_autonomy::StrictRouteShadow {
+    use oms_command_autonomy::StrictRouteShadow;
+    oms_panel_core::routing::shadow_strict_route(
+        policy,
+        request,
+        inputs,
+        &route.provider,
+        &route.primary,
+        &route.effort,
+    )
+    .and_then(|strict| {
+        serde_json::to_value(strict).map_err(|_| oms_panel_core::Error::new("invalid strict route"))
+    })
+    .map_or_else(
+        |error| StrictRouteShadow::Unresolved(error.message),
+        StrictRouteShadow::Resolved,
+    )
+}
+/// The physical model/effort the peer transport derives from the runner's
+/// exact argv values, computed by peer's own route functions without a call.
+fn planned_physical_launch(
+    source: &Path,
+    launch: &oms_command_autonomy::PlannedLaunch<'_>,
+) -> Result<oms_panel_core::routing::PlannedLaunch, oms_panel_core::Error> {
+    let route = oms_command_peer::providers::resolve_route(
+        source,
+        launch.provider,
+        launch.model,
+        launch.reasoning_effort,
+        launch.role,
+    )
+    .map_err(|e| {
+        oms_panel_core::Error::new(format!("physical route unavailable: {}", e.message))
+    })?;
+    Ok(oms_panel_core::routing::PlannedLaunch {
+        model: oms_command_peer::providers::physical_model_argument(&route),
+        effort: oms_command_peer::providers::physical_effort_argument(&route),
+        provider: route.provider,
+        account: launch.account.map(str::to_owned),
+        access: launch.access.into(),
+    })
+}
+fn strict_preflight_evidence(
+    source: &Path,
+    strict: &oms_command_autonomy::StrictRouteShadow,
+    launch: &oms_command_autonomy::PlannedLaunch<'_>,
+) -> Result<Value, oms_panel_core::Error> {
+    match strict {
+        oms_command_autonomy::StrictRouteShadow::Unresolved(reason) => {
+            Ok(oms_panel_core::routing::shadow_unresolved(reason))
+        }
+        oms_command_autonomy::StrictRouteShadow::Resolved(value) => {
+            let strict: oms_panel_core::routing::StrictRoute =
+                serde_json::from_value(value.clone())
+                    .map_err(|_| oms_panel_core::Error::new("invalid strict route"))?;
+            // No served receipt exists before the call; it stays not observed.
+            strict.shadow_evidence(&planned_physical_launch(source, launch)?, None)
+        }
+    }
+}
+
 /// Explicit `OMS_STATE_REPO` wins; otherwise the room producer resolves the
 /// physical work root and refuses unverified managed scratch worktrees.
 pub(crate) fn state_repository_for(work: &Path) -> Result<PathBuf, String> {
@@ -760,6 +846,64 @@ impl oms_command_plan::Services for ControlServices<'_> {
 }
 
 impl<'a> ControlServices<'a> {
+    /// Cached catalog (never `--refresh`) and configured accounts for one
+    /// provider; reads only, no provider call.
+    fn strict_inputs(
+        &self,
+        repo: &Path,
+        provider: &str,
+        interrupted: &AtomicBool,
+    ) -> oms_command_autonomy::Result<oms_panel_core::routing::RoutingInputs> {
+        let (code, out, _) = oms_command_providers_skills::run_with_source(
+            "models",
+            &["--providers".into(), provider.into(), "--json".into()],
+            repo,
+            &self.source,
+            interrupted,
+        );
+        if code != 0 {
+            return Err(autonomy_error(2, "provider catalog unavailable"));
+        }
+        let raw: Value = serde_json::from_slice(&out)
+            .map_err(|_| autonomy_error(2, "provider catalog unavailable"))?;
+        let rows = raw.get("providers").unwrap_or(&raw);
+        let mut inputs = oms_panel_core::routing::RoutingInputs {
+            installed: Some(Default::default()),
+            accounts: oms_panel_core::routing::Accounts::configured()
+                .ok()
+                .flatten(),
+            ..Default::default()
+        };
+        for row in rows.as_array().into_iter().flatten() {
+            if row["provider"] != provider {
+                continue;
+            }
+            if row["installed"] == true || (row["present"] == true && row["usable"] != false) {
+                inputs
+                    .installed
+                    .get_or_insert_with(Default::default)
+                    .insert(provider.into());
+            }
+            let key = if row.get("catalog_models").is_some() {
+                "catalog_models"
+            } else {
+                "models"
+            };
+            let models = row[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            inputs.provider_evidence.insert(
+                provider.into(),
+                oms_panel_core::routing::ProviderEvidence::from_catalog_row(row)
+                    .map_err(|e| autonomy_error(2, e.message))?,
+            );
+            inputs.catalogs.insert(provider.into(), models);
+        }
+        Ok(inputs)
+    }
     fn run_supervised(
         &self,
         mut spawn: Spawn<'_>,
@@ -1282,6 +1426,52 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
             effort,
             fallback_effort: String::new(),
         })
+    }
+    /// Strict shadow routes apply only under a schema-3 source policy; the
+    /// bundled schema-2 policy and an unreadable policy return `None`, leaving
+    /// the legacy route and launch byte-identical.
+    fn resolve_strict_route(
+        &self,
+        repo: &Path,
+        request: &oms_command_autonomy::StrictRouteRequest<'_>,
+        interrupted: &AtomicBool,
+    ) -> oms_command_autonomy::Result<Option<oms_command_autonomy::StrictRouteShadow>> {
+        if interrupted.load(Ordering::Acquire) {
+            return Err(autonomy_error(130, "interrupted"));
+        }
+        let Some(policy) = oms_panel_core::routing::Policy::load(
+            &self.source.join("config").join("panel-routing.json"),
+        )
+        .ok()
+        .filter(|policy| policy.schema == 3) else {
+            return Ok(None);
+        };
+        let route = request.route;
+        let enumeration = strict_enumeration_request(request);
+        // Live evidence is read only when an account is pinned; without one
+        // the strict route stays unresolved and no catalog is consulted.
+        let inputs = match request.account {
+            Some(_) => self.strict_inputs(repo, &route.provider, interrupted)?,
+            None => Default::default(),
+        };
+        Ok(Some(strict_shadow_route(
+            &policy,
+            &enumeration,
+            &inputs,
+            route,
+        )))
+    }
+    fn strict_route_preflight(
+        &self,
+        strict: &oms_command_autonomy::StrictRouteShadow,
+        launch: &oms_command_autonomy::PlannedLaunch<'_>,
+        interrupted: &AtomicBool,
+    ) -> oms_command_autonomy::Result<Value> {
+        if interrupted.load(Ordering::Acquire) {
+            return Err(autonomy_error(130, "interrupted"));
+        }
+        strict_preflight_evidence(&self.source, strict, launch)
+            .map_err(|e| autonomy_error(2, e.message))
     }
     fn observe_journal(
         &self,
@@ -5412,6 +5602,285 @@ mod tests {
                     &stop,
                 )
                 .is_err()
+        );
+
+        // Without a schema-3 strict policy nothing changes: no strict value,
+        // and the legacy contract string keeps its exact format.
+        use oms_command_autonomy::{
+            ModelRoute, PlannedLaunch, StrictRouteRequest, StrictRouteShadow,
+        };
+        assert_eq!(ok.contract(), "explicit:m-1:m-0:high:");
+        assert_eq!(policy_route.contract(), "policy:gpt-policy-1::medium:");
+        for (svc, dir) in [
+            (&control, root.path()),
+            (&policy_control, policy_source.path()),
+        ] {
+            let request = StrictRouteRequest {
+                role: "worker",
+                route: &policy_route,
+                account: Some("seat"),
+            };
+            assert_eq!(
+                svc.resolve_strict_route(dir, &request, &stop).unwrap(),
+                None
+            );
+        }
+        let mut strict_policy: Value = serde_json::from_slice(
+            &std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/panel-routing.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        strict_policy["schema"] = 3.into();
+        for (tier, rows) in strict_policy["tiers"].as_object_mut().unwrap() {
+            for (index, row) in rows.as_array_mut().unwrap().iter_mut().enumerate() {
+                row["id"] = format!("{tier}-{index}").into();
+            }
+        }
+        strict_policy["tiers"]["routine"] = serde_json::json!([
+            {"id":"terra","provider":"codex","model":"gpt-6.1-terra","effort":"medium"},
+            {"id":"opus","provider":"claude","model":"claude-opus-5-5","effort":"medium"},
+            {"id":"alias","provider":"claude","model":"opus","effort":"high"},
+            {"id":"carbon","provider":"antigravity","model":"gemini-4-carbon-high","access":"read"},
+            {"id":"orchestrator","provider":"antigravity","model":"gemini-pro-orchestrator","access":"read"}
+        ]);
+        let strict_text = strict_policy.to_string();
+        let strict_source = Tmp::repo(&[("config/panel-routing.json", strict_text.as_str())]);
+        let policy = oms_panel_core::routing::Policy::parse(strict_text.as_bytes()).unwrap();
+        let strict_control = services(&stop, strict_source.path(), Vec::new());
+        let legacy = |provider: &str, model: &str, effort: &str| {
+            strict_control
+                .resolve_route(
+                    strict_source.path(),
+                    &serde_json::json!({"provider": provider, "model": model, "reasoning_effort": effort}),
+                    "worker",
+                    &stop,
+                )
+                .unwrap()
+        };
+        let model_route = |provider: &str, model: &str, effort: &str| ModelRoute {
+            provider: provider.into(),
+            model_class: "explicit".into(),
+            primary: model.into(),
+            fallback: String::new(),
+            effort: effort.into(),
+            fallback_effort: String::new(),
+        };
+        // The runner pins no account: a schema-3 policy records the strict
+        // route as unresolved instead of guessing the account peer binds.
+        let terra = legacy("codex", "gpt-6.1-terra", "medium");
+        assert_eq!(terra.contract(), "explicit:gpt-6.1-terra::medium:");
+        let unpinned = StrictRouteRequest {
+            role: "worker",
+            route: &terra,
+            account: None,
+        };
+        assert_eq!(
+            strict_control
+                .resolve_strict_route(strict_source.path(), &unpinned, &stop)
+                .unwrap(),
+            Some(StrictRouteShadow::Unresolved(
+                "account_unbound_before_launch".into()
+            ))
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let evidence = |scales: Value| {
+            let mut evidence = oms_panel_core::routing::ProviderEvidence::from_catalog_row(
+                &serde_json::json!({ "model_effort_scales": scales }),
+            )
+            .unwrap();
+            evidence.read_at = Some(now - 60);
+            evidence.catalog_age_seconds = Some(600);
+            evidence
+        };
+        let seat = |provider: &str| {
+            (
+                provider.to_owned(),
+                oms_panel_core::routing::ProviderAccounts {
+                    policy: "ordered".into(),
+                    accounts: vec![oms_panel_core::routing::Account {
+                        id: "seat".into(),
+                        home: PathBuf::from("/nonexistent"),
+                    }],
+                },
+            )
+        };
+        let inputs = oms_panel_core::routing::RoutingInputs {
+            installed: Some(["codex", "claude", "antigravity"].map(String::from).into()),
+            catalogs: [
+                ("codex", vec!["gpt-6.1-terra"]),
+                ("claude", vec!["claude-opus-5-5"]),
+                (
+                    "antigravity",
+                    vec!["gemini-4-carbon-high", "gemini-pro-orchestrator"],
+                ),
+            ]
+            .into_iter()
+            .map(|(p, m)| (p.to_owned(), m.into_iter().map(String::from).collect()))
+            .collect(),
+            provider_evidence: [
+                (
+                    "codex",
+                    evidence(serde_json::json!({"gpt-6.1-terra": ["medium"]})),
+                ),
+                (
+                    "claude",
+                    evidence(serde_json::json!({"claude-opus-5-5": ["medium", "high"]})),
+                ),
+                ("antigravity", evidence(serde_json::json!({}))),
+            ]
+            .into_iter()
+            .map(|(p, e)| (p.to_owned(), e))
+            .collect(),
+            accounts: Some(oms_panel_core::routing::Accounts {
+                providers: [seat("codex"), seat("claude"), seat("antigravity")].into(),
+            }),
+            ..Default::default()
+        };
+        let pinned = |route: &ModelRoute| {
+            let request = StrictRouteRequest {
+                role: "worker",
+                route,
+                account: Some("seat"),
+            };
+            strict_shadow_route(
+                &policy,
+                &strict_enumeration_request(&request),
+                &inputs,
+                route,
+            )
+        };
+        let preflight = |strict: &StrictRouteShadow,
+                         (provider, model, effort): (&str, &str, &str),
+                         account: Option<&str>,
+                         access: &'static str| {
+            strict_preflight_evidence(
+                strict_source.path(),
+                strict,
+                &PlannedLaunch {
+                    provider,
+                    model,
+                    reasoning_effort: effort,
+                    role: "worker",
+                    account,
+                    access,
+                },
+            )
+        };
+        // Strict route equals the physical argv peer derives, per provider.
+        let claude_opus = legacy("claude", "claude-opus-5-5", "medium");
+        let agy_carbon = legacy("agy", "gemini-4-carbon", "high");
+        for (route, launch) in [
+            (&terra, ("codex", "gpt-6.1-terra", "medium")),
+            (&claude_opus, ("claude", "claude-opus-5-5", "medium")),
+            (&agy_carbon, ("antigravity", "gemini-4-carbon", "high")),
+        ] {
+            let strict = pinned(route);
+            assert!(
+                matches!(strict, StrictRouteShadow::Resolved(_)),
+                "{strict:?}"
+            );
+            let matched = preflight(&strict, launch, Some("seat"), "read").unwrap();
+            assert_eq!(matched["status"], "match", "{matched}");
+            assert_eq!(matched["served"]["observation"], "not_observed");
+            // A plan-run launch writes and binds its account later: recorded,
+            // never coerced into a match.
+            let actual = preflight(&strict, launch, None, "write").unwrap();
+            assert_eq!(
+                (
+                    &actual["status"],
+                    &actual["planned"]["differs"],
+                    &actual["planned"]["unknown"]
+                ),
+                (
+                    &serde_json::json!("mismatch"),
+                    &serde_json::json!(["access"]),
+                    &serde_json::json!(["account"])
+                ),
+                "{actual}"
+            );
+            let wrong = preflight(&strict, launch, Some("other"), "read").unwrap();
+            assert_eq!(wrong["planned"]["differs"], serde_json::json!(["account"]));
+        }
+        let agy = pinned(&agy_carbon);
+        let StrictRouteShadow::Resolved(agy_value) = &agy else {
+            unreachable!()
+        };
+        assert_eq!(agy_value["resolved"]["model"], "gemini-4-carbon-high");
+        assert_eq!(agy_value["resolved"]["effort"], "high");
+        // The launch selecting another family's selector is a model mismatch.
+        let drifted = preflight(
+            &agy,
+            ("antigravity", "gemini-5-neon", "high"),
+            Some("seat"),
+            "read",
+        )
+        .unwrap();
+        assert_eq!(
+            (&drifted["status"], &drifted["planned"]["differs"]),
+            (
+                &serde_json::json!("mismatch"),
+                &serde_json::json!(["model"])
+            )
+        );
+        // A Claude family alias has no exact selector: unresolved, no fallback.
+        let alias = pinned(&legacy("claude", "opus", "high"));
+        assert!(
+            matches!(alias, StrictRouteShadow::Unresolved(_)),
+            "{alias:?}"
+        );
+        assert_eq!(
+            preflight(&alias, ("claude", "opus", "high"), Some("seat"), "read").unwrap()["status"],
+            "unknown"
+        );
+        // Fixed profile: no effort resolves; an explicit effort names no entry
+        // and the transport itself refuses that launch.
+        let fixed = pinned(&model_route(
+            "antigravity",
+            "gemini-pro-orchestrator",
+            "auto",
+        ));
+        let StrictRouteShadow::Resolved(fixed_value) = &fixed else {
+            panic!("{fixed:?}")
+        };
+        assert_eq!(fixed_value["effort_mode"], "native_fixed");
+        assert_eq!(fixed_value["resolved"]["effort"], Value::Null);
+        assert_eq!(
+            preflight(
+                &fixed,
+                ("antigravity", "gemini-pro-orchestrator", ""),
+                Some("seat"),
+                "read"
+            )
+            .unwrap()["status"],
+            "match"
+        );
+        assert_eq!(
+            pinned(&model_route(
+                "antigravity",
+                "gemini-pro-orchestrator",
+                "high"
+            )),
+            StrictRouteShadow::Unresolved("strict_entry_unmatched".into())
+        );
+        assert!(
+            preflight(
+                &fixed,
+                ("antigravity", "gemini-pro-orchestrator", "high"),
+                Some("seat"),
+                "read"
+            )
+            .is_err()
+        );
+        // The excluded family is never a policy entry, and strict never falls
+        // back to another entry of the same provider.
+        assert_eq!(
+            pinned(&model_route("antigravity", "gemini-4-argon", "high")),
+            StrictRouteShadow::Unresolved("strict_entry_unmatched".into())
         );
 
         stop.store(true, Ordering::Release);

@@ -206,6 +206,204 @@ impl StrictRoute {
     pub fn matches_physical(&self, physical: &PhysicalRoute) -> bool {
         self.resolved == *physical
     }
+    /// Compare with the launch the transport is about to make. A field that
+    /// is not yet bound is unknown, never assumed equal.
+    pub fn shadow_planned(&self, launch: &PlannedLaunch) -> ShadowCheck {
+        let mut check = self.differences(
+            &launch.provider,
+            launch.model.as_deref(),
+            &launch.effort,
+            launch.account.as_deref(),
+            &launch.access,
+        );
+        check.observation = "planned_launch";
+        if let (Some(model), Some(account)) = (&launch.model, &launch.account) {
+            check.status = if self.matches_physical(&PhysicalRoute {
+                provider: launch.provider.clone(),
+                model: model.clone(),
+                effort: launch.effort.clone(),
+                account: account.clone(),
+                access: launch.access.clone(),
+            }) {
+                ShadowStatus::Match
+            } else {
+                ShadowStatus::Mismatch
+            };
+        }
+        check
+    }
+    /// Compare with a served receipt; `None` (nothing observed) is unknown,
+    /// distinct from an observed mismatch.
+    pub fn shadow_served(&self, served: Option<&PhysicalRoute>) -> ShadowCheck {
+        let Some(served) = served else {
+            return ShadowCheck {
+                status: ShadowStatus::Unknown,
+                observation: "not_observed",
+                differs: vec![],
+                unknown: vec!["served"],
+            };
+        };
+        let mut check = self.differences(
+            &served.provider,
+            Some(&served.model),
+            &served.effort,
+            Some(&served.account),
+            &served.access,
+        );
+        check.observation = "served_receipt";
+        check.status = if self.matches_physical(served) {
+            ShadowStatus::Match
+        } else {
+            ShadowStatus::Mismatch
+        };
+        check
+    }
+    /// Shadow record for one launch: evidence only, never a gate or a grant.
+    pub fn shadow_evidence(
+        &self,
+        planned: &PlannedLaunch,
+        served: Option<&PhysicalRoute>,
+    ) -> Result<Value> {
+        let planned = self.shadow_planned(planned);
+        Ok(
+            serde_json::json!({"schema":1,"mode":"shadow","status":planned.status,
+            "route":serde_json::to_value(self).map_err(|_| Error::new("invalid strict route"))?,
+            "planned":planned,"served":self.shadow_served(served)}),
+        )
+    }
+    fn differences(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+        effort: &Option<String>,
+        account: Option<&str>,
+        access: &str,
+    ) -> ShadowCheck {
+        let resolved = &self.resolved;
+        let mut differs = vec![];
+        for (field, same) in [
+            ("provider", provider == resolved.provider),
+            ("model", model == Some(resolved.model.as_str())),
+            ("effort", *effort == resolved.effort),
+            ("access", access == resolved.access),
+        ] {
+            if !same {
+                differs.push(field);
+            }
+        }
+        let mut unknown = vec![];
+        match account {
+            Some(account) if account != resolved.account => differs.push("account"),
+            Some(_) => {}
+            None => unknown.push("account"),
+        }
+        ShadowCheck {
+            status: if differs.is_empty() {
+                ShadowStatus::Unknown
+            } else {
+                ShadowStatus::Mismatch
+            },
+            observation: "",
+            differs,
+            unknown,
+        }
+    }
+}
+
+/// Values the existing transport is about to pass, read before the call.
+/// `model: None` means the argument is omitted; `account: None` means the
+/// transport binds an account later, so it is unknown here.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedLaunch {
+    pub provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub account: Option<String>,
+    pub access: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowStatus {
+    Match,
+    Mismatch,
+    Unknown,
+}
+
+/// Shadow comparison result; it never changes, gates or repeats a launch.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ShadowCheck {
+    pub status: ShadowStatus,
+    /// `planned_launch`, `served_receipt` or `not_observed`.
+    pub observation: &'static str,
+    pub differs: Vec<&'static str>,
+    pub unknown: Vec<&'static str>,
+}
+
+/// Shadow record when no strict route could be resolved for a launch.
+pub fn shadow_unresolved(reason: &str) -> Value {
+    serde_json::json!({"schema":1,"mode":"shadow","status":ShadowStatus::Unknown,"reason":reason})
+}
+
+/// Name the one role-tier entry declaring exactly the already-resolved legacy
+/// tuple. This identifies the launch; it never picks a different entry.
+pub fn strict_entry_id(
+    policy: &Policy,
+    role: &str,
+    provider: &str,
+    model: &str,
+    effort: &str,
+) -> Result<String> {
+    require(policy.schema == 3, "strict routes require routing schema 3")?;
+    let tier = &policy
+        .roles
+        .get(role)
+        .ok_or_else(|| Error::new("unsupported role"))?
+        .tier;
+    let effort = native_model::normalized_effort(effort);
+    let same = |entry: &Candidate| {
+        let declared = native_model::normalized_effort(&entry.effort);
+        entry.provider == provider
+            && if provider == "antigravity" {
+                // A fixed profile takes no effort; an explicit one names no entry.
+                native_model::agy_selector(&entry.model, declared)
+                    == native_model::agy_selector(model, effort)
+                    && (native_model::fixed_effort_model(provider, model).is_none()
+                        || effort.is_empty() && declared.is_empty())
+            } else {
+                entry.model == model && declared == effort
+            }
+    };
+    let mut found = policy.tiers[tier].iter().filter(|entry| same(entry));
+    match (found.next(), found.next()) {
+        (Some(entry), None) => entry
+            .id
+            .clone()
+            .ok_or_else(|| Error::new("strict entry has no id")),
+        (None, _) => Err(Error::new("strict_entry_unmatched")),
+        _ => Err(Error::new("strict_entry_ambiguous")),
+    }
+}
+
+/// Resolve the strict route for an already-resolved legacy launch: identify
+/// its entry, then bind only the pinned account. No pin is unknown, never a
+/// guess at the account the transport will choose.
+pub fn shadow_strict_route(
+    policy: &Policy,
+    request: &EnumerationRequest,
+    inputs: &RoutingInputs,
+    provider: &str,
+    model: &str,
+    effort: &str,
+) -> Result<StrictRoute> {
+    let entry = strict_entry_id(policy, &request.role, provider, model, effort)?;
+    let account = request
+        .pins
+        .account
+        .as_deref()
+        .ok_or_else(|| Error::new("account_unbound_before_launch"))?;
+    resolve_strict_route(policy, request, inputs, &entry, account)
 }
 
 /// Resolve only the named eligible policy entry and account, without reselection.

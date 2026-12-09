@@ -1845,6 +1845,72 @@ fn multi_provider_accounts() {
         (route.account.as_deref(), route.account_pinned),
         (Some("work"), true)
     );
+    // Legacy parity: the bundled schema-2 policy declares no strict route.
+    assert!(
+        routing::strict_entry_id(
+            &policy,
+            "worker",
+            &route.candidate.provider,
+            &route.candidate.model,
+            &route.candidate.effort
+        )
+        .is_err()
+    );
+    // A schema-3 strict shadow route binds the same registered account the
+    // pinned allocation used, and compares it without allocating again.
+    let mut strict_policy: Value =
+        serde_json::from_slice(include_bytes!("../../../config/panel-routing.json")).unwrap();
+    strict_policy["schema"] = 3.into();
+    for (tier, rows) in strict_policy["tiers"].as_object_mut().unwrap() {
+        for (index, row) in rows.as_array_mut().unwrap().iter_mut().enumerate() {
+            row["id"] = format!("{tier}-{index}").into();
+        }
+    }
+    strict_policy["tiers"]["routine"] =
+        json!([{"id":"sonnet","provider":"claude","model":"claude-sonnet-5-6","effort":"medium"}]);
+    let strict_policy = routing::Policy::parse(strict_policy.to_string().as_bytes()).unwrap();
+    let mut evidence = routing::ProviderEvidence::from_catalog_row(
+        &json!({"model_effort_scales":{"claude-sonnet-5-6":["medium"]}}),
+    )
+    .unwrap();
+    evidence.read_at = Some(now - 60);
+    evidence.catalog_age_seconds = Some(600);
+    let strict_inputs = routing::RoutingInputs {
+        installed: Some(["claude".to_owned()].into()),
+        catalogs: [("claude".to_owned(), vec!["claude-sonnet-5-6".to_owned()])].into(),
+        provider_evidence: [("claude".to_owned(), evidence)].into(),
+        accounts: inputs.accounts.clone(),
+        ..Default::default()
+    };
+    let mut request = routing::EnumerationRequest::new("codex", "worker", "read", now);
+    request.data_destinations = Some(["claude".to_owned()].into());
+    request.pins.account = route.account.clone();
+    let strict = routing::shadow_strict_route(
+        &strict_policy,
+        &request,
+        &strict_inputs,
+        "claude",
+        "claude-sonnet-5-6",
+        "medium",
+    )
+    .unwrap();
+    let launch = |account: Option<&str>| routing::PlannedLaunch {
+        provider: "claude".into(),
+        model: Some("claude-sonnet-5-6".into()),
+        effort: Some("medium".into()),
+        account: account.map(str::to_owned),
+        access: "read".into(),
+    };
+    assert_eq!(
+        strict
+            .shadow_planned(&launch(route.account.as_deref()))
+            .status,
+        routing::ShadowStatus::Match
+    );
+    assert_eq!(
+        strict.shadow_planned(&launch(Some("a"))).differs,
+        vec!["account"]
+    );
     inputs.requested_account = Some("other".into());
     assert!(routing::allocate(&policy, "codex", "worker", None, "read", None, &inputs).is_err());
 
