@@ -171,6 +171,7 @@ pub fn goal_projection(
         }
     }
     let mut grouped = BTreeMap::<&str, Vec<&Value>>::new();
+    let mut cycle_events = Vec::new();
     for row in progress {
         crate::checkpoint(interrupted)?;
         let kind = value::text(row, "kind");
@@ -218,45 +219,65 @@ pub fn goal_projection(
                     "operation_id",
                 ]
             };
+            if kind == "autopilot-cycle" {
+                cycle_events.push(result.owner_events.len());
+            }
             result.owner_events.push(selected(row, fields));
         }
     }
-    for row in progress.iter().filter(|row| {
-        value::text(row, "kind") == "autopilot-cycle"
-            && (value::text(row, "owner_id") == owner || value::text(row, "contract_id") == owner)
-    }) {
+    for (row, event_index) in progress
+        .iter()
+        .filter(|row| {
+            value::text(row, "kind") == "autopilot-cycle"
+                && (value::text(row, "owner_id") == owner
+                    || value::text(row, "contract_id") == owner)
+        })
+        .zip(cycle_events)
+    {
         crate::checkpoint(interrupted)?;
-        let keys = ["run_id", "task_id", "lease_id"];
-        let matches = |other: &Value| {
-            keys.iter().all(|key| {
+        let same_task = |other: &Value| {
+            ["run_id", "task_id"].iter().all(|key| {
                 !value::text(row, key).is_empty()
                     && value::text(row, key) == value::text(other, key)
             })
         };
+        let lease = value::text(row, "lease_id");
         let cycle_count = progress
             .iter()
             .filter(|other| {
                 value::text(other, "kind") == "autopilot-cycle"
                     && (value::text(other, "owner_id") == owner
                         || value::text(other, "contract_id") == owner)
-                    && matches(other)
+                    && same_task(other)
+                    && (lease.is_empty()
+                        || value::text(other, "lease_id").is_empty()
+                        || value::text(other, "lease_id") == lease)
             })
             .count();
-        let operation_count = grouped
+        let candidates: Vec<_> = grouped
             .iter()
             .filter(|(op, rows)| {
                 owners.get(**op).is_some_and(|v| v.len() == 1)
-                    && rows
-                        .iter()
-                        .any(|other| value::text(other, "phase") == "intent" && matches(other))
+                    && rows.iter().any(|other| {
+                        value::text(other, "phase") == "intent"
+                            && same_task(other)
+                            && (lease.is_empty() || value::text(other, "lease_id") == lease)
+                    })
             })
-            .count();
-        if cycle_count != 1 || operation_count != 1 {
+            .map(|(op, _)| *op)
+            .collect();
+        if cycle_count == 1 && candidates.len() == 1 {
+            result.owner_events[event_index]["operation_id"] = json!(candidates[0]);
+        } else {
             gap(
                 &mut result.gaps,
                 None,
                 None,
-                "cycle attempt has no matching worker operation",
+                if cycle_count > 1 || candidates.len() > 1 {
+                    "cycle attempt has ambiguous worker operation binding"
+                } else {
+                    "cycle attempt has no matching worker operation"
+                },
             );
             let attempt = result.gaps.last_mut().unwrap();
             attempt.run_id = row["run_id"].as_str().map(str::to_owned);
@@ -657,6 +678,86 @@ mod tests {
     }
 
     #[test]
+    fn serial_cycles_require_unique_owner_operation_and_cycle() {
+        let cycle = |task: &str, n: u64| {
+            json!({"kind":"autopilot-cycle", "contract_id":"owner",
+            "run_id":"run", "cycle":n, "task_id":task, "lease_id":""})
+        };
+        let call = |owner: &str, op: &str, task: &str| {
+            let mut row = worker(owner, op, "intent", 0);
+            row["task_id"] = json!(task);
+            row
+        };
+        let progress = vec![
+            cycle("matched", 1),
+            call("owner", "matched-op", "matched"),
+            cycle("missing", 2),
+            cycle("retry", 3),
+            call("owner", "retry-1", "retry"),
+            cycle("retry", 4),
+            call("owner", "retry-2", "retry"),
+            cycle("duplicate", 5),
+            cycle("duplicate", 5),
+            call("owner", "dup-op", "duplicate"),
+            cycle("foreign", 6),
+            call("other", "foreign-op", "foreign"),
+            cycle("multiple", 7),
+            call("owner", "multi-1", "multiple"),
+            call("owner", "multi-2", "multiple"),
+        ];
+        let result = goal_projection(
+            "owner",
+            &progress,
+            &[],
+            &[],
+            &usage::Projection::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(
+            result
+                .owner_events
+                .iter()
+                .any(|e| e["task_id"] == "matched" && e["operation_id"] == "matched-op")
+        );
+        for task in ["missing", "foreign"] {
+            assert!(
+                result
+                    .gaps
+                    .iter()
+                    .any(|g| g.task_id.as_deref() == Some(task)
+                        && g.reason == "cycle attempt has no matching worker operation"
+                        && g.lease_id.as_deref() == Some(""))
+            );
+        }
+        for task in ["retry", "duplicate"] {
+            assert_eq!(
+                result
+                    .gaps
+                    .iter()
+                    .filter(|g| g.task_id.as_deref() == Some(task)
+                        && g.reason == "cycle attempt has ambiguous worker operation binding")
+                    .count(),
+                2
+            );
+            assert!(
+                result
+                    .owner_events
+                    .iter()
+                    .filter(|e| e["task_id"] == task)
+                    .all(|e| e.get("operation_id").is_none())
+            );
+        }
+        assert!(
+            result
+                .gaps
+                .iter()
+                .any(|g| g.task_id.as_deref() == Some("multiple")
+                    && g.reason == "cycle attempt has ambiguous worker operation binding")
+        );
+    }
+
+    #[test]
     fn cycle_attempts_preserve_owner_and_unmatched_bindings() {
         let stop = AtomicBool::new(false);
         let mut progress: Vec<_> = (0..105)
@@ -683,6 +784,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.owner_events.len(), 105);
+        assert!(
+            result
+                .owner_events
+                .iter()
+                .any(|row| row["task_id"] == "task0" && row["operation_id"] == "op")
+        );
         assert!(
             result
                 .owner_events
