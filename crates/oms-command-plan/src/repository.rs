@@ -190,7 +190,17 @@ impl Git<'_> {
                         return Err(self.proof_error("local Git proof interrupted or timed out"));
                     }
                     require(!result.stdout.limited, "Git output exceeds bound")?;
-                    if let Some(input) = strict_input {
+                    let code = result.exit.map_or(128, |exit| {
+                        if self.deadline.is_some() {
+                            exit.shell_code()
+                        } else {
+                            exit.code.unwrap_or(128)
+                        }
+                    });
+                    // A child that exited 130 was cancelled, even before it
+                    // read its input; `completed` reports that cancellation.
+                    let cancelled = result.stop.is_none() && code == 130;
+                    if let Some(input) = strict_input.filter(|_| !cancelled) {
                         require(
                             result.duplex.as_ref().is_some_and(|duplex| {
                                 duplex.status.input_drained
@@ -209,13 +219,7 @@ impl Git<'_> {
                         "local Git proof incomplete",
                     )?;
                     return Ok(GitOutput {
-                        code: result.exit.map_or(128, |exit| {
-                            if self.deadline.is_some() {
-                                exit.shell_code()
-                            } else {
-                                exit.code.unwrap_or(128)
-                            }
-                        }),
+                        code,
                         stdout: result.stdout.bytes,
                     });
                 }
