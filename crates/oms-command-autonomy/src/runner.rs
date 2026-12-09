@@ -301,7 +301,7 @@ fn repair_feedback(
     Ok(Some(out))
 }
 
-fn show(ctx: &Context<'_>, id: &str) -> Result<Value> {
+pub(crate) fn show(ctx: &Context<'_>, id: &str) -> Result<Value> {
     let out = ctx.action(&Request::new(Action::EvidenceSnapshot).with("id", id))?;
     require(out.code == 0, "cannot read plan task")?;
     value::parse(&out.stdout)
@@ -513,6 +513,9 @@ fn delegate(
         ),
     ];
     environment.push(("OMS_OPERATION_ID".into(), operation.clone().into()));
+    if args.has("reserved-repair-operation") {
+        environment.push(("OMS_RUN_ID".into(), ctx.run_id.clone().into()));
+    }
     if args.has("resume-repair-seed") {
         environment.push((
             "OMS_PLAN_SEED_PATCH_SHA256".into(),
@@ -666,10 +669,22 @@ pub(crate) fn validate_resume_repair(args: &Args) -> Result<()> {
 /// prior candidate seeds the new checkout; the result returns to Review under
 /// the same lease and never reaches landing.
 fn resume_repair(ctx: &Context<'_>, args: &Args) -> Result<Output> {
+    resume_repair_with_reservation(ctx, args, None)
+}
+
+pub(crate) fn resume_repair_with_reservation(
+    ctx: &Context<'_>,
+    args: &Args,
+    reservation: Option<&Value>,
+) -> Result<Output> {
     ctx.parent()?;
     validate_resume_repair(args)?;
     let wall = preflight(ctx, args)?;
     let task = show(ctx, args.required("id")?)?;
+    require(
+        task.get("candidate_review_requirement").is_none() || reservation.is_some(),
+        "strict candidate repair requires its durable owner reservation",
+    )?;
     let lease = value::text(&task, "lease_id");
     require(
         value::text(&task, "task_sha256") == args.required("expected-task-sha256")?
@@ -713,6 +728,24 @@ fn resume_repair(ctx: &Context<'_>, args: &Args) -> Result<Output> {
     )?;
     let mut seeded = args.clone();
     seeded.set("resume-repair-seed", value::hash(&patch));
+    if let Some(reservation) = reservation {
+        seeded.set(
+            "reserved-repair-operation",
+            value::text(reservation, "operation_id"),
+        );
+        seeded.set(
+            "reserved-repair-route",
+            String::from_utf8(value::canonical(&reservation["route"])?)
+                .map_err(|_| Error::new(2, "reserved repair route is not UTF-8"))?,
+        );
+        for (option, field) in [
+            ("model", "model"),
+            ("fallback-model", "fallback_model"),
+            ("reasoning-effort", "reasoning_effort"),
+        ] {
+            seeded.set(option, value::text(&reservation["route"], field));
+        }
+    }
     run_task(ctx, &seeded, None, task, false, &base, wall)
 }
 fn context_pack(
@@ -872,6 +905,16 @@ pub(crate) fn run_task(
             "--resume-repair is serial plan-run only",
         )?;
         let review = value::text(&task, "state") == "review" && args.flag("land");
+        if let Some(frozen) = intent.filter(|intent| intent.get("candidate_task_sha256").is_some())
+        {
+            require(
+                review
+                    && task["task_sha256"] == frozen["candidate_task_sha256"]
+                    && frozen["base_sha"] == base
+                    && frozen["head_ref"] == ctx.git(&["symbolic-ref", "--quiet", "HEAD"])?,
+                "passing candidate revision or work ref differs from the frozen landing intent",
+            )?;
+        }
         // A legacy review task without a brief may still land, but never reach a provider repair.
         require(
             review && repair == 0 && !args.flag("auto-repair")
@@ -906,6 +949,12 @@ pub(crate) fn run_task(
         route["fallback_model"] = resolved.fallback.clone().into();
         route["reasoning_effort"] = resolved.effort.clone().into();
         route["fallback_effort"] = resolved.fallback_effort.clone().into();
+        if args.has("reserved-repair-route") {
+            require(
+                route == value::parse(args.required("reserved-repair-route")?.as_bytes())?,
+                "seeded repair route changed after reservation",
+            )?;
+        }
         let provider = value::text(&route, "provider");
         if let Some(excerpt) = context_pack(ctx, args)? {
             excerpt.check_task(&ctx.state, &value::plan(&task)?, provider, true)?;
@@ -1035,7 +1084,11 @@ pub(crate) fn run_task(
                 None
             };
             let late_before = ctx.rows(LATE_RESULTS).map(|rows| rows.len()).unwrap_or(0);
-            let operation = value::random("op_")?;
+            let operation = if args.has("reserved-repair-operation") {
+                args.required("reserved-repair-operation")?.to_owned()
+            } else {
+                value::random("op_")?
+            };
             // Only a seeded repair can prove its own concluded failure.
             let proof = (resume && args.has("resume-repair-seed")).then_some(operation.as_str());
             let (delegated, reviewed) = match delegate(
@@ -1136,6 +1189,7 @@ pub(crate) fn run_task(
             None
         };
         if let Some(expected) = expected.as_ref()
+            && task.get("candidate_review_requirement").is_none()
             && let Some(repaired) =
                 repair_feedback(ctx, args, &task, expected, &route, wall, intent)?
         {
@@ -1146,6 +1200,7 @@ pub(crate) fn run_task(
             let mut landed = land(ctx, args, &task, &expected, wall)?;
             if landed.code != 0
                 && args.flag("auto-repair")
+                && task.get("candidate_review_requirement").is_none()
                 && !resume
                 && task["repair_count"].as_u64().unwrap_or(0) == 0
             {
@@ -1386,6 +1441,16 @@ fn operation_cleanup_complete(ctx: &Context<'_>, id: &str, op: &str) -> Result<b
     if op.is_empty() {
         return Ok(false);
     }
+    Ok(operation_calls(ctx, id, op)?.is_some_and(|calls| !calls.is_empty()))
+}
+
+/// Empty means there is no physical evidence. None means at least one
+/// observed record cannot be joined to a terminal, cleaned-up call.
+pub(crate) fn operation_calls(
+    ctx: &Context<'_>,
+    id: &str,
+    op: &str,
+) -> Result<Option<Vec<oms_command_telemetry::store::usage::Identity>>> {
     let intents = oms_command_telemetry::store::physical::load(&ctx.state, ctx.interrupted)
         .map_err(|e| Error::new(2, e.to_string()))?;
     let usage = oms_command_telemetry::store::usage::load(&ctx.state)
@@ -1399,10 +1464,10 @@ fn operation_cleanup_complete(ctx: &Context<'_>, id: &str, op: &str) -> Result<b
         .iter()
         .filter(|c| c.receipt.identity.operation_id == op)
         .collect::<Vec<_>>();
-    if intents.is_empty() || intents.len() > 64 || intents.len() != calls.len() {
-        return Ok(false);
+    if intents.len() > 64 || intents.len() != calls.len() {
+        return Ok(None);
     }
-    Ok(intents.iter().all(|intent| {
+    let closed = intents.iter().all(|intent| {
         calls
             .iter()
             .find(|c| c.receipt.identity == intent.identity)
@@ -1419,6 +1484,12 @@ fn operation_cleanup_complete(ctx: &Context<'_>, id: &str, op: &str) -> Result<b
                     )
                     && receipt.identity.task_id.as_deref() == Some(id)
             })
+    });
+    Ok(closed.then(|| {
+        intents
+            .iter()
+            .map(|intent| intent.identity.clone())
+            .collect()
     }))
 }
 

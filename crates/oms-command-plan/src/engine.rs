@@ -927,6 +927,62 @@ impl<'a> Plan<'a> {
         })
     }
 
+    /// Validate the exact markerless claim left if the owner crashed after
+    /// Plan Repair but before recording the worker dispatch intent.
+    pub fn check_candidate_repair_claim(
+        &self,
+        candidate: &Value,
+        frozen: &Value,
+        feedback_sha256: &str,
+    ) -> Result<String> {
+        self.context.parent()?;
+        self.locked(true, None, || {
+            let mut snapshot = self.load()?;
+            snapshot.require_contract()?;
+            let task = snapshot.task(candidate.text("task_id"))?.clone();
+            let expected = candidate_review::expected_frozen_candidate(
+                self,
+                candidate.text("plan_id"),
+                frozen,
+                candidate.get("room"),
+            )?;
+            require(
+                expected.evidence() == candidate
+                    && candidate_review::required(&task)?
+                    && self.context.owner_id == candidate.text("owner_id")
+                    && task.text("state") == "claimed"
+                    && !self.expired(&mut snapshot, &task, true)?
+                    && crate::contracts::stale(&snapshot.registry, &task)?.is_empty()
+                    && json::hex(feedback_sha256, 64),
+                "candidate repair claim, owner or source changed",
+            )?;
+            let path = format!("{}/{feedback_sha256}", crate::decision::CATALOG);
+            let mut approved = frozen.clone();
+            begin_repair(&mut approved, task.text("claimed_at"))?;
+            approved.set("updated", task.get("claimed_at").clone())?;
+            approved.set("repair_artifact", string(&path))?;
+            approved.set("repair_feedback_sha256", string(feedback_sha256))?;
+            require(
+                approved == task,
+                "candidate repair claim differs from its exact approval",
+            )?;
+            require(
+                !self.markers(&mut snapshot)?.iter().any(|marker| {
+                    marker.text("task_id") == task.text("id")
+                        && marker.get("lease_id") == task.get("lease_id")
+                }),
+                "candidate repair worker custody is already recorded",
+            )?;
+            let feedback = self.store.read(&path, 64 * 1024)?;
+            require(
+                json::sha(&feedback) == feedback_sha256,
+                "sealed candidate repair feedback changed",
+            )?;
+            candidate_review::check_repair_finding(self, &expected, &feedback)?;
+            json::hash(&task)
+        })
+    }
+
     /// Shared proof that a seeded repair candidate changes the retained one.
     pub fn seeded_change(&self, base: &str, seed: &[u8], candidate: &[u8]) -> Result<bool> {
         crate::repository::seeded_change(&self.git(), base, seed, candidate)
@@ -2257,6 +2313,12 @@ impl<'a> Plan<'a> {
                 } else {
                     None
                 };
+                require(
+                    !candidate_review::required(&t)?
+                        || sealed.is_some()
+                        || req.has("expected-review-binding"),
+                    "strict candidate repair requires sealed findings or a passing review binding",
+                )?;
                 if req.has("expected-review-binding") {
                     let proof =
                         ReviewFence::parse(req.value("expected-review-binding")?.as_bytes())?;
@@ -2301,13 +2363,17 @@ impl<'a> Plan<'a> {
                         Ok::<_, crate::Error>((proof.text("snapshot_path").to_owned(), digest))
                     })
                     .transpose()?;
-                t.remove("panel_accept");
-                t.remove(candidate_review::ACCEPTANCE);
-                t.remove("review_evidence");
-                t.set("state", string("claimed"))?;
-                t.set("claimed_at", string(&self.context.ts))?;
-                t.set("reason", string(""))?;
-                t.set("repair_count", number(1))?;
+                if candidate_review::required(&t)?
+                    && let Some((path, _)) = &sealed
+                {
+                    let expected = candidate_review::current_candidate(self, id)?;
+                    candidate_review::check_repair_finding(
+                        self,
+                        &expected,
+                        &self.store.read(path, 64 * 1024)?,
+                    )?;
+                }
+                begin_repair(&mut t, &self.context.ts)?;
                 if let Some((path, digest)) = sealed {
                     t.set("repair_artifact", string(path))?;
                     t.set("repair_feedback_sha256", string(digest))?;
@@ -3105,6 +3171,7 @@ impl<'a> Plan<'a> {
                 && (self.open_commit_intent(&id, lease)?
                     || Self::running_marker_veto(&markers, &id, lease));
             if lease.is_empty()
+                || candidate_review::required(&t)? && t.opt("repair_feedback_sha256").is_some()
                 || matching.iter().any(|m| !marker_typed(m) || marker_alive(m))
                 || (!matching.is_empty() && owned != matching.len())
                 || preserve_running
@@ -4416,6 +4483,17 @@ pub(crate) fn evidence(req: &Request, t: &mut Value) -> Result<()> {
     }
     Ok(())
 }
+fn begin_repair(task: &mut Value, timestamp: &str) -> Result<()> {
+    task.remove("panel_accept");
+    task.remove(candidate_review::ACCEPTANCE);
+    task.remove("review_evidence");
+    task.set("state", string("claimed"))?;
+    task.set("claimed_at", string(timestamp))?;
+    task.set("reason", string(""))?;
+    task.set("repair_count", number(1))?;
+    Ok(())
+}
+
 pub(crate) fn clear_claim(s: &mut Snapshot, t: &mut Value) -> Result<()> {
     if !t.text("lease_id").is_empty() {
         s.settled.insert(t.text("lease_id").into());

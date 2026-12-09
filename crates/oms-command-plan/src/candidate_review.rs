@@ -755,6 +755,201 @@ pub fn validate_candidate_review(
     }
 }
 
+/// Read the outcome of one already reserved operation with its checked seat manifest.
+pub fn checked_operation(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    operation: &str,
+    phase: Phase,
+) -> Result<(CheckedCandidateReview, Value)> {
+    let read = || {
+        let rows = source.store.rows(INDEX, false)?;
+        let (outcome, checked) = checked_reserved_outcome(source, expected, operation, &rows)?;
+        Ok((checked, outcome_proof(&source.store, outcome)?))
+    };
+    match phase {
+        Phase::BeforeAcceptance => with_current_candidate(source, expected, read)?,
+        Phase::AcceptedReplay => read(),
+    }
+}
+
+fn operation_outcome<'a>(rows: &'a [Value], operation: &str) -> Result<&'a Value> {
+    let mut outcomes = rows.iter().filter(|row| {
+        row.text("kind") == "review-outcome" && row.text("operation_id") == operation
+    });
+    let outcome = outcomes
+        .next()
+        .ok_or_else(|| error("reserved candidate review outcome unknown"))?;
+    require(
+        outcomes.next().is_none(),
+        "ambiguous reserved candidate review outcome",
+    )?;
+    Ok(outcome)
+}
+
+fn checked_reserved_outcome<'a>(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    operation: &str,
+    rows: &'a [Value],
+) -> Result<(&'a Value, CheckedCandidateReview)> {
+    let outcome = operation_outcome(rows, operation)?;
+    let checked = validate_selected_outcome(source, expected, outcome, rows)?;
+    if checked.disposition.complete() {
+        let candidate = expected.candidate();
+        for other in rows.iter().filter(|row| {
+            row.text("kind") == "review-outcome"
+                && row.get("event_id") != outcome.get("event_id")
+                && row.get("task_id") == expected.evidence().get("task_id")
+                && row.get("review").get("candidate") == &candidate
+                && (row.get("exit").is_int(0) || row.get("exit").is_int(1))
+        }) {
+            require(
+                outcome_proof(&source.store, other)?.get("binding") != expected.evidence(),
+                "ambiguous candidate binding has multiple complete proofs",
+            )?;
+        }
+    }
+    Ok((outcome, checked))
+}
+
+/// Seal only blocking findings that cite exact source in the reviewed result tree.
+pub fn seal_repair_finding(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    operation: &str,
+) -> Result<Value> {
+    with_current_candidate(source, expected, || {
+        let finding = repair_finding(source, expected, operation)?;
+        crate::decision::retain_native(&source.store, &finding)
+    })?
+}
+
+fn repair_finding(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    operation: &str,
+) -> Result<Value> {
+    let rows = source.store.rows(INDEX, false)?;
+    let (outcome, checked) = checked_reserved_outcome(source, expected, operation, &rows)?;
+    require(
+        checked.disposition == Disposition::BlockingFail,
+        "semantic repair requires a complete blocking candidate verdict",
+    )?;
+    let proof = outcome_proof(&source.store, outcome)?;
+    let task = expected.frozen_task();
+    let allowed = task.get("allowed_paths").strings()?;
+    let forbidden = task.get("forbidden_paths").strings()?;
+    let scope =
+        oms_contract_markdown::scope::Classifier::new(&allowed, &forbidden).map_err(error)?;
+    let mut findings = Vec::new();
+    for seat in proof.get("required_seats").array()? {
+        let execution = seat.get("execution");
+        if execution.text("verdict") != "fail" {
+            continue;
+        }
+        let reference = execution.get("artifact");
+        let raw = read_ref(&source.store, reference, MAX_JSON)?;
+        let answer = seat_answer(execution, &raw)?;
+        let block = answer
+            .lines()
+            .skip_while(|line| line.trim() != "```findings")
+            .skip(1)
+            .take_while(|line| line.trim() != "```");
+        let before = findings.len();
+        for line in block.filter(|line| !line.trim().is_empty()) {
+            require(
+                findings.len() < 16 && line.len() <= 4096,
+                "candidate findings exceed bound",
+            )?;
+            let entry = json::parse(line.as_bytes())?;
+            json::keys(
+                &entry,
+                &["file", "line", "severity", "summary", "quote"],
+                &["rule"],
+            )?;
+            if entry.text("severity") == "advisory" {
+                continue;
+            }
+            let file = entry.get("file").str()?;
+            let quote = entry.get("quote").str()?;
+            let summary = entry.get("summary").str()?;
+            let line = usize::try_from(entry.get("line").int()?).map_err(error)?;
+            require(
+                entry.text("severity") == "blocking"
+                    && line > 0
+                    && !summary.trim().is_empty()
+                    && !quote.trim().is_empty()
+                    && crate::decision::relative(file).is_ok()
+                    && file.split('/').next().is_some_and(|root| {
+                        !root.eq_ignore_ascii_case(".oms") && !root.eq_ignore_ascii_case(".git")
+                    })
+                    && scope.classify(file)
+                        == oms_contract_markdown::scope::Classification::Allowed,
+                "candidate blocking finding lacks a source anchor in the approved scope",
+            )?;
+            let tree = expected.evidence().text("result_tree");
+            let revision = format!("{tree}:{file}");
+            let raw = source.git().run(&["cat-file", "blob", &revision])?;
+            require(
+                std::str::from_utf8(&raw)
+                    .map_err(error)?
+                    .lines()
+                    .nth(line - 1)
+                    == Some(quote),
+                "candidate blocking finding quote differs from the reviewed source line",
+            )?;
+            findings.push(object([
+                ("file", string(file)),
+                ("line", entry.get("line").clone()),
+                ("quote", string(quote)),
+                ("summary", string(summary)),
+                ("source_sha256", string(json::sha(&raw))),
+                ("seat_artifact", reference.clone()),
+            ]));
+        }
+        require(
+            findings.len() > before,
+            "a blocking candidate seat lacks a source-bound finding",
+        )?;
+    }
+    Ok(object([
+        ("schema", json::number(1)),
+        ("kind", string("candidate-repair-finding")),
+        ("trust", string("untrusted")),
+        ("operation_id", string(operation)),
+        ("candidate", expected.candidate()),
+        ("outcome_event_id", outcome.get("event_id").clone()),
+        ("proof", outcome.get("review").get("proof").clone()),
+        ("findings", Value::Array(findings)),
+    ]))
+}
+
+pub fn check_repair_finding(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    raw: &[u8],
+) -> Result<()> {
+    let packet = json::parse(raw)?;
+    let finding = repair_finding(source, expected, packet.text("operation_id"))?;
+    require(
+        json::canonical(&finding)? == raw,
+        "sealed candidate repair finding changed",
+    )?;
+    require(
+        source.git().text(&["rev-parse", "HEAD"])? == expected.evidence().text("base_sha"),
+        "candidate repair base moved",
+    )
+}
+
+fn seat_answer<'a>(execution: &Value, raw: &'a [u8]) -> Result<&'a str> {
+    let start = usize::try_from(execution.get("output_start").int()?).map_err(error)?;
+    let count = usize::try_from(execution.get("output_bytes").int()?).map_err(error)?;
+    raw.get(start..start.saturating_add(count))
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .ok_or_else(|| error("candidate review artifact lacks its exact answer"))
+}
+
 /// Select the current passing proof and freeze its Plan input for replay.
 pub fn review_gate(source: &Plan<'_>, task_id: &str, candidate: &Value) -> Result<Value> {
     source.locked(false, None, || {
@@ -1473,12 +1668,7 @@ fn validate_proof(
             }) && seat_rows.next().is_none(),
             "candidate review seat index mismatch",
         )?;
-        let start = usize::try_from(execution.get("output_start").int()?).map_err(error)?;
-        let count = usize::try_from(execution.get("output_bytes").int()?).map_err(error)?;
-        let answer = raw
-            .get(start..start.saturating_add(count))
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .ok_or_else(|| error("candidate review artifact lacks its exact answer"))?;
+        let answer = seat_answer(execution, &raw)?;
         let verdict = if execution.get("exit").is_int(0)
             && execution.get("complete") == &Value::Bool(true)
             && execution.text("quality") == "ok"

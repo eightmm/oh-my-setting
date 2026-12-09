@@ -120,7 +120,7 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
     {
         return fail("candidate operands differ from the retained indexed patch, base or verifier");
     }
-    proof::require_unreviewed(&plan, &candidate).map_err(domain)?;
+    check_dispatch(&plan, &candidate)?;
     args.set_value("task-id", &task_id);
     args.set_value("_review-base", &base);
     let question = peer::question(args, context)?;
@@ -128,7 +128,18 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
     if !dir.starts_with(".oms/artifacts") {
         return fail("candidate reviewer artifacts must stay under the owner's .oms/artifacts");
     }
-    let run = peer::run_id()?;
+    let run = match std::env::var_os("OMS_OPERATION_ID") {
+        Some(id) => {
+            let id = id
+                .into_string()
+                .map_err(|_| Error::new(2, "invalid candidate review operation"))?;
+            if !storage::identifier(&id) {
+                return fail("invalid candidate review operation");
+            }
+            id
+        }
+        None => peer::run_id()?,
+    };
     let tree = Worktree::create(&execution, &base, context)?;
     let mut identity = None;
     let mut custody = true;
@@ -161,11 +172,21 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
                 ));
             }
         };
-        let body = peer::prompt(TOOL, args, &tree.path, &question, Some(diff), context)?;
+        let mut body = peer::prompt(TOOL, args, &tree.path, &question, Some(diff), context)?;
+        let task = object(
+            ["title", "brief", "allowed_paths", "forbidden_paths"]
+                .map(|field| (field, candidate.frozen_task().get(field).clone())),
+        );
+        body.untrusted(
+            "task",
+            "Plan",
+            "frozen task to evaluate",
+            &json::canonical(&task).map_err(domain)?,
+        )?;
         if tree.candidate_snapshot(context)? != baseline {
             return fail("candidate checkout changed during review preparation");
         }
-        proof::require_unreviewed(&plan, &candidate).map_err(domain)?;
+        check_dispatch(&plan, &candidate)?;
 
         custody = false;
         let verified = verify(&tree, candidate.verifier(), context);
@@ -202,7 +223,7 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
                 if pre != baseline {
                     return fail("candidate checkout changed before a reviewer started");
                 }
-                proof::require_unreviewed(&plan, &candidate).map_err(domain)?;
+                check_dispatch(&plan, &candidate)?;
                 let call = providers::CandidateCall {
                     model_pinned: !args.get("model").is_empty() || !target.model.is_empty(),
                     launched_cleanup: std::cell::Cell::new(None),
@@ -369,6 +390,26 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
             error
         }
     })
+}
+
+fn check_dispatch(plan: &Plan<'_>, candidate: &CandidateBinding) -> Result<()> {
+    if let Some(digest) = std::env::var_os("OMS_CANDIDATE_BINDING_SHA256") {
+        let reference = std::env::var("OMS_CANDIDATE_EXPECTED_REF").unwrap_or_default();
+        let git = plan.git();
+        if digest != json::hash(candidate.evidence()).map_err(domain)?.as_str()
+            || git.text(&["rev-parse", "HEAD"]).map_err(domain)?
+                != candidate.evidence().text("base_sha")
+            || git
+                .text(&["symbolic-ref", "--quiet", "HEAD"])
+                .map_err(domain)?
+                != reference
+        {
+            return fail(
+                "reserved candidate task, lease, base or work ref changed before dispatch",
+            );
+        }
+    }
+    proof::require_unreviewed(plan, candidate).map_err(domain)
 }
 
 fn repositories(args: &Args, context: &Context<'_>) -> Result<(PathBuf, PathBuf)> {

@@ -639,6 +639,7 @@ fn commit_intent(ctx: &Context<'_>, intent: &Value) -> Result<String> {
     append_intent(ctx, intent, "committed")?;
     Ok(commit)
 }
+#[allow(clippy::too_many_arguments)]
 fn prepare_intent(
     ctx: &Context<'_>,
     id: &str,
@@ -647,6 +648,7 @@ fn prepare_intent(
     run: &str,
     cycle: u64,
     title: Option<&str>,
+    candidate: Option<&Value>,
 ) -> Result<Value> {
     let task = task(ctx, id)?;
     require(
@@ -657,12 +659,27 @@ fn prepare_intent(
     )?;
     let patch = evidence(ctx, value::text(&task, "patch"))?;
     require(!patch.is_empty(), "reviewed patch is empty")?;
+    if let Some(candidate) = candidate {
+        require(
+            task["task_sha256"] == candidate["task_sha256"]
+                && candidate["base_sha"] == base
+                && value::hash(&patch) == candidate["patch"]["sha256"],
+            "passing candidate changed before preparing the landing intent",
+        )?;
+    }
     let frozen = format!(".oms/plan/commit-patches/{}.patch", value::random("")?);
     ctx.store.publish_once(&frozen, &patch, 16 * MAX_FILE)?;
     let scratch = Temporary::new()?;
     let tree = expected_index(ctx, base, &patch, &scratch.0.join("paths.index"))?;
     let paths = changed_paths(ctx, base, &tree)?;
-    let intent = json!({"schema": 1, "kind": "commit-intent", "worktree": ctx.repo, "run_id": run, "cycle": cycle, "intent_id": value::random("intent-")?, "task_id": id, "base_sha": base, "head_ref": reference, "patch": frozen, "patch_sha256": value::hash(&patch), "paths": paths, "title": title.unwrap_or_else(|| value::text(&task, "title")), "provider": task["provider"], "lease_id": task["lease_id"], "verify_sha256": value::hash(value::text(&task, "verify"))});
+    let mut intent = json!({"schema": 1, "kind": "commit-intent", "worktree": ctx.repo, "run_id": run, "cycle": cycle, "intent_id": value::random("intent-")?, "task_id": id, "base_sha": base, "head_ref": reference, "patch": frozen, "patch_sha256": value::hash(&patch), "paths": paths, "title": title.unwrap_or_else(|| value::text(&task, "title")), "provider": task["provider"], "lease_id": task["lease_id"], "verify_sha256": value::hash(value::text(&task, "verify"))});
+    if let Some(candidate) = candidate {
+        require(
+            candidate["result_tree"] == tree,
+            "passing candidate tree changed",
+        )?;
+        intent["candidate_task_sha256"] = candidate["task_sha256"].clone();
+    }
     append_intent(ctx, &intent, "prepared")?;
     Ok(intent)
 }
@@ -673,7 +690,8 @@ fn refreshed_intent(ctx: &Context<'_>, intent: &Value) -> Result<Value> {
         return Ok(intent.clone());
     }
     require(
-        current["repair_count"].as_u64() == Some(1)
+        intent.get("candidate_task_sha256").is_none()
+            && current["repair_count"].as_u64() == Some(1)
             && value::text(&current, "lease_id") == value::text(intent, "lease_id")
             && value::text(&current, "review_lease_id") == value::text(intent, "lease_id")
             && value::text(&current, "provider") == value::text(intent, "provider")
@@ -782,8 +800,8 @@ fn reconcile(ctx: &Context<'_>, args: &Args, wall: ProviderWall) -> Result<()> {
     Ok(())
 }
 pub(crate) fn spent_attempts(ctx: &Context<'_>) -> Result<u64> {
-    Ok(ctx
-        .rows(PROGRESS)?
+    let rows = ctx.rows(PROGRESS)?;
+    let tasks = rows
         .iter()
         .filter(|row| {
             if ctx.owner_id.is_empty() {
@@ -792,7 +810,13 @@ pub(crate) fn spent_attempts(ctx: &Context<'_>) -> Result<u64> {
                 row["kind"] == "autopilot-cycle" && row["contract_id"] == ctx.owner_id
             }
         })
-        .count() as u64)
+        .count() as u64;
+    Ok(tasks
+        + if ctx.owner_id.is_empty() {
+            0
+        } else {
+            crate::candidate::spent(&rows, &json!(ctx.owner_id))
+        })
 }
 
 fn reserved_cycle(ctx: &Context<'_>, task: &Value) -> Result<Option<u64>> {
@@ -965,9 +989,13 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
     };
     require(value::id(&run, 64), "run id must be 1..64 safe characters")?;
     let owner = args.text("contract-id")?;
+    let mut strict = false;
     if !owner.is_empty() {
         let row = value::parse(&ctx.store.read(crate::storage::RECEIPT, 64 * 1024)?)?;
         crate::receipt::live(ctx, &row)?;
+        strict = row["contract"]["candidate_review_version"]
+            == oms_command_plan::candidate_review::VERSION
+            && row["contract"]["review_mode"] == "gate";
         require(
             value::text(&row, "owner_id") == owner
                 && !["parked", "done", "proposal-review", "proposing"]
@@ -1061,6 +1089,7 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             } else {
                 None
             },
+            None,
         )?;
         return match commit_intent(ctx, &intent) {
             Ok(commit) => Ok(Output::text(format!(
@@ -1107,6 +1136,12 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
         let ctx = &cycle_context;
         checkpoint(ctx.interrupted)?;
         guard(ctx, &expected_ref)?;
+        if let Err(error) = crate::candidate::reconcile(ctx, &expected_ref, &mut output) {
+            output
+                .stderr
+                .extend_from_slice(format!("{}\n", error.message).as_bytes());
+            return terminal(ctx, &run, cycle, "park", "candidate-repair-held", output);
+        }
         let plan = ctx.plan_value()?;
         if value::text(&plan, "accept") != accept {
             return terminal(
@@ -1237,7 +1272,9 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
                 return terminal(ctx, &run, cycle, "park", "cycles-exhausted", output);
             }
             crate::runner::recover_orphaned_running_leases(ctx, true);
-            if writers > 1 && tranche["retry_task_id"].is_null() {
+            // A strict candidate is reviewed and landed on its exact delegate
+            // base. Dispatch the next writer only after that integration.
+            if !strict && writers > 1 && tranche["retry_task_id"].is_null() {
                 let mut batch = Args::default();
                 batch.set("to", args.get("to", "codex")?);
                 batch.set("max-writers", writers.to_string());
@@ -1410,7 +1447,30 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
         {
             return terminal(ctx, &run, cycle, "park", "head-moved", output);
         }
-        let intent = prepare_intent(ctx, &id, &current.head, &reference, &run, cycle, None)?;
+        let candidate = if selected.get("candidate_review_requirement").is_some() {
+            match crate::candidate::gate(ctx, &id, &current.head, &reference, &mut output) {
+                Ok(binding) => Some(binding),
+                Err(held) => {
+                    checkpoint(ctx.interrupted)?;
+                    output
+                        .stderr
+                        .extend_from_slice(format!("{}\n", held.error.message).as_bytes());
+                    return terminal(ctx, &run, cycle, "park", held.reason, output);
+                }
+            }
+        } else {
+            None
+        };
+        let intent = prepare_intent(
+            ctx,
+            &id,
+            &current.head,
+            &reference,
+            &run,
+            cycle,
+            None,
+            candidate.as_ref(),
+        )?;
         let mut land_args = Args::default();
         land_args.set("id", &id);
         land_args.set("to", args.get("to", "codex")?);
