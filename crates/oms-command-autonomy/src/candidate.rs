@@ -694,24 +694,21 @@ pub(crate) fn reconcile(ctx: &Context<'_>, reference: &str, output: &mut Output)
                 closed_review(ctx, &task, intent, &rows)?;
             }
         }
-        match value::text(&task, "state") {
-            "claimed" => {
-                receipt(ctx)?;
-                let mut repairs = reservation(&rows, ctx, REPAIR, id)
-                    .filter(|intent| task["lease_id"] == intent["binding"]["lease_id"]);
-                if !reservation(&rows, ctx, REVIEW, id)
-                    .any(|intent| task["lease_id"] == intent["binding"]["lease_id"])
-                {
-                    continue;
-                }
-                let intent = repairs.next().ok_or_else(|| Error::new(3, UNKNOWN))?;
-                require(
-                    repairs.next().is_none() && task["lease_id"] == intent["binding"]["lease_id"],
-                    "ambiguous or stale candidate repair reservation",
-                )?;
-                resume_repair(ctx, intent, &task, reference, output)?;
+        if value::text(&task, "state") == "claimed" {
+            receipt(ctx)?;
+            let mut repairs = reservation(&rows, ctx, REPAIR, id)
+                .filter(|intent| task["lease_id"] == intent["binding"]["lease_id"]);
+            if !reservation(&rows, ctx, REVIEW, id)
+                .any(|intent| task["lease_id"] == intent["binding"]["lease_id"])
+            {
+                continue;
             }
-            _ => {}
+            let intent = repairs.next().ok_or_else(|| Error::new(3, UNKNOWN))?;
+            require(
+                repairs.next().is_none() && task["lease_id"] == intent["binding"]["lease_id"],
+                "ambiguous or stale candidate repair reservation",
+            )?;
+            resume_repair(ctx, intent, &task, reference, output)?;
         }
     }
     Ok(())
