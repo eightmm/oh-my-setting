@@ -129,6 +129,8 @@ pub struct PoolRow {
     pub members: usize,
     pub tuples: usize,
     pub eligible: usize,
+    /// Most-used known member reading; only a lower bound when `quota` is
+    /// stale or unavailable, and then never a ranking input.
     pub weekly_used: Option<u8>,
     pub(super) quota: QuotaFreshness,
 }
@@ -359,15 +361,6 @@ pub fn enumerate_tuples(
                 first_truncated.get_or_insert_with(|| entry.id.clone().unwrap_or_default());
                 continue;
             }
-            // Only a surviving row can shadow a later one, as in allocation.
-            let duplicate_of = rows.iter().position(|row| {
-                row.status != TupleStatus::Excluded
-                    && row.provider == provider
-                    && row.selector.as_deref().unwrap_or(&row.base_model)
-                        == selector.as_deref().unwrap_or(&entry.model)
-                    && row.effort == effort
-                    && row.account.as_deref() == account_id
-            });
             let mut row = TupleRow {
                 entry_id: entry.id.clone().unwrap_or_default(),
                 tier: entry_tier.into(),
@@ -390,27 +383,23 @@ pub fn enumerate_tuples(
                 cost: None,
                 status: TupleStatus::Eligible,
                 reason: None,
-                duplicate_of,
+                duplicate_of: None,
                 rank: None,
                 tuple_sha256: selector
                     .as_deref()
                     .map(|s| tuple_digest(provider, s, effort, access, account_id))
                     .transpose()?,
             };
-            let verdict = if duplicate_of.is_some() {
-                exclude("duplicate_tuple")
-            } else {
-                evaluate(
-                    &mut row,
-                    entry,
-                    &resolved,
-                    request,
-                    inputs,
-                    judged_family.as_deref(),
-                    board_kind,
-                    &today,
-                )
-            };
+            let verdict = evaluate(
+                &mut row,
+                entry,
+                &resolved,
+                request,
+                inputs,
+                judged_family.as_deref(),
+                board_kind,
+                &today,
+            );
             if let Some((status, reason)) = verdict {
                 row.status = status;
                 row.reason = Some(reason);
@@ -461,13 +450,11 @@ pub fn enumerate_tuples(
                 .iter()
                 .map(|m| &member_reading[&(provider.clone(), m.clone())])
                 .collect();
-            // Two accounts in one pool: the most-used reading, or unknown.
-            let weekly_used = readings
-                .iter()
-                .map(|r| r.used)
-                .collect::<Option<Vec<_>>>()
-                .and_then(|v| v.into_iter().max());
-            let quota = if weekly_used.is_some() {
+            // Accounts in one pool share it: the most-used known reading. A
+            // member without a reading leaves that a lower bound, which still
+            // caps the pool but marks its quota as not known.
+            let weekly_used = readings.iter().filter_map(|r| r.used).max();
+            let quota = if readings.iter().all(|r| r.used.is_some()) {
                 readings
                     .iter()
                     .map(|r| r.freshness)
@@ -501,38 +488,67 @@ pub fn enumerate_tuples(
         pools[row.pool].tuples += 1;
         pools[row.pool].eligible += usize::from(row.status == TupleStatus::Eligible);
     }
-    // An unpinned account pool at the cap is skipped as account selection
-    // does. A provider-level pool needs another pool as an alternative: other
-    // tuples of the same pool are none.
-    if pins.is_empty() {
-        let alternatives = pools.iter().filter(|p| p.eligible > 0).count() > 1;
-        for row in &mut rows {
-            let pool = &pools[row.pool];
-            let capped = pool.weekly_used.is_some_and(|v| v >= 90);
-            let reason = if row.account.is_some() {
-                "account_weekly_cap"
-            } else {
-                "weekly_cap"
-            };
-            if row.status == TupleStatus::Eligible
-                && capped
-                && (row.account.is_some()
-                    || alternatives
-                        && !["pi", "opencode", "antigravity"].contains(&pool.provider.as_str()))
+    // An account pool at the cap is skipped as account selection does unless
+    // the account is pinned. A provider-level pool needs another pool as an
+    // alternative (other tuples of the same pool are none) and is kept for an
+    // explicit provider, model or account target; an effort pin is none.
+    let explicit_provider =
+        pins.provider.is_some() || pins.model.is_some() || pins.account.is_some();
+    let alternatives = pools.iter().filter(|p| p.eligible > 0).count() > 1;
+    for row in &mut rows {
+        let pool = &pools[row.pool];
+        let capped =
+            row.status == TupleStatus::Eligible && pool.weekly_used.is_some_and(|v| v >= 90);
+        let verdict = match row.account {
+            Some(_) if pins.account.is_none() => Some("account_weekly_cap"),
+            None if !explicit_provider
+                && alternatives
+                && !["pi", "opencode", "antigravity"].contains(&pool.provider.as_str()) =>
             {
-                row.status = TupleStatus::Excluded;
-                row.reason = Some(reason);
+                Some("weekly_cap")
             }
-        }
-        for pool in &mut pools {
-            pool.eligible = 0;
-        }
-        for row in rows.iter().filter(|r| r.status == TupleStatus::Eligible) {
-            pools[row.pool].eligible += 1;
+            _ => None,
+        };
+        if capped && let Some(reason) = verdict {
+            row.status = TupleStatus::Excluded;
+            row.reason = Some(reason);
         }
     }
+    // As in allocation, only a row eligible after every check shadows a later
+    // one; a held or refused row keeps its own reason. Eligible rows always
+    // carry the exact selector.
+    for i in 0..rows.len() {
+        let row = &rows[i];
+        if row.status != TupleStatus::Eligible {
+            continue;
+        }
+        let duplicate_of = rows[..i].iter().position(|first| {
+            first.status == TupleStatus::Eligible
+                && (
+                    &first.provider,
+                    &first.selector,
+                    &first.effort,
+                    &first.account,
+                ) == (&row.provider, &row.selector, &row.effort, &row.account)
+        });
+        if duplicate_of.is_some() {
+            rows[i].duplicate_of = duplicate_of;
+            rows[i].status = TupleStatus::Excluded;
+            rows[i].reason = Some("duplicate_tuple");
+        }
+    }
+    for pool in &mut pools {
+        pool.eligible = 0;
+    }
+    for row in rows.iter().filter(|r| r.status == TupleStatus::Eligible) {
+        pools[row.pool].eligible += 1;
+    }
     let ranked: Vec<&PoolRow> = pools.iter().filter(|p| p.eligible > 0).collect();
-    let known: Vec<u8> = ranked.iter().filter_map(|p| p.weekly_used).collect();
+    let known: Vec<u8> = ranked
+        .iter()
+        .filter(|p| matches!(p.quota, QuotaFreshness::Fresh | QuotaFreshness::Unverified))
+        .filter_map(|p| p.weekly_used)
+        .collect();
     let by_quota = ranked.len() > 1
         && known.len() == ranked.len()
         && known.iter().max().unwrap() - known.iter().min().unwrap() >= policy.tie_band.gap;
@@ -732,13 +748,15 @@ fn evaluate(
         {
             return hold("capability_account_scope_mismatch");
         }
-        if scope.observed_at.is_some_and(|v| v > now) || scope.expires_at.is_some_and(|v| v <= now)
-        {
-            return hold("capability_stale");
+        match scope.freshness_at(now) {
+            CapabilityFreshness::ReportedFresh => {}
+            CapabilityFreshness::ReportedStale => return hold("capability_stale"),
+            CapabilityFreshness::Unknown => return hold("capability_freshness_unknown"),
         }
     }
+    let account = row.account.as_deref();
     let support =
-        match evidence.effort_support(provider, selector, &entry.effort, row.account.as_deref()) {
+        match evidence.effort_support_at(provider, selector, &entry.effort, account, Some(now)) {
             native_model::EffortSupport::Fixed => EffortSupport::Fixed,
             native_model::EffortSupport::ProviderDefault => EffortSupport::ProviderDefault,
             native_model::EffortSupport::ReportedSupported => EffortSupport::ReportedSupported,

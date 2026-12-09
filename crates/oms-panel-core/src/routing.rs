@@ -309,14 +309,19 @@ impl CapabilityEvidence {
         Ok(evidence)
     }
     fn freshness(&self, read_at: Option<u64>) -> CapabilityFreshness {
-        match (self.observed_at, self.expires_at, read_at) {
-            (Some(observed), Some(expiry), Some(read))
-                if self.account_alias.is_some()
-                    && self.endpoint.is_some()
-                    && observed <= read
-                    && observed < expiry =>
-            {
-                if read < expiry {
+        match read_at {
+            Some(read) if self.account_alias.is_some() && self.endpoint.is_some() => {
+                self.freshness_at(read)
+            }
+            _ => CapabilityFreshness::Unknown,
+        }
+    }
+    /// Lifetime alone at `at`: a missing bound or a later observation is
+    /// unknown, never fresh.
+    fn freshness_at(&self, at: u64) -> CapabilityFreshness {
+        match (self.observed_at, self.expires_at) {
+            (Some(observed), Some(expiry)) if observed <= at && observed < expiry => {
+                if at < expiry {
                     CapabilityFreshness::ReportedFresh
                 } else {
                     CapabilityFreshness::ReportedStale
@@ -386,7 +391,7 @@ fn resolved_effort_support(
 }
 
 impl ProviderEvidence {
-    fn scope_applies(&self, account: Option<&str>) -> bool {
+    fn scope_applies(&self, account: Option<&str>, at: Option<u64>) -> bool {
         let Some(scope) = &self.capability_evidence else {
             return true;
         };
@@ -399,10 +404,10 @@ impl ProviderEvidence {
                 .is_some_and(|observed| Some(observed) != account)
             || scope
                 .observed_at
-                .is_some_and(|observed| self.read_at.is_none_or(|read| observed > read))
+                .is_some_and(|observed| at.is_none_or(|at| observed > at))
             || scope
                 .expires_at
-                .is_some_and(|expiry| self.read_at.is_none_or(|read| read >= expiry)))
+                .is_some_and(|expiry| at.is_none_or(|at| at >= expiry)))
     }
 
     fn resolve_effort(&self, model: &str) -> ResolvedEffort<'_> {
@@ -457,6 +462,18 @@ impl ProviderEvidence {
         effort: &str,
         account: Option<&str>,
     ) -> native_model::EffortSupport {
+        self.effort_support_at(provider, model, effort, account, self.read_at)
+    }
+
+    /// Capability scope is judged at `at` rather than at the catalog read.
+    pub(crate) fn effort_support_at(
+        &self,
+        provider: &str,
+        model: &str,
+        effort: &str,
+        account: Option<&str>,
+        at: Option<u64>,
+    ) -> native_model::EffortSupport {
         if native_model::fixed_effort_model(provider, model).is_some() {
             return native_model::EffortSupport::Fixed;
         }
@@ -464,7 +481,7 @@ impl ProviderEvidence {
         if normalized.is_empty() {
             return native_model::EffortSupport::ProviderDefault;
         }
-        if !self.scope_applies(account) {
+        if !self.scope_applies(account, at) {
             return native_model::EffortSupport::Unknown;
         }
         match self.resolve_effort(model) {
@@ -3353,6 +3370,30 @@ mod tests {
             ]
         );
         assert_eq!(result.recommended().unwrap().entry_id, "terra");
+        // A member without a reading lifts neither the known member's cap nor
+        // claims the pool value: the known maximum caps every pool tuple, and
+        // an uncapped partial pool shows that lower bound marked unavailable.
+        inputs.status["claude"]["accounts"]["alpha-seat"] = Value::Null;
+        let result = enumerate_tuples(&policy, &request, &inputs).unwrap();
+        assert!(
+            result.tuples[..4]
+                .iter()
+                .all(|v| v.reason == Some("account_weekly_cap"))
+        );
+        assert_eq!(
+            (result.pools[0].weekly_used, result.pools[0].quota),
+            (Some(95), QuotaFreshness::Unavailable)
+        );
+        assert_eq!(result.recommended().unwrap().entry_id, "terra");
+        inputs.status["claude"]["accounts"]["beta-seat"] = weekly(50);
+        let result = enumerate_tuples(&policy, &request, &inputs).unwrap();
+        assert_eq!(
+            (result.pools[0].weekly_used, result.pools[0].quota),
+            (Some(50), QuotaFreshness::Unavailable)
+        );
+        assert_eq!(result.ranking_basis, "policy_order");
+        inputs.status["claude"]["accounts"]["alpha-seat"] = weekly(20);
+        inputs.status["claude"]["accounts"]["beta-seat"] = weekly(95);
 
         // A capped account pool is skipped even alone, as account selection
         // skips it; nothing remains to recommend.
@@ -3388,6 +3429,18 @@ mod tests {
                 ("terra", Eligible, None, Some(1)),
             ]
         );
+        // An effort pin names no provider, model or account: caps still apply.
+        let mut effort_pin = request.clone();
+        effort_pin.pins.effort = Some("medium".into());
+        let result = enumerate_tuples(&policy, &effort_pin, &provider_level).unwrap();
+        assert_eq!(
+            enum_rows(&result),
+            [
+                ("sonnet-medium", Excluded, Some("weekly_cap"), None),
+                ("opus-medium", Excluded, Some("weekly_cap"), None),
+                ("terra", Eligible, None, Some(1)),
+            ]
+        );
         // Quota spread across pools orders tuples outside the tie band.
         inputs.installed = Some(["claude".into(), "codex".into()].into());
         inputs.status["claude"]["accounts"]["beta-seat"] = weekly(60);
@@ -3398,6 +3451,32 @@ mod tests {
             result.tuples.iter().map(|v| v.rank).collect::<Vec<_>>(),
             [Some(2), Some(4), Some(3), Some(5), Some(1)]
         );
+        // Only an account pin lifts the account cap; an effort or provider pin
+        // still skips the capped account.
+        inputs.status["claude"]["accounts"]["alpha-seat"] = weekly(95);
+        inputs.status["claude"]["accounts"]["beta-seat"] = weekly(85);
+        // Effort pin: Codex ranks first by quota; provider pin: Claude only.
+        for (provider, effort, first) in [(None, Some("medium"), 2), (Some("claude"), None, 1)] {
+            request.pins.provider = provider.map(str::to_owned);
+            request.pins.effort = effort.map(str::to_owned);
+            let result = enumerate_tuples(&policy, &request, &inputs).unwrap();
+            assert_eq!(
+                enum_rows(&result)[..4],
+                [
+                    ("sonnet-medium", Excluded, Some("account_weekly_cap"), None),
+                    ("sonnet-medium", Eligible, None, Some(first)),
+                    ("opus-medium", Excluded, Some("account_weekly_cap"), None),
+                    ("opus-medium", Eligible, None, Some(first + 1)),
+                ],
+                "{provider:?} {effort:?}"
+            );
+            assert_eq!(
+                result.recommended().unwrap().account.as_deref(),
+                (provider.is_some()).then_some("beta-seat")
+            );
+        }
+        request.pins = TuplePins::default();
+        inputs.status["claude"]["accounts"]["alpha-seat"] = weekly(20);
         // An account pin filters to that account and never applies the cap.
         inputs.status["claude"]["accounts"]["beta-seat"] = weekly(95);
         request.pins.account = Some("beta-seat".into());
@@ -3462,20 +3541,32 @@ mod tests {
             ),
         );
         assert_eq!(check(&inputs, &request).1, Some("effort_unsupported"));
-        // Unbound, foreign-account or expired capability scope never applies.
+        // Unbound, foreign-account, expired or unbounded capability scope never
+        // applies; freshness is judged at `now`, not at the catalog read.
         for (scope, reason) in [
             (
                 json!({"endpoint":"native-other"}),
-                "capability_endpoint_unbound",
+                Some("capability_endpoint_unbound"),
             ),
             (
                 json!({"account_alias":"other"}),
-                "capability_account_scope_mismatch",
+                Some("capability_account_scope_mismatch"),
             ),
             (
                 json!({"observed_at":now - 100,"expires_at":now}),
-                "capability_stale",
+                Some("capability_stale"),
             ),
+            (json!({}), Some("capability_freshness_unknown")),
+            (
+                json!({"observed_at":now - 100}),
+                Some("capability_freshness_unknown"),
+            ),
+            (
+                json!({"observed_at":now + 10,"expires_at":now + 100}),
+                Some("capability_freshness_unknown"),
+            ),
+            // Observed after the catalog read, before `now`, unexpired.
+            (json!({"observed_at":now - 30,"expires_at":now + 100}), None),
         ] {
             let mut inputs = base.clone();
             let mut row = json!({"model_effort_scales":{"claude-opus-5-5":["medium"]},
@@ -3486,7 +3577,7 @@ mod tests {
             inputs
                 .provider_evidence
                 .insert("claude".into(), enum_evidence(now, row));
-            assert_eq!(check(&inputs, &request).1, Some(reason));
+            assert_eq!(check(&inputs, &request).1, reason, "{scope}");
         }
         // Stale or unknown catalog freshness holds even when the selector is
         // absent: an old catalog cannot prove exclusion. Legacy still routes.
@@ -3783,6 +3874,39 @@ mod tests {
             legacy.snapshot.unwrap().configured.unwrap().id.as_deref(),
             Some("terra")
         );
+        // A held row shadows nothing either: each twin keeps its own verdict,
+        // so a later refusal is never masked as a duplicate.
+        let reversed = enum_policy(
+            "routine",
+            json!([
+                {"id":"terra","provider":"codex","model":"gpt-6.1-terra","effort":"medium"},
+                {"id":"terra-read","provider":"codex","model":"gpt-6.1-terra","effort":"medium","access":"read"},
+            ]),
+        );
+        let mut unknown = inputs.clone();
+        unknown.installed = None;
+        let held = (
+            TupleStatus::Hold,
+            Some("provider_installation_unknown"),
+            None,
+        );
+        for (request, second) in [
+            (
+                &write,
+                (TupleStatus::Excluded, Some("read_only_route"), None),
+            ),
+            (&enum_request("worker", now), held),
+        ] {
+            let result = enumerate_tuples(&reversed, request, &unknown).unwrap();
+            assert_eq!(
+                enum_rows(&result),
+                [
+                    ("terra", held.0, held.1, held.2),
+                    ("terra-read", second.0, second.1, second.2)
+                ]
+            );
+            assert_eq!(result.duplicates, 0);
+        }
 
         // Every time check uses the request's `now`: at a fixed past instant
         // the catalog and quota are fresh and that day's model cap applies,
