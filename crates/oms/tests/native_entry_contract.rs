@@ -3374,8 +3374,19 @@ fn native_autopilot_refreshes_repaired_candidate_after_base_drift() {
     unattended_candidate("repaired-drift");
 }
 
+#[test]
+fn native_autopilot_refuses_second_repair_after_base_refresh() {
+    unattended_candidate("repaired-drift-second-failure");
+}
+
 fn unattended_candidate(mode: &str) {
     use std::os::unix::fs::PermissionsExt;
+    let refreshed_failure = mode == "repaired-drift-second-failure";
+    let mode = if refreshed_failure {
+        "repaired-drift"
+    } else {
+        mode
+    };
     let close_before_review = mode == "closed-before-review";
     let mode = if close_before_review {
         "second-failure"
@@ -3426,10 +3437,10 @@ if pathlib.Path(sys.argv[0]).name=='codex':
     if mode in ('reviewed-drift','repaired-drift') and tasks.get('t2',{}).get('state')=='review' and (mode!='repaired-drift' or pathlib.Path('b.txt').read_text().strip()=='good') and not log.with_suffix('.b-review').exists():
         log.with_suffix('.b-review').write_bytes(plan.read_bytes())
         log.with_suffix('.b-progress').write_bytes(progress.read_bytes())
-    b_bad=mode=='repaired-drift' and pathlib.Path('b.txt').read_text().strip()=='bad-b'
+    b_bad=mode=='repaired-drift' and (pathlib.Path('b.txt').read_text().strip()=='bad-b' or (owner/'.oms/fail-refreshed').exists())
     blocked=prior=='bad' or b_bad or (mode=='second-failure' and pathlib.Path('b.txt').read_text().strip()=='b')
     if blocked:
-        finding={'file':'b.txt' if b_bad else 'a.txt','line':1,'severity':'blocking','summary':'replace the incorrect result','quote':'bad-b' if b_bad else ('unrelated' if mode=='stale-finding' else prior)}
+        finding={'file':'b.txt' if b_bad else 'a.txt','line':1,'severity':'blocking','summary':'replace the incorrect result','quote':pathlib.Path('b.txt').read_text().strip() if b_bad else ('unrelated' if mode=='stale-finding' else prior)}
         fence=chr(96)*3
         answer=fence+'findings\n'+json.dumps(finding)+'\n'+fence+'\nGATE: fail'
     else:
@@ -3450,7 +3461,7 @@ else:
     if 'Write the correct result to b.txt.' in prompt:
         if mode in ('pass','reviewed-drift','repaired-drift'):
             assert tasks['t1']['state']=='done'
-        pathlib.Path('b.txt').write_text('bad-b\n' if mode=='repaired-drift' and pathlib.Path('b.txt').read_text().strip()=='b' else 'good\n')
+        pathlib.Path('b.txt').write_text('bad-b\n' if mode=='repaired-drift' and pathlib.Path('b.txt').read_text().strip()=='b' and 'candidate_base_refresh' not in tasks['t2'] else 'good\n')
     else:
         if prior=='bad':
             assert 'candidate-repair-finding' in prompt and 'replace the incorrect result' in prompt, prompt
@@ -3846,7 +3857,35 @@ if role=='review' and mode=='cancelled-seat':
             .collect();
         write_native_rows(&landings, &before_b);
 
+        if refreshed_failure {
+            std::fs::write(f.repo.join(".oms/fail-refreshed"), "fail").unwrap();
+        }
         let (code, out, err) = run();
+        if refreshed_failure {
+            assert_eq!(code, 3, "{out}{err}");
+            assert!(out.contains("candidate-second-blocking-fail"), "{out}{err}");
+            let task = &read(".oms/plan/tasks.json")["tasks"]["t2"];
+            assert_eq!(task["repair_count"], 1);
+            assert_eq!(task["state"], "review");
+            let history = rows(&progress);
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|r| r["kind"] == "autopilot-candidate-repair-reserved"
+                        && r["binding"]["task_id"] == "t2")
+                    .count(),
+                1
+            );
+            let recovered = rows(&log);
+            assert_eq!(
+                recovered[calls.len()..]
+                    .iter()
+                    .filter(|r| r["role"] == "worker")
+                    .count(),
+                1
+            );
+            return;
+        }
         assert_eq!(code, 0, "{out}{err}");
         assert!(
             rows(&progress)
