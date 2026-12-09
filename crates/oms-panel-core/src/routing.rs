@@ -2863,8 +2863,8 @@ mod tests {
             .get_mut("routine")
             .unwrap()
             .push(routine_agy);
-        let routine_policy =
-            Policy::parse(&serde_json::to_vec(&routine_policy).unwrap()).unwrap();
+        let raw = serde_json::to_vec(&routine_policy).unwrap();
+        let routine_policy = Policy::parse(&raw).unwrap();
         let mut routine_preview = AllocationEvidence::default();
         let (routine_route, _) = allocate_ranked(
             &routine_policy,
