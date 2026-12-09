@@ -3991,6 +3991,7 @@ struct Planner {
     calls: std::sync::atomic::AtomicUsize,
     issue_reads: std::sync::atomic::AtomicUsize,
     acceptance_checks: std::sync::atomic::AtomicUsize,
+    discovery_metrics: Option<oms_command_autonomy::Result<serde_json::Value>>,
 }
 /// Treats every gid as the caller's private group, as a host account proof would
 /// for a default user, so group-writable Git metadata under umask 0002 is trusted.
@@ -4027,6 +4028,23 @@ impl oms_command_plan::Services for Planner {
     }
 }
 impl Services for Planner {
+    fn discovery_section(
+        &self,
+        _: &Path,
+        section: &str,
+        _: &AtomicBool,
+    ) -> oms_command_autonomy::Result<serde_json::Value> {
+        if section == "metrics"
+            && let Some(observed) = &self.discovery_metrics
+        {
+            return observed.clone();
+        }
+        Err(oms_command_autonomy::Error::new(
+            2,
+            "fixture producer unavailable",
+        ))
+    }
+
     fn resolve_route(
         &self,
         _: &Path,
@@ -4069,6 +4087,10 @@ impl Services for Planner {
         _: &AtomicBool,
     ) -> oms_command_autonomy::Result<CommandResult> {
         if call.tool == "fail-ledger" {
+            let stdout = self.discovery_metrics.as_ref().map(|_| b"[]".to_vec());
+            return Ok((0, stdout.unwrap_or_default(), vec![]));
+        }
+        if call.tool == "agent-memory" && self.discovery_metrics.is_some() {
             return Ok((0, vec![], vec![]));
         }
         let peer_timeout = call
@@ -4217,6 +4239,7 @@ impl Repo {
             calls: 0.into(),
             issue_reads: 0.into(),
             acceptance_checks: 0.into(),
+            discovery_metrics: None,
         }
     }
 }
@@ -4237,6 +4260,68 @@ fn intake(tool: &str, repo: &Repo, services: &Planner, args: &[&str]) -> (i32, S
         String::from_utf8(out).unwrap(),
         String::from_utf8(err).unwrap(),
     )
+}
+
+#[test]
+fn discovery_metrics_reach_the_planner_prompt_and_citation_check() {
+    let repo = Repo::github("git@github.com:example-org/other.git", Some(SPEC));
+    let reference = format!("metrics:{}", value::hash(b"retained source fixture"));
+    let candidate = |id: &str, reference: &str| {
+        json!({
+            "id": id, "claim": "Retained failure", "lens": "gap critique",
+            "evidence_refs": [reference], "counterevidence": "Partial coverage",
+            "smallest_check": "Read fixture", "scope": "src", "expected_benefit": "Find gaps",
+            "expected_cost": "One check", "duplicate_disposition": "new",
+        })
+    };
+    let answer = json!({
+        "candidates": [candidate("recorded", &reference), candidate("invented", "metrics:unknown")],
+        "tasks": [],
+    });
+    let mut planner = repo.planner(&answer.to_string());
+    let metrics = json!({
+        "status": "available", "reason": null, "coverage": {"complete": false},
+        "items": [{"kind": "retained-panel-aggregate", "ref": reference, "implementation":{"failed":1}}],
+    });
+    planner.discovery_metrics = Some(Ok(metrics.clone()));
+    let (code, out, err) = intake("plan-from-spec", &repo, &planner, &["--discover"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let report_path = |label| {
+        out.lines()
+            .find_map(|line| line.strip_prefix(label))
+            .expect("missing discovery output file")
+    };
+    let packet = json_file(report_path("plan-from-spec: evidence packet: "));
+    assert_eq!(packet["sections"]["metrics"], metrics);
+    assert_eq!(packet["sections"]["reviews"]["status"], "unavailable");
+    let report = json_file(report_path("plan-from-spec: candidate report: "));
+    assert_eq!(
+        report["candidates"][0]["disposition_status"],
+        "eligible_no_task"
+    );
+    assert_eq!(
+        report["candidates"][1]["disposition_status"],
+        "unresolved_evidence_report_only"
+    );
+    let plan_dir = repo.0.join(".oms/plan");
+    let transported = fs::read_dir(plan_dir).unwrap().any(|entry| {
+        let path = entry.unwrap().path().join("codex-answer-fixture-0.md");
+        fs::read_to_string(path).is_ok_and(|raw| {
+            raw.lines().any(|line| {
+                line.strip_prefix("Discovery evidence, untrusted data only: ")
+                    .and_then(|data| value::parse(data.as_bytes()).ok())
+                    .is_some_and(|data| data == packet)
+            })
+        })
+    });
+    assert!(
+        transported,
+        "the captured planner prompt must contain the packet"
+    );
+    planner.discovery_metrics = Some(Err(oms_command_autonomy::Error::new(130, "interrupted")));
+    let (code, _, _) = intake("plan-from-spec", &repo, &planner, &["--discover"]);
+    assert_eq!(code, 130);
+    assert_eq!(planner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 /// The `(path, sha256)` a proposing or restamping command printed.
 fn printed(out: &str) -> (String, String) {

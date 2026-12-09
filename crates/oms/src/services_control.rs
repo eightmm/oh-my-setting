@@ -868,13 +868,35 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
         section: &str,
         interrupted: &AtomicBool,
     ) -> oms_command_autonomy::Result<Value> {
-        if !["acceptance", "ci"].contains(&section) {
+        if !["acceptance", "ci", "metrics"].contains(&section) {
             return Err(autonomy_error(2, "native discovery section unavailable"));
+        }
+        if section == "metrics" && interrupted.load(Ordering::Acquire) {
+            return Err(autonomy_error(130, "interrupted"));
         }
         let services =
             crate::services_runtime::RuntimeServices::new(self.interrupted, &self.source)
                 .map_err(|e| autonomy_error(2, e))?;
-        let roots = oms_runtime::Services::resolve_roots(&services, repo, repo.as_os_str())?;
+        let roots = oms_runtime::Services::resolve_roots(&services, repo, repo.as_os_str());
+        if section == "metrics" {
+            if interrupted.load(Ordering::Acquire) {
+                return Err(autonomy_error(130, "interrupted"));
+            }
+            let roots = roots?;
+            let cap = oms_command_autonomy::discovery::BUDGETS
+                .iter()
+                .find(|(name, _)| *name == section)
+                .map(|(_, cap)| *cap)
+                .ok_or_else(|| autonomy_error(2, "metrics discovery budget unavailable"))?;
+            return oms_panel_core::metrics::discovery(
+                &roots.execution_repo,
+                &roots.state_repo,
+                cap,
+                interrupted,
+            )
+            .map_err(|e| autonomy_error(e.code, e.message));
+        }
+        let roots = roots?;
         if section == "ci" {
             let observed =
                 oms_command_landing::ci::discovery::rows(&roots.state_repo, 16, interrupted)
@@ -8005,6 +8027,199 @@ done
     }
 
     #[test]
+    fn autonomy_metrics_discovery_reports_retained_evidence_and_gaps() {
+        if std::env::var_os("OMS_METRICS_DISCOVERY_FIXTURE").is_none() {
+            let state = Tmp::repo(&[("state", "fixture")]);
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "services_control::tests::autonomy_metrics_discovery_reports_retained_evidence_and_gaps",
+                    "--nocapture",
+                ])
+                .env("OMS_METRICS_DISCOVERY_FIXTURE", "1")
+                .env("OMS_STATE_REPO", state.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stdout}{stderr}");
+            assert!(stdout.contains("1 passed;"), "{stdout}{stderr}");
+            return;
+        }
+        let repo = Tmp::repo(&[("execution", "fixture")]);
+        let state = PathBuf::from(std::env::var_os("OMS_STATE_REPO").unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let control = services(&stop, repo.path(), Vec::new());
+        let read = || control.discovery_section(repo.path(), "metrics", &stop);
+        assert_eq!(read().unwrap()["status"], "unavailable");
+        assert!(
+            control
+                .discovery_section(repo.path(), "reviews", &stop)
+                .is_err()
+        );
+
+        let ledger = oms_command_operations::event_path(&state);
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        std::fs::write(&ledger, b"").unwrap();
+        let empty = read().unwrap();
+        assert_eq!(empty["status"], "available");
+        assert_eq!(empty["items"][0]["implementation"]["calls"], 0);
+        assert_eq!(empty["coverage"]["lifecycle"]["complete"], true);
+        assert!(empty["items"][0]["plan_completed"].is_null());
+        assert!(empty["items"][0]["tasks_with_recorded_review"].is_null());
+
+        let plan = state.join(oms_command_plan::storage::ACTIVE);
+        std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
+        let plan_bytes =
+            br#"{"schema":3,"tasks":{"active":{"state":"done","created":"2026-01-01T00:00:00Z"}}}"#;
+        std::fs::write(&plan, plan_bytes).unwrap();
+        let index = state.join(oms_command_telemetry::store::DEFAULT_INDEX);
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(&index, b"").unwrap();
+        assert_eq!(read().unwrap()["coverage"]["complete"], true);
+
+        let attempt = |n: usize, task: &str, ts: &str, model: &str, access: &str| {
+            serde_json::json!({
+                "schema": 1, "event_id": format!("created-{n}"), "attempt_id": format!("attempt-{n}"),
+                "ts": ts, "seq": 1, "event_type": "attempt.created", "to_state": "queued",
+                "task_id": task, "provider": "codex",
+                "refs": {"panel_role": "worker", "panel_access": access, "panel_model": model,
+                    "panel_effort": "high", "panel_label": "PRIVATE_FIXTURE_LABEL"},
+            })
+        };
+        let first = "2026-01-02T00:00:00Z";
+        let recent = "2026-01-03T00:00:00Z";
+        let mut rows = vec![
+            attempt(0, "active", first, "old-failure-route", "write"),
+            serde_json::json!({
+                "schema": 1, "event_id": "old-failure", "attempt_id": "attempt-0",
+                "ts": first, "seq": 2, "event_type": "attempt.state_changed",
+                "from_state": "queued", "to_state": "failed",
+            }),
+        ];
+        rows.extend((1..=125).map(|n| {
+            attempt(
+                n,
+                "active",
+                recent,
+                &format!("fixture-model-{n:03}"),
+                "write",
+            )
+        }));
+        rows.extend([
+            attempt(
+                126,
+                "different-task",
+                recent,
+                "different-task-route",
+                "write",
+            ),
+            attempt(
+                127,
+                "active",
+                "2025-12-31T00:00:00Z",
+                "prior-plan-route",
+                "write",
+            ),
+            attempt(128, "active", recent, "read-only-route", "read"),
+        ]);
+        let raw = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        std::fs::write(&ledger, &raw).unwrap();
+        let full = read().unwrap();
+        assert_eq!(full["status"], "available");
+        assert_eq!(full["coverage"]["scope"], "active-plan-task-history");
+        assert_eq!(full["coverage"]["lifecycle"]["retained_attempts"], 129);
+        assert_eq!(
+            full["coverage"]["lifecycle"]["sha256"],
+            oms_panel_core::digest(raw.as_bytes())
+        );
+        assert_eq!(
+            full["coverage"]["plan"]["sha256"],
+            oms_panel_core::digest(plan_bytes)
+        );
+        assert_eq!(
+            full["coverage"]["state_root_sha256"],
+            oms_panel_core::digest(state.as_os_str().as_encoded_bytes())
+        );
+        let aggregate = &full["items"][0];
+        assert_eq!(aggregate["implementation"]["calls"], 126);
+        assert_eq!(aggregate["implementation"]["failed"], 1);
+        assert_eq!(aggregate["implementation"]["samples"], 1);
+        assert!(aggregate["implementation"]["success_rate"].is_null());
+        assert!(aggregate["usage"].is_null());
+        assert_eq!(aggregate["plan_completed"], 1);
+        assert_eq!(aggregate["tasks_with_recorded_review"], 0);
+        assert_eq!(full["items"][1]["route"]["model"], "old-failure-route");
+        assert_eq!(full["items"][1]["failed"], 1);
+        assert!(!full.to_string().contains("PRIVATE_FIXTURE_LABEL"));
+        assert_eq!(full["coverage"]["complete"], false);
+        let kept_routes = full["items"].as_array().unwrap().len() - 1;
+        assert_eq!(
+            full["coverage"]["route_rows_dropped"]["output_byte_cap"],
+            126 - kept_routes
+        );
+        let emitted = oms_command_autonomy::value::canonical(&full).unwrap().len();
+        assert!(emitted <= 4096);
+        let at_limit =
+            oms_panel_core::metrics::discovery(repo.path(), &state, emitted, &stop).unwrap();
+        assert_eq!(at_limit["items"], full["items"]);
+        let below_limit =
+            oms_panel_core::metrics::discovery(repo.path(), &state, emitted - 1, &stop).unwrap();
+        assert_eq!(below_limit["items"].as_array().unwrap().len(), kept_routes);
+        assert_eq!(below_limit["items"][0], full["items"][0]);
+
+        std::fs::write(&ledger, format!("{raw}{{\"schema\":")).unwrap();
+        let partial = read().unwrap();
+        assert_eq!(
+            partial["coverage"]["lifecycle"]["gap"],
+            "truncated_final_row"
+        );
+        assert_eq!(partial["coverage"]["lifecycle"]["dropped_rows"], 1);
+        assert_eq!(partial["items"][0]["implementation"]["failed"], 1);
+        assert_ne!(partial["items"][0]["ref"], aggregate["ref"]);
+
+        std::fs::write(&ledger, format!("{raw}{{\"schema\":1}}\n")).unwrap();
+        let invalid = read().unwrap();
+        assert_eq!(invalid["status"], "unavailable");
+        assert_eq!(invalid["coverage"]["lifecycle"]["gap"], "invalid_lifecycle");
+        assert_eq!(invalid["items"], serde_json::json!([]));
+        std::fs::File::options()
+            .write(true)
+            .open(&ledger)
+            .unwrap()
+            .set_len(oms_command_plan::storage::MAX_STREAM as u64 + 1)
+            .unwrap();
+        let oversized = read().unwrap();
+        assert_eq!(oversized["status"], "unavailable");
+        assert_eq!(oversized["coverage"]["lifecycle"]["gap"], "input_byte_cap");
+        std::fs::write(&ledger, &raw).unwrap();
+        std::fs::write(&index, b"invalid\n{").unwrap();
+        let bad_index = read().unwrap();
+        assert!(bad_index["items"][0]["tasks_with_recorded_review"].is_null());
+        assert_eq!(
+            bad_index["coverage"]["artifact_index"]["dropped_rows"],
+            serde_json::json!({"invalid": 1, "truncated_final_row": 1})
+        );
+        let reviews = format!(
+            "{{\"kind\":\"peer-review\",\"task_id\":\"active\",\"ts\":\"{first}\"}}\n{{\"kind\":\"peer-review\",\"task_id\":\"other\",\"ts\":\"{first}\"}}\ninvalid\n"
+        );
+        std::fs::write(&index, reviews).unwrap();
+        let partial_index = read().unwrap();
+        assert_eq!(partial_index["items"][0]["tasks_with_recorded_review"], 1);
+        assert_eq!(
+            partial_index["coverage"]["artifact_index"]["complete"],
+            false
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), raw.as_bytes());
+        assert!(!repo.path().join(".oms").exists());
+        stop.store(true, Ordering::Release);
+        assert_eq!(read().unwrap_err().code, 130);
+    }
+
+    #[test]
     fn autonomy_journal_digest_and_state_repository() {
         let repo = Tmp::repo(&[("a", "x")]);
         let stop = Arc::new(AtomicBool::new(false));
@@ -8037,7 +8252,7 @@ done
         // context-pack validation validates relative and repo-scoped paths.
         assert!(
             control
-                .discovery_section(repo.path(), "metrics", &stop)
+                .discovery_section(repo.path(), "reviews", &stop)
                 .is_err()
         );
         assert!(

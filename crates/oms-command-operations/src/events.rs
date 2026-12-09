@@ -44,6 +44,15 @@ pub fn project_attempts(rows: &[V]) -> Result<Vec<V>> {
     Ok(projection.into_ordered_attempts())
 }
 
+/// Replay an already captured ledger generation using the lifecycle reader's
+/// validation rules, with cancellation during parsing and replay.
+pub fn project_captured_attempts(bytes: &[u8], interrupted: &AtomicBool) -> Result<Vec<V>> {
+    let (rows, _) = storage::parse_rows_at(Path::new("events.jsonl"), bytes, 0, interrupted)?;
+    let mut projection = projection::Projection::default();
+    projection.extend_checked(&rows, interrupted)?;
+    Ok(projection.into_ordered_attempts())
+}
+
 pub(crate) fn sort_list_attempts(values: &mut [V]) {
     values.sort_by_key(|v| v.get("updated_at").py());
 }
