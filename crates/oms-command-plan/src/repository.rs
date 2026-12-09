@@ -22,6 +22,16 @@ pub struct GitOutput {
     pub code: i32,
     pub stdout: Vec<u8>,
 }
+/// A child that exited 130 was cancelled; it is never a failed proof.
+fn completed(result: &GitOutput, message: &str) -> Result<()> {
+    if result.code == 130 {
+        return Err(crate::Error {
+            code: 130,
+            message: "local Git proof interrupted".into(),
+        });
+    }
+    require(result.code == 0, message)
+}
 impl Git<'_> {
     pub fn output(
         &self,
@@ -222,12 +232,12 @@ impl Git<'_> {
             &[],
             limit,
         )?;
-        require(result.code == 0, "local Git proof unavailable")?;
+        completed(&result, "local Git proof unavailable")?;
         Ok(result.stdout)
     }
     pub fn raw(&self, args: &[&OsStr]) -> Result<Vec<u8>> {
         let r = self.output(args, None, &[], 4 * 1024 * 1024)?;
-        require(r.code == 0, "local Git proof unavailable")?;
+        completed(&r, "local Git proof unavailable")?;
         Ok(r.stdout)
     }
     pub fn text(&self, args: &[&str]) -> Result<String> {
@@ -353,8 +363,9 @@ impl Git<'_> {
                 &[(OsString::from("GIT_DIR"), OsString::from("/dev/null"))],
                 1024 * 1024,
             )?;
+            completed(&result, "Git config inspection failed")?;
             require(
-                result.code == 0 && (result.stdout.is_empty() || result.stdout.ends_with(&[0])),
+                result.stdout.is_empty() || result.stdout.ends_with(&[0]),
                 "Git config inspection failed",
             )?;
             for key in result.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
