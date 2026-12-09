@@ -24,7 +24,11 @@ pub(crate) struct Hold {
 impl From<Error> for Hold {
     fn from(error: Error) -> Self {
         Self {
-            reason: "candidate-review-held",
+            reason: if error.code == 130 {
+                "parent-stopped"
+            } else {
+                "candidate-review-held"
+            },
             error,
         }
     }
@@ -84,14 +88,7 @@ fn reserve(
 ) -> std::result::Result<Value, Hold> {
     let _lock = ctx.lock(PROGRESS)?;
     let units = row["budget_units"].as_u64().unwrap();
-    if crate::goal::spent_attempts(ctx)?.saturating_add(units)
-        > receipt["contract"]["max_cycles"].as_u64().unwrap_or(0)
-    {
-        return Err(Hold {
-            reason: "candidate-budget-exhausted",
-            error: Error::new(3, "candidate review or repair lifetime budget exhausted"),
-        });
-    }
+    require_budget(ctx, receipt, units)?;
     row["schema"] = 1.into();
     row["owner_id"] = ctx.owner_id.clone().into();
     row["run_id"] = ctx.run_id.clone().into();
@@ -103,8 +100,30 @@ fn reserve(
     Ok(row)
 }
 
+fn require_budget(ctx: &Context<'_>, receipt: &Value, units: u64) -> std::result::Result<(), Hold> {
+    if crate::goal::spent_attempts(ctx)?.saturating_add(units)
+        > receipt["contract"]["max_cycles"].as_u64().unwrap_or(0)
+    {
+        return Err(Hold {
+            reason: "candidate-budget-exhausted",
+            error: Error::new(3, "candidate review or repair lifetime budget exhausted"),
+        });
+    }
+    Ok(())
+}
+
 fn guard(ctx: &Context<'_>, base: &str, reference: &str) -> Result<()> {
     checkpoint(ctx.interrupted)?;
+    let row = value::parse(&ctx.store.read(RECEIPT, 64 * 1024)?)?;
+    if crate::goal::candidate_cancelled(
+        &ctx.plan_value()?,
+        Some(&crate::receipt::contract_digest(&row)),
+    ) {
+        return Err(Error::new(
+            130,
+            "candidate task was cancelled; preserve its reservations",
+        ));
+    }
     ctx.clean()?;
     require(
         ctx.git(&["rev-parse", "HEAD"])? == base
@@ -138,16 +157,27 @@ fn reviewer_routes(
             json!({"reasoning_effort":"auto"})
         };
         requested["provider"] = provider.into();
+        checkpoint(ctx.interrupted)?;
         let route =
-            ctx.services
-                .resolve_route(&ctx.repo, &requested, "reviewer", ctx.interrupted)?;
-        let family = proof::model_family(&route.provider, &route.primary);
-        require(
-            route.provider == provider && family.is_some_and(|family| families.insert(family)),
-            "candidate review route is unknown or shares an already reserved model family",
-        )?;
-        crate::verify::model(&route.primary)?;
-        crate::verify::effort(&route.effort)?;
+            match ctx
+                .services
+                .resolve_route(&ctx.repo, &requested, "reviewer", ctx.interrupted)
+            {
+                Ok(route) => route,
+                Err(error) if error.code == 130 => return Err(error),
+                Err(_) => {
+                    checkpoint(ctx.interrupted)?;
+                    continue;
+                }
+            };
+        if route.provider != provider
+            || crate::verify::model(&route.primary).is_err()
+            || crate::verify::effort(&route.effort).is_err()
+            || !proof::model_family(&route.provider, &route.primary)
+                .is_some_and(|family| families.insert(family))
+        {
+            continue;
+        }
         seats.push(json!({"provider":provider,"model":route.primary,"effort":route.effort}));
         if seats.len() == minimum {
             return Ok(seats);
@@ -222,30 +252,59 @@ fn checked_review(
     phase: Phase,
 ) -> Result<proof::CheckedCandidateReview> {
     let op = value::text(intent, "operation_id");
-    let id = candidate.evidence().text("task_id");
     let (checked, document) = proof::checked_operation(&ctx.plan()?, candidate, op, phase)?;
-    if !matches!(
+    if matches!(
         checked.disposition,
         Disposition::Pass | Disposition::BlockingFail
     ) {
-        return Ok(checked);
+        check_settled_seats(ctx, candidate, intent, &document, true)?;
     }
+    Ok(checked)
+}
+
+fn check_settled_seats(
+    ctx: &Context<'_>,
+    candidate: &CandidateBinding,
+    intent: &Value,
+    document: &oms_command_plan::json::Value,
+    complete: bool,
+) -> Result<()> {
+    let op = value::text(intent, "operation_id");
+    let id = candidate.evidence().text("task_id");
     let manifest = document.get("required_seats").array()?;
     let seats = intent["seats"]
         .as_array()
         .ok_or_else(|| Error::new(3, "missing required review routes"))?;
     let index = ctx.rows(INDEX)?;
     let calls = runner::operation_calls(ctx, id, op)?.ok_or_else(|| Error::new(3, UNKNOWN))?;
+    let executions = manifest
+        .iter()
+        .filter(|seat| seat.get("execution").object().is_ok())
+        .count();
     require(
-        manifest.len() == seats.len()
+        manifest.len() <= seats.len()
             && seats.len() == candidate.minimum_seats()
             && intent["budget_units"] == seats.len()
-            && calls.len() == seats.len(),
+            && calls.len() == executions
+            && (!complete || executions == seats.len()),
         "candidate outcome does not join its reserved physical seat count",
     )?;
     let mut attempts = BTreeSet::new();
     for (seat, reserved) in manifest.iter().zip(seats) {
-        let artifact = seat.get("execution").get("artifact");
+        require(
+            reserved["provider"] == seat.text("provider")
+                && reserved["model"] == seat.text("model"),
+            "candidate outcome does not match its reserved review route",
+        )?;
+        let execution = seat.get("execution");
+        if execution == &oms_command_plan::json::Value::Null {
+            continue;
+        }
+        require(
+            execution.get("cleanup_complete").truth(),
+            "candidate seat cleanup is unconfirmed",
+        )?;
+        let artifact = execution.get("artifact");
         let indexed = index
             .iter()
             .find(|row| row["kind"] == "review" && row["artifact"] == artifact.text("path"))
@@ -255,8 +314,6 @@ fn checked_review(
             value::id(attempt, 160)
                 && attempts.insert(attempt)
                 && indexed["operation_id"] == op
-                && reserved["provider"] == seat.text("provider")
-                && reserved["model"] == seat.text("model")
                 && calls
                     .iter()
                     .filter(|call| {
@@ -276,7 +333,131 @@ fn checked_review(
             "candidate reviewer source does not join its reserved physical route",
         )?;
     }
-    Ok(checked)
+    Ok(())
+}
+
+fn require_settled_review(
+    ctx: &Context<'_>,
+    candidate: &CandidateBinding,
+    intent: &Value,
+) -> Result<()> {
+    let (checked, document) = proof::checked_operation(
+        &ctx.plan()?,
+        candidate,
+        value::text(intent, "operation_id"),
+        Phase::AcceptedReplay,
+    )?;
+    require(
+        checked.disposition != Disposition::Cancelled
+            && document.get("verifier").get("cleanup_complete").truth(),
+        "candidate review reservation has no settled custody evidence",
+    )?;
+    check_settled_seats(
+        ctx,
+        candidate,
+        intent,
+        &document,
+        checked.disposition != Disposition::Inconclusive,
+    )
+}
+
+fn closed_review(ctx: &Context<'_>, task: &Value, intent: &Value, rows: &[Value]) -> Result<()> {
+    let binding = &intent["binding"];
+    let id = value::text(binding, "task_id");
+    require(
+        task["plan_id"] == binding["plan_id"] && binding["owner_id"] == ctx.owner_id,
+        format!("{UNKNOWN}: candidate reservation Plan or owner changed"),
+    )?;
+    let plan = ctx.plan()?;
+    let snapshot = plan.load()?;
+    let current = snapshot.task(id)?;
+    let history = current.get("history").array().unwrap_or_default();
+    let mut terminal = intent;
+    let mut repairs = reservation(rows, ctx, REPAIR, id)
+        .filter(|repair| repair["review_operation_id"] == intent["operation_id"]);
+    if let Some(repair) = repairs.next() {
+        require(
+            repairs.next().is_none(),
+            "candidate has ambiguous repair reservations",
+        )?;
+        let original = check_repair_review(ctx, repair, rows)?;
+        require_settled_review(ctx, &original, intent)?;
+        let archived = history.iter().find_map(|entry| {
+            (entry.text("kind") == "candidate-repair-blocked")
+                .then(|| value::from_plan(entry).ok())
+                .flatten()
+                .filter(|entry| {
+                    entry["owner_id"] == binding["owner_id"]
+                        && entry["lease_id"] == binding["lease_id"]
+                        && entry["lease_epoch"] == binding["lease_epoch"]
+                        && entry["repair_feedback_sha256"] == repair["finding"]["sha256"]
+                })
+        });
+        let current_blocked = task["state"] == "blocked"
+            && task["lease_id"] == binding["lease_id"]
+            && task["autopilot_owner_id"] == binding["owner_id"]
+            && task["repair_feedback_sha256"] == repair["finding"]["sha256"];
+        if archived
+            .as_ref()
+            .or(current_blocked.then_some(task))
+            .is_some_and(|failure| {
+                runner::concluded_seed_failure(
+                    ctx,
+                    failure,
+                    value::text(binding, "lease_id"),
+                    value::text(repair, "operation_id"),
+                )
+            })
+        {
+            return Ok(());
+        }
+        terminal = reservation(rows, ctx, REVIEW, id)
+            .find(|review| review["binding"]["operation_id"] == repair["operation_id"])
+            .ok_or_else(|| Error::new(3, "candidate repair lacks exact terminal evidence"))?;
+    }
+    let binding = &terminal["binding"];
+    if task["state"] == "landing" && task["lease_id"] == binding["lease_id"] {
+        return Err(Error::new(
+            3,
+            "candidate landing still holds custody; reconcile its exact landing intent",
+        ));
+    }
+    let mut closures = history.iter().filter(|entry| {
+        entry.text("kind") == "candidate-review-closed"
+            && ["task_sha256", "owner_id", "lease_id", "lease_epoch"]
+                .iter()
+                .all(|key| value::from_plan(entry.get(key)).is_ok_and(|v| v == binding[key]))
+    });
+    let closure = closures
+        .next()
+        .ok_or_else(|| Error::new(3, "candidate reservation lacks an exact Plan closure"))?;
+    let snapshot = closure.get("snapshot");
+    let digest = snapshot.text("sha256");
+    require(
+        closures.next().is_none()
+            && binding["task_sha256"] == digest
+            && snapshot.text("path")
+                == format!("{}/{digest}.json", oms_command_plan::decision::CATALOG),
+        "candidate Plan closure snapshot is ambiguous or substituted",
+    )?;
+    let frozen = ctx
+        .store
+        .read(snapshot.text("path"), oms_command_plan::storage::MAX_JSON)?;
+    require(
+        value::hash(&frozen) == digest,
+        "candidate Plan closure snapshot bytes changed",
+    )?;
+    let candidate = proof::expected_frozen_candidate(
+        &plan,
+        value::text(binding, "plan_id"),
+        &oms_command_plan::json::parse(&frozen)?,
+        &value::plan(&binding["room"])?,
+    )?;
+    require(
+        value::from_plan(candidate.evidence())? == *binding,
+        "closed candidate reservation binding changed",
+    )?;
+    require_settled_review(ctx, &candidate, terminal)
 }
 
 fn check_repair_review(
@@ -480,23 +661,113 @@ pub(crate) fn reconcile(ctx: &Context<'_>, reference: &str, output: &mut Output)
         .map(|r| value::text(&r["binding"], "task_id"))
         .collect();
     for id in ids {
-        let task = runner::show(ctx, id)?;
-        match value::text(&task, "state") {
-            "claimed" => {
-                receipt(ctx)?;
-                let mut repairs = reservation(&rows, ctx, REPAIR, id);
-                let intent = repairs.next().ok_or_else(|| Error::new(3, UNKNOWN))?;
+        let mut task = runner::show(ctx, id)?;
+        if task["state"] == "cancelled" {
+            return Err(Error::new(
+                130,
+                "candidate task was cancelled; preserve its reservations",
+            ));
+        }
+        if task["state"] == "running" {
+            let mut repairs = reservation(&rows, ctx, REPAIR, id)
+                .filter(|intent| task["lease_id"] == intent["binding"]["lease_id"]);
+            if let Some(intent) = repairs.next() {
+                let op = value::text(intent, "operation_id");
+                let lease = value::text(&task, "lease_id");
                 require(
-                    repairs.next().is_none() && task["lease_id"] == intent["binding"]["lease_id"],
-                    "ambiguous or stale candidate repair reservation",
+                    repairs.next().is_none()
+                        && runner::concluded_seed_failure(ctx, &task, lease, op),
+                    UNKNOWN,
                 )?;
-                resume_repair(ctx, intent, &task, reference, output)?;
+                check_repair_review(ctx, intent, &rows)?;
+                require(
+                    runner::terminalize_repair(ctx, id, lease, Some(op))?,
+                    UNKNOWN,
+                )?;
+                task = runner::show(ctx, id)?;
             }
-            "review" | "done" => {}
-            _ => return Err(Error::new(3, UNKNOWN)),
+        }
+        for intent in reservation(&rows, ctx, REVIEW, id) {
+            if !matches!(value::text(&task, "state"), "claimed" | "review" | "done")
+                || task["lease_id"] != intent["binding"]["lease_id"]
+            {
+                closed_review(ctx, &task, intent, &rows)?;
+            }
+        }
+        if value::text(&task, "state") == "claimed" {
+            receipt(ctx)?;
+            let mut repairs = reservation(&rows, ctx, REPAIR, id)
+                .filter(|intent| task["lease_id"] == intent["binding"]["lease_id"]);
+            if !reservation(&rows, ctx, REVIEW, id)
+                .any(|intent| task["lease_id"] == intent["binding"]["lease_id"])
+            {
+                continue;
+            }
+            let intent = repairs.next().ok_or_else(|| Error::new(3, UNKNOWN))?;
+            require(
+                repairs.next().is_none() && task["lease_id"] == intent["binding"]["lease_id"],
+                "ambiguous or stale candidate repair reservation",
+            )?;
+            resume_repair(ctx, intent, &task, reference, output)?;
         }
     }
     Ok(())
+}
+
+/// Retire a stale Review and return the exact ready task for a fresh writer.
+pub(crate) fn refresh_base(
+    ctx: &Context<'_>,
+    id: &str,
+    base: &str,
+    reference: &str,
+) -> std::result::Result<Option<Value>, Hold> {
+    let plan = ctx.plan()?;
+    let candidate = proof::expected_candidate(&plan, id)?;
+    let binding = value::from_plan(candidate.evidence())?;
+    if binding["base_sha"] == base {
+        return Ok(None);
+    }
+    let row = receipt(ctx)?;
+    let rows = ctx.rows(PROGRESS)?;
+    let current_lease = |intent: &&Value| intent["binding"]["lease_id"] == binding["lease_id"];
+    let mut repairs = reservation(&rows, ctx, REPAIR, id).filter(current_lease);
+    let repair = repairs.next();
+    require(
+        repairs.next().is_none(),
+        "base refresh found ambiguous repair reservations",
+    )?;
+    if let Some(repair) = repair {
+        repaired_candidate(ctx, &candidate, repair, &rows)?;
+    }
+    let mut reviews = reservation(&rows, ctx, REVIEW, id)
+        .filter(current_lease)
+        .filter(|intent| {
+            repair.is_none_or(|repair| repair["review_operation_id"] != intent["operation_id"])
+        });
+    if let Some(intent) = reviews.next() {
+        require(
+            reviews.next().is_none()
+                && intent["binding"] == binding
+                && intent["head_ref"] == reference,
+            "base refresh found a substituted candidate review reservation",
+        )?;
+        require_settled_review(ctx, &candidate, intent)?;
+    } else {
+        proof::require_no_review_outcome(&plan, &candidate)?;
+    }
+    let writer = value::text(&binding, "operation_id");
+    require(
+        runner::operation_calls(ctx, id, writer)?.is_some_and(|calls| {
+            calls
+                .iter()
+                .any(|call| call.attempt_id.as_deref() == binding["attempt_id"].as_str())
+        }),
+        "base refresh requires terminal writer custody",
+    )?;
+    require_budget(ctx, &row, 1 + candidate.minimum_seats() as u64)?;
+    guard(ctx, base, reference)?;
+    plan.requeue_candidate_on_base(candidate.evidence(), base, reference)?;
+    Ok(Some(runner::show(ctx, id)?))
 }
 
 /// Return the exact passing binding for the subsequent landing intent.
@@ -518,13 +789,20 @@ pub(crate) fn gate(
             "candidate review requires a fresh candidate on the current base",
         )?;
         let rows = ctx.rows(PROGRESS)?;
-        let history: Vec<_> = reservation(&rows, ctx, REVIEW, id).collect();
-        let repairs: Vec<_> = reservation(&rows, ctx, REPAIR, id).collect();
+        let current_lease = |intent: &&Value| intent["binding"]["lease_id"] == binding["lease_id"];
+        let history: Vec<_> = reservation(&rows, ctx, REVIEW, id)
+            .filter(current_lease)
+            .collect();
+        let repairs: Vec<_> = reservation(&rows, ctx, REPAIR, id)
+            .filter(current_lease)
+            .collect();
         require(
             history.len() <= 2 && repairs.len() <= 1,
             "ambiguous candidate review or repair reservation",
         )?;
-        let seeded = candidate.frozen_task().get("repair_count").is_int(1);
+        let seeded = repairs
+            .first()
+            .is_some_and(|repair| repair["operation_id"] == binding["operation_id"]);
         if seeded {
             let repair = repairs
                 .first()
@@ -543,7 +821,7 @@ pub(crate) fn gate(
                 history.len() == usize::from(seeded) && (seeded || repairs.is_empty()),
                 "candidate review reservation is stale",
             )?;
-            proof::require_unreviewed(&plan, &candidate)?;
+            proof::require_no_review_outcome(&plan, &candidate)?;
             let minimum = candidate.minimum_seats();
             let seats = reviewer_routes(ctx, &row, &binding, minimum)?;
             let timeout = value::text(&row["routing"]["reviewer"], "timeout");
@@ -557,7 +835,7 @@ pub(crate) fn gate(
                 &row,
                 &binding,
                 json!({
-                    "kind":REVIEW,"head_ref":reference,"budget_units":minimum,"seats":seats,"timeout_seconds":timeout
+                    "kind":REVIEW,"head_ref":reference,"budget_units":minimum,"seats":seats,"timeout_seconds":timeout,
                 }),
             )?;
             guard(ctx, base, reference)?;
@@ -600,12 +878,7 @@ pub(crate) fn gate(
                 });
             }
             Disposition::BlockingFail => {
-                let finding = proof::seal_repair_finding(
-                    &plan,
-                    &candidate,
-                    value::text(&intent, "operation_id"),
-                );
-                if seeded {
+                if candidate.frozen_task().get("repair_count").is_int(1) {
                     return Err(Hold {
                         reason: "candidate-second-blocking-fail",
                         error: Error::new(
@@ -614,6 +887,14 @@ pub(crate) fn gate(
                         ),
                     });
                 }
+                if repairs.is_empty() {
+                    require_budget(ctx, &row, 1)?;
+                }
+                let finding = proof::seal_repair_finding(
+                    &plan,
+                    &candidate,
+                    value::text(&intent, "operation_id"),
+                );
                 let finding = value::from_plan(&finding.map_err(|error| Hold {
                     reason: "candidate-finding-unverified",
                     error: error.into(),
