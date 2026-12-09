@@ -12538,7 +12538,10 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                 ".oms/plan/tasks.json",
                 serde_json::json!({
                     "plan_id": format!("plan_{}", "a".repeat(32)),
-                    "tasks": {"t1":{"id":"t1","title":"Read the proposal","state":"ready","revision":revision}}
+                    "tasks": {
+                        "t1":{"id":"t1","title":"Read the proposal","state":"ready","revision":revision},
+                        "t2":{"id":"t2","title":"Another task","state":"ready","revision":revision}
+                    }
                 })
                 .to_string(),
             )
@@ -12729,18 +12732,72 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                 .collect::<Vec<_>>(),
             ["claude", "codex", "claude"]
         );
-        assert!(
-            usage
-                .calls
+        let grant_path = fs::read_dir(home.join(".local/state/oh-my-setting/auto-consult"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .unwrap();
+        let grant: serde_json::Value =
+            serde_json::from_slice(&fs::read(&grant_path).unwrap()).unwrap();
+        let grant_calls = grant["calls"].as_array().unwrap();
+        assert_eq!(grant_calls.len(), 3);
+        let attempts: Vec<_> = usage
+            .calls
+            .iter()
+            .map(|c| {
+                assert_eq!(c.receipt.identity.task_id.as_deref(), Some("t1"));
+                c.receipt.identity.attempt_id.as_deref().unwrap()
+            })
+            .collect();
+        for (attempt, grant_call) in attempts.iter().zip(grant_calls) {
+            assert_eq!(Some(*attempt), grant_call["result"]["attempt_id"].as_str());
+            assert_eq!(grant_call["task_id"], "t1");
+        }
+        assert_eq!(
+            attempts
                 .iter()
-                .all(|c| c.receipt.identity.attempt_id.is_some())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            3
         );
+        let events = fs::read_to_string(repo.0.join(".oms/lifecycle/events.jsonl")).unwrap();
+        let peer_created = events
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| {
+                event["event_type"] == "attempt.created" && event["attempt_id"] == attempts[1]
+            })
+            .unwrap();
+        assert_eq!(peer_created["parent_attempt_id"], attempts[0]);
         assert_eq!(
             checked(call("flow-a", "Review the proposal.", "codex")).trim(),
             FINAL
         );
         assert_ne!(call("flow-a", "Changed goal.", "codex").0, 0);
         assert_ne!(call("flow-a", "Review the proposal.", "antigravity").0, 0);
+        let other_task = oms_command_peer::run_with_executor(
+            "consult",
+            &args(&[
+                "--auto",
+                "--to",
+                "claude",
+                "--peer-if-needed",
+                "codex",
+                "--task-id",
+                "t2",
+                "--request-id",
+                "flow-a",
+                "--prompt",
+                "Review the proposal.",
+            ]),
+            &repo.0,
+            source,
+            &STOP,
+            &fixture,
+        );
+        assert_ne!(other_task.0, 0);
+        assert!(String::from_utf8_lossy(&other_task.2).contains("different consultation"));
+        assert_eq!(fixture.probe.calls.lock().unwrap().len(), 3);
         assert_eq!(
             checked(call("flow-b", "Independent question.", "codex")).trim(),
             "The task can be completed directly."
@@ -12859,6 +12916,13 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         let lost = call("flow-i", "Answer directly later.", "codex");
         assert_ne!(lost.0, 0);
         assert!(String::from_utf8_lossy(&lost.2).contains("outcome is unknown"));
+        let blocked = call("flow-x", "A new consultation while pending.", "codex");
+        assert_ne!(blocked.0, 0);
+        assert!(
+            String::from_utf8_lossy(&blocked.2)
+                .contains("an earlier consultation requires reconciliation")
+        );
+        assert_eq!(fixture.probe.calls.lock().unwrap().len(), 14);
         let prior = call("flow-h", "Review the proposal later.", "codex");
         assert_eq!(checked(prior).trim(), FINAL);
         rewrite_grant(&|calls| {
