@@ -16,11 +16,7 @@ impl Plan<'_> {
             v.set("state", string("blocked"))?;
             v.set("stored_state", t.get("state").clone())?;
             v.set("completion_verified", Value::Bool(false))?;
-            v.set("reason", string(if t.opt(crate::candidate_review::REQUIREMENT).is_some() {
-                "candidate review completion proof is missing or no longer valid"
-            } else {
-                "research completion not verified: evicted artifact unavailable or digest changed"
-            }))?;
+            v.set("reason", string(Snapshot::unverified_reason(t)))?;
         }
         if details {
             v.set("task_sha256", string(json::hash(t)?))?;

@@ -378,13 +378,23 @@ pub(crate) fn verify_landing_fence<S: Services + ?Sized>(
         Application::BeforeApply { base: &fence.base },
     )?;
     require(
-        current == fence.snapshot,
+        current == fence.snapshot
+            && verifier_change_consent(&current["task"], request.allow_verifier_change)
+                == request.allow_verifier_change,
         "panel acceptance authority changed before application",
     )?;
     if current.get("composition").is_some() {
         composition::verify_retained(&Store::open(repo)?, &current)?;
     }
     Ok(())
+}
+
+fn verifier_change_consent(task: &Value, requested: bool) -> bool {
+    if task.get("candidate_review_requirement").is_some() {
+        task["allow_verifier_change"] == true
+    } else {
+        requested
+    }
 }
 struct IndexLock(PathBuf);
 impl Drop for IndexLock {
@@ -644,6 +654,8 @@ pub(crate) fn run<S: Services + ?Sized>(
         Application::BeforeApply { base: &base },
     )?;
     let candidate = &snapshot["candidate"];
+    let allow_verifier_change =
+        verifier_change_consent(&snapshot["task"], request.allow_verifier_change);
     if snapshot.get("composition").is_some() {
         require(
             snapshot["composition"]["base_sha"] == base,
@@ -694,7 +706,7 @@ pub(crate) fn run<S: Services + ?Sized>(
     let mut recovery = serde_json::json!({"schema":1,"task_id":request.task_id,"execution_repo":execution,"snapshot":snapshot,"base":base,"tree":tree,"stage":"application","commit":null,"message":request.message,"verify":request.verify});
     tx.write_json(Path::new(&record_path), &recovery, true, MAX_RESULT)?;
     let outcome = (|| -> Result<Value> {
-        let fence = serde_json::json!({"schema":1,"snapshot":snapshot,"owner":request.owner,"main_attempt_id":request.main_attempt_id,"task_id":request.task_id,"execution_repo":execution,"base":base,"verify":request.verify,"allow_verifier_change":request.allow_verifier_change,"allow_floor_change":request.allow_floor_change});
+        let fence = serde_json::json!({"schema":1,"snapshot":snapshot,"owner":request.owner,"main_attempt_id":request.main_attempt_id,"task_id":request.task_id,"execution_repo":execution,"base":base,"verify":request.verify,"allow_verifier_change":allow_verifier_change,"allow_floor_change":request.allow_floor_change});
         let mut argv = args(&[
             "--patch",
             store
@@ -707,7 +719,7 @@ pub(crate) fn run<S: Services + ?Sized>(
             "--panel-accept",
             &serde_json::to_string(&fence).map_err(Error::new)?,
         ]);
-        if request.allow_verifier_change {
+        if allow_verifier_change {
             argv.push("--allow-verifier-change".into());
         }
         if let Some(reason) = &request.allow_floor_change {
@@ -1028,6 +1040,7 @@ fn recover_inner<S: Services + ?Sized>(
         "patch",
         "review_lease_id",
         "panel_accept",
+        "candidate_review_acceptance",
         "updated_at",
     ] {
         prior_task
@@ -1360,55 +1373,24 @@ pub(crate) fn validate_landed<S: Services + ?Sized>(
         )?;
     }
     accepted_product(&execution, record, &patch, service, stop)?;
-    // Exercise the native finish proof against a private plan before moving the
-    // canonical task. The native domain owns publication receipt authentication.
-    let mut shadow = store
-        .json(Path::new(".oms/plan/tasks.json"), 4 * MAX_RESULT, false)?
-        .unwrap();
-    let mut shadow_task = shadow["tasks"][&request.task_id].clone();
-    shadow_task["state"] = "review".into();
-    shadow_task["review_lease_id"] = task["lease_id"].clone();
-    shadow["tasks"] = serde_json::json!({request.task_id.clone():shadow_task});
-    let scratch = crate::git::Scratch::new()?;
-    let shadow_store = Store::open(&scratch.0)?;
-    shadow_store
-        .lock_at(Path::new("lock"), Duration::from_secs(3))?
-        .write_json(Path::new("tasks.json"), &shadow, false, 4 * MAX_RESULT)?;
-    let shadow_path = scratch.0.join("tasks.json");
-    let mut finish = args(&["finish", "--file"]);
-    finish.push(shadow_path.into_os_string());
-    finish.extend(args(&[
-        "--id",
-        &request.task_id,
-        "--lease-id",
-        &text(task, "lease_id"),
-        "--landed-commit",
-        commit,
-        "--artifact",
-        &text(task, "artifact"),
-        "--patch",
-        &text(task, "patch"),
-    ]));
-    service
-        .command(NativeCommand::Plan, &execution, &finish, stop)?
-        .success()?;
-    let proof = shadow_store
-        .json(Path::new("tasks.json"), 4 * MAX_RESULT, false)?
-        .unwrap();
-    let landing = &proof["tasks"][&request.task_id]["landing"];
+    let mut stored_task = task.clone();
+    stored_task.as_object_mut().unwrap().remove("plan_id");
+    let task_sha256 = oms_command_plan::stored_task_revision(
+        &serde_json::to_vec(&stored_task).map_err(Error::new)?,
+    )
+    .map_err(candidate_plan_error)?;
+    let landing = candidate_plan(repo, &execution, service, stop)?
+        .preview_panel_finish(
+            &text(task, "plan_id"),
+            &request.task_id,
+            &task_sha256,
+            commit,
+        )
+        .map_err(candidate_plan_error)?;
+    let receipt_sha256 = landing.text("receipt_sha256");
+    let receipt = service.publication_receipt(repo, &execution, commit, receipt_sha256, stop)?;
     require(
-        proof["tasks"][&request.task_id]["state"] == "done" && landing["sha"] == commit,
-        "native finish did not return a validated publication",
-    )?;
-    let receipt = service.publication_receipt(
-        repo,
-        &execution,
-        commit,
-        &text(landing, "receipt_sha256"),
-        stop,
-    )?;
-    require(
-        crate::digest(&receipt) == landing["receipt_sha256"],
+        crate::digest(&receipt) == receipt_sha256,
         "publication receipt changed",
     )?;
     let receipt = crate::decode(&receipt, MAX_RESULT)?;

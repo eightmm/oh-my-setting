@@ -1076,6 +1076,46 @@ fn goal_drive_failed_parallel_call_keeps_spent_reservations_and_healthy_results(
     ) {
         return;
     }
+    // A new draft-only run must land before the legacy goal-level review.
+    // Keep its acceptance red so publication is never invoked.
+    let draft_repo = autopilot_parallel_fixture(&[]);
+    let receipt_path = draft_repo.0.join(".oms/plan/autopilot-run.json");
+    let fixture: Value = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+    fs::remove_file(receipt_path).unwrap();
+    fs::remove_file(draft_repo.0.join(ACTIVE)).unwrap();
+    let proposal_path = draft_repo.0.join(".oms/plan/draft-fixture.json");
+    let proposal = serde_json::to_vec_pretty(&json!({
+        "schema":1, "kind":"agent-plan-proposal", "spec_sha256":fixture["spec_sha256"],
+        "plan_sha256":"absent",
+        "base_sha":fixture["contract"]["base_sha"], "id_prefix":"", "allowed_envelope":["a","b","c"],
+        "acceptance_files":["tests/check.sh"],
+        "tasks":[{"id":"a","title":"Write a","brief":"Implement the scoped change.",
+            "allowed":["a/"],"verify":"true","depends":[]}]
+    })).unwrap();
+    fs::write(&proposal_path, &proposal).unwrap();
+    let draft_mock = Mock {
+        goal: true,
+        acceptance_after: 2,
+        ..Mock::default()
+    };
+    let (code, out, err) = autopilot_cmd(
+        &draft_repo,
+        &draft_mock,
+        &[
+            "run",
+            "--base",
+            "main",
+            "--draft-pr",
+            "--proposal",
+            proposal_path.to_str().unwrap(),
+            "--expected-proposal-sha256",
+            &plan_json::sha(&proposal),
+        ],
+    );
+    assert_eq!(code, 3, "{out}{err}");
+    assert_eq!(state(&draft_repo, "a")["state"], "done", "{out}{err}");
+    assert_eq!(draft_mock.landed.lock().unwrap().len(), 1);
+
     // `c` shares `b`'s path so it cannot refill the window if `b` reaches the
     // controller before `a`'s panic does.
     let repo = goal_fixture(&[("a", "a/"), ("b", "b/"), ("c", "b/")]);

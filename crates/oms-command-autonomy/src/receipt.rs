@@ -1389,8 +1389,10 @@ fn fresh(ctx: &Context<'_>, args: &Args) -> Result<Value> {
         },
     )?;
     let mut row = json!({"schema": 1, "kind": "autopilot-run", "stage": "proposing", "repo": ctx.repo, "spec_sha256": spec.sha256, "providers": {"planner": planner, "worker": worker, "reviewer": reviewer}, "routing": routing, "contract": {"allowed": allowed.join(","), "base": branch, "base_sha": base(ctx, remote, &branch)?, "remote": remote, "max_cycles": args.number("max-cycles", 10, 1, 10)?, "max_writers": args.number("max-writers", 1, 1, 16)?, "initial_tasks": args.number("initial-tasks", 6, 1, 12)?, "replan_tasks": args.number("replan-tasks", 2, 1, 2)?, "auto_repair": args.flag("auto-repair"), "retry_known": args.flag("retry-known"), "review_mode": review_mode, "draft_pr": args.flag("draft-pr"), "allow_verifier_change": args.flag("allow-verifier-change"), "allow_floor_change": args.text("allow-floor-change")?, "collaboration": args.get("collaboration", "off")?}, "proposal": {"path": "", "sha256": ""}, "branch": format!("oms/autopilot-{}", &spec.sha256[..12]), "owner_id": value::random("owner_")?, "updated": value::now()});
-    row["contract"]["candidate_review_version"] =
-        oms_command_plan::candidate_review::VERSION.into();
+    if args.flag("unattended") {
+        row["contract"]["candidate_review_version"] =
+            oms_command_plan::candidate_review::VERSION.into();
+    }
     if row["contract"]["collaboration"] == "auto" {
         row["contract"]["council"] = value::from_plan(&council.value())?;
     }
@@ -3641,16 +3643,23 @@ mod tests {
         );
 
         let advisory = fresh(&ctx, &parse(&[])).unwrap();
-        assert_eq!(advisory["contract"]["candidate_review_version"], 1);
+        assert!(
+            advisory["contract"]
+                .get("candidate_review_version")
+                .is_none()
+        );
         assert_eq!(advisory["contract"]["review_mode"], "shadow");
         assert!(candidate_requirement(&advisory).unwrap().is_none());
         let off = fresh(&ctx, &parse(&["--unattended", "--review-mode", "off"])).unwrap();
         assert!(candidate_requirement(&off).unwrap().is_none());
-        assert!(
-            candidate_requirement(&fresh(&ctx, &parse(&["--draft-pr"])).unwrap())
-                .unwrap()
-                .is_some()
-        );
+        for flags in [&["--draft-pr"][..], &["--review-mode", "gate"]] {
+            let gate = fresh(&ctx, &parse(flags)).unwrap();
+            assert_eq!(gate["contract"]["review_mode"], "gate");
+            assert!(gate["contract"].get("candidate_review_version").is_none());
+            assert!(candidate_requirement(&gate).unwrap().is_none());
+        }
+        let unattended_draft = fresh(&ctx, &parse(&["--draft-pr", "--unattended"])).unwrap();
+        assert!(candidate_requirement(&unattended_draft).unwrap().is_some());
 
         let mut row = fresh(&ctx, &parse(&["--unattended"])).unwrap();
         assert_eq!(row["contract"]["draft_pr"], false);
@@ -3685,6 +3694,21 @@ mod tests {
         let mut apply = Args::default();
         apply.set("apply", path.as_os_str().to_owned());
         apply.set("expected-proposal-sha256", &digest);
+        let mut draft = fresh(&ctx, &parse(&["--draft-pr"])).unwrap();
+        draft["proposal"] = row["proposal"].clone();
+        draft["stage"] = "approved".into();
+        planning::apply_observed(&ctx, &apply, None, candidate_requirement(&draft).unwrap())
+            .unwrap();
+        let draft_tasks = value::parse(&std::fs::read(&active).unwrap()).unwrap();
+        assert!(draft_tasks["tasks"]["t1"].is_object());
+        assert!(
+            draft_tasks["tasks"]["t1"]
+                .get("candidate_review_requirement")
+                .is_none()
+        );
+        live(&ctx, &draft).unwrap();
+        std::fs::write(&active, before).unwrap();
+
         assert!(check_candidate_admissions(&ctx, &row, true).is_err());
         live(&ctx, &row).unwrap();
 

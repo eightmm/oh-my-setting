@@ -2778,13 +2778,14 @@ mod tests {
                     "candidate_review_requirement",
                     V::parse(&oms_command_plan::json::canonical(&requirement).unwrap()).unwrap(),
                 );
-                tasks.set("t1", task);
+                task.set("verify", "test -f a.txt");
+                tasks.set("t1", task.clone());
                 row.set("tasks", tasks);
                 std::fs::write(&path, row.json(false).unwrap()).unwrap();
                 let before = std::fs::read(&path).unwrap();
                 let index = std::fs::read(f.repo.join(".git/index")).unwrap();
                 let bytes = std::fs::read(f.repo.join("a.txt")).unwrap();
-                let args = argv(&["--plan-task", "t1", "--verify", "true"]);
+                let args = argv(&["--plan-task", "t1", "--verify", "test -f a.txt"]);
                 let (code, _, err) = oms_command_landing::run_with_services(
                     "patch-land",
                     &args,
@@ -2804,6 +2805,35 @@ mod tests {
                 assert_eq!(std::fs::read(f.repo.join(".git/index")).unwrap(), index);
                 assert_eq!(std::fs::read(f.repo.join("a.txt")).unwrap(), bytes);
                 assert_eq!(std::fs::read(&path).unwrap(), before);
+                let admit = |extra: &[&str]| {
+                    let mut args = argv(&["--plan-task", "t1", "--patch", ".oms/p/p.patch"]);
+                    args.extend(argv(extra));
+                    let (code, _, err) = oms_command_landing::run_with_services(
+                        "patch-admit",
+                        &args,
+                        &f.repo,
+                        root,
+                        &off,
+                        &control,
+                    );
+                    let message = String::from_utf8_lossy(&err);
+                    let report = message
+                        .trim_end()
+                        .rsplit_once(" (")
+                        .and_then(|(_, path)| path.strip_suffix(')'))
+                        .unwrap_or_else(|| panic!("missing admission report: {message}"));
+                    (code, std::fs::read_to_string(report).unwrap())
+                };
+                let (code, report) = admit(&["--allow-verifier-change"]);
+                assert_eq!(code, 1, "{report}");
+                assert!(report.contains("- verifier: FAIL"), "{report}");
+                task.set("allow_verifier_change", true);
+                let mut tasks = row.get("tasks").clone();
+                tasks.set("t1", task);
+                row.set("tasks", tasks);
+                std::fs::write(path, row.json(false).unwrap()).unwrap();
+                let (_, report) = admit(&[]);
+                assert!(report.contains("- verifier: PASS"), "{report}");
             }
             "context" => {
                 let task = state(&control, &f);

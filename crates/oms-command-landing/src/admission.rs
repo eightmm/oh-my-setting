@@ -62,6 +62,11 @@ impl Policy {
             covers: o.all("covers"),
         }
     }
+    pub(crate) fn use_task_verifier_consent(&mut self, task: &V) {
+        if task.has("candidate_review_requirement") {
+            self.allow_verifier_change = task.get("allow_verifier_change") == &V::Bool(true);
+        }
+    }
     pub fn parameters(&self) -> oms_reference::binding::Parameters {
         oms_reference::binding::Parameters {
             values: [
@@ -358,6 +363,7 @@ pub(crate) fn admit(
     let mut reviewed_task = None;
     if !policy.task.is_empty() {
         let row = task_with_review(c, repo, &policy.task, policy.expected_plan_review.as_ref())?;
+        policy.use_task_verifier_consent(&row);
         if let Some(expected) = &policy.expected_plan_review {
             require(
                 snapshot.head == expected.base_sha() && digest(&bytes) == expected.patch_sha256(),

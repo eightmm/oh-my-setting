@@ -209,7 +209,7 @@ CR-02에서 새 보장을 구별할 version을 기존 계약 admission에 결속
 
 | 계약 | 제안하는 처리 |
 |---|---|
-| 새 candidate-v1 unattended/gate run | 계약 생성 시 candidate gate를 필수로 고정; flag 생략으로 해제 불가 |
+| 새 candidate-v1 unattended run의 gate 모드 | 계약 생성 시 candidate gate를 필수로 고정한다. 이후 flag 생략으로 해제할 수 없다. |
 | 새 candidate-v1의 명시적 shadow/off | 기존 advisory/off 의미 유지; 완전한 unattended 보장으로 보고하지 않음 |
 | 기존 schema/receipt | 기존 frozen 의미로 재개; 자동 upgrade, budget 초기화 또는 새 보장 주장 없음 |
 | 기존 manual task | 기존 명시적 작업 의미 유지; strict 전환은 reviewed admission으로만 수행 |
@@ -220,14 +220,15 @@ draft_pr=true도 별도 merge 승인이 없으면 publish-only이며 후보 PASS
 
 새 실행을 만들 때 `oms autopilot propose --unattended` 또는
 `oms autopilot run --unattended`를 쓰면 gate가 기본값이다.
-`--review-mode gate`와 `--draft-pr`의 gate 기본값도 새 run에서는 동일한 후보 검사를 요구한다.
+`--review-mode gate`와 `--draft-pr`는 `--unattended`를 함께 지정한 경우에만
+candidate-v1을 채택한다. 단독으로 쓰면 기존 gate 동작을 유지한다.
 일반 local 실행의 기본값은 shadow이며, 명시적 shadow/off는 full unattended 보장에 해당하지 않는다.
 `--unattended`는 새 gate 계약을 선택하는 옵션이다. 기존 receipt는 frozen
 정책으로 재개하며 gate 명령을 반복해서 전달할 필요가 없다.
-새 계약은 `candidate_review_version: 1`을 저장하며 이전 receipt에는 이 필드를 추가하지 않는다.
+새 `--unattended` 계약만 `candidate_review_version: 1`을 저장한다.
 `--draft-pr`가 게시 권한을 별도로 결정한다.
 
-Gate 실행은 reviewed admission 밖의 미완료 task를 거부한다.
+candidate-v1 gate 실행은 reviewed admission 밖의 미완료 task를 거부한다.
 Requirement는 canonical 계약에 지속돼야 한다.
 claim metadata인 autopilot_owner_id나 호출자 env/flag만으로 필수 여부를 결정하지 않는다.
 
@@ -235,6 +236,8 @@ Plan::landing_review_fence/check_landing_review/land/finish에서 required proof
 특히 optional expected-review-binding이 빠져도 strict task는 semantic 검사를 생략할 수 없다.
 [services_landing][src-services-landing]은 apply 전에 Action::Land를 거치므로 이 canonical 전이에서 차단한다.
 Panel·plan-run·goal-drive·직접 task landing·finish/replay가 같은 조건을 따른다.
+Finish는 proof를 재검증한 뒤 완료 receipt digest를 task에 저장한다.
+이후 Plan 로드는 결속된 digest와 proof 파일을 확인하며 후보 tree를 Git으로 재생하지 않는다.
 
 기존 ReviewFence encoding은 task revision이 requirement/proof를 결속하면 유지할 수 있다.
 증거를 부착해 revision이 바뀌면 새 canonical digest를 읽어 다음 동작에 사용한다.

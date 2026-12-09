@@ -599,7 +599,7 @@ fn preflight(plan: &Plan<'_>, req: &Request) -> Result<PreparedRetirement> {
         "active plan changed after retirement CAS reviewed",
     )?;
     let s = plan.load()?;
-    require(s.unverified.is_empty(), "research completion not verified")?;
+    s.require_verified_completions()?;
     let state = payload(plan, &active_snap.raw)?;
     require(
         active(plan, &state)?.is_empty(),

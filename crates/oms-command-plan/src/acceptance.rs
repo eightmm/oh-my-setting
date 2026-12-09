@@ -227,7 +227,7 @@ fn execute_inner(
     let state = plan.locked(false, None, || {
         crate::retirement::cleanup_for_accept(plan, retirement)?;
         let s = plan.load()?;
-        require(s.unverified.is_empty(), "research completion not verified")?;
+        s.require_verified_completions()?;
         Ok(s)
     })?;
     let raw = state

@@ -464,6 +464,22 @@ impl Snapshot {
     pub fn verified_done(&self, task: &Value) -> bool {
         task.text("state") == "done" && !self.unverified.contains(task.text("id"))
     }
+    pub(crate) fn unverified_reason(task: &Value) -> &'static str {
+        if task.opt(candidate_review::REQUIREMENT).is_some() {
+            "candidate review completion receipt or proof is missing or invalid"
+        } else {
+            "research completion not verified: evicted artifact unavailable or digest changed"
+        }
+    }
+    pub(crate) fn require_verified_completions(&self) -> Result<()> {
+        if let Some(id) = self.unverified.iter().next() {
+            return Err(error(format!(
+                "task {id}: {}",
+                Self::unverified_reason(self.task(id)?)
+            )));
+        }
+        Ok(())
+    }
     pub fn deps_done(&self, task: &Value) -> bool {
         task.get("depends").strings().is_ok_and(|deps| {
             deps.iter()
@@ -745,26 +761,11 @@ impl<'a> Plan<'a> {
             github_origin: std::cell::OnceCell::new(),
         };
         for (_, task) in s.plan.get("tasks").object()? {
-            if task.text("state") == "done" && candidate_review::required(task)? {
-                let checked =
-                    candidate_review::replay_acceptance(self, s.plan.text("plan_id"), task)
-                        .and_then(|candidate| {
-                            if let Some(landing) = task.opt("landing") {
-                                require(
-                                    landing.text("kind") == "commit",
-                                    "invalid strict task commit receipt",
-                                )?;
-                                candidate_review::check_commit(
-                                    self,
-                                    &candidate,
-                                    landing.text("sha"),
-                                )?;
-                            }
-                            Ok(())
-                        });
-                if checked.is_err() {
-                    s.unverified.insert(task.text("id").into());
-                }
+            if task.text("state") == "done"
+                && candidate_review::required(task)?
+                && !candidate_review::completion_verified(self, s.plan.text("plan_id"), task)?
+            {
+                s.unverified.insert(task.text("id").into());
             }
         }
         let mut completion_tasks = s
@@ -3390,10 +3391,14 @@ impl<'a> Plan<'a> {
         base: &str,
     ) -> Result<()> {
         if candidate_review::required(task)? {
-            let proof = candidate_review::replay_acceptance(self, plan.text("plan_id"), task)?;
             require(
                 task.text("state") == "done"
-                    && base == proof.evidence().text("base_sha")
+                    && candidate_review::completion_verified(self, plan.text("plan_id"), task)?,
+                Snapshot::unverified_reason(task),
+            )?;
+            let proof = candidate_review::replay_acceptance(self, plan.text("plan_id"), task)?;
+            require(
+                base == proof.evidence().text("base_sha")
                     && patch_sha256 == proof.evidence().get("patch").text("sha256"),
                 "completed landing differs from the accepted candidate",
             )?;
@@ -3517,13 +3522,49 @@ impl<'a> Plan<'a> {
         }
         t.set("state", string("landing"))
     }
+    /// Preview the canonical Finish transition without writing the Plan.
+    pub fn preview_panel_finish(
+        &self,
+        plan_id: &str,
+        task_id: &str,
+        task_sha256: &str,
+        commit: &str,
+    ) -> Result<Value> {
+        self.context.parent()?;
+        require(
+            self.context.canonical(),
+            "Panel Finish requires the canonical Plan",
+        )?;
+        self.locked(false, None, || {
+            let mut snapshot = self.load()?;
+            let mut task = snapshot.task(task_id)?.clone();
+            require(
+                snapshot.plan.text("plan_id") == plan_id
+                    && json::hash(&task)? == task_sha256
+                    && task.opt("panel_accept").is_some(),
+                "Panel Finish task authority changed before validation",
+            )?;
+            let request = Request::new(Action::Finish)
+                .with("id", task_id)
+                .with("lease-id", task.text("lease_id"))
+                .with("landed-commit", commit);
+            self.finish(&request, &mut snapshot, &mut task)?;
+            Ok(task.get("landing").clone())
+        })
+    }
+
     fn finish(&self, req: &Request, s: &mut Snapshot, t: &mut Value) -> Result<bool> {
         self.lease(req, t)?;
         self.verify_review_evidence(t)?;
-        let candidate = if candidate_review::required(t)? {
+        let strict = candidate_review::required(t)?;
+        let candidate = if strict {
             require(
                 crate::contracts::stale(&s.registry, t)?.is_empty(),
                 "candidate review task contracts became stale before finish",
+            )?;
+            require(
+                t.text("state") != "done" || s.verified_done(t),
+                "candidate review completion receipt is missing or invalid",
             )?;
             Some(candidate_review::replay_acceptance(
                 self,
@@ -3640,6 +3681,9 @@ impl<'a> Plan<'a> {
             )?;
             t.set("landing", proof.landing)?;
             t.set("state", string("done"))?;
+            if strict {
+                candidate_review::record_completion(s.plan.text("plan_id"), t)?;
+            }
             return Ok(false);
         }
         if let Some(candidate) = &candidate {
@@ -3695,6 +3739,7 @@ impl<'a> Plan<'a> {
         self.verify_review_evidence(&done)?;
         if candidate.is_some() {
             candidate_review::replay_acceptance(self, s.plan.text("plan_id"), &done)?;
+            candidate_review::record_completion(s.plan.text("plan_id"), &mut done)?;
         }
         if req.has("refreeze-acceptance") {
             self.refreeze(req, s, t, req.value("expected-landing-receipt-sha256")?)?;
@@ -4429,6 +4474,7 @@ pub(crate) fn clear_claim(s: &mut Snapshot, t: &mut Value) -> Result<()> {
     t.remove("repair_feedback_sha256");
     t.remove(LANDING_REVIEW_SHA256);
     t.remove(candidate_review::ACCEPTANCE);
+    t.remove(candidate_review::COMPLETION_SHA256);
     Ok(())
 }
 fn delegate_lock_error(error: oms_lock::Error) -> crate::Error {

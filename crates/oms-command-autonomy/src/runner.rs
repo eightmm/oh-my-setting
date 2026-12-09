@@ -576,7 +576,12 @@ fn land(
         "--verify".into(),
         value::text(task, "verify").into(),
     ];
-    if args.flag("allow-verifier-change") {
+    let allow_verifier_change = if task.get("candidate_review_requirement").is_some() {
+        task["allow_verifier_change"] == true
+    } else {
+        args.flag("allow-verifier-change")
+    };
+    if allow_verifier_change {
         call.push("--allow-verifier-change".into());
     }
     if args.has("allow-floor-change") {

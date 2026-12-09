@@ -11,6 +11,7 @@ const INDEX: &str = ".oms/artifacts/index.jsonl";
 pub const VERSION: u64 = 1;
 pub(crate) const REQUIREMENT: &str = "candidate_review_requirement";
 pub(crate) const ACCEPTANCE: &str = "candidate_review_acceptance";
+pub(crate) const COMPLETION_SHA256: &str = "candidate_review_completion_sha256";
 
 #[derive(Clone, Debug)]
 pub struct CandidateReviewRequirement(String);
@@ -880,6 +881,48 @@ pub(crate) fn record_acceptance(task: &mut Value, gate: &Value) -> Result<()> {
     Ok(())
 }
 
+fn completion_digest(plan_id: &str, task: &Value) -> Result<String> {
+    json::hash(&object([
+        ("plan_id", string(plan_id)),
+        ("done_receipt_sha256", string(json::receipt_digest(task)?)),
+    ]))
+}
+
+/// Seal the exact proof and landing fields after Finish has replayed them.
+pub(crate) fn record_completion(plan_id: &str, task: &mut Value) -> Result<()> {
+    task.set(COMPLETION_SHA256, string(completion_digest(plan_id, task)?))
+}
+
+pub(crate) fn completion_verified(source: &Plan<'_>, plan_id: &str, task: &Value) -> Result<bool> {
+    let stamp = task.text(COMPLETION_SHA256);
+    if !source.context.canonical()
+        || !json::hex(stamp, 64)
+        || stamp != completion_digest(plan_id, task)?
+    {
+        return Ok(false);
+    }
+    let proof = task.get(ACCEPTANCE).get("proof");
+    let path = proof.text("path");
+    let digest = proof.text("sha256");
+    if !std::path::Path::new(path).starts_with(PROOF_DIRECTORY)
+        || crate::decision::relative(path).is_err()
+        || !json::hex(digest, 64)
+    {
+        return Ok(false);
+    }
+    let bytes = source
+        .store
+        .optional(path, MAX_JSON)
+        .map_err(|err| crate::Error {
+            code: err.code,
+            message: format!(
+                "cannot read candidate review completion proof for task {}: {err}",
+                task.text("id")
+            ),
+        })?;
+    Ok(bytes.is_some_and(|bytes| !bytes.is_empty() && json::sha(bytes) == digest))
+}
+
 /// Select the latest complete proof against R0 while the Plan writer lock is held.
 pub(crate) fn prepare_landing(
     source: &Plan<'_>,
@@ -937,6 +980,7 @@ pub(crate) fn replay_acceptance(
     let mut current = task.clone();
     for field in [
         ACCEPTANCE,
+        COMPLETION_SHA256,
         "panel_accept",
         "landing_review_sha256",
         "state",
