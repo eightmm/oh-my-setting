@@ -2377,33 +2377,40 @@ fn goal_drive_reclaims_expired_claim_for_open_commit_intent() {
     write_private(&cut.0.join("repo"), repo.0.as_os_str().as_encoded_bytes());
     let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|dir| dir.join("git"))
-        .find(|git| git.is_file())
+        .find(|git| {
+            fs::metadata(git).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
         .unwrap();
     let wrapper = cut.0.join("bin/git");
     write_private(
         &wrapper,
-        format!(
-            r#"#!/bin/sh
-dir='{dir}'
+        br#"#!/bin/sh
+dir="$OMS_TEST_GIT_DIR"
 log="$dir/git-$(cat "$dir/phase").log"
-printf '%s\n' "$*" >>"$log"
-'{git}' "$@"
+subcommand=$(
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -C|-c|--git-dir|--work-tree|--namespace|--config-env) shift 2 ;;
+      --*=*|-*) shift ;;
+      *) printf '%s' "$1"; break ;;
+    esac
+  done
+)
+printf '%s\n' "$subcommand" >>"$log"
+"$OMS_TEST_REAL_GIT" "$@"
 status=$?
 if [ "$status" -eq 0 ] && [ -e "$dir/armed" ]; then
   case "$*" in
     *" update-ref -m goal-drive: exact task "*)
       rm -f "$dir/armed"
-      printf 'owner killed after ref CAS\n' >>"$log"
       kill -KILL "$(cat "$dir/owner.pid")"
       ;;
   esac
 fi
 exit "$status"
 "#,
-            dir = cut.0.display(),
-            git = real_git.display(),
-        )
-        .as_bytes(),
     );
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
     let owner = |phase: &str, armed: bool| {
@@ -2431,16 +2438,14 @@ exit "$status"
             .args(["--exact", NAME, "--test-threads=1", "--nocapture"])
             .env("PATH", path)
             .env("TMPDIR", scratch)
+            .env("OMS_TEST_GIT_DIR", &cut.0)
+            .env("OMS_TEST_REAL_GIT", &real_git)
             .env("AUTONOMY_COMMIT_CUT_DIR", &cut.0)
             .output()
             .unwrap();
         let read = |name: String| fs::read_to_string(cut.0.join(name)).unwrap_or_default();
         let git = read(format!("git-{phase}.log"));
-        let count = |verb: &str| {
-            git.lines()
-                .filter(|line| line.contains(&format!(" {verb} ")))
-                .count()
-        };
+        let count = |verb: &str| git.lines().filter(|line| *line == verb).count();
         let tools = read(format!("calls-{phase}.log"));
         let tools = tools.lines().map(str::to_owned).collect::<Vec<_>>();
         assert!(
