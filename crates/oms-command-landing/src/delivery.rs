@@ -102,6 +102,117 @@ pub(crate) fn request_stamp(head: &str, parts: &[&str]) -> Result<String> {
     let hash = digest(&oms_command_plan::json::default_bytes(&value, true)?);
     Ok(format!("{head}-{}", &hash[..24]))
 }
+
+/// Frozen inputs of one pinned exact-head `land --pr --merge` dispatch.
+pub struct PinnedLandInput<'a> {
+    pub repo: &'a Path,
+    /// GitHub `owner/name` and exact push URL frozen with the publication.
+    pub repository: &'a str,
+    pub destination: &'a str,
+    /// Target tip the reviewed head was built and authorized on.
+    pub base: &'a str,
+    pub remote: &'a str,
+    pub target: &'a str,
+    /// Explicit gate text; land hashes it into the request identity.
+    pub gate: &'a str,
+    pub head_branch: &'a str,
+    pub reviewed_head: &'a str,
+    pub pr_number: u64,
+}
+
+/// The request stamp land will record for `args`, computed before dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedLand {
+    pub request: String,
+    /// `land` arguments: merge-only (`--no-update`), pinned to the frozen PR.
+    pub args: Vec<String>,
+}
+
+/// Derive the request stamp from the frozen destination, which the remote
+/// must still resolve to, and an argv that makes land itself refuse before
+/// any GitHub call unless its own resolution yields the same repository,
+/// stamp and target tip. No GitHub call, ref or receipt write happens here.
+pub fn pinned_land(input: &PinnedLandInput<'_>, interrupted: &AtomicBool) -> Result<PinnedLand> {
+    crate::check(interrupted)?;
+    let (remote, target, branch) = (input.remote, input.target, input.head_branch);
+    require(
+        input.pr_number > 0
+            && (crate::hex(input.reviewed_head, 40) || crate::hex(input.reviewed_head, 64))
+            && (crate::hex(input.base, 40) || crate::hex(input.base, 64))
+            && repository_slug(input.repository)
+            && !remote.is_empty()
+            && !remote.starts_with('-')
+            && remote
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && !branch.starts_with('-')
+            && !target.starts_with('-')
+            && branch != target
+            && !input.gate.trim().is_empty(),
+        "pinned land requires a PR number, full reviewed head, remote, branches and gate",
+    )?;
+    crate::safe(input.gate.as_bytes())?;
+    let git = Git::new(input.repo, interrupted);
+    for name in [target, branch] {
+        git.run(&["check-ref-format", &format!("refs/heads/{name}")])?;
+    }
+    let destination = input.destination;
+    require(
+        destination.lines().count() == 1
+            && git.text(&["remote", "get-url", "--push", "--all", remote])? == destination
+            && ci::query_repo(destination)?
+                .eq_ignore_ascii_case(&format!("github.com/{}", input.repository)),
+        "pinned land push destination differs from the frozen repository",
+    )?;
+    let number = input.pr_number.to_string();
+    let parts = pr_request_parts(
+        destination,
+        remote,
+        target,
+        input.gate,
+        branch,
+        Some(&number),
+    );
+    let request = request_stamp(input.reviewed_head, &parts)?;
+    let args = [
+        "--pr",
+        "--merge",
+        "--remote",
+        remote,
+        "--target",
+        target,
+        "--head-branch",
+        branch,
+        "--existing-pr",
+        &number,
+        "--expected-head",
+        input.reviewed_head,
+        "--gate",
+        input.gate,
+        "--no-update",
+        "--expected-request",
+        &request,
+        "--expected-repository",
+        input.repository,
+        "--expected-base",
+        input.base,
+    ]
+    .map(String::from)
+    .to_vec();
+    Ok(PinnedLand { request, args })
+}
+/// A GitHub `owner/name` with no path, query or option syntax.
+pub(crate) fn repository_slug(slug: &str) -> bool {
+    slug.split_once('/').is_some_and(|(owner, name)| {
+        [owner, name].iter().all(|part| {
+            !part.is_empty()
+                && !part.starts_with(['-', '.'])
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    })
+}
 fn save(path: &Path, row: &V, interrupted: &std::sync::atomic::AtomicBool) -> Result<()> {
     let raw = storage::read_external(path, true)?;
     storage::write_external(
@@ -464,10 +575,13 @@ fn validate_expected_head(r: &Run<'_>) -> Result<()> {
 /// private store qualifies, read again while the request is idle; a rerun that
 /// asks for handoff, shared sync or an update the original run disabled takes
 /// the ordinary path. Anything that does not qualify returns `None`; a lock
-/// failure other than contention is an error.
+/// failure other than contention is an error. Under `--expected-base` the stamp,
+/// which omits the base, does not prove the saved merge: unless its physical
+/// first parent is that base, the replay fails without any GitHub call.
 #[allow(clippy::too_many_arguments)]
 fn recorded_merge(
     o: &Options,
+    git: &Git<'_>,
     directory: &Path,
     head: &str,
     stamp: &str,
@@ -528,6 +642,20 @@ fn recorded_merge(
     };
     observer.check().map_err(lock_error)?;
     active.check().map_err(lock_error)?;
+    if o.has("expected-base")
+        && git
+            .physical_first_parent(row.get("merge").get("commit").text().unwrap_or(""))
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(o.get("expected-base"))
+    {
+        return Ok(Some(Output {
+            code: 1,
+            stdout: vec![],
+            stderr: b"error: the recorded merge is not proven onto --expected-base; delivery unverified\n".to_vec(),
+        }));
+    }
     Ok(Some(Output {
         code: 0,
         stdout: format!(
@@ -1858,6 +1986,13 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
                 &["pr", "ready", &number, "--repo", &repo_arg],
             );
             crate::check(c.interrupted)?;
+            // A child interrupt is cancellation: no further PR read.
+            if ready.as_ref().map_or_else(|e| e.code, |result| result.code) == 130 {
+                return Err(Error::new(
+                    130,
+                    "draft readiness interrupted; outcome unknown",
+                ));
+            }
             let code = ready.as_ref().ok().map(|result| result.code);
             row.set(
                 "pr_ready",
@@ -1950,8 +2085,33 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         writer
             .check()
             .map_err(|e| Error::new(e.exit_code(), e.to_string()))?;
+        // GitHub's merge pins only the head. The last target read narrows,
+        // but cannot close, the window in which the target moves; the merged
+        // parent is checked again below.
+        if o.has("expected-base") {
+            let tip = match crate::review::remote_tip(git, r.destination, target) {
+                Err(e) if e.code == 130 => return Err(e),
+                tip => tip.ok().flatten(),
+            };
+            crate::check(c.interrupted)?;
+            if tip.as_deref() != Some(o.get("expected-base")) {
+                row.set("merge", obj([("state", "not-requested".into())]));
+                return finish(
+                    r.receipt,
+                    row,
+                    "failed",
+                    "remote target differs from --expected-base before the merge request; nothing merged",
+                    c,
+                )
+                .map(Pass::Done);
+            }
+        }
         gh_exec(r, &scratch.path, &merge_args)?
     };
+    // The receipt keeps `merge.requested`; only re-observation settles it.
+    if merged.code == 130 {
+        return Err(Error::new(130, "merge interrupted; outcome unknown"));
+    }
     if merged.code != 0 {
         return finish(
             r.receipt,
@@ -1975,13 +2135,22 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         ],
         Duration::from_secs(30),
     );
-    let (state, commit) = match &view {
-        Ok(v) => (
-            string(v, "state"),
-            v.get("mergeCommit").get("oid").clone().or(""),
-        ),
-        Err(_) => (String::from("UNKNOWN"), "".into()),
+    // An inconclusive read keeps the `requested` checkpoint, which only a
+    // later observation settles.
+    let Ok(view) = &view else {
+        return finish(
+            r.receipt,
+            row,
+            "failed",
+            "merge requested; merged state not confirmed",
+            c,
+        )
+        .map(Pass::Done);
     };
+    let (state, commit) = (
+        string(view, "state"),
+        view.get("mergeCommit").get("oid").clone().or(""),
+    );
     let mut merge_row = obj([
         ("method", method.into()),
         ("state", state.clone().into()),
@@ -2029,6 +2198,25 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         .text()
         .unwrap_or("")
         .to_owned();
+    // The target can move after the last read; a pinned land reports success
+    // only for a merge made directly onto its frozen base.
+    if o.has("expected-base")
+        && git
+            .physical_first_parent(&merge_commit)
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(o.get("expected-base"))
+    {
+        return finish(
+            r.receipt,
+            row,
+            "failed",
+            "merged onto a target tip other than --expected-base; delivery unverified",
+            c,
+        )
+        .map(Pass::Done);
+    }
     // A new merge commit carries the CI verdict of the PR head only when it
     // holds the same tree directly on top of the base this land checked.
     let mut covered = merge_commit.is_empty() || merge_commit == snapshot.head;
@@ -2431,6 +2619,15 @@ fn execute_pass(
         !o.has("existing-pr") || github,
         "--existing-pr requires a GitHub destination",
     )?;
+    // A pinned dispatch names its repository; a re-pointed remote alias is
+    // refused here, before any GitHub call.
+    if o.has("expected-repository") {
+        require(
+            ci::query_repo(&destination)?
+                .eq_ignore_ascii_case(&format!("github.com/{}", o.get("expected-repository"))),
+            "push destination differs from --expected-repository; nothing landed",
+        )?;
+    }
     let requests_update = requests_target_update(o, mode, ci_wait);
     if requests_update && github && unfinished {
         return Err(Error::new(2, UNFINISHED_MERGE));
@@ -2565,10 +2762,15 @@ fn execute_pass(
         ],
     };
     let stamp = request_stamp(&snapshot.head, &request_parts)?;
+    require(
+        !o.has("expected-request") || stamp == o.get("expected-request"),
+        "land request differs from --expected-request; nothing landed",
+    )?;
     if previous_update.is_none()
         && mode == Mode::Pr
         && let Some(output) = recorded_merge(
             o,
+            git,
             directory,
             &snapshot.head,
             &stamp,
@@ -2592,6 +2794,13 @@ fn execute_pass(
     } else {
         let base = crate::review::remote_tip(git, &destination, target)?
             .ok_or_else(|| Error::new(2, "remote target is absent"))?;
+        // A pinned dispatch proceeds only from its authorized base, never from
+        // a newer tip, even one the reviewed head already contains. GitHub can
+        // still merge onto a later tip; the merged parent is checked after.
+        require(
+            !o.has("expected-base") || base == o.get("expected-base"),
+            "remote target differs from --expected-base; nothing landed",
+        )?;
         if !git.succeeds(&["merge-base", "--is-ancestor", &base, &snapshot.head])? {
             let moved = TargetMoved {
                 tip: Some(base.clone()),
@@ -2741,6 +2950,21 @@ fn execute_pass(
     if let Some(previous) = previous_update {
         row.set("target_update", previous.evidence.clone());
         row.set("gate", gate_pending());
+    }
+    // The stamp omits the base: a same-stamp receipt gated or pushed while the
+    // target was elsewhere is no evidence for the pinned base. The gate reruns
+    // here; the push record, which a pinned land never repeats for its
+    // published head, is cleared so no stale base remains.
+    if o.has("expected-base") {
+        let pinned = Some(base.as_str());
+        if row.get("gate").get("rc") == &0usize.into()
+            && row.get("gate").get("base").text() != pinned
+        {
+            row.set("gate", gate_pending());
+        }
+        if row.get("push").has("base") && row.get("push").get("base").text() != pinned {
+            row.set("push", obj([("rc", "pending".into())]));
+        }
     }
     let ctx = Run {
         c,
