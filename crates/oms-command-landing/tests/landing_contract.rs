@@ -301,7 +301,8 @@ fn child_entry() {
                 head_branch: text(3),
                 reviewed_head: text(4),
                 pr_number: text(5).parse().unwrap(),
-                request: args.get(6).map(|_| text(6)),
+                publication_intent_sha256: text(6),
+                request: args.get(7).map(|_| text(7)),
             },
             &TestServices,
             &flag,
@@ -6017,6 +6018,22 @@ fn land_reconcile_verifies_existing_pr_receipt_and_refuses_wrong_or_malformed_pi
         reconcile(&["--request", stamp]).1.get("reason").text(),
         Some("same-tree")
     );
+    // A recorded `expected_head` must name the reviewed head, pushed or not.
+    let upper = head.to_uppercase();
+    for (expected, reason) in [
+        (head.as_str(), "same-tree"),
+        (upper.as_str(), "same-tree"),
+        (main_before.as_str(), "receipt-identity-mismatch"),
+    ] {
+        let mut row = V::parse(&saved).unwrap();
+        row.set("expected_head", expected);
+        fs::write(&path, row.json(false).unwrap()).unwrap();
+        assert_eq!(
+            reconcile(&["--request", stamp]).1.get("reason").text(),
+            Some(reason),
+            "{expected}"
+        );
+    }
     fs::write(&path, &saved).unwrap();
     assert_eq!(main_before.len(), head.len());
 }
@@ -6152,6 +6169,8 @@ struct ExactHeadCrash {
     log: PathBuf,
     head: String,
     main_before: String,
+    /// Immutable digest of the completed DL-00 draft intent.
+    intent: String,
 }
 
 impl ExactHeadCrash {
@@ -6167,7 +6186,10 @@ impl ExactHeadCrash {
         let wrapper = iso.bin.join("git");
         let text = fs::read_to_string(&wrapper).unwrap().replace(
             "for a in \"$@\"; do",
-            "if [ \"$1\" = push ]; then : > \"$HOME/land-push\"; fi\nfor a in \"$@\"; do",
+            "if [ \"$1\" = push ]; then : > \"$HOME/land-push\"; fi\n\
+             if [ -f \"$HOME/git-130\" ]; then for a in \"$@\"; do \
+             [ \"$a\" = \"$(< \"$HOME/git-130\")\" ] && exit 130; done; fi\n\
+             for a in \"$@\"; do",
         );
         fs::write(&wrapper, text).unwrap();
         for tool in ["cat", "sleep"] {
@@ -6189,6 +6211,7 @@ impl ExactHeadCrash {
   done
 fi
 if [ -f "$HOME/view-fails" ] && [ "$1 $2" = "pr view" ]; then exit 1; fi
+if [ -f "$HOME/view-130" ] && [ "$1 $2" = "pr view" ]; then exit 130; fi
 case "$1 $2" in
   "api --method")
      case "${!#}" in
@@ -6207,7 +6230,7 @@ case "$1 $2" in
         let home = iso.home.path();
         fs::write(home.join("gh.pr"), "").unwrap();
         fs::write(home.join("gh.pr.squash"), "").unwrap();
-        let f = Self {
+        let mut f = Self {
             iso,
             repo,
             bare,
@@ -6215,6 +6238,7 @@ case "$1 $2" in
             log,
             head,
             main_before,
+            intent: String::new(),
         };
         f.forge(&f.head.clone(), "OPEN", &f.main_before.clone(), true);
         let mut args = vec!["--pr", "--head-branch", "feature"];
@@ -6234,7 +6258,67 @@ case "$1 $2" in
             f.iso.run_with_services("land", &f.repo, &args, &f.env())
         }));
         assert!(crashed.is_err(), "land was expected to die: {crashed:?}");
+        let mut exclude = fs::read_to_string(f.repo.join(".git/info/exclude")).unwrap_or_default();
+        exclude.push_str(".oms/\n");
+        fs::write(f.repo.join(".git/info/exclude"), exclude).unwrap();
+        f.intent = f.write_intent(|_| {});
         f
+    }
+    fn intent_path(&self) -> PathBuf {
+        let digest = oms_reference::digest(b"feature");
+        self.repo.join(format!(
+            ".oms/publish/feature-{}-{}.json",
+            &digest[..12],
+            &self.head[..12]
+        ))
+    }
+    /// Write the completed DL-00 draft intent (after `tamper`); returns its digest.
+    fn write_intent(&self, tamper: impl Fn(&mut V)) -> String {
+        let tree = self.iso.git_out(
+            &self.repo,
+            &["rev-parse", &format!("{}^{{tree}}", self.head)],
+        );
+        let url = "https://github.com/owner/recon";
+        let mut intent = obj([
+            ("schema", 1usize.into()),
+            ("kind", "draft-pr-intent".into()),
+            ("phase", "complete".into()),
+            ("created_at", "2026-01-01T00:00:00Z".into()),
+            ("updated_at", "2026-01-01T00:00:00Z".into()),
+            (
+                "repo_id",
+                oms_reference::digest(self.repo.as_os_str().as_encoded_bytes()).into(),
+            ),
+            ("head_sha", self.head.clone().into()),
+            ("tree_sha", tree.into()),
+            ("base_sha", self.main_before.clone().into()),
+            ("branch", "feature".into()),
+            ("base", "main".into()),
+            ("remote", "origin".into()),
+            ("repo_slug", "owner/recon".into()),
+            ("fetch_url", format!("{url}.git").into()),
+            ("push_url", format!("{url}.git").into()),
+            ("viewer_login", "reviewer".into()),
+            ("spec_sha256", "".into()),
+            ("draft", true.into()),
+            ("create_only", true.into()),
+            ("merge", false.into()),
+            ("release", false.into()),
+            ("pr_url", format!("{url}/pull/7").into()),
+            ("pr_number", 7usize.into()),
+            ("push_attempted", true.into()),
+        ]);
+        for key in ["verify", "title", "body"] {
+            intent.set(key, "fixture");
+            intent.set(&format!("{key}_sha256"), oms_reference::digest(b"fixture"));
+        }
+        tamper(&mut intent);
+        oms_command_landing::review::validate_intent(&intent, &self.repo).unwrap();
+        let path = self.intent_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, intent.json(false).unwrap()).unwrap();
+        strip_group_world_write(&self.repo.join(".oms"));
+        oms_command_landing::review::immutable_digest(&intent).unwrap()
     }
     fn env(&self) -> [(&str, &str); 2] {
         [
@@ -6330,18 +6414,19 @@ case "$1 $2" in
         let field = |k: &str| row.get(k).text().map(str::to_owned);
         (r.0, field("verdict"), field("reason"))
     }
-    /// Typed observation for the frozen `(branch, PR, head, request)`.
+    /// Typed observation for the frozen `(branch, PR, head, intent, request)`.
     fn observe(&self, branch: &str, pr: &str, request: Option<&str>) -> (i32, String) {
-        self.observe_in("owner/recon", branch, pr, request)
+        self.observe_in("owner/recon", branch, pr, &self.intent, request)
     }
     fn observe_in(
         &self,
         repository: &str,
         branch: &str,
         pr: &str,
+        intent: &str,
         request: Option<&str>,
     ) -> (i32, String) {
-        let mut args = vec![repository, "origin", "main", branch, &self.head, pr];
+        let mut args = vec![repository, "origin", "main", branch, &self.head, pr, intent];
         args.extend(request);
         let r = self
             .iso
@@ -6386,6 +6471,8 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
     );
     f.iso.git(&f.repo, &["fetch", "-q", "origin", "main"]);
     strip_group_world_write(&f.repo);
+    // A private-group checkout (umask 002) needs the owner's group proof.
+    fs::set_permissions(f.repo.join(".git"), fs::Permissions::from_mode(0o775)).unwrap();
     let refs = || {
         (
             f.iso.git_out(&f.repo, &["for-each-ref"]),
@@ -6394,6 +6481,7 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
         )
     };
     let before = refs();
+    let intent = fs::read(f.intent_path()).unwrap();
 
     // (a) merged with full PR CI: verified, and typed merged-verified.
     assert_eq!(
@@ -6441,14 +6529,25 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
         f.observe("feature", "7", Some(&stamp)).1,
         r#"IdentityChanged { reason: "pr-head-moved" }"#
     );
-    // A different frozen PR or branch never adopts this receipt.
+    // A different frozen PR or branch never adopts this receipt: the intent
+    // names neither, and an intent naming PR 8 still differs from the receipt.
     f.forge(&f.head, "MERGED", &merge, true);
-    for (branch, pr) in [("feature", "8"), ("other", "7")] {
-        assert_eq!(
-            f.observe(branch, pr, Some(&stamp)).1,
-            r#"IdentityChanged { reason: "frozen-identity-mismatch" }"#
-        );
+    for (branch, pr, observed) in [
+        (
+            "feature",
+            "8",
+            "IdentityChanged { reason: \"intent-mismatch\" }",
+        ),
+        ("other", "7", "Unknown { reason: \"intent-unreadable\" }"),
+    ] {
+        assert_eq!(f.observe(branch, pr, Some(&stamp)).1, observed);
     }
+    assert_eq!(f.write_intent(|i| i.set("pr_number", 8usize)), f.intent);
+    assert_eq!(
+        f.observe("feature", "8", Some(&stamp)).1,
+        r#"IdentityChanged { reason: "frozen-identity-mismatch" }"#
+    );
+    f.write_intent(|_| {});
     // (d) Tampered receipts are refused before GitHub. A changed frozen field
     // is an identity change; an intact identity with an unaccepted state,
     // push or gate shape (including a failed dispatch) is a named unknown.
@@ -6553,7 +6652,8 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
     fs::write(&path, &saved).unwrap();
     // A re-pointed destination is never the frozen repository.
     assert_eq!(
-        f.observe_in("owner/other", "feature", "7", Some(&stamp)).1,
+        f.observe_in("owner/other", "feature", "7", &f.intent, Some(&stamp))
+            .1,
         r#"IdentityChanged { reason: "destination-changed" }"#
     );
     // An unreadable GitHub without cancellation is a named unknown.
@@ -6563,6 +6663,84 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
         (0, r#"Unknown { reason: "github-unreadable" }"#.into())
     );
     fs::remove_file(home.join("view-fails")).unwrap();
+
+    // A sibling-busy rerun finishes `awaiting-merge` and keeps an unconfirmed
+    // dispatch (synthesized here). An open PR then still waits for it; any
+    // other recorded merge contradicts the open PR.
+    f.forge(&f.head, "OPEN", "", true);
+    let requested = obj([("method", "squash".into()), ("state", "requested".into())]);
+    for (state, recorded, observed) in [
+        (
+            "awaiting-merge",
+            requested.clone(),
+            r#"Pending { reason: "merge-dispatched" }"#,
+        ),
+        (
+            "passed",
+            requested,
+            r#"Unknown { reason: "receipt-contradicts-pr" }"#,
+        ),
+        (
+            "awaiting-merge",
+            obj([("method", "squash".into()), ("state", "MERGED".into())]),
+            r#"Unknown { reason: "receipt-contradicts-pr" }"#,
+        ),
+        (
+            "awaiting-merge",
+            obj([("method", "squash".into()), ("state", "UNKNOWN".into())]),
+            r#"Unknown { reason: "receipt-contradicts-pr" }"#,
+        ),
+        (
+            "awaiting-merge",
+            obj([("state", "requested".into())]),
+            r#"Unknown { reason: "receipt-contradicts-pr" }"#,
+        ),
+        (
+            "awaiting-merge",
+            obj([("state", "not-requested".into())]),
+            r#"OpenAtReviewedHead { run_id: "99", attempt: "1" }"#,
+        ),
+    ] {
+        let mut row = V::parse(&saved).unwrap();
+        row.set("state", state);
+        row.set("finished_at", "2026-01-01T00:00:00Z");
+        row.set("merge", recorded);
+        fs::write(&path, row.json(false).unwrap()).unwrap();
+        assert_eq!(
+            f.observe("feature", "7", Some(&stamp)),
+            (0, observed.into()),
+            "{state}"
+        );
+    }
+    // That deferred receipt shares the pre-dispatch checkout binding.
+    fs::write(f.repo.join("feat.txt"), "dirty\n").unwrap();
+    assert_eq!(
+        f.observe("feature", "7", Some(&stamp)).1,
+        r#"IdentityChanged { reason: "local-tree-changed" }"#
+    );
+    f.iso.git(&f.repo, &["checkout", "-q", "--", "feat.txt"]);
+    fs::write(&path, &saved).unwrap();
+    f.forge(&f.head, "MERGED", &merge, true);
+
+    // A child exiting 130 is cancellation even before the flag is observed.
+    let cancelled = |marker: &str, content: &str| {
+        fs::write(home.join(marker), content).unwrap();
+        let cli = f.iso.run_with_services(
+            "land",
+            &f.repo,
+            &["reconcile", "--reviewed-head", &f.head, "--json"],
+            &f.env(),
+        );
+        let typed = f.observe("feature", "7", Some(&stamp));
+        fs::remove_file(home.join(marker)).unwrap();
+        (cli.0, typed.0)
+    };
+    assert_eq!(cancelled("view-130", ""), (130, 130));
+    assert_eq!(cancelled("git-130", "cat-file"), (130, 130));
+    assert_eq!(
+        f.reconcile(),
+        (0, Some("verified".into()), Some("same-tree".into()))
+    );
 
     // A cancelled read is 130, never an unknown observation.
     fs::write(home.join("interrupt-on-view"), "").unwrap();
@@ -6576,6 +6754,7 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
             "feature",
             &f.head,
             "7",
+            &f.intent,
             &stamp,
         ],
         &[
@@ -6596,6 +6775,7 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
     assert_eq!(merges(), 1);
     assert!(!home.join("land-push").exists());
     assert_eq!(fs::read(&path).unwrap(), saved);
+    assert_eq!(fs::read(f.intent_path()).unwrap(), intent);
     assert_eq!(refs(), before);
 }
 
@@ -6639,6 +6819,79 @@ fn land_delivery_observation_classifies_the_open_pr_before_dispatch() {
     );
     let (code, err) = f.observe("feature", "0", None);
     assert_eq!(code, 2, "{err}");
+    // Malformed or option-like frozen branches are invalid requests.
+    for branch in ["-feature", "a..b", "feature.lock"] {
+        let (code, err) = f.observe(branch, "7", None);
+        assert_eq!(code, 2, "{branch}: {err}");
+    }
+    // The DL-00 intent and the local checkout are bound before any GitHub call.
+    f.iso
+        .git(&f.bare, &["update-ref", "refs/heads/feature", &f.head]);
+    let calls = fs::read_to_string(&f.log).unwrap();
+    fs::write(f.iso.home.path().join("view-fails"), "").unwrap();
+    let changed = |reason: &str| format!("IdentityChanged {{ reason: \"{reason}\" }}");
+    let other = "0".repeat(64);
+    let with = |intent: &str| f.observe_in("owner/recon", "feature", "7", intent, None).1;
+    assert_eq!(with(&other), changed("intent-mismatch"));
+    let main_before = f.main_before.clone();
+    type Tamper<'a> = &'a dyn Fn(&mut V);
+    let cases: [(&str, Tamper, String); 5] = [
+        (
+            "pr",
+            &|i| i.set("pr_number", 8usize),
+            changed("intent-mismatch"),
+        ),
+        (
+            "base",
+            &|i| i.set("base", "release"),
+            changed("intent-mismatch"),
+        ),
+        (
+            "tree",
+            &|i| i.set("tree_sha", main_before.as_str()),
+            changed("reviewed-tree-mismatch"),
+        ),
+        (
+            "base sha",
+            &|i| i.set("base_sha", f.head.as_str()),
+            changed("base-not-ancestor"),
+        ),
+        (
+            "phase",
+            &|i| {
+                i.set("phase", "pushed");
+                i.set("pr_number", V::Null);
+                i.set("pr_url", "");
+            },
+            r#"Unknown { reason: "intent-not-published" }"#.into(),
+        ),
+    ];
+    for (what, tamper, observed) in cases {
+        let digest = f.write_intent(tamper);
+        assert_eq!(with(&digest), observed, "{what}");
+    }
+    fs::remove_file(f.intent_path()).unwrap();
+    assert_eq!(observe(), r#"Unknown { reason: "intent-unreadable" }"#);
+    assert_eq!(f.write_intent(|_| {}), f.intent);
+    fs::write(f.repo.join("feat.txt"), "dirty\n").unwrap();
+    assert_eq!(
+        observe(),
+        r#"IdentityChanged { reason: "local-tree-changed" }"#
+    );
+    f.iso.git(&f.repo, &["checkout", "-q", "--", "feat.txt"]);
+    f.iso
+        .git(&f.repo, &["checkout", "-q", "--detach", "HEAD~1"]);
+    assert_eq!(
+        observe(),
+        r#"IdentityChanged { reason: "local-head-moved" }"#
+    );
+    assert_eq!(fs::read_to_string(&f.log).unwrap(), calls);
+    f.iso.git(&f.repo, &["checkout", "-q", "feature"]);
+    fs::remove_file(f.iso.home.path().join("view-fails")).unwrap();
+    assert_eq!(
+        observe(),
+        r#"OpenAtReviewedHead { run_id: "99", attempt: "1" }"#
+    );
     assert_eq!(
         fs::read_to_string(&f.log)
             .unwrap()

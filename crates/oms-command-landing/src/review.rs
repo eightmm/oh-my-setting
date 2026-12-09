@@ -1427,6 +1427,15 @@ fn prepare(
     Ok(path)
 }
 
+/// Read-only load of the saved, validated and Git-ignored draft intent for
+/// `(branch, head)`; it takes no lock and writes nothing.
+pub(crate) fn saved_intent(git: &Git<'_>, branch: &str, head: &str) -> Result<V> {
+    let path = intent_path(git.repo, branch, head);
+    let row = saved(git.repo, &path)?;
+    check_ignored(git, &path)?;
+    Ok(row)
+}
+
 fn intent_path(repo: &Path, branch: &str, head: &str) -> PathBuf {
     let name = format!(
         "{}-{}-{}.json",

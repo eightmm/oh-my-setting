@@ -3,7 +3,8 @@
 //! rerun. It reads the saved receipt, GitHub, the live target and CI; it never
 //! writes receipts, refs, status, installs, claims, pushes or merges.
 //! [`observe_delivery`] exposes the same observation as a typed result for an
-//! owner that froze the PR identity before any land dispatch.
+//! owner that froze the PR identity before any land dispatch; it also reads
+//! that owner's saved DL-00 draft intent, bound before any GitHub call.
 use crate::{
     Context, Output, Result, V, ci, cli::Options, delivery, git::Git, hex, obj, require, string,
 };
@@ -151,6 +152,9 @@ pub struct DeliveryRequest<'a> {
     pub head_branch: &'a str,
     pub reviewed_head: &'a str,
     pub pr_number: u64,
+    /// Immutable digest of the completed DL-00 draft intent for
+    /// `(head_branch, reviewed_head)`; it also freezes the reviewed tree and base.
+    pub publication_intent_sha256: &'a str,
     /// Land request stamp of a recorded dispatch; `None` before any dispatch.
     pub request: Option<&'a str>,
 }
@@ -205,6 +209,10 @@ impl DeliveryObservation {
             | "merge-not-on-target"
             | "remote-head-moved"
             | "local-head-moved"
+            | "local-tree-changed"
+            | "intent-mismatch"
+            | "reviewed-tree-mismatch"
+            | "base-not-ancestor"
             | "target-updated" => Self::IdentityChanged { reason },
             _ => Self::Unknown { reason },
         }
@@ -215,6 +223,7 @@ struct Frozen<'a> {
     repository: &'a str,
     head_branch: &'a str,
     pr_number: u64,
+    intent_sha256: &'a str,
 }
 
 struct Refusal {
@@ -234,11 +243,38 @@ macro_rules! need {
         }
     };
 }
+/// A child that exited 130 was cancelled, even before the flag is observed.
+fn cancelled<E: 'static>(error: &E) -> bool {
+    (error as &dyn std::any::Any)
+        .downcast_ref::<crate::Error>()
+        .is_some_and(|e| e.code == 130)
+}
+/// Exit code of a Git probe; cancellation stays an error, other failures are `None`.
+fn probe(
+    git: &Git<'_>,
+    args: &[&str],
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<Option<i32>> {
+    let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+    let code = match git.output(&args, None, environment) {
+        Ok(out) => Some(out.code),
+        Err(e) if e.code == 130 => return Err(e),
+        Err(_) => None,
+    };
+    crate::check(git.interrupted)?;
+    if code == Some(130) {
+        return Err(crate::Error::new(130, "Git interrupted"));
+    }
+    Ok(code)
+}
 macro_rules! tri {
     ($c:expr, $e:expr, $verdict:expr, $reason:expr) => {
         match $e {
             Ok(v) => v,
-            Err(_) => {
+            Err(e) => {
+                if cancelled(&e) {
+                    return Err(crate::Error::new(130, "interrupted"));
+                }
                 crate::check($c.interrupted)?;
                 return Ok(Err(Refusal {
                     verdict: $verdict,
@@ -287,6 +323,8 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     git.run(&["check-ref-format", &format!("refs/heads/{target}")])?;
     let request = o.has("request").then(|| o.get("request"));
     let observed = observe(c, &git, &repo, head, remote, target, request, None)?;
+    // A cancelled read must exit 130, never as a refusal.
+    crate::check(c.interrupted)?;
     let (mut row, code) = match observed {
         Ok(row) => {
             let code = i32::from(row.get("verdict").text() == Some("superseded"));
@@ -329,6 +367,11 @@ pub fn observe_delivery(
     interrupted: &AtomicBool,
 ) -> Result<DeliveryObservation> {
     crate::check(interrupted)?;
+    let _groups = crate::storage::with_group_resolver(
+        services
+            .plan()
+            .and_then(|plan| plan.group_membership_resolver()),
+    );
     let (head, remote, target, branch) = (
         input.reviewed_head,
         input.remote,
@@ -346,10 +389,14 @@ pub fn observe_delivery(
             && remote
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && !target.is_empty()
+            && !target.starts_with('-')
             && target.len() <= 255
             && !branch.is_empty()
+            && !branch.starts_with('-')
             && branch.len() <= 255
-            && branch != target,
+            && branch != target
+            && hex(input.publication_intent_sha256, 64),
         "invalid frozen delivery request",
     )?;
     let c = Context {
@@ -365,12 +412,20 @@ pub fn observe_delivery(
     )?;
     let git = Git::new(input.repo, interrupted);
     for name in [target, branch] {
-        git.run(&["check-ref-format", &format!("refs/heads/{name}")])?;
+        require(
+            probe(
+                &git,
+                &["check-ref-format", &format!("refs/heads/{name}")],
+                &[],
+            )? == Some(0),
+            "invalid frozen delivery branch",
+        )?;
     }
     let frozen = Frozen {
         repository: input.repository,
         head_branch: branch,
         pr_number: input.pr_number,
+        intent_sha256: input.publication_intent_sha256,
     };
     let observed = observe(
         &c,
@@ -402,6 +457,118 @@ pub fn observe_delivery(
     })
 }
 
+/// Bind the frozen publication to local state before any GitHub call: the
+/// DL-00 intent digest and its head, tree, base and PR; before a dispatch
+/// also the checkout, which the land dispatch will publish from.
+fn bind_local(
+    git: &Git<'_>,
+    head: &str,
+    remote: &str,
+    target: &str,
+    repository: &str,
+    frozen: &Frozen<'_>,
+    pre_dispatch: bool,
+) -> Result<Option<DeliveryObservation>> {
+    use DeliveryObservation as D;
+    let intent = match crate::review::saved_intent(git, frozen.head_branch, head) {
+        Ok(intent) => intent,
+        Err(e) if e.code == 130 => return Err(e),
+        Err(_) => {
+            crate::check(git.interrupted)?;
+            return Ok(Some(D::Unknown {
+                reason: "intent-unreadable",
+            }));
+        }
+    };
+    let tree = string(&intent, "tree_sha");
+    let base = string(&intent, "base_sha");
+    if crate::review::immutable_digest(&intent)? != frozen.intent_sha256
+        || string(&intent, "head_sha") != head
+        || string(&intent, "branch") != frozen.head_branch
+        || string(&intent, "base") != target
+        || string(&intent, "remote") != remote
+        || !string(&intent, "repo_slug").eq_ignore_ascii_case(repository)
+    {
+        return Ok(Some(D::refused("intent-mismatch")));
+    }
+    if string(&intent, "phase") != "complete" {
+        return Ok(Some(D::Unknown {
+            reason: "intent-not-published",
+        }));
+    }
+    if intent.get("pr_number").py() != frozen.pr_number.to_string() {
+        return Ok(Some(D::refused("intent-mismatch")));
+    }
+    let object = format!("{head}^{{tree}}");
+    let args = [
+        "--no-replace-objects",
+        "rev-parse",
+        "--verify",
+        "-q",
+        &object,
+    ];
+    let reviewed_tree = match git.text(&args) {
+        Ok(tree) => tree,
+        Err(e) if e.code == 130 => return Err(e),
+        Err(_) => {
+            crate::check(git.interrupted)?;
+            return Ok(Some(D::Unknown {
+                reason: "reviewed-head-not-local",
+            }));
+        }
+    };
+    if reviewed_tree != tree {
+        return Ok(Some(D::refused("reviewed-tree-mismatch")));
+    }
+    match ancestor(git, &base, head)? {
+        Some(true) if base != head => {}
+        Some(_) => return Ok(Some(D::refused("base-not-ancestor"))),
+        None => {
+            return Ok(Some(D::Unknown {
+                reason: "reachability-unreadable",
+            }));
+        }
+    }
+    if pre_dispatch {
+        return local_checkout(git, head);
+    }
+    Ok(None)
+}
+
+/// The checkout a land dispatch publishes from: HEAD at the reviewed head
+/// with no tracked change.
+fn local_checkout(git: &Git<'_>, head: &str) -> Result<Option<DeliveryObservation>> {
+    use DeliveryObservation as D;
+    let local = match git.commit("HEAD") {
+        Ok(local) => local,
+        Err(e) if e.code == 130 => return Err(e),
+        Err(_) => {
+            crate::check(git.interrupted)?;
+            return Ok(Some(D::Unknown {
+                reason: "local-head-unreadable",
+            }));
+        }
+    };
+    if local != head {
+        return Ok(Some(D::refused("local-head-moved")));
+    }
+    let args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--quiet",
+        "HEAD",
+        "--",
+    ];
+    Ok(match probe(git, &args, &[])? {
+        Some(0) => None,
+        Some(1) => Some(D::refused("local-tree-changed")),
+        _ => Some(D::Unknown {
+            reason: "local-tree-unreadable",
+        }),
+    })
+}
+
 /// Classify an open PR at the frozen head. No receipt proves a dispatch here,
 /// so the remote and local heads and the full PR CI decide.
 #[allow(clippy::too_many_arguments)]
@@ -426,8 +593,8 @@ fn open_at_head(
     if tip.as_deref() != Some(head) {
         return typed(D::refused("remote-head-moved"));
     }
-    if tri!(c, git.commit("HEAD"), "unverified", "local-head-unreadable") != head {
-        return typed(D::refused("local-head-moved"));
+    if let Some(observation) = local_checkout(git, head)? {
+        return typed(observation);
     }
     let ci = tri!(
         c,
@@ -506,6 +673,28 @@ fn observe_without_receipt(
     }
 }
 
+/// Physical ancestry, regardless of local replacement refs or grafts;
+/// `None` when unreadable.
+fn ancestor(git: &Git<'_>, ancestor: &str, descendant: &str) -> Result<Option<bool>> {
+    Ok(
+        match probe(
+            git,
+            &[
+                "--no-replace-objects",
+                "merge-base",
+                "--is-ancestor",
+                ancestor,
+                descendant,
+            ],
+            &[("GIT_GRAFT_FILE".into(), "/dev/null".into())],
+        )? {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            _ => None,
+        },
+    )
+}
+
 fn pr_view(c: &Context<'_>, number: &str, slug: &str) -> Result<V> {
     ci::gh(
         c,
@@ -569,6 +758,17 @@ fn observe(
             R,
             "destination-changed"
         );
+        if let Some(observation) = bind_local(
+            git,
+            head,
+            remote,
+            target,
+            repository,
+            frozen,
+            request.is_none(),
+        )? {
+            return typed(observation);
+        }
     }
     if let (Some(frozen), None) = (frozen, request) {
         return observe_without_receipt(
@@ -675,19 +875,28 @@ fn observe(
             && (pushed || push_skipped)
             && row.get("gate").get("scope").text()
                 == Some(if full_gate { "full" } else { "unknown" }));
+    // A recorded `--expected-head` names the reviewed head (land accepts any
+    // case). The frozen check below requires it exactly.
+    let expected_intact = !row.has("expected_head")
+        || row
+            .get("expected_head")
+            .text()
+            .is_some_and(|expected| expected.eq_ignore_ascii_case(head));
     // The CLI refuses an unaccepted shape here. A typed owner first learns
     // whether a frozen field changed, then reports the shape as unknown.
     need!(
-        identity_intact && (shape_accepted || frozen.is_some()),
+        identity_intact && (frozen.is_some() || (shape_accepted && expected_intact)),
         R,
         "receipt-identity-mismatch"
     );
     need!(
         head_branch.len() <= 255
             && !head_branch.is_empty()
-            && git
-                .succeeds(&["check-ref-format", &format!("refs/heads/{head_branch}")])
-                .unwrap_or(false),
+            && probe(
+                git,
+                &["check-ref-format", &format!("refs/heads/{head_branch}")],
+                &[]
+            )? == Some(0),
         R,
         "receipt-head-branch-invalid"
     );
@@ -811,11 +1020,15 @@ fn observe(
         if string(&view, "state") != "OPEN" {
             return typed(DeliveryObservation::refused("pr-not-merged"));
         }
-        if dispatch_recorded {
+        let passed = row.get("state").text() == Some("passed");
+        // A sibling-busy rerun can finish `awaiting-merge` and keep the request.
+        if !passed && (dispatch_recorded || merge_requested) {
             // The dispatch result is unconfirmed; only re-observation resolves it.
             return typed(DeliveryObservation::refused("merge-dispatched"));
         }
-        if row.get("state").text() == Some("passed") {
+        if passed
+            || (row.has("merge") && row.get("merge").get("state").text() != Some("not-requested"))
+        {
             return typed(DeliveryObservation::Unknown {
                 reason: "receipt-contradicts-pr",
             });
@@ -864,40 +1077,23 @@ fn observe(
             typed: None,
         }));
     };
-    let have = |sha: &str| {
-        git.succeeds(&[
-            "--no-replace-objects",
-            "cat-file",
-            "-e",
-            &format!("{sha}^{{commit}}"),
-        ])
-        .unwrap_or(false)
+    let have = |sha: &str| -> Result<bool> {
+        let object = format!("{sha}^{{commit}}");
+        Ok(probe(
+            git,
+            &["--no-replace-objects", "cat-file", "-e", &object],
+            &[],
+        )? == Some(0))
     };
     need!(
-        have(&merge) && have(&tip) && have(head),
+        have(&merge)? && have(&tip)? && have(head)?,
         U,
         "objects-not-local"
     );
     if tip != merge {
-        // Traverse physical commits, regardless of local replacement refs or grafts.
-        let ancestry = tri!(
-            c,
-            git.output(
-                &[
-                    "--no-replace-objects".as_ref(),
-                    "merge-base".as_ref(),
-                    "--is-ancestor".as_ref(),
-                    merge.as_ref(),
-                    tip.as_ref()
-                ],
-                None,
-                &[("GIT_GRAFT_FILE".into(), "/dev/null".into())]
-            ),
-            U,
-            "reachability-unreadable"
-        );
-        need!(matches!(ancestry.code, 0 | 1), U, "reachability-unreadable");
-        need!(ancestry.code == 0, R, "merge-not-on-target");
+        let ancestry = ancestor(git, &merge, &tip)?;
+        need!(ancestry.is_some(), U, "reachability-unreadable");
+        need!(ancestry == Some(true), R, "merge-not-on-target");
     }
     let tree = |sha: &str| {
         git.text(&[
