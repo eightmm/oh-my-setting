@@ -3545,15 +3545,83 @@ fn stale_fixed_pass(
 /// stops before the base moves and before t2 commits: first before admission
 /// starts, then with only its prepared commit intent. Each resume must admit
 /// that exact PASS once without another candidate review.
-fn admitted_fixed_pass(
-    f: &Landing,
-    log: &std::path::Path,
-    starts: &std::path::Path,
-    index: &[serde_json::Value],
-    old_pass: &serde_json::Value,
-    run: Call<'_>,
-    rows: Rows<'_>,
-) {
+struct AdmissionCut<'a> {
+    f: &'a Landing,
+    log: &'a std::path::Path,
+    starts: &'a std::path::Path,
+    verifier_log: &'a std::path::Path,
+    git_log: &'a std::path::Path,
+    index: &'a [serde_json::Value],
+    old_pass: &'a serde_json::Value,
+    run: Call<'a>,
+    rows: Rows<'a>,
+}
+
+/// Every directory (`None`) and file under `root`, keyed by relative path.
+type Tree = std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>;
+
+fn read_tree(root: &std::path::Path) -> Tree {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Tree) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            if kind.is_dir() {
+                out.insert(rel, None);
+                walk(root, &path, out);
+            } else {
+                assert!(kind.is_file(), "{}", path.display());
+                out.insert(rel, Some(std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Tree::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Rewrites `root` to `saved` in place: extras go (children first), missing
+/// or changed entries are written privately and unchanged files are untouched.
+fn restore_tree(root: &std::path::Path, saved: &Tree) {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    for (rel, kind) in read_tree(root).iter().rev() {
+        if saved.get(rel).map(Option::is_some) != Some(kind.is_some()) {
+            let path = root.join(rel);
+            if kind.is_some() {
+                std::fs::remove_file(path).unwrap();
+            } else {
+                std::fs::remove_dir_all(path).unwrap();
+            }
+        }
+    }
+    for (rel, bytes) in saved {
+        let path = root.join(rel);
+        match bytes {
+            None if !path.is_dir() => std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap(),
+            Some(bytes) if std::fs::read(&path).ok().as_ref() != Some(bytes) => {
+                use std::io::Write;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(bytes)
+                    .unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn admitted_fixed_pass(c: &AdmissionCut<'_>) {
+    use oms_command_telemetry::store::{dispatch, usage};
+    let (f, log, starts, index, old_pass, run, rows) =
+        (c.f, c.log, c.starts, c.index, c.old_pass, c.run, c.rows);
     let old_base = f.git(&["rev-parse", "HEAD^"]);
     let finished_tree = f.git(&["rev-parse", "HEAD^{tree}"]);
     assert_eq!(old_pass["review"]["candidate"]["base"], old_base);
@@ -3561,10 +3629,30 @@ fn admitted_fixed_pass(
         old_pass["review"]["candidate"]["result_tree"],
         finished_tree
     );
-    let plan_path = f.repo.join(".oms/plan/tasks.json");
-    let progress = f.repo.join(".oms/plan/progress.jsonl");
-    let artifact_path = f.repo.join(".oms/artifacts/index.jsonl");
-    let landings = f.repo.join(".oms/landings.jsonl");
+    let oms = f.repo.join(".oms");
+    let plan_path = oms.join("plan/tasks.json");
+    let progress = oms.join("plan/progress.jsonl");
+    let artifact_path = oms.join("artifacts/index.jsonl");
+    let landings = oms.join("landings.jsonl");
+    let registry_path = f.repo.join(dispatch::REGISTRY);
+    let usage_path = f.repo.join(usage::RECEIPTS);
+    let physical = || -> serde_json::Map<String, serde_json::Value> {
+        let registry: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&registry_path).unwrap()).unwrap();
+        registry["physical"]["calls"].as_object().unwrap().clone()
+    };
+    let git_verbs = || -> Vec<String> {
+        std::fs::read_to_string(c.git_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let count = |verbs: &[String], verb: &str| verbs.iter().filter(|v| *v == verb).count();
+    let writes = ["commit", "am", "cherry-pick", "merge", "rebase", "revert"];
+    // The counter sees product writes: the uninterrupted run made two commits.
+    let uninterrupted = git_verbs();
+    assert_eq!(count(&uninterrupted, "commit-tree"), 2, "{uninterrupted:?}");
     let t2_intent =
         |row: &serde_json::Value| row["kind"] == "commit-intent" && row["task_id"] == "t2";
     let prepared = rows(&progress)
@@ -3600,41 +3688,125 @@ fn admitted_fixed_pass(
         proven.last().unwrap()["operation_id"],
         old_pass["operation_id"]
     );
-    for intent in [None, Some(&prepared)] {
-        let calls = rows(log);
-        let entries = rows(starts).len();
-        f.git(&["reset", "-q", "--hard", &old_base]);
-        std::fs::copy(log.with_extension("b-review"), &plan_path).unwrap();
-        let mut cut = reviewed.clone();
-        cut.extend(intent.cloned());
-        write_native_rows(&progress, &cut);
-        std::fs::copy(
-            log.with_extension("driving"),
-            f.repo.join(".oms/plan/autopilot-run.json"),
-        )
+
+    // Build the cut once. The only physical call after the PASS is the
+    // whole-goal review: its dispatch, usage, context manifest and artifacts
+    // are later history and go, leaving earlier calls value-identical.
+    let later: Vec<_> = index[verdict + 1..]
+        .iter()
+        .filter(|r| r["kind"] == "review")
+        .collect();
+    assert_eq!(later.len(), 1, "{later:?}");
+    let whole_goal = later[0]["operation_id"].clone();
+    let calls = physical();
+    let identity = |call: &serde_json::Value| call["request"]["identity"]["operation_id"].clone();
+    let proven_ops: std::collections::BTreeSet<_> = index[..=verdict]
+        .iter()
+        .map(|r| r["operation_id"].to_string())
+        .collect();
+    let after_cut: Vec<_> = calls
+        .iter()
+        .filter(|(_, call)| !proven_ops.contains(&identity(call).to_string()))
+        .collect();
+    assert_eq!(after_cut.len(), 1, "{calls:?}");
+    let (call_id, call) = after_cut[0];
+    assert_eq!(identity(call), whole_goal);
+    let last = calls
+        .values()
+        .map(|call| call["usage_ordinal"].as_u64().unwrap())
+        .max();
+    assert_eq!(call["usage_ordinal"].as_u64(), last);
+    let receipts = rows(&usage_path);
+    let tail = receipts
+        .iter()
+        .position(|r| r["operation_id"] == whole_goal)
         .unwrap();
-        write_native_rows(&artifact_path, &index[..=verdict]);
-        let records = rows(&landings);
-        let a_landing = &records.iter().find(|row| row["task"] == "t1").unwrap()["landing_id"];
-        let before_b: Vec<_> = records
+    assert!(
+        receipts[tail..]
             .iter()
-            .filter(|row| row["landing_id"] == *a_landing)
-            .cloned()
-            .collect();
-        write_native_rows(&landings, &before_b);
+            .all(|r| r["operation_id"] == whole_goal),
+        "its usage is the ledger tail: {receipts:?}"
+    );
+    remove_candidate_test_calls(f, &[&whole_goal]);
+    assert_eq!(rows(&usage_path), receipts[..tail]);
+    std::fs::remove_file(
+        oms.join("runtime/context/calls")
+            .join(format!("{call_id}.json")),
+    )
+    .unwrap();
+    let goal_reviews: Vec<_> = std::fs::read_dir(oms.join("artifacts"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("autopilot-review-"))
+        .collect();
+    assert_eq!(goal_reviews.len(), 1, "{goal_reviews:?}");
+    let names = |rows: &[serde_json::Value]| {
+        rows.iter()
+            .any(|r| r.to_string().contains(&goal_reviews[0]))
+    };
+    assert!(names(&index[verdict + 1..]) && !names(&index[..=verdict]));
+    std::fs::remove_dir_all(oms.join("artifacts").join(&goal_reviews[0])).unwrap();
+    std::fs::copy(log.with_extension("b-review"), &plan_path).unwrap();
+    write_native_rows(&progress, &reviewed);
+    std::fs::copy(
+        log.with_extension("driving"),
+        oms.join("plan/autopilot-run.json"),
+    )
+    .unwrap();
+    write_native_rows(&artifact_path, &index[..=verdict]);
+    let records = rows(&landings);
+    let a_landing = &records.iter().find(|row| row["task"] == "t1").unwrap()["landing_id"];
+    let before_b: Vec<_> = records
+        .iter()
+        .filter(|row| row["landing_id"] == *a_landing)
+        .cloned()
+        .collect();
+    write_native_rows(&landings, &before_b);
+    let cut_calls = physical();
+    let cut_usage = rows(&usage_path);
+    // Its journal holds only the goal and owner outcomes recorded after t2
+    // lands, so the cut has none and each resume must write them.
+    let journal = oms.join("work-journal/events.jsonl");
+    let outcome_refs = |rows: &[serde_json::Value]| -> Vec<serde_json::Value> {
+        rows.iter()
+            .map(|r| r["evidence"][0]["type"].clone())
+            .collect()
+    };
+    let journaled = rows(&journal);
+    assert_eq!(outcome_refs(&journaled), ["goal-drive", "autopilot"]);
+    std::fs::remove_dir_all(oms.join("work-journal")).unwrap();
+    let saved = read_tree(&oms);
+
+    // Each sub-cut starts from that saved tree, never from the other's end.
+    for intent in [None, Some(&prepared)] {
+        restore_tree(&oms, &saved);
+        f.git(&["reset", "-q", "--hard", &old_base]);
+        let mut cut = reviewed.clone();
+        if let Some(intent) = intent {
+            cut.push(intent.clone());
+        } else {
+            // Its frozen patch is written only while preparing the intent.
+            std::fs::remove_file(f.repo.join(prepared["patch"].as_str().unwrap())).unwrap();
+        }
+        write_native_rows(&progress, &cut);
         let plan: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
         assert_eq!(
             (&plan["tasks"]["t1"]["state"], &plan["tasks"]["t2"]["state"]),
             (&"done".into(), &"review".into())
         );
+        assert_eq!(physical(), cut_calls);
+        assert_eq!(rows(&usage_path), cut_usage);
+        let calls = rows(log);
+        let entries = rows(starts).len();
+        let checked = rows(c.verifier_log).len();
+        let mark = git_verbs().len();
 
         let (code, out, err) = run();
         assert_eq!(code, 0, "{intent:?}: {out}{err}");
-        let receipt: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(f.repo.join(".oms/plan/autopilot-run.json")).unwrap(),
-        )
-        .unwrap();
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(oms.join("plan/autopilot-run.json")).unwrap())
+                .unwrap();
         assert_eq!(receipt["stage"], "done", "{out}{err}");
         let b = &serde_json::from_slice::<serde_json::Value>(&std::fs::read(&plan_path).unwrap())
             .unwrap()["tasks"]["t2"];
@@ -3689,6 +3861,14 @@ fn admitted_fixed_pass(
         );
         assert_eq!(f.git(&["rev-parse", "HEAD^{tree}"]), finished_tree);
         assert_eq!(f.git(&["show", "HEAD:b.txt"]), "good");
+        // Physically: one commit object and one ref move, by no other route.
+        let resumed = git_verbs()[mark..].to_vec();
+        for (verb, n) in [("commit-tree", 1), ("update-ref", 1)] {
+            assert_eq!(count(&resumed, verb), n, "{verb}: {resumed:?}");
+        }
+        for verb in writes {
+            assert_eq!(count(&resumed, verb), 0, "{verb}: {resumed:?}");
+        }
         for event in ["intent", "complete"] {
             assert_eq!(
                 rows(&landings)
@@ -3721,15 +3901,60 @@ fn admitted_fixed_pass(
             ],
             "{started:?}"
         );
+        let outcomes_now = rows(&journal);
+        assert_eq!(outcome_refs(&outcomes_now), ["goal-drive", "autopilot"]);
+        assert_eq!(outcomes_now[1]["event_id"], journaled[1]["event_id"]);
         let recovered = rows(log);
         assert_eq!(recovered[..calls.len()], calls[..]);
         assert_eq!(recovered.len(), calls.len() + 1);
         assert_eq!(recovered.last().unwrap()["role"], "review");
+        // Durable call history grows by that one review alone.
+        let grown = physical();
+        let added: Vec<_> = grown
+            .iter()
+            .filter(|(key, _)| !cut_calls.contains_key(*key))
+            .map(|(_, call)| call)
+            .collect();
+        assert_eq!(grown.len(), cut_calls.len() + 1);
+        assert_eq!(added.len(), 1);
+        assert!(!proven_ops.contains(&identity(added[0]).to_string()));
+        assert_eq!(rows(&usage_path)[..cut_usage.len()], cut_usage[..]);
+        assert!(
+            rows(c.verifier_log).len() > checked,
+            "the goal review and fresh acceptance verify"
+        );
+
+        // A terminal replay changes no byte of the journals, logs or ledgers,
+        // and writes no Git object or ref.
+        let durable = [
+            progress.clone(),
+            landings.clone(),
+            artifact_path.clone(),
+            registry_path.clone(),
+            usage_path.clone(),
+            plan_path.clone(),
+            journal.clone(),
+            c.verifier_log.to_path_buf(),
+            log.to_path_buf(),
+            starts.to_path_buf(),
+        ];
+        let settled = durable.clone().map(|path| std::fs::read(path).unwrap());
         let head = f.git(&["rev-parse", "HEAD"]);
+        let mark = git_verbs().len();
         let (code, out, err) = run();
         assert_eq!(code, 0, "{out}{err}");
-        assert_eq!(rows(starts), started, "terminal replay starts nothing");
+        for (path, before) in durable.iter().zip(&settled) {
+            assert!(
+                std::fs::read(path).unwrap() == *before,
+                "terminal replay changed {}",
+                path.display()
+            );
+        }
         assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
+        let replayed = git_verbs()[mark..].to_vec();
+        for verb in writes.iter().chain(&["commit-tree", "update-ref", "reset"]) {
+            assert_eq!(count(&replayed, verb), 0, "{verb}: {replayed:?}");
+        }
     }
 }
 
@@ -3810,6 +4035,28 @@ fn reserved_repair_resume(c: &ReservedRepair<'_>) {
     assert_eq!(shown["repair_count"].as_u64().unwrap_or(0), 0, "{shown}");
     assert_eq!(shown["task_sha256"], c.repair["binding"]["task_sha256"]);
     assert_eq!(shown["lease_id"], c.repair["binding"]["lease_id"]);
+    // The finding is sealed, but the claim's extensionless snapshot is the
+    // claim's own publication: the uninterrupted run's copy is later state.
+    use oms_command_plan::decision::CATALOG;
+    let digest = c.repair["finding"]["sha256"].as_str().unwrap();
+    assert_eq!(
+        c.repair["finding"]["path"],
+        format!("{CATALOG}/{digest}.json")
+    );
+    let catalog = f.repo.join(CATALOG);
+    let snapshot = catalog.join(digest);
+    std::fs::remove_file(&snapshot).unwrap();
+    let snapshots = || -> Vec<String> {
+        std::fs::read_dir(&catalog)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.ends_with(".json"))
+            .collect()
+    };
+    assert_eq!(snapshots(), Vec::<String>::new());
+    // The repair writer records the claimed Plan it ran under.
+    let running = c.log.with_extension("running");
+    std::fs::remove_file(&running).unwrap();
     let calls = rows(c.log);
     let entries = rows(c.starts).len();
 
@@ -3907,6 +4154,18 @@ fn reserved_repair_resume(c: &ReservedRepair<'_>) {
     // Plan, receipt and Git end where the uninterrupted run ended.
     let after: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    // The resumed claim published the sealed finding's exact snapshot.
+    assert_eq!(snapshots(), [digest]);
+    assert_eq!(
+        oms_command_plan::json::sha(std::fs::read(&snapshot).unwrap()),
+        digest
+    );
+    let claimed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&running).unwrap()).unwrap();
+    assert_eq!(
+        claimed["tasks"]["t1"]["repair_artifact"],
+        format!("{CATALOG}/{digest}")
+    );
     for id in ["t1", "t2"] {
         for key in [
             "state",
@@ -4143,6 +4402,36 @@ for path in (os.environ['CANDIDATE_VERIFIER_LOG'],os.environ['CANDIDATE_ORDER'])
     let log = f.f.0.join("candidate-calls.jsonl");
     let starts = f.f.0.join("candidate-starts.jsonl");
     let order = f.f.0.join("candidate-order.jsonl");
+    // The admission cut counts physical Git writes: the wrapper logs each
+    // call's exact subcommand, then execs the real Git named in the environment
+    // (product Git children drop only `GIT_*`), failing loudly if it is absent.
+    let git_log = f.f.0.join("candidate-git.log");
+    let real_git = std::fs::canonicalize(f.tools.join("git")).unwrap();
+    if admission_cut {
+        let git = f.tools.join("git");
+        std::fs::remove_file(&git).unwrap();
+        std::fs::write(
+            &git,
+            format!(
+                "#!{}\n{}",
+                std::fs::canonicalize(f.tools.join("sh")).unwrap().display(),
+                r#"verb=$(
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -C|-c|--git-dir|--work-tree|--namespace|--config-env) shift 2 ;;
+      -*) shift ;;
+      *) printf '%s' "$1"; break ;;
+    esac
+  done
+)
+printf '%s\n' "$verb" >>"${CANDIDATE_GIT_LOG:?}"
+exec "${CANDIDATE_REAL_GIT:?}" "$@"
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     // The fixed pair pins one provider wall from the suite call bound; the
     // rendezvous wait stays below it so a missed overlap fails visibly.
     let bound = std::env::var("OMS_TEST_CALL_TIMEOUT")
@@ -4165,6 +4454,8 @@ for path in (os.environ['CANDIDATE_VERIFIER_LOG'],os.environ['CANDIDATE_ORDER'])
                 ("CANDIDATE_VERIFIER_LOG", verifier_log.to_str().unwrap()),
                 ("CANDIDATE_WAIT", &wait),
                 ("OMS_GH_BIN", gh.to_str().unwrap()),
+                ("CANDIDATE_GIT_LOG", git_log.to_str().unwrap()),
+                ("CANDIDATE_REAL_GIT", real_git.to_str().unwrap()),
             ],
         )
     };
@@ -4923,7 +5214,17 @@ for path in (os.environ['CANDIDATE_VERIFIER_LOG'],os.environ['CANDIDATE_ORDER'])
             })
         );
         if admission_cut {
-            admitted_fixed_pass(&f, &log, &starts, &index, b_review, &run, &rows);
+            admitted_fixed_pass(&AdmissionCut {
+                f: &f,
+                log: &log,
+                starts: &starts,
+                verifier_log: &verifier_log,
+                git_log: &git_log,
+                index: &index,
+                old_pass: b_review,
+                run: &run,
+                rows: &rows,
+            });
         } else if matches!(mode, "fixed-1" | "fixed-2") {
             stale_fixed_pass(&f, &log, &starts, &index, b_review, &run, &rows);
         }
