@@ -212,6 +212,19 @@ fn declared_tuple(route: &Candidate) -> (&str, &str, &str, &str, bool) {
         route.public_only,
     )
 }
+/// Resolved tuple key without access, which one allocation holds constant.
+/// Declaration-only filters do not distinguish tuples; `auto` is the default.
+fn resolved_tuple<'a>(
+    route: &'a Candidate,
+    account: &'a Option<String>,
+) -> (&'a str, &'a str, &'a str, Option<&'a str>) {
+    (
+        &route.provider,
+        &route.model,
+        native_model::normalized_effort(&route.effort),
+        account.as_deref(),
+    )
+}
 /// Bounded metadata returned by the existing catalog reader. A cached probe
 /// or identifier never establishes live model capability, entitlement or price.
 #[derive(Clone, Debug, Default)]
@@ -697,8 +710,8 @@ pub struct RoutingInputs {
 impl Route {
     /// Actual resolved tuple identity, independent of the declaring entry.
     pub fn tuple_sha256(&self) -> Result<String> {
-        let c = &self.candidate;
-        let value = serde_json::json!({"provider":c.provider,"model":c.model,"effort":c.effort,"access":self.access,"account":self.account});
+        let (provider, model, effort, account) = resolved_tuple(&self.candidate, &self.account);
+        let value = serde_json::json!({"provider":provider,"model":model,"effort":effort,"access":self.access,"account":account});
         Ok(crate::digest(&crate::value::encoded(&value)?))
     }
     fn binding_sha256(&self) -> Result<String> {
@@ -720,7 +733,10 @@ impl Route {
         )?;
         let configured_id = snapshot.configured.as_ref().and_then(|v| v.id.as_deref());
         match (&snapshot.candidate, configured_id) {
-            (None, None) => {}
+            (None, None) => require(
+                snapshot.policy_schema.is_none_or(|v| v == 2),
+                "schema 3 snapshots require candidate identity",
+            )?,
             (Some(identity), Some(id)) => {
                 valid_candidate_id(id)?;
                 require(
@@ -1280,10 +1296,18 @@ fn allocate_ranked(
                 c.effort.clear();
             }
         }
-        if let Some(pref) = &inputs.preferred
-            && let Some((_, c)) = candidates.iter().find(|(_, c)| &c.provider == pref)
-        {
-            valid_route(c)?;
+        // Schema 2 declares one entry per tier provider and keeps refusing on
+        // its first; schema 3 refuses only when no entry of it is compatible.
+        if let Some(pref) = &inputs.preferred {
+            let mut checks = candidates
+                .iter()
+                .filter(|(_, c)| &c.provider == pref)
+                .map(|(_, c)| valid_route(c));
+            if let Some(Err(error)) = checks.next()
+                && (policy.schema < 3 || checks.all(|v| v.is_err()))
+            {
+                return Err(error);
+            }
         }
     }
     candidates.retain(|(index, c)| {
@@ -1523,7 +1547,11 @@ fn allocate_ranked(
             }
             continue;
         }
-        if policy.schema >= 3 && eligible.iter().any(|v| v.0 == c && v.2 == account) {
+        if policy.schema >= 3
+            && eligible
+                .iter()
+                .any(|v| resolved_tuple(&v.0, &v.2) == resolved_tuple(&c, &account))
+        {
             if let Some(row) = trace {
                 row.excluded_by = Some("duplicate_resolved_tuple");
             }
@@ -2825,6 +2853,115 @@ mod tests {
             trace.candidates[1].excluded_by,
             Some("duplicate_resolved_tuple")
         );
+        // Declaration-only filters and `auto` versus the provider default do
+        // not make a second actual tuple.
+        let mut public = claude_inputs();
+        public.public_repository = true;
+        public.installed = Some(["claude".into(), "codex".into()].into());
+        public
+            .catalogs
+            .insert("codex".into(), vec!["gpt-6.1-terra".into()]);
+        let routine = value["tiers"]["routine"].clone();
+        for pair in [
+            json!([
+                {"id":"terra","provider":"codex","model":"gpt-6.1-terra","effort":"medium"},
+                {"id":"terra-read","provider":"codex","model":"gpt-6.1-terra","effort":"medium","access":"read"},
+            ]),
+            json!([
+                {"id":"sonnet","provider":"claude","model":"sonnet","effort":"medium"},
+                {"id":"sonnet-public","provider":"claude","model":"sonnet","effort":"medium","public_only":true},
+            ]),
+            json!([
+                {"id":"sonnet-auto","provider":"claude","model":"claude-sonnet-5-5","effort":"auto"},
+                {"id":"sonnet-default","provider":"claude","model":"claude-sonnet-5-6"},
+            ]),
+        ] {
+            value["tiers"]["routine"] = pair.clone();
+            let (route, _) = allocate_preview(
+                &parsed(&value).unwrap(),
+                "claude",
+                "worker",
+                "read",
+                &public,
+                &mut trace,
+            )
+            .unwrap();
+            assert_eq!(trace.candidates[0].rank, Some(1), "{pair}");
+            assert_eq!(
+                trace.candidates[1].excluded_by,
+                Some("duplicate_resolved_tuple"),
+                "{pair}"
+            );
+            let mut default = route.clone();
+            default.candidate.effort =
+                native_model::normalized_effort(&route.candidate.effort).into();
+            assert_eq!(
+                default.tuple_sha256().unwrap(),
+                route.tuple_sha256().unwrap(),
+                "{pair}"
+            );
+        }
+        value["tiers"]["routine"] = routine;
+        // A model pin under a preferred provider refuses only when every entry
+        // of that provider is incompatible, whatever their declaration order.
+        let neon_evidence = ProviderEvidence::from_catalog_row(&json!({
+            "model_effort_scales": {"gemini-4-neon": ["high"]},
+            "selectors": {"gemini-4-neon": {"high": "gemini-4-neon-high"}}
+        }))
+        .unwrap();
+        let pinned = RoutingInputs {
+            installed: Some(["antigravity".into()].into()),
+            provider_evidence: BTreeMap::from([("antigravity".into(), neon_evidence)]),
+            preferred: Some("antigravity".into()),
+            requested_model: Some("gemini-4-neon".into()),
+            ..Default::default()
+        };
+        let entries = [
+            json!({"id":"carbon-max","provider":"antigravity","model":"gemini-4-carbon","effort":"max","access":"read"}),
+            json!({"id":"neon-high","provider":"antigravity","model":"gemini-4-neon","effort":"high","access":"read"}),
+        ];
+        for order in [[0, 1], [1, 0]] {
+            value["tiers"]["deep"] = json!([
+                entries[order[0]],
+                entries[order[1]],
+                {"id":"sol","provider":"codex","model":"gpt-6.1-sol","effort":"high"},
+            ]);
+            let (route, _) = allocate_ranked(
+                &parsed(&value).unwrap(),
+                "codex",
+                "worker",
+                Some("deep"),
+                "read",
+                None,
+                &pinned,
+                Some(&mut trace),
+            )
+            .unwrap();
+            assert_eq!(route.candidate.model, "gemini-4-neon-high");
+            assert_eq!(
+                route.snapshot.unwrap().configured.unwrap().id.as_deref(),
+                Some("neon-high")
+            );
+            assert_eq!(
+                trace.candidates[order.iter().position(|&v| v == 0).unwrap()].excluded_by,
+                Some("requested_model_incompatible")
+            );
+        }
+        value["tiers"]["deep"] = json!([entries[0]]);
+        assert_eq!(
+            allocate(
+                &parsed(&value).unwrap(),
+                "codex",
+                "worker",
+                Some("deep"),
+                "read",
+                None,
+                &pinned,
+            )
+            .unwrap_err()
+            .message,
+            "Antigravity Neon/Hydrogen does not support the requested effort"
+        );
 
         // Every Antigravity tuple follows known weekly use, not only the first.
         value["tiers"]["deep"] = json!([
@@ -2884,6 +3021,20 @@ mod tests {
         let mut tampered = route.clone();
         tampered.snapshot.as_mut().unwrap().candidate = None;
         assert!(tampered.freeze_snapshot().is_err());
+        for strip_configured in [false, true] {
+            let mut tampered = route.clone();
+            let stripped = tampered.snapshot.as_mut().unwrap();
+            stripped.candidate = None;
+            if strip_configured {
+                stripped.configured = None;
+            } else {
+                stripped.configured.as_mut().unwrap().id = None;
+            }
+            assert_eq!(
+                tampered.freeze_snapshot().unwrap_err().message,
+                "schema 3 snapshots require candidate identity"
+            );
+        }
         let mut tampered = route.clone();
         tampered
             .snapshot
