@@ -3399,6 +3399,135 @@ fn native_autopilot_refuses_second_repair_after_base_refresh() {
     unattended_candidate("repaired-drift-second-failure");
 }
 
+/// A genuine stale proof for the fixed pair: t2's PASS on t1's landed commit
+/// goes stale when a sibling lands first. The owner is restored to that
+/// review moment (prepared t2 intent, t1 landing only) and resumed; recovery
+/// must re-review the same patch on the moved base, never admit the old PASS.
+fn stale_fixed_pass(
+    f: &Landing,
+    log: &std::path::Path,
+    index: &[serde_json::Value],
+    old_pass: &serde_json::Value,
+    run: &dyn Fn() -> (i32, String, String),
+    rows: &dyn Fn(&std::path::Path) -> Vec<serde_json::Value>,
+) {
+    let calls = rows(log);
+    let old_base = f.git(&["rev-parse", "HEAD^"]);
+    assert_eq!(old_pass["review"]["candidate"]["base"], old_base);
+    let finished = f.git(&["rev-parse", "HEAD"]);
+    let work_ref = f.git(&["symbolic-ref", "HEAD"]);
+    f.git(&["switch", "--detach", &old_base]);
+    // A distinct blob whose checked content (trailing newlines dropped) stays `good`.
+    std::fs::write(f.repo.join("a.txt"), "good\n\n").unwrap();
+    f.git(&["add", "a.txt"]);
+    f.git(&["commit", "-qm", "integrate a sibling before t2 lands"]);
+    let moved = f.git(&["rev-parse", "HEAD"]);
+    f.git(&["update-ref", &work_ref, &moved, &finished]);
+    f.git(&["switch", work_ref.strip_prefix("refs/heads/").unwrap()]);
+    std::fs::copy(
+        log.with_extension("b-review"),
+        f.repo.join(".oms/plan/tasks.json"),
+    )
+    .unwrap();
+    let progress = f.repo.join(".oms/plan/progress.jsonl");
+    let prepared = rows(&progress)
+        .into_iter()
+        .find(|row| {
+            row["kind"] == "commit-intent" && row["phase"] == "prepared" && row["task_id"] == "t2"
+        })
+        .unwrap();
+    let mut crashed = rows(&log.with_extension("b-progress"));
+    crashed.push(prepared.clone());
+    write_native_rows(&progress, &crashed);
+    std::fs::copy(
+        log.with_extension("driving"),
+        f.repo.join(".oms/plan/autopilot-run.json"),
+    )
+    .unwrap();
+    let artifact_path = f.repo.join(".oms/artifacts/index.jsonl");
+    let verdict = index
+        .iter()
+        .position(|row| row["event_id"] == old_pass["event_id"])
+        .unwrap();
+    write_native_rows(&artifact_path, &index[..=verdict]);
+    let landings = f.repo.join(".oms/landings.jsonl");
+    let records = rows(&landings);
+    let a_landing = &records.iter().find(|row| row["task"] == "t1").unwrap()["landing_id"];
+    let before_b: Vec<_> = records
+        .iter()
+        .filter(|row| row["landing_id"] == *a_landing)
+        .cloned()
+        .collect();
+    write_native_rows(&landings, &before_b);
+
+    let (code, out, err) = run();
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        rows(&progress)
+            .iter()
+            .any(|r| r["intent_id"] == prepared["intent_id"] && r["phase"] == "abandoned")
+    );
+    let b = &serde_json::from_slice::<serde_json::Value>(
+        &std::fs::read(f.repo.join(".oms/plan/tasks.json")).unwrap(),
+    )
+    .unwrap()["tasks"]["t2"];
+    assert_eq!(b["state"], "done");
+    assert_eq!(
+        f.git(&["rev-list", "--count", &format!("{moved}..HEAD")]),
+        "1"
+    );
+    for event in ["intent", "complete"] {
+        assert_eq!(
+            rows(&landings)
+                .iter()
+                .filter(|row| row["task"] == "t2" && row["event"] == event)
+                .count(),
+            1,
+            "t2 landing {event}"
+        );
+    }
+    let new_review = rows(&artifact_path)
+        .into_iter()
+        .rev()
+        .find(|row| row["kind"] == "review-outcome" && row["task_id"] == "t2")
+        .unwrap();
+    let (prior, current) = (
+        &old_pass["review"]["candidate"],
+        &new_review["review"]["candidate"],
+    );
+    assert_eq!(prior["patch_sha256"], current["patch_sha256"]);
+    assert_eq!(current["base"], moved, "re-proven on the sibling's commit");
+    assert_ne!(prior["result_tree"], current["result_tree"]);
+    assert_eq!(current["result_tree"], f.git(&["rev-parse", "HEAD^{tree}"]));
+    assert_ne!(new_review["operation_id"], old_pass["operation_id"]);
+    assert_eq!(
+        b["candidate_review_acceptance"]["outcome_event_id"],
+        new_review["event_id"]
+    );
+    assert_eq!(f.git(&["show", "HEAD:b.txt"]), "good");
+    let recovered = rows(log);
+    assert_eq!(
+        recovered[calls.len()..]
+            .iter()
+            .map(|row| row["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["worker", "review", "review"]
+    );
+}
+
+/// The one base tree all AE-08 fixed-policy runs commit; any fixture byte
+/// change must update it.
+const FIXED_POLICY_BASE_TREE: &str = "e64099f4ab95846f6b381e5aa66b650701d65f91";
+/// AE-08 fixed-policy verifier bodies; every paired run commits exactly these.
+const FIXED_POLICY_CHECKS: [(&str, &str); 3] = [
+    ("a.sh", "test \"$(cat a.txt)\" = good\n"),
+    ("b.sh", "test \"$(cat b.txt)\" = good\n"),
+    (
+        "check.sh",
+        "test \"$(cat a.txt)\" = good && test \"$(cat b.txt)\" = good\n",
+    ),
+];
+
 fn unattended_candidate(mode: &str) {
     use std::os::unix::fs::PermissionsExt;
     let refreshed_failure = mode == "repaired-drift-second-failure";
@@ -3421,20 +3550,18 @@ fn unattended_candidate(mode: &str) {
     std::fs::create_dir(f.repo.join("tests")).unwrap();
     std::fs::write(f.repo.join("b.txt"), "b\n").unwrap();
     let verifier_log = f.f.0.join("candidate-verifier.jsonl");
+    let verifier = f.f.0.join("candidate-verifier");
     if fixed {
-        // Every verifier invocation, pass or fail, records its script, tree and outputs.
-        let logger = f.f.0.join("candidate-verifier.sh");
-        std::fs::write(&logger, format!("printf '{{\"script\":\"%s\",\"cwd\":\"%s\",\"a\":\"%s\",\"b\":\"%s\",\"exit\":%s}}\\n' \"$1\" \"$PWD\" \"$(cat a.txt)\" \"$(cat b.txt)\" \"$2\" >> '{}'\n", verifier_log.display())).unwrap();
-        let trap = format!("trap 'bash {} \"$0\" $?' EXIT\n", logger.display());
-        for (name, check) in [
-            ("a.sh", "test \"$(cat a.txt)\" = good\n"),
-            ("b.sh", "test \"$(cat b.txt)\" = good\n"),
-            (
-                "check.sh",
-                "test \"$(cat a.txt)\" = good && test \"$(cat b.txt)\" = good\n",
-            ),
-        ] {
-            std::fs::write(f.repo.join("tests").join(name), format!("{trap}{check}")).unwrap();
+        // Tracked bytes name the logger only through the environment, so the
+        // paired runs commit one identical base tree. Each invocation logs a
+        // start row before its check and an exit row from the trap; a start
+        // without an exit is a killed invocation that still counts.
+        for (name, check) in FIXED_POLICY_CHECKS {
+            std::fs::write(
+                f.repo.join("tests").join(name),
+                format!("\"$CANDIDATE_VERIFIER\" start \"$0\" 0 || exit 97\ntrap '\"$CANDIDATE_VERIFIER\" exit \"$0\" $?' EXIT\n{check}"),
+            )
+            .unwrap();
         }
     } else {
         std::fs::write(
@@ -3447,6 +3574,13 @@ fn unattended_candidate(mode: &str) {
     f.git(&["add", "PROJECT.md", "tests", "b.txt"]);
     f.git(&["commit", "-qm", "freeze the unattended fixture"]);
     let base = f.git(&["rev-parse", "HEAD"]);
+    if fixed {
+        assert_eq!(
+            f.git(&["rev-parse", "HEAD^{tree}"]),
+            FIXED_POLICY_BASE_TREE,
+            "every paired run starts from the same source tree"
+        );
+    }
     let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|p| p.join("python3"))
         .find(|p| p.is_file())
@@ -3455,12 +3589,16 @@ fn unattended_candidate(mode: &str) {
         "#!{}\n{}",
         python.display(),
         r#"import json, os, pathlib, sys, time
+role='review' if pathlib.Path(sys.argv[0]).name=='codex' else None
+target=None
+def mark(event):
+    with open(os.environ['CANDIDATE_STARTS'],'a') as out: out.write(json.dumps({'event':event,'pid':os.getpid(),'ns':time.time_ns(),'utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),'role':role,'target':target if role=='worker' else None})+'\n')
+# Process entry precedes stdin EOF: a child killed before its prompt ends still counts.
+mark('entry')
 prompt=sys.stdin.read()
 mode=os.environ['CANDIDATE_CASE']
 role='review' if pathlib.Path(sys.argv[0]).name=='codex' else 'planner' if 'Decompose remaining work into at most' in prompt else 'worker'
 target='b.txt' if 'Write the correct result to b.txt.' in prompt else 'a.txt'
-def mark(event):
-    with open(os.environ['CANDIDATE_STARTS'],'a') as out: out.write(json.dumps({'event':event,'role':role,'target':target if role=='worker' else None})+'\n')
 mark('start')
 file=pathlib.Path('a.txt')
 prior=file.read_text().strip()
@@ -3484,6 +3622,11 @@ if pathlib.Path(sys.argv[0]).name=='codex':
     if mode in ('reviewed-drift','repaired-drift') and tasks.get('t2',{}).get('state')=='review' and (mode!='repaired-drift' or pathlib.Path('b.txt').read_text().strip()=='good') and not log.with_suffix('.b-review').exists():
         log.with_suffix('.b-review').write_bytes(plan.read_bytes())
         log.with_suffix('.b-progress').write_bytes(progress.read_bytes())
+    # The fixed pair keeps t2's review moment on t1's landed commit for the stale-PASS probe.
+    if mode in ('fixed-1','fixed-2') and tasks.get('t2',{}).get('state')=='review' and tasks.get('t1',{}).get('state')=='done' and not log.with_suffix('.b-review').exists():
+        log.with_suffix('.b-review').write_bytes(plan.read_bytes())
+        log.with_suffix('.b-progress').write_bytes(progress.read_bytes())
+        log.with_suffix('.driving').write_bytes((owner/'.oms/plan/autopilot-run.json').read_bytes())
     b_bad=mode=='repaired-drift' and (pathlib.Path('b.txt').read_text().strip()=='bad-b' or (owner/'.oms/fail-refreshed').exists())
     blocked=prior=='bad' or b_bad or (mode=='second-failure' and pathlib.Path('b.txt').read_text().strip()=='b')
     if blocked:
@@ -3546,6 +3689,22 @@ if role=='review' and mode=='cancelled-seat':
         std::fs::write(&file, &script).unwrap();
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    std::fs::write(
+        &verifier,
+        format!(
+            "#!{}\n{}",
+            python.display(),
+            r#"import json, os, pathlib, sys, time
+def read(name):
+    try: return pathlib.Path(name).read_text().strip()
+    except OSError: return None
+row={'event':sys.argv[1],'pid':os.getppid(),'ns':time.time_ns(),'script':sys.argv[2],'cwd':os.environ.get('PWD') or os.getcwd(),'a':read('a.txt'),'b':read('b.txt'),'exit':int(sys.argv[3]),'seat':'OMS_AUTOPILOT_OWNER_ID' in os.environ}
+with open(os.environ['CANDIDATE_VERIFIER_LOG'],'a') as out: out.write(json.dumps(row)+'\n')
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o755)).unwrap();
     let gh = f.f.0.join("fake-gh");
     let gh_log = f.f.0.join("gh-calls.log");
     if mode == "fixed-publish" {
@@ -3570,6 +3729,8 @@ if role=='review' and mode=='cancelled-seat':
                 ("CANDIDATE_CASE", mode),
                 ("CANDIDATE_LOG", log.to_str().unwrap()),
                 ("CANDIDATE_STARTS", starts.to_str().unwrap()),
+                ("CANDIDATE_VERIFIER", verifier.to_str().unwrap()),
+                ("CANDIDATE_VERIFIER_LOG", verifier_log.to_str().unwrap()),
                 ("CANDIDATE_WAIT", &wait),
                 ("OMS_GH_BIN", gh.to_str().unwrap()),
             ],
@@ -3614,7 +3775,7 @@ if role=='review' and mode=='cancelled-seat':
             "parallel" => "7",
             "parallel-budget" => "6",
             "repair-budget" => "2",
-            _ if fixed => "6",
+            _ if fixed => "10",
             _ => "4",
         },
         "--max-writers",
@@ -3676,12 +3837,33 @@ if role=='review' and mode=='cancelled-seat':
             }
             tally
         };
+        // One verifier invocation is its start row paired by pid with the next
+        // exit row; a start left open is a killed invocation and still counts.
+        let invocations = |rows: &[serde_json::Value]| {
+            let mut open = std::collections::BTreeMap::<i64, usize>::new();
+            let mut paired: Vec<(serde_json::Value, Option<serde_json::Value>)> = Vec::new();
+            for row in rows {
+                let pid = row["pid"].as_i64().unwrap();
+                if row["event"] == "start" {
+                    assert!(open.insert(pid, paired.len()).is_none(), "{rows:?}");
+                    paired.push((row.clone(), None));
+                } else {
+                    let at = open.remove(&pid).expect("verifier exit without a start");
+                    assert_eq!(
+                        (&paired[at].0["script"], &paired[at].0["cwd"]),
+                        (&row["script"], &row["cwd"])
+                    );
+                    paired[at].1 = Some(row.clone());
+                }
+            }
+            paired
+        };
         // Purpose from the verifier's tree: owner tree (acceptance, goal review,
         // draft), candidate checkout (worker and candidate gate) or landing admission.
         let verifiers = |rows: &[serde_json::Value]| {
-            let mut tally = std::collections::BTreeMap::<String, [usize; 2]>::new();
-            for row in rows {
-                let cwd = std::path::Path::new(row["cwd"].as_str().unwrap());
+            let mut tally = std::collections::BTreeMap::<String, [usize; 3]>::new();
+            for (start, exit) in invocations(rows) {
+                let cwd = std::path::Path::new(start["cwd"].as_str().unwrap());
                 let place = if cwd == f.repo {
                     "owner"
                 } else if cwd.starts_with(f.repo.join(".oms/tmp")) {
@@ -3691,13 +3873,24 @@ if role=='review' and mode=='cancelled-seat':
                 } else {
                     "unknown"
                 };
-                let script = row["script"].as_str().unwrap().trim_start_matches("tests/");
-                tally.entry(format!("{place}:{script}")).or_default()
-                    [usize::from(row["exit"] != 0)] += 1;
+                let script = start["script"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("tests/");
+                tally.entry(format!("{place}:{script}")).or_default()[match exit {
+                    Some(exit) if exit["exit"] == 0 => 0,
+                    Some(_) => 1,
+                    None => 2,
+                }] += 1;
             }
             tally
                 .into_iter()
-                .map(|(k, [pass, fail])| (k, serde_json::json!({"pass": pass, "fail": fail})))
+                .map(|(k, [pass, fail, killed])| {
+                    (
+                        k,
+                        serde_json::json!({"pass": pass, "fail": fail, "killed": killed}),
+                    )
+                })
                 .collect::<serde_json::Map<_, _>>()
         };
         let gh_calls = || -> Vec<String> {
@@ -3743,39 +3936,137 @@ if role=='review' and mode=='cancelled-seat':
             expected.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             "{out}{err}"
         );
+        // Every provider child that entered (before reading its prompt) reached
+        // its prompt and exited; a duplicate killed before stdin EOF shows here.
+        let mut children = std::collections::BTreeMap::<i64, Vec<&str>>::new();
+        for row in &started {
+            let pid = row["pid"].as_i64().unwrap();
+            let seen = children.entry(pid).or_default();
+            if row["event"] == "entry" {
+                assert!(seen.is_empty() || seen.ends_with(&["exit"]), "{started:?}");
+                seen.clear();
+            }
+            seen.push(row["event"].as_str().unwrap());
+        }
         assert!(
-            !checked.is_empty()
-                && checked
-                    .iter()
-                    .all(|r| !r["cwd"].as_str().unwrap().is_empty())
+            children.values().all(|e| e == &["entry", "start", "exit"]),
+            "{started:?}"
         );
-        let last = checked.last().unwrap();
-        assert_eq!(last["cwd"], f.repo.to_str().unwrap());
         assert_eq!(
-            (&last["script"], &last["a"], &last["b"], &last["exit"]),
+            started.iter().filter(|r| r["event"] == "entry").count(),
+            started.iter().filter(|r| r["event"] == "start").count(),
+            "{started:?}"
+        );
+        let paired = invocations(&checked);
+        assert!(
+            !paired.is_empty() && paired.iter().all(|(_, exit)| exit.is_some()),
+            "every verifier start has its exit: {checked:?}"
+        );
+        let ns = |row: &serde_json::Value| row["ns"].as_u64().unwrap();
+        let outputs = |row: &serde_json::Value| {
             (
-                &"tests/check.sh".into(),
-                &"good".into(),
-                &"good".into(),
-                &0.into()
-            ),
+                row["script"].clone(),
+                row["a"].clone(),
+                row["b"].clone(),
+                row["exit"].clone(),
+            )
+        };
+        let good = (
+            serde_json::json!("tests/check.sh"),
+            serde_json::json!("good"),
+            serde_json::json!("good"),
+            serde_json::json!(0),
+        );
+        // Owner-tree runs by purpose: Plan acceptances, then exactly one
+        // goal-review mechanical check (the only one launched from the
+        // autopilot owner's review seat), then one fresh Plan acceptance, and
+        // for a draft only the publication's own two verifier runs after it.
+        let owner: Vec<_> = paired
+            .iter()
+            .filter(|(start, _)| start["cwd"] == f.repo.to_str().unwrap())
+            .collect();
+        assert!(
+            owner
+                .iter()
+                .all(|(start, _)| start["script"] == "tests/check.sh"),
+            "{checked:?}"
+        );
+        let seats: Vec<_> = (0..owner.len())
+            .filter(|i| owner[*i].0["seat"] == true)
+            .collect();
+        assert_eq!(seats.len(), 1, "one goal-review check: {checked:?}");
+        let seat = seats[0];
+        let drafts = if mode == "fixed-publish" { 2 } else { 0 };
+        assert_eq!(
+            owner.len(),
+            seat + 2 + drafts,
+            "after the goal-review check: one fresh Plan acceptance and only draft runs: {checked:?}"
+        );
+        let fresh = owner[seat + 1];
+        let goal_review = started
+            .iter()
+            .rfind(|r| r["event"] == "start" && r["role"] == "review")
+            .unwrap();
+        let seat_exit = owner[seat].1.as_ref().unwrap();
+        assert!(
+            ns(goal_review) < ns(&owner[seat].0) && ns(seat_exit) < ns(&fresh.0),
+            "the fresh Plan acceptance starts after the whole-goal review check: {checked:?}"
+        );
+        assert_eq!(outputs(seat_exit), good, "{checked:?}");
+        assert_eq!(
+            outputs(fresh.1.as_ref().unwrap()),
+            good,
             "final combined verification sees both outputs at the owner: {checked:?}"
         );
+        let tail: Vec<_> = paired[paired.len() - 1 - drafts..]
+            .iter()
+            .map(|(start, _)| ns(start))
+            .collect();
+        assert_eq!(
+            tail,
+            owner[seat + 1..]
+                .iter()
+                .map(|(start, _)| ns(start))
+                .collect::<Vec<_>>(),
+            "nothing but draft verification follows the fresh acceptance: {checked:?}"
+        );
+        for (_, exit) in &owner[seat + 2..] {
+            assert_eq!(outputs(exit.as_ref().unwrap()), good);
+        }
         assert_eq!(f.git(&["show", "HEAD:a.txt"]), "good");
         assert_eq!(f.git(&["show", "HEAD:b.txt"]), "good");
-        let ledger = rows(&f.repo.join(".oms/plan/progress.jsonl"))
-            .iter()
+        let accepted: Vec<_> = rows(&f.repo.join(".oms/plan/progress.jsonl"))
+            .into_iter()
             .filter(|r| r["kind"] == "acceptance")
-            .count();
-        let logged = checked
-            .iter()
-            .filter(|r| r["cwd"] == f.repo.to_str().unwrap())
-            .count();
-        // Owner-tree runs without an acceptance row (goal-review and draft
-        // verification) are counted too; no recorded acceptance goes unlogged.
+            .collect();
+        let ledger = accepted.len();
+        let status = |exit: &Option<serde_json::Value>| {
+            if exit.as_ref().unwrap()["exit"] == 0 {
+                "pass"
+            } else {
+                "fail"
+            }
+        };
+        assert_eq!(
+            accepted
+                .iter()
+                .map(|r| r["status"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            owner[..seat]
+                .iter()
+                .chain([&fresh])
+                .map(|(_, exit)| status(exit))
+                .collect::<Vec<_>>(),
+            "each Plan acceptance row has exactly one verifier run, in order: {checked:?}"
+        );
+        let last_acceptance = accepted.last().unwrap();
+        assert_eq!(
+            (&last_acceptance["status"], &last_acceptance["base_sha"]),
+            (&"pass".into(), &f.git(&["rev-parse", "HEAD"]).into())
+        );
         assert!(
-            ledger <= logged,
-            "every recorded acceptance has a logged verifier: {ledger} > {logged}"
+            last_acceptance["ts"].as_str().unwrap() >= goal_review["utc"].as_str().unwrap(),
+            "the last acceptance row started after the whole-goal review: {last_acceptance}"
         );
         let landed: Vec<_> = rows(&f.repo.join(".oms/landings.jsonl"))
             .into_iter()
@@ -3839,6 +4130,41 @@ if role=='review' and mode=='cancelled-seat':
             assert_eq!(b.len(), 1, "{out}{err}");
             assert_eq!(b[0]["base_sha"], f.git(&["rev-parse", "HEAD^"]));
         }
+        let remote = f.f.0.join("remote.git");
+        let remote_refs = || {
+            f.git_in(
+                &remote,
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            )
+        };
+        // Every rewritten remote call, in order, as its original argv.
+        let remote_calls = || -> Vec<Vec<String>> {
+            std::fs::read_to_string(f.f.0.join("git-remote.log"))
+                .unwrap()
+                .lines()
+                .map(|line| line.split('\t').map(str::to_owned).collect())
+                .collect()
+        };
+        let git_verb = |args: &Vec<String>| -> String {
+            let mut it = args.iter();
+            while let Some(arg) = it.next() {
+                if arg == "-c" || arg == "-C" {
+                    it.next();
+                } else if !arg.starts_with('-') {
+                    return arg.clone();
+                }
+            }
+            String::new()
+        };
+        let owner_state = || {
+            (
+                f.git(&["rev-parse", "HEAD"]),
+                f.git(&["rev-list", "--count", "HEAD"]),
+                f.git(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+                std::fs::read(f.repo.join(".oms/landings.jsonl")).unwrap(),
+                std::fs::read(f.repo.join(".oms/plan/tasks.json")).unwrap(),
+            )
+        };
         let receipt_path = f.repo.join(".oms/plan/autopilot-run.json");
         let terminal = std::fs::read(&receipt_path).unwrap();
         let finished: serde_json::Value = serde_json::from_slice(&terminal).unwrap();
@@ -3914,9 +4240,50 @@ if role=='review' and mode=='cancelled-seat':
                 head,
                 "the pushed source is exactly the reviewed head"
             );
+            assert_eq!(
+                (&pr["headRefName"], &pr["baseRefName"]),
+                (&finished["branch"], &"main".into())
+            );
+            assert_eq!(
+                last_acceptance["run_id"], publication["request"]["acceptance"]["run_id"],
+                "the draft binds the fresh post-review acceptance"
+            );
+            assert!(
+                !gh_log.with_extension("log.refused").exists()
+                    && !f.f.0.join("git-refused.log").exists(),
+                "no foreign repository, URL or GitHub call was attempted"
+            );
+            assert_eq!(
+                remote_refs(),
+                format!("refs/heads/main {base}\n{branch} {head}"),
+                "the remote gained exactly the reviewed source branch"
+            );
+            let calls = remote_calls();
+            assert!(
+                calls
+                    .iter()
+                    .all(|c| ["ls-remote", "push"].contains(&git_verb(c).as_str())),
+                "{calls:?}"
+            );
+            let pushes: Vec<_> = calls.iter().filter(|c| git_verb(c) == "push").collect();
+            assert_eq!(pushes.len(), 1, "{calls:?}");
+            assert_eq!(
+                pushes[0][pushes[0].len() - 2..],
+                [
+                    "https://github.com/example/project.git".to_owned(),
+                    format!("{head}:{branch}")
+                ],
+                "one creation-only push of the reviewed head: {calls:?}"
+            );
+            assert!(
+                pushes[0].contains(&format!("--force-with-lease={branch}:")),
+                "{calls:?}"
+            );
         } else {
             assert!(published.is_empty() && finished.get("publication").is_none());
         }
+        let settled = owner_state();
+        let published_remote = (mode == "fixed-publish").then(|| (remote_refs(), remote_calls()));
         let (code, again, again_err) = run();
         assert_eq!(
             code, 0,
@@ -3943,12 +4310,18 @@ if role=='review' and mode=='cancelled-seat':
             terminal,
             "same terminal receipt"
         );
+        assert_eq!(
+            owner_state(),
+            settled,
+            "replay moves no commit, ref, landing or task"
+        );
         let replayed = rows(&starts);
         assert_eq!(
             replayed, started,
             "replay adds no planner, worker or review start"
         );
         let rechecked = rows(&verifier_log);
+        assert_eq!(rechecked, checked, "replay runs no verifier");
         assert_eq!(gh_calls(), published, "replay adds no GitHub call");
         assert!(
             !verifiers(&rechecked)
@@ -3956,6 +4329,62 @@ if role=='review' and mode=='cancelled-seat':
                 .any(|k| k.starts_with("unknown:")),
             "every verifier invocation has a derivable purpose: {rechecked:?}"
         );
+        if let Some(before) = published_remote {
+            assert_eq!(
+                (remote_refs(), remote_calls()),
+                before,
+                "replay adds no remote mutation"
+            );
+            // The fakes refuse what the run never attempted: a foreign
+            // repository or URL, an unexpected GitHub call and the GitHub URL
+            // reached through the configured remote name.
+            let probe = |program: &std::path::Path, args: &[&str]| {
+                let mut command = Command::new(program);
+                f.env(&mut command);
+                let out = command.args(args).current_dir(&f.repo).output().unwrap();
+                (
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            };
+            let git = f.tools.join("git");
+            for (program, args, code) in [
+                (
+                    &gh,
+                    &["pr", "list", "--repo", "github.com/other/project"][..],
+                    57,
+                ),
+                (
+                    &gh,
+                    &["pr", "merge", "1", "--repo", "github.com/example/project"],
+                    57,
+                ),
+                (
+                    &git,
+                    &["ls-remote", "https://github.com/other/project.git"],
+                    97,
+                ),
+            ] {
+                assert_eq!(probe(program, args).0, Some(code), "{args:?}");
+            }
+            let named = probe(&git, &["ls-remote", "origin"]);
+            assert!(
+                named.0 != Some(0) && named.1.contains("transport 'https' not allowed"),
+                "{named:?}"
+            );
+            assert_eq!(
+                rows(&gh_log.with_extension("log.refused"))
+                    .iter()
+                    .map(|r| r["why"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>(),
+                ["foreign repository", "unexpected call"]
+            );
+            assert_eq!(
+                std::fs::read_to_string(f.f.0.join("git-refused.log")).unwrap(),
+                "https://github.com/other/project.git\n"
+            );
+            assert_eq!((remote_refs(), remote_calls()), before);
+        }
         eprintln!(
             "{}",
             serde_json::json!({
@@ -3966,14 +4395,24 @@ if role=='review' and mode=='cancelled-seat':
                 "replay_provider_starts": by_role(&replayed[started.len()..]),
                 "verifier_invocations": verifiers(&checked),
                 "replay_verifier_invocations": verifiers(&rechecked[checked.len()..]),
+                "owner_verifier_purposes": {
+                    "plan_acceptance": seat,
+                    "goal_review": 1,
+                    "fresh_final_acceptance": 1,
+                    "draft_publication": drafts,
+                },
                 "acceptance_ledger_rows": ledger,
                 "peak_writers": peak,
                 "admitted_order": landed,
                 "commits": 2,
+                "base_tree": FIXED_POLICY_BASE_TREE,
                 "pr_creates": creates,
                 "github_calls": published.len(),
             })
         );
+        if matches!(mode, "fixed-1" | "fixed-2") {
+            stale_fixed_pass(&f, &log, &index, b_review, &run, &rows);
+        }
         return;
     }
     if fallback {
@@ -5442,7 +5881,10 @@ impl Landing {
     /// Fake GitHub transport for native draft publication: `origin` names a
     /// GitHub URL whose Git traffic reaches a local bare clone, and `gh`
     /// (`OMS_GH_BIN`) logs argv and answers from one created-PR state file.
-    /// Any other `gh` verb is an unexpected effect and fails.
+    /// The Git wrapper logs every rewritten remote call to `git-remote.log`,
+    /// refuses any other remote URL into `git-refused.log` and allows only the
+    /// file transport; `gh` refuses any other repository or call into
+    /// `<log>.refused`.
     fn publication_transport(
         &self,
         python: &std::path::Path,
@@ -5457,34 +5899,79 @@ impl Landing {
         let git = self.tools.join("git");
         let real = std::fs::canonicalize(&git).unwrap();
         std::fs::remove_file(&git).unwrap();
-        std::fs::write(&git, format!("#!{bash}\nargs=()\nfor a in \"$@\"; do if [ \"$a\" = '{url}' ]; then args+=('{bare}'); else args+=(\"$a\"); fi; done\nexec '{real}' \"${{args[@]}}\"\n", bash = std::fs::canonicalize(self.tools.join("bash")).unwrap().display(), bare = bare.display(), real = real.display())).unwrap();
+        let wrapper = r#"#!@BASH@
+export GIT_ALLOW_PROTOCOL=file
+args=() remote=0
+for a in "$@"; do
+    if [ "$a" = '@URL@' ]; then
+        args+=('@BARE@') remote=1
+    elif [[ $a == *://* || $a =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+: ]]; then
+        printf '%s\n' "$a" >> '@REFUSED@'
+        exit 97
+    else
+        args+=("$a")
+    fi
+done
+if [ "$remote" = 1 ]; then (IFS=$'\t'; printf '%s\n' "$*" >> '@LOG@'); fi
+exec '@REAL@' "${args[@]}"
+"#
+        .replace(
+            "@BASH@",
+            &std::fs::canonicalize(self.tools.join("bash"))
+                .unwrap()
+                .display()
+                .to_string(),
+        )
+        .replace("@URL@", url)
+        .replace("@BARE@", &bare.display().to_string())
+        .replace(
+            "@REFUSED@",
+            &self.f.0.join("git-refused.log").display().to_string(),
+        )
+        .replace(
+            "@LOG@",
+            &self.f.0.join("git-remote.log").display().to_string(),
+        )
+        .replace("@REAL@", &real.display().to_string());
+        std::fs::write(&git, wrapper).unwrap();
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
         let script = format!(
             "#!{}\n{}",
             python.display(),
             r#"import json, pathlib, subprocess, sys
 args=sys.argv[1:]
-with open(LOG,'a') as out: out.write(' '.join(args)+'\n')
-pr=pathlib.Path(LOG+'.pr')
-value=lambda name: args[args.index(name)+1]
-tip=lambda ref: subprocess.run([GIT,'--git-dir',BARE,'rev-parse',ref],capture_output=True,text=True,check=True).stdout.strip()
+with open(@LOG@,'a') as out: out.write(' '.join(args)+'\n')
+pr=pathlib.Path(@LOG@+'.pr')
+REPO='github.com/example/project'
+def refuse(why):
+    with open(@LOG@+'.refused','a') as out: out.write(json.dumps({'why':why,'args':args})+'\n')
+    sys.exit(57)
+def value(name):
+    if args.count(name)!=1 or args.index(name)+1>=len(args): refuse('need exactly one '+name)
+    return args[args.index(name)+1]
+for flag in ('--repo','-R'):
+    if flag in args and value(flag)!=REPO: refuse('foreign repository')
+def tip(ref):
+    found=subprocess.run([@GIT@,'--git-dir',@BARE@,'rev-parse','--verify','--quiet',ref],capture_output=True,text=True)
+    if found.returncode: refuse('missing remote ref '+ref)
+    return found.stdout.strip()
 verb=' '.join(args[:2])
-if verb=='repo view':
+if verb=='repo view' and args[2:4]==[REPO,'--json']:
     print(json.dumps({'nameWithOwner':'example/project','viewerPermission':'WRITE'}))
-elif verb=='api --method' and args[-1]=='user':
+elif args==['api','--method','GET','-H','Accept: application/vnd.github+json','user']:
     print(json.dumps({'login':'fixture'}))
-elif verb=='pr list':
+elif verb=='pr list' and value('--repo')==REPO:
     print('['+pr.read_text()+']' if pr.exists() else '[]')
-elif verb=='pr create' and '--draft' in args and not pr.exists():
+elif verb=='pr create' and value('--repo')==REPO and '--draft' in args and value('--base')=='main' and not pr.exists():
     head,base=value('--head'),value('--base')
     pr.write_text(json.dumps({'number':1,'url':'https://github.com/example/project/pull/1','state':'OPEN','isDraft':True,'isCrossRepository':False,'headRefName':head,'headRefOid':tip('refs/heads/'+head),'baseRefName':base,'baseRefOid':tip('refs/heads/'+base),'title':value('--title'),'body':pathlib.Path(value('--body-file')).read_text(),'author':{'login':'fixture'}}))
     print('https://github.com/example/project/pull/1')
 else:
-    sys.exit(57)
+    refuse('unexpected call')
 "#
-            .replace("LOG", &format!("{:?}", log.display().to_string()))
-            .replace("GIT", &format!("{:?}", real.display().to_string()))
-            .replace("BARE", &format!("{:?}", bare.display().to_string()))
+            .replace("@LOG@", &format!("{:?}", log.display().to_string()))
+            .replace("@GIT@", &format!("{:?}", real.display().to_string()))
+            .replace("@BARE@", &format!("{:?}", bare.display().to_string()))
         );
         std::fs::write(gh, script).unwrap();
         std::fs::set_permissions(gh, std::fs::Permissions::from_mode(0o755)).unwrap();
