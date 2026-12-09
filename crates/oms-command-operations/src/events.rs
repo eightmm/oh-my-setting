@@ -44,6 +44,84 @@ pub fn project_attempts(rows: &[V]) -> Result<Vec<V>> {
     Ok(projection.into_ordered_attempts())
 }
 
+/// Bounded-memory lifecycle replay outcome; only `Replayed` carries attempts.
+pub enum LedgerReplay {
+    Absent,
+    /// The ledger stayed unstable across every bounded retry.
+    Changed,
+    /// One row exceeded the caller's line cap.
+    LineCap,
+    /// A complete row failed lifecycle parsing, encoding or validation.
+    Invalid,
+    Replayed {
+        attempts: Vec<V>,
+        bytes: u64,
+        sha256: String,
+        truncated_final_row: bool,
+    },
+}
+
+/// Replay the canonical ledger under `canonical_repo` with the lifecycle
+/// reader's validation, holding at most one read chunk plus one `max_line` row
+/// of raw bytes. Memory otherwise grows with the projection (attempts and event
+/// IDs), not with ledger size. An unterminated final row is dropped and flagged.
+pub fn replay_ledger_attempts(
+    canonical_repo: &Path,
+    max_line: usize,
+    interrupted: &AtomicBool,
+) -> Result<LedgerReplay> {
+    let path = storage::event_path(canonical_repo);
+    for _ in 0..3 {
+        let mut projection = projection::Projection::default();
+        let mut carry = Vec::new();
+        let mut lines = 0;
+        let mut refused = None;
+        let streamed = storage::stream_events_prefix(canonical_repo, interrupted, |chunk| {
+            let start = carry.len();
+            carry.extend_from_slice(chunk);
+            if let Some(end) = chunk.iter().rposition(|b| *b == b'\n').map(|i| start + i) {
+                let block = &carry[..=end];
+                if block.split(|b| *b == b'\n').any(|row| row.len() > max_line) {
+                    refused = Some(LedgerReplay::LineCap);
+                    return Err("lifecycle row exceeds the replay line cap".into());
+                }
+                let replayed = std::str::from_utf8(block)
+                    .map_err(|_| "invalid lifecycle encoding".to_owned())
+                    .and_then(|_| storage::parse_rows_at(&path, block, lines, interrupted))
+                    .and_then(|(rows, physical)| {
+                        lines += physical;
+                        projection.extend_checked(&rows, interrupted)
+                    });
+                if let Err(error) = replayed {
+                    refused = Some(LedgerReplay::Invalid);
+                    return Err(error);
+                }
+                carry.drain(..=end);
+            }
+            if carry.len() > max_line {
+                refused = Some(LedgerReplay::LineCap);
+                return Err("lifecycle row exceeds the replay line cap".into());
+            }
+            Ok(())
+        });
+        crate::checkpoint(interrupted)?;
+        match streamed {
+            Err(error) => return refused.ok_or(error),
+            Ok(storage::PrefixStream::Absent) => return Ok(LedgerReplay::Absent),
+            Ok(storage::PrefixStream::Changed) => continue,
+            Ok(storage::PrefixStream::Read { bytes, sha256 }) => {
+                return Ok(LedgerReplay::Replayed {
+                    attempts: projection.into_ordered_attempts(),
+                    bytes,
+                    sha256,
+                    truncated_final_row: !carry.is_empty(),
+                });
+            }
+        }
+    }
+    Ok(LedgerReplay::Changed)
+}
+
 pub(crate) fn sort_list_attempts(values: &mut [V]) {
     values.sort_by_key(|v| v.get("updated_at").py());
 }

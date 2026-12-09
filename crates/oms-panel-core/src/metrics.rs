@@ -476,6 +476,22 @@ pub struct MetricInputs<'a> {
     /// Acquisition owners report truncation; a row count alone cannot prove it.
     pub incomplete_reasons: Vec<String>,
 }
+
+fn implementation_call(row: &Value) -> bool {
+    !text(row, "task_id").starts_with("preflight-")
+        && row["refs"]["panel_role"] == "worker"
+        && row["refs"]["panel_access"] == "write"
+}
+
+fn failed_call(row: &Value) -> bool {
+    ["failed", "timed_out", "abandoned"].contains(&text(row, "state").as_str())
+}
+
+/// Artifact-index kinds that record a review: seat answers (`review`; current
+/// producers no longer write `peer-review`) and review outcomes. Only rows
+/// carrying `task_id` attribute.
+const REVIEW_KINDS: [&str; 3] = ["peer-review", "review", "review-outcome"];
+
 pub fn aggregate(input: &MetricInputs<'_>) -> Result<Value> {
     require(
         input.now.is_finite() && input.now >= 0. && input.min_samples > 0,
@@ -494,12 +510,7 @@ pub fn aggregate(input: &MetricInputs<'_>) -> Result<Value> {
     let calls: Vec<_> = input
         .attempts
         .iter()
-        .filter(|v| {
-            !text(v, "task_id").starts_with("preflight-")
-                && v["refs"]["panel_role"] == "worker"
-                && v["refs"]["panel_access"] == "write"
-                && in_window(&v["created_at"])
-        })
+        .filter(|v| implementation_call(v) && in_window(&v["created_at"]))
         .collect();
     let mut by_task: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
     let mut by_provider: BTreeMap<String, usize> = BTreeMap::new();
@@ -508,10 +519,7 @@ pub fn aggregate(input: &MetricInputs<'_>) -> Result<Value> {
         *by_provider.entry(text(call, "provider")).or_default() += 1;
     }
     let done = calls.iter().filter(|v| v["state"] == "done").count();
-    let failed = calls
-        .iter()
-        .filter(|v| ["failed", "timed_out", "abandoned"].contains(&text(v, "state").as_str()))
-        .count();
+    let failed = calls.iter().filter(|v| failed_call(v)).count();
     let terminal = done + failed;
     let durations: Vec<_> = calls
         .iter()
@@ -530,10 +538,7 @@ pub fn aggregate(input: &MetricInputs<'_>) -> Result<Value> {
     let reviewed: BTreeSet<_> = input
         .artifacts
         .iter()
-        .filter(|v| {
-            ["peer-review", "review"].contains(&text(v, "kind").as_str())
-                && in_window(&v["timestamp"])
-        })
+        .filter(|v| REVIEW_KINDS.contains(&text(v, "kind").as_str()) && in_window(&v["timestamp"]))
         .filter_map(|v| v["task_id"].as_str())
         .collect();
     let tasks_done = input
@@ -551,6 +556,482 @@ pub fn aggregate(input: &MetricInputs<'_>) -> Result<Value> {
         "review":{"tasks_with_recorded_review":reviewed.len()},"plan":{"completed":tasks_done},
         "duration":{"samples":durations.len(),"p50":percentile(&durations,50),"p90":percentile(&durations,90)}}),
     )
+}
+
+const LIFECYCLE_SOURCE: &str = ".oms/lifecycle/events.jsonl";
+const PLAN_SOURCE: &str = oms_command_plan::storage::ACTIVE;
+const ARTIFACT_SOURCE: &str = oms_command_telemetry::store::DEFAULT_INDEX;
+
+fn discovery_source(
+    root: &oms_safe_fs::Root,
+    path: &str,
+    limit: usize,
+) -> std::result::Result<Vec<u8>, &'static str> {
+    use oms_safe_fs::{ByteError, ByteReadOptions};
+    root.read_no_follow(
+        Path::new(path),
+        ByteReadOptions {
+            missing_ok: false,
+            max_bytes: limit,
+        },
+    )
+    .map_err(|error| match error {
+        ByteError::Missing => "missing",
+        ByteError::InputTooLarge => "input_byte_cap",
+        ByteError::Changed => "source_changed",
+        _ => "unreadable",
+    })
+}
+
+fn retained_lifecycle(
+    state: &Path,
+    stop: &AtomicBool,
+    coverage: &mut Value,
+) -> Result<Option<Vec<Value>>> {
+    use oms_command_operations::LedgerReplay;
+    let replay = oms_command_operations::replay_ledger_attempts(
+        state,
+        oms_command_plan::storage::MAX_JSON,
+        stop,
+    );
+    crate::checkpoint(stop)?;
+    let source = &mut coverage["lifecycle"];
+    let (rows, torn) = match replay {
+        Ok(LedgerReplay::Replayed {
+            attempts,
+            bytes,
+            sha256,
+            truncated_final_row,
+        }) => {
+            source["bytes"] = json!(bytes);
+            source["sha256"] = json!(sha256);
+            if truncated_final_row {
+                source["gap"] = json!("truncated_final_row");
+                source["dropped_rows"] = json!(1);
+                if attempts.is_empty() {
+                    return Ok(None);
+                }
+            }
+            (attempts, truncated_final_row)
+        }
+        replay => {
+            source["gap"] = json!(match replay {
+                Ok(LedgerReplay::Absent) => "missing",
+                Ok(LedgerReplay::Changed) => "source_changed",
+                Ok(LedgerReplay::LineCap) => "input_line_cap",
+                // A malformed complete row can invalidate later transitions.
+                // The lifecycle producer refuses the replay as a unit.
+                Ok(LedgerReplay::Invalid) => "invalid_lifecycle",
+                _ => "unreadable",
+            });
+            return Ok(None);
+        }
+    };
+    let mut attempts = Vec::with_capacity(rows.len());
+    for row in rows {
+        crate::checkpoint(stop)?;
+        let refs = row.get("refs");
+        attempts.push(json!({
+            "task_id": row.get("task_id").text(),
+            "provider": row.get("provider").text(),
+            "state": row.get("state").text(),
+            "created_at": row.get("created_at").text(),
+            "updated_at": row.get("updated_at").text(),
+            "terminal": row.get("terminal").truth(),
+            "refs": {
+                "panel_role": refs.get("panel_role").text(),
+                "panel_access": refs.get("panel_access").text(),
+                "panel_model": refs.get("panel_model").text(),
+                "panel_effort": refs.get("panel_effort").text(),
+            },
+        }));
+    }
+    source["complete"] = json!(!torn);
+    source["dropped_rows"] = json!(usize::from(torn));
+    source["retained_attempts"] = json!(attempts.len());
+    Ok(Some(attempts))
+}
+
+fn plan_tasks(
+    root: &oms_safe_fs::Root,
+    coverage: &mut Value,
+) -> Option<Option<serde_json::Map<String, Value>>> {
+    let source = &mut coverage["plan"];
+    let raw = match discovery_source(root, PLAN_SOURCE, oms_command_plan::storage::MAX_JSON) {
+        Ok(raw) => raw,
+        Err("missing") => {
+            source["gap"] = json!("missing");
+            return Some(None);
+        }
+        Err(reason) => {
+            source["gap"] = json!(reason);
+            return None;
+        }
+    };
+    source["sha256"] = json!(crate::digest(&raw));
+    let Ok(mut plan) = crate::decode(&raw, oms_command_plan::storage::MAX_JSON) else {
+        source["gap"] = json!("invalid_plan");
+        return None;
+    };
+    // Plan normalization defaults missing `tasks` to `{}`.
+    let Some(Value::Object(tasks)) = plan
+        .as_object_mut()
+        .map(|plan| plan.remove("tasks").unwrap_or_else(|| json!({})))
+    else {
+        source["gap"] = json!("invalid_plan_tasks");
+        return None;
+    };
+    if !tasks.iter().all(|(id, task)| {
+        oms_command_operations::projection::id(id)
+            && task.is_object()
+            && task.get("id").is_none_or(|value| value == id)
+            && created(task).is_none_or(|value| stamp(value).is_some())
+    }) {
+        source["gap"] = json!("invalid_plan_tasks");
+        return None;
+    }
+    source["tasks"] = json!(tasks.len());
+    source["tasks_without_creation_time"] = json!(
+        tasks
+            .values()
+            .filter(|task| created(task).is_none())
+            .count()
+    );
+    Some(Some(tasks))
+}
+
+/// A Plan task's creation time; oms-command-plan treats `""` as absent.
+fn created(task: &Value) -> Option<&Value> {
+    task.get("created").filter(|value| *value != "")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanScope {
+    In,
+    OutsidePlan,
+    BeforeTaskCreation,
+    UnparseableTimestamp,
+}
+
+fn plan_scope(tasks: &serde_json::Map<String, Value>, row: &Value, timestamp: &str) -> PlanScope {
+    let Some(task) = row["task_id"].as_str().and_then(|id| tasks.get(id)) else {
+        return PlanScope::OutsidePlan;
+    };
+    let Some(created) = stamp(&task["created"]) else {
+        return PlanScope::In;
+    };
+    match stamp(&row[timestamp]) {
+        None => PlanScope::UnparseableTimestamp,
+        Some(t) if t < created => PlanScope::BeforeTaskCreation,
+        Some(_) => PlanScope::In,
+    }
+}
+
+fn in_plan(tasks: Option<&serde_json::Map<String, Value>>, row: &Value, timestamp: &str) -> bool {
+    tasks.is_none_or(|tasks| plan_scope(tasks, row, timestamp) == PlanScope::In)
+}
+
+fn retained_reviews(
+    root: &oms_safe_fs::Root,
+    tasks: Option<&serde_json::Map<String, Value>>,
+    stop: &AtomicBool,
+    coverage: &mut Value,
+) -> Result<Vec<Value>> {
+    coverage["artifact_index"] =
+        json!({"path": ARTIFACT_SOURCE, "complete": false, "dropped_rows": null});
+    let source = &mut coverage["artifact_index"];
+    let bytes = discovery_source(root, ARTIFACT_SOURCE, oms_command_plan::storage::MAX_STREAM);
+    crate::checkpoint(stop)?;
+    let raw = match bytes {
+        Ok(raw) => raw,
+        Err(reason) => {
+            source["gap"] = json!(reason);
+            return Ok(Vec::new());
+        }
+    };
+    source["sha256"] = json!(crate::digest(&raw));
+    let mut artifacts = Vec::new();
+    let mut dropped = 0;
+    let torn = oms_safe_fs::unfinished_jsonl(&raw);
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        crate::checkpoint(stop)?;
+        use oms_context::Json;
+        let Ok(Json::Object(ref fields)) = oms_command_telemetry::store::parse_index_line(line)
+        else {
+            dropped += usize::from(line.ends_with(b"\n"));
+            continue;
+        };
+        // The last duplicate key decides, before any type check.
+        let last = |name: &[u8]| {
+            fields
+                .iter()
+                .rev()
+                .find_map(|(key, value)| (key == name).then_some(value))
+        };
+        let field = |name: &[u8]| match last(name) {
+            Some(Json::String(bytes)) => std::str::from_utf8(bytes).ok(),
+            _ => None,
+        };
+        let Some(kind) = field(b"kind").filter(|kind| !kind.is_empty()) else {
+            dropped += 1;
+            continue;
+        };
+        if !REVIEW_KINDS.contains(&kind) {
+            continue;
+        }
+        if last(b"task_id").is_none() {
+            // Seat answers and repo-wide outcomes are valid but unattributed.
+            continue;
+        }
+        let Some(task) = field(b"task_id").filter(|id| oms_command_operations::projection::id(id))
+        else {
+            dropped += 1;
+            continue;
+        };
+        let artifact = json!({"kind": kind, "task_id": task, "timestamp": field(b"ts")});
+        if tasks
+            .and_then(|tasks| tasks.get(task))
+            .is_some_and(|task| created(task).is_some())
+            && stamp(&artifact["timestamp"]).is_none()
+        {
+            dropped += 1;
+            continue;
+        }
+        if in_plan(tasks, &artifact, "timestamp") {
+            artifacts.push(artifact);
+        }
+    }
+    source["complete"] = json!(dropped == 0 && !torn);
+    source["dropped_rows"] = json!({"invalid": dropped, "truncated_final_row": usize::from(torn)});
+    Ok(artifacts)
+}
+
+#[derive(Default)]
+struct RouteMetrics {
+    calls: usize,
+    completed: usize,
+    failed: usize,
+    latest: Option<f64>,
+}
+
+fn route_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 160
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+        && !text.starts_with('/')
+        && crate::outbound(text.as_bytes()).is_ok()
+}
+
+fn discovery_size(value: &Value) -> Result<usize> {
+    use oms_command_plan::json as plan_json;
+    let raw = serde_json::to_vec(value).map_err(Error::new)?;
+    let value = plan_json::parse(&raw).map_err(Error::new)?;
+    Ok(plan_json::canonical(&value).map_err(Error::new)?.len())
+}
+
+/// Historical Panel metrics scoped to the resolved state repository and the
+/// active Plan's task IDs (and creation dates where recorded). Route labels
+/// describe the retained launch route. No current outcome or gate is inferred.
+pub fn discovery(execution: &Path, state: &Path, cap: usize, stop: &AtomicBool) -> Result<Value> {
+    crate::checkpoint(stop)?;
+    let root = oms_safe_fs::Root::open(state)
+        .map_err(|_| Error::new("metrics state repository unavailable"))?;
+    require(
+        root.physical_root() == state,
+        "metrics state repository changed",
+    )?;
+    let mut coverage = json!({
+        "scope": "state-repository",
+        "execution_root_sha256": crate::digest(execution.as_os_str().as_encoded_bytes()),
+        "state_root_sha256": crate::digest(state.as_os_str().as_encoded_bytes()),
+        "observed_at": crate::now(),
+        "complete": false,
+        "lifecycle": {"path": LIFECYCLE_SOURCE, "complete": false, "dropped_rows": null},
+        "plan": {"path": PLAN_SOURCE},
+    });
+    let scoped = plan_tasks(&root, &mut coverage);
+    crate::checkpoint(stop)?;
+    let attempts = retained_lifecycle(state, stop, &mut coverage)?;
+    let (Some(tasks), Some(mut attempts)) = (scoped, attempts) else {
+        let unavailable = json!({
+            "status": "unavailable", "reason": "no usable scoped lifecycle metrics",
+            "coverage": coverage, "items": [],
+        });
+        require(
+            discovery_size(&unavailable)? <= cap,
+            "metrics section exceeds its byte budget",
+        )?;
+        return Ok(unavailable);
+    };
+    if let Some(tasks) = &tasks {
+        coverage["scope"] = json!("active-plan-task-history");
+        let mut excluded = [0usize; 3];
+        attempts.retain(|row| {
+            let slot = match plan_scope(tasks, row, "created_at") {
+                PlanScope::In => return true,
+                PlanScope::OutsidePlan => 0,
+                PlanScope::BeforeTaskCreation => 1,
+                PlanScope::UnparseableTimestamp => 2,
+            };
+            excluded[slot] += 1;
+            false
+        });
+        // Only an unreadable creation time leaves scope membership unknown.
+        coverage["lifecycle"]["excluded_attempts"] = json!({
+            "outside_plan": excluded[0],
+            "before_task_creation": excluded[1],
+            "unparseable_created_at": excluded[2],
+        });
+    }
+    let artifacts = retained_reviews(&root, tasks.as_ref(), stop, &mut coverage)?;
+    let tasks = tasks.map(|tasks| tasks.into_values().collect::<Vec<_>>());
+    let mut report = aggregate(&MetricInputs {
+        attempts: &attempts,
+        artifacts: &artifacts,
+        tasks: tasks.as_deref().unwrap_or_default(),
+        since: None,
+        now: crate::timestamp() as f64,
+        min_samples: 3,
+        incomplete_reasons: Vec::new(),
+    })?;
+    let mut routes = BTreeMap::<_, RouteMetrics>::new();
+    let mut unattributed = 0;
+    let mut oldest = None;
+    let mut latest = None;
+    for attempt in attempts.iter().filter(|row| implementation_call(row)) {
+        crate::checkpoint(stop)?;
+        if let Some(created) = stamp(&attempt["created_at"]) {
+            oldest = Some(oldest.map_or(created, |old: f64| old.min(created)));
+        }
+        let updated = stamp(&attempt["updated_at"]);
+        if updated > latest {
+            latest = updated;
+        }
+        let provider = attempt["provider"].as_str().unwrap_or_default();
+        let model = attempt["refs"]["panel_model"].as_str();
+        let effort = attempt["refs"]["panel_effort"].as_str();
+        let route = (
+            provider,
+            model.filter(|m| !m.is_empty()),
+            effort.filter(|e| !e.is_empty()),
+        );
+        let counts = routes.entry(route).or_default();
+        counts.calls += 1;
+        counts.completed += usize::from(attempt["state"] == "done");
+        counts.failed += usize::from(failed_call(attempt));
+        if updated > counts.latest {
+            counts.latest = updated;
+        }
+    }
+    let route_groups = routes.len();
+    let mut routes = routes
+        .into_iter()
+        .filter_map(|(route @ (provider, model, effort), counts)| {
+            let safe = route_text(provider)
+                && model.is_none_or(route_text)
+                && effort.is_none_or(route_text);
+            if !safe {
+                unattributed += counts.calls;
+            }
+            safe.then_some((route, counts))
+        })
+        .collect::<Vec<_>>();
+    // Preserve route-level failure evidence first, then prefer more recent
+    // observations. The aggregate always covers all eligible retained calls.
+    routes.sort_by(|a, b| {
+        (b.1.failed > 0)
+            .cmp(&(a.1.failed > 0))
+            .then_with(|| {
+                b.1.latest
+                    .partial_cmp(&a.1.latest)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    report["implementation"]
+        .as_object_mut()
+        .unwrap()
+        .remove("by_provider");
+    coverage["oldest_created_at_epoch"] = json!(oldest);
+    coverage["latest_updated_at_epoch"] = json!(latest);
+    coverage["route_attempts_unattributed"] = json!(unattributed);
+    coverage["route_rows_dropped"] = json!({
+        "output_byte_cap": routes.len(),
+        "unusable_route_label": route_groups - routes.len(),
+    });
+    let basis = crate::digest(
+        serde_json::to_string(&json!([
+            coverage["execution_root_sha256"],
+            coverage["state_root_sha256"],
+            coverage["lifecycle"]["sha256"],
+            coverage["plan"]["sha256"],
+            coverage["artifact_index"]["sha256"]
+        ]))
+        .map_err(Error::new)?
+        .as_bytes(),
+    );
+    let plan_completed = tasks.as_ref().and_then(|tasks| {
+        let unknown = tasks
+            .iter()
+            .filter(|task| task["state"].as_str().is_none_or(str::is_empty))
+            .count();
+        coverage["plan"]["tasks_without_state"] = json!(unknown);
+        (unknown == 0).then_some(&report["plan"]["completed"])
+    });
+    let lifecycle_complete = coverage["lifecycle"]["complete"] == true;
+    let unparseable_created = coverage["lifecycle"]["excluded_attempts"]["unparseable_created_at"]
+        .as_u64()
+        .unwrap_or_default();
+    let artifact_complete = coverage["artifact_index"]["complete"] == true;
+    let mut section = json!({
+        "status": "available", "reason": null, "coverage": coverage,
+        "items": [{
+            "kind": "retained-panel-aggregate", "ref": format!("metrics:{basis}"),
+            "implementation": report["implementation"], "duration": report["duration"],
+            "plan_completed": plan_completed,
+            "tasks_with_recorded_review": (artifact_complete || !artifacts.is_empty()).then_some(&report["review"]["tasks_with_recorded_review"]),
+            "tasks_with_recorded_review_bound": if artifact_complete {
+                Some("exact")
+            } else {
+                (!artifacts.is_empty()).then_some("lower_bound")
+            },
+            "usage": null,
+        }]
+    });
+    let complete = lifecycle_complete
+        && unparseable_created == 0
+        && artifact_complete
+        && unattributed == 0
+        && (tasks.is_none() || plan_completed.is_some());
+    section["coverage"]["complete"] = json!(complete && routes.is_empty());
+    let total = routes.len();
+    for (index, ((provider, model, effort), counts)) in routes.into_iter().enumerate() {
+        crate::checkpoint(stop)?;
+        let route = json!({"provider": provider, "model": model, "effort": effort});
+        let reference = crate::digest(format!("{basis}:{route}").as_bytes());
+        section["items"].as_array_mut().unwrap().push(json!({
+            "kind": "recorded-route", "ref": format!("metrics:{reference}"),
+            "route": route, "calls": counts.calls, "completed": counts.completed,
+            "failed": counts.failed, "latest_updated_at_epoch": counts.latest,
+        }));
+        let remaining = total - index - 1;
+        section["coverage"]["route_rows_dropped"]["output_byte_cap"] = json!(remaining);
+        section["coverage"]["complete"] = json!(complete && remaining == 0);
+        if discovery_size(&section)? > cap {
+            section["items"].as_array_mut().unwrap().pop();
+            section["coverage"]["route_rows_dropped"]["output_byte_cap"] = json!(remaining + 1);
+            section["coverage"]["complete"] = json!(false);
+            break;
+        }
+    }
+    crate::checkpoint(stop)?;
+    require(
+        discovery_size(&section)? <= cap,
+        "metrics section exceeds its byte budget",
+    )?;
+    Ok(section)
 }
 pub fn metrics_text(report: &Value) -> String {
     format!(
