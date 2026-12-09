@@ -47,6 +47,17 @@ pub(crate) fn required(task: &Value) -> Result<bool> {
     Ok(true)
 }
 
+pub(crate) fn cancelled(snapshot: &crate::engine::Snapshot, task: &Value) -> Result<bool> {
+    if !required(task)? {
+        return Ok(false);
+    }
+    let digest = task.get(REQUIREMENT).text("admission_contract_sha256");
+    Ok(snapshot.tasks()?.iter().any(|(_, other)| {
+        other.text("state") == "cancelled"
+            && other.get(REQUIREMENT).text("admission_contract_sha256") == digest
+    }))
+}
+
 pub(crate) fn verifier_consent(task: &mut Value, consent: &Value) -> Result<()> {
     require(
         matches!(consent, Value::Bool(_)),
@@ -551,6 +562,10 @@ pub(crate) fn current_candidate(source: &Plan<'_>, task_id: &str) -> Result<Cand
     snapshot.require_contract()?;
     let task = snapshot.task(task_id)?;
     require(
+        !cancelled(&snapshot, task)?,
+        "candidate contract was cancelled",
+    )?;
+    require(
         crate::contracts::stale(&snapshot.registry, task)?.is_empty(),
         "candidate Plan contract is stale",
     )?;
@@ -930,15 +945,24 @@ pub fn check_repair_finding(
     expected: &CandidateBinding,
     raw: &[u8],
 ) -> Result<()> {
+    check_frozen_repair_finding(source, expected, raw)?;
+    require(
+        source.git().text(&["rev-parse", "HEAD"])? == expected.evidence().text("base_sha"),
+        "candidate repair base moved",
+    )
+}
+
+/// Verify the sealed source-bound finding without requiring its base to be current.
+pub fn check_frozen_repair_finding(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    raw: &[u8],
+) -> Result<()> {
     let packet = json::parse(raw)?;
     let finding = repair_finding(source, expected, packet.text("operation_id"))?;
     require(
         json::canonical(&finding)? == raw,
         "sealed candidate repair finding changed",
-    )?;
-    require(
-        source.git().text(&["rev-parse", "HEAD"])? == expected.evidence().text("base_sha"),
-        "candidate repair base moved",
     )
 }
 
@@ -1064,15 +1088,23 @@ pub fn require_unreviewed(source: &Plan<'_>, expected: &CandidateBinding) -> Res
 /// whose native review outcome has never been indexed.
 pub fn require_no_review_outcome(source: &Plan<'_>, expected: &CandidateBinding) -> Result<()> {
     with_current_candidate(source, expected, || {
-        require(
-            !source.store.rows(INDEX, false)?.iter().any(|row| {
-                row.text("kind") == "review-outcome"
-                    && row.get("review").get("candidate").get("event_id")
-                        == expected.evidence().get("event_id")
-            }),
-            "indexed candidate review outcome lacks its exact owner reservation",
-        )
+        require_no_frozen_review_outcome(source, expected)
     })?
+}
+
+/// Check an authenticated frozen closure after its task has left review.
+pub fn require_no_frozen_review_outcome(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+) -> Result<()> {
+    require(
+        !source.store.rows(INDEX, false)?.iter().any(|row| {
+            row.text("kind") == "review-outcome"
+                && row.get("review").get("candidate").get("event_id")
+                    == expected.evidence().get("event_id")
+        }),
+        "indexed candidate review outcome lacks its exact owner reservation",
+    )
 }
 
 fn require_unreviewed_rows(

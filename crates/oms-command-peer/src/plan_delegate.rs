@@ -96,6 +96,20 @@ pub(crate) struct BoundDelegate {
     seed: Option<Seed>,
 }
 
+fn fresh_after_refresh(task: &plan_json::Value, base: &str) -> bool {
+    let marker = task.get("candidate_base_refresh");
+    let old_epoch = marker.get("lease_epoch").int().ok();
+    let new_epoch = task.get("lease_epoch").int().ok();
+    task.get("repair_count").is_int(1)
+        && !marker.text("lease_id").is_empty()
+        && marker.text("lease_id") != task.text("lease_id")
+        && !marker.text("owner_id").is_empty()
+        && marker.text("owner_id") == task.text("autopilot_owner_id")
+        && marker.text("base_sha") == base
+        && old_epoch.is_some_and(|n| n > 0 && n.checked_add(1) == new_epoch)
+        && task.opt("repair_feedback_sha256").is_none()
+}
+
 impl BoundDelegate {
     pub(crate) fn check_context(
         &self,
@@ -225,7 +239,10 @@ impl BoundDelegate {
                     "resumed repair must retain its exact one-shot reviewed lease and artifact",
                 );
             }
-        } else if repair != 0 || args.has("review-artifact") {
+        } else if args.has("review-artifact")
+            || (repair != 0
+                && (args.has("repair") || !fresh_after_refresh(&task, bound.binding.base_sha())))
+        {
             return fail("reviewed repair requires the canonical same-lease continuation");
         }
         let sealed = !task.text("repair_feedback_sha256").is_empty();
@@ -579,4 +596,39 @@ pub(crate) fn check_launch(
         binding: bound.binding,
         provider: provider.to_owned(),
     }))
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    #[test]
+    fn refreshed_repair_requires_exact_fresh_lease_provenance() {
+        let mut task = plan_json::object([
+            ("repair_count", plan_json::number(1)),
+            ("lease_id", plan_json::string("new")),
+            ("lease_epoch", plan_json::number(8)),
+            ("autopilot_owner_id", plan_json::string("owner")),
+        ]);
+        assert!(!fresh_after_refresh(&task, "new-base"));
+        let marker = plan_json::object([
+            ("base_sha", plan_json::string("new-base")),
+            ("lease_id", plan_json::string("old")),
+            ("lease_epoch", plan_json::number(7)),
+            ("owner_id", plan_json::string("owner")),
+        ]);
+        task.set("candidate_base_refresh", marker).unwrap();
+        assert!(fresh_after_refresh(&task, "new-base"));
+        assert!(!fresh_after_refresh(&task, "other-base"));
+        for (field, value) in [
+            ("lease_id", plan_json::string("old")),
+            ("lease_epoch", plan_json::number(9)),
+            ("autopilot_owner_id", plan_json::string("other")),
+            ("repair_feedback_sha256", plan_json::string("sealed")),
+        ] {
+            let mut changed = task.clone();
+            changed.set(field, value).unwrap();
+            assert!(!fresh_after_refresh(&changed, "new-base"), "{field}");
+        }
+    }
 }

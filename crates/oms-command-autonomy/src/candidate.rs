@@ -372,7 +372,8 @@ fn closed_review(ctx: &Context<'_>, task: &Value, intent: &Value, rows: &[Value]
     let snapshot = plan.load()?;
     let current = snapshot.task(id)?;
     let history = current.get("history").array().unwrap_or_default();
-    let mut terminal = intent;
+    let mut terminal = Some(intent);
+    let mut unreconciled_repair = None;
     let mut repairs = reservation(rows, ctx, REPAIR, id)
         .filter(|repair| repair["review_operation_id"] == intent["operation_id"]);
     if let Some(repair) = repairs.next() {
@@ -412,10 +413,12 @@ fn closed_review(ctx: &Context<'_>, task: &Value, intent: &Value, rows: &[Value]
             return Ok(());
         }
         terminal = reservation(rows, ctx, REVIEW, id)
-            .find(|review| review["binding"]["operation_id"] == repair["operation_id"])
-            .ok_or_else(|| Error::new(3, "candidate repair lacks exact terminal evidence"))?;
+            .find(|review| review["binding"]["operation_id"] == repair["operation_id"]);
+        if terminal.is_none() {
+            unreconciled_repair = Some(repair);
+        }
     }
-    let binding = &terminal["binding"];
+    let binding = terminal.map_or(binding, |review| &review["binding"]);
     if task["state"] == "landing" && task["lease_id"] == binding["lease_id"] {
         return Err(Error::new(
             3,
@@ -426,7 +429,10 @@ fn closed_review(ctx: &Context<'_>, task: &Value, intent: &Value, rows: &[Value]
         entry.text("kind") == "candidate-review-closed"
             && ["task_sha256", "owner_id", "lease_id", "lease_epoch"]
                 .iter()
-                .all(|key| value::from_plan(entry.get(key)).is_ok_and(|v| v == binding[key]))
+                .all(|key| {
+                    (unreconciled_repair.is_some() && *key == "task_sha256")
+                        || value::from_plan(entry.get(key)).is_ok_and(|v| v == binding[key])
+                })
     });
     let closure = closures
         .next()
@@ -435,7 +441,8 @@ fn closed_review(ctx: &Context<'_>, task: &Value, intent: &Value, rows: &[Value]
     let digest = snapshot.text("sha256");
     require(
         closures.next().is_none()
-            && binding["task_sha256"] == digest
+            && closure.text("task_sha256") == digest
+            && (unreconciled_repair.is_some() || binding["task_sha256"] == digest)
             && snapshot.text("path")
                 == format!("{}/{digest}.json", oms_command_plan::decision::CATALOG),
         "candidate Plan closure snapshot is ambiguous or substituted",
@@ -453,11 +460,20 @@ fn closed_review(ctx: &Context<'_>, task: &Value, intent: &Value, rows: &[Value]
         &oms_command_plan::json::parse(&frozen)?,
         &value::plan(&binding["room"])?,
     )?;
-    require(
-        value::from_plan(candidate.evidence())? == *binding,
-        "closed candidate reservation binding changed",
-    )?;
-    require_settled_review(ctx, &candidate, terminal)
+    if let Some(repair) = unreconciled_repair {
+        require(
+            candidate.evidence().text("task_sha256") == digest,
+            "closed candidate snapshot changed",
+        )?;
+        repaired_candidate(ctx, &candidate, repair, rows)?;
+        Ok(proof::require_no_frozen_review_outcome(&plan, &candidate)?)
+    } else {
+        require(
+            value::from_plan(candidate.evidence())? == *binding,
+            "closed candidate reservation binding changed",
+        )?;
+        require_settled_review(ctx, &candidate, terminal.expect("settled review exists"))
+    }
 }
 
 fn check_repair_review(
@@ -513,7 +529,7 @@ fn repaired_candidate(
         value::hash(&feedback) == digest,
         "sealed candidate repair feedback changed",
     )?;
-    proof::check_repair_finding(&ctx.plan()?, &original, &feedback)?;
+    proof::check_frozen_repair_finding(&ctx.plan()?, &original, &feedback)?;
     let binding = candidate.evidence();
     let old = &repair["binding"];
     let operation = value::text(repair, "operation_id");

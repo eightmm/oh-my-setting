@@ -3315,6 +3315,11 @@ fn native_autopilot_holds_the_second_failed_candidate() {
 }
 
 #[test]
+fn native_autopilot_continues_after_repaired_candidate_closed_before_review() {
+    unattended_candidate("closed-before-review");
+}
+
+#[test]
 fn native_autopilot_holds_an_unanchored_candidate_finding() {
     unattended_candidate("stale-finding");
 }
@@ -3364,8 +3369,30 @@ fn native_autopilot_replays_an_old_pass_only_to_close_its_base_drift_reservation
     unattended_candidate("reviewed-drift");
 }
 
+#[test]
+fn native_autopilot_refreshes_repaired_candidate_after_base_drift() {
+    unattended_candidate("repaired-drift");
+}
+
+#[test]
+fn native_autopilot_refuses_second_repair_after_base_refresh() {
+    unattended_candidate("repaired-drift-second-failure");
+}
+
 fn unattended_candidate(mode: &str) {
     use std::os::unix::fs::PermissionsExt;
+    let refreshed_failure = mode == "repaired-drift-second-failure";
+    let mode = if refreshed_failure {
+        "repaired-drift"
+    } else {
+        mode
+    };
+    let close_before_review = mode == "closed-before-review";
+    let mode = if close_before_review {
+        "second-failure"
+    } else {
+        mode
+    };
     let f = Landing::new();
     f.provider_config();
     std::fs::create_dir(f.repo.join("tests")).unwrap();
@@ -3407,12 +3434,13 @@ if pathlib.Path(sys.argv[0]).name=='codex':
         assert prior.startswith('good') and pathlib.Path('b.txt').read_text().strip()=='good'
     if prior=='bad':
         log.with_suffix('.driving').write_bytes((owner/'.oms/plan/autopilot-run.json').read_bytes())
-    if mode=='reviewed-drift' and tasks.get('t2',{}).get('state')=='review' and not log.with_suffix('.b-review').exists():
+    if mode in ('reviewed-drift','repaired-drift') and tasks.get('t2',{}).get('state')=='review' and (mode!='repaired-drift' or pathlib.Path('b.txt').read_text().strip()=='good') and not log.with_suffix('.b-review').exists():
         log.with_suffix('.b-review').write_bytes(plan.read_bytes())
         log.with_suffix('.b-progress').write_bytes(progress.read_bytes())
-    blocked=prior=='bad' or (mode=='second-failure' and pathlib.Path('b.txt').read_text().strip()=='b')
+    b_bad=mode=='repaired-drift' and (pathlib.Path('b.txt').read_text().strip()=='bad-b' or (owner/'.oms/fail-refreshed').exists())
+    blocked=prior=='bad' or b_bad or (mode=='second-failure' and pathlib.Path('b.txt').read_text().strip()=='b')
     if blocked:
-        finding={'file':'a.txt','line':1,'severity':'blocking','summary':'replace the incorrect result','quote':'unrelated' if mode=='stale-finding' else prior}
+        finding={'file':'b.txt' if b_bad else 'a.txt','line':1,'severity':'blocking','summary':'replace the incorrect result','quote':pathlib.Path('b.txt').read_text().strip() if b_bad else ('unrelated' if mode=='stale-finding' else prior)}
         fence=chr(96)*3
         answer=fence+'findings\n'+json.dumps(finding)+'\n'+fence+'\nGATE: fail'
     else:
@@ -3424,16 +3452,16 @@ if pathlib.Path(sys.argv[0]).name=='codex':
 elif 'Decompose remaining work into at most' in prompt:
     role='planner'
     planned=[{'id':'t1','title':'Fix the first output','brief':'Write the correct result to a.txt.','allowed':['a.txt'],'verify':'bash tests/check.sh','depends':[]}]
-    if mode in ('pass','parallel','parallel-budget','malformed-seat','reviewed-drift','second-failure'):
+    if mode in ('pass','parallel','parallel-budget','malformed-seat','reviewed-drift','repaired-drift','second-failure'):
         planned.append({'id':'t2','title':'Fix the second output','brief':'Write the correct result to b.txt.','allowed':['b.txt'],'verify':'bash tests/check.sh','depends':[] if mode.startswith('parallel') or mode=='second-failure' else ['t1']})
     answer=json.dumps({'tasks':planned})
     print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':answer}))
 else:
     role='worker'
     if 'Write the correct result to b.txt.' in prompt:
-        if mode in ('pass','reviewed-drift'):
+        if mode in ('pass','reviewed-drift','repaired-drift'):
             assert tasks['t1']['state']=='done'
-        pathlib.Path('b.txt').write_text('good\n')
+        pathlib.Path('b.txt').write_text('bad-b\n' if mode=='repaired-drift' and pathlib.Path('b.txt').read_text().strip()=='b' and 'candidate_base_refresh' not in tasks['t2'] else 'good\n')
     else:
         if prior=='bad':
             assert 'candidate-repair-finding' in prompt and 'replace the incorrect result' in prompt, prompt
@@ -3464,7 +3492,7 @@ if role=='review' and mode=='cancelled-seat':
     };
     let parallel = mode.starts_with("parallel");
     let fallback = mode.starts_with("route-");
-    let serial = matches!(mode, "pass" | "reviewed-drift");
+    let serial = matches!(mode, "pass" | "reviewed-drift" | "repaired-drift");
     let success = serial || mode == "parallel";
     let (code, out, err) = invoke(&[
         "autopilot",
@@ -3491,7 +3519,7 @@ if role=='review' and mode=='cancelled-seat':
         "--max-cycles",
         match mode {
             "pass" => "6",
-            "reviewed-drift" => "8",
+            "reviewed-drift" | "repaired-drift" => "10",
             "second-failure" => "6",
             "parallel" => "7",
             "parallel-budget" => "6",
@@ -3644,7 +3672,13 @@ if role=='review' and mode=='cancelled-seat':
         assert_ne!(task["state"], "done");
     } else {
         assert_eq!(task["repair_count"], 1);
-        let candidates = if serial { 3 } else { 2 };
+        let candidates = if mode == "repaired-drift" {
+            4
+        } else if serial {
+            3
+        } else {
+            2
+        };
         assert_eq!(
             (workers.len(), reviews.len()),
             (candidates, candidates),
@@ -3669,7 +3703,7 @@ if role=='review' and mode=='cancelled-seat':
             reviews[0]["review"]["candidate"]["result_tree"],
             reviews[1]["review"]["candidate"]["result_tree"]
         );
-        if serial {
+        if serial && mode != "repaired-drift" {
             assert_eq!(reviews[1]["exit"], 0);
             assert_eq!(task["state"], "done");
             assert_eq!(
@@ -3749,7 +3783,7 @@ if role=='review' and mode=='cancelled-seat':
                 f.git(&["rev-list", "--count", &format!("{base}..HEAD")]),
                 "2"
             );
-        } else {
+        } else if !serial {
             assert_eq!(reviews[1]["exit"], 1);
             assert!(err.contains("second blocking"), "{out}{err}");
             assert_eq!(calls.len(), 5);
@@ -3768,7 +3802,8 @@ if role=='review' and mode=='cancelled-seat':
         calls,
         "terminal replay must never issue another provider call"
     );
-    if mode == "reviewed-drift" {
+    if matches!(mode, "reviewed-drift" | "repaired-drift") {
+        let b_review = if mode == "repaired-drift" { 3 } else { 2 };
         let old_base = f.git(&["rev-parse", "HEAD^"]);
         let finished = f.git(&["rev-parse", "HEAD"]);
         let work_ref = f.git(&["symbolic-ref", "HEAD"]);
@@ -3809,7 +3844,7 @@ if role=='review' and mode=='cancelled-seat':
         let artifact_path = f.repo.join(".oms/artifacts/index.jsonl");
         let verdict = index
             .iter()
-            .position(|row| row["event_id"] == reviews[2]["event_id"])
+            .position(|row| row["event_id"] == reviews[b_review]["event_id"])
             .unwrap();
         write_native_rows(&artifact_path, &index[..=verdict]);
         let landings = f.repo.join(".oms/landings.jsonl");
@@ -3822,7 +3857,35 @@ if role=='review' and mode=='cancelled-seat':
             .collect();
         write_native_rows(&landings, &before_b);
 
+        if refreshed_failure {
+            std::fs::write(f.repo.join(".oms/fail-refreshed"), "fail").unwrap();
+        }
         let (code, out, err) = run();
+        if refreshed_failure {
+            assert_eq!(code, 3, "{out}{err}");
+            assert!(out.contains("candidate-second-blocking-fail"), "{out}{err}");
+            let task = &read(".oms/plan/tasks.json")["tasks"]["t2"];
+            assert_eq!(task["repair_count"], 1);
+            assert_eq!(task["state"], "review");
+            let history = rows(&progress);
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|r| r["kind"] == "autopilot-candidate-repair-reserved"
+                        && r["binding"]["task_id"] == "t2")
+                    .count(),
+                1
+            );
+            let recovered = rows(&log);
+            assert_eq!(
+                recovered[calls.len()..]
+                    .iter()
+                    .filter(|r| r["role"] == "worker")
+                    .count(),
+                1
+            );
+            return;
+        }
         assert_eq!(code, 0, "{out}{err}");
         assert!(
             rows(&progress)
@@ -3832,8 +3895,14 @@ if role=='review' and mode=='cancelled-seat':
         let reserved = rows(&progress);
         for (kind, expected) in [
             ("autopilot-cycle", 3),
-            ("autopilot-candidate-review-reserved", 4),
-            ("autopilot-candidate-repair-reserved", 1),
+            (
+                "autopilot-candidate-review-reserved",
+                if mode == "repaired-drift" { 5 } else { 4 },
+            ),
+            (
+                "autopilot-candidate-repair-reserved",
+                if mode == "repaired-drift" { 2 } else { 1 },
+            ),
         ] {
             assert_eq!(
                 reserved.iter().filter(|r| r["kind"] == kind).count(),
@@ -3864,14 +3933,21 @@ if role=='review' and mode=='cancelled-seat':
             .rev()
             .find(|row| row["kind"] == "review-outcome" && row["task_id"] == "t2")
             .unwrap();
-        let prior = &reviews[2]["review"]["candidate"];
+        let prior = &reviews[b_review]["review"]["candidate"];
         let current = &new_review["review"]["candidate"];
         assert_eq!(prior["patch_sha256"], current["patch_sha256"]);
         assert_eq!(current["base"], moved);
         assert_eq!(prior["base"], old_base);
         assert_ne!(prior["result_tree"], current["result_tree"]);
         assert_eq!(current["result_tree"], f.git(&["rev-parse", "HEAD^{tree}"]));
-        assert_ne!(new_review["operation_id"], reviews[2]["operation_id"]);
+        assert_ne!(
+            new_review["operation_id"],
+            reviews[b_review]["operation_id"]
+        );
+        assert_eq!(
+            b["repair_count"],
+            if mode == "repaired-drift" { 1 } else { 0 }
+        );
         assert_eq!(
             b["candidate_review_acceptance"]["outcome_event_id"],
             new_review["event_id"]
@@ -4136,6 +4212,36 @@ if role=='review' and mode=='cancelled-seat':
                 .any(|r| r["kind"] == "autopilot-worker-call" && r["operation_id"] == repair_op)
         );
         assert_eq!(f.git(&["rev-parse", "HEAD"]), base);
+        let mut removed_outcomes = Vec::new();
+        if close_before_review {
+            let progress_path = f.repo.join(".oms/plan/progress.jsonl");
+            let current = rows(&progress_path);
+            let second_review = current
+                .iter()
+                .find(|r| {
+                    r["kind"] == "autopilot-candidate-review-reserved"
+                        && r["binding"]["operation_id"] == repair_op
+                })
+                .unwrap()["operation_id"]
+                .clone();
+            let retained: Vec<_> = current
+                .into_iter()
+                .filter(|r| r["operation_id"] != second_review)
+                .collect();
+            write_native_rows(&progress_path, &retained);
+            let index_path = f.repo.join(".oms/artifacts/index.jsonl");
+            let all = rows(&index_path);
+            removed_outcomes = all
+                .iter()
+                .filter(|r| r["operation_id"] == second_review)
+                .cloned()
+                .collect();
+            let retained: Vec<_> = all
+                .into_iter()
+                .filter(|r| r["operation_id"] != second_review)
+                .collect();
+            write_native_rows(&index_path, &retained);
+        }
         let lease = plan["tasks"]["t1"]["lease_id"].as_str().unwrap();
         let (code, out, err) = invoke(&[
             "agent-plan",
@@ -4149,6 +4255,22 @@ if role=='review' and mode=='cancelled-seat':
         ]);
         assert_eq!(code, 0, "{out}{err}");
         let closed = std::fs::read(&plan_path).unwrap();
+        if close_before_review {
+            let index_path = f.repo.join(".oms/artifacts/index.jsonl");
+            let retained = rows(&index_path);
+            let mut with_outcome = retained.clone();
+            with_outcome.extend(removed_outcomes);
+            write_native_rows(&index_path, &with_outcome);
+            std::fs::write(&run_receipt, &driving).unwrap();
+            let (code, out, err) = run();
+            assert_eq!(code, 3, "{out}{err}");
+            assert!(
+                err.contains("indexed candidate review outcome lacks its exact owner reservation"),
+                "{out}{err}"
+            );
+            assert_eq!(rows(&log), replayed);
+            write_native_rows(&index_path, &retained);
+        }
         let mut unproven = read(".oms/plan/tasks.json");
         unproven["tasks"]["t1"]
             .as_object_mut()

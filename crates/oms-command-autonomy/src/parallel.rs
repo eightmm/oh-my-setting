@@ -154,6 +154,7 @@ struct GoalDispatch<'a> {
     max: u64,
     facts: &'a Value,
     tranche: &'a Value,
+    strict_contract: Option<&'a str>,
 }
 
 pub(crate) fn execute_goal(
@@ -162,6 +163,7 @@ pub(crate) fn execute_goal(
     max: u64,
     facts: &Value,
     tranche: &Value,
+    strict_contract: Option<&str>,
 ) -> Result<Output> {
     execute_with(
         ctx,
@@ -170,6 +172,7 @@ pub(crate) fn execute_goal(
             max,
             facts,
             tranche,
+            strict_contract,
         }),
     )
 }
@@ -239,6 +242,15 @@ fn execute_with(ctx: &Context<'_>, args: &Args, goal: Option<GoalDispatch<'_>>) 
                 interrupted = true;
             }
             while !interrupted && !backpressure && !halted && flights.len() < writers {
+                if let Some(budget) = &goal
+                    && crate::goal::candidate_cancelled(
+                        &controller.plan_value()?,
+                        budget.strict_contract,
+                    )
+                {
+                    halted = true;
+                    break;
+                }
                 if let Some(budget) = &goal
                     && crate::goal::spent_attempts(controller)? >= budget.max
                 {
