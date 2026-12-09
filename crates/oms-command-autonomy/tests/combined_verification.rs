@@ -181,6 +181,31 @@ fn target_advancing_during_verification_cannot_verify() {
     )
     .unwrap();
     assert!(matches!(again, CombinedOutcome::TargetDrifted { .. }));
+
+    // The sibling is now part of the base. Rerun the combined verifier against
+    // that exact revision and require both sides in the verified tree.
+    let refixed = verify_combined(
+        repo,
+        "refs/heads/target",
+        &s.b,
+        std::slice::from_ref(&s.a),
+        Some(&argv(&[
+            "sh",
+            "-c",
+            "test -f callee.txt && test -f caller.txt",
+        ])),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let CombinedOutcome::Verified { tree_sha, .. } = refixed else {
+        panic!("{refixed:?}");
+    };
+    assert_ne!(
+        tree_sha,
+        git(repo, &["rev-parse", &format!("{}^{{tree}}", s.a)])
+    );
+    assert_eq!(git(repo, &["rev-parse", "refs/heads/target"]), s.b);
+    no_scratch(repo);
 }
 
 #[test]

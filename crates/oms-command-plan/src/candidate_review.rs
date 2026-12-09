@@ -1060,6 +1060,21 @@ pub fn require_unreviewed(source: &Plan<'_>, expected: &CandidateBinding) -> Res
     })?
 }
 
+/// The autonomy controller may only create a first reservation for an event
+/// whose native review outcome has never been indexed.
+pub fn require_no_review_outcome(source: &Plan<'_>, expected: &CandidateBinding) -> Result<()> {
+    with_current_candidate(source, expected, || {
+        require(
+            !source.store.rows(INDEX, false)?.iter().any(|row| {
+                row.text("kind") == "review-outcome"
+                    && row.get("review").get("candidate").get("event_id")
+                        == expected.evidence().get("event_id")
+            }),
+            "indexed candidate review outcome lacks its exact owner reservation",
+        )
+    })?
+}
+
 fn require_unreviewed_rows(
     source: &Plan<'_>,
     expected: &CandidateBinding,
