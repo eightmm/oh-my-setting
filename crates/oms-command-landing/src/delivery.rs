@@ -102,6 +102,36 @@ pub(crate) fn request_stamp(head: &str, parts: &[&str]) -> Result<String> {
     let hash = digest(&oms_command_plan::json::default_bytes(&value, true)?);
     Ok(format!("{head}-{}", &hash[..24]))
 }
+
+/// Inputs used by `land --pr --existing-pr` to identify a pinned request.
+pub struct PinnedPrRequest<'a> {
+    pub destination: &'a str,
+    pub remote: &'a str,
+    pub target: &'a str,
+    pub gate: &'a str,
+    pub head_branch: &'a str,
+    pub reviewed_head: &'a str,
+    pub pr_number: u64,
+}
+
+/// Compute the same request stamp as land before dispatching it.
+pub fn pinned_pr_request_stamp(request: &PinnedPrRequest<'_>) -> Result<String> {
+    require(
+        request.pr_number > 0
+            && (crate::hex(request.reviewed_head, 40) || crate::hex(request.reviewed_head, 64)),
+        "pinned request requires a PR number and full reviewed head",
+    )?;
+    let number = request.pr_number.to_string();
+    let parts = pr_request_parts(
+        request.destination,
+        request.remote,
+        request.target,
+        request.gate,
+        request.head_branch,
+        Some(&number),
+    );
+    request_stamp(request.reviewed_head, &parts)
+}
 fn save(path: &Path, row: &V, interrupted: &std::sync::atomic::AtomicBool) -> Result<()> {
     let raw = storage::read_external(path, true)?;
     storage::write_external(
