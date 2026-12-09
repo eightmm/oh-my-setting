@@ -1534,7 +1534,7 @@ fn allocate_ranked(
             trace.candidates[entry.5].rank = Some(rank + 1);
         }
     }
-    let (candidate, _, account, account_reason, account_rank, _) = eligible.remove(0);
+    let (candidate, _, account, account_reason, account_rank, index) = eligible.remove(0);
     let judge_note = if independent
         && inputs.explicit_target
         && model_family(&candidate.provider, &candidate.model).ok() == judged_family.as_deref()
@@ -1544,9 +1544,9 @@ fn allocate_ranked(
         None
     };
     let account_pinned = inputs.requested_account.is_some() && account.is_some();
-    let configured = configured
-        .into_iter()
-        .find(|v| v.provider == candidate.provider);
+    // Routine independent review can include two entries from the same
+    // provider. Keep the winning entry's provenance after resolution/ranking.
+    let configured = configured.into_iter().nth(index);
     let mut route = Route {
         candidate,
         role: role.into(),
@@ -2850,6 +2850,47 @@ mod tests {
             agy_snapshot.capabilities.exact_model_efforts,
             Some(vec!["high".into()])
         );
+
+        // Routine review may append a second AGY candidate from the deep tier.
+        // The routine Neon/medium selector is unavailable, but Carbon/high is
+        // eligible. The snapshot must identify Carbon's configured entry.
+        let mut routine_policy = policy.clone();
+        let mut routine_agy = agy_snapshot.configured.clone().unwrap();
+        routine_agy.model = "gemini-4-neon".into();
+        routine_agy.effort = "medium".into();
+        routine_policy
+            .tiers
+            .get_mut("routine")
+            .unwrap()
+            .push(routine_agy);
+        let routine_policy =
+            Policy::parse(&serde_json::to_vec(&routine_policy).unwrap()).unwrap();
+        let mut routine_preview = AllocationEvidence::default();
+        let (routine_route, _) = allocate_ranked(
+            &routine_policy,
+            "codex",
+            "reviewer",
+            Some("routine"),
+            "read",
+            None,
+            &agy_inputs,
+            Some(&mut routine_preview),
+        )
+        .unwrap();
+        let routine_snapshot = routine_route.snapshot.unwrap();
+        let configured = routine_snapshot.configured.unwrap();
+        assert_eq!(configured.model, "gemini-4-carbon");
+        assert_eq!(configured.effort, "high");
+        assert_eq!(routine_snapshot.resolved.model, "gemini-4-carbon-high");
+        assert_eq!(routine_snapshot.resolved.effort, "high");
+        assert!(routine_preview.candidates.iter().any(|row| {
+            row.configured_model == "gemini-4-neon"
+                && row.excluded_by == Some("model_effort_unavailable")
+                && row.rank.is_none()
+        }));
+        assert!(routine_preview.candidates.iter().any(|row| {
+            row.configured_model == "gemini-4-carbon" && row.rank == Some(1)
+        }));
 
         // Explicit base model + effort resolves to exact selector; snapshot records both.
         agy_inputs.requested_model = Some("gemini-4-carbon".into());
