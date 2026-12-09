@@ -416,6 +416,18 @@ mod tests {
         }
     }
 
+    fn resource_test_child() -> std::process::Command {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"OMS_")
+                || key.as_encoded_bytes().starts_with(b"TMUX")
+            {
+                child.env_remove(key);
+            }
+        }
+        child
+    }
+
     #[test]
     fn native_resource_cli_pins_host_policy_and_shared_state_without_main() {
         const NAME: &str = "services_runtime::resources::tests::native_resource_cli_pins_host_policy_and_shared_state_without_main";
@@ -952,7 +964,7 @@ mod tests {
         let candidate = repo.join("src/candidate");
         std::fs::write(&candidate, b"unfinished candidate evidence\n").unwrap();
         let child = |words: &[&str], expected: i32, caller: &str| {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = resource_test_child()
                 .args(["--exact", test_name, "--nocapture"])
                 .env("OMS_RESOURCE_FIXTURE_REPO", repo)
                 .env(
@@ -963,9 +975,6 @@ mod tests {
                 .env("OMS_PANEL_MAIN_ATTEMPT", caller)
                 .env("OMS_ROOM_ID", "room-team")
                 .env("OMS_ROOM_PARTICIPANT", caller)
-                .env_remove("OMS_HARNESS_CHILD")
-                .env_remove("OMS_HARNESS_DELEGATE_DEPTH")
-                .env_remove("OMS_STATE_REPO")
                 .current_dir(repo)
                 .output()
                 .unwrap();
@@ -1316,9 +1325,10 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             ""
         );
         let child = |mode: &str| {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
+            let out = resource_test_child()
                 .args(["--exact", test_name, "--nocapture"])
                 .env("PATH", &path)
+                .env("XDG_STATE_HOME", repo.join(".oms/fixture-state"))
                 .env("OMS_CAPABILITY_DIR", repo.join(".oms/fixture-capabilities"))
                 .env("XDG_STATE_HOME", repo.join(".oms/fixture-state"))
                 .env("OMS_RESOURCE_FIXTURE_REPO", repo)
@@ -1337,9 +1347,6 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
                 .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
                 .env("GIT_COMMITTER_NAME", "Fixture")
                 .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-                .env_remove("OMS_HARNESS_CHILD")
-                .env_remove("OMS_HARNESS_DELEGATE_DEPTH")
-                .env_remove("OMS_STATE_REPO")
                 .current_dir(repo)
                 .output()
                 .unwrap();
@@ -1421,7 +1428,7 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
         );
         let cleanup = done.owned_cleanup.unwrap();
         resources::settle_execution(repo, &binding, &tag, &cleanup, 1, stop, deadline()).unwrap();
-        child("retry");
+        child("retirement");
         assert_eq!(
             resources::snapshot(repo, stop).unwrap().unwrap().occupancy,
             resources::Occupancy::default()
@@ -1465,8 +1472,11 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             plan: &'a dyn oms_command_plan::Services,
             plan_path: PathBuf,
             fail_plan: Cell<bool>,
+            fail_retirement: Cell<bool>,
             plan_writes: Cell<usize>,
             land_calls: Cell<usize>,
+            publication_calls: Cell<usize>,
+            swap_artifacts: Cell<bool>,
         }
         impl PeerExecutor for AcceptanceHost<'_, '_> {
             fn execute(
@@ -1503,7 +1513,30 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
                 record: &serde_json::Value,
                 stop: &AtomicBool,
             ) -> oms_panel_core::Result<Option<serde_json::Value>> {
+                if self.fail_retirement.replace(false) {
+                    return Err(oms_panel_core::Error::new("fixture retirement interrupted"));
+                }
                 self.native.accepted_writes(repo, request, record, stop)
+            }
+            fn publication_receipt(
+                &self,
+                repo: &Path,
+                execution: &Path,
+                commit: &str,
+                digest: &str,
+                stop: &AtomicBool,
+            ) -> oms_panel_core::Result<Vec<u8>> {
+                let receipt = self
+                    .native
+                    .publication_receipt(repo, execution, commit, digest, stop)?;
+                let call = self.publication_calls.get() + 1;
+                self.publication_calls.set(call);
+                if call == 2 && self.swap_artifacts.replace(false) {
+                    let artifacts = repo.join(".oms/artifacts");
+                    std::fs::rename(&artifacts, repo.join(".oms/artifacts-before-swap")).unwrap();
+                    std::fs::create_dir(&artifacts).unwrap();
+                }
+                Ok(receipt)
             }
         }
         impl oms_command_plan::Services for AcceptanceHost<'_, '_> {
@@ -1569,8 +1602,11 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             plan: source_plan,
             plan_path: repo.join(oms_command_plan::storage::ACTIVE),
             fail_plan: Cell::new(mode == "accept"),
+            fail_retirement: Cell::new(mode == "retirement"),
             plan_writes: Cell::new(0),
             land_calls: Cell::new(0),
+            publication_calls: Cell::new(0),
+            swap_artifacts: Cell::new(false),
         };
         let context = oms_command_plan::Context::from_selected_state_before(
             &oms_command_plan::Request::new(oms_command_plan::Action::Status),
@@ -1601,8 +1637,20 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             allow_floor_change: None,
         };
         let index = repo.join(".oms/artifacts/index.jsonl");
-        let accept = || results::accept_native(repo, &request, &host, stop);
-        let recovery = || results::recover_accept(repo, &request, &host, stop);
+        let accept_request =
+            |request: &results::AcceptRequest| results::accept_native(repo, request, &host, stop);
+        let recover_request =
+            |request: &results::AcceptRequest| results::recover_accept(repo, request, &host, stop);
+        let accept = || accept_request(&request);
+        let recovery = || recover_request(&request);
+        let write_rows = |rows: &[serde_json::Value]| {
+            let mut encoded = Vec::new();
+            for row in rows {
+                serde_json::to_writer(&mut encoded, row).unwrap();
+                encoded.push(b'\n');
+            }
+            std::fs::write(&index, encoded).unwrap();
+        };
         let append_outcome = |review: &serde_json::Value| {
             append_artifact_index(
                 repo,
@@ -1791,6 +1839,19 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
         }
         if mode == "accept" {
             let prior_plan = std::fs::read(&host.plan_path).unwrap();
+            let mut restricted: serde_json::Value = serde_json::from_slice(&prior_plan).unwrap();
+            restricted["tasks"][task]["allowed_paths"] = j!(["src/unrelated"]);
+            std::fs::write(&host.plan_path, serde_json::to_vec(&restricted).unwrap()).unwrap();
+            let error = accept().unwrap_err();
+            assert!(error.message.contains("outside its Plan scope"), "{error}");
+            assert!(!error.publication_uncertain);
+            assert_eq!((host.plan_writes.get(), host.land_calls.get()), (0, 0));
+            assert_eq!(
+                plan.git().text(&["rev-parse", "HEAD"]).unwrap(),
+                field("base_sha")
+            );
+            std::fs::write(&host.plan_path, &prior_plan).unwrap();
+
             let error = accept().unwrap_err();
             assert!(error.publication_uncertain, "{error}");
             assert!(error.message.contains("plan review"), "{error}");
@@ -1828,7 +1889,7 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
                 "{error}"
             );
             assert_eq!(calls(), (1, 1));
-            std::fs::write(&recovery_path, saved).unwrap();
+            std::fs::write(&recovery_path, &saved).unwrap();
 
             let result = recovery().unwrap();
             assert_eq!(result["sha"], head);
@@ -1839,10 +1900,63 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             assert_eq!(calls(), (2, 1));
             assert_eq!(result["resource_retirement"]["status"], "pending");
             assert_ne!(result["sha"], field("base_sha"));
-        } else {
+
+            let mut wrong = request.clone();
+            wrong.verify = "false".into();
+            for invalid in [
+                wrong,
+                results::AcceptRequest {
+                    expected_patch_sha256: Some("0".repeat(64)),
+                    ..request.clone()
+                },
+                results::AcceptRequest {
+                    expected_patch_sha256: None,
+                    ..request.clone()
+                },
+            ] {
+                assert!(!accept_request(&invalid).unwrap_err().publication_uncertain);
+                assert!(!recover_request(&invalid).unwrap_err().publication_uncertain);
+            }
+            let recorded = std::fs::read(&recovery_path).unwrap();
+            let mut forged: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
+            forged["base"] = head.clone().into();
+            std::fs::write(&recovery_path, serde_json::to_vec(&forged).unwrap()).unwrap();
+            assert!(accept().is_err());
+            assert!(recovery().is_err());
+            std::fs::write(&recovery_path, recorded).unwrap();
+
+            let prior_index = std::fs::read(&index).unwrap();
+            let mut rows = results::index_rows(repo).unwrap();
+            let count = rows.len();
+            rows.retain(|row| {
+                row["kind"] != "patch-land" || row["patch_sha256"] != field("patch_sha256")
+            });
+            assert_eq!(rows.len() + 1, count);
+            write_rows(&rows);
+            let error = accept().unwrap_err();
+            assert!(
+                error.message.contains("unique native landing evidence"),
+                "{error}"
+            );
+            assert!(!error.publication_uncertain);
+            std::fs::write(&index, prior_index).unwrap();
+            assert_eq!(calls(), (2, 1));
+            assert_eq!(plan.git().text(&["rev-parse", "HEAD"]).unwrap(), head);
+        } else if mode != "finalize" {
+            if mode == "retirement" {
+                let registry = std::fs::read(repo.join(dispatch::REGISTRY)).unwrap();
+                let unknown = accept().unwrap();
+                assert_eq!(unknown["settlement_only"], true);
+                assert_eq!(unknown["resource_retirement"]["status"], "unknown");
+                assert_eq!(
+                    registry,
+                    std::fs::read(repo.join(dispatch::REGISTRY)).unwrap()
+                );
+            }
             let result = accept().unwrap();
             assert_eq!(result["settlement_only"], true);
             assert_eq!(result["resource_retirement"]["status"], "retired");
+            assert_eq!((host.plan_writes.get(), host.land_calls.get()), (0, 0));
         }
         let state = plan.load().unwrap();
         let accepted = state.task(task).unwrap();
@@ -1873,6 +1987,113 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             notify: false,
             landed_commit: Some(record.text("commit").into()),
         };
+        if mode == "finalize" {
+            let commit = record.text("commit");
+            let mut checksum = std::process::Command::new("cksum")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(
+                checksum.stdin.take().as_mut().unwrap(),
+                repo.as_os_str().as_encoded_bytes(),
+            )
+            .unwrap();
+            let checksum = checksum.wait_with_output().unwrap();
+            assert!(checksum.status.success());
+            let suffix = String::from_utf8(checksum.stdout).unwrap();
+            let suffix = suffix.split_whitespace().collect::<Vec<_>>().join("-");
+            let receipts = repo
+                .join(".oms/fixture-state/oh-my-setting/land")
+                .join(format!(
+                    "{}-{suffix}",
+                    repo.file_name().unwrap().to_str().unwrap()
+                ));
+            std::fs::create_dir_all(&receipts).unwrap();
+            let publication = j!({
+                "schema":1,"sha":commit,"state":"passed","remote":"fixture","target":"main",
+                "gate":{"rc":0},"push":{"rc":0,"moved":1,"base":record.text("base")},
+                "ci":{"conclusion":"success"}
+            });
+            let receipt_path = receipts.join(format!("{commit}-fixture.json"));
+            std::fs::write(&receipt_path, serde_json::to_vec(&publication).unwrap()).unwrap();
+            plan.git()
+                .run(&["update-ref", "refs/remotes/fixture/main", commit])
+                .unwrap();
+            std::fs::write(&finalize.summary_file, b"Published reviewed candidate.\n").unwrap();
+            let mut rows = results::index_rows(repo).unwrap();
+            let admission = rows
+                .iter_mut()
+                .find(|row| {
+                    row["kind"] == "patch-admit" && row["patch_sha256"] == field("patch_sha256")
+                })
+                .unwrap();
+            admission["task_id"] = task.into();
+            admission["plan_id"] = record.text("plan_id").into();
+            let evidence = admission["artifact"].as_str().unwrap().to_owned();
+            write_rows(&rows);
+
+            let state = || {
+                plan.load()
+                    .unwrap()
+                    .task(task)
+                    .unwrap()
+                    .text("state")
+                    .to_owned()
+            };
+            let finish =
+                |request: &results::FinalizeRequest| results::finalize(repo, request, &host, stop);
+            let mut invalid = finalize.clone();
+            invalid.landed_commit = Some("0".into());
+            let error = finish(&invalid).unwrap_err();
+            assert!(error.message.contains("invalid landed commit"), "{error}");
+            invalid.landed_commit = Some(record.text("base").into());
+            assert!(
+                finish(&invalid).is_err(),
+                "a different commit lacks publication proof"
+            );
+            assert_eq!(state(), "review");
+
+            host.swap_artifacts.set(true);
+            assert!(finish(&finalize).is_err());
+            assert_eq!(host.publication_calls.get(), 2);
+            assert!(!host.swap_artifacts.get());
+            assert_eq!(state(), "review");
+            std::fs::remove_dir(repo.join(".oms/artifacts")).unwrap();
+            std::fs::rename(
+                repo.join(".oms/artifacts-before-swap"),
+                repo.join(".oms/artifacts"),
+            )
+            .unwrap();
+
+            let automatic = finish(&finalize).unwrap();
+            assert_eq!(automatic["outcome"], "accepted");
+            assert_eq!(automatic["evidence"].as_array().unwrap().len(), 1);
+            assert_eq!(automatic["evidence"][0]["path"], evidence);
+            assert_eq!(state(), "done");
+            assert_eq!(
+                plan.load()
+                    .unwrap()
+                    .task(task)
+                    .unwrap()
+                    .get("landing")
+                    .text("sha"),
+                commit
+            );
+            let mut explicit = finalize;
+            explicit.evidence = vec![PathBuf::from(evidence); 9];
+            let error = finish(&explicit).unwrap_err();
+            assert!(error.message.contains("evidence count"), "{error}");
+            explicit.evidence.pop();
+            assert_eq!(
+                finish(&explicit).unwrap()["evidence"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                8
+            );
+            return;
+        }
         let finalize = || results::finalize_snapshot(repo, &finalize, &collab, stop);
         finalize().unwrap();
         let registry = std::fs::read(repo.join(dispatch::REGISTRY)).unwrap();
@@ -1890,14 +2111,6 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
         }
         let prior = std::fs::read(&index).unwrap();
         let rows = results::index_rows(repo).unwrap();
-        let write_rows = |rows: &[serde_json::Value]| {
-            let mut encoded = Vec::new();
-            for row in rows {
-                serde_json::to_writer(&mut encoded, row).unwrap();
-                encoded.push(b'\n');
-            }
-            std::fs::write(&index, encoded).unwrap();
-        };
         let mut changed = rows.clone();
         changed
             .iter_mut()

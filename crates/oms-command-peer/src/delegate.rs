@@ -430,11 +430,32 @@ impl Worktree {
         let identity = self.candidate_identity(context)?;
         let mut digest = Sha256::new();
         digest.update(identity.as_bytes());
+        let output = process::git(context, &self.path, &["rev-parse", "--git-common-dir"])?;
+        let common = self.path.join(git_output_path(&output)?).canonicalize()?;
+        let exclude = GitFileWitness::open(common.join("info/exclude"), true)?;
+        if exclude.opened.is_some() {
+            digest.update(exclude.digest(&|| crate::check(context.interrupted))?.0);
+        }
+        // An extra value keeps --get-all successful even with no configured value.
+        let config = process::git(
+            context,
+            &self.path,
+            &[
+                "-c",
+                "core.excludesFile=",
+                "config",
+                "--null",
+                "--get-all",
+                "core.excludesFile",
+            ],
+        )?;
+        digest.update(config.len().to_le_bytes());
+        digest.update(config);
         for args in [
             &["rev-parse", "HEAD"][..],
             &["write-tree"],
             &["ls-files", "-v", "-z"],
-            &["ls-files", "--others", "-z"],
+            &["ls-files", "--others", "--exclude-standard", "-z"],
         ] {
             let bytes = process::git(context, &self.path, args)?;
             digest.update(bytes.len().to_le_bytes());
@@ -460,6 +481,7 @@ impl Worktree {
             let path = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
             candidate_file(&root, path, &mut digest, context)?;
         }
+        exclude.recheck()?;
         if self.candidate_identity(context)? != identity {
             return fail("candidate checkout identity changed during capture");
         }

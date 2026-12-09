@@ -1366,14 +1366,12 @@ pub(crate) struct CandidateCall {
     pub model_pinned: bool,
     // None means the provider launch boundary has not been entered.
     pub launched_cleanup: std::cell::Cell<Option<bool>>,
-    pub family_confirmed: std::cell::Cell<bool>,
+    pub family_evidence: std::cell::Cell<Option<&'static str>>,
 }
 
-fn candidate_family_confirmed(route: &Route, raw: &[u8], pinned: bool) -> bool {
+fn candidate_family_evidence(route: &Route, raw: &[u8], pinned: bool) -> Option<&'static str> {
     use oms_command_plan::candidate_review::model_family;
-    let Some(expected) = model_family(&route.provider, &route.model) else {
-        return false;
-    };
+    let expected = model_family(&route.provider, &route.model)?;
     let mut reported = false;
     let mut consistent = |row: &oms_json::Value| {
         let message = (route.provider == "claude"
@@ -1405,7 +1403,11 @@ fn candidate_family_confirmed(route: &Route, raw: &[u8], pinned: bool) -> bool {
                 })
         })
     };
-    valid && (reported || pinned)
+    match (valid, reported, pinned) {
+        (true, true, _) => Some("reported"),
+        (true, false, true) => Some("pinned"),
+        _ => None,
+    }
 }
 
 fn decode_native_output(provider: &str, raw: &[u8]) -> Option<String> {
@@ -2859,8 +2861,9 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         }
         let mut family_confirmed = true;
         if let OutputMode::Candidate(call) = output_mode {
-            family_confirmed = candidate_family_confirmed(route, &result.stdout, call.model_pinned);
-            call.family_confirmed.set(family_confirmed);
+            let evidence = candidate_family_evidence(route, &result.stdout, call.model_pinned);
+            call.family_evidence.set(evidence);
+            family_confirmed = evidence.is_some();
         }
         let (decoded, terminal) = if team_protocol.is_some() {
             (

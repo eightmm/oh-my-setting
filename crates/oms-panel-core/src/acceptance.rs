@@ -105,16 +105,6 @@ fn preflight<S: Services + ?Sized>(
                 .is_some_and(|v| crate::hex(v, 32)),
         "plan task owner/lease does not match the current main",
     )?;
-    require(
-        (task["state"] == "review" && task["review_lease_id"] == task["lease_id"])
-            || (matches!(application, Application::AfterApply) && task["state"] == "done"),
-        "accept requires a retained native delegate in Plan Review",
-    )?;
-    require(
-        !request.verify.is_empty()
-            && request.verify.replace('\r', "") == text(&task, "verify").replace('\r', ""),
-        "--verify does not match the plan task verify contract",
-    )?;
     let scoped_attempts = crate::results::attempts_with_main_binding(array(&attempts), main);
     let related = array(&attempts)
         .iter()
@@ -128,6 +118,16 @@ fn preflight<S: Services + ?Sized>(
                         && crate::control::stopped(repo, v, &scoped_attempts).is_ok())
             }),
         "task has live or unconfirmed attempts",
+    )?;
+    require(
+        (task["state"] == "review" && task["review_lease_id"] == task["lease_id"])
+            || (matches!(application, Application::AfterApply) && task["state"] == "done"),
+        "accept requires a retained native delegate in Plan Review",
+    )?;
+    require(
+        !request.verify.is_empty()
+            && request.verify.replace('\r', "") == text(&task, "verify").replace('\r', ""),
+        "--verify does not match the plan task verify contract",
     )?;
     let rows = index_rows(repo)?;
     let replay = !task["panel_accept"].is_null();
@@ -1591,6 +1591,8 @@ mod tests {
 
     #[test]
     fn preflight_binds_native_main_to_its_room_and_worker_lease() {
+        use std::os::unix::fs::DirBuilderExt;
+
         let scratch = crate::git::Scratch::new().unwrap();
         let repo = &scratch.0;
         assert!(
@@ -1625,8 +1627,19 @@ mod tests {
         }}});
         let write = |relative: &str, bytes: &[u8]| {
             let path = repo.join(relative);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, bytes).unwrap();
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path.parent().unwrap())
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
         };
         write(".oms/plan/tasks.json", task.to_string().as_bytes());
         write(".oms/artifacts/candidate.patch", patch);

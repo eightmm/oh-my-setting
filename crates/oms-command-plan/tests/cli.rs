@@ -3316,19 +3316,8 @@ fn panel_acceptance_checks_canonical_claimed_and_running_expiry() {
                 .unwrap();
         }
         let snapshot = active.load().unwrap();
-        let mut expected = snapshot.task("a").unwrap().clone();
+        let expected = snapshot.task("a").unwrap();
         assert_eq!(expected.text("state"), state);
-        expected
-            .set("plan_id", snapshot.plan.get("plan_id").clone())
-            .unwrap();
-        active.verify_panel_review_lease(&expected).unwrap();
-        assert!(
-            expired
-                .verify_panel_review_lease(&expected)
-                .unwrap_err()
-                .message
-                .contains("expired")
-        );
         let plan_file = repo.join(".oms/plan/tasks.json");
         let original = fs::read(&plan_file).unwrap();
         let show = read(Action::Show, &[("id", "a")]);
@@ -3402,10 +3391,6 @@ fn panel_acceptance_checks_canonical_claimed_and_running_expiry() {
                 ("lease_id", lease_id),
             ]);
             fs::write(&marker_file, json::canonical(&marker).unwrap()).unwrap();
-            assert_eq!(
-                expired.verify_panel_review_lease(&expected).is_ok(),
-                protected
-            );
             let projected_state = if protected { state } else { "stale" };
             let shown = read(Action::Show, &[("id", "a")]);
             assert_eq!(shown.text("state"), projected_state);
@@ -3431,19 +3416,6 @@ fn panel_acceptance_checks_canonical_claimed_and_running_expiry() {
         }
         fs::remove_file(marker_file).unwrap();
         assert_eq!(fs::read(&plan_file).unwrap(), original);
-        expected
-            .set(
-                "lease_id",
-                json::string(format!("lease_{}", "2".repeat(32))),
-            )
-            .unwrap();
-        assert!(
-            active
-                .verify_panel_review_lease(&expected)
-                .unwrap_err()
-                .message
-                .contains("lease changed")
-        );
     }
     // Open commit-intent protects an expired running task from reclaim --include-running;
     // once committed, reclaim --include-running recovers it.

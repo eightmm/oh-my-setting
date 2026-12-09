@@ -194,7 +194,7 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
                     string(proof::model_family(&route.provider, &route.model).unwrap_or("")),
                 ),
                 ("execution", Value::Null),
-                ("family_confirmed", Value::Bool(false)),
+                ("family_evidence", Value::Null),
                 ("launch_failed", Value::Bool(false)),
             ]);
             if may_run {
@@ -206,7 +206,7 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
                 let call = providers::CandidateCall {
                     model_pinned: !args.get("model").is_empty() || !target.model.is_empty(),
                     launched_cleanup: std::cell::Cell::new(None),
-                    family_confirmed: std::cell::Cell::new(false),
+                    family_evidence: std::cell::Cell::new(None),
                 };
                 let result = peer::call_routed(
                     TOOL,
@@ -228,11 +228,14 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
                     Value::Bool(call.launched_cleanup.get().is_none()),
                 )
                 .map_err(domain)?;
-                row.set("family_confirmed", Value::Bool(call.family_confirmed.get()))
-                    .map_err(domain)?;
                 let post = snapshot_after(&tree, context);
                 match result {
                     Ok(seat) => {
+                        row.set(
+                            "family_evidence",
+                            call.family_evidence.get().map_or(Value::Null, string),
+                        )
+                        .map_err(domain)?;
                         custody = seat.cleanup_complete;
                         let unchanged_route = seat.route.model == route.model
                             && seat.route.account == route.account

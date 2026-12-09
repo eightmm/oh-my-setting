@@ -167,6 +167,7 @@ pub fn risk_paths(paths: &[String], patch: &[u8]) -> Vec<String> {
         "scripts/lib/landing-capture.py",
         "scripts/provider-permissions.sh",
         ".github/workflows/*",
+        "rules/*",
         "*permission*",
         "*settings*",
         "*policy*",
@@ -175,12 +176,6 @@ pub fn risk_paths(paths: &[String], patch: &[u8]) -> Vec<String> {
         "*credential*",
     ];
     const ON_OPEN: &[&str] = &[
-        "AGENTS.md",
-        "CLAUDE.md",
-        "rules/*",
-        ".claude/*",
-        ".codex/*",
-        ".agents/*",
         ".vscode/tasks.json",
         ".envrc",
         ".husky/*",
@@ -256,4 +251,18 @@ pub fn risk_paths(paths: &[String], patch: &[u8]) -> Vec<String> {
         }
     }
     selected.into_iter().collect()
+}
+
+pub(crate) fn candidate_instruction_path(path: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "AGENTS.md",
+        "CLAUDE.md",
+        "rules/*",
+        ".claude/*",
+        ".codex/*",
+        ".agents/*",
+    ];
+    PATTERNS
+        .iter()
+        .any(|pattern| glob(pattern, path) || glob(&format!("*/{pattern}"), path))
 }
