@@ -20,6 +20,8 @@ pub struct CoverageGap {
     pub operation_id: Option<String>,
     pub call_id: Option<String>,
     pub reason: &'static str,
+    /// Unattributed physical evidence retained when a join is rejected.
+    pub calls: Vec<GoalCall>,
 }
 
 #[derive(Debug)]
@@ -56,7 +58,48 @@ fn gap(
         operation_id: operation.map(str::to_owned),
         call_id: call.map(str::to_owned),
         reason,
+        calls: Vec::new(),
     });
+}
+
+fn rejected_calls(
+    op: &str,
+    id: Option<&str>,
+    intents: &[physical::Intent],
+    usage: &usage::Projection,
+) -> Vec<GoalCall> {
+    let matches = |identity: &usage::Identity| {
+        identity.operation_id == op && id.is_none_or(|id| identity.call_id == id)
+    };
+    let mut calls: Vec<_> = usage
+        .calls
+        .iter()
+        .filter(|c| matches(&c.receipt.identity))
+        .map(|c| GoalCall {
+            identity: c.receipt.identity.clone(),
+            intent_phase: intents
+                .iter()
+                .find(|i| i.identity == c.receipt.identity)
+                .map(|i| i.phase),
+            receipt: Some(c.receipt.clone()),
+            tokens: None,
+            cost_microusd: None,
+            conflict: true,
+        })
+        .collect();
+    for i in intents.iter().filter(|i| matches(&i.identity)) {
+        if !calls.iter().any(|c| c.identity == i.identity) {
+            calls.push(GoalCall {
+                identity: i.identity.clone(),
+                intent_phase: Some(i.phase),
+                receipt: None,
+                tokens: None,
+                cost_microusd: None,
+                conflict: true,
+            });
+        }
+    }
+    calls
 }
 
 fn selected(row: &Value, fields: &[&str]) -> Value {
@@ -126,7 +169,12 @@ pub fn goal_projection(
             continue;
         }
         let kind = value::text(row, "kind");
-        if kind == "autopilot-planning" {
+        if kind == "autopilot-planning"
+            && !result
+                .gaps
+                .iter()
+                .any(|g| g.reason == "planner progress has no operation identity")
+        {
             gap(
                 &mut result.gaps,
                 None,
@@ -170,6 +218,7 @@ pub fn goal_projection(
                 None,
                 "operation identity is claimed by multiple owners",
             );
+            result.gaps.last_mut().unwrap().calls = rejected_calls(op, None, intents, usage);
             continue;
         }
         let Some(first) = rows.iter().find(|r| value::text(r, "phase") == "intent") else {
@@ -179,6 +228,7 @@ pub fn goal_projection(
                 None,
                 "worker operation lacks owner-bound intent",
             );
+            result.gaps.last_mut().unwrap().calls = rejected_calls(op, None, intents, usage);
             continue;
         };
         let keys = [
@@ -204,6 +254,7 @@ pub fn goal_projection(
                 None,
                 "worker operation has missing or conflicting plan, lease, or route binding",
             );
+            result.gaps.last_mut().unwrap().calls = rejected_calls(op, None, intents, usage);
             continue;
         }
         let task = value::text(first, "task_id");
@@ -227,6 +278,7 @@ pub fn goal_projection(
                 && value::text(artifact, "task_id") == task
                 && artifact["plan_binding"]["plan_id"] == first["plan_id"]
                 && artifact["plan_binding"]["lease_id"] == first["lease_id"]
+                && artifact["plan_binding"]["lease_epoch"] == first["lease_epoch"]
             {
                 operation.outcomes.push(selected(
                     artifact,
@@ -314,6 +366,8 @@ pub fn goal_projection(
                     Some(id),
                     "conflicting physical call identity",
                 );
+                result.gaps.last_mut().unwrap().calls =
+                    rejected_calls(op, Some(id), intents, usage);
                 continue;
             }
             if identity.task_id.is_none() {
@@ -329,7 +383,7 @@ pub fn goal_projection(
                     &mut result.gaps,
                     Some(op),
                     Some(id),
-                    "legacy physical call has no goal identity",
+                    "physical call has no goal identity (no campaign binding)",
                 );
             }
             if identity.attempt_id.is_none() {
@@ -359,6 +413,14 @@ pub fn goal_projection(
                 );
             }
             if let Some(c) = call {
+                if c.receipt.cleanup_complete != Some(true) {
+                    gap(
+                        &mut result.gaps,
+                        Some(op),
+                        Some(id),
+                        "physical call cleanup is unsettled",
+                    );
+                }
                 if c.conflict {
                     gap(
                         &mut result.gaps,
@@ -378,7 +440,8 @@ pub fn goal_projection(
                         "per-call token usage unknown",
                     );
                 }
-                if c.cost_microusd.is_none() {
+                if c.cost_microusd.is_none() && !matches!(c.receipt.cost, usage::Cost::Subscription)
+                {
                     gap(
                         &mut result.gaps,
                         Some(op),
@@ -412,6 +475,25 @@ pub fn goal_projection(
             });
         }
         result.operations.push(operation);
+    }
+    let unsettled: BTreeSet<_> = result
+        .gaps
+        .iter()
+        .flat_map(|g| g.calls.iter())
+        .filter_map(|c| {
+            c.receipt
+                .as_ref()
+                .filter(|r| r.cleanup_complete != Some(true))
+                .map(|r| (r.identity.operation_id.clone(), r.identity.call_id.clone()))
+        })
+        .collect();
+    for (op, id) in unsettled {
+        gap(
+            &mut result.gaps,
+            Some(&op),
+            Some(&id),
+            "physical call cleanup is unsettled",
+        );
     }
     Ok(result)
 }
@@ -519,6 +601,285 @@ mod tests {
     }
 
     #[test]
+    fn legacy_bindings_and_owner_events_are_visible() {
+        let stop = AtomicBool::new(false);
+        let mut legacy = worker("owner", "old", "intent", 0);
+        legacy.as_object_mut().unwrap().remove("operation_id");
+        let progress = vec![
+            legacy,
+            worker("owner", "op", "intent", 0),
+            json!({"kind":"autopilot-planning","owner_id":"owner"}),
+            json!({"kind":"autopilot-planning","owner_id":"owner"}),
+            json!({"kind":"autopilot-hold","owner_id":"owner","reason":"limit"}),
+        ];
+        let artifacts = vec![
+            json!({"kind":"delegate","operation_id":"op","task_id":"task"}),
+            json!({"kind":"delegate","operation_id":"op","task_id":"task","plan_binding":{"plan_id":"plan","lease_id":"lease","lease_epoch":2}}),
+        ];
+        let result = goal_projection(
+            "owner",
+            &progress,
+            &artifacts,
+            &[],
+            &usage::Projection::default(),
+            &stop,
+        )
+        .unwrap();
+        assert!(result.operations[0].outcomes.is_empty());
+        assert!(
+            result
+                .gaps
+                .iter()
+                .any(|g| g.reason == "worker progress has no operation identity")
+        );
+        assert!(result.gaps.iter().any(
+            |g| g.reason == "candidate or delegate outcome is unavailable for the exact lease"
+        ));
+        assert_eq!(
+            result
+                .gaps
+                .iter()
+                .filter(|g| g.reason == "planner progress has no operation identity")
+                .count(),
+            1
+        );
+        assert!(
+            result
+                .owner_events
+                .iter()
+                .any(|e| e["kind"] == "autopilot-hold" && e["reason"] == "limit")
+        );
+        assert_eq!(result.owner_events.len(), 3);
+    }
+
+    #[test]
+    fn call_cleanup_fallback_and_reconciliation_are_per_call() {
+        let stop = AtomicBool::new(false);
+        let dir = std::env::temp_dir().join(crate::value::random("oms_goal_usage_").unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let mut intents = Vec::new();
+        for (n, cleanup) in [(0, None), (1, Some(false)), (2, Some(true))] {
+            let id = usage::Identity {
+                call_id: format!("call{n}"),
+                operation_id: "op".into(),
+                provider: "codex".into(),
+                task_id: Some("task".into()),
+                ..Default::default()
+            };
+            let mut receipt = usage::begin(&dir, id.clone(), None, &stop).unwrap();
+            receipt.revision = 1;
+            receipt.phase = usage::Phase::Final;
+            receipt.cleanup_complete = cleanup;
+            receipt.usage.total_tokens = Some(10);
+            receipt.cost = usage::Cost::Subscription;
+            usage::record(&dir, &receipt, &stop).unwrap();
+            let mut i = intent(id);
+            i.usage_ordinal = Some(receipt.ordinal);
+            if n == 1 {
+                i.phase = physical::Phase::Reserved;
+            }
+            if n == 2 {
+                i.usage_ordinal = Some(receipt.ordinal + 1);
+            }
+            intents.push(i);
+        }
+        let mut usage = usage::load(&dir).unwrap();
+        usage.calls[2].conflict = true;
+        let result = goal_projection(
+            "owner",
+            &[worker("owner", "op", "intent", 0)],
+            &[],
+            &intents,
+            &usage,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(result.operations[0].calls.len(), 3);
+        for id in ["call0", "call1"] {
+            assert!(result.gaps.iter().any(|g| g.call_id.as_deref() == Some(id)
+                && g.reason == "physical call cleanup is unsettled"));
+        }
+        assert!(
+            !result
+                .gaps
+                .iter()
+                .any(|g| g.call_id.as_deref() == Some("call2")
+                    && g.reason == "physical call cleanup is unsettled")
+        );
+        for id in ["call1", "call2"] {
+            assert!(
+                result.gaps.iter().any(
+                    |g| g.call_id.as_deref() == Some(id) && g.reason.contains("not reconciled")
+                )
+            );
+        }
+        assert!(result.operations[0].calls[2].conflict);
+        assert_eq!(result.operations[0].calls[2].tokens, None);
+        assert!(
+            !result
+                .gaps
+                .iter()
+                .any(|g| g.reason == "per-call monetary cost unknown or not priced")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conflicting_call_ids_and_receipt_identity_stay_visible() {
+        let stop = AtomicBool::new(false);
+        let dir = std::env::temp_dir().join(crate::value::random("oms_goal_usage_").unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let id = usage::Identity {
+            call_id: "shared".into(),
+            operation_id: "op1".into(),
+            provider: "codex".into(),
+            task_id: Some("wrong".into()),
+            ..Default::default()
+        };
+        let receipt = usage::begin(&dir, id.clone(), None, &stop).unwrap();
+        let usage = usage::load(&dir).unwrap();
+        let mut other = id;
+        other.operation_id = "op2".into();
+        other.task_id = Some("task".into());
+        let result = goal_projection(
+            "owner",
+            &[
+                worker("owner", "op1", "intent", 0),
+                worker("owner", "op2", "intent", 0),
+            ],
+            &[],
+            &[intent(other)],
+            &usage,
+            &stop,
+        )
+        .unwrap();
+        for op in ["op1", "op2"] {
+            let gap = result
+                .gaps
+                .iter()
+                .find(|g| {
+                    g.operation_id.as_deref() == Some(op)
+                        && g.reason == "conflicting physical call identity"
+                })
+                .unwrap();
+            assert!(!gap.calls.is_empty());
+        }
+        assert_eq!(receipt.identity.task_id.as_deref(), Some("wrong"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cumulative_parent_and_child_use_projected_deltas_once() {
+        let stop = AtomicBool::new(false);
+        let dir = std::env::temp_dir().join(crate::value::random("oms_goal_usage_").unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let cumulative = usage::Cumulative {
+            session_id: "session".into(),
+            baseline_unknown: false,
+        };
+        let mut intents = Vec::new();
+        for (name, total) in [("parent", 10), ("child", 17)] {
+            let id = usage::Identity {
+                call_id: name.into(),
+                operation_id: "op".into(),
+                provider: "codex".into(),
+                task_id: Some("task".into()),
+                ..Default::default()
+            };
+            let mut receipt =
+                usage::begin(&dir, id.clone(), Some(cumulative.clone()), &stop).unwrap();
+            receipt.revision = 1;
+            receipt.phase = usage::Phase::Final;
+            receipt.usage.total_tokens = Some(total);
+            receipt.cleanup_complete = Some(true);
+            usage::record(&dir, &receipt, &stop).unwrap();
+            let mut i = intent(id);
+            i.usage_ordinal = Some(receipt.ordinal);
+            i.cumulative = Some(cumulative.clone());
+            intents.push(i);
+        }
+        let usage = usage::load(&dir).unwrap();
+        let result = goal_projection(
+            "owner",
+            &[worker("owner", "op", "intent", 0)],
+            &[],
+            &intents,
+            &usage,
+            &stop,
+        )
+        .unwrap();
+        let calls = &result.operations[0].calls;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.iter().map(|c| c.tokens.unwrap()).sum::<u64>(), 17);
+        assert_eq!(
+            calls
+                .iter()
+                .find(|c| c.identity.call_id == "child")
+                .unwrap()
+                .tokens,
+            Some(7)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejected_operations_keep_call_evidence() {
+        let stop = AtomicBool::new(false);
+        let dir = std::env::temp_dir().join(crate::value::random("oms_goal_usage_").unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let id = usage::Identity {
+            call_id: "hidden".into(),
+            operation_id: "op".into(),
+            provider: "codex".into(),
+            task_id: Some("task".into()),
+            ..Default::default()
+        };
+        let mut receipt = usage::begin(&dir, id, None, &stop).unwrap();
+        receipt.revision = 1;
+        receipt.phase = usage::Phase::Final;
+        receipt.cost = usage::Cost::Unpriced;
+        usage::record(&dir, &receipt, &stop).unwrap();
+        let mut unknown_id = receipt.identity.clone();
+        unknown_id.call_id = "unknown".into();
+        let mut unknown = usage::begin(&dir, unknown_id, None, &stop).unwrap();
+        unknown.revision = 1;
+        unknown.phase = usage::Phase::Final;
+        unknown.cost = usage::Cost::Unknown;
+        usage::record(&dir, &unknown, &stop).unwrap();
+        let usage = usage::load(&dir).unwrap();
+        for progress in [
+            vec![worker("owner", "op", "returned", 1)],
+            vec![
+                worker("owner", "op", "intent", 1),
+                worker("other", "op", "intent", 1),
+            ],
+            vec![worker("owner", "op", "intent", 1), {
+                let mut row = worker("owner", "op", "returned", 1);
+                row["run_id"] = json!("other");
+                row
+            }],
+        ] {
+            let projection = goal_projection("owner", &progress, &[], &[], &usage, &stop).unwrap();
+            let gap = projection
+                .gaps
+                .iter()
+                .find(|g| g.operation_id.as_deref() == Some("op") && !g.calls.is_empty())
+                .unwrap();
+            assert_eq!(gap.calls[0].identity.call_id, "hidden");
+            assert_eq!(
+                gap.calls[0].receipt.as_ref().unwrap().cost,
+                usage::Cost::Unpriced
+            );
+            assert_eq!(gap.calls[1].identity.call_id, "unknown");
+            assert_eq!(
+                gap.calls[1].receipt.as_ref().unwrap().cost,
+                usage::Cost::Unknown
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn goal_join_preserves_failed_attempts_legacy_and_coverage() {
         let stop = AtomicBool::new(false);
         let dir = std::env::temp_dir().join(crate::value::random("oms_goal_usage_").unwrap());
@@ -577,7 +938,7 @@ mod tests {
         }
         progress.push(worker("other", "other-op", "intent", 1));
         let artifact = json!({"kind":"delegate", "operation_id":"op0", "task_id":"task", "exit":1,
-            "plan_binding":{"plan_id":"plan","lease_id":"lease"}});
+            "plan_binding":{"plan_id":"plan","lease_id":"lease","lease_epoch":1}});
         let first = intent(identity.clone());
         let projection = goal_projection(
             "owner",
