@@ -136,6 +136,7 @@ pub(crate) const BOOLEANS: &[&str] = &[
     "include-running",
     "include-review",
     "approve-reviewed-bundle",
+    "allow-verifier-change",
     "json",
     "requests",
 ];
@@ -364,6 +365,7 @@ impl Request {
             ("limit", self.action == Ready),
             ("reuse-pass", self.action == Accept),
             ("landed-commit", self.action == Finish),
+            ("allow-verifier-change", self.action == Add),
         ] {
             require(
                 !self.has(flag) || allowed,

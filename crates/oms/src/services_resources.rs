@@ -476,7 +476,7 @@ mod tests {
             return;
         }
         let Some(case) = std::env::var_os("OMS_RESOURCE_TEST_CASE") else {
-            for case in ["parent", "child", "depth"] {
+            for case in ["parent", "strict", "child", "depth"] {
                 let mut child = resource_test_child();
                 child
                     .args(["--exact", NAME])
@@ -547,7 +547,7 @@ mod tests {
         };
         let selected = root.0.join("policy.json");
         std::fs::write(&selected, policy.to_json().unwrap()).unwrap();
-        if case != "parent" {
+        if case != "parent" && case != "strict" {
             assert_eq!(
                 run(&["resources", "activate", "--policy", "../policy.json"]).code,
                 2
@@ -1156,6 +1156,7 @@ mod tests {
         let repo = &plan.context.state_repo;
         let deadline = || Instant::now() + Duration::from_secs(10);
         let task_id = "accepted-native";
+        let strict = std::env::var("OMS_RESOURCE_TEST_CASE").as_deref() == Ok("strict");
         let path = "src/base";
         let base = plan.git().text(&["rev-parse", "HEAD"]).unwrap();
         std::fs::write(
@@ -1163,14 +1164,35 @@ mod tests {
             b"/.oms/\n/policy.json\n/team.json\n/linked.json\n/shared-state/\n/legacy-state/\n/src/candidate\n",
         )
         .unwrap();
-        plan.execute(
-            &Request::new(Action::Add)
-                .with("id", task_id)
-                .with("title", "accepted write")
-                .with("allowed", path)
-                .with("verify", "true"),
-        )
-        .unwrap();
+        let mut add = Request::new(Action::Add)
+            .with("id", task_id)
+            .with("title", "accepted write")
+            .with("allowed", path);
+        add = if strict {
+            add.with("verify", "test -f src/base")
+                .flag("allow-verifier-change")
+        } else {
+            add.with("verify", "true")
+        };
+        plan.execute(&add).unwrap();
+        if strict {
+            let path = repo.join(oms_command_plan::storage::ACTIVE);
+            let mut plan = json::parse(&std::fs::read(&path).unwrap()).unwrap();
+            let mut tasks = plan.get("tasks").clone();
+            let mut task = tasks.get(task_id).clone();
+            task.set(
+                "candidate_review_requirement",
+                oms_command_plan::candidate_review::CandidateReviewRequirement::gate(
+                    &"d".repeat(64),
+                )
+                .unwrap()
+                .value(),
+            )
+            .unwrap();
+            tasks.set(task_id, task).unwrap();
+            plan.set("tasks", tasks).unwrap();
+            std::fs::write(path, json::encoded(&plan).unwrap()).unwrap();
+        }
         plan.execute(
             &Request::new(Action::Claim)
                 .with("id", task_id)
@@ -1305,6 +1327,7 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
                 .env("PATH", &path)
                 .env("XDG_STATE_HOME", repo.join(".oms/fixture-state"))
                 .env("OMS_CAPABILITY_DIR", repo.join(".oms/fixture-capabilities"))
+                .env("XDG_STATE_HOME", repo.join(".oms/fixture-state"))
                 .env("OMS_RESOURCE_FIXTURE_REPO", repo)
                 .env(
                     "OMS_RESOURCE_FIXTURE_ARGS",
@@ -1418,6 +1441,10 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             std::fs::read(repo.join(usage::RECEIPTS)).unwrap()
         );
         child("finalize");
+        if strict {
+            let snapshot = plan.load().unwrap();
+            assert!(snapshot.verified_done(snapshot.task(task_id).unwrap()));
+        }
     }
 
     fn accepted_write_child(
@@ -1521,6 +1548,15 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             ) -> oms_command_plan::Result<plan_services::GroupMembership> {
                 self.plan.group_membership_before(gid, deadline, stop)
             }
+            fn publication_product(
+                &self,
+                repo: &Path,
+                commit: &str,
+                record: &json::Value,
+                patch: &[u8],
+            ) -> oms_command_plan::Result<plan_services::PublicationProduct> {
+                self.plan.publication_product(repo, commit, record, patch)
+            }
             fn lifecycle_writer(
                 &self,
                 repo: &Path,
@@ -1594,12 +1630,13 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             .find(|row| row["event_id"] == "candidate-native")
             .unwrap();
         let field = |key| candidate[key].as_str().unwrap();
+        let original_task = plan.load().unwrap().task(task).unwrap().clone();
         let request = results::AcceptRequest {
             owner: "codex".into(),
             task_id: task.into(),
             main_attempt_id: plan.context.panel_main_attempt.clone(),
             message: "fixture accepted candidate".into(),
-            verify: "true".into(),
+            verify: original_task.text("verify").into(),
             execution_repo: repo.into(),
             expected_patch_sha256: Some(field("patch_sha256").into()),
             allow_verifier_change: false,
@@ -1636,7 +1673,94 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             )
             .unwrap()
         };
-        let original_task = plan.load().unwrap().task(task).unwrap().clone();
+        if mode == "finalize" && original_task.opt("candidate_review_requirement").is_some() {
+            use std::io::Write;
+            let accepted = original_task.get("panel_accept");
+            let commit = accepted.text("commit");
+            plan.git()
+                .run(&["update-ref", "refs/remotes/fixture/main", commit])
+                .unwrap();
+            let mut checksum = std::process::Command::new("cksum")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            checksum
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(repo.as_os_str().as_encoded_bytes())
+                .unwrap();
+            let checksum = checksum.wait_with_output().unwrap();
+            assert!(checksum.status.success());
+            let tag = String::from_utf8(checksum.stdout).unwrap();
+            let mut words = tag.split_whitespace();
+            let receipt_dir = repo
+                .join(".oms/fixture-state/oh-my-setting/land")
+                .join(format!(
+                    "{}-{}-{}",
+                    repo.file_name().unwrap().to_str().unwrap(),
+                    words.next().unwrap(),
+                    words.next().unwrap()
+                ));
+            std::fs::create_dir_all(&receipt_dir).unwrap();
+            std::fs::write(
+                receipt_dir.join(format!("{commit}-fixture.json")),
+                j!({
+                    "schema":1, "sha":commit, "state":"passed", "remote":"fixture", "target":"main",
+                    "gate":{"rc":0}, "push":{"rc":0,"moved":1,"base":field("base_sha")},
+                    "ci":{"conclusion":"success"}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let summary = repo.join(".oms/accepted-summary.md");
+            std::fs::write(&summary, "Candidate accepted and published.\n").unwrap();
+            let request = results::FinalizeRequest {
+                owner: request.owner,
+                task_id: task.into(),
+                main_attempt_id: request.main_attempt_id,
+                summary_file: summary,
+                outcome: "accepted".into(),
+                verify: Some(request.verify),
+                verify_timeout: Duration::from_secs(10),
+                execution_repo: repo.into(),
+                evidence: vec![accepted.get("review_gate").get("proof").text("path").into()],
+                notify: false,
+                landed_commit: Some(commit.into()),
+            };
+            results::finalize(repo, &request, &collab, stop).unwrap();
+            let done = plan.load().unwrap();
+            let task = done.task(task).unwrap();
+            assert!(done.verified_done(task));
+            assert!(json::hex(
+                task.text("candidate_review_completion_sha256"),
+                64
+            ));
+            let proof = repo.join(
+                task.get("candidate_review_acceptance")
+                    .get("proof")
+                    .text("path"),
+            );
+            let proof_bytes = std::fs::read(&proof).unwrap();
+            let index_bytes = std::fs::read(&index).unwrap();
+            std::fs::remove_file(&index).unwrap();
+            assert!(plan.load().unwrap().verified_done(task));
+            std::fs::write(&index, index_bytes).unwrap();
+            std::fs::remove_file(&proof).unwrap();
+            assert!(!plan.load().unwrap().verified_done(task));
+            std::os::unix::fs::symlink(&index, &proof).unwrap();
+            assert!(
+                plan.load()
+                    .err()
+                    .unwrap()
+                    .message
+                    .contains("cannot read candidate review completion proof")
+            );
+            std::fs::remove_file(&proof).unwrap();
+            std::fs::write(&proof, proof_bytes).unwrap();
+            return;
+        }
         if mode == "review" {
             let before = std::fs::read(&index).unwrap();
             append_outcome(
@@ -1660,7 +1784,7 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
                 "antigravity:model=gemini-4-carbon",
                 "--gate",
                 "--verify",
-                "true",
+                &request.verify,
                 "--prompt",
                 "Review retained candidate",
                 "--candidate-patch",
@@ -1937,8 +2061,8 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             assert_eq!(state(), "review");
 
             host.swap_artifacts.set(true);
-            assert!(finish(&finalize).is_err());
-            assert_eq!(host.publication_calls.get(), 2);
+            let error = finish(&finalize).unwrap_err();
+            assert_eq!(host.publication_calls.get(), 2, "{error}");
             assert!(!host.swap_artifacts.get());
             assert_eq!(state(), "review");
             std::fs::remove_dir(repo.join(".oms/artifacts")).unwrap();
@@ -2016,7 +2140,7 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             registry,
             std::fs::read(repo.join(dispatch::REGISTRY)).unwrap()
         );
-        if mode == "accept" {
+        if mode == "accept" && original_task.opt("candidate_review_requirement").is_none() {
             let acceptance_path = repo.join(format!(
                 ".oms/panel/acceptances/{task}-{}.json",
                 request.expected_patch_sha256.as_deref().unwrap()

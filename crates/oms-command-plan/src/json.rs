@@ -531,5 +531,8 @@ pub fn projection(task: &Value) -> Result<Value> {
     ))
 }
 pub fn receipt_digest(task: &Value) -> Result<String> {
-    hash(&projection(task)?)
+    let mut projected = projection(task)?;
+    // Patch-land predicts the done receipt before Finish seals the verified proof.
+    projected.remove(crate::candidate_review::COMPLETION_SHA256);
+    hash(&projected)
 }

@@ -102,6 +102,14 @@ impl Plan<'_> {
         })
     }
 
+    pub fn with_candidate_review_requirement(
+        mut self,
+        requirement: Option<crate::candidate_review::CandidateReviewRequirement>,
+    ) -> Self {
+        self.candidate_review_requirement = requirement;
+        self
+    }
+
     pub fn with_issue_observation(mut self, proof: Option<IssueObservation>) -> Self {
         self.observed_issue = proof;
         self
@@ -288,6 +296,7 @@ impl Plan<'_> {
                 &[
                     "assignment",
                     "brief",
+                    "allow_verifier_change",
                     "covers",
                     "resources",
                     "contracts",
@@ -360,6 +369,16 @@ impl Plan<'_> {
                 route,
                 &self.context.ts,
             )?;
+            if let Some(consent) = row.opt("allow_verifier_change") {
+                crate::candidate_review::verifier_consent(&mut t, consent)?;
+            }
+            if let Some(requirement) = &self.candidate_review_requirement {
+                require(
+                    self.context.canonical(),
+                    "candidate review admission requires the canonical Plan",
+                )?;
+                t.set(crate::candidate_review::REQUIREMENT, requirement.value())?;
+            }
             if let Some(brief) = row.opt("brief") {
                 let brief = brief.str()?;
                 require(
@@ -440,6 +459,22 @@ impl Plan<'_> {
             ),
             ("acceptance_manifest", Value::Array(manifest)),
         ]);
+        let requirement = self
+            .candidate_review_requirement
+            .as_ref()
+            .map(|r| r.value());
+        let mut admissions = s
+            .plan
+            .opt("candidate_review_admissions")
+            .cloned()
+            .unwrap_or_else(empty);
+        let admission = requirement.as_ref().map(|r| {
+            object([
+                ("requirement", r.clone()),
+                ("tasks", list(seen.iter().map(String::as_str))),
+            ])
+        });
+        let recorded_admission = admissions.opt(proposal_sha);
         let existing = s.plan.get("project_contract");
         let bound = !matches!(existing, Value::Null);
         if bound {
@@ -465,6 +500,10 @@ impl Plan<'_> {
             require(
                 present == prepared.len(),
                 "proposal is partially present; refusing non-atomic recovery",
+            )?;
+            require(
+                recorded_admission == admission.as_ref(),
+                "candidate review proposal admission differs from canonical Plan",
             )?;
             let intake = s.task(prepared[0].text("id"))?.opt("issue_intake");
             if let Some(source) = strict {
@@ -512,9 +551,15 @@ impl Plan<'_> {
                     "priority",
                     "issue",
                     "brief",
+                    "allow_verifier_change",
+                    crate::candidate_review::REQUIREMENT,
                 ] {
                     let default = if field == "priority" {
                         number(0)
+                    } else if field == crate::candidate_review::REQUIREMENT {
+                        Value::Null
+                    } else if field == "allow_verifier_change" {
+                        Value::Bool(false)
                     } else if field == "assignment" {
                         empty()
                     } else if ["verify", "role", "issue", "brief"].contains(&field) {
@@ -639,6 +684,14 @@ impl Plan<'_> {
             for task in &mut prepared {
                 task.set("issue_intake", record.clone())?;
             }
+        }
+        require(
+            recorded_admission.is_none(),
+            "candidate review admission exists without its tasks",
+        )?;
+        if let Some(admission) = admission {
+            admissions.set(proposal_sha, admission)?;
+            s.plan.set("candidate_review_admissions", admissions)?;
         }
         for task in prepared {
             let id = task.text("id").to_owned();

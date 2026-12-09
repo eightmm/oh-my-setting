@@ -61,6 +61,20 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     } else {
         None
     };
+    if let Some(task) = &plan
+        && task.has("candidate_review_requirement")
+        && policy.expected_plan_review.is_none()
+    {
+        policy.expected_plan_review = Some(admission::landing_review_fence(
+            c,
+            &repo,
+            task,
+            &before.head,
+        )?);
+    }
+    if let Some(task) = &plan {
+        policy.use_task_verifier_consent(task);
+    }
     let source = c
         .patch_path(o, &repo)?
         .or_else(|| {

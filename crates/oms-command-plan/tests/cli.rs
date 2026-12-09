@@ -1633,11 +1633,23 @@ fn delegate_binding_keeps_the_issued_lease_and_fences_native_review() {
             plan.execute(&finish).unwrap();
             let completed = plan.load().unwrap();
             assert!(
-                plan.check_landing_done(&completed, "t1", None, index.text("patch_sha256"))
-                    .is_err()
+                plan.check_landing_done(
+                    &completed,
+                    "t1",
+                    None,
+                    index.text("patch_sha256"),
+                    binding.base_sha()
+                )
+                .is_err()
             );
-            plan.check_landing_done(&completed, "t1", Some(&binding), index.text("patch_sha256"))
-                .unwrap();
+            plan.check_landing_done(
+                &completed,
+                "t1",
+                Some(&binding),
+                index.text("patch_sha256"),
+                binding.base_sha(),
+            )
+            .unwrap();
             continue;
         }
         if next {
@@ -1800,11 +1812,23 @@ fn delegate_binding_keeps_the_issued_lease_and_fences_native_review() {
             plan.execute(&finish).unwrap();
             let completed = plan.load().unwrap();
             assert!(
-                plan.check_landing_done(&completed, "t1", None, index.text("patch_sha256"))
-                    .is_err()
+                plan.check_landing_done(
+                    &completed,
+                    "t1",
+                    None,
+                    index.text("patch_sha256"),
+                    binding.base_sha()
+                )
+                .is_err()
             );
-            plan.check_landing_done(&completed, "t1", Some(&binding), index.text("patch_sha256"))
-                .unwrap();
+            plan.check_landing_done(
+                &completed,
+                "t1",
+                Some(&binding),
+                index.text("patch_sha256"),
+                binding.base_sha(),
+            )
+            .unwrap();
             continue;
         }
         plan.execute(
@@ -3058,6 +3082,95 @@ fn reviewed_evidence_refuses_substitution_and_keeps_exact_frozen_finish() {
     let before = fs::read(repo.join(".oms/plan/tasks.json")).unwrap();
     let snapshot = Request::new(Action::EvidenceSnapshot).with("id", "exact");
     plan.execute(&snapshot).unwrap();
+    let active = repo.join(".oms/plan/tasks.json");
+    let strict = json::parse(&before).unwrap();
+    let tasks = strict.get("tasks").clone();
+    let mut task = tasks.get("exact").clone();
+    task.set(
+        "candidate_review_requirement",
+        oms_command_plan::candidate_review::CandidateReviewRequirement::gate(&"d".repeat(64))
+            .unwrap()
+            .value(),
+    )
+    .unwrap();
+    let store_strict = |task: &json::Value| {
+        let mut tasks = tasks.clone();
+        tasks.set("exact", task.clone()).unwrap();
+        let mut plan = strict.clone();
+        plan.set("tasks", tasks).unwrap();
+        fs::write(&active, json::encoded(&plan).unwrap()).unwrap();
+    };
+    store_strict(&task);
+    let strict_bytes = fs::read(&active).unwrap();
+    assert!(plan.execute(&land(original)).is_err());
+    let direct = Request::new(Action::Finish)
+        .with("id", "exact")
+        .with("lease-id", &lease)
+        .with("landed-commit", "a".repeat(40));
+    assert!(
+        plan.execute(&direct)
+            .unwrap_err()
+            .message
+            .contains("accepted proof")
+    );
+    let bundle = ".oms/artifacts/alternate.json";
+    fs::write(repo.join(bundle), "{}").unwrap();
+    struct CompletionHost;
+    impl oms_command_plan::services::LifecycleGuard for CompletionHost {}
+    impl Services for CompletionHost {
+        fn group_membership_resolver(&self) -> Option<GroupResolver> {
+            Host.group_membership_resolver()
+        }
+        fn lifecycle_writer(
+            &self,
+            _: &Path,
+        ) -> oms_command_plan::Result<Box<dyn oms_command_plan::services::LifecycleGuard + '_>>
+        {
+            Ok(Box::new(Self))
+        }
+    }
+    let mut completion_context = plan.context.clone();
+    completion_context.room_id = "candidate-review-fixture".into();
+    let completion_plan = Plan::open(completion_context, &CompletionHost, &stop).unwrap();
+    for action in [
+        Action::AcceptResearch,
+        Action::AcceptMainResearch,
+        Action::Satisfy,
+    ] {
+        let request = Request::new(action)
+            .with("id", "exact")
+            .with("lease-id", &lease)
+            .with("completion-bundle", bundle)
+            .with("expected-completion-bundle-sha256", json::sha(b"{}"));
+        let refused = completion_plan.execute(&request).unwrap_err();
+        assert!(
+            refused.message.contains("canonical landing"),
+            "{action:?}: {refused}"
+        );
+    }
+    assert_eq!(fs::read(&active).unwrap(), strict_bytes);
+    task.set("state", json::string("landing")).unwrap();
+    store_strict(&task);
+    let typed = Request::new(Action::Finish)
+        .with("id", "exact")
+        .with("lease-id", &lease)
+        .with(
+            "expected-landing-receipt-sha256",
+            json::receipt_digest(&task).unwrap(),
+        );
+    assert!(
+        plan.execute(&typed)
+            .unwrap_err()
+            .message
+            .contains("accepted proof")
+    );
+    task.set("state", json::string("done")).unwrap();
+    store_strict(&task);
+    let unverified = plan.load().unwrap();
+    assert!(!unverified.verified_done(unverified.task("exact").unwrap()));
+    assert!(plan.execute(&direct).is_err());
+    assert!(plan.execute(&typed).is_err());
+    fs::write(&active, &before).unwrap();
     for bad in [json::Value::Null, json::object([])] {
         let mut malformed = json::parse(&before).unwrap();
         let mut tasks = malformed.get("tasks").clone();
@@ -5103,7 +5216,7 @@ fn add_batch_is_atomic_replay_safe_and_cas_bound() {
     // Fresh absent plan: refuses 64-hex SHA, accepts `absent`, mints lineage, and replays cleanly.
     let fresh = repo_at(&tmp, "fresh");
     let fresh_plan = fresh.join(".oms/plan/tasks.json");
-    let one = r#"{"schema":1,"kind":"agent-plan-batch","tasks":[{"id":"f0","title":"fresh 0","allowed":["src"]}]}"#;
+    let one = r#"{"schema":1,"kind":"agent-plan-batch","tasks":[{"id":"f0","title":"fresh 0","allowed":["src"],"allow_verifier_change":true}]}"#;
     let stale = "0".repeat(64);
     assert_eq!(apply_in(&fresh, one, &stale).0, 2);
     assert!(!fresh_plan.exists());
@@ -5111,6 +5224,16 @@ fn add_batch_is_atomic_replay_safe_and_cas_bound() {
     assert_eq!(c, 0, "{e}");
     assert!(o.contains("batch added"), "{o}");
     let fresh_bytes = fs::read(&fresh_plan).unwrap();
+    assert!(
+        json::parse(&fresh_bytes)
+            .unwrap()
+            .get("tasks")
+            .get("f0")
+            .get("allow_verifier_change")
+            .truth()
+    );
+    let downgraded = one.replace("true", "false");
+    assert_ne!(apply_in(&fresh, &downgraded, "absent").0, 0);
     let (_, fresh_list, _) = go(
         &tmp.0,
         &["--repo", fresh.to_str().unwrap(), "list", "--json"],
@@ -5125,6 +5248,49 @@ fn add_batch_is_atomic_replay_safe_and_cas_bound() {
     let two = r#"{"schema":1,"kind":"agent-plan-batch","tasks":[{"id":"f1","title":"fresh 1"}]}"#;
     assert_eq!(apply_in(&fresh, two, "absent").0, 2);
     assert_eq!(fresh_bytes, fs::read(&fresh_plan).unwrap());
+
+    let run_fresh = |rest: &[&str]| {
+        let mut command = vec!["--repo", fresh.to_str().unwrap()];
+        command.extend_from_slice(rest);
+        go(&tmp.0, &command)
+    };
+    assert_eq!(
+        run_fresh(&["add", "--id", "plain", "--title", "plain"]).0,
+        0
+    );
+    assert_eq!(
+        run_fresh(&[
+            "add",
+            "--id",
+            "consented",
+            "--title",
+            "change tests",
+            "--allow-verifier-change"
+        ])
+        .0,
+        0
+    );
+    let source = fs::read(&fresh_plan).unwrap();
+    let stored = json::parse(&source).unwrap();
+    let tasks = stored.get("tasks");
+    assert!(tasks.get("plain").opt("allow_verifier_change").is_none());
+    assert_eq!(
+        tasks.get("consented").get("allow_verifier_change"),
+        &json::Value::Bool(true)
+    );
+    assert_ne!(
+        run_fresh(&[
+            "claim",
+            "--id",
+            "plain",
+            "--provider",
+            "codex",
+            "--allow-verifier-change"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(fs::read(&fresh_plan).unwrap(), source);
 
     let r = repo(&tmp);
     let rs = r.to_str().unwrap();

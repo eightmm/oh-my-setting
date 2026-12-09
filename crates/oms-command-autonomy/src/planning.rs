@@ -394,7 +394,18 @@ pub(crate) fn validate(
         value::keys(
             task,
             &["id", "title", "allowed", "verify", "depends"],
-            &["assignment", "brief", "covers", "issue"],
+            &[
+                "assignment",
+                "brief",
+                "covers",
+                "issue",
+                "allow_verifier_change",
+            ],
+        )?;
+        require(
+            task.get("allow_verifier_change")
+                .is_none_or(Value::is_boolean),
+            "allow_verifier_change must be a boolean",
         )?;
         let id = value::text(task, "id");
         require(
@@ -675,12 +686,13 @@ pub(crate) fn apply(ctx: &Context<'_>, args: &Args) -> Result<Output> {
         &args.path("apply", &ctx.repo),
         args.required("expected-proposal-sha256")?,
     )?;
-    apply_observed(ctx, args, proof)
+    apply_observed(ctx, args, proof, None)
 }
 pub(crate) fn apply_observed(
     ctx: &Context<'_>,
     args: &Args,
     proof: Option<oms_command_plan::IssueObservation>,
+    requirement: Option<oms_command_plan::candidate_review::CandidateReviewRequirement>,
 ) -> Result<Output> {
     ctx.parent()?;
     require(
@@ -772,10 +784,13 @@ pub(crate) fn apply_observed(
         )
         .with("max-tasks", args.number("max-tasks", 6, 1, 12)?.to_string());
     req.repo = Some(ctx.repo.clone());
-    if proof.is_some() {
+    if proof.is_some() || requirement.is_some() {
         crate::checkpoint(ctx.interrupted)?;
         let _gate = ctx.gates.map(crate::storage::Gates::plan);
-        ctx.plan()?.with_issue_observation(proof).execute(&req)?;
+        ctx.plan()?
+            .with_issue_observation(proof)
+            .with_candidate_review_requirement(requirement)
+            .execute(&req)?;
     } else {
         ctx.action(&req)?;
     }

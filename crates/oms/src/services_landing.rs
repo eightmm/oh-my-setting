@@ -682,6 +682,7 @@ pub(crate) fn recover_landing(
                     request.task,
                     expected.as_ref(),
                     request.patch_sha256,
+                    request.base,
                 )?;
             }
             (true, _) => {
@@ -2762,6 +2763,78 @@ mod tests {
                 let review = landing_review(&control, &req, &off).unwrap();
                 assert_eq!(review.get("plan_receipt_sha").text(), Some(""));
             }
+            "strict-no-proof" => {
+                let path = f.repo.join(oms_command_plan::storage::ACTIVE);
+                let mut row = V::parse(&std::fs::read(&path).unwrap()).unwrap();
+                let requirement =
+                    oms_command_plan::candidate_review::CandidateReviewRequirement::gate(
+                        &"b".repeat(64),
+                    )
+                    .unwrap()
+                    .value();
+                let mut tasks = row.get("tasks").clone();
+                let mut task = tasks.get("t1").clone();
+                task.set(
+                    "candidate_review_requirement",
+                    V::parse(&oms_command_plan::json::canonical(&requirement).unwrap()).unwrap(),
+                );
+                task.set("verify", "test -f a.txt");
+                tasks.set("t1", task.clone());
+                row.set("tasks", tasks);
+                std::fs::write(&path, row.json(false).unwrap()).unwrap();
+                let before = std::fs::read(&path).unwrap();
+                let index = std::fs::read(f.repo.join(".git/index")).unwrap();
+                let bytes = std::fs::read(f.repo.join("a.txt")).unwrap();
+                let args = argv(&["--plan-task", "t1", "--verify", "test -f a.txt"]);
+                let (code, _, err) = oms_command_landing::run_with_services(
+                    "patch-land",
+                    &args,
+                    &f.repo,
+                    root,
+                    &off,
+                    &control,
+                );
+                let error = String::from_utf8_lossy(&err);
+                assert_ne!(code, 0);
+                assert!(
+                    error.contains("native delegate review provenance")
+                        || error.contains("candidate review required"),
+                    "{error}"
+                );
+                assert_eq!(git_ok(&f.repo, &["rev-parse", "HEAD"]), f.base);
+                assert_eq!(std::fs::read(f.repo.join(".git/index")).unwrap(), index);
+                assert_eq!(std::fs::read(f.repo.join("a.txt")).unwrap(), bytes);
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                let admit = |extra: &[&str]| {
+                    let mut args = argv(&["--plan-task", "t1", "--patch", ".oms/p/p.patch"]);
+                    args.extend(argv(extra));
+                    let (code, _, err) = oms_command_landing::run_with_services(
+                        "patch-admit",
+                        &args,
+                        &f.repo,
+                        root,
+                        &off,
+                        &control,
+                    );
+                    let message = String::from_utf8_lossy(&err);
+                    let report = message
+                        .trim_end()
+                        .rsplit_once(" (")
+                        .and_then(|(_, path)| path.strip_suffix(')'))
+                        .unwrap_or_else(|| panic!("missing admission report: {message}"));
+                    (code, std::fs::read_to_string(report).unwrap())
+                };
+                let (code, report) = admit(&["--allow-verifier-change"]);
+                assert_eq!(code, 1, "{report}");
+                assert!(report.contains("- verifier: FAIL"), "{report}");
+                task.set("allow_verifier_change", true);
+                let mut tasks = row.get("tasks").clone();
+                tasks.set("t1", task);
+                row.set("tasks", tasks);
+                std::fs::write(path, row.json(false).unwrap()).unwrap();
+                let (_, report) = admit(&[]);
+                assert!(report.contains("- verifier: PASS"), "{report}");
+            }
             "context" => {
                 let task = state(&control, &f);
                 let row = V::parse(&oms_command_plan::json::encoded(&task).unwrap()).unwrap();
@@ -2891,6 +2964,10 @@ mod tests {
     #[test]
     fn landing_review_binds_admission_base_and_frozen_patch() {
         isolated("review-refuses");
+    }
+    #[test]
+    fn strict_patch_landing_refuses_missing_candidate_proof_before_apply() {
+        isolated("strict-no-proof");
     }
     #[test]
     fn landing_review_requires_salvage_and_encoding_consent() {

@@ -1422,6 +1422,7 @@ pub(crate) fn preflight(plan: &Plan<'_>, req: &Request) -> Result<PreparedComple
     let s = plan.load()?;
     s.require_contract()?;
     let task = s.task(req.value("id")?)?;
+    crate::candidate_review::forbid_alternate_completion(task)?;
     let bundle_path = relative(req.value("completion-bundle")?)?.to_owned();
     let bundle_raw = plan.store.read(&bundle_path, MAX_JSON)?;
     let bundle_sha = req.value("expected-completion-bundle-sha256")?;
@@ -1657,6 +1658,7 @@ pub(crate) fn finalize(
         )?;
         let s = plan.load()?;
         let task = s.task(p.original.text("id"))?;
+        crate::candidate_review::forbid_alternate_completion(task)?;
         let (receipt, reference) = p
             .prior
             .as_ref()

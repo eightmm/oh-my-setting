@@ -1,3 +1,4 @@
+use crate::candidate_review;
 use crate::json::{self, Value, empty, list, number, object, string};
 use crate::repository::Git;
 use crate::services::Services;
@@ -463,6 +464,22 @@ impl Snapshot {
     pub fn verified_done(&self, task: &Value) -> bool {
         task.text("state") == "done" && !self.unverified.contains(task.text("id"))
     }
+    pub(crate) fn unverified_reason(task: &Value) -> &'static str {
+        if task.opt(candidate_review::REQUIREMENT).is_some() {
+            "candidate review completion receipt or proof is missing or invalid"
+        } else {
+            "research completion not verified: evicted artifact unavailable or digest changed"
+        }
+    }
+    pub(crate) fn require_verified_completions(&self) -> Result<()> {
+        if let Some(id) = self.unverified.iter().next() {
+            return Err(error(format!(
+                "task {id}: {}",
+                Self::unverified_reason(self.task(id)?)
+            )));
+        }
+        Ok(())
+    }
     pub fn deps_done(&self, task: &Value) -> bool {
         task.get("depends").strings().is_ok_and(|deps| {
             deps.iter()
@@ -514,6 +531,8 @@ pub struct Plan<'a> {
     pub store: Store,
     pub source: Store,
     file_store: Option<Store>,
+    pub(crate) candidate_review_requirement:
+        Option<crate::candidate_review::CandidateReviewRequirement>,
     pub(crate) observed_issue: Option<crate::proposal::IssueObservation>,
     pub services: &'a dyn Services,
     pub interrupted: &'a AtomicBool,
@@ -558,6 +577,7 @@ impl<'a> Plan<'a> {
             store,
             source,
             file_store,
+            candidate_review_requirement: None,
             observed_issue: None,
             services,
             interrupted,
@@ -600,6 +620,14 @@ impl<'a> Plan<'a> {
     /// Load from a file snapshot captured under the canonical writer lock.
     pub fn load_with_locked_snapshot(&self) -> Result<Snapshot> {
         self.load_from_snapshot(self.read_locked_snapshot()?)
+    }
+    pub(crate) fn stored_plan_id(&self) -> Result<String> {
+        let snapshot = self
+            .read_snapshot()?
+            .ok_or_else(|| error("canonical Plan is missing"))?;
+        Ok(json::parse_legacy(&snapshot.raw, MAX_JSON)?
+            .text("plan_id")
+            .to_owned())
     }
     fn read_snapshot(&self) -> Result<Option<storage::FileSnapshot>> {
         self.plan_storage()
@@ -694,12 +722,31 @@ impl<'a> Plan<'a> {
                     "task brief exceeds 65536 bytes",
                 )?;
             }
+            crate::candidate_review::required(&task)?;
+            if let Some(consent) = task.opt("allow_verifier_change") {
+                require(
+                    matches!(consent, Value::Bool(_)),
+                    "allow_verifier_change must be a boolean",
+                )?;
+            }
             assignment(task.opt("assignment").unwrap_or(&empty()))?;
             task_defaults(&mut task)?;
             crate::decision::validate(&self.store, &task)?;
             normalized.set(id, task)?;
         }
         d.set("tasks", normalized)?;
+        if let Some(admissions) = d.opt("candidate_review_admissions") {
+            for (_, admission) in admissions.object()? {
+                for id in admission.get("tasks").strings()? {
+                    require(
+                        d.get("tasks").get(id).get(candidate_review::REQUIREMENT)
+                            == admission.get("requirement")
+                            && candidate_review::required(d.get("tasks").get(id))?,
+                        "canonical candidate review admission is missing or changed",
+                    )?;
+                }
+            }
+        }
         let contract = self.contract_verdict(&d)?;
         let mut s = Snapshot {
             plan: d,
@@ -713,6 +760,14 @@ impl<'a> Plan<'a> {
             github_cache: None,
             github_origin: std::cell::OnceCell::new(),
         };
+        for (_, task) in s.plan.get("tasks").object()? {
+            if task.text("state") == "done"
+                && candidate_review::required(task)?
+                && !candidate_review::completion_verified(self, s.plan.text("plan_id"), task)?
+            {
+                s.unverified.insert(task.text("id").into());
+            }
+        }
         let mut completion_tasks = s
             .plan
             .get("tasks")
@@ -720,7 +775,9 @@ impl<'a> Plan<'a> {
             .iter()
             .map(|(_, task)| task)
             .filter(|task| {
-                task.opt("completion_kind").is_some() || task.opt("completion_receipt").is_some()
+                task.opt(candidate_review::REQUIREMENT).is_none()
+                    && (task.opt("completion_kind").is_some()
+                        || task.opt("completion_receipt").is_some())
             })
             .collect::<Vec<_>>();
         completion_tasks.sort_by(|a, b| a.text("created").cmp(b.text("created")));
@@ -1966,6 +2023,7 @@ impl<'a> Plan<'a> {
                 &current,
                 record.get("review_gate"),
             )?;
+            candidate_review::record_acceptance(&mut task, record.get("review_gate"))?;
             task.set("panel_accept", record.clone())?;
             snapshot.put(id, task)?;
             self.save(&mut snapshot)
@@ -2185,6 +2243,7 @@ impl<'a> Plan<'a> {
                     t.remove("delegate_result");
                 }
                 t.remove("panel_accept");
+                t.remove(candidate_review::ACCEPTANCE);
                 if let Some(record) = reviewed {
                     t.set("review_evidence", record)?;
                 } else {
@@ -2201,7 +2260,15 @@ impl<'a> Plan<'a> {
                 if req.has("expected-review-binding") {
                     let proof =
                         ReviewFence::parse(req.value("expected-review-binding")?.as_bytes())?;
-                    self.require_landing_review(&s.plan, &t, &proof)?;
+                    let mut reviewed = t.clone();
+                    candidate_review::prepare_landing(
+                        self,
+                        s.plan.text("plan_id"),
+                        &mut reviewed,
+                        proof.base_sha(),
+                        proof.patch_sha256(),
+                    )?;
+                    self.require_landing_review(&s.plan, &reviewed, &proof)?;
                     self.delegate_review_evidence(
                         &t,
                         proof.patch_sha256(),
@@ -2235,6 +2302,7 @@ impl<'a> Plan<'a> {
                     })
                     .transpose()?;
                 t.remove("panel_accept");
+                t.remove(candidate_review::ACCEPTANCE);
                 t.remove("review_evidence");
                 t.set("state", string("claimed"))?;
                 t.set("claimed_at", string(&self.context.ts))?;
@@ -2247,7 +2315,7 @@ impl<'a> Plan<'a> {
                     t.set("repair_artifact", string(req.text("artifact")?))?;
                 }
             }
-            Land => self.land(req, &mut t, &s.plan)?,
+            Land => self.land(req, &mut t, s)?,
             Finish => {
                 if self.finish(req, s, &mut t)? {
                     return Ok(Response::default());
@@ -2293,6 +2361,7 @@ impl<'a> Plan<'a> {
                 self.lease(req, &t)?;
                 if req.has("expected-landing-receipt-sha256")
                     || t.opt(LANDING_REVIEW_SHA256).is_some()
+                    || state == "landing" && candidate_review::required(&t)?
                 {
                     self.context.parent()?;
                     self.require_landing_transition(req, &s.plan, &t)?;
@@ -2410,6 +2479,7 @@ impl<'a> Plan<'a> {
             t.remove("repair_feedback_sha256");
         }
         t.remove("review_evidence");
+        t.remove(candidate_review::ACCEPTANCE);
         if !self.context.panel_main_attempt.is_empty() && receipt_id(&self.context.participant, 80)
         {
             t.set("claimed_by_participant", string(&self.context.participant))?;
@@ -2500,6 +2570,9 @@ impl<'a> Plan<'a> {
                     0
                 },
             )?;
+        }
+        if req.has("allow-verifier-change") {
+            crate::candidate_review::verifier_consent(&mut task, &Value::Bool(true))?;
         }
         if !found.is_empty() {
             task.set("discovered_from", string(found))?;
@@ -3138,7 +3211,7 @@ impl<'a> Plan<'a> {
     }
     /// Freeze the selected review and its evidence before passing it to landing.
     pub fn landing_review_fence(&self, snapshot: &Value, base: &str) -> Result<ReviewFence> {
-        let lease = DelegateBinding::parse(&json::canonical(&object([
+        let mut lease = DelegateBinding::parse(&json::canonical(&object([
             ("schema", number(1)),
             ("plan_id", snapshot.get("plan_id").clone()),
             ("task_id", snapshot.get("id").clone()),
@@ -3150,21 +3223,42 @@ impl<'a> Plan<'a> {
         self.context.parent()?;
         self.locked(false, None, || {
             let current = self.load()?;
-            let task = current.task(lease.task_id())?;
+            let mut task = current.task(lease.task_id())?.clone();
+            if candidate_review::required(&task)? {
+                current.require_contract()?;
+                require(
+                    crate::contracts::stale(&current.registry, &task)?.is_empty(),
+                    "candidate review task contracts became stale before landing",
+                )?;
+            }
+            require(
+                current.plan.get("plan_id") == lease.0.get("plan_id")
+                    && json::hash(&task)? == lease.0.text("task_sha256"),
+                "Plan landing review changed before proof selection",
+            )?;
             let report = self.evidence_read(task.text("artifact"), MAX_PATCH)?;
             let patch = self.evidence_read(task.text("patch"), MAX_PATCH)?;
             require(
                 !report.is_empty() && !patch.is_empty(),
                 "review evidence is empty",
             )?;
+            let patch_sha256 = json::sha(&patch);
+            candidate_review::prepare_landing(
+                self,
+                current.plan.text("plan_id"),
+                &mut task,
+                base,
+                &patch_sha256,
+            )?;
+            lease.0.set("task_sha256", string(json::hash(&task)?))?;
             let expected = ReviewFence {
                 lease,
                 report_sha256: json::sha(&report),
-                patch_sha256: json::sha(&patch),
+                patch_sha256,
             };
-            self.require_landing_review(&current.plan, task, &expected)?;
+            self.require_landing_review(&current.plan, &task, &expected)?;
             self.delegate_review_evidence(
-                task,
+                &task,
                 expected.patch_sha256(),
                 DelegateBase::AncestorOf(base),
             )?;
@@ -3176,10 +3270,20 @@ impl<'a> Plan<'a> {
         self.context.parent()?;
         self.locked(false, None, || {
             let mut s = self.load()?;
-            let task = s.task(expected.task_id())?.clone();
+            let mut task = s.task(expected.task_id())?.clone();
+            if candidate_review::required(&task)? {
+                s.require_contract()?;
+            }
             require(
                 crate::contracts::stale(&s.registry, &task)?.is_empty(),
                 "Plan landing contracts became stale before admission",
+            )?;
+            candidate_review::prepare_landing(
+                self,
+                s.plan.text("plan_id"),
+                &mut task,
+                expected.base_sha(),
+                expected.patch_sha256(),
             )?;
             self.require_landing_review(&s.plan, &task, expected)?;
             self.delegate_review_evidence(
@@ -3218,13 +3322,26 @@ impl<'a> Plan<'a> {
         task_id: &str,
         expected: Option<&ReviewFence>,
         patch_sha256: &str,
+        base: &str,
     ) -> Result<()> {
         self.check_landing_result(
             &snapshot.plan,
             snapshot.task(task_id)?,
             expected,
             patch_sha256,
+            base,
         )
+    }
+
+    pub fn check_candidate_landing_commit(&self, task_id: &str, commit: &str) -> Result<()> {
+        let snapshot = self.load()?;
+        let task = snapshot.task(task_id)?;
+        if candidate_review::required(task)? {
+            let candidate =
+                candidate_review::replay_acceptance(self, snapshot.plan.text("plan_id"), task)?;
+            candidate_review::check_commit(self, &candidate, commit)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn check_landing_result(
@@ -3233,7 +3350,21 @@ impl<'a> Plan<'a> {
         task: &Value,
         expected: Option<&ReviewFence>,
         patch_sha256: &str,
+        base: &str,
     ) -> Result<()> {
+        if candidate_review::required(task)? {
+            require(
+                task.text("state") == "done"
+                    && candidate_review::completion_verified(self, plan.text("plan_id"), task)?,
+                Snapshot::unverified_reason(task),
+            )?;
+            let proof = candidate_review::replay_acceptance(self, plan.text("plan_id"), task)?;
+            require(
+                base == proof.evidence().text("base_sha")
+                    && patch_sha256 == proof.evidence().get("patch").text("sha256"),
+                "completed landing differs from the accepted candidate",
+            )?;
+        }
         let Some(expected) = expected else {
             return require(
                 task.opt(LANDING_REVIEW_SHA256).is_none(),
@@ -3250,14 +3381,12 @@ impl<'a> Plan<'a> {
         )
     }
 
-    fn land(&self, req: &Request, t: &mut Value, plan: &Value) -> Result<()> {
+    fn land(&self, req: &Request, t: &mut Value, snapshot: &Snapshot) -> Result<()> {
+        let plan = &snapshot.plan;
         let review = req
             .has("expected-review-binding")
             .then(|| ReviewFence::parse(req.value("expected-review-binding")?.as_bytes()))
             .transpose()?;
-        if let Some(expected) = &review {
-            self.require_landing_review(plan, t, expected)?;
-        }
         require(
             t.text("state") == "review",
             format!(
@@ -3306,6 +3435,18 @@ impl<'a> Plan<'a> {
                 .is_none_or(|review| review.patch_sha256() == expected),
             "Plan landing patch differs from its exact reviewed binding",
         )?;
+        if candidate_review::required(t)? {
+            snapshot.require_contract()?;
+            require(
+                crate::contracts::stale(&snapshot.registry, t)?.is_empty(),
+                "candidate review task contracts became stale before landing",
+            )?;
+            let base = self.git().text(&["rev-parse", "HEAD"])?;
+            candidate_review::prepare_landing(self, plan.text("plan_id"), t, &base, expected)?;
+        }
+        if let Some(review) = &review {
+            self.require_landing_review(plan, t, review)?;
+        }
         if t.opt("delegate_result").is_some() {
             let live_head;
             let target_base = match &review {
@@ -3343,9 +3484,58 @@ impl<'a> Plan<'a> {
         }
         t.set("state", string("landing"))
     }
+    /// Preview the canonical Finish transition without writing the Plan.
+    pub fn preview_panel_finish(
+        &self,
+        plan_id: &str,
+        task_id: &str,
+        task_sha256: &str,
+        commit: &str,
+    ) -> Result<Value> {
+        self.context.parent()?;
+        require(
+            self.context.canonical(),
+            "Panel Finish requires the canonical Plan",
+        )?;
+        self.locked(false, None, || {
+            let mut snapshot = self.load()?;
+            let mut task = snapshot.task(task_id)?.clone();
+            require(
+                snapshot.plan.text("plan_id") == plan_id
+                    && json::hash(&task)? == task_sha256
+                    && task.opt("panel_accept").is_some(),
+                "Panel Finish task authority changed before validation",
+            )?;
+            let request = Request::new(Action::Finish)
+                .with("id", task_id)
+                .with("lease-id", task.text("lease_id"))
+                .with("landed-commit", commit);
+            self.finish(&request, &mut snapshot, &mut task)?;
+            Ok(task.get("landing").clone())
+        })
+    }
+
     fn finish(&self, req: &Request, s: &mut Snapshot, t: &mut Value) -> Result<bool> {
         self.lease(req, t)?;
         self.verify_review_evidence(t)?;
+        let strict = candidate_review::required(t)?;
+        let candidate = if strict {
+            require(
+                crate::contracts::stale(&s.registry, t)?.is_empty(),
+                "candidate review task contracts became stale before finish",
+            )?;
+            require(
+                t.text("state") != "done" || s.verified_done(t),
+                "candidate review completion receipt is missing or invalid",
+            )?;
+            Some(candidate_review::replay_acceptance(
+                self,
+                s.plan.text("plan_id"),
+                t,
+            )?)
+        } else {
+            None
+        };
         if let Some(commit) = req.values.get("landed-commit") {
             let commit = commit
                 .to_str()
@@ -3379,6 +3569,10 @@ impl<'a> Plan<'a> {
             evidence(req, t)?;
             self.verify_review_evidence(t)?;
             let proof = crate::completion::commit_landing(self, commit, None)?;
+            if let Some(candidate) = &candidate {
+                candidate_review::check_commit(self, candidate, commit)?;
+                candidate_review::replay_acceptance(self, s.plan.text("plan_id"), t)?;
+            }
             if let Some(record) = t.opt("panel_accept") {
                 require(
                     t.text("review_lease_id") == t.text("lease_id"),
@@ -3449,7 +3643,36 @@ impl<'a> Plan<'a> {
             )?;
             t.set("landing", proof.landing)?;
             t.set("state", string("done"))?;
+            if strict {
+                candidate_review::record_completion(s.plan.text("plan_id"), t)?;
+            }
             return Ok(false);
+        }
+        if let Some(candidate) = &candidate {
+            if t.text("state") == "done" {
+                require(
+                    t.opt("landing").is_none() && req.text("lease-id")? == t.text("lease_id"),
+                    "strict finish replay requires the exact patch landing lease",
+                )?;
+                let mut original = t.clone();
+                original.set("state", string("landing"))?;
+                original.set("patch", candidate.frozen_task().get("patch").clone())?;
+                // Recovery can replay after HEAD advances. Compare the stored
+                // fence and receipts without requiring the old checkout.
+                self.check_landing_transition(req, &s.plan, &original)?;
+                if req.has("expected-review-binding") {
+                    require(
+                        json::receipt_digest(t)?
+                            == req.value("expected-landing-done-receipt-sha256")?,
+                        "completed strict landing differs from the expected done receipt",
+                    )?;
+                }
+                let mut replay = t.clone();
+                evidence(req, &mut replay)?;
+                require(replay == *t, "completed strict landing evidence changed")?;
+                return Ok(true);
+            }
+            candidate_review::check_applied(self, candidate)?;
         }
         require(
             t.text("state") == "landing",
@@ -3476,6 +3699,10 @@ impl<'a> Plan<'a> {
             )?;
         }
         self.verify_review_evidence(&done)?;
+        if candidate.is_some() {
+            candidate_review::replay_acceptance(self, s.plan.text("plan_id"), &done)?;
+            candidate_review::record_completion(s.plan.text("plan_id"), &mut done)?;
+        }
         if req.has("refreeze-acceptance") {
             self.refreeze(req, s, t, req.value("expected-landing-receipt-sha256")?)?;
         }
@@ -3483,6 +3710,22 @@ impl<'a> Plan<'a> {
         Ok(false)
     }
     fn require_landing_transition(
+        &self,
+        req: &Request,
+        plan: &Value,
+        task: &Value,
+    ) -> Result<Option<ReviewFence>> {
+        let proof = self.check_landing_transition(req, plan, task)?;
+        if let Some(proof) = &proof {
+            require(
+                self.git().text(&["rev-parse", "HEAD"])? == proof.base_sha(),
+                "Plan landing base changed before terminal transition",
+            )?;
+        }
+        Ok(proof)
+    }
+
+    fn check_landing_transition(
         &self,
         req: &Request,
         plan: &Value,
@@ -3506,10 +3749,6 @@ impl<'a> Plan<'a> {
         if let Some(proof) = &proof {
             proof.require_task(plan, task, "landing")?;
             proof.require_landing_stamp(task)?;
-            require(
-                self.git().text(&["rev-parse", "HEAD"])? == proof.base_sha(),
-                "Plan landing base changed before terminal transition",
-            )?;
         }
         Ok(proof)
     }
@@ -3934,6 +4173,15 @@ impl<'a> Plan<'a> {
         record: &Value,
     ) -> Result<Option<Value>> {
         let composed = record.get("schema").is_int(2);
+        if candidate_review::required(t)? {
+            require(
+                !composed,
+                "strict candidate review requires one accepted candidate tree",
+            )?;
+            if t.opt("panel_accept").is_some() {
+                candidate_review::replay_acceptance(self, plan.text("plan_id"), t)?;
+            }
+        }
         json::keys(
             record,
             &[
@@ -4187,6 +4435,8 @@ pub(crate) fn clear_claim(s: &mut Snapshot, t: &mut Value) -> Result<()> {
     t.remove("review_evidence");
     t.remove("repair_feedback_sha256");
     t.remove(LANDING_REVIEW_SHA256);
+    t.remove(candidate_review::ACCEPTANCE);
+    t.remove(candidate_review::COMPLETION_SHA256);
     Ok(())
 }
 fn delegate_lock_error(error: oms_lock::Error) -> crate::Error {
@@ -5046,6 +5296,7 @@ mod tests {
             "task",
             Some(&fence),
             index.text("patch_sha256"),
+            &moved_head,
         )
         .unwrap();
 

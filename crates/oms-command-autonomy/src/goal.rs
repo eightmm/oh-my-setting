@@ -468,7 +468,13 @@ pub(crate) fn completed_landing_from_snapshot<'a>(
             oms_command_plan::ReviewFence::parse(&oms_command_plan::json::canonical(value)?)
         })
         .transpose()?;
-    plan.check_landing_done(snapshot, id, proof.as_ref(), &patch_hash)?;
+    plan.check_landing_done(
+        snapshot,
+        id,
+        proof.as_ref(),
+        &patch_hash,
+        intent.text("base_sha"),
+    )?;
     Ok(terminal)
 }
 fn changed_paths(ctx: &Context<'_>, base: &str, tree: &str) -> Result<Vec<String>> {
@@ -587,6 +593,8 @@ fn commit_intent(ctx: &Context<'_>, intent: &Value) -> Result<String> {
         "worktree changed before publication",
     )?;
     let commit = if already {
+        ctx.plan()?
+            .check_candidate_landing_commit(value::text(intent, "task_id"), &head)?;
         head.clone()
     } else {
         let title = value::text(intent, "title");
@@ -1021,12 +1029,25 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             "--commit-task requires an already-landed task",
         )?;
         let receipt = completed_landing(ctx, id, None)?;
+        let base = value::text(&receipt, "base_sha").to_owned();
         if ctx.clean().is_ok() {
+            if current.get("candidate_review_requirement").is_some() {
+                let history = ctx.git(&[
+                    "rev-list",
+                    "--first-parent",
+                    "--reverse",
+                    "--ancestry-path",
+                    &format!("{base}..HEAD"),
+                ])?;
+                let commit = history.lines().next().ok_or_else(|| {
+                    Error::new(3, "exact candidate landing commit is unavailable")
+                })?;
+                ctx.plan()?.check_candidate_landing_commit(id, commit)?;
+            }
             return Ok(Output::text(format!(
                 "goal-drive: landed task={id} already committed"
             )));
         }
-        let base = value::text(&receipt, "base_sha").to_owned();
         let reference = ctx.git(&["symbolic-ref", "--quiet", "HEAD"])?;
         let intent = prepare_intent(
             ctx,

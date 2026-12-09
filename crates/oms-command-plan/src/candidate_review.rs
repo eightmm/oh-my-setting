@@ -9,6 +9,58 @@ use std::path::{Component, Path, PathBuf};
 
 pub const PROOF_DIRECTORY: &str = ".oms/artifacts/candidate-review-proofs-v1";
 const INDEX: &str = ".oms/artifacts/index.jsonl";
+pub const VERSION: u64 = 1;
+pub(crate) const REQUIREMENT: &str = "candidate_review_requirement";
+pub(crate) const ACCEPTANCE: &str = "candidate_review_acceptance";
+pub(crate) const COMPLETION_SHA256: &str = "candidate_review_completion_sha256";
+
+#[derive(Clone, Debug)]
+pub struct CandidateReviewRequirement(String);
+
+impl CandidateReviewRequirement {
+    pub fn gate(contract_sha256: &str) -> Result<Self> {
+        require(
+            json::hex(contract_sha256, 64),
+            "invalid candidate review admission contract digest",
+        )?;
+        Ok(Self(contract_sha256.to_owned()))
+    }
+
+    pub fn value(&self) -> Value {
+        object([
+            ("version", json::number(VERSION as i128)),
+            ("mode", string("gate")),
+            ("admission_contract_sha256", string(&self.0)),
+        ])
+    }
+}
+
+pub(crate) fn required(task: &Value) -> Result<bool> {
+    let Some(requirement) = task.opt(REQUIREMENT) else {
+        return Ok(false);
+    };
+    same_value(
+        requirement,
+        &CandidateReviewRequirement::gate(requirement.text("admission_contract_sha256"))?.value(),
+        "unsupported candidate review requirement",
+    )?;
+    Ok(true)
+}
+
+pub(crate) fn verifier_consent(task: &mut Value, consent: &Value) -> Result<()> {
+    require(
+        matches!(consent, Value::Bool(_)),
+        "allow_verifier_change must be a boolean",
+    )?;
+    task.set("allow_verifier_change", consent.clone())
+}
+
+pub(crate) fn forbid_alternate_completion(task: &Value) -> Result<()> {
+    require(
+        !required(task)?,
+        "candidate review required: task must complete through canonical landing",
+    )
+}
 
 fn verifier_paths(command: &str, root: &Path) -> Result<BTreeSet<PathBuf>> {
     // shlex handles quoting and escaping. Separate unquoted shell operators
@@ -306,6 +358,10 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
         "candidate requires canonical Plan Review",
     )?;
     let retained = task.get("delegate_result");
+    require(
+        retained.object().is_ok(),
+        "candidate review required: missing retained native delegate review provenance",
+    )?;
     let index = source.retained_delegate_index(task, retained)?;
     let issue = index.get("plan_binding");
     DelegateBinding::parse(&json::canonical(issue)?)?;
@@ -532,7 +588,7 @@ pub fn expected_frozen_candidate(
     room: &Value,
 ) -> Result<CandidateBinding> {
     require(
-        source.load()?.plan.text("plan_id") == plan_id,
+        source.stored_plan_id()? == plan_id,
         "frozen candidate belongs to a different canonical Plan",
     )?;
     derive(source, plan_id, task, room.clone())
@@ -867,6 +923,217 @@ fn passing_gate(
     ]))
 }
 
+fn acceptance(gate: &Value) -> Result<Value> {
+    let proof = gate.get("proof");
+    Ok(object([
+        (
+            "input_task_sha256",
+            string(json::hash(gate.get("frozen_task"))?),
+        ),
+        ("outcome_event_id", gate.get("event_id").clone()),
+        (
+            "proof",
+            object([
+                ("path", proof.get("path").clone()),
+                ("sha256", proof.get("sha256").clone()),
+            ]),
+        ),
+        ("disposition", proof.get("disposition").clone()),
+        ("frozen_task", gate.get("frozen_task").clone()),
+        ("room", gate.get("room").clone()),
+    ]))
+}
+
+pub(crate) fn record_acceptance(task: &mut Value, gate: &Value) -> Result<()> {
+    if required(task)? {
+        task.set(ACCEPTANCE, acceptance(gate)?)?;
+    }
+    Ok(())
+}
+
+fn completion_digest(plan_id: &str, task: &Value) -> Result<String> {
+    json::hash(&object([
+        ("plan_id", string(plan_id)),
+        ("done_receipt_sha256", string(json::receipt_digest(task)?)),
+    ]))
+}
+
+/// Seal the exact proof and landing fields after Finish has replayed them.
+pub(crate) fn record_completion(plan_id: &str, task: &mut Value) -> Result<()> {
+    task.set(COMPLETION_SHA256, string(completion_digest(plan_id, task)?))
+}
+
+pub(crate) fn completion_verified(source: &Plan<'_>, plan_id: &str, task: &Value) -> Result<bool> {
+    let stamp = task.text(COMPLETION_SHA256);
+    if !source.context.canonical()
+        || !json::hex(stamp, 64)
+        || stamp != completion_digest(plan_id, task)?
+    {
+        return Ok(false);
+    }
+    let proof = task.get(ACCEPTANCE).get("proof");
+    let path = proof.text("path");
+    let digest = proof.text("sha256");
+    if !std::path::Path::new(path).starts_with(PROOF_DIRECTORY)
+        || crate::decision::relative(path).is_err()
+        || !json::hex(digest, 64)
+    {
+        return Ok(false);
+    }
+    let bytes = source
+        .store
+        .optional(path, MAX_JSON)
+        .map_err(|err| crate::Error {
+            code: err.code,
+            message: format!(
+                "cannot read candidate review completion proof for task {}: {err}",
+                task.text("id")
+            ),
+        })?;
+    Ok(bytes.is_some_and(|bytes| !bytes.is_empty() && json::sha(bytes) == digest))
+}
+
+/// Select the latest complete proof against R0 while the Plan writer lock is held.
+pub(crate) fn prepare_landing(
+    source: &Plan<'_>,
+    plan_id: &str,
+    task: &mut Value,
+    base: &str,
+    patch_sha256: &str,
+) -> Result<()> {
+    if !required(task)? {
+        return Ok(());
+    }
+    let expected = if task.opt(ACCEPTANCE).is_some() {
+        replay_acceptance(source, plan_id, task)?
+    } else {
+        let expected = current_candidate(source, task.text("id"))?;
+        same_value(
+            task,
+            expected.frozen_task(),
+            "candidate review input task changed",
+        )?;
+        let rows = source.store.rows(INDEX, false)?;
+        let (row, checked) = selected_outcome(source, &expected, &rows)?.ok_or_else(|| {
+            error("candidate review required: current candidate has no passing proof")
+        })?;
+        record_acceptance(
+            task,
+            &passing_gate(&expected, expected.value.text("event_id"), row, &checked)?,
+        )?;
+        expected
+    };
+    require(
+        expected.value.text("base_sha") == base
+            && expected.value.get("patch").text("sha256") == patch_sha256,
+        "candidate review required: landing base or patch differs from the accepted candidate",
+    )
+}
+
+pub(crate) fn replay_acceptance(
+    source: &Plan<'_>,
+    plan_id: &str,
+    task: &Value,
+) -> Result<CandidateBinding> {
+    let receipt = task.get(ACCEPTANCE);
+    let frozen = receipt.get("frozen_task");
+    require(
+        receipt.text("disposition") == "pass"
+            && receipt.text("input_task_sha256") == json::hash(frozen)?
+            && required(frozen)?
+            && task.opt("completion_kind").is_none()
+            && task.opt("completion_receipt").is_none(),
+        "candidate review required: missing or invalid accepted proof",
+    )?;
+    // These fields are owned by the landing transitions. The replacement
+    // patch path is checked by digest below. Everything else still equals R0.
+    let mut current = task.clone();
+    for field in [
+        ACCEPTANCE,
+        COMPLETION_SHA256,
+        "panel_accept",
+        "landing_review_sha256",
+        "state",
+        "updated",
+        "patch",
+        "history",
+        "pr",
+        "landing",
+    ] {
+        if let Some(value) = frozen.opt(field) {
+            current.set(field, value.clone())?;
+        } else {
+            current.remove(field);
+        }
+    }
+    same_value(
+        &current,
+        frozen,
+        "accepted candidate task or contract changed",
+    )?;
+    let expected = derive(source, plan_id, frozen, receipt.get("room").clone())?;
+    let rows = source.store.rows(INDEX, false)?;
+    let row = find_outcome(receipt.text("outcome_event_id"), &rows)?;
+    let checked = validate_candidate_review(source, &expected, row, Phase::AcceptedReplay)?;
+    let gate = passing_gate(&expected, expected.value.text("event_id"), row, &checked)?;
+    same_value(
+        receipt,
+        &acceptance(&gate)?,
+        "accepted candidate proof reference changed",
+    )?;
+    if let Some(record) = task.opt("panel_accept") {
+        same_value(
+            record.get("review_gate"),
+            &gate,
+            "Panel acceptance differs from the canonical candidate proof",
+        )?;
+    }
+    require(
+        json::sha(source.evidence_read(task.text("patch"), MAX_PATCH)?)
+            == expected.value.get("patch").text("sha256"),
+        "landing patch differs from the accepted candidate",
+    )?;
+    Ok(expected)
+}
+
+pub(crate) fn check_commit(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    commit: &str,
+) -> Result<()> {
+    require(
+        repository::commit(commit),
+        "candidate landing requires a full commit SHA",
+    )?;
+    let git = source.git();
+    let parents = git.text(&["rev-list", "--parents", "-n", "1", commit])?;
+    require(
+        parents
+            .split_ascii_whitespace()
+            .eq([commit, expected.value.text("base_sha")])
+            && git.text(&["rev-parse", &format!("{commit}^{{tree}}")])?
+                == expected.value.text("result_tree"),
+        "landed commit differs from the accepted candidate base or tree",
+    )
+}
+
+pub(crate) fn check_applied(source: &Plan<'_>, expected: &CandidateBinding) -> Result<()> {
+    let git = source.git();
+    let base = expected.value.text("base_sha");
+    require(
+        git.text(&["rev-parse", "HEAD"])? == base,
+        "candidate landing base changed before finish",
+    )?;
+    let index = ProductIndex::new(&git)?;
+    index.run(&git, &["read-tree", base], None)?;
+    index.run(&git, &["add", "-A", "--", "."], None)?;
+    let actual = index.run(&git, &["write-tree"], None)?;
+    require(
+        trim(&actual) == expected.value.text("result_tree").as_bytes(),
+        "applied tree differs from the accepted candidate",
+    )
+}
+
 /// Replay the proof pinned by an authenticated acceptance record.
 pub(crate) fn replay_gate(
     source: &Plan<'_>,
@@ -894,6 +1161,7 @@ pub(crate) fn replay_gate(
             "allowed_paths",
             "forbidden_paths",
             "allow_verifier_change",
+            REQUIREMENT,
         ]
         .iter()
         .all(|field| frozen.get(field) == task.get(field)),
@@ -914,7 +1182,10 @@ pub(crate) fn replay_gate(
 }
 
 fn pinned_outcome<'a>(gate: &Value, rows: &'a [Value]) -> Result<&'a Value> {
-    let event = gate.text("event_id");
+    find_outcome(gate.text("event_id"), rows)
+}
+
+fn find_outcome<'a>(event: &str, rows: &'a [Value]) -> Result<&'a Value> {
     require(
         receipt_id(event, 160),
         "accepted candidate lacks a pinned review outcome",
