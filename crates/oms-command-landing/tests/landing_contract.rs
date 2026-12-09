@@ -6292,6 +6292,11 @@ fi
 if [ -f "$HOME/view-fails" ] && [ "$1 $2" = "pr view" ]; then exit 1; fi
 if [ -f "$HOME/view-130" ] && [ "$1 $2" = "pr view" ]; then exit 130; fi
 if [ -f "$HOME/ready-130" ] && [ "$1 $2" = "pr ready" ]; then exit 130; fi
+if [ -f "$HOME/merge-view-fails" ] && [ "$1 $2" = "pr view" ] && [ "${!#}" = state,mergeCommit ]; then exit 1; fi
+if [ -f "$HOME/race-view" ] && [ "$1 $2" = "pr view" ] && [ "${!#}" = "$(< "$HOME/race-fields")" ]; then
+  n=$(( $(< "$HOME/race-view") - 1 )); printf '%s\n' "$n" > "$HOME/race-view"
+  if [ "$n" = 0 ]; then git --git-dir='@BARE@' update-ref refs/heads/main "$(< "$HOME/race-to")"; fi
+fi
 if [ -f "$HOME/merge-view" ] && [ "$1 $2" = "pr view" ] && [ "${!#}" = state,mergeCommit ]; then
   printf '{"state":"MERGED","mergeCommit":{"oid":"%s"}}\n' "$(git --git-dir='@BARE@' rev-parse refs/heads/main)"
   exit 0
@@ -7011,14 +7016,176 @@ fn pinned_land_refuses_a_target_moved_to_a_contained_commit() {
     assert_eq!(f.target(), first);
 }
 
+impl ExactHeadCrash {
+    /// The reviewed head one commit past `first`, which the target may
+    /// later reach; the frozen base stays `main_before`.
+    fn contained() -> (Self, String) {
+        let mut f = Self::prepared();
+        let first = f.head.clone();
+        f.head = f
+            .iso
+            .commit_as(&f.repo, "more.txt", "more\n", &["feat: more", "Reason."]);
+        f.iso.git(
+            &f.repo,
+            &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+        );
+        f.forge(&f.head.clone(), "OPEN", &f.main_before.clone(), true);
+        let home = f.iso.home.path();
+        fs::write(home.join("merge-exit"), "0").unwrap();
+        fs::write(home.join("merge-view"), "").unwrap();
+        (f, first)
+    }
+}
+
+#[test]
+fn pinned_land_rereads_the_target_before_the_merge_request() {
+    // The target reaches a commit the reviewed head contains right after the
+    // last PR read before `gh pr merge`. GitHub's merge pins only the head.
+    let fields = "number,url,state,headRefOid,headRefName,baseRefName,isCrossRepository,isDraft";
+    let (baseline, _) = ExactHeadCrash::contained();
+    let landed = baseline.land_pinned(&baseline.pinned("true"));
+    assert!(matches!(&landed, Ok((0, _, _))), "{landed:?}");
+    let calls = baseline.gh_calls();
+    let before_merge = calls.split("pr merge").next().unwrap();
+    let reads = before_merge
+        .lines()
+        .filter(|l| l.starts_with("pr view") && l.ends_with(fields))
+        .count();
+    assert!(reads > 0 && calls.contains("pr merge"), "{calls}");
+
+    let (mut f, first) = ExactHeadCrash::contained();
+    let home = f.iso.home.path();
+    fs::write(home.join("race-view"), reads.to_string()).unwrap();
+    fs::write(home.join("race-fields"), fields).unwrap();
+    fs::write(home.join("race-to"), &first).unwrap();
+    let pinned = f.pinned("true");
+    let landed = f.land_pinned(&pinned).expect("land returns");
+    assert_eq!(landed.0, 1, "{landed:?}");
+    assert_eq!(f.target(), first, "the race fired");
+    assert!(!f.gh_calls().contains("pr merge"), "{}", f.gh_calls());
+    let row = V::parse(&fs::read(f.receipt_path()).unwrap()).unwrap();
+    assert_eq!(row.get("state").text(), Some("failed"));
+    assert_eq!(row.get("merge").get("state").text(), Some("not-requested"));
+    // Nothing was requested, so the frozen owner parks rather than waits.
+    f.bind_intent();
+    assert_eq!(
+        f.observe("feature", "7", Some(&pinned[0])).1,
+        r#"Unknown { reason: "receipt-state-unaccepted" }"#
+    );
+}
+
+#[test]
+fn pinned_merge_onto_another_base_is_never_verified() {
+    // The target moves inside `gh pr merge`, after every check land can make:
+    // GitHub merges the same tree onto a base other than the frozen one.
+    let mut f = ExactHeadCrash::prepared();
+    let home = f.iso.home.path().to_owned();
+    fs::write(home.join("merge-exit"), "0").unwrap();
+    fs::write(home.join("merge-view"), "").unwrap();
+    fs::write(home.join("gh.pr.moved"), "").unwrap();
+    let pinned = f.pinned("true");
+    let landed = f.land_pinned(&pinned).expect("land returns");
+    assert_eq!(landed.0, 1, "{landed:?}");
+    assert!(landed.1.contains("--expected-base"), "{landed:?}");
+    let merge = f.target();
+    let parent = f
+        .iso
+        .git_out(&f.bare, &["rev-parse", &format!("{merge}^1")]);
+    assert_ne!(parent, f.main_before);
+    f.bind_intent();
+    let path = f.receipt_path();
+    let saved = fs::read(&path).unwrap();
+    let row = V::parse(&saved).unwrap();
+    assert_eq!(row.get("state").text(), Some("failed"));
+    assert_eq!(row.get("merge").get("commit").text(), Some(merge.as_str()));
+    let stamp = row.get("request").text().unwrap().to_owned();
+    f.forge(&f.head, "MERGED", &merge, true);
+    f.iso.git(&f.repo, &["fetch", "-q", "origin", "main"]);
+    strip_group_world_write(&f.repo);
+    fs::set_permissions(f.repo.join(".git"), fs::Permissions::from_mode(0o775)).unwrap();
+    let unknown = r#"Unknown { reason: "merged-onto-other-base" }"#;
+    assert_eq!(f.observe("feature", "7", Some(&stamp)).1, unknown);
+    // A receipt claiming success gets the same parent proof from the owner;
+    // the CLI verdict, which has no frozen base, is unchanged.
+    let mut passed = row.clone();
+    passed.set("state", "passed");
+    passed.set(
+        "update",
+        obj([("rc", "skipped".into()), ("reason", "disabled".into())]),
+    );
+    fs::write(&path, passed.json(false).unwrap()).unwrap();
+    assert_eq!(f.observe("feature", "7", Some(&stamp)).1, unknown);
+    assert_eq!(f.reconcile().1.as_deref(), Some("verified"));
+    assert_eq!(f.gh_calls().matches("pr merge").count(), 1);
+}
+
+#[test]
+fn pinned_owner_never_adopts_a_same_stamp_receipt_from_another_base() {
+    // The owner froze its intent at `main_before` and died before dispatch.
+    // The target then reached `first`, and a manual land of the same PR and
+    // head (same stamp, no base pin) lost its merge response.
+    let (mut f, first) = ExactHeadCrash::contained();
+    let home = f.iso.home.path().to_owned();
+    fs::write(home.join("merge-exit"), "1").unwrap();
+    let pinned = f.pinned("true");
+    f.iso
+        .git(&f.bare, &["update-ref", "refs/heads/main", &first]);
+    let at = pinned.iter().position(|a| a == "--expected-base").unwrap();
+    let manual: Vec<&str> = pinned[1..]
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i + 1 != at && *i + 1 != at + 1)
+        .map(|(_, a)| a.as_str())
+        .collect();
+    let landed = f.land(&manual).expect("land returns");
+    assert_eq!(landed.0, 1, "{landed:?}");
+    f.bind_intent();
+    let path = f.receipt_path();
+    let saved = fs::read(&path).unwrap();
+    let row = V::parse(&saved).unwrap();
+    assert_eq!(row.get("request").text(), Some(pinned[0].as_str()));
+    assert_eq!(row.get("gate").get("base").text(), Some(first.as_str()));
+    assert_eq!(row.get("state").text(), Some("failed"));
+    assert_eq!(row.get("merge").get("state").text(), Some("requested"));
+    let merge = f.target();
+    f.forge(&f.head, "MERGED", &merge, true);
+    f.iso.git(&f.repo, &["fetch", "-q", "origin", "main"]);
+    strip_group_world_write(&f.repo);
+    fs::set_permissions(f.repo.join(".git"), fs::Permissions::from_mode(0o775)).unwrap();
+    assert_eq!(
+        f.observe("feature", "7", Some(&pinned[0])).1,
+        r#"Unknown { reason: "receipt-base-differs" }"#
+    );
+    // Even a receipt naming the frozen base needs the merge on that base.
+    let mut renamed = row.clone();
+    let mut gate = renamed.get("gate").clone();
+    gate.set("base", f.main_before.as_str());
+    renamed.set("gate", gate);
+    fs::write(&path, renamed.json(false).unwrap()).unwrap();
+    assert_eq!(
+        f.observe("feature", "7", Some(&pinned[0])).1,
+        r#"Unknown { reason: "merged-onto-other-base" }"#
+    );
+    assert_eq!(f.gh_calls().matches("pr merge").count(), 1);
+}
+
 #[test]
 fn pinned_land_lost_merge_response_is_reconciled_read_only() {
     // (a) GitHub applies the merge and gh exits 1; (b) the merge is
-    // confirmed, then the target fetch fails.
-    for fetch_fails in [false, true] {
+    // confirmed, then the target fetch fails; (c) gh exits 0 and the
+    // following PR read fails, which leaves the dispatch checkpoint.
+    for case in ["gh-exit", "fetch-fails", "view-lost"] {
+        let fetch_fails = case == "fetch-fails";
         let mut f = ExactHeadCrash::prepared();
         let home = f.iso.home.path().to_owned();
-        fs::write(home.join("merge-exit"), if fetch_fails { "0" } else { "1" }).unwrap();
+        fs::write(
+            home.join("merge-exit"),
+            if case == "gh-exit" { "1" } else { "0" },
+        )
+        .unwrap();
+        if case == "view-lost" {
+            fs::write(home.join("merge-view-fails"), "").unwrap();
+        }
         if fetch_fails {
             fs::write(home.join("merge-view"), "").unwrap();
             fs::write(home.join("git-fail"), "fetch.writeCommitGraph=false").unwrap();
@@ -7039,7 +7206,11 @@ fn pinned_land_lost_merge_response_is_reconciled_read_only() {
             assert_eq!(row.get("merge").get("commit").text(), Some(merge.as_str()));
             assert_eq!(row.get("update").get("reason").text(), Some("not-reached"));
         } else {
-            assert_eq!(row.get("merge").get("state").text(), Some("requested"));
+            assert_eq!(
+                row.get("merge").get("state").text(),
+                Some("requested"),
+                "{case}"
+            );
         }
         let stamp = row.get("request").text().unwrap().to_owned();
         assert_eq!(pinned[0], stamp);
@@ -7048,7 +7219,7 @@ fn pinned_land_lost_merge_response_is_reconciled_read_only() {
         assert_eq!(
             f.observe("feature", "7", Some(&stamp)).1,
             r#"Unknown { reason: "receipt-state-unaccepted" }"#,
-            "{fetch_fails}"
+            "{case}"
         );
         f.forge(&f.head, "MERGED", &merge, true);
         f.iso.git(&f.repo, &["fetch", "-q", "origin", "main"]);
@@ -7065,7 +7236,7 @@ fn pinned_land_lost_merge_response_is_reconciled_read_only() {
                     r#"MergedVerified {{ request: "{stamp}", merge_commit: "{merge}", reviewed_tree: "{tree}", target_tip: "{merge}", run_id: "99", attempt: "1" }}"#
                 )
             ),
-            "{fetch_fails}"
+            "{case}"
         );
         // Only the frozen typed owner adopts these shapes; the CLI verdict is unchanged.
         assert_eq!(

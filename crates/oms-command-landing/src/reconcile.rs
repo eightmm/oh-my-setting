@@ -461,6 +461,7 @@ pub fn observe_delivery(
 /// Bind the frozen publication to local state before any GitHub call: the
 /// DL-00 intent digest and its head, tree, base, PR and exact remote URLs;
 /// before a dispatch also the checkout, which the land dispatch will publish from.
+/// Returns the frozen base, which the intent digest binds.
 #[allow(clippy::too_many_arguments)]
 fn bind_local(
     git: &Git<'_>,
@@ -471,14 +472,14 @@ fn bind_local(
     repository: &str,
     frozen: &Frozen<'_>,
     pre_dispatch: bool,
-) -> Result<Option<DeliveryObservation>> {
+) -> Result<std::result::Result<String, DeliveryObservation>> {
     use DeliveryObservation as D;
     let intent = match crate::review::saved_intent(git, frozen.head_branch, head) {
         Ok(intent) => intent,
         Err(e) if e.code == 130 => return Err(e),
         Err(_) => {
             crate::check(git.interrupted)?;
-            return Ok(Some(D::Unknown {
+            return Ok(Err(D::Unknown {
                 reason: "intent-unreadable",
             }));
         }
@@ -492,10 +493,10 @@ fn bind_local(
         || string(&intent, "remote") != remote
         || !string(&intent, "repo_slug").eq_ignore_ascii_case(repository)
     {
-        return Ok(Some(D::refused("intent-mismatch")));
+        return Ok(Err(D::refused("intent-mismatch")));
     }
     if string(&intent, "phase") != "complete" {
-        return Ok(Some(D::Unknown {
+        return Ok(Err(D::Unknown {
             reason: "intent-not-published",
         }));
     }
@@ -504,7 +505,7 @@ fn bind_local(
     if intent.get("pr_number").py() != number.to_string()
         || string(&intent, "pr_url") != format!("https://github.com/{repository}/pull/{number}")
     {
-        return Ok(Some(D::refused("intent-mismatch")));
+        return Ok(Err(D::refused("intent-mismatch")));
     }
     // Land fetches through the fetch URL and pushes through the push URL.
     let fetch = match git.text(&["remote", "get-url", "--all", remote]) {
@@ -512,11 +513,11 @@ fn bind_local(
         Err(e) if e.code == 130 => return Err(e),
         Err(_) => {
             crate::check(git.interrupted)?;
-            return Ok(Some(D::refused("destination-unreadable")));
+            return Ok(Err(D::refused("destination-unreadable")));
         }
     };
     if fetch != string(&intent, "fetch_url") || destination != string(&intent, "push_url") {
-        return Ok(Some(D::refused("destination-changed")));
+        return Ok(Err(D::refused("destination-changed")));
     }
     let object = format!("{head}^{{tree}}");
     let args = [
@@ -531,27 +532,27 @@ fn bind_local(
         Err(e) if e.code == 130 => return Err(e),
         Err(_) => {
             crate::check(git.interrupted)?;
-            return Ok(Some(D::Unknown {
+            return Ok(Err(D::Unknown {
                 reason: "reviewed-head-not-local",
             }));
         }
     };
     if reviewed_tree != tree {
-        return Ok(Some(D::refused("reviewed-tree-mismatch")));
+        return Ok(Err(D::refused("reviewed-tree-mismatch")));
     }
     match ancestor(git, &base, head)? {
         Some(true) if base != head => {}
-        Some(_) => return Ok(Some(D::refused("base-not-ancestor"))),
+        Some(_) => return Ok(Err(D::refused("base-not-ancestor"))),
         None => {
-            return Ok(Some(D::Unknown {
+            return Ok(Err(D::Unknown {
                 reason: "reachability-unreadable",
             }));
         }
     }
-    if pre_dispatch {
-        return local_checkout(git, head);
+    if pre_dispatch && let Some(observation) = local_checkout(git, head)? {
+        return Ok(Err(observation));
     }
-    Ok(None)
+    Ok(Ok(base))
 }
 
 /// The checkout a land dispatch publishes from: HEAD at the reviewed head
@@ -773,13 +774,14 @@ fn observe(
             .is_some_and(|path| path == repository || path.strip_suffix(".git") == Some(repository))
     });
     need!(canonical, R, "destination-not-github");
+    let mut frozen_base = None;
     if let Some(frozen) = frozen {
         need!(
             repository.eq_ignore_ascii_case(frozen.repository),
             R,
             "destination-changed"
         );
-        if let Some(observation) = bind_local(
+        match bind_local(
             git,
             head,
             remote,
@@ -789,7 +791,8 @@ fn observe(
             frozen,
             request.is_none(),
         )? {
-            return typed(observation);
+            Ok(base) => frozen_base = Some(base),
+            Err(observation) => return typed(observation),
         }
     }
     if let (Some(frozen), None) = (frozen, request) {
@@ -1035,6 +1038,19 @@ fn observe(
             ("successor_request", successor.into()),
         ])));
     }
+    // The stamp omits the base: a same-stamp receipt recorded from another
+    // base is not the frozen dispatch.
+    if let Some(base) = frozen_base.as_deref() {
+        let recorded: Vec<&str> = [row.get("push").get("base"), row.get("gate").get("base")]
+            .into_iter()
+            .filter_map(|v| v.text())
+            .collect();
+        if recorded.is_empty() || recorded.iter().any(|b| *b != base) {
+            return typed(DeliveryObservation::Unknown {
+                reason: "receipt-base-differs",
+            });
+        }
+    }
     let pr_url = string(&row, "pr_url");
     need!(
         row.get("pr_number").integer(true) && !pr_url.is_empty(),
@@ -1157,6 +1173,22 @@ fn observe(
         let ancestry = ancestor(git, &merge, &tip)?;
         need!(ancestry.is_some(), U, "reachability-unreadable");
         need!(ancestry == Some(true), R, "merge-not-on-target");
+    }
+    // GitHub's merge pins only the head, so the target can move between the
+    // last check and the merge. Only a merge onto the frozen base delivers it.
+    if let Some(base) = frozen_base.as_deref() {
+        let object = format!("{merge}^1");
+        let parent = tri!(
+            c,
+            git.text(&["--no-replace-objects", "rev-parse", "--verify", &object]),
+            U,
+            "merge-parent-unreadable"
+        );
+        if parent != base {
+            return typed(DeliveryObservation::Unknown {
+                reason: "merged-onto-other-base",
+            });
+        }
     }
     let tree = |sha: &str| {
         git.text(&[

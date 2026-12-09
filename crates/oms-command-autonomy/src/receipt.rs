@@ -2401,7 +2401,15 @@ fn decide(
     raw: &[u8],
     wait_input: Option<Value>,
 ) -> Result<Output> {
-    live_binding(ctx, row, row["stage"] != "publishing")?;
+    let action = args.required("action")?;
+    // Read-only inspection binds a publication like status does; every
+    // other action still requires the current base.
+    let current_base = if action == "inspect" {
+        row["stage"] != "publishing" && row.get("publication").is_none()
+    } else {
+        row["stage"] != "publishing"
+    };
+    live_binding(ctx, row, current_base)?;
     options_match(args, row)?;
     let decision = adaptive::decision(ctx, row, raw)?;
     let expected = args.required("expected-decision-sha256")?;
@@ -2409,7 +2417,6 @@ fn decide(
         value::digest(expected) && expected == decision.sha256(),
         "autopilot decision changed; observe status again",
     )?;
-    let action = args.required("action")?;
     require(
         (row.get("publication").is_none()
             && row["stage"] != "publishing"
@@ -3168,10 +3175,13 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             ctx.append(".oms/plan/autopilot-reentries.jsonl", &record)?;
         }
         // Reenter never reapplies the proposal, but it keeps the fresh
-        // approval record the driving path writes.
+        // approval record the driving path writes. The receipt is not saved
+        // here, so the record carries the current time, not its last write.
         if args.action == "reenter" {
             let wake = std::env::var_os(WAKE_RESUME_ENV).is_some_and(|v| v == "1");
-            note_approval(ctx, &row, wake)?;
+            let mut approved = row.clone();
+            approved["updated"] = value::now().into();
+            note_approval(ctx, &approved, wake)?;
         }
         return resume_publication(ctx, &mut row, raw, Output::default());
     }
@@ -6140,6 +6150,8 @@ mod tests {
             seen: Mutex<Vec<Value>>,
             pinned_calls: AtomicUsize,
             pinned_crash: AtomicBool,
+            /// Only a read-only inspection reads discovery evidence.
+            inspecting: AtomicBool,
         }
         impl oms_command_plan::Services for Host {}
         impl crate::Services for Host {
@@ -6209,6 +6221,12 @@ mod tests {
                 command: &Invocation,
                 stop: &AtomicBool,
             ) -> Result<crate::CommandResult> {
+                if self.inspecting.load(SeqCst) {
+                    return match command.tool.as_str() {
+                        "agent-memory" => Ok((0, vec![], vec![])),
+                        other => Err(Error::new(127, format!("{other} unavailable"))),
+                    };
+                }
                 assert_eq!(command.tool, "land");
                 let receipt = value::parse(
                     &std::fs::read(command.cwd.join(".oms/plan/autopilot-run.json")).unwrap(),
@@ -6242,13 +6260,30 @@ mod tests {
         }
 
         let (dir, mut base_row) = live_fixture();
+        // A runnable spec, so status can decide over a parked delivery.
+        let spec = b"# Project\n\n## Status\n- State: confirmed\n\n## Goal\n- Goal: Deliver the change\n\n## Scope\n- Allowed: src\n\n## Acceptance\n- The change is delivered\n\n## Verification\n- Required checks: bash tests/check.sh\n- Required check files: tests/check.sh\n";
+        std::fs::write(dir.0.join("PROJECT.md"), spec).unwrap();
+        std::fs::create_dir(dir.0.join("tests")).unwrap();
+        private(&dir.0.join("tests/check.sh"), b"exit 0\n");
+        git(&dir.0, &["add", "PROJECT.md", "tests"]);
+        git(&dir.0, &["commit", "--quiet", "-m", "spec"]);
+        base_row["spec_sha256"] = value::hash(spec).into();
+        base_row["branch"] = format!("oms/autopilot-{}", &value::hash(spec)[..12]).into();
+        git(&dir.0, &["branch", "-m", value::text(&base_row, "branch")]);
         let head = "1".repeat(40);
         let tree = "2".repeat(40);
         base_row["stage"] = "publishing".into();
         base_row["contract"]["draft_pr"] = true.into();
         base_row["contract"]["review_mode"] = "gate".into();
         base_row["contract"]["land"] = true.into();
-        let review = json!({"path": format!(".oms/plan/adaptive/{}.json", "3".repeat(64)), "sha256": "3".repeat(64)});
+        // Retained, so a status decision over the parked receipt can read it.
+        let review = {
+            let idle = AtomicBool::new(false);
+            let host = Host::default();
+            let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &idle).unwrap();
+            crate::adaptive::retain(&ctx, &json!({"schema": 1, "kind": "delivery-fixture"}))
+                .unwrap()
+        };
         crate::adaptive::state(&mut base_row)["review"] = review.clone();
         let url = "https://github.com/owner/recon";
         let request = json!({
@@ -6382,6 +6417,44 @@ mod tests {
         );
         assert!(host.dispatches.lock().unwrap().is_empty());
         assert_eq!(host.pinned_calls.load(SeqCst), 1);
+        // After the local target moves, the status-advertised inspection of
+        // the parked delivery binds the publication, read-only; a mutating
+        // decision still requires the bound base.
+        let parked = read();
+        let base_sha = value::text(&base_row["contract"], "base_sha").to_owned();
+        let moved = git(
+            &dir.0,
+            &["commit-tree", "HEAD^{tree}", "-p", &base_sha, "-m", "moved"],
+        );
+        git(&dir.0, &["update-ref", "refs/heads/main", &moved]);
+        let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let init = ctx
+            .action(
+                &Request::new(Action::Init)
+                    .with("goal", "Deliver the change")
+                    .with("accept", "bash tests/check.sh"),
+            )
+            .unwrap();
+        assert_eq!(init.code, 0, "{}", String::from_utf8_lossy(&init.stderr));
+        let decision = crate::adaptive::decision(&ctx, &held, &parked).unwrap();
+        let decide = |action: &str| {
+            let mut args = Args::parse("autopilot", &["decide".into()]).unwrap();
+            args.set("action", action);
+            args.set("expected-decision-sha256", decision.sha256());
+            execute(&ctx, &args)
+        };
+        host.inspecting.store(true, SeqCst);
+        let shown = decide("inspect").unwrap();
+        host.inspecting.store(false, SeqCst);
+        assert!(String::from_utf8_lossy(&shown.stdout).contains("next_action"));
+        assert_eq!(read(), parked);
+        let refused = decide("stop").err().unwrap();
+        assert!(
+            refused.message.contains("bound base ref moved"),
+            "{refused:?}"
+        );
+        assert_eq!(read(), parked);
+        git(&dir.0, &["update-ref", "refs/heads/main", &base_sha]);
 
         // Lost response while the merge is still pending: receipt unchanged
         // (exit 75); a later observation completes it without a second merge.
@@ -6965,14 +7038,30 @@ mod tests {
             [DraftAction::Observe]
         );
         services.draft_calls.lock().unwrap().clear();
-        dir.write_receipt(&publishing);
+        // The receipt was last written long ago; a person's reenter now is a
+        // fresh approval, not one dated at that old write.
+        let unix_now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+        };
+        let mut aged = publishing.clone();
+        aged["updated"] = chrono::DateTime::from_timestamp(unix_now() - 9 * 86400, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+            .into();
+        dir.write_receipt(&aged);
 
         let approvals =
             || std::fs::read_to_string(dir.plan("autopilot-approvals.jsonl")).unwrap_or_default();
         let approved = approvals().lines().count();
+        let before = unix_now();
         let first = execute(&ctx, &reenter_args)
             .err()
             .expect("lost prepare response");
+        let after = unix_now();
         assert_eq!(first.message, "prepare response lost");
         // A publishing reenter records the fresh approval, as driving does.
         let ledger = approvals();
@@ -6986,6 +7075,9 @@ mod tests {
                 &publishing["owner_id"]
             )
         );
+        let at = approval_stamp(value::text(&entry, "at")).expect("approval time");
+        assert!(before <= at && at <= after, "{entry}");
+        assert_eq!(stale_approval(&dir.0, &aged, after, None), "");
         let after_prepare = load_checked_receipt(&dir.0).unwrap().unwrap().row;
         assert_eq!(after_prepare["stage"], "publishing");
         assert!(after_prepare["publication"]["intent_sha256"].is_null());

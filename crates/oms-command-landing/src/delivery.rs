@@ -2068,6 +2068,27 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         writer
             .check()
             .map_err(|e| Error::new(e.exit_code(), e.to_string()))?;
+        // GitHub's merge pins only the head. The last target read narrows,
+        // but cannot close, the window in which the target moves; the merged
+        // parent is checked again below.
+        if o.has("expected-base") {
+            let tip = match crate::review::remote_tip(git, r.destination, target) {
+                Err(e) if e.code == 130 => return Err(e),
+                tip => tip.ok().flatten(),
+            };
+            crate::check(c.interrupted)?;
+            if tip.as_deref() != Some(o.get("expected-base")) {
+                row.set("merge", obj([("state", "not-requested".into())]));
+                return finish(
+                    r.receipt,
+                    row,
+                    "failed",
+                    "remote target differs from --expected-base before the merge request; nothing merged",
+                    c,
+                )
+                .map(Pass::Done);
+            }
+        }
         gh_exec(r, &scratch.path, &merge_args)?
     };
     // The receipt keeps `merge.requested`; only re-observation settles it.
@@ -2097,13 +2118,22 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         ],
         Duration::from_secs(30),
     );
-    let (state, commit) = match &view {
-        Ok(v) => (
-            string(v, "state"),
-            v.get("mergeCommit").get("oid").clone().or(""),
-        ),
-        Err(_) => (String::from("UNKNOWN"), "".into()),
+    // An inconclusive read keeps the `requested` checkpoint, which only a
+    // later observation settles.
+    let Ok(view) = &view else {
+        return finish(
+            r.receipt,
+            row,
+            "failed",
+            "merge requested; merged state not confirmed",
+            c,
+        )
+        .map(Pass::Done);
     };
+    let (state, commit) = (
+        string(view, "state"),
+        view.get("mergeCommit").get("oid").clone().or(""),
+    );
     let mut merge_row = obj([
         ("method", method.into()),
         ("state", state.clone().into()),
@@ -2151,6 +2181,30 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         .text()
         .unwrap_or("")
         .to_owned();
+    // The target can move after the last read; a pinned land reports success
+    // only for a merge made directly onto its frozen base.
+    if o.has("expected-base")
+        && git
+            .text(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{merge_commit}^1"),
+            ])
+            .ok()
+            .filter(|_| crate::hex(&merge_commit, 40) || crate::hex(&merge_commit, 64))
+            .as_deref()
+            != Some(o.get("expected-base"))
+    {
+        return finish(
+            r.receipt,
+            row,
+            "failed",
+            "merged onto a target tip other than --expected-base; delivery unverified",
+            c,
+        )
+        .map(Pass::Done);
+    }
     // A new merge commit carries the CI verdict of the PR head only when it
     // holds the same tree directly on top of the base this land checked.
     let mut covered = merge_commit.is_empty() || merge_commit == snapshot.head;
@@ -2727,8 +2781,9 @@ fn execute_pass(
     } else {
         let base = crate::review::remote_tip(git, &destination, target)?
             .ok_or_else(|| Error::new(2, "remote target is absent"))?;
-        // A pinned dispatch merges only onto its authorized base, never onto
-        // a newer tip, even one the reviewed head already contains.
+        // A pinned dispatch proceeds only from its authorized base, never from
+        // a newer tip, even one the reviewed head already contains. GitHub can
+        // still merge onto a later tip; the merged parent is checked after.
         require(
             !o.has("expected-base") || base == o.get("expected-base"),
             "remote target differs from --expected-base; nothing landed",
