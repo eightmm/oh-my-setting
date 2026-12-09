@@ -262,10 +262,14 @@ impl Plan<'_> {
     ) -> Result<(Vec<Value>, bool, bool, usize)> {
         let tasks = s.ordered()?;
         let mut active = Vec::new();
+        let mut candidate_reviews = Vec::new();
         let mut review = 0;
         for task in &tasks {
             if task.text("state") == "review" {
                 review += 1;
+                if crate::candidate_review::required(task)? {
+                    candidate_reviews.push(task.clone());
+                }
             }
             if task.text("state") == "landing"
                 || (matches!(task.text("state"), "claimed" | "running")
@@ -299,7 +303,7 @@ impl Plan<'_> {
                     .transpose()?
                     .unwrap_or_default();
                 let mut conflict = false;
-                for writer in &active {
+                for writer in active.iter().chain(&candidate_reviews) {
                     let writer_paths = writer.get("allowed_paths").strings()?;
                     let writer_resources = writer
                         .opt("resources")

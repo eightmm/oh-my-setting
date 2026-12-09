@@ -3319,18 +3319,64 @@ fn native_autopilot_holds_an_unanchored_candidate_finding() {
     unattended_candidate("stale-finding");
 }
 
+#[test]
+fn native_autopilot_holds_an_inconclusive_candidate() {
+    unattended_candidate("malformed-seat");
+}
+
+#[test]
+fn native_autopilot_honors_a_cancelled_candidate_review() {
+    unattended_candidate("cancelled-seat");
+}
+
+#[test]
+fn native_autopilot_tries_an_independent_route_after_a_family_collision() {
+    unattended_candidate("route-collision");
+}
+
+#[test]
+fn native_autopilot_tries_an_independent_route_after_resolution_fails() {
+    unattended_candidate("route-resolution");
+}
+
+#[test]
+fn native_autopilot_keeps_the_review_when_the_repair_budget_is_spent() {
+    unattended_candidate("repair-budget");
+}
+
+#[test]
+fn native_autopilot_rejects_a_repair_that_repeats_the_original_patch() {
+    unattended_candidate("same-repair");
+}
+
+#[test]
+fn native_autopilot_refixes_a_parallel_candidate_after_its_sibling_lands() {
+    unattended_candidate("parallel");
+}
+
+#[test]
+fn native_autopilot_parks_a_stale_parallel_candidate_with_insufficient_budget() {
+    unattended_candidate("parallel-budget");
+}
+
+#[test]
+fn native_autopilot_replays_an_old_pass_only_to_close_its_base_drift_reservation() {
+    unattended_candidate("reviewed-drift");
+}
+
 fn unattended_candidate(mode: &str) {
     use std::os::unix::fs::PermissionsExt;
     let f = Landing::new();
     f.provider_config();
     std::fs::create_dir(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("b.txt"), "b\n").unwrap();
     std::fs::write(
         f.repo.join("tests/check.sh"),
-        "test \"$(cat a.txt)\" != a\n",
+        "test \"$(cat a.txt)\" != a || test \"$(cat b.txt)\" != b\n",
     )
     .unwrap();
-    std::fs::write(f.repo.join("PROJECT.md"), "# Project\n## Status\n- State: confirmed\n## Project\n- Goal: deliver a semantically correct result\n## Verification\n- Required checks: `bash tests/check.sh`\n- Required check files: tests/check.sh\n## Scope\n- Scope defaults: a.txt\n## Acceptance\n- The native checks pass and the result is correct\n").unwrap();
-    f.git(&["add", "PROJECT.md", "tests"]);
+    std::fs::write(f.repo.join("PROJECT.md"), "# Project\n## Status\n- State: confirmed\n## Project\n- Goal: deliver a semantically correct result\n## Verification\n- Required checks: `bash tests/check.sh`\n- Required check files: tests/check.sh\n## Scope\n- Scope defaults: a.txt, b.txt\n## Acceptance\n- The native checks pass and the result is correct\n").unwrap();
+    f.git(&["add", "PROJECT.md", "tests", "b.txt"]);
     f.git(&["commit", "-qm", "freeze the unattended fixture"]);
     let base = f.git(&["rev-parse", "HEAD"]);
     let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
@@ -3348,32 +3394,56 @@ owner=pathlib.Path(os.environ['CANDIDATE_OWNER'])
 outer=(owner/'a.txt').read_text().strip()
 mode=os.environ['CANDIDATE_CASE']
 log=pathlib.Path(os.environ['CANDIDATE_LOG'])
+plan=owner/'.oms/plan/tasks.json'
+tasks=json.loads(plan.read_text())['tasks'] if plan.exists() else {}
+landings=owner/'.oms/landings.jsonl'
+landing_rows=len(landings.read_text().splitlines()) if landings.exists() else 0
+progress=owner/'.oms/plan/progress.jsonl'
+acceptances=sum(r['kind']=='acceptance' for r in map(json.loads, progress.read_text().splitlines())) if progress.exists() else 0
 if pathlib.Path(sys.argv[0]).name=='codex':
     role='review'
+    if tasks.get('t2',{}).get('state')=='done':
+        assert tasks['t1']['state']=='done'
+        assert prior.startswith('good') and pathlib.Path('b.txt').read_text().strip()=='good'
     if prior=='bad':
         log.with_suffix('.driving').write_bytes((owner/'.oms/plan/autopilot-run.json').read_bytes())
-    blocked=prior=='bad' or mode=='second-failure'
+    if mode=='reviewed-drift' and tasks.get('t2',{}).get('state')=='review' and not log.with_suffix('.b-review').exists():
+        log.with_suffix('.b-review').write_bytes(plan.read_bytes())
+        log.with_suffix('.b-progress').write_bytes(progress.read_bytes())
+    blocked=prior=='bad' or (mode=='second-failure' and pathlib.Path('b.txt').read_text().strip()=='b')
     if blocked:
         finding={'file':'a.txt','line':1,'severity':'blocking','summary':'replace the incorrect result','quote':'unrelated' if mode=='stale-finding' else prior}
         fence=chr(96)*3
         answer=fence+'findings\n'+json.dumps(finding)+'\n'+fence+'\nGATE: fail'
     else:
         answer='GATE: pass'
+    if mode=='malformed-seat':
+        answer='Looks good, but omitted the verdict'
     print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':answer}}))
     print(json.dumps({'type':'turn.completed','usage':{'input_tokens':1,'output_tokens':1}}))
 elif 'Decompose remaining work into at most' in prompt:
     role='planner'
-    answer=json.dumps({'tasks':[{'id':'t1','title':'Fix the output','brief':'Write the correct result to a.txt.','allowed':['a.txt'],'verify':'bash tests/check.sh','depends':[]}]})
+    planned=[{'id':'t1','title':'Fix the first output','brief':'Write the correct result to a.txt.','allowed':['a.txt'],'verify':'bash tests/check.sh','depends':[]}]
+    if mode in ('pass','parallel','parallel-budget','malformed-seat','reviewed-drift','second-failure'):
+        planned.append({'id':'t2','title':'Fix the second output','brief':'Write the correct result to b.txt.','allowed':['b.txt'],'verify':'bash tests/check.sh','depends':[] if mode.startswith('parallel') or mode=='second-failure' else ['t1']})
+    answer=json.dumps({'tasks':planned})
     print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':answer}))
 else:
     role='worker'
-    if prior=='bad':
-        assert 'candidate-repair-finding' in prompt and 'replace the incorrect result' in prompt, prompt
-        log.with_suffix('.running').write_bytes((owner/'.oms/plan/tasks.json').read_bytes())
-    file.write_text('bad\n' if prior=='a' else 'good\n')
+    if 'Write the correct result to b.txt.' in prompt:
+        if mode in ('pass','reviewed-drift'):
+            assert tasks['t1']['state']=='done'
+        pathlib.Path('b.txt').write_text('good\n')
+    else:
+        if prior=='bad':
+            assert 'candidate-repair-finding' in prompt and 'replace the incorrect result' in prompt, prompt
+            log.with_suffix('.running').write_bytes((owner/'.oms/plan/tasks.json').read_bytes())
+        file.write_text('bad\n' if prior=='a' or mode=='same-repair' else 'good\n')
     print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'wrote the task result'}))
 with log.open('a') as out:
-    out.write(json.dumps({'role':role,'prior':prior,'outer':outer})+'\n')
+    out.write(json.dumps({'role':role,'prior':prior,'outer':outer,'landings':landing_rows,'acceptances':acceptances,'states':{i:t['state'] for i,t in tasks.items()}})+'\n')
+if role=='review' and mode=='cancelled-seat':
+    sys.exit(130)
 "#
     );
     for name in ["claude", "codex"] {
@@ -3392,6 +3462,10 @@ with log.open('a') as out:
             ],
         )
     };
+    let parallel = mode.starts_with("parallel");
+    let fallback = mode.starts_with("route-");
+    let serial = matches!(mode, "pass" | "reviewed-drift");
+    let success = serial || mode == "parallel";
     let (code, out, err) = invoke(&[
         "autopilot",
         "propose",
@@ -3407,13 +3481,31 @@ with log.open('a') as out:
         "--worker-model",
         "claude-sonnet-4-6",
         "--reviewer",
-        "codex",
+        if fallback { "claude" } else { "codex" },
         "--reviewer-model",
-        "gpt-fixture",
+        match mode {
+            "route-collision" => "claude-sonnet-4-6",
+            "route-resolution" => "claude fixture",
+            _ => "gpt-fixture",
+        },
         "--max-cycles",
-        "4",
+        match mode {
+            "pass" => "6",
+            "reviewed-drift" => "8",
+            "second-failure" => "6",
+            "parallel" => "7",
+            "parallel-budget" => "6",
+            "repair-budget" => "2",
+            _ => "4",
+        },
+        "--max-writers",
+        if parallel { "2" } else { "1" },
         "--initial-tasks",
-        "1",
+        if serial || parallel || matches!(mode, "malformed-seat" | "second-failure") {
+            "2"
+        } else {
+            "1"
+        },
         "--provider-timeout",
         "30s",
     ]);
@@ -3433,7 +3525,7 @@ with log.open('a') as out:
         ])
     };
     let (code, out, err) = run();
-    assert_eq!(code, if mode == "pass" { 0 } else { 3 }, "{out}{err}");
+    assert_eq!(code, if success { 0 } else { 3 }, "{out}{err}");
     let rows = |path: &std::path::Path| -> Vec<serde_json::Value> {
         std::fs::read_to_string(path)
             .unwrap()
@@ -3442,28 +3534,128 @@ with log.open('a') as out:
             .collect()
     };
     let calls = rows(&log);
-    let task = &read(".oms/plan/tasks.json")["tasks"]["t1"];
+    let plan = read(".oms/plan/tasks.json");
+    let task = &plan["tasks"]["t1"];
     let index = rows(&f.repo.join(".oms/artifacts/index.jsonl"));
     let reviews: Vec<_> = index
         .iter()
         .filter(|r| r["review"]["proof"].is_object())
         .collect();
     let workers: Vec<_> = index.iter().filter(|r| r["kind"] == "delegate").collect();
-    assert_eq!(reviews[0]["exit"], 1, "{out}{err}");
+    if fallback {
+        assert_eq!(
+            (workers.len(), reviews.len(), calls.len()),
+            (2, 2, 5),
+            "{out}{err}"
+        );
+        assert_eq!(task["state"], "done");
+        assert!(err.contains("reviewer-authored-task"), "{out}{err}");
+        assert_eq!(receipt["providers"]["reviewer"], "claude");
+        let progress = rows(&f.repo.join(".oms/plan/progress.jsonl"));
+        let seats: Vec<_> = progress
+            .iter()
+            .filter(|r| r["kind"] == "autopilot-candidate-review-reserved")
+            .map(|r| r["seats"][0]["provider"].as_str().unwrap())
+            .collect();
+        assert_eq!(seats, ["codex", "codex"]);
+        return;
+    }
+    if parallel {
+        let second = &plan["tasks"]["t2"];
+        let b: Vec<_> = workers
+            .iter()
+            .filter(|row| row["task_id"] == "t2")
+            .collect();
+        let a: Vec<_> = workers
+            .iter()
+            .filter(|row| row["task_id"] == "t1")
+            .collect();
+        assert_eq!(a.len(), 2, "{out}{err}");
+        assert_eq!(a[0]["base_sha"], base);
+        assert_eq!(b[0]["base_sha"], base);
+        assert_eq!(task["state"], "done");
+        assert_eq!(reviews[0]["exit"], 1);
+        assert_eq!(reviews[1]["exit"], 0);
+        if success {
+            assert_eq!((b.len(), reviews.len()), (2, 3), "{out}{err}");
+            assert_eq!(b[0]["patch_sha256"], b[1]["patch_sha256"]);
+            assert_eq!(b[1]["base_sha"], f.git(&["rev-parse", "HEAD^"]));
+            assert_ne!(
+                b[0]["plan_binding"]["lease_id"],
+                b[1]["plan_binding"]["lease_id"]
+            );
+            assert_eq!(second["state"], "done");
+            assert_eq!(reviews[2]["review"]["candidate"]["base"], b[1]["base_sha"]);
+            assert_eq!(
+                reviews[2]["review"]["candidate"]["result_tree"],
+                f.git(&["rev-parse", "HEAD^{tree}"])
+            );
+            assert_eq!(
+                second["candidate_review_acceptance"]["outcome_event_id"],
+                reviews[2]["event_id"]
+            );
+            assert_eq!(
+                f.git(&["rev-list", "--count", &format!("{base}..HEAD")]),
+                "2"
+            );
+            assert_eq!(calls.len(), 9);
+        } else {
+            assert!(out.contains("candidate-budget-exhausted"), "{out}{err}");
+            assert_eq!((b.len(), reviews.len()), (1, 2), "{out}{err}");
+            assert_eq!(second["state"], "review");
+            assert_eq!(calls.len(), 6);
+        }
+        let _ = run();
+        assert_eq!(rows(&log), calls);
+        return;
+    }
+    if mode == "malformed-seat" {
+        assert_eq!(reviews[0]["exit"], 2, "{out}{err}");
+        assert!(err.contains("seat-incomplete"), "{out}{err}");
+    } else if mode == "cancelled-seat" {
+        assert_eq!(reviews[0]["exit"], 130, "{out}{err}");
+        assert!(out.contains("parent-stopped"), "{out}{err}");
+    } else {
+        assert_eq!(reviews[0]["exit"], 1, "{out}{err}");
+    }
     assert_eq!(reviews[0]["review"]["gate_verify_exit"], 0);
     assert_eq!(calls[2]["outer"], "a");
-    if mode == "stale-finding" {
-        assert!(err.contains("quote differs"), "{out}{err}");
+    assert_eq!(calls[2]["landings"], 0);
+    if matches!(
+        mode,
+        "stale-finding" | "malformed-seat" | "cancelled-seat" | "repair-budget"
+    ) {
+        if mode == "stale-finding" {
+            assert!(err.contains("quote differs"), "{out}{err}");
+        } else if mode == "repair-budget" {
+            assert!(out.contains("candidate-budget-exhausted"), "{out}{err}");
+            let progress = rows(&f.repo.join(".oms/plan/progress.jsonl"));
+            assert!(
+                !progress
+                    .iter()
+                    .any(|r| r["kind"] == "autopilot-candidate-repair-reserved")
+            );
+        }
         assert_eq!((workers.len(), reviews.len(), calls.len()), (1, 1, 3));
         assert_eq!(task["repair_count"], 0);
+    } else if mode == "same-repair" {
+        assert_eq!((reviews.len(), calls.len()), (1, 4), "{out}{err}");
+        assert_eq!(task["repair_count"], 1);
+        assert_ne!(task["state"], "done");
     } else {
         assert_eq!(task["repair_count"], 1);
-        assert_eq!((workers.len(), reviews.len()), (2, 2), "{out}{err}");
+        let candidates = if serial { 3 } else { 2 };
+        assert_eq!(
+            (workers.len(), reviews.len()),
+            (candidates, candidates),
+            "{out}{err}"
+        );
         assert_eq!(
             calls[3]["prior"], "bad",
             "repair starts on the previous candidate"
         );
         assert_eq!(calls[4]["prior"], "good");
+        assert_eq!(calls[4]["landings"], 0);
         assert_eq!(
             calls[4]["outer"], "a",
             "working tree is untouched before the fresh verdict"
@@ -3477,22 +3669,84 @@ with log.open('a') as out:
             reviews[0]["review"]["candidate"]["result_tree"],
             reviews[1]["review"]["candidate"]["result_tree"]
         );
-        if mode == "pass" {
+        if serial {
             assert_eq!(reviews[1]["exit"], 0);
             assert_eq!(task["state"], "done");
             assert_eq!(
                 task["candidate_review_acceptance"]["outcome_event_id"],
                 reviews[1]["event_id"]
             );
+            let second = &plan["tasks"]["t2"];
+            assert_eq!(second["state"], "done");
             assert_eq!(
-                calls.len(),
-                6,
-                "the final whole-change review follows landing"
+                second["candidate_review_acceptance"]["outcome_event_id"],
+                reviews[2]["event_id"]
             );
-            assert_eq!(calls[5]["outer"], "good");
+            assert_eq!(workers[2]["task_id"], "t2");
+            assert_ne!(
+                workers[2]["plan_binding"]["lease_id"],
+                workers[0]["plan_binding"]["lease_id"]
+            );
+            assert_eq!(reviews[2]["task_id"], "t2");
+            assert_ne!(reviews[2]["operation_id"], reviews[1]["operation_id"]);
+            assert_eq!(
+                calls
+                    .iter()
+                    .map(|call| call["role"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    "planner", "worker", "review", "worker", "review", "worker", "review", "review"
+                ]
+            );
+            assert_eq!(calls[5]["states"]["t1"], "done");
+            assert_eq!(calls[5]["states"]["t2"], "running");
+            assert_eq!(calls[6]["states"]["t2"], "review");
+            assert_eq!(calls[7]["states"]["t2"], "done");
+            let progress = rows(&f.repo.join(".oms/plan/progress.jsonl"));
+            let a_done = progress
+                .iter()
+                .position(|r| {
+                    r["kind"] == "commit-intent"
+                        && r["phase"] == "committed"
+                        && r["task_id"] == "t1"
+                })
+                .unwrap();
+            let b_selected = progress
+                .iter()
+                .position(|r| r["kind"] == "autopilot-cycle" && r["task_id"] == "t2")
+                .unwrap();
+            assert!(a_done < b_selected);
+            let accepts: Vec<_> = progress
+                .iter()
+                .filter(|r| r["kind"] == "acceptance")
+                .collect();
+            let before_b = calls[5]["acceptances"].as_u64().unwrap() as usize;
+            assert_eq!(accepts[before_b - 1]["status"], "pass");
+            let before_whole = calls[7]["acceptances"].as_u64().unwrap() as usize;
+            assert_eq!(accepts[before_whole - 1]["status"], "pass");
+            assert_eq!(accepts.len(), before_whole + 1);
+            assert_eq!(accepts[before_whole]["status"], "pass");
+            assert_eq!(
+                accepts[before_whole]["base_sha"],
+                f.git(&["rev-parse", "HEAD"])
+            );
+            let landings: Vec<_> = rows(&f.repo.join(".oms/landings.jsonl"))
+                .into_iter()
+                .filter(|row| matches!(row["event"].as_str(), Some("intent" | "complete")))
+                .map(|row| (row["task"].clone(), row["event"].clone()))
+                .collect();
+            assert_eq!(
+                landings,
+                [
+                    ("t1".into(), "intent".into()),
+                    ("t1".into(), "complete".into()),
+                    ("t2".into(), "intent".into()),
+                    ("t2".into(), "complete".into())
+                ]
+            );
             assert_eq!(
                 f.git(&["rev-list", "--count", &format!("{base}..HEAD")]),
-                "1"
+                "2"
             );
         } else {
             assert_eq!(reviews[1]["exit"], 1);
@@ -3500,10 +3754,12 @@ with log.open('a') as out:
             assert_eq!(calls.len(), 5);
         }
     }
-    if mode != "pass" {
+    if !success {
         assert_eq!(f.git(&["rev-parse", "HEAD"]), base);
         assert!(!f.repo.join(".oms/landings.jsonl").exists());
-        assert_eq!(task["state"], "review");
+        if mode != "same-repair" {
+            assert_eq!(task["state"], "review");
+        }
     }
     let _ = run();
     assert_eq!(
@@ -3511,6 +3767,149 @@ with log.open('a') as out:
         calls,
         "terminal replay must never issue another provider call"
     );
+    if mode == "reviewed-drift" {
+        let old_base = f.git(&["rev-parse", "HEAD^"]);
+        let finished = f.git(&["rev-parse", "HEAD"]);
+        let work_ref = f.git(&["symbolic-ref", "HEAD"]);
+        f.git(&["switch", "--detach", &old_base]);
+        std::fs::write(f.repo.join("a.txt"), "good sibling\n").unwrap();
+        f.git(&["add", "a.txt"]);
+        f.git(&["commit", "-qm", "integrate a sibling before B lands"]);
+        let moved = f.git(&["rev-parse", "HEAD"]);
+        f.git(&["update-ref", &work_ref, &moved, &finished]);
+        f.git(&["switch", work_ref.strip_prefix("refs/heads/").unwrap()]);
+
+        let plan_path = f.repo.join(".oms/plan/tasks.json");
+        std::fs::copy(log.with_extension("b-review"), &plan_path).unwrap();
+        let progress = f.repo.join(".oms/plan/progress.jsonl");
+        let prepared = rows(&progress)
+            .into_iter()
+            .find(|row| {
+                row["kind"] == "commit-intent"
+                    && row["phase"] == "prepared"
+                    && row["task_id"] == "t2"
+            })
+            .unwrap();
+        let mut crashed = rows(&log.with_extension("b-progress"));
+        assert!(
+            crashed
+                .iter()
+                .any(|row| row["kind"] == "autopilot-candidate-review-reserved"
+                    && row["binding"]["task_id"] == "t2"
+                    && row.get("frozen_task").is_none())
+        );
+        crashed.push(prepared.clone());
+        write_native_rows(&progress, &crashed);
+        std::fs::copy(
+            log.with_extension("driving"),
+            f.repo.join(".oms/plan/autopilot-run.json"),
+        )
+        .unwrap();
+        let artifact_path = f.repo.join(".oms/artifacts/index.jsonl");
+        let verdict = index
+            .iter()
+            .position(|row| row["event_id"] == reviews[2]["event_id"])
+            .unwrap();
+        write_native_rows(&artifact_path, &index[..=verdict]);
+        let landings = f.repo.join(".oms/landings.jsonl");
+        let records = rows(&landings);
+        let a_landing = &records.iter().find(|row| row["task"] == "t1").unwrap()["landing_id"];
+        let before_b: Vec<_> = records
+            .iter()
+            .filter(|row| row["landing_id"] == *a_landing)
+            .cloned()
+            .collect();
+        write_native_rows(&landings, &before_b);
+
+        let (code, out, err) = run();
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(
+            rows(&progress)
+                .iter()
+                .any(|r| r["intent_id"] == prepared["intent_id"] && r["phase"] == "abandoned")
+        );
+        let reserved = rows(&progress);
+        for (kind, expected) in [
+            ("autopilot-cycle", 3),
+            ("autopilot-candidate-review-reserved", 4),
+            ("autopilot-candidate-repair-reserved", 1),
+        ] {
+            assert_eq!(
+                reserved.iter().filter(|r| r["kind"] == kind).count(),
+                expected,
+                "{kind}"
+            );
+        }
+        let fresh = read(".oms/plan/tasks.json");
+        let b = &fresh["tasks"]["t2"];
+        assert_eq!(b["state"], "done");
+        let after = rows(&artifact_path);
+        let new_review = after
+            .iter()
+            .rev()
+            .find(|row| row["kind"] == "review-outcome" && row["task_id"] == "t2")
+            .unwrap();
+        let prior = &reviews[2]["review"]["candidate"];
+        let current = &new_review["review"]["candidate"];
+        assert_eq!(prior["patch_sha256"], current["patch_sha256"]);
+        assert_eq!(current["base"], moved);
+        assert_eq!(prior["base"], old_base);
+        assert_ne!(prior["result_tree"], current["result_tree"]);
+        assert_eq!(current["result_tree"], f.git(&["rev-parse", "HEAD^{tree}"]));
+        assert_ne!(new_review["operation_id"], reviews[2]["operation_id"]);
+        assert_eq!(
+            b["candidate_review_acceptance"]["outcome_event_id"],
+            new_review["event_id"]
+        );
+        let recovered = rows(&log);
+        assert_eq!(
+            recovered[calls.len()..]
+                .iter()
+                .map(|row| row["role"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["worker", "review", "review"]
+        );
+    }
+    if mode == "malformed-seat" {
+        let decision = b"Cancel the pending second task.\n";
+        std::fs::write(f.repo.join(".oms/cancel-fixture.md"), decision).unwrap();
+        let (code, shown, err) = invoke(&["agent-plan", "show", "--id", "t2"]);
+        assert_eq!(code, 0, "{shown}{err}");
+        let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        let (code, out, err) = invoke(&[
+            "agent-plan",
+            "cancel",
+            "--id",
+            "t2",
+            "--operator-consent",
+            "cancel",
+            "--reason",
+            "fixture operator cancellation",
+            "--decision-artifact",
+            ".oms/cancel-fixture.md",
+            "--expected-decision-artifact-sha256",
+            &oms_command_plan::json::sha(decision),
+            "--expected-plan-sha256",
+            &oms_command_plan::json::sha(
+                std::fs::read(f.repo.join(".oms/plan/tasks.json")).unwrap(),
+            ),
+            "--expected-task-sha256",
+            shown["task_sha256"].as_str().unwrap(),
+            "--expected-state",
+            "ready",
+            "--expected-lease-id",
+            "none",
+        ]);
+        assert_eq!(code, 0, "{out}{err}");
+        let driving = std::fs::read(log.with_extension("driving")).unwrap();
+        std::fs::write(f.repo.join(".oms/plan/autopilot-run.json"), driving).unwrap();
+        let (code, out, err) = run();
+        assert_eq!(code, 3, "{out}{err}");
+        assert!(err.contains("parent-stopped"), "{out}{err}");
+        assert_eq!(rows(&log), calls);
+        assert!(!f.repo.join(".oms/landings.jsonl").exists());
+        assert_eq!(f.git(&["rev-parse", "HEAD"]), base);
+    }
     if mode == "stale-finding" {
         let progress = f.repo.join(".oms/plan/progress.jsonl");
         let reserved = || {
@@ -3564,6 +3963,24 @@ with log.open('a') as out:
             assert_eq!(reserved(), intent);
         }
         assert_eq!(f.git(&["rev-parse", "HEAD"]), base);
+
+        // Before saving the intent there is no dispatch or reservation to
+        // replay. Preserve the delegate and prove this exact operation absent.
+        let before_reservation: Vec<_> = rows(&progress)
+            .into_iter()
+            .filter(|r| r["operation_id"] != intent[0]["operation_id"])
+            .collect();
+        write_native_rows(&progress, &before_reservation);
+        std::fs::write(&run_receipt, &driving).unwrap();
+        let (code, out, err) = run();
+        assert_eq!(code, 3, "{out}{err}");
+        assert!(err.contains("quote differs"), "{out}{err}");
+        let rereviewed = rows(&log);
+        assert_eq!(&rereviewed[..calls.len()], calls.as_slice());
+        assert_eq!(rereviewed.len(), calls.len() + 1);
+        assert_eq!(rereviewed.last().unwrap()["role"], "review");
+        assert_eq!(reserved().len(), 1);
+        assert_ne!(reserved()[0]["operation_id"], intent[0]["operation_id"]);
     }
     if mode == "second-failure" {
         let progress = f.repo.join(".oms/plan/progress.jsonl");
@@ -3574,6 +3991,31 @@ with log.open('a') as out:
             .unwrap();
         let repair_op = history[approval]["operation_id"].clone();
         assert_eq!(workers[1]["operation_id"], repair_op);
+        let worker_intent = history
+            .iter()
+            .find(|r| {
+                r["kind"] == "autopilot-worker-call"
+                    && r["phase"] == "intent"
+                    && r["operation_id"] == repair_op
+            })
+            .unwrap()
+            .clone();
+        let finding_artifacts = std::fs::read_dir(f.repo.join(".oms/plan/decision-artifacts-v1"))
+            .unwrap()
+            .filter_map(|file| {
+                serde_json::from_slice::<serde_json::Value>(
+                    &std::fs::read(file.unwrap().path()).ok()?,
+                )
+                .ok()
+            })
+            .filter(|artifact| artifact["kind"] == "candidate-repair-finding")
+            .map(|artifact| artifact["outcome_event_id"].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        assert_eq!(
+            finding_artifacts, 1,
+            "a second FAIL cannot publish another finding"
+        );
         history.truncate(approval + 1);
         write_native_rows(&progress, &history);
         let original_sources: Vec<_> = index
@@ -3602,8 +4044,44 @@ with log.open('a') as out:
         let plan_path = f.repo.join(".oms/plan/tasks.json");
         let claim = serde_json::to_vec(&plan).unwrap();
         std::fs::write(&plan_path, &claim).unwrap();
+        // A different actor cannot acquire an expired markerless strict claim.
+        let mut expired = plan.clone();
+        expired["tasks"]["t1"]["claimed_at"] = "2000-01-01T00:00:00Z".into();
+        std::fs::write(&plan_path, serde_json::to_vec(&expired).unwrap()).unwrap();
+        let (code, out, err) = invoke(&[
+            "agent-plan",
+            "next",
+            "--claim",
+            "--provider",
+            "codex",
+            "--json",
+        ]);
+        assert_eq!(code, 0, "{out}{err}");
+        let offered: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(offered["id"], "t2");
+        assert_eq!(
+            read(".oms/plan/tasks.json")["tasks"]["t1"],
+            expired["tasks"]["t1"]
+        );
+        std::fs::write(&plan_path, serde_json::to_vec(&expired).unwrap()).unwrap();
+        let (code, out, err) = invoke(&["agent-plan", "reclaim", "--ttl", "0"]);
+        assert_eq!(code, 0, "{out}{err}");
+        assert_eq!(read(".oms/plan/tasks.json"), expired);
+        std::fs::write(&plan_path, &claim).unwrap();
         let driving = std::fs::read(log.with_extension("driving")).unwrap();
         let run_receipt = f.repo.join(".oms/plan/autopilot-run.json");
+        std::fs::write(&run_receipt, &driving).unwrap();
+        // Crash between saving the worker intent and Plan Start. The missing
+        // Start/physical receipt cannot justify resending this exact intent.
+        history.push(worker_intent);
+        write_native_rows(&progress, &history);
+        let (code, out, err) = run();
+        assert_eq!(code, 3, "{out}{err}");
+        assert!(err.contains("dispatch outcome unknown"), "{out}{err}");
+        assert_eq!(rows(&log), calls);
+        assert_eq!(std::fs::read(&plan_path).unwrap(), claim);
+        history.pop();
+        write_native_rows(&progress, &history);
         std::fs::write(&run_receipt, &driving).unwrap();
         std::fs::write(&feedback, b"changed feedback\n").unwrap();
         let (code, out, err) = run();
@@ -3643,6 +4121,46 @@ with log.open('a') as out:
                 .any(|r| r["kind"] == "autopilot-worker-call" && r["operation_id"] == repair_op)
         );
         assert_eq!(f.git(&["rev-parse", "HEAD"]), base);
+        let lease = plan["tasks"]["t1"]["lease_id"].as_str().unwrap();
+        let (code, out, err) = invoke(&[
+            "agent-plan",
+            "block",
+            "--id",
+            "t1",
+            "--lease-id",
+            lease,
+            "--reason",
+            "operator blocks the second failed candidate",
+        ]);
+        assert_eq!(code, 0, "{out}{err}");
+        let closed = std::fs::read(&plan_path).unwrap();
+        let mut unproven = read(".oms/plan/tasks.json");
+        unproven["tasks"]["t1"]
+            .as_object_mut()
+            .unwrap()
+            .remove("history");
+        std::fs::write(&plan_path, serde_json::to_vec(&unproven).unwrap()).unwrap();
+        std::fs::write(&run_receipt, &driving).unwrap();
+        let (code, out, err) = run();
+        assert_eq!(code, 3, "{out}{err}");
+        assert!(err.contains("exact Plan closure"), "{out}{err}");
+        assert_eq!(rows(&log), replayed);
+
+        std::fs::write(&plan_path, closed).unwrap();
+        std::fs::write(&run_receipt, &driving).unwrap();
+        let (code, out, err) = run();
+        assert_eq!(code, 3, "{out}{err}");
+        let after = read(".oms/plan/tasks.json");
+        assert_eq!(after["tasks"]["t1"]["state"], "blocked");
+        assert_eq!(after["tasks"]["t2"]["state"], "done", "{out}{err}");
+        let continued = rows(&log);
+        assert_eq!(
+            continued[replayed.len()..]
+                .iter()
+                .map(|r| r["role"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["worker", "review"]
+        );
     }
 }
 
