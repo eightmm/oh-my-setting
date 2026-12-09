@@ -1612,7 +1612,12 @@ pub(crate) fn recover_orphaned_running_leases(ctx: &Context<'_>, include_expired
 /// exact physical+usage join closed with confirmed cleanup. Accounting cleanup
 /// alone, a missing, partial or unknown join, an exit code or silence never
 /// qualifies; the failed checkout stays with the owner then.
-fn concluded_seed_failure(ctx: &Context<'_>, current: &Value, lease: &str, op: &str) -> bool {
+pub(crate) fn concluded_seed_failure(
+    ctx: &Context<'_>,
+    current: &Value,
+    lease: &str,
+    op: &str,
+) -> bool {
     let id = value::text(current, "id");
     let Ok(Some(raw)) = ctx
         .source
@@ -1659,7 +1664,7 @@ fn concluded_seed_failure(ctx: &Context<'_>, current: &Value, lease: &str, op: &
 /// Block a failed one-shot repair. With `proof` (the seeded operation id) a
 /// still-running lease is blocked only when its failure is provably concluded;
 /// otherwise running custody and the checkout stay with the owner.
-fn terminalize_repair(
+pub(crate) fn terminalize_repair(
     ctx: &Context<'_>,
     id: &str,
     lease: &str,
