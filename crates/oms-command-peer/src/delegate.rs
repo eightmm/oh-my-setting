@@ -143,6 +143,86 @@ fn git_output_path(bytes: &[u8]) -> Result<&Path> {
     }
     Ok(Path::new(OsStr::from_bytes(name)))
 }
+fn candidate_file(
+    root: &rustix::fd::OwnedFd,
+    path: &Path,
+    digest: &mut Sha256,
+    context: &Context<'_>,
+) -> Result<()> {
+    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+    storage::relative(path)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let mut directory = None;
+    let mut parts = path.components().peekable();
+    let name = loop {
+        let part = parts.next().ok_or_else(worktree_git_changed)?.as_os_str();
+        if parts.peek().is_none() {
+            break part;
+        }
+        directory = Some(
+            fs::openat(
+                directory.as_ref().unwrap_or(root),
+                part,
+                flags | OFlags::DIRECTORY,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+    };
+    let directory = directory.as_ref().unwrap_or(root);
+    let stat =
+        || fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from);
+    let before = stat()?;
+    let stamp = |stat: &fs::Stat| {
+        (
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_mode,
+            stat.st_size,
+            stat.st_mtime,
+            stat.st_mtime_nsec,
+            stat.st_ctime,
+            stat.st_ctime_nsec,
+        )
+    };
+    digest.update(before.st_mode.to_le_bytes());
+    digest.update(before.st_size.to_le_bytes());
+    match FileType::from_raw_mode(before.st_mode) {
+        FileType::RegularFile => {
+            let fd =
+                fs::openat(directory, name, flags, Mode::empty()).map_err(std::io::Error::from)?;
+            if stamp(&fs::fstat(&fd).map_err(std::io::Error::from)?) != stamp(&before)
+                || before.st_size < 0
+            {
+                return fail("candidate tracked file changed while opening");
+            }
+            let mut file = std::fs::File::from(fd).take(before.st_size as u64 + 1);
+            let mut buffer = [0; 32 * 1024];
+            loop {
+                crate::check(context.interrupted)?;
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                digest.update(&buffer[..read]);
+            }
+            if file.limit() != 1 {
+                return fail("candidate tracked file size changed while reading");
+            }
+        }
+        FileType::Symlink => {
+            let target =
+                fs::readlinkat(directory, name, Vec::new()).map_err(std::io::Error::from)?;
+            digest.update(target.as_bytes());
+        }
+        _ => return fail("candidate checkout contains an unsupported tracked file type"),
+    }
+    if stamp(&stat()?) != stamp(&before) {
+        return fail("candidate tracked file changed during capture");
+    }
+    Ok(())
+}
+
 const WORKTREE_ADMIN_LOCK: &str = ".oms/tmp/worktree-admin.lock";
 
 impl Worktree {
@@ -321,6 +401,71 @@ impl Worktree {
         }
         Ok(())
     }
+    /// Identity independent of index stat-cache rewrites by read commands.
+    pub(crate) fn candidate_identity(&self, context: &Context<'_>) -> Result<String> {
+        self.identity(context)?;
+        let directory = self.bound_start_generation()?;
+        let link = GitFileWitness::open(self.path.join(".git"), false)?;
+        let output = process::git(context, &self.path, &["rev-parse", "--absolute-git-dir"])?;
+        let admin = git_output_path(&output)?;
+        let generation = physical_directory_generation(admin)?;
+        let head = GitFileWitness::open(admin.join("HEAD"), false)?;
+        let check = || crate::check(context.interrupted);
+        let (link_digest, _) = link.digest(&check)?;
+        let (head_digest, _) = head.digest(&check)?;
+        link.recheck()?;
+        head.recheck()?;
+        let detached: [u8; 32] = Sha256::digest(format!("{}\n", self.base).as_bytes()).into();
+        if head_digest != detached {
+            return fail("candidate checkout is no longer detached at its exact base");
+        }
+        Ok(storage::hash(
+            format!("{directory:?} {generation:?} {admin:?} {link_digest:?} {head_digest:?}")
+                .as_bytes(),
+        ))
+    }
+
+    pub(crate) fn candidate_snapshot(&self, context: &Context<'_>) -> Result<String> {
+        use rustix::fs::{Mode, OFlags, open};
+        let identity = self.candidate_identity(context)?;
+        let mut digest = Sha256::new();
+        digest.update(identity.as_bytes());
+        for args in [
+            &["rev-parse", "HEAD"][..],
+            &["write-tree"],
+            &["ls-files", "-v", "-z"],
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        ] {
+            let bytes = process::git(context, &self.path, args)?;
+            digest.update(bytes.len().to_le_bytes());
+            digest.update(bytes);
+        }
+        let entries = process::git(context, &self.path, &["ls-files", "--stage", "-z"])?;
+        digest.update(entries.len().to_le_bytes());
+        digest.update(&entries);
+        let root = open(
+            &self.path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        for entry in entries
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            let tab = entry
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .ok_or_else(worktree_git_changed)?;
+            let path = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
+            candidate_file(&root, path, &mut digest, context)?;
+        }
+        if self.candidate_identity(context)? != identity {
+            return fail("candidate checkout identity changed during capture");
+        }
+        Ok(format!("{:x}", digest.finalize()))
+    }
+
     fn staged_patch(&self, context: &Context<'_>) -> Result<Vec<u8>> {
         process::git(
             context,

@@ -10,6 +10,7 @@
 pub mod acceptance;
 mod approval;
 mod batch;
+pub mod candidate_review;
 mod cli;
 pub mod completion;
 mod contracts;

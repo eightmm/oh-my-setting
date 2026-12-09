@@ -74,6 +74,19 @@ Options:
   --repo PATH          Git repo to review. Default: current directory.
   --base REF           Diff base ref. Default: HEAD (staged + unstaged changes).
                        Use e.g. --base origin/main for branch/PR review.
+  --candidate-patch PATH
+  --candidate-sha256 SHA
+  --candidate-base SHA
+                       Together, review the retained native Plan delegate
+                       result in a private checkout. Requires --gate and
+                       --verify CMD matching the task's frozen verifier.
+                       Uses --task-id ID or OMS_TASK_ID. The owning repository
+                       retains the proof and artifacts. Explicit provider
+                       seats must meet risk and family independence checks.
+                       Exit 0 pass, 1 blocking verdict, 2 inconclusive, 130
+                       cancelled. Dry run, export and incremental modes are
+                       unavailable for a candidate.
+  --task-id ID         Select the Plan task for candidate review.
   --since-last         With --base: review only what was added since the most
                        recent completed review of this base whose recorded head
                        is an ancestor of HEAD. Any doubt (no earlier review,

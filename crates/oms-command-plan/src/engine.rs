@@ -9,7 +9,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_general_category::{GeneralCategory, get_general_category};
 
+pub(crate) fn check_indexed_delegate(store: &Store, index: &Value) -> Result<()> {
+    let rows = store.rows(".oms/artifacts/index.jsonl", false)?;
+    let mut matching = rows
+        .iter()
+        .filter(|row| row.get("event_id") == index.get("event_id"));
+    require(
+        matching.next().map(json::canonical).transpose()? == Some(json::canonical(index)?)
+            && matching.next().is_none(),
+        "native delegation index is missing, changed or ambiguous",
+    )
+}
+
 pub(crate) const MAX_BRIEF: usize = 64 * 1024;
+pub(crate) const REVIEW_TTL: u64 = 86_400;
 pub const STATES: &[&str] = &[
     "ready",
     "claimed",
@@ -1279,15 +1292,7 @@ impl<'a> Plan<'a> {
                     .all(|key| issued.0.get(key) == binding.0.get(key)),
             "native delegation index does not bind this verified task result",
         )?;
-        let rows = self.source.rows(".oms/artifacts/index.jsonl", false)?;
-        let matching = rows
-            .iter()
-            .filter(|row| row.get("event_id") == index.get("event_id"))
-            .collect::<Vec<_>>();
-        require(
-            matching.len() == 1 && matching[0] == index,
-            "native delegation index changed before capture",
-        )?;
+        check_indexed_delegate(&self.source, index)?;
         for (flag, digest) in [
             ("expected-review-artifact-sha256", "artifact_sha256"),
             ("expected-review-patch-sha256", "patch_sha256"),
@@ -1406,15 +1411,7 @@ impl<'a> Plan<'a> {
         Ok((request, retained))
     }
 
-    fn delegate_review_evidence(
-        &self,
-        task: &Value,
-        expected_patch: &str,
-        base: DelegateBase<'_>,
-    ) -> Result<Option<Value>> {
-        let Some(result) = task.opt("delegate_result") else {
-            return Ok(None);
-        };
+    pub(crate) fn retained_delegate_index(&self, task: &Value, result: &Value) -> Result<Value> {
         json::keys(
             result,
             &[
@@ -1435,6 +1432,38 @@ impl<'a> Plan<'a> {
             "retained native delegate index changed",
         )?;
         let index = json::parse(&index_raw)?;
+        Ok(index)
+    }
+
+    pub(crate) fn retained_delegate_bytes(
+        &self,
+        task: &Value,
+        index: &Value,
+        field: &str,
+        digest: &str,
+    ) -> Result<Vec<u8>> {
+        let reference = task.get("delegate_result").get(field);
+        let bytes = self.store.read(reference.text("path"), MAX_PATCH)?;
+        require(
+            json::sha(&bytes) == reference.text("sha256")
+                && reference.get("sha256") == index.get(digest)
+                && Path::new(task.text(field))
+                    == self.context.state_repo.join(reference.text("path")),
+            "retained native delegate review bytes or paths changed",
+        )?;
+        Ok(bytes)
+    }
+
+    fn delegate_review_evidence(
+        &self,
+        task: &Value,
+        expected_patch: &str,
+        base: DelegateBase<'_>,
+    ) -> Result<Option<Value>> {
+        let Some(result) = task.opt("delegate_result") else {
+            return Ok(None);
+        };
+        let index = self.retained_delegate_index(task, result)?;
         let index_base = index.text("base_sha");
         require(
             index.text("task_id") == task.text("id")
@@ -1459,17 +1488,8 @@ impl<'a> Plan<'a> {
                 ),
             )?,
         }
-        for (field, digest) in [("artifact", "artifact_sha256"), ("patch", "patch_sha256")] {
-            let reference = result.get(field);
-            let bytes = self.store.read(reference.text("path"), MAX_PATCH)?;
-            require(
-                json::sha(&bytes) == reference.text("sha256")
-                    && reference.get("sha256") == index.get(digest)
-                    && Path::new(task.text(field))
-                        == self.context.state_repo.join(reference.text("path")),
-                "retained native delegate review bytes or paths changed",
-            )?;
-        }
+        self.retained_delegate_bytes(task, &index, "artifact", "artifact_sha256")?;
+        self.retained_delegate_bytes(task, &index, "patch", "patch_sha256")?;
         require(
             result.get("patch").text("sha256") == expected_patch,
             "landing patch is not the exact native delegated result",
@@ -2993,7 +3013,7 @@ impl<'a> Plan<'a> {
                 continue;
             };
             let ttl = if state == "review" {
-                supplied.unwrap_or(86400)
+                supplied.unwrap_or(REVIEW_TTL)
             } else {
                 task_ttl(&t, supplied.unwrap_or(self.context.claim_ttl))
             };

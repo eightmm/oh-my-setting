@@ -2455,7 +2455,7 @@ fn plan_delegate_uses_exact_issued_lease_and_native_verified_result() {
                 &[("OMS_RESUME_SESSION", "fixture-ambient-resume")][..],
             ),
             ("private-empty-resume", &[("OMS_RESUME_SESSION", "")]),
-            ("private", &[]),
+            ("private", &[("OMS_TASK_ID", "t1")]),
             (
                 "private-reviewed-context",
                 &[("OMS_ROOM_ID", "lead-room"), ("OMS_TEST_LEAD_CONTEXT", "1")],
@@ -2871,6 +2871,10 @@ exec "$real_git" "$@"
                         },
                     )
                     .unwrap();
+                    if self.mode == "candidate-risk" {
+                        fs::write(request.cwd.join("policy.txt"), "revised fixture policy\n")
+                            .unwrap();
+                    }
                     if self.mode == "forbidden" {
                         fs::write(request.cwd.join("denied.txt"), "forbidden edit\n").unwrap();
                     }
@@ -2896,8 +2900,419 @@ exec "$real_git" "$@"
                     })
                 }
             }
+            struct Reviewer<'a> {
+                host: &'a Host,
+                behavior: &'static str,
+                calls: AtomicU64,
+            }
+            impl Executor for Reviewer<'_> {
+                fn plan_delegate_services(&self) -> Option<&dyn oms_command_plan::Services> {
+                    Some(self.host)
+                }
+                fn execute(
+                    &self,
+                    request: Invocation,
+                    stop: &AtomicBool,
+                ) -> oms_command_peer::Result<Completed> {
+                    if matches!(request.argv[0].to_str(), Some("git" | "bash")) {
+                        return Native.execute(request, stop);
+                    }
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    assert_ne!(request.cwd, self.host.repo);
+                    assert_eq!(git_at(&request.cwd, &["rev-parse", "HEAD"]), self.host.base);
+                    assert_eq!(git_at(&request.cwd, &["show", ":tracked.txt"]), "changed");
+                    assert_eq!(
+                        fs::read_to_string(request.cwd.join("tracked.txt")).unwrap(),
+                        "changed\n"
+                    );
+                    let answer = match self.behavior {
+                        "index" => {
+                            git_at(&request.cwd, &["reset", "--mixed", "HEAD"]);
+                            assert_eq!(
+                                fs::read_to_string(request.cwd.join("tracked.txt")).unwrap(),
+                                "changed\n"
+                            );
+                            "Reviewed.\nGATE: pass"
+                        }
+                        "mode" => {
+                            let path = request.cwd.join("tracked.txt");
+                            let mode = fs::metadata(&path).unwrap().permissions().mode();
+                            fs::set_permissions(&path, fs::Permissions::from_mode(mode ^ 0o040))
+                                .unwrap();
+                            "Reviewed.\nGATE: pass"
+                        }
+                        "malformed" => "GATE: fail\nGATE: pass",
+                        "missing" => "Reviewed without a terminal verdict.",
+                        "fail" => "The candidate has a blocking error.\nGATE: fail",
+                        _ => "Reviewed.\nGATE: pass",
+                    };
+                    let code = match self.behavior {
+                        "timeout" => 124,
+                        "cancel" => 130,
+                        _ => 0,
+                    };
+                    let mut terminal = serde_json::json!({"type":"turn.completed"});
+                    if self.behavior == "fallback-family" {
+                        terminal["model"] = serde_json::json!("claude-fixture");
+                    }
+                    let stdout = if Path::new(&request.argv[0])
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        == Some("agy")
+                    {
+                        serde_json::json!({"status":"SUCCESS","conversation_id":"fixture-review","response":answer}).to_string()
+                    } else {
+                        format!(
+                            "{}\n{}\n",
+                            serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":answer}}),
+                            terminal
+                        )
+                    };
+                    Ok(Completed {
+                        code,
+                        stdout: stdout.into_bytes(),
+                        stderr: vec![],
+                        complete: code == 0,
+                        stalled: None,
+                        cleanup_complete: Some(self.behavior != "unknown-cleanup"),
+                        owned_cleanup: None,
+                        elapsed: Duration::ZERO,
+                    })
+                }
+            }
+
+            fn candidate_reviews(host: &Host, plan: &Plan<'_>, delegate: &oms_command_peer::V) {
+                use oms_command_plan::candidate_review::{
+                    Disposition, Phase, expected_candidate, validate_candidate_review,
+                };
+                let index = host.repo.join(".oms/artifacts/index.jsonl");
+                let patch = delegate.get("patch").text().unwrap();
+                let sha = delegate.get("patch_sha256").text().unwrap();
+                let base = delegate.get("base_sha").text().unwrap();
+                let expected = expected_candidate(plan, "t1").unwrap();
+                let latest = || {
+                    let rows = fs::read(&index).unwrap();
+                    oms_command_plan::storage::rows(&rows)
+                        .unwrap()
+                        .into_iter()
+                        .rev()
+                        .find(|row| row.text("kind") == "review-outcome")
+                        .unwrap()
+                };
+                let execution = host.repo.join(".oms/fixture-execution");
+                git_at(
+                    &host.repo,
+                    &[
+                        "worktree",
+                        "add",
+                        "--detach",
+                        execution.to_str().unwrap(),
+                        base,
+                    ],
+                );
+                let review = |path: &str,
+                              sha: &str,
+                              base: &str,
+                              provider: &str,
+                              behavior,
+                              extra: &[&str]| {
+                    let reviewer = Reviewer {
+                        host,
+                        behavior,
+                        calls: AtomicU64::new(0),
+                    };
+                    let mut call = args(&[
+                        "--repo",
+                        host.repo.to_str().unwrap(),
+                        "--providers",
+                        provider,
+                        "--gate",
+                        "--verify",
+                        expected.verifier(),
+                        "--prompt",
+                        "Review the retained fixture",
+                        "--candidate-patch",
+                        path,
+                        "--candidate-sha256",
+                        sha,
+                        "--candidate-base",
+                        base,
+                    ]);
+                    if behavior != "pass" {
+                        call.extend(args(&["--task-id", "t1"]));
+                    }
+                    call.extend(extra.iter().map(OsString::from));
+                    let output = oms_command_peer::run_with_executor(
+                        TOOL,
+                        &call,
+                        &execution,
+                        Path::new(SOURCE),
+                        &STOP,
+                        &reviewer,
+                    );
+                    (output, reviewer.calls.load(Ordering::SeqCst))
+                };
+                const TOOL: &str = "peer-review";
+                const CODEX: &str = "codex:model=gpt-fixture";
+                if host.mode == "candidate-risk" {
+                    for (providers, calls, disposition) in [
+                        (CODEX, 0, Disposition::Inconclusive),
+                        (
+                            "codex:model=gpt-fixture,antigravity:model=gemini-fixture",
+                            2,
+                            Disposition::Pass,
+                        ),
+                    ] {
+                        let (output, count) = review(patch, sha, base, providers, "pass", &[]);
+                        assert_eq!(
+                            output.0,
+                            disposition.exit() as i32,
+                            "{:?}",
+                            (
+                                String::from_utf8_lossy(&output.1),
+                                String::from_utf8_lossy(&output.2)
+                            )
+                        );
+                        assert_eq!(count, calls);
+                        assert_eq!(
+                            validate_candidate_review(
+                                plan,
+                                &expected,
+                                &latest(),
+                                Phase::BeforeAcceptance
+                            )
+                            .unwrap()
+                            .disposition,
+                            disposition
+                        );
+                    }
+                    return;
+                }
+                for (behavior, providers, exit, calls, disposition, reason) in [
+                    (
+                        "pass",
+                        CODEX,
+                        0,
+                        1,
+                        Disposition::Pass,
+                        "verified-independent-pass",
+                    ),
+                    (
+                        "fail",
+                        CODEX,
+                        1,
+                        1,
+                        Disposition::BlockingFail,
+                        "blocking-verdict",
+                    ),
+                    (
+                        "pass",
+                        "claude:model=claude-fixture",
+                        2,
+                        0,
+                        Disposition::Inconclusive,
+                        "independent-seats-unavailable",
+                    ),
+                    (
+                        "index",
+                        CODEX,
+                        2,
+                        1,
+                        Disposition::Inconclusive,
+                        "seat-mutated-checkout",
+                    ),
+                    (
+                        "mode",
+                        CODEX,
+                        2,
+                        1,
+                        Disposition::Inconclusive,
+                        "seat-mutated-checkout",
+                    ),
+                    (
+                        "malformed",
+                        CODEX,
+                        2,
+                        1,
+                        Disposition::Inconclusive,
+                        "seat-incomplete",
+                    ),
+                    (
+                        "fallback-family",
+                        CODEX,
+                        2,
+                        1,
+                        Disposition::Inconclusive,
+                        "seat-incomplete",
+                    ),
+                    (
+                        "missing",
+                        CODEX,
+                        2,
+                        1,
+                        Disposition::Inconclusive,
+                        "seat-incomplete",
+                    ),
+                    (
+                        "timeout",
+                        CODEX,
+                        2,
+                        1,
+                        Disposition::Inconclusive,
+                        "seat-incomplete",
+                    ),
+                    (
+                        "cancel",
+                        CODEX,
+                        130,
+                        1,
+                        Disposition::Cancelled,
+                        "interrupted",
+                    ),
+                    (
+                        "unknown-cleanup",
+                        CODEX,
+                        2,
+                        1,
+                        Disposition::Inconclusive,
+                        "cleanup-unconfirmed",
+                    ),
+                ] {
+                    let ((code, stdout, stderr), count) =
+                        review(patch, sha, base, providers, behavior, &[]);
+                    let diagnostics = format!(
+                        "{behavior}: {}{}",
+                        String::from_utf8_lossy(&stdout),
+                        String::from_utf8_lossy(&stderr)
+                    );
+                    assert_eq!(code, exit, "{diagnostics}");
+                    assert_eq!(count, calls, "{diagnostics}");
+                    let row = latest();
+                    let checked =
+                        validate_candidate_review(plan, &expected, &row, Phase::BeforeAcceptance)
+                            .unwrap();
+                    assert_eq!(
+                        (checked.disposition, checked.reason),
+                        (disposition, reason),
+                        "{diagnostics}"
+                    );
+                    assert_eq!(row.get("exit").int().unwrap(), i128::from(exit));
+                    if disposition == Disposition::Pass {
+                        assert_eq!(
+                            validate_candidate_review(plan, &expected, &row, Phase::AcceptedReplay)
+                                .unwrap()
+                                .disposition,
+                            disposition
+                        );
+                        let reference = row.get("review").get("proof");
+                        let path = host.repo.join(reference.text("path"));
+                        let bytes = fs::read(&path).unwrap();
+                        let proof = json::parse(&bytes).unwrap();
+                        let verification = host
+                            .repo
+                            .join(proof.get("verifier").get("artifact").text("path"));
+                        let seat = host.repo.join(
+                            row.get("review").get("seats").array().unwrap()[0].text("artifact"),
+                        );
+                        for artifact in [path, verification, seat] {
+                            let bytes = fs::read(&artifact).unwrap();
+                            fs::write(&artifact, b"changed review evidence").unwrap();
+                            assert!(
+                                validate_candidate_review(
+                                    plan,
+                                    &expected,
+                                    &row,
+                                    Phase::AcceptedReplay
+                                )
+                                .is_err()
+                            );
+                            fs::write(artifact, bytes).unwrap();
+                        }
+                        let prior = fs::read(&index).unwrap();
+                        let mut duplicate = prior.clone();
+                        duplicate.extend(json::encoded(&row).unwrap());
+                        fs::write(&index, duplicate).unwrap();
+                        assert!(
+                            validate_candidate_review(
+                                plan,
+                                &expected,
+                                &row,
+                                Phase::BeforeAcceptance
+                            )
+                            .is_err()
+                        );
+                        fs::write(&index, prior).unwrap();
+                    }
+                }
+                let good_index = fs::read(&index).unwrap();
+                let refuse = |path: &str, sha: &str, base: &str, extra: &[&str]| {
+                    let ((code, _, stderr), calls) = review(path, sha, base, CODEX, "pass", extra);
+                    assert_eq!(code, 2, "{}", String::from_utf8_lossy(&stderr));
+                    assert_eq!(calls, 0);
+                };
+                refuse(patch, &"0".repeat(64), base, &[]);
+                refuse(patch, sha, &"0".repeat(40), &[]);
+                for mode in [
+                    "--since-last",
+                    "--no-diff",
+                    "--export-only",
+                    "--dry-run",
+                    "--no-verify",
+                ] {
+                    refuse(patch, sha, base, &[mode]);
+                }
+                let mut broken = good_index.clone();
+                broken.extend(delegate.json(false).unwrap());
+                broken.push(b'\n');
+                fs::write(&index, broken).unwrap();
+                refuse(patch, sha, base, &[]);
+                let unindexed = oms_command_plan::storage::rows(&good_index)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| Some(row.text("event_id")) != delegate.get("event_id").text())
+                    .flat_map(|row| json::encoded(&row).unwrap())
+                    .collect::<Vec<_>>();
+                fs::write(&index, unindexed).unwrap();
+                refuse(patch, sha, base, &[]);
+                fs::write(&index, &good_index).unwrap();
+                for field in ["attempt_id", "operation_id"] {
+                    let rows = oms_command_plan::storage::rows(&good_index).unwrap();
+                    let changed = rows
+                        .into_iter()
+                        .flat_map(|mut row| {
+                            if row.text("kind") == "delegate" {
+                                row.set(field, json::string("another-execution")).unwrap();
+                            }
+                            json::encoded(&row).unwrap()
+                        })
+                        .collect::<Vec<_>>();
+                    fs::write(&index, changed).unwrap();
+                    refuse(patch, sha, base, &[]);
+                }
+                fs::write(&index, &good_index).unwrap();
+                let path = host.repo.join(patch);
+                let bytes = fs::read(&path).unwrap();
+                let copy = path.with_extension("copy");
+                fs::copy(&path, &copy).unwrap();
+                refuse(copy.to_str().unwrap(), sha, base, &[]);
+                fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink(&copy, &path).unwrap();
+                refuse(patch, sha, base, &[]);
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, "changed candidate bytes").unwrap();
+                refuse(patch, sha, base, &[]);
+                fs::write(&path, bytes).unwrap();
+                assert_eq!(fs::read(index).unwrap(), good_index);
+                assert_eq!(
+                    fs::read_to_string(host.repo.join("tracked.txt")).unwrap(),
+                    "baseline\n"
+                );
+            }
+
             let regular = [
                 "ok",
+                "candidate",
+                "candidate-risk",
                 "foreign-provider",
                 "foreign-model",
                 "read-role",
@@ -2958,7 +3373,8 @@ exec "$real_git" "$@"
                 let repo = provider_repo();
                 repo.write("denied.txt", "unchanged\n");
                 repo.write(".gitignore", ".oms/\n");
-                repo.git(&["add", "denied.txt", ".gitignore"]);
+                repo.write("policy.txt", "original fixture policy\n");
+                repo.git(&["add", "denied.txt", ".gitignore", "policy.txt"]);
                 repo.git(&[
                     "-c",
                     "user.name=Fixture",
@@ -2985,17 +3401,24 @@ exec "$real_git" "$@"
                     fs::Permissions::from_mode(0o600),
                 )
                 .unwrap();
+                let frozen_verify = if mode.starts_with("candidate") {
+                    r#"test "$(cat tracked.txt)" = changed && test "$(git show :tracked.txt)" = changed && test "$(git show HEAD:tracked.txt)" = baseline"#
+                } else {
+                    "test -s tracked.txt"
+                };
                 let mut task_request = Request::new(Action::Add)
                     .with("id", "t1")
                     .with("title", "update tracked.txt")
                     .with("brief-file", ".oms/fixture-brief")
-                    .with("allowed", "tracked.txt,denied.txt")
+                    .with("allowed", "tracked.txt,denied.txt,policy.txt")
                     .with("forbidden", "denied.txt")
-                    .with("verify", "test -s tracked.txt")
+                    .with("verify", frozen_verify)
                     .with(
                         "assignment",
                         if mode == "unknown-stderr-only" {
                             "{\"provider\":\"claude\",\"model\":\"fixture\",\"fallback_model\":\"fixture-fallback\"}"
+                        } else if mode.starts_with("candidate") {
+                            r#"{"provider":"claude","model":"claude-fixture"}"#
                         } else {
                             "{\"provider\":\"claude\",\"model\":\"fixture\"}"
                         },
@@ -3283,6 +3706,8 @@ exec "$real_git" "$@"
                     "--model".into(),
                     if mode == "foreign-model" {
                         "other-model"
+                    } else if mode.starts_with("candidate") {
+                        "claude-fixture"
                     } else {
                         "fixture"
                     }
@@ -3481,7 +3906,12 @@ exec "$real_git" "$@"
                 }
                 if matches!(
                     mode,
-                    "ok" | "repair" | "ok-footer" | "worktree-split-index" | "context-ok"
+                    "ok" | "candidate"
+                        | "candidate-risk"
+                        | "repair"
+                        | "ok-footer"
+                        | "worktree-split-index"
+                        | "context-ok"
                 ) {
                     assert_eq!(output.0, 0, "{message}");
                     assert_eq!(task.text("state"), "review", "{message}");
@@ -3517,6 +3947,9 @@ exec "$real_git" "$@"
                     }
                     if mode == "repair" {
                         assert!(task.get("repair_count").is_int(1));
+                    }
+                    if mode.starts_with("candidate") {
+                        candidate_reviews(&host, &plan, row);
                     }
                 } else {
                     assert_ne!(output.0, 0, "{message}");
@@ -5250,6 +5683,38 @@ fn review_classification_and_validation() {
 #[test]
 fn review_gate_timeout_and_pinned_base() {
     let name = "review_gate_timeout_and_pinned_base";
+    struct RefuseExecution;
+    impl Executor for RefuseExecution {
+        fn execute(&self, _: Invocation, _: &AtomicBool) -> oms_command_peer::Result<Completed> {
+            panic!("an incomplete candidate option set reached execution");
+        }
+    }
+    for option in [
+        "--candidate-patch",
+        "--candidate-sha256",
+        "--candidate-base",
+    ] {
+        let output = oms_command_peer::run_with_executor(
+            "peer-review",
+            &args(&[
+                "--gate",
+                "--verify",
+                "true",
+                "--prompt",
+                "incomplete candidate",
+                option,
+                "fixture",
+            ]),
+            Path::new("."),
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+            &STOP,
+            &RefuseExecution,
+        );
+        assert_eq!(output.0, 2);
+        assert!(
+            String::from_utf8_lossy(&output.2).contains("requires all three candidate options")
+        );
+    }
     let git_stdout = |repo: &Repo, git_args: &[&str]| -> String {
         let mut command = Command::new("git");
         let output = clean_env_child(&mut command)

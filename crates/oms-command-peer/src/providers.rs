@@ -1317,6 +1317,14 @@ pub(crate) enum OutputMode<'a> {
         Option<&'a crate::process::StreamTap>,
     ),
     Native,
+    /// Exact read route and terminal native answer for an indexed candidate.
+    Candidate,
+}
+
+impl OutputMode<'_> {
+    fn native(self) -> bool {
+        matches!(self, Self::Native | Self::Candidate)
+    }
 }
 
 pub(crate) fn require_native_output(provider: &str) -> Result<()> {
@@ -1352,6 +1360,35 @@ pub(crate) fn native_stopped_early(row: &oms_json::Value) -> bool {
             .and_then(|e| e.get("delta"))
             .and_then(|d| native_text(d, "stop_reason"))
             .is_some_and(|reason| incomplete_stop(&reason))
+}
+
+fn candidate_family_confirmed(route: &Route, raw: &[u8]) -> bool {
+    use oms_command_plan::candidate_review::model_family;
+    let expected = model_family(&route.provider, &route.model);
+    let consistent = |row: &oms_json::Value| {
+        !matches!(row.get("fallback_used"), Some(oms_json::Value::Bool(true)))
+            && ["model", "modelVersion", "served_model"].iter().all(|key| {
+                row.get(key).is_none_or(|model| {
+                    model
+                        .as_string()
+                        .and_then(|name| name.to_str_checked())
+                        .and_then(|name| model_family(&route.provider, &name))
+                        == expected
+                })
+            })
+    };
+    expected.is_some()
+        && if route.provider == "antigravity" {
+            oms_json::parse_strict(raw).is_ok_and(|row| consistent(&row))
+        } else {
+            std::str::from_utf8(raw).is_ok_and(|raw| {
+                raw.lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .all(|line| {
+                        oms_json::parse_strict(line.as_bytes()).is_ok_and(|row| consistent(&row))
+                    })
+            })
+        }
 }
 
 fn decode_native_output(provider: &str, raw: &[u8]) -> Option<String> {
@@ -2396,7 +2433,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
 ) -> Result<Completed> {
     prompt.validate()?;
     crate::safety::outbound_prompt(prompt.bytes())?;
-    if matches!(output_mode, OutputMode::Native) {
+    if output_mode.native() {
         require_native_output(&route.provider)?;
     } else if !discovered(&route.provider) {
         return Err(Error::new(127, "provider command not found"));
@@ -2490,7 +2527,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         if write {
             return fail("Team request channels are read-only");
         }
-        if matches!(output_mode, OutputMode::Native) {
+        if output_mode.native() {
             return fail("Team request channels do not emit typed native output");
         }
         Some(team_protocol(route, &transport.argv)?)
@@ -2536,6 +2573,11 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
             id: account,
             home: account_home,
         } = bound;
+        if matches!(output_mode, OutputMode::Candidate)
+            && route.account != account.as_deref().unwrap_or_default()
+        {
+            return fail("candidate reviewer account changed before execution");
+        }
         if let Some(id) = &account {
             route.account.clone_from(id);
         }
@@ -2795,9 +2837,20 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
                 String::from_utf8_lossy(&result.stdout).into_owned(),
                 result.complete,
             )
-        } else if matches!(output_mode, OutputMode::Native) {
+        } else if output_mode.native() {
             match decode_native_output(&route.provider, &result.stdout) {
-                Some(answer) => (answer, result.code == 0),
+                Some(answer)
+                    if !matches!(output_mode, OutputMode::Candidate)
+                        || candidate_family_confirmed(route, &result.stdout) =>
+                {
+                    (answer, result.code == 0)
+                }
+                Some(_) => {
+                    result.stderr.extend_from_slice(
+                        b"\ncandidate reviewer served model family could not be confirmed\n",
+                    );
+                    (String::new(), false)
+                }
                 None => {
                     result.stderr.extend_from_slice(
                         b"\nnative output completion could not be established\n",
@@ -2880,7 +2933,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
             slot.set(observation);
         }
         result.stdout = decoded.into_bytes();
-        if !matches!(output_mode, OutputMode::Native)
+        if !output_mode.native()
             && !result.stdout.is_empty()
             && let Some(model) = configured
         {
@@ -2901,6 +2954,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         );
         // One same-provider retry on another account when the worktree stays untouched.
         if !plan_bound
+            && !matches!(output_mode, OutputMode::Candidate)
             && overflow == 0
             && cap_hit
             && !route.account_pinned

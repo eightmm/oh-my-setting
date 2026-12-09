@@ -2,11 +2,14 @@ use crate::{
     Context, Error, Output, Result, V, cli::Args, fail, json, now, obj, out, peer, process,
     providers, safety, storage, text,
 };
+use oms_command_plan::candidate_review::model_family as adaptive_family;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     path::{Path, PathBuf},
 };
+
+mod candidate;
 
 pub(crate) const GATE_INSTRUCTION: &str = "\nGate verdict:\nImmediately before the final line, emit CONFIDENCE: <value between 0.0 and 1.0>.\nEnd with exactly one final line: GATE: pass or GATE: fail. A pass requires no blocking bug, regression, unclear contract or unsafe operation.\nReport findings before confidence in one fenced block opened by ```findings, one JSON object per line with file (repository-relative), line (positive integer), severity (blocking or advisory), summary, quote (exact source text), and optional rule. Omit the block if there are no findings.\n";
 pub(crate) const ADAPTIVE_FINDINGS_INSTRUCTION: &str = "\nThis is an advisory review, not a gate. Report findings in one fenced block opened by ```findings, one JSON object per line with file (repository-relative), line (positive integer), severity (blocking or advisory), summary, quote (exact source text), and optional rule. Omit the block if there are no findings; state that briefly. Do not claim verification from agreement or from a reported fix.\n";
@@ -25,6 +28,12 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
     if args.has("help") {
         return Ok(out(peer::help("peer-review").to_vec()));
     }
+    if ["candidate-patch", "candidate-sha256", "candidate-base"]
+        .iter()
+        .any(|option| args.has(option))
+    {
+        return candidate::run_candidate(&mut args, context);
+    }
     for option in [
         "verify",
         "security-audit",
@@ -35,11 +44,6 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
         if args.has(option) && !args.has("gate") {
             return fail(format!("--{option} requires --gate"));
         }
-    }
-    if args.has("candidate-patch") {
-        return fail(
-            "candidate review requires native indexed-patch admission and a pinned private checkout; no reviewer started",
-        );
     }
     if args.has("gate") {
         let repo = storage::repository(context, &args.path("repo", context.cwd))?;
@@ -79,9 +83,7 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
         if !args.has("base") || args.has("no-diff") {
             return fail("--since-last requires --base and cannot combine with --no-diff");
         }
-        if args.has("candidate-patch")
-            || std::env::var_os("OMS_PANEL_DISPATCH").is_some_and(|s| s == "1")
-        {
+        if std::env::var_os("OMS_PANEL_DISPATCH").is_some_and(|s| s == "1") {
             return fail("--since-last is advisory and cannot run as a candidate or panel gate");
         }
         let repo = storage::repository(context, &args.path("repo", context.cwd))?;
@@ -285,38 +287,6 @@ fn adaptive(args: &mut Args, repo: &Path, context: &Context<'_>) -> Result<Optio
     Ok(None)
 }
 
-fn adaptive_family(provider: &str, model: &str) -> Option<&'static str> {
-    let model = model.to_ascii_lowercase();
-    let model = model.rsplit('/').next().unwrap_or(&model);
-    if model.is_empty() || model == "provider-default" {
-        return match provider {
-            "codex" => Some("openai"),
-            "claude" => Some("anthropic"),
-            "antigravity" => Some("google"),
-            _ => None,
-        };
-    }
-    if model.starts_with("gpt-")
-        || model.starts_with("gpt ")
-        || ["o1", "o3", "o4"]
-            .iter()
-            .any(|prefix| model.starts_with(prefix))
-    {
-        Some("openai")
-    } else if model.starts_with("claude-")
-        || model.starts_with("claude ")
-        || provider == "claude" && matches!(model, "opus" | "sonnet" | "fable" | "haiku")
-    {
-        Some("anthropic")
-    } else if model.starts_with("gemini-")
-        || model.starts_with("gemini ")
-        || provider == "antigravity" && model.starts_with("orchestrator")
-    {
-        Some("google")
-    } else {
-        None
-    }
-}
 fn base(repo: &Path, value: &str, context: &Context<'_>) -> Result<String> {
     if value.starts_with('-') || value.is_empty() {
         return fail("invalid revision");
@@ -2036,11 +2006,24 @@ fn risk_paths(paths: &[String], patch: &[u8]) -> Vec<String> {
     selected.into_iter().collect()
 }
 fn review_depth(repo: &Path, base: &str, context: &Context<'_>) -> Result<(V, Vec<u8>)> {
-    let bytes = process::git(
-        context,
-        repo,
-        &["diff", "--numstat", "-z", "--no-renames", base, "--"],
-    )?;
+    review_depth_for(repo, base, None, context)
+}
+
+fn review_depth_for(
+    repo: &Path,
+    base: &str,
+    result_tree: Option<&str>,
+    context: &Context<'_>,
+) -> Result<(V, Vec<u8>)> {
+    let diff = |options: &[&str]| {
+        let mut args = vec!["diff"];
+        args.extend_from_slice(options);
+        args.push(base);
+        args.extend(result_tree);
+        args.push("--");
+        process::git(context, repo, &args)
+    };
+    let bytes = diff(&["--numstat", "-z", "--no-renames"])?;
     let mut paths = Vec::new();
     let mut lines = 0usize;
     let mut opaque = false;
@@ -2088,19 +2071,12 @@ fn review_depth(repo: &Path, base: &str, context: &Context<'_>) -> Result<(V, Ve
         })
         .cloned()
         .collect::<Vec<_>>();
-    let patch = process::git(
-        context,
-        repo,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--full-index",
-            base,
-            "--",
-        ],
-    )?;
+    let patch = diff(&[
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--full-index",
+    ])?;
     opaque |= String::from_utf8_lossy(&patch).lines().any(|line| {
         (line.starts_with("index ")
             || line.starts_with("new file mode ")
