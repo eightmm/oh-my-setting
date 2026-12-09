@@ -477,13 +477,10 @@ mod tests {
         }
         let Some(case) = std::env::var_os("OMS_RESOURCE_TEST_CASE") else {
             for case in ["parent", "strict", "child", "depth"] {
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                let mut child = resource_test_child();
                 child
-                    .args(["--exact", NAME, "--nocapture"])
-                    .env("OMS_RESOURCE_TEST_CASE", case)
-                    .env_remove("OMS_HARNESS_CHILD")
-                    .env_remove("OMS_HARNESS_DELEGATE_DEPTH")
-                    .env_remove("OMS_STATE_REPO");
+                    .args(["--exact", NAME])
+                    .env("OMS_RESOURCE_TEST_CASE", case);
                 if case == "child" {
                     child.env("OMS_HARNESS_CHILD", "1");
                 }
@@ -1443,8 +1440,8 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             unknown_usage,
             std::fs::read(repo.join(usage::RECEIPTS)).unwrap()
         );
+        child("finalize");
         if strict {
-            child("finalize");
             let snapshot = plan.load().unwrap();
             assert!(snapshot.verified_done(snapshot.task(task_id).unwrap()));
         }
@@ -1550,6 +1547,15 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
                 stop: &AtomicBool,
             ) -> oms_command_plan::Result<plan_services::GroupMembership> {
                 self.plan.group_membership_before(gid, deadline, stop)
+            }
+            fn publication_product(
+                &self,
+                repo: &Path,
+                commit: &str,
+                record: &json::Value,
+                patch: &[u8],
+            ) -> oms_command_plan::Result<plan_services::PublicationProduct> {
+                self.plan.publication_product(repo, commit, record, patch)
             }
             fn lifecycle_writer(
                 &self,
@@ -1667,7 +1673,7 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             )
             .unwrap()
         };
-        if mode == "finalize" {
+        if mode == "finalize" && original_task.opt("candidate_review_requirement").is_some() {
             use std::io::Write;
             let accepted = original_task.get("panel_accept");
             let commit = accepted.text("commit");
@@ -2055,8 +2061,8 @@ printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Revie
             assert_eq!(state(), "review");
 
             host.swap_artifacts.set(true);
-            assert!(finish(&finalize).is_err());
-            assert_eq!(host.publication_calls.get(), 2);
+            let error = finish(&finalize).unwrap_err();
+            assert_eq!(host.publication_calls.get(), 2, "{error}");
             assert!(!host.swap_artifacts.get());
             assert_eq!(state(), "review");
             std::fs::remove_dir(repo.join(".oms/artifacts")).unwrap();
