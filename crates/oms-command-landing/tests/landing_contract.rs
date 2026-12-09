@@ -7083,6 +7083,9 @@ fn pinned_merge_onto_another_base_is_never_verified() {
     fs::write(home.join("merge-exit"), "0").unwrap();
     fs::write(home.join("merge-view"), "").unwrap();
     fs::write(home.join("gh.pr.moved"), "").unwrap();
+    // A local graft names the frozen base as the merge's first parent; only
+    // the commit object holds the physical parent.
+    f.graft_merge_onto(&f.main_before.clone());
     let pinned = f.pinned("true");
     let landed = f.land_pinned(&pinned).expect("land returns");
     assert_eq!(landed.0, 1, "{landed:?}");
@@ -7166,6 +7169,111 @@ fn pinned_owner_never_adopts_a_same_stamp_receipt_from_another_base() {
         f.observe("feature", "7", Some(&pinned[0])).1,
         r#"Unknown { reason: "merged-onto-other-base" }"#
     );
+    assert_eq!(f.gh_calls().matches("pr merge").count(), 1);
+}
+
+impl ExactHeadCrash {
+    /// When GitHub reports the merge, write a local graft that names `parent`
+    /// as its only parent.
+    fn graft_merge_onto(&self, parent: &str) {
+        let graft = self.repo.join(".git/info/grafts");
+        let text = fs::read_to_string(&self.gh).unwrap().replacen(
+            "  printf '{\"state\":\"MERGED\"",
+            &format!(
+                "  printf '%s %s\\n' \"$(git --git-dir='{}' rev-parse refs/heads/main)\" '{parent}' > '{}'\n  printf '{{\"state\":\"MERGED\"",
+                self.bare.display(),
+                graft.display()
+            ),
+            1,
+        );
+        assert!(text.contains(&graft.display().to_string()));
+        fs::write(&self.gh, text).unwrap();
+    }
+    /// The pinned argv without `--merge` or the `--expected-base` pin.
+    fn unpinned(pinned: &[String], merge: bool) -> Vec<&str> {
+        let at = pinned.iter().position(|a| a == "--expected-base").unwrap();
+        pinned[1..]
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| *i + 1 != at && *i + 1 != at + 1 && (merge || *a != "--merge"))
+            .map(|(_, a)| a.as_str())
+            .collect()
+    }
+}
+
+#[test]
+fn pinned_land_replays_only_a_recorded_merge_onto_its_base() {
+    // A merge recorded onto the pinned base replays as success.
+    let (baseline, _) = ExactHeadCrash::contained();
+    let pinned = baseline.pinned("true");
+    let landed = baseline.land_pinned(&pinned).expect("land returns");
+    assert_eq!(landed.0, 0, "{landed:?}");
+    let replay = baseline.land_pinned(&pinned).expect("land returns");
+    assert_eq!(replay.0, 0, "{replay:?}");
+    assert!(replay.1.contains("already recorded"), "{replay:?}");
+    assert_eq!(baseline.gh_calls().matches("pr merge").count(), 1);
+
+    // A manual land of the same PR and head (same stamp, no base pin)
+    // merged onto `first`; the pinned rerun must not report that success.
+    let (f, first) = ExactHeadCrash::contained();
+    let pinned = f.pinned("true");
+    f.iso
+        .git(&f.bare, &["update-ref", "refs/heads/main", &first]);
+    let landed = f
+        .land(&ExactHeadCrash::unpinned(&pinned, true))
+        .expect("land returns");
+    assert_eq!(landed.0, 0, "{landed:?}");
+    let path = f.receipt_path();
+    let saved = fs::read(&path).unwrap();
+    let row = V::parse(&saved).unwrap();
+    assert_eq!(row.get("request").text(), Some(pinned[0].as_str()));
+    assert_eq!(row.get("state").text(), Some("passed"));
+    let calls = f.gh_calls();
+    let replay = f.land_pinned(&pinned).expect("land returns");
+    assert_eq!(replay.0, 1, "{replay:?}");
+    assert!(replay.2.contains("--expected-base"), "{replay:?}");
+    assert_eq!(f.gh_calls(), calls);
+    assert_eq!(fs::read(&path).unwrap(), saved);
+}
+
+#[test]
+fn pinned_land_reruns_a_gate_recorded_at_another_base() {
+    // A publish-only land of the same PR and head (same stamp) gated while
+    // the target was at `first`; the target is then back at the frozen base.
+    let (mut f, first) = ExactHeadCrash::contained();
+    let pinned = f.pinned("true");
+    f.iso
+        .git(&f.bare, &["update-ref", "refs/heads/main", &first]);
+    let published = f
+        .land(&ExactHeadCrash::unpinned(&pinned, false))
+        .expect("land returns");
+    assert_eq!(published.0, 0, "{published:?}");
+    let path = f.receipt_path();
+    let row = V::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(row.get("request").text(), Some(pinned[0].as_str()));
+    assert_eq!(row.get("gate").get("base").text(), Some(first.as_str()));
+    assert!(!f.gh_calls().contains("pr merge"));
+    f.iso.git(
+        &f.bare,
+        &["update-ref", "refs/heads/main", &f.main_before.clone()],
+    );
+    let landed = f.land_pinned(&pinned).expect("land returns");
+    assert_eq!(landed.0, 0, "{landed:?}");
+    let row = V::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        row.get("gate").get("base").text(),
+        Some(f.main_before.as_str())
+    );
+    // The frozen owner then adopts the merge instead of parking.
+    let merge = f.target();
+    f.bind_intent();
+    f.forge(&f.head, "MERGED", &merge, true);
+    f.iso.git(&f.repo, &["fetch", "-q", "origin", "main"]);
+    strip_group_world_write(&f.repo);
+    fs::set_permissions(f.repo.join(".git"), fs::Permissions::from_mode(0o775)).unwrap();
+    let observed = f.observe("feature", "7", Some(&pinned[0]));
+    assert_eq!(observed.0, 0, "{observed:?}");
+    assert!(observed.1.starts_with("MergedVerified"), "{observed:?}");
     assert_eq!(f.gh_calls().matches("pr merge").count(), 1);
 }
 

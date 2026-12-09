@@ -575,10 +575,13 @@ fn validate_expected_head(r: &Run<'_>) -> Result<()> {
 /// private store qualifies, read again while the request is idle; a rerun that
 /// asks for handoff, shared sync or an update the original run disabled takes
 /// the ordinary path. Anything that does not qualify returns `None`; a lock
-/// failure other than contention is an error.
+/// failure other than contention is an error. Under `--expected-base` the stamp,
+/// which omits the base, does not prove the saved merge: unless its physical
+/// first parent is that base, the replay fails without any GitHub call.
 #[allow(clippy::too_many_arguments)]
 fn recorded_merge(
     o: &Options,
+    git: &Git<'_>,
     directory: &Path,
     head: &str,
     stamp: &str,
@@ -639,6 +642,20 @@ fn recorded_merge(
     };
     observer.check().map_err(lock_error)?;
     active.check().map_err(lock_error)?;
+    if o.has("expected-base")
+        && git
+            .physical_first_parent(row.get("merge").get("commit").text().unwrap_or(""))
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(o.get("expected-base"))
+    {
+        return Ok(Some(Output {
+            code: 1,
+            stdout: vec![],
+            stderr: b"error: the recorded merge is not proven onto --expected-base; delivery unverified\n".to_vec(),
+        }));
+    }
     Ok(Some(Output {
         code: 0,
         stdout: format!(
@@ -2185,14 +2202,9 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
     // only for a merge made directly onto its frozen base.
     if o.has("expected-base")
         && git
-            .text(&[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{merge_commit}^1"),
-            ])
+            .physical_first_parent(&merge_commit)
             .ok()
-            .filter(|_| crate::hex(&merge_commit, 40) || crate::hex(&merge_commit, 64))
+            .flatten()
             .as_deref()
             != Some(o.get("expected-base"))
     {
@@ -2758,6 +2770,7 @@ fn execute_pass(
         && mode == Mode::Pr
         && let Some(output) = recorded_merge(
             o,
+            git,
             directory,
             &snapshot.head,
             &stamp,
@@ -2937,6 +2950,21 @@ fn execute_pass(
     if let Some(previous) = previous_update {
         row.set("target_update", previous.evidence.clone());
         row.set("gate", gate_pending());
+    }
+    // The stamp omits the base: a same-stamp receipt gated or pushed while the
+    // target was elsewhere is no evidence for the pinned base. The gate reruns
+    // here; the push record, which a pinned land never repeats for its
+    // published head, is cleared so no stale base remains.
+    if o.has("expected-base") {
+        let pinned = Some(base.as_str());
+        if row.get("gate").get("rc") == &0usize.into()
+            && row.get("gate").get("base").text() != pinned
+        {
+            row.set("gate", gate_pending());
+        }
+        if row.get("push").has("base") && row.get("push").get("base").text() != pinned {
+            row.set("push", obj([("rc", "pending".into())]));
+        }
     }
     let ctx = Run {
         c,

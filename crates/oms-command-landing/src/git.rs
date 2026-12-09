@@ -173,6 +173,22 @@ impl<'a> Git<'a> {
             code => Ok(code == 0),
         }
     }
+    /// The first parent stored in the commit object itself. A revision walk
+    /// such as `<sha>^1` honors `info/grafts` even with replace objects off.
+    pub fn physical_first_parent(&self, commit: &str) -> Result<Option<String>> {
+        require(
+            crate::hex(commit, 40) || crate::hex(commit, 64),
+            "commit must be a full object id",
+        )?;
+        let raw = self.run(&["--no-replace-objects", "cat-file", "commit", commit])?;
+        let parent = raw
+            .split(|b| *b == b'\n')
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| line.strip_prefix(b"parent "))
+            .and_then(|p| std::str::from_utf8(p).ok())
+            .filter(|p| crate::hex(p, commit.len()));
+        Ok(parent.map(str::to_owned))
+    }
     pub fn commit(&self, name: &str) -> Result<String> {
         require(
             !name.is_empty() && !name.starts_with('-'),

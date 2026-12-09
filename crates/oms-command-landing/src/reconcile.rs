@@ -1177,14 +1177,13 @@ fn observe(
     // GitHub's merge pins only the head, so the target can move between the
     // last check and the merge. Only a merge onto the frozen base delivers it.
     if let Some(base) = frozen_base.as_deref() {
-        let object = format!("{merge}^1");
         let parent = tri!(
             c,
-            git.text(&["--no-replace-objects", "rev-parse", "--verify", &object]),
+            git.physical_first_parent(&merge),
             U,
             "merge-parent-unreadable"
         );
-        if parent != base {
+        if parent.as_deref() != Some(base) {
             return typed(DeliveryObservation::Unknown {
                 reason: "merged-onto-other-base",
             });
