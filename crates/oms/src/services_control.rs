@@ -8876,9 +8876,27 @@ done
         assert!(!full.to_string().contains("PRIVATE_FIXTURE_LABEL"));
         assert_eq!(full["coverage"]["complete"], false);
         let kept_routes = full["items"].as_array().unwrap().len() - 1;
+        let uncapped =
+            oms_panel_core::metrics::discovery(repo.path(), &state, 256 * 1024, &stop).unwrap();
+        let omitted = uncapped["items"].as_array().unwrap().last().unwrap();
+        let omitted_ref = omitted["ref"].as_str().unwrap();
+        assert!(omitted_ref.starts_with("metrics:"));
+        assert!(
+            !full["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["ref"] == omitted_ref)
+        );
         assert_eq!(
             full["coverage"]["route_rows_dropped"]["output_byte_cap"],
             126 - kept_routes
+        );
+        assert!(
+            full["coverage"]["route_rows_dropped"]["output_byte_cap"]
+                .as_u64()
+                .unwrap()
+                > 0
         );
         let emitted = oms_command_autonomy::value::canonical(&full).unwrap().len();
         assert!(emitted <= 4096);
@@ -9046,10 +9064,51 @@ done
             partial_index["coverage"]["artifact_index"]["dropped_rows"],
             serde_json::json!({"invalid": 2, "truncated_final_row": 0})
         );
+        assert_eq!(partial_index["coverage"]["complete"], false);
+
+        let review_dir = state.join(".oms/artifacts/review");
+        std::fs::create_dir_all(&review_dir).unwrap();
+        let diff = "d".repeat(64);
+        std::fs::write(
+            review_dir.join("_scope-run1.json"),
+            serde_json::json!({"diff_sha256": diff}).to_string(),
+        )
+        .unwrap();
+        let finding = serde_json::json!({
+            "schema": 1, "kind": "review-finding", "id": "f-aaaaaaaaaaaa",
+            "run": "run1", "seat": "codex", "scope": "_scope-run1.json",
+            "diff_sha256": diff, "ts": first, "file": "execution", "line": 1,
+            "severity": "blocking", "summary": "stale fixture",
+            "source_sha256": oms_command_peer::storage::hash(b"old contents"),
+        });
+        std::fs::write(
+            review_dir.join("_findings-run1.jsonl"),
+            format!("{finding}\n"),
+        )
+        .unwrap();
+        let reviews = control
+            .discovery_section(repo.path(), "reviews", &stop)
+            .unwrap();
+        assert_eq!(reviews["status"], "available", "{reviews}");
+        assert_eq!(reviews["items"][0]["basis"], "stale");
+        assert_eq!(reviews["items"][0]["basis_reason"], "cited_source_changed");
+        assert!(
+            reviews["items"][0]["ref"]
+                .as_str()
+                .unwrap()
+                .starts_with("review:")
+        );
         assert_eq!(std::fs::read(&ledger).unwrap(), raw.as_bytes());
         assert!(!repo.path().join(".oms").exists());
         stop.store(true, Ordering::Release);
         assert_eq!(read().unwrap_err().code, 130);
+        assert_eq!(
+            control
+                .discovery_section(repo.path(), "reviews", &stop)
+                .unwrap_err()
+                .code,
+            130
+        );
     }
 
     #[test]
