@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 mod enumerate;
 pub use enumerate::{
     DEFAULT_CATALOG_MAX_AGE_SECONDS, EnumerationOutcome, EnumerationRequest, MAX_TUPLE_CANDIDATES,
-    PoolRow, TupleEnumeration, TuplePins, TupleRow, TupleStatus, enumerate_tuples,
+    PhysicalRoute, PoolRow, StrictEffortMode, StrictRoute, TupleEnumeration, TuplePins, TupleRow,
+    TupleStatus, enumerate_tuples, resolve_strict_route,
 };
 
 pub const TIERS: &[&str] = &["light", "routine", "deep", "frontier"];
@@ -212,7 +213,7 @@ fn valid_candidate_id(id: &str) -> Result<()> {
 fn declared_tuple(route: &Candidate) -> (&str, &str, &str, &str, bool) {
     (
         &route.provider,
-        &route.model,
+        native_model::fixed_effort_model(&route.provider, &route.model).unwrap_or(&route.model),
         native_model::normalized_effort(&route.effort),
         route.access.as_deref().unwrap_or("write"),
         route.public_only,
@@ -226,14 +227,14 @@ fn resolved_tuple<'a>(
 ) -> (&'a str, &'a str, &'a str, Option<&'a str>) {
     (
         &route.provider,
-        &route.model,
+        native_model::fixed_effort_model(&route.provider, &route.model).unwrap_or(&route.model),
         native_model::normalized_effort(&route.effort),
         account.as_deref(),
     )
 }
 /// Bounded metadata returned by the existing catalog reader. A cached probe
 /// or identifier never establishes live model capability, entitlement or price.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ProviderEvidence {
     pub source: String,
     pub read_at: Option<u64>,
@@ -992,6 +993,17 @@ pub fn model_family(provider: &str, model: &str) -> Result<&'static str> {
     Err(Error::new("model family unverified"))
 }
 pub fn valid_route(route: &Candidate) -> Result<()> {
+    if route.provider == "antigravity" {
+        require(
+            !native_model::agy_excluded_model(&route.model),
+            "excluded Antigravity model",
+        )?;
+        if native_model::is_agy_suffixed_selector(&route.model) {
+            let base = native_model::agy_base_model(&route.model);
+            let suffix = &route.model[base.len() + 1..];
+            native_model::validate_effort(&route.provider, base, suffix).map_err(Error::new)?;
+        }
+    }
     require(
         route
             .access
@@ -1010,6 +1022,10 @@ pub fn routable_route_model(
     configured: &str,
     catalog: &[String],
 ) -> Result<String> {
+    require(
+        provider != "antigravity" || !native_model::agy_excluded_model(configured),
+        "excluded Antigravity model",
+    )?;
     if let Some(fixed) = native_model::fixed_effort_model(provider, configured) {
         require(
             catalog.iter().any(|model| model == fixed),
@@ -1028,6 +1044,7 @@ pub fn routable_route_model(
         .ok_or_else(|| Error::new("versioned model family required"))?;
     let families: Vec<_> = catalog
         .iter()
+        .filter(|v| provider != "antigravity" || !native_model::agy_excluded_model(v))
         .filter_map(|v| route_family(provider, v).map(|f| (v, f)))
         .collect();
     let mut candidates: Vec<_> = families.iter().filter(|(_, f)| f.0 == family).collect();
@@ -1035,6 +1052,7 @@ pub fn routable_route_model(
         if !native_model::is_agy_suffixed_selector(configured) {
             let base_families: Vec<(&str, (String, Vec<u64>))> = catalog
                 .iter()
+                .filter(|v| !native_model::agy_excluded_model(v))
                 .filter(|v| native_model::fixed_effort_model(provider, v).is_none())
                 .filter_map(|v| {
                     let base = native_model::agy_base_model(v);
@@ -3192,6 +3210,143 @@ mod tests {
         ])
     }
     #[test]
+    fn agy_policy_rejects_excluded_models() {
+        assert!(Policy::bundled().is_ok());
+        for model in ["gemini-4-argon", "gemini-pro-orchestrator-argon"] {
+            let mut tier = schema_three();
+            tier["tiers"]["routine"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "id":"excluded","provider":"antigravity","model":model,"access":"read"
+                }));
+            assert!(parsed(&tier).is_err(), "tier {model}");
+            let mut council = schema_three();
+            council["council"]["extra"] =
+                json!([{"provider":"antigravity","model":model,"access":"read"}]);
+            assert!(parsed(&council).is_err(), "council {model}");
+        }
+    }
+    #[test]
+    fn agy_catalog_refuses_excluded_models() {
+        for model in ["gemini-4-argon-high", "gemini-pro-orchestrator-argon"] {
+            assert!(
+                routable_route_model("antigravity", "gemini-4-carbon", &[model.into()]).is_err(),
+                "{model}"
+            );
+            assert!(
+                routable_route_model("antigravity", model, &[model.into()]).is_err(),
+                "{model}"
+            );
+        }
+    }
+    #[test]
+    fn strict_selector_rejects_inconsistent_and_excluded_routes() {
+        let now = crate::timestamp();
+        let mut inputs = enum_inputs(now);
+        let candidate = |model: &str, effort: &str| Candidate {
+            provider: "antigravity".into(),
+            model: model.into(),
+            effort: effort.into(),
+            public_only: false,
+            access: Some("read".into()),
+            id: Some("test".into()),
+        };
+        inputs.provider_evidence.insert(
+            "antigravity".into(),
+            enum_evidence(
+                now,
+                json!({"selectors":{"gemini-4-carbon":{"high":"gemini-4-carbon-low"}}}),
+            ),
+        );
+        assert!(enumerate::exact_selector(&candidate("gemini-4-carbon", "high"), &inputs).is_err());
+        for model in ["gemini-4-neon-max", "gemini-4-hydrogen-ultra"] {
+            assert!(
+                enumerate::exact_selector(&candidate(model, ""), &inputs).is_err(),
+                "{model}"
+            );
+            assert!(valid_route(&candidate(model, "")).is_err(), "{model}");
+        }
+        assert!(
+            enumerate::exact_selector(&candidate("gemini-4-argon-high", "high"), &inputs).is_err()
+        );
+        assert!(
+            enumerate::exact_selector(&candidate("gemini-pro-orchestrator-argon", ""), &inputs)
+                .is_err()
+        );
+        assert!(
+            enumerate::exact_selector(&candidate("gemini-pro-orchestrator", "high"), &inputs)
+                .is_err()
+        );
+        assert_eq!(
+            declared_tuple(&candidate("Gemini-Pro-Orchestrator", "")),
+            declared_tuple(&candidate("gemini-pro-orchestrator", ""))
+        );
+    }
+    #[test]
+    fn strict_route_is_read_only_bound_and_compares_physical_identity() {
+        let now = crate::timestamp();
+        let policy = enum_policy("routine", enum_routine());
+        let mut inputs = enum_inputs(now);
+        inputs.accounts = Some(Accounts {
+            providers: BTreeMap::from([(
+                "claude".into(),
+                ProviderAccounts {
+                    policy: "ordered".into(),
+                    accounts: vec![Account {
+                        id: "seat".into(),
+                        home: PathBuf::from("/nonexistent"),
+                    }],
+                },
+            )]),
+        });
+        let mut request = enum_request("worker", now);
+        request.pins.model = Some("claude-opus-5-5".into());
+        let strict =
+            resolve_strict_route(&policy, &request, &inputs, "opus-medium", "seat").unwrap();
+        let mut later = request.clone();
+        later.now += 1;
+        let later_strict =
+            resolve_strict_route(&policy, &later, &inputs, "opus-medium", "seat").unwrap();
+        assert_eq!(strict.evidence_sha256, later_strict.evidence_sha256);
+        assert_eq!(strict.configured.model, "claude-opus-5-5");
+        assert_eq!(strict.requested.model.as_deref(), Some("claude-opus-5-5"));
+        assert!(strict.served.is_none());
+        assert!(strict.matches_physical(&strict.resolved));
+        let mut physical = strict.resolved.clone();
+        physical.account = "other".into();
+        assert!(!strict.matches_physical(&physical));
+        physical = strict.resolved.clone();
+        physical.model = "claude-sonnet-5-6".into();
+        assert!(!strict.matches_physical(&physical));
+        assert!(resolve_strict_route(&policy, &request, &inputs, "opus-medium", "other").is_err());
+        assert!(resolve_strict_route(&policy, &request, &inputs, "sonnet-medium", "seat").is_err());
+        request.access = "write".into();
+        assert!(resolve_strict_route(&policy, &request, &inputs, "opus-medium", "seat").is_err());
+        let encoded = serde_json::to_vec(&strict).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<StrictRoute>(&encoded).unwrap(),
+            strict
+        );
+    }
+    #[test]
+    fn strict_agy_reports_unproved_account_binding() {
+        let now = crate::timestamp();
+        let policy = enum_policy(
+            "routine",
+            json!([{"id":"agy","provider":"antigravity","model":"gemini-4-carbon","effort":"high","access":"read"}]),
+        );
+        let err = resolve_strict_route(
+            &policy,
+            &enum_request("worker", now),
+            &enum_inputs(now),
+            "agy",
+            "seat",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("account_binding_unproved"));
+    }
+    #[test]
     fn tuple_enumeration_keeps_distinct_tuples_and_filters_exact_pins() {
         use TupleStatus::Eligible;
         let now = crate::timestamp();
@@ -3965,7 +4120,10 @@ mod tests {
         assert!(allocate(&policy, "codex", "worker", None, "read", None, &inputs).is_err());
         inputs.requested_effort = Some("xhigh".into());
         assert!(allocate(&policy, "codex", "researcher", None, "read", None, &inputs).is_err());
-        for model in native_model::AGY_FIXED_EFFORT_MODELS {
+        for model in native_model::AGY_FIXED_EFFORT_MODELS
+            .into_iter()
+            .filter(|model| !native_model::agy_excluded_model(model))
+        {
             let mut fixed_inputs = RoutingInputs {
                 installed: Some(["antigravity".into()].into()),
                 preferred: Some("antigravity".into()),
