@@ -2888,9 +2888,12 @@ mod tests {
                 && row.excluded_by == Some("model_effort_unavailable")
                 && row.rank.is_none()
         }));
-        assert!(routine_preview.candidates.iter().any(|row| {
-            row.configured_model == "gemini-4-carbon" && row.rank == Some(1)
-        }));
+        assert!(
+            routine_preview
+                .candidates
+                .iter()
+                .any(|row| { row.configured_model == "gemini-4-carbon" && row.rank == Some(1) })
+        );
 
         // Explicit base model + effort resolves to exact selector; snapshot records both.
         agy_inputs.requested_model = Some("gemini-4-carbon".into());
