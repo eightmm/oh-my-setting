@@ -14,8 +14,9 @@ use std::time::Duration;
 
 const SCHEMA: u8 = 1;
 /// Bump when code-only profile rules change: level precedence, risk combination,
-/// conflict detection or the path classifiers' matching logic.
-const POLICY_REVISION: u8 = 2;
+/// conflict detection, the path classifiers' matching logic, or diff endpoint
+/// resolution and patch normalization.
+const POLICY_REVISION: u8 = 3;
 const INPUT_LIMIT: usize = 4096;
 const PROTECTED: &[&str] = &[
     "Cargo.lock",
@@ -65,10 +66,14 @@ const LEVELS: &[(&str, &[&str], &str, &str)] = &[
     ),
     ("*", SIZES, "L4", "difficult_implementation_or_review"),
 ];
-/// Global, system and ambient Git configuration, global and system attribute
-/// files and repository redirection are excluded; command-line pins override
-/// repository config. Repository `.gitattributes` still applies.
+/// Global options for every probe command. Replacement refs, global, system
+/// and per-user Git configuration, global and system attribute files and
+/// repository redirection are excluded; command-line pins override repository
+/// config. Repository attributes cannot make a file binary or select a driver
+/// (`--text`, `--no-textconv`, `--no-ext-diff`), and the hunk-header function
+/// context they may select is stripped before measuring.
 const DIFF_CONFIG: &[&str] = &[
+    "--no-replace-objects",
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -83,6 +88,7 @@ const DIFF_CONFIG: &[&str] = &[
     "diff.suppressBlankEmpty=false",
 ];
 const DIFF_OPTIONS: &[&str] = &[
+    "--text",
     "--no-ext-diff",
     "--no-textconv",
     "--no-color",
@@ -112,8 +118,16 @@ const DIFF_REMOVED_ENV: &[&str] = &[
     "GIT_CONFIG_PARAMETERS",
     "GIT_DIFF_OPTS",
     "GIT_EXTERNAL_DIFF",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_ATTR_SOURCE",
 ];
+/// `GIT_CONFIG_GLOBAL` needs Git 2.32; on older Git a `HOME` and
+/// `XDG_CONFIG_HOME` below a non-directory hide `~/.gitconfig` and
+/// `$XDG_CONFIG_HOME/git/config`, because Git treats ENOTDIR as absent.
 const DIFF_ENV: &[(&str, &str)] = &[
+    ("HOME", "/dev/null"),
+    ("XDG_CONFIG_HOME", "/dev/null"),
+    ("GIT_NO_REPLACE_OBJECTS", "1"),
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
     ("GIT_CONFIG_SYSTEM", "/dev/null"),
@@ -436,6 +450,92 @@ fn valid_assignment(raw: &str) -> Option<Value> {
     decode(&oms_command_task::json::encode(&validated), INPUT_LIMIT * 2).ok()
 }
 
+/// Runs one isolated Git probe; any failure leaves the range unmeasured.
+fn git_probe(
+    execution: &Path,
+    args: &[&str],
+    limit: usize,
+    services: &dyn Services,
+    stop: &AtomicBool,
+) -> std::result::Result<Vec<u8>, &'static str> {
+    let mut argv = vec!["git"];
+    argv.extend_from_slice(DIFF_CONFIG);
+    argv.push("--no-pager");
+    argv.extend_from_slice(args);
+    let mut request = ExecutionRequest::new(argv.into_iter().map(Into::into).collect(), execution);
+    request.remove_environment = DIFF_REMOVED_ENV.iter().map(Into::into).collect();
+    request.environment = DIFF_ENV
+        .iter()
+        .map(|(key, value)| ((*key).into(), (*value).into()))
+        .collect();
+    request.output_limit = limit;
+    request.timeout = Duration::from_secs(30);
+    let result = services
+        .execute(&request, stop)
+        .map_err(|_| "diff_unavailable")?;
+    if result.limited || !result.output_complete || !result.cleanup_complete {
+        return Err("diff_opaque");
+    }
+    if result.code != 0 {
+        return Err("diff_unavailable");
+    }
+    Ok(result.stdout)
+}
+
+/// Resolves an endpoint to a tree object id. `REV:path^{tree}` can name a blob
+/// whose path literally ends in `^{tree}`, so the object's type is checked
+/// separately. The caller refuses a leading `-`, so no option terminator is
+/// needed.
+fn tree_oid(
+    execution: &Path,
+    rev: &str,
+    services: &dyn Services,
+    stop: &AtomicBool,
+) -> std::result::Result<String, &'static str> {
+    let peeled = format!("{rev}^{{tree}}");
+    let resolved = git_probe(
+        execution,
+        &["rev-parse", "--verify", "--quiet", &peeled],
+        256,
+        services,
+        stop,
+    )?;
+    let oid = std::str::from_utf8(&resolved)
+        .ok()
+        .and_then(|line| line.strip_suffix('\n'))
+        .filter(|oid| {
+            matches!(oid.len(), 40 | 64)
+                && oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .ok_or("diff_unavailable")?;
+    if git_probe(execution, &["cat-file", "-t", oid], 64, services, stop)? != b"tree\n" {
+        return Err("diff_unavailable");
+    }
+    Ok(oid.to_owned())
+}
+
+/// Drops the function context after `@@ ... @@`: attributes and built-in or
+/// configured drivers choose it, and it is not part of the change.
+fn strip_hunk_context(patch: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(patch.len());
+    for line in patch.split_inclusive(|b| *b == b'\n') {
+        let end = line
+            .starts_with(b"@@ -")
+            .then(|| line[3..].windows(3).position(|w| w == b" @@"))
+            .flatten();
+        match end {
+            Some(end) => {
+                out.extend_from_slice(&line[..end + 6]);
+                if line.ends_with(b"\n") {
+                    out.push(b'\n');
+                }
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    out
+}
+
 fn measure_diff(
     execution: &Path,
     range: &str,
@@ -456,34 +556,18 @@ fn measure_diff(
     {
         return Err("diff_range_requires_two_trees");
     }
-    let base = format!("{base}^{{tree}}");
-    let tip = format!("{tip}^{{tree}}");
-    let mut argv = vec!["git"];
-    argv.extend_from_slice(DIFF_CONFIG);
-    argv.extend(["--no-pager", "diff"]);
-    argv.extend_from_slice(DIFF_OPTIONS);
-    argv.extend([base.as_str(), tip.as_str(), "--"]);
-    let mut request = ExecutionRequest::new(argv.into_iter().map(Into::into).collect(), execution);
-    request.remove_environment = DIFF_REMOVED_ENV.iter().map(Into::into).collect();
-    request.environment = DIFF_ENV
-        .iter()
-        .map(|(key, value)| ((*key).into(), (*value).into()))
-        .collect();
-    request.output_limit = MAX_PATCH;
-    request.timeout = Duration::from_secs(30);
-    let result = services
-        .execute(&request, stop)
-        .map_err(|_| "diff_unavailable")?;
-    if result.limited || !result.output_complete || !result.cleanup_complete {
+    let base = tree_oid(execution, base, services, stop)?;
+    let tip = tree_oid(execution, tip, services, stop)?;
+    let mut args = vec!["diff"];
+    args.extend_from_slice(DIFF_OPTIONS);
+    args.extend([base.as_str(), tip.as_str(), "--"]);
+    let raw = git_probe(execution, &args, MAX_PATCH, services, stop)?;
+    // `--text` keeps attributes from declaring files binary; binary content
+    // still leaves the change unmeasured.
+    if raw.len() > MAX_PATCH || raw.contains(&0) {
         return Err("diff_opaque");
     }
-    if result.code != 0 {
-        return Err("diff_unavailable");
-    }
-    let patch = &result.stdout;
-    if patch.len() > MAX_PATCH || patch.windows(13).any(|w| w == b"\nBinary files") {
-        return Err("diff_opaque");
-    }
+    let patch = &strip_hunk_context(&raw);
     let (paths, lines) = patch_metrics(patch).map_err(|_| "diff_opaque")?;
     if !patch.is_empty() && (!patch.starts_with(b"diff --git ") || paths.is_empty()) {
         return Err("diff_opaque");

@@ -1843,6 +1843,75 @@ fn settle_review_and_recommend_parity() {
     ] {
         local_config(&["--unset", key]);
     }
+
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    // Replacement refs cannot swap a protected tree or commit for a docs-only one.
+    let cargo_tree = tree_with(&[("Cargo.toml", "one line\n")]);
+    let doc_tree = tree_with(&[("README.md", "replaced\n")]);
+    let commit = |tree: &str| git_ok(repo.path(), &["commit-tree", tree, "-m", "r"]);
+    let (cargo_commit, doc_commit) = (commit(&cargo_tree), commit(&doc_tree));
+    for (original, replacement) in [(&cargo_tree, &doc_tree), (&cargo_commit, &doc_commit)] {
+        let replaced = format!("HEAD..{}", original.trim());
+        let before = String::from_utf8(child_profile(&replaced, None)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&before).unwrap()["risk"],
+            "high"
+        );
+        git_ok(
+            repo.path(),
+            &["replace", original.trim(), replacement.trim()],
+        );
+        assert_eq!(text(child_profile(&replaced, None)), before);
+        assert_eq!(text(profile(&["implement", "--diff", &replaced]).0), before);
+        git_ok(repo.path(), &["replace", "-d", original.trim()]);
+    }
+
+    // Attributes, diff drivers and per-user configuration cannot turn text into
+    // binary or rewrite hunk headers.
+    let body: String = (1..=12).map(|n| format!("line {n}\n")).collect();
+    let edited = body.replace("line 10\n", "changed\n");
+    let readme_base = format!(
+        "{}..{}",
+        tree_with(&[("README.md", &body), ("notes.txt", &body)]),
+        tree_with(&[("README.md", &edited), ("notes.txt", &edited)])
+    );
+    let readme_baseline = text(child_profile(&readme_base, None));
+    assert_eq!(
+        serde_json::from_str::<Value>(&readme_baseline).unwrap()["diff"]["lines"],
+        4
+    );
+    let attributes = repo.path().join(".git/info/attributes");
+    std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+    std::fs::write(
+        &attributes,
+        "README.md -diff\nnotes.txt diff=drv\nh.txt diff=drv\n",
+    )
+    .unwrap();
+    local_config(&["diff.drv.binary", "true"]);
+    local_config(&["diff.drv.xfuncname", "^(never)$"]);
+    let home = TempDir::new("oms-panel-profile-home");
+    std::fs::write(
+        home.path().join(".gitconfig"),
+        "[diff \"drv\"]\n\tbinary = true\n[diff]\n\tnoprefix = true\n",
+    )
+    .unwrap();
+    let home_env = Some(("HOME", home.path().to_str().unwrap()));
+    let pinned_baseline = text(baseline.clone());
+    assert_eq!(text(child_profile(&pinned, None)), pinned_baseline);
+    assert_eq!(text(child_profile(&pinned, home_env)), pinned_baseline);
+    assert_eq!(text(child_profile(&readme_base, None)), readme_baseline);
+    assert_eq!(text(child_profile(&readme_base, home_env)), readme_baseline);
+    std::fs::remove_file(&attributes).unwrap();
+    local_config(&["--remove-section", "diff.drv"]);
+
+    // A path literally named `sample^{tree}` resolves to a blob and is refused.
+    let left = commit(&tree_with(&[("sample^{tree}", "left\n")]));
+    let right = commit(&tree_with(&[("sample^{tree}", "right\n")]));
+    let blobs = format!("{}:sample..{}:sample", left.trim(), right.trim());
+    let refused = profile(&["implement", "--diff", &blobs]).1;
+    assert_eq!(refused["level"], "L6", "{refused}");
+    assert!(has_reason(&refused, "diff_unavailable"), "{refused}");
+    assert!(refused["diff"].is_null(), "{refused}");
     let _ = std::fs::remove_file(&index);
 
     let config = repo.path().join("config");
@@ -1861,10 +1930,16 @@ fn settle_review_and_recommend_parity() {
     assert!(
         services.commands_seen.borrow()[seen..]
             .iter()
-            .all(|(_, argv)| argv[0] == "git"
-                && argv[1..13].chunks(2).all(|pair| pair[0] == "-c")
-                && argv[13..15] == ["--no-pager", "diff"]
-                && argv.contains(&"--diff-algorithm=myers".into()))
+            .all(|(_, argv)| argv[0..2] == ["git", "--no-replace-objects"]
+                && argv[2..14].chunks(2).all(|pair| pair[0] == "-c")
+                && argv[14] == "--no-pager"
+                && match argv[15].as_str() {
+                    "diff" =>
+                        argv[16] == "--text" && argv.contains(&"--diff-algorithm=myers".into()),
+                    "rev-parse" => argv[16..18] == ["--verify", "--quiet"],
+                    "cat-file" => argv[16] == "-t",
+                    _ => false,
+                })
     );
     assert_eq!(services.native_seen.borrow().len(), native_seen);
 }
