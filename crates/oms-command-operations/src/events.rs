@@ -81,6 +81,10 @@ pub fn replay_ledger_attempts(
             carry.extend_from_slice(chunk);
             if let Some(end) = chunk.iter().rposition(|b| *b == b'\n').map(|i| start + i) {
                 let block = &carry[..=end];
+                if block.split(|b| *b == b'\n').any(|row| row.len() > max_line) {
+                    refused = Some(LedgerReplay::LineCap);
+                    return Err("lifecycle row exceeds the replay line cap".into());
+                }
                 let replayed = std::str::from_utf8(block)
                     .map_err(|_| "invalid lifecycle encoding".to_owned())
                     .and_then(|_| storage::parse_rows_at(&path, block, lines, interrupted))

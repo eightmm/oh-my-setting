@@ -487,6 +487,11 @@ fn failed_call(row: &Value) -> bool {
     ["failed", "timed_out", "abandoned"].contains(&text(row, "state").as_str())
 }
 
+/// Artifact-index kinds that record a review: seat answers (`review`; current
+/// producers no longer write `peer-review`) and review outcomes. Only rows
+/// carrying `task_id` attribute.
+const REVIEW_KINDS: [&str; 3] = ["peer-review", "review", "review-outcome"];
+
 pub fn aggregate(input: &MetricInputs<'_>) -> Result<Value> {
     require(
         input.now.is_finite() && input.now >= 0. && input.min_samples > 0,
@@ -533,10 +538,7 @@ pub fn aggregate(input: &MetricInputs<'_>) -> Result<Value> {
     let reviewed: BTreeSet<_> = input
         .artifacts
         .iter()
-        .filter(|v| {
-            ["peer-review", "review"].contains(&text(v, "kind").as_str())
-                && in_window(&v["timestamp"])
-        })
+        .filter(|v| REVIEW_KINDS.contains(&text(v, "kind").as_str()) && in_window(&v["timestamp"]))
         .filter_map(|v| v["task_id"].as_str())
         .collect();
     let tasks_done = input
@@ -671,7 +673,10 @@ fn plan_tasks(
         source["gap"] = json!("invalid_plan");
         return None;
     };
-    let Some(Value::Object(tasks)) = plan.as_object_mut().and_then(|plan| plan.remove("tasks"))
+    // Plan normalization defaults missing `tasks` to `{}`.
+    let Some(Value::Object(tasks)) = plan
+        .as_object_mut()
+        .map(|plan| plan.remove("tasks").unwrap_or_else(|| json!({})))
     else {
         source["gap"] = json!("invalid_plan_tasks");
         return None;
@@ -680,9 +685,7 @@ fn plan_tasks(
         oms_command_operations::projection::id(id)
             && task.is_object()
             && task.get("id").is_none_or(|value| value == id)
-            && task
-                .get("created")
-                .is_none_or(|value| stamp(value).is_some())
+            && created(task).is_none_or(|value| stamp(value).is_some())
     }) {
         source["gap"] = json!("invalid_plan_tasks");
         return None;
@@ -691,10 +694,15 @@ fn plan_tasks(
     source["tasks_without_creation_time"] = json!(
         tasks
             .values()
-            .filter(|task| task.get("created").is_none())
+            .filter(|task| created(task).is_none())
             .count()
     );
     Some(Some(tasks))
+}
+
+/// A Plan task's creation time; oms-command-plan treats `""` as absent.
+fn created(task: &Value) -> Option<&Value> {
+    task.get("created").filter(|value| *value != "")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -753,17 +761,26 @@ fn retained_reviews(
             dropped += usize::from(line.ends_with(b"\n"));
             continue;
         };
-        let field = |name: &[u8]| {
-            fields.iter().rev().find_map(|(key, value)| match value {
-                Json::String(bytes) if key == name => std::str::from_utf8(bytes).ok(),
-                _ => None,
-            })
+        // The last duplicate key decides, before any type check.
+        let last = |name: &[u8]| {
+            fields
+                .iter()
+                .rev()
+                .find_map(|(key, value)| (key == name).then_some(value))
+        };
+        let field = |name: &[u8]| match last(name) {
+            Some(Json::String(bytes)) => std::str::from_utf8(bytes).ok(),
+            _ => None,
         };
         let Some(kind) = field(b"kind").filter(|kind| !kind.is_empty()) else {
             dropped += 1;
             continue;
         };
-        if !matches!(kind, "peer-review" | "review") {
+        if !REVIEW_KINDS.contains(&kind) {
+            continue;
+        }
+        if last(b"task_id").is_none() {
+            // Seat answers and repo-wide outcomes are valid but unattributed.
             continue;
         }
         let Some(task) = field(b"task_id").filter(|id| oms_command_operations::projection::id(id))
@@ -774,7 +791,7 @@ fn retained_reviews(
         let artifact = json!({"kind": kind, "task_id": task, "timestamp": field(b"ts")});
         if tasks
             .and_then(|tasks| tasks.get(task))
-            .is_some_and(|task| task.get("created").is_some())
+            .is_some_and(|task| created(task).is_some())
             && stamp(&artifact["timestamp"]).is_none()
         {
             dropped += 1;

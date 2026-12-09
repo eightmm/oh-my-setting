@@ -8243,10 +8243,20 @@ done
         assert_eq!(unscoped["coverage"]["complete"], false);
         let mut overlong = raw.clone().into_bytes();
         overlong.resize(raw.len() + oms_command_plan::storage::MAX_JSON + 1, b'x');
-        std::fs::write(&ledger, overlong).unwrap();
-        let overlong = read().unwrap();
-        assert_eq!(overlong["status"], "unavailable");
-        assert_eq!(overlong["coverage"]["lifecycle"]["gap"], "input_line_cap");
+        std::fs::write(&ledger, &overlong).unwrap();
+        let unterminated = read().unwrap();
+        assert_eq!(unterminated["status"], "unavailable");
+        assert_eq!(
+            unterminated["coverage"]["lifecycle"]["gap"],
+            "input_line_cap"
+        );
+        // A terminated overlong row is refused by the cap, not parsed first.
+        overlong.push(b'\n');
+        std::fs::write(&ledger, &overlong).unwrap();
+        let terminated = read().unwrap();
+        assert_eq!(terminated["status"], "unavailable");
+        assert_eq!(terminated["coverage"]["lifecycle"]["gap"], "input_line_cap");
+        drop(overlong);
         std::fs::write(&ledger, &raw).unwrap();
         std::fs::write(&index, b"invalid\n{").unwrap();
         let bad_index = read().unwrap();
@@ -8256,8 +8266,60 @@ done
             bad_index["coverage"]["artifact_index"]["dropped_rows"],
             serde_json::json!({"invalid": 1, "truncated_final_row": 1})
         );
+        // Producer shapes (oms-command-peer): seat answers are `review` rows
+        // without a task, candidate outcomes carry one, repo-wide outcomes do not.
+        let seat = serde_json::json!({
+            "schema": 1, "event_id": "evt_seat", "ts": first, "artifact_id": "art_seat",
+            "kind": "review", "run": "run-1", "operation_id": "op-1", "provider": "codex",
+            "model": "fixture-model", "model_family": "fixture",
+            "artifact": ".oms/artifacts/seat.md", "exit": 0, "quality": "ok",
+        });
+        let outcome = |task: serde_json::Value| {
+            serde_json::json!({
+                "schema": 1, "event_id": "evt_outcome", "kind": "review-outcome", "ts": first,
+                "task_id": task, "operation_id": "op-1", "provider": "local",
+                "artifact_id": "art_outcome", "exit": 0, "review": {"overall": 0},
+            })
+        };
+        let repo_outcome = serde_json::json!({
+            "schema": 1, "kind": "review-outcome", "event_id": "evt_repo", "operation_id": "op-2",
+            "provider": "local", "ts": first, "artifact_id": "art_repo", "exit": 0,
+            "review_scope": {"run": "op-2", "gate": false},
+        });
+        let active = outcome(serde_json::json!("active"));
+        std::fs::write(&index, format!("{seat}\n{active}\n{repo_outcome}\n")).unwrap();
+        let produced = read().unwrap();
+        assert_eq!(produced["items"][0]["tasks_with_recorded_review"], 1);
+        assert_eq!(
+            produced["items"][0]["tasks_with_recorded_review_bound"],
+            "exact"
+        );
+        assert_eq!(produced["coverage"]["artifact_index"]["complete"], true);
+        assert_eq!(
+            produced["coverage"]["artifact_index"]["dropped_rows"],
+            serde_json::json!({"invalid": 0, "truncated_final_row": 0})
+        );
+        // Legacy Plan defaults match oms-command-plan: `"created": ""` is
+        // absent, and a Plan without `tasks` has none.
+        std::fs::write(
+            &plan,
+            br#"{"schema":3,"tasks":{"active":{"state":"done","created":""}}}"#,
+        )
+        .unwrap();
+        let legacy = read().unwrap();
+        assert_eq!(legacy["status"], "available", "{legacy}");
+        assert_eq!(legacy["coverage"]["plan"]["tasks_without_creation_time"], 1);
+        assert_eq!(legacy["items"][0]["tasks_with_recorded_review"], 1);
+        std::fs::write(&plan, br#"{"schema":3}"#).unwrap();
+        let taskless = read().unwrap();
+        assert_eq!(taskless["status"], "available", "{taskless}");
+        assert_eq!(taskless["coverage"]["plan"]["tasks"], 0);
+        assert_eq!(taskless["items"][0]["implementation"]["calls"], 0);
+        std::fs::write(&plan, plan_bytes).unwrap();
         let reviews = format!(
-            "{{\"kind\":\"peer-review\",\"task_id\":\"active\",\"ts\":\"{first}\"}}\n{{\"kind\":\"peer-review\",\"task_id\":\"other\",\"ts\":\"{first}\"}}\ninvalid\n"
+            "{active}\n{}\n{}\ninvalid\n",
+            outcome(serde_json::json!("other")),
+            outcome(serde_json::json!(7)),
         );
         std::fs::write(&index, reviews).unwrap();
         let partial_index = read().unwrap();
@@ -8267,8 +8329,8 @@ done
             "lower_bound"
         );
         assert_eq!(
-            partial_index["coverage"]["artifact_index"]["complete"],
-            false
+            partial_index["coverage"]["artifact_index"]["dropped_rows"],
+            serde_json::json!({"invalid": 2, "truncated_final_row": 0})
         );
         assert_eq!(std::fs::read(&ledger).unwrap(), raw.as_bytes());
         assert!(!repo.path().join(".oms").exists());

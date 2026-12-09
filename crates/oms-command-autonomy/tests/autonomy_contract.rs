@@ -4267,6 +4267,9 @@ fn intake(tool: &str, repo: &Repo, services: &Planner, args: &[&str]) -> (i32, S
 /// `autonomy_metrics_discovery_reports_retained_evidence_and_gaps` in oms.
 #[test]
 fn discovery_metrics_reach_the_planner_prompt_and_citation_check() {
+    if scrubbed_child("discovery_metrics_reach_the_planner_prompt_and_citation_check") {
+        return;
+    }
     let repo = Repo::github("git@github.com:example-org/other.git", Some(SPEC));
     let reference = format!("metrics:{}", value::hash(b"retained source fixture"));
     let candidate = |id: &str, reference: &str| {
