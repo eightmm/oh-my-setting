@@ -3399,6 +3399,16 @@ fn native_autopilot_refuses_second_repair_after_base_refresh() {
     unattended_candidate("repaired-drift-second-failure");
 }
 
+#[test]
+fn native_autopilot_resumes_a_repair_reserved_before_its_plan_claim() {
+    unattended_candidate("repair-reserved");
+}
+
+#[test]
+fn native_autopilot_admits_a_durable_same_base_pass_once() {
+    unattended_candidate("fixed-admission");
+}
+
 /// A genuine stale proof for the fixed pair: t2's PASS on t1's landed commit
 /// goes stale when a sibling lands first. The owner is restored to that
 /// review moment (prepared t2 intent, t1 landing only) and resumed; recovery
@@ -3531,6 +3541,396 @@ fn stale_fixed_pass(
     );
 }
 
+/// The fixed pair's t2 PASS on t1's landed commit is durable, but the owner
+/// stops before the base moves and before t2 commits: first before admission
+/// starts, then with only its prepared commit intent. Each resume must admit
+/// that exact PASS once without another candidate review.
+fn admitted_fixed_pass(
+    f: &Landing,
+    log: &std::path::Path,
+    starts: &std::path::Path,
+    index: &[serde_json::Value],
+    old_pass: &serde_json::Value,
+    run: Call<'_>,
+    rows: Rows<'_>,
+) {
+    let old_base = f.git(&["rev-parse", "HEAD^"]);
+    let finished_tree = f.git(&["rev-parse", "HEAD^{tree}"]);
+    assert_eq!(old_pass["review"]["candidate"]["base"], old_base);
+    assert_eq!(
+        old_pass["review"]["candidate"]["result_tree"],
+        finished_tree
+    );
+    let plan_path = f.repo.join(".oms/plan/tasks.json");
+    let progress = f.repo.join(".oms/plan/progress.jsonl");
+    let artifact_path = f.repo.join(".oms/artifacts/index.jsonl");
+    let landings = f.repo.join(".oms/landings.jsonl");
+    let t2_intent =
+        |row: &serde_json::Value| row["kind"] == "commit-intent" && row["task_id"] == "t2";
+    let prepared = rows(&progress)
+        .into_iter()
+        .find(|row| t2_intent(row) && row["phase"] == "prepared")
+        .unwrap();
+    let reviewed = rows(&log.with_extension("b-progress"));
+    assert!(
+        !reviewed.iter().any(t2_intent),
+        "the review moment precedes any t2 admission"
+    );
+    let t2_reviews = |history: &[serde_json::Value]| {
+        history
+            .iter()
+            .filter(|r| {
+                r["kind"] == "autopilot-candidate-review-reserved"
+                    && r["binding"]["task_id"] == "t2"
+            })
+            .count()
+    };
+    let outcomes = |rows: &[serde_json::Value]| -> Vec<serde_json::Value> {
+        rows.iter()
+            .filter(|r| r["kind"] == "review-outcome" && r["task_id"] == "t2")
+            .cloned()
+            .collect()
+    };
+    let verdict = index
+        .iter()
+        .position(|row| row["event_id"] == old_pass["event_id"])
+        .unwrap();
+    let proven = outcomes(&index[..=verdict]);
+    assert_eq!(
+        proven.last().unwrap()["operation_id"],
+        old_pass["operation_id"]
+    );
+    for intent in [None, Some(&prepared)] {
+        let calls = rows(log);
+        let entries = rows(starts).len();
+        f.git(&["reset", "-q", "--hard", &old_base]);
+        std::fs::copy(log.with_extension("b-review"), &plan_path).unwrap();
+        let mut cut = reviewed.clone();
+        cut.extend(intent.cloned());
+        write_native_rows(&progress, &cut);
+        std::fs::copy(
+            log.with_extension("driving"),
+            f.repo.join(".oms/plan/autopilot-run.json"),
+        )
+        .unwrap();
+        write_native_rows(&artifact_path, &index[..=verdict]);
+        let records = rows(&landings);
+        let a_landing = &records.iter().find(|row| row["task"] == "t1").unwrap()["landing_id"];
+        let before_b: Vec<_> = records
+            .iter()
+            .filter(|row| row["landing_id"] == *a_landing)
+            .cloned()
+            .collect();
+        write_native_rows(&landings, &before_b);
+        let plan: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+        assert_eq!(
+            (&plan["tasks"]["t1"]["state"], &plan["tasks"]["t2"]["state"]),
+            (&"done".into(), &"review".into())
+        );
+
+        let (code, out, err) = run();
+        assert_eq!(code, 0, "{intent:?}: {out}{err}");
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(f.repo.join(".oms/plan/autopilot-run.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["stage"], "done", "{out}{err}");
+        let b = &serde_json::from_slice::<serde_json::Value>(&std::fs::read(&plan_path).unwrap())
+            .unwrap()["tasks"]["t2"];
+        assert_eq!(b["state"], "done");
+        // The admitted proof is the old PASS: same event, operation and tree.
+        assert_eq!(
+            b["candidate_review_acceptance"]["outcome_event_id"],
+            old_pass["event_id"]
+        );
+        assert_eq!(
+            outcomes(&rows(&artifact_path)),
+            proven,
+            "no further t2 review outcome"
+        );
+        let history = rows(&progress);
+        assert_eq!(t2_reviews(&history), t2_reviews(&cut));
+        // One commit intent carries the admission; a prepared one is reused.
+        let intents: std::collections::BTreeSet<_> = history
+            .iter()
+            .filter(|r| t2_intent(r))
+            .map(|r| r["intent_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(intents.len(), 1, "{history:?}");
+        let id = intents.first().unwrap();
+        if let Some(intent) = intent {
+            assert_eq!(intent["intent_id"], *id);
+        }
+        // It commits once, and its only commit-bearing row names the admitted
+        // commit and the proven result tree.
+        let rows_of: Vec<_> = history.iter().filter(|r| r["intent_id"] == *id).collect();
+        let phases: Vec<_> = rows_of
+            .iter()
+            .map(|r| r["phase"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            (phases.first(), phases.last()),
+            (Some(&"prepared"), Some(&"committed")),
+            "{rows_of:?}"
+        );
+        assert_eq!(phases.iter().filter(|p| **p == "committed").count(), 1);
+        let bound: Vec<_> = rows_of
+            .iter()
+            .filter(|r| r.get("commit").is_some())
+            .collect();
+        assert_eq!(bound.len(), 1, "{rows_of:?}");
+        assert_eq!(bound[0]["commit"], f.git(&["rev-parse", "HEAD"]));
+        assert_eq!(bound[0]["expected_tree"], finished_tree);
+        assert_eq!(f.git(&["rev-parse", "HEAD^"]), old_base);
+        assert_eq!(
+            f.git(&["rev-list", "--count", &format!("{old_base}..HEAD")]),
+            "1"
+        );
+        assert_eq!(f.git(&["rev-parse", "HEAD^{tree}"]), finished_tree);
+        assert_eq!(f.git(&["show", "HEAD:b.txt"]), "good");
+        for event in ["intent", "complete"] {
+            assert_eq!(
+                rows(&landings)
+                    .iter()
+                    .filter(|row| row["task"] == "t2" && row["event"] == event)
+                    .count(),
+                1,
+                "t2 landing {event}"
+            );
+        }
+        // Physical deltas from the pre-stdin entry log: only the whole-goal
+        // review runs; no candidate gate seat, planner or writer enters.
+        let started = rows(starts);
+        let delta: Vec<_> = started[entries..]
+            .iter()
+            .map(|r| {
+                (
+                    r["event"].as_str().unwrap(),
+                    r["role"].as_str().unwrap(),
+                    r["gate"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            delta,
+            [
+                ("entry", "review", false),
+                ("start", "review", false),
+                ("exit", "review", false)
+            ],
+            "{started:?}"
+        );
+        let recovered = rows(log);
+        assert_eq!(recovered[..calls.len()], calls[..]);
+        assert_eq!(recovered.len(), calls.len() + 1);
+        assert_eq!(recovered.last().unwrap()["role"], "review");
+        let head = f.git(&["rev-parse", "HEAD"]);
+        let (code, out, err) = run();
+        assert_eq!(code, 0, "{out}{err}");
+        assert_eq!(rows(starts), started, "terminal replay starts nothing");
+        assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
+    }
+}
+
+type Rows<'a> = &'a dyn Fn(&std::path::Path) -> Vec<serde_json::Value>;
+type Call<'a> = &'a dyn Fn() -> (i32, String, String);
+type Invoke<'a> = &'a dyn Fn(&[&str]) -> (i32, String, String);
+
+/// Restored state for the cut between a durable repair reservation and the
+/// Plan repair claim, with the uninterrupted run it must reproduce.
+struct ReservedRepair<'a> {
+    f: &'a Landing,
+    log: &'a std::path::Path,
+    starts: &'a std::path::Path,
+    uninterrupted: &'a [serde_json::Value],
+    repair: &'a serde_json::Value,
+    first_delegate: &'a serde_json::Value,
+    plan: &'a serde_json::Value,
+    invoke: Invoke<'a>,
+    run: Call<'a>,
+    rows: Rows<'a>,
+}
+
+/// The owner stops right after persisting the repair reservation, before Plan
+/// moves the reviewed task to `claimed`. Resume must spend that one
+/// reservation on exactly one repair writer under the original lease.
+fn reserved_repair_resume(c: &ReservedRepair<'_>) {
+    let (f, rows) = (c.f, c.rows);
+    let progress = f.repo.join(".oms/plan/progress.jsonl");
+    let plan_path = f.repo.join(".oms/plan/tasks.json");
+    let receipt_path = f.repo.join(".oms/plan/autopilot-run.json");
+    let reserved = |history: &[serde_json::Value], kind: &str| {
+        history.iter().filter(|r| r["kind"] == kind).count()
+    };
+    let spent = |history: &[serde_json::Value]| -> u64 {
+        history
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r["kind"].as_str(),
+                    Some(
+                        "autopilot-candidate-review-reserved"
+                            | "autopilot-candidate-repair-reserved"
+                    )
+                )
+            })
+            .map(|r| r["budget_units"].as_u64().unwrap())
+            .sum()
+    };
+    let held = std::fs::read(&receipt_path).unwrap();
+    let held: serde_json::Value = serde_json::from_slice(&held).unwrap();
+    std::fs::copy(c.log.with_extension("reviewing"), &plan_path).unwrap();
+    std::fs::copy(c.log.with_extension("driving"), &receipt_path).unwrap();
+
+    // The cut is real: the repair row is the last durable step, its sealed
+    // feedback exists and Plan still holds the exact reviewed candidate.
+    let cut = rows(&progress);
+    assert_eq!(cut.last(), Some(c.repair));
+    assert_eq!(
+        reserved(&cut, "autopilot-candidate-repair-reserved"),
+        1,
+        "{cut:?}"
+    );
+    let operation = c.repair["operation_id"].clone();
+    assert!(
+        !cut.iter()
+            .any(|r| r["kind"] == "autopilot-worker-call" && r["operation_id"] == operation)
+    );
+    let feedback =
+        std::fs::read(f.repo.join(c.repair["finding"]["path"].as_str().unwrap())).unwrap();
+    assert_eq!(
+        oms_command_plan::json::sha(&feedback),
+        c.repair["finding"]["sha256"].as_str().unwrap()
+    );
+    let (code, shown, err) = (c.invoke)(&["agent-plan", "show", "--id", "t1"]);
+    assert_eq!(code, 0, "{shown}{err}");
+    let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(shown["state"], "review", "{shown}");
+    assert_eq!(shown["repair_count"].as_u64().unwrap_or(0), 0, "{shown}");
+    assert_eq!(shown["task_sha256"], c.repair["binding"]["task_sha256"]);
+    assert_eq!(shown["lease_id"], c.repair["binding"]["lease_id"]);
+    let calls = rows(c.log);
+    let entries = rows(c.starts).len();
+
+    let (code, out, err) = (c.run)();
+    assert_eq!(code, 3, "{out}{err}");
+    assert!(err.contains("second blocking"), "{out}{err}");
+    let resumed = rows(c.log);
+    assert_eq!(&resumed[..calls.len()], calls.as_slice());
+    let added: Vec<_> = resumed[calls.len()..]
+        .iter()
+        .map(|r| (r["role"].as_str().unwrap(), r["prior"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        added,
+        [("worker", "bad"), ("review", "good")],
+        "one repair writer on the reviewed candidate, then its one review"
+    );
+    // Pre-stdin entries: each resumed child read its prompt and exited, and
+    // only the repaired candidate's review entered as a gate seat.
+    let started = rows(c.starts);
+    let delta = &started[entries..];
+    let entered: Vec<_> = delta
+        .iter()
+        .filter(|r| r["event"] == "entry")
+        .map(|r| r["gate"].as_bool().unwrap())
+        .collect();
+    assert_eq!(entered, [false, true], "{delta:?}");
+    for event in ["start", "exit"] {
+        assert_eq!(
+            delta
+                .iter()
+                .filter(|r| r["event"] == event)
+                .map(|r| r["role"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["worker", "review"],
+            "{delta:?}"
+        );
+    }
+
+    // Custody: the same reservation, one worker intent, one physical call and
+    // the original lease; spend and cycles match the uninterrupted run.
+    let history = rows(&progress);
+    let repairs: Vec<_> = history
+        .iter()
+        .filter(|r| r["kind"] == "autopilot-candidate-repair-reserved")
+        .collect();
+    assert_eq!(repairs, [c.repair]);
+    assert_eq!(
+        history
+            .iter()
+            .filter(|r| r["kind"] == "autopilot-worker-call"
+                && r["phase"] == "intent"
+                && r["operation_id"] == operation)
+            .count(),
+        1
+    );
+    for kind in [
+        "autopilot-cycle",
+        "autopilot-candidate-review-reserved",
+        "autopilot-candidate-repair-reserved",
+    ] {
+        assert_eq!(
+            reserved(&history, kind),
+            reserved(c.uninterrupted, kind),
+            "{kind}"
+        );
+    }
+    assert_eq!(spent(&history), spent(c.uninterrupted));
+    use oms_command_telemetry::store::dispatch;
+    let registry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(f.repo.join(dispatch::REGISTRY)).unwrap()).unwrap();
+    assert_eq!(
+        registry["physical"]["calls"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|call| call["request"]["identity"]["operation_id"] == operation)
+            .count(),
+        1
+    );
+    let delegates: Vec<_> = rows(&f.repo.join(".oms/artifacts/index.jsonl"))
+        .into_iter()
+        .filter(|r| r["kind"] == "delegate" && r["task_id"] == "t1")
+        .collect();
+    assert_eq!(delegates.len(), 2);
+    assert_eq!(delegates[0], *c.first_delegate);
+    assert_eq!(delegates[1]["operation_id"], operation);
+    for key in ["lease_id", "lease_epoch"] {
+        assert_eq!(
+            delegates[1]["plan_binding"][key], c.first_delegate["plan_binding"][key],
+            "no fresh lease: {key}"
+        );
+    }
+
+    // Plan, receipt and Git end where the uninterrupted run ended.
+    let after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    for id in ["t1", "t2"] {
+        for key in [
+            "state",
+            "repair_count",
+            "lease_id",
+            "lease_epoch",
+            "repair_artifact",
+        ] {
+            assert_eq!(
+                after["tasks"][id][key], c.plan["tasks"][id][key],
+                "{id}.{key}"
+            );
+        }
+    }
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["stage"], held["stage"]);
+    assert!(!f.repo.join(".oms/landings.jsonl").exists());
+    let (_, out, err) = (c.run)();
+    assert!(err.contains("autopilot receipt is parked"), "{out}{err}");
+    assert_eq!(rows(c.log), resumed, "a held replay calls no provider");
+    assert_eq!(rows(&progress), history, "a held replay reserves nothing");
+}
+
 /// The one base tree all AE-08 fixed-policy runs commit; any fixture byte
 /// change must update it.
 const FIXED_POLICY_BASE_TREE: &str = "e64099f4ab95846f6b381e5aa66b650701d65f91";
@@ -3553,11 +3953,16 @@ fn unattended_candidate(mode: &str) {
         mode
     };
     let close_before_review = mode == "closed-before-review";
-    let mode = if close_before_review {
+    // Cut after the repair reservation is durable, before Plan claims the repair.
+    let repair_reserved = mode == "repair-reserved";
+    let mode = if close_before_review || repair_reserved {
         "second-failure"
     } else {
         mode
     };
+    // Cut after t2's same-base PASS is durable, before local admission starts.
+    let admission_cut = mode == "fixed-admission";
+    let mode = if admission_cut { "fixed-1" } else { mode };
     // AE-08 fixed-policy pair: `fixed-1`/`fixed-2` differ only in --max-writers;
     // `fixed-conflict` overlaps the two scopes; `fixed-publish` adds --draft-pr.
     let fixed = mode.starts_with("fixed-");
@@ -3608,7 +4013,8 @@ fn unattended_candidate(mode: &str) {
 role='review' if pathlib.Path(sys.argv[0]).name=='codex' else None
 target=None
 def mark(event):
-    row={'event':event,'pid':os.getpid(),'role':role,'target':target if role=='worker' else None}
+    # Only a candidate gate seat carries its binding digest, before any prompt is read.
+    row={'event':event,'pid':os.getpid(),'role':role,'target':target if role=='worker' else None,'gate':'OMS_CANDIDATE_BINDING_SHA256' in os.environ}
     for path in (os.environ['CANDIDATE_STARTS'],os.environ['CANDIDATE_ORDER']):
         with open(path,'a') as out: out.write(json.dumps(row)+'\n')
 # Process entry precedes stdin EOF: a child killed before its prompt ends still counts.
@@ -3637,6 +4043,9 @@ if pathlib.Path(sys.argv[0]).name=='codex':
         assert prior.startswith('good') and pathlib.Path('b.txt').read_text().strip()=='good'
     if prior=='bad':
         log.with_suffix('.driving').write_bytes((owner/'.oms/plan/autopilot-run.json').read_bytes())
+        # The failing review leaves the Plan untouched until the repair claim.
+        if not log.with_suffix('.reviewing').exists():
+            log.with_suffix('.reviewing').write_bytes(plan.read_bytes())
     if mode in ('reviewed-drift','repaired-drift') and tasks.get('t2',{}).get('state')=='review' and (mode!='repaired-drift' or pathlib.Path('b.txt').read_text().strip()=='good') and not log.with_suffix('.b-review').exists():
         log.with_suffix('.b-review').write_bytes(plan.read_bytes())
         log.with_suffix('.b-progress').write_bytes(progress.read_bytes())
@@ -4513,7 +4922,9 @@ for path in (os.environ['CANDIDATE_VERIFIER_LOG'],os.environ['CANDIDATE_ORDER'])
                 "github_calls": published.len(),
             })
         );
-        if matches!(mode, "fixed-1" | "fixed-2") {
+        if admission_cut {
+            admitted_fixed_pass(&f, &log, &starts, &index, b_review, &run, &rows);
+        } else if matches!(mode, "fixed-1" | "fixed-2") {
             stale_fixed_pass(&f, &log, &starts, &index, b_review, &run, &rows);
         }
         return;
@@ -5055,6 +5466,7 @@ for path in (os.environ['CANDIDATE_VERIFIER_LOG'],os.environ['CANDIDATE_ORDER'])
             finding_artifacts, 1,
             "a second FAIL cannot publish another finding"
         );
+        let uninterrupted = history.clone();
         history.truncate(approval + 1);
         write_native_rows(&progress, &history);
         let original_sources: Vec<_> = index
@@ -5069,6 +5481,22 @@ for path in (os.environ['CANDIDATE_VERIFIER_LOG'],os.environ['CANDIDATE_ORDER'])
             &original_sources,
         );
         remove_candidate_test_calls(&f, &[&repair_op, &reviews[1]["operation_id"]]);
+        if repair_reserved {
+            reserved_repair_resume(&ReservedRepair {
+                f: &f,
+                log: &log,
+                starts: &starts,
+                uninterrupted: &uninterrupted,
+                repair: &history[approval],
+                first_delegate: workers[0],
+                plan: &plan,
+                invoke: &invoke,
+                run: &run,
+                rows: &rows,
+            });
+            assert_eq!(f.git(&["rev-parse", "HEAD"]), base);
+            return;
+        }
 
         // Start changes only state and updated. Restore the exact approved
         // claim that existed just before the worker intent was recorded.
