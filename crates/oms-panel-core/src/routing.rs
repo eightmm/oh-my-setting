@@ -653,8 +653,8 @@ pub struct RouteSnapshot {
 }
 /// Policy-entry identity is `configured.id` plus its declaring tier and
 /// position under `policy_sha256`; `tuple_sha256` names the actual resolved
-/// provider/model/effort/access/account. Neither is an authority token:
-/// consumers compare them, never launch or widen access from them.
+/// provider/model/effort/access/account. Neither one grants authority;
+/// consumers compare them and never launch or widen access from them.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateIdentity {
