@@ -355,7 +355,7 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
     })
 }
 
-fn current_candidate(source: &Plan<'_>, task_id: &str) -> Result<CandidateBinding> {
+pub(crate) fn current_candidate(source: &Plan<'_>, task_id: &str) -> Result<CandidateBinding> {
     let snapshot = source.load()?;
     snapshot.require_contract()?;
     let task = snapshot.task(task_id)?;
@@ -550,6 +550,161 @@ pub fn validate_candidate_review(
         Phase::BeforeAcceptance => source.locked(false, None, verify),
         Phase::AcceptedReplay => verify(),
     }
+}
+
+/// Select a passing outcome for the exact retained delegate. Once saved, the
+/// gate pins the outcome and its frozen Plan input, regardless of later reviews.
+pub fn review_gate(
+    source: &Plan<'_>,
+    task_id: &str,
+    candidate: &Value,
+    rows: &[Value],
+) -> Result<Value> {
+    let delegate_event = candidate.text("event_id");
+    let row = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.text("kind") == "review-outcome"
+                && row.text("task_id") == task_id
+                && row.get("review").get("candidate").text("event_id") == delegate_event
+        })
+        .ok_or_else(|| error("candidate lacks a passing review gate for its delegate event"))?;
+    require(
+        row.get("review").get("proof").object().is_ok(),
+        "candidate outcome lacks an immutable proof reference",
+    )?;
+    let expected = expected_candidate(source, task_id)?;
+    require(
+        expected.evidence().text("index_sha256") == json::hash(candidate)?,
+        "selected candidate index differs from the retained Review",
+    )?;
+    let checked = validate_candidate_review(source, &expected, row, Phase::BeforeAcceptance)?;
+    passing_gate(&expected, delegate_event, row, &checked)
+}
+
+fn passing_gate(
+    expected: &CandidateBinding,
+    delegate_event: &str,
+    outcome: &Value,
+    checked: &CheckedCandidateReview,
+) -> Result<Value> {
+    require(
+        expected.evidence().text("event_id") == delegate_event
+            && checked.disposition == Disposition::Pass,
+        "candidate lacks a passing review gate for its delegate event",
+    )?;
+    let review = outcome.get("review");
+    let reference = review.get("proof");
+    Ok(object([
+        ("event_id", outcome.get("event_id").clone()),
+        (
+            "patch_sha256",
+            expected.candidate().get("patch_sha256").clone(),
+        ),
+        ("exit", outcome.get("exit").clone()),
+        ("gate_verify_exit", review.get("gate_verify_exit").clone()),
+        (
+            "seat_verdicts",
+            Value::Array(
+                review
+                    .get("seats")
+                    .array()?
+                    .iter()
+                    .map(|seat| seat.get("verdict").clone())
+                    .collect(),
+            ),
+        ),
+        (
+            "proof",
+            object([
+                ("path", reference.get("path").clone()),
+                ("sha256", reference.get("sha256").clone()),
+                ("event_id", outcome.get("event_id").clone()),
+                ("disposition", string(checked.disposition.name())),
+            ]),
+        ),
+        ("frozen_task", expected.frozen_task().clone()),
+        ("room", expected.evidence().get("room").clone()),
+    ]))
+}
+
+/// Replay the proof pinned by an authenticated acceptance record.
+pub(crate) fn replay_gate(
+    source: &Plan<'_>,
+    plan_id: &str,
+    task: &Value,
+    candidate: &Value,
+    gate: &Value,
+    rows: &[Value],
+) -> Result<()> {
+    require(
+        gate.get("proof").object().is_ok(),
+        "accepted candidate lacks a pinned review proof",
+    )?;
+    let frozen = gate.get("frozen_task");
+    require(
+        [
+            "id",
+            "lease_id",
+            "lease_epoch",
+            "review_lease_id",
+            "provider",
+            "claimed_by_participant",
+            "autopilot_owner_id",
+            "verify",
+            "allowed_paths",
+            "forbidden_paths",
+        ]
+        .iter()
+        .all(|field| frozen.get(field) == task.get(field)),
+        "accepted candidate frozen task differs from the current lease or contract",
+    )?;
+    let expected = expected_frozen_candidate(source, plan_id, frozen, gate.get("room"))?;
+    let row = pinned_outcome(gate, rows)?;
+    let checked = validate_candidate_review(source, &expected, row, Phase::AcceptedReplay)?;
+    require(
+        expected.evidence().text("index_sha256") == json::hash(candidate)?,
+        "accepted candidate index differs from the frozen review",
+    )?;
+    same_value(
+        gate,
+        &passing_gate(&expected, candidate.text("event_id"), row, &checked)?,
+        "accepted candidate proof reference changed",
+    )
+}
+
+fn pinned_outcome<'a>(gate: &Value, rows: &'a [Value]) -> Result<&'a Value> {
+    let event = gate.text("event_id");
+    require(
+        receipt_id(event, 160),
+        "accepted candidate lacks a pinned review outcome",
+    )?;
+    rows.iter()
+        .find(|row| row.text("event_id") == event)
+        .ok_or_else(|| error("accepted candidate review outcome is missing"))
+}
+
+/// The canonical Plan writer already holds its lock and the Room/lifecycle
+/// guards when repeating the live proof check immediately before recording.
+pub(crate) fn verify_current_gate(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    gate: &Value,
+) -> Result<()> {
+    let rows = source.store.rows(INDEX, false)?;
+    let row = pinned_outcome(gate, &rows)?;
+    let checked = validate_proof(source, expected, row, &rows)?;
+    same_value(
+        gate,
+        &passing_gate(
+            expected,
+            expected.evidence().text("event_id"),
+            row,
+            &checked,
+        )?,
+        "current candidate proof reference changed",
+    )
 }
 
 /// Producer preflight while the owner is publishing the two final index rows.

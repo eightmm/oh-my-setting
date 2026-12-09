@@ -2440,12 +2440,26 @@ mod tests {
                 assert_eq!(state(&control, &f).text("state"), "claimed");
             }
             let out = review(&record);
+            assert!(!out.status.success(), "scalar Panel acceptance must fail");
             assert!(
-                out.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
+                String::from_utf8_lossy(&out.stderr).contains("guarded native Review transition")
             );
+            public_plan(
+                &control,
+                &f.repo,
+                &[
+                    "review",
+                    "--id",
+                    "t1",
+                    "--lease-id",
+                    &lease,
+                    "--artifact",
+                    ".oms/p/r.md",
+                    "--patch",
+                    ".oms/p/p.patch",
+                ],
+            )
+            .unwrap();
             let finish = || {
                 public_plan(
                     &control,

@@ -1495,6 +1495,10 @@ impl oms_command_landing::Services for ControlServices<'_> {
             self.interrupted,
         )
         .map_err(|e| oms_command_landing::Error::new(e.code, e.message))?;
+        let gate = oms_command_plan::json::parse(
+            &serde_json::to_vec(&fence["snapshot"]["review_gate"])
+                .map_err(|_| refuse("malformed panel candidate review gate"))?,
+        )?;
         let expected = oms_command_plan::json::parse(
             &serde_json::to_vec(&fence["snapshot"]["task"])
                 .map_err(|_| refuse("malformed panel acceptance task"))?,
@@ -1508,7 +1512,7 @@ impl oms_command_landing::Services for ControlServices<'_> {
             Instant::now() + Duration::from_secs(10),
         )?;
         oms_command_plan::Plan::open(context, self, self.interrupted)?
-            .verify_panel_review_lease(&expected)?;
+            .verify_panel_candidate_lease(&expected, &gate)?;
         Ok(())
     }
     fn landing_approval(

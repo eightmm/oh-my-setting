@@ -400,6 +400,16 @@ fn released(attempt: &Value, swaps: &BTreeMap<String, (String, String)>) -> bool
                 && attempt.get("refs").text("panel_owner") == attempt.text("provider")
         })
 }
+
+pub(crate) fn released_panel_parent(
+    room_rows: &[Value],
+    attempt: &Value,
+    who: &str,
+    provider: &str,
+) -> Result<bool> {
+    let (anchors, current) = swaps(&[room_rows], who)?;
+    Ok(current == provider && participant(attempt)? == who && released(attempt, &anchors))
+}
 pub(crate) fn bindings(
     events: &[Value],
     who: &str,

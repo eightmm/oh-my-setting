@@ -162,6 +162,11 @@ pub type WorkspaceGroupResolver =
 
 /// Only these domain services may produce authority. Display snapshots confer none.
 pub trait Services: PeerExecutor {
+    fn candidate_plan_services(&self) -> &dyn oms_command_plan::Services {
+        static UNAVAILABLE: oms_command_plan::services::UnavailableServices =
+            oms_command_plan::services::UnavailableServices;
+        &UNAVAILABLE
+    }
     fn workspace_group_resolver(&self) -> Option<WorkspaceGroupResolver> {
         None
     }
@@ -428,6 +433,32 @@ pub trait Services: PeerExecutor {
             "contextual native command service required",
         )?;
         self.command(command, &request.cwd, &request.argv, interrupted)
+    }
+}
+
+pub(crate) fn candidate_plan<'a, S: Services + ?Sized>(
+    state: &Path,
+    execution: &Path,
+    service: &'a S,
+    stop: &'a AtomicBool,
+) -> Result<oms_command_plan::Plan<'a>> {
+    let context = oms_command_plan::Context::from_selected_state_before(
+        &oms_command_plan::Request::new(oms_command_plan::Action::Status),
+        execution,
+        execution,
+        state,
+        stop,
+        Instant::now() + Duration::from_secs(10),
+    )
+    .map_err(candidate_plan_error)?;
+    oms_command_plan::Plan::open(context, service.candidate_plan_services(), stop)
+        .map_err(candidate_plan_error)
+}
+
+pub(crate) fn candidate_plan_error(error: oms_command_plan::Error) -> Error {
+    Error {
+        code: error.code,
+        ..Error::new(error.message)
     }
 }
 
