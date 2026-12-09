@@ -3309,6 +3309,8 @@ mod tests {
         let later_strict =
             resolve_strict_route(&policy, &later, &inputs, "opus-medium", "seat").unwrap();
         assert_eq!(strict.evidence_sha256, later_strict.evidence_sha256);
+        assert_eq!(strict.observed_at, now);
+        assert_eq!(later_strict.observed_at, now + 1);
         assert_eq!(strict.configured.model, "claude-opus-5-5");
         assert_eq!(strict.requested.model.as_deref(), Some("claude-opus-5-5"));
         assert!(strict.served.is_none());
@@ -3345,6 +3347,48 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("account_binding_unproved"));
+        let mut pinned = enum_request("worker", now);
+        pinned.pins.account = Some("seat".into());
+        let err =
+            resolve_strict_route(&policy, &pinned, &enum_inputs(now), "agy", "seat").unwrap_err();
+        assert!(err.to_string().contains("account_binding_unproved"));
+    }
+    #[test]
+    fn strict_agy_effort_is_taken_from_exact_selector() {
+        let now = crate::timestamp();
+        let policy = enum_policy(
+            "routine",
+            json!([{"id":"agy","provider":"antigravity","model":"gemini-4-carbon-high","access":"read"}]),
+        );
+        let mut inputs = enum_inputs(now);
+        inputs.accounts = Some(Accounts {
+            providers: BTreeMap::from([(
+                "antigravity".into(),
+                ProviderAccounts {
+                    policy: "ordered".into(),
+                    accounts: vec![Account {
+                        id: "seat".into(),
+                        home: PathBuf::from("/nonexistent"),
+                    }],
+                },
+            )]),
+        });
+        inputs
+            .catalogs
+            .insert("antigravity".into(), vec!["gemini-4-carbon-high".into()]);
+        inputs
+            .provider_evidence
+            .insert("antigravity".into(), enum_evidence(now, json!({})));
+        let strict = resolve_strict_route(
+            &policy,
+            &enum_request("worker", now),
+            &inputs,
+            "agy",
+            "seat",
+        )
+        .unwrap();
+        assert_eq!(strict.resolved.effort.as_deref(), Some("high"));
+        assert!(strict.served.is_none());
     }
     #[test]
     fn tuple_enumeration_keeps_distinct_tuples_and_filters_exact_pins() {

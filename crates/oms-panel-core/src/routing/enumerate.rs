@@ -175,6 +175,8 @@ pub struct StrictRoute {
     pub identity: CandidateIdentity,
     pub policy_sha256: String,
     pub evidence_sha256: String,
+    /// Decision time, deliberately excluded from the evidence digest.
+    pub observed_at: u64,
     pub effort_mode: StrictEffortMode,
     pub execution_profile: Option<String>,
     pub served: Option<PhysicalRoute>,
@@ -220,9 +222,17 @@ pub fn resolve_strict_route(
     )?;
     require(!account.is_empty(), "strict preflight requires an account")?;
     let enumeration = enumerate_tuples(policy, request, inputs)?;
-    if enumeration.tuples.iter().any(|row| {
-        row.entry_id == entry_id && row.provider == "antigravity" && row.account.is_none()
-    }) {
+    let missing_account = |rows: &[TupleRow]| {
+        rows.iter().any(|row| {
+            row.entry_id == entry_id && row.provider == "antigravity" && row.account.is_none()
+        })
+    };
+    let mut unpinned = request.clone();
+    unpinned.pins.account = None;
+    if missing_account(&enumeration.tuples)
+        || (request.pins.account.as_deref() == Some(account)
+            && missing_account(&enumerate_tuples(policy, &unpinned, inputs)?.tuples))
+    {
         return Err(Error::new("account_binding_unproved"));
     }
     let row = enumeration
@@ -262,14 +272,19 @@ pub fn resolve_strict_route(
     }
     let evidence_value = serde_json::json!({"provider_evidence":evidence,"catalog":inputs.catalogs.get(&row.provider),"family":row.family,"family_evidence":row.family_evidence,"request":evidence_request,"status":inputs.status,"installed":inputs.installed});
     let evidence_sha256 = crate::digest(&crate::value::encoded(&evidence_value)?);
+    let physical_effort = if row.provider == "antigravity" {
+        native_model::agy_selector_effort(&selector).map(str::to_owned)
+    } else {
+        (mode == StrictEffortMode::Explicit).then(|| row.effort.clone())
+    };
     Ok(StrictRoute {
-        schema: 1,
+        schema: 2,
         configured,
         requested: request.pins.clone(),
         resolved: PhysicalRoute {
             provider: row.provider.clone(),
             model: selector,
-            effort: (mode == StrictEffortMode::Explicit).then(|| row.effort.clone()),
+            effort: physical_effort,
             account: account.into(),
             access: row.access.clone(),
         },
@@ -283,6 +298,7 @@ pub fn resolve_strict_route(
         },
         policy_sha256: enumeration.policy_sha256,
         evidence_sha256,
+        observed_at: request.now,
         effort_mode: mode,
         execution_profile: row.execution_profile.map(str::to_owned),
         served: None,
