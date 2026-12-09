@@ -89,6 +89,7 @@ pub fn validate_agy_exact_selector(
         };
     }
     let (base, suffix) = split_agy_effort_suffix(selector).ok_or("exact_selector_unknown")?;
+    validate_effort("antigravity", base, suffix)?;
     if base != agy_base_model(model)
         || (!normalized_effort(effort).is_empty() && suffix != normalized_effort(effort))
     {

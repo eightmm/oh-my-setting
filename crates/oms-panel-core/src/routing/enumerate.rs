@@ -220,6 +220,11 @@ pub fn resolve_strict_route(
     )?;
     require(!account.is_empty(), "strict preflight requires an account")?;
     let enumeration = enumerate_tuples(policy, request, inputs)?;
+    if enumeration.tuples.iter().any(|row| {
+        row.entry_id == entry_id && row.provider == "antigravity" && row.account.is_none()
+    }) {
+        return Err(Error::new("account_binding_unproved"));
+    }
     let row = enumeration
         .tuples
         .iter()
@@ -250,7 +255,12 @@ pub fn resolve_strict_route(
         .provider_evidence
         .get(&row.provider)
         .ok_or_else(|| Error::new("strict evidence unavailable"))?;
-    let evidence_value = serde_json::json!({"provider_evidence":evidence,"catalog":inputs.catalogs.get(&row.provider),"family":row.family,"family_evidence":row.family_evidence,"request":request,"status":inputs.status,"installed":inputs.installed});
+    let mut evidence_request =
+        serde_json::to_value(request).map_err(|_| Error::new("invalid evidence request"))?;
+    if let Some(object) = evidence_request.as_object_mut() {
+        object.remove("now");
+    }
+    let evidence_value = serde_json::json!({"provider_evidence":evidence,"catalog":inputs.catalogs.get(&row.provider),"family":row.family,"family_evidence":row.family_evidence,"request":evidence_request,"status":inputs.status,"installed":inputs.installed});
     let evidence_sha256 = crate::digest(&crate::value::encoded(&evidence_value)?);
     Ok(StrictRoute {
         schema: 1,
