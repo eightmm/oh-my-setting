@@ -1203,6 +1203,34 @@ pub(crate) fn completion_verified(source: &Plan<'_>, plan_id: &str, task: &Value
     Ok(bytes.is_some_and(|bytes| !bytes.is_empty() && json::sha(bytes) == digest))
 }
 
+/// Read-only discovery projection of a task's retained candidate review gate.
+/// Only a done task that passed the snapshot's own completion check carries
+/// `exact-gate-proof`; every other recorded acceptance stays unverified. The
+/// projection grants nothing and is `None` for tasks without the requirement.
+pub fn gate_projection(snapshot: &crate::Snapshot, task: &Value) -> Result<Option<Value>> {
+    if !required(task)? {
+        return Ok(None);
+    }
+    let accepted = task.opt(ACCEPTANCE);
+    let basis = match accepted {
+        None => "no-recorded-acceptance",
+        Some(_) if task.text("state") != "done" => "accepted-not-completed",
+        Some(_) if snapshot.verified_done(task) => "exact-gate-proof",
+        Some(_) => "completion-unverified",
+    };
+    let field = |name: &str| accepted.map_or(Value::Null, |a| a.get(name).clone());
+    let proof = |name: &str| accepted.map_or(Value::Null, |a| a.get("proof").get(name).clone());
+    Ok(Some(object([
+        ("task_id", string(task.text("id"))),
+        ("state", string(task.text("state"))),
+        ("basis", string(basis)),
+        ("disposition", field("disposition")),
+        ("outcome_event_id", field("outcome_event_id")),
+        ("proof_path", proof("path")),
+        ("proof_sha256", proof("sha256")),
+    ])))
+}
+
 /// Select the latest complete proof against R0 while the Plan writer lock is held.
 pub(crate) fn prepare_landing(
     source: &Plan<'_>,

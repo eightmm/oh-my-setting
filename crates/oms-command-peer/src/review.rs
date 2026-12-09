@@ -10,6 +10,7 @@ use std::{
 };
 
 mod candidate;
+pub(crate) mod discovery;
 
 pub(crate) const GATE_INSTRUCTION: &str = "\nGate verdict:\nImmediately before the final line, emit CONFIDENCE: <value between 0.0 and 1.0>.\nEnd with exactly one final line: GATE: pass or GATE: fail. A pass requires no blocking bug, regression, unclear contract or unsafe operation.\nReport findings before confidence in one fenced block opened by ```findings, one JSON object per line with file (repository-relative), line (positive integer), severity (blocking or advisory), summary, quote (exact source text), and optional rule. Omit the block if there are no findings.\n";
 pub(crate) const ADAPTIVE_FINDINGS_INSTRUCTION: &str = "\nThis is an advisory review, not a gate. Report findings in one fenced block opened by ```findings, one JSON object per line with file (repository-relative), line (positive integer), severity (blocking or advisory), summary, quote (exact source text), and optional rule. Omit the block if there are no findings; state that briefly. Do not claim verification from agreement or from a reported fix.\n";
