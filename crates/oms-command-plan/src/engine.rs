@@ -1013,6 +1013,15 @@ impl<'a> Plan<'a> {
             self.git().ancestor(old_base, base)?;
             self.live_veto(&mut snapshot, &[id], "candidate base refresh", true)?;
             self.record_candidate_closure(&mut task, "base-refresh", None)?;
+            task.set(
+                "candidate_base_refresh",
+                object([
+                    ("base_sha", string(base)),
+                    ("lease_id", task.get("lease_id").clone()),
+                    ("lease_epoch", task.get("lease_epoch").clone()),
+                    ("owner_id", task.get("autopilot_owner_id").clone()),
+                ]),
+            )?;
             clear_claim(&mut snapshot, &mut task)?;
             task.set("updated", string(&self.context.ts))?;
             snapshot.put(id, task)?;
