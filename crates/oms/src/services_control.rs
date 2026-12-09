@@ -1335,6 +1335,68 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
         oms_command_landing::feedback::revalidate_repair(repo, &row, interrupted)
             .map_err(|e| autonomy_error(e.code, e.message))
     }
+    fn draft_destination(
+        &self,
+        repo: &Path,
+        remote: &str,
+        interrupted: &AtomicBool,
+    ) -> oms_command_autonomy::Result<Value> {
+        let destination =
+            oms_command_landing::review::freeze_destination(repo, remote, self, interrupted)
+                .map_err(|e| autonomy_error(e.code, e.message))?;
+        oms_command_autonomy::value::parse(
+            &destination.json(false).map_err(|e| autonomy_error(2, e))?,
+        )
+    }
+    fn draft_publication(
+        &self,
+        publication: oms_command_autonomy::services::DraftPublication<'_>,
+        interrupted: &AtomicBool,
+    ) -> oms_command_autonomy::Result<oms_command_autonomy::services::DraftObservation> {
+        use oms_command_autonomy::services::{DraftAction, DraftObservation};
+        use oms_command_landing::review as landing;
+
+        let request = oms_command_landing::V::parse(&oms_command_autonomy::value::canonical(
+            publication.request,
+        )?)
+        .map_err(|e| autonomy_error(2, e))?;
+        let fence = || {
+            (publication.fence)().map_err(|e| oms_command_landing::Error::new(e.code, e.message))
+        };
+        let result = landing::autopilot_publication(
+            landing::AutopilotPublication {
+                repo: publication.repo,
+                state: publication.state,
+                request: &request,
+                verify: publication.verify,
+                intent_sha256: publication.intent_sha256,
+                action: match publication.action {
+                    DraftAction::Observe => landing::DraftAction::Observe,
+                    DraftAction::Prepare => landing::DraftAction::Prepare,
+                    DraftAction::Publish => landing::DraftAction::Publish,
+                },
+                fence: &fence,
+            },
+            self,
+            interrupted,
+        )
+        .map_err(|e| autonomy_error(e.code, e.message))?;
+        Ok(match result {
+            landing::DraftObservation::NotStarted => DraftObservation::NotStarted,
+            landing::DraftObservation::Prepared { intent_sha256 } => {
+                DraftObservation::Prepared { intent_sha256 }
+            }
+            landing::DraftObservation::Published {
+                intent_sha256,
+                number,
+                url,
+            } => DraftObservation::Published {
+                intent_sha256,
+                number,
+                url,
+            },
+        })
+    }
     fn state_repository(
         &self,
         work: &Path,

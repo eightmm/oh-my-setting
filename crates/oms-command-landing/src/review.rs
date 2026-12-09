@@ -12,6 +12,7 @@ use crate::{
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 const KEYS: &[&str] = &[
@@ -105,7 +106,13 @@ fn github_write(c: &Context<'_>, slug: &str) -> Result<String> {
         ],
         Duration::from_secs(30),
     )
-    .map_err(|_| park("github-permissions-unavailable"))?;
+    .map_err(|e| {
+        if e.code == 130 {
+            e
+        } else {
+            park("github-permissions-unavailable")
+        }
+    })?;
     require(
         ["ADMIN", "MAINTAIN", "WRITE"].contains(&string(&row, "viewerPermission").as_str())
             && string(&row, "nameWithOwner").eq_ignore_ascii_case(slug),
@@ -157,19 +164,22 @@ pub fn validate_intent(row: &V, repo: &Path) -> Result<()> {
     let V::Obj(fields) = row else {
         return Err(Error::new(2, "intent is not an object"));
     };
+    let bound =
+        row.get("schema") == &2usize.into() && crate::hex(&string(row, "request_sha256"), 64);
     require(
-        fields.len() == KEYS.len() && KEYS.iter().all(|k| row.has(k)),
+        fields.len() == KEYS.len() + usize::from(bound) && KEYS.iter().all(|k| row.has(k)),
         "intent fields do not match the exact contract",
     )?;
     require(
-        row.get("schema") == &1usize.into()
+        (bound || row.get("schema") == &1usize.into())
             && string(row, "kind") == "draft-pr-intent"
             && string(row, "repo_id") == digest(repo.as_os_str().as_encoded_bytes()),
         "intent identity or repository mismatch",
     )?;
     let phase = string(row, "phase");
     require(
-        ["prepared", "pushing", "pushed", "complete"].contains(&phase.as_str()),
+        ["prepared", "pushing", "pushed", "complete"].contains(&phase.as_str())
+            || bound && phase == "creating",
         "invalid intent phase",
     )?;
     for key in ["head_sha", "tree_sha", "base_sha"] {
@@ -386,12 +396,41 @@ fn saved(repo: &Path, path: &Path) -> Result<V> {
             && path.extension() == Some(OsStr::new("json")),
         "intent must be a direct JSON child of .oms/publish",
     )?;
-    let row = V::parse(&storage::read(repo, path, false)?)?;
+    let row = V::parse(&publication_bytes(repo, path)?)?;
     validate_intent(&row, repo)?;
     Ok(row)
 }
+const INTENT_LIMIT: usize = 512 * 1024;
+
+fn publication_record(repo: &Path, path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    let (raw, stat) = storage::root(repo)?
+        .read_no_follow_retrying_stat(
+            path,
+            oms_safe_fs::ByteReadOptions {
+                missing_ok: true,
+                max_bytes: limit,
+            },
+            false,
+        )
+        .map_err(|_| park("unsafe-or-unreadable-publication-record"))?;
+    let Some(stat) = stat else {
+        return Ok(None);
+    };
+    require(
+        stat.st_uid == rustix::process::getuid().as_raw()
+            && stat.st_nlink == 1
+            && stat.st_mode & 0o022 == 0,
+        "publication record is not private to its owner",
+    )?;
+    Ok(Some(raw))
+}
+
+fn publication_bytes(repo: &Path, path: &Path) -> Result<Vec<u8>> {
+    publication_record(repo, path, INTENT_LIMIT)?.ok_or_else(|| park("missing-intent"))
+}
+
 fn mark(repo: &Path, path: &Path, row: &mut V, phase: &str) -> Result<()> {
-    let raw = storage::read(repo, path, false)?;
+    let raw = publication_bytes(repo, path)?;
     let current = V::parse(&raw)?;
     require(current == *row, "publication intent compare-and-set failed")?;
     row.set("phase", phase);
@@ -414,16 +453,15 @@ fn present(path: &Path) -> Result<bool> {
 }
 fn checked_sidecar(repo: &Path, path: &Path, suffix: &str, row: &V) -> Result<bool> {
     let target = sidecar(path, suffix);
-    if !present(&target)? {
+    let Some(raw) = publication_record(repo, &target, 16 * 1024)? else {
         return Ok(false);
-    }
-    let raw = storage::read(repo, &target, false)?;
-    require(raw.len() <= 16 * 1024, "publication sidecar is too large")?;
+    };
     let value = V::parse(&raw)?;
-    let kind = if suffix == ".blocked" {
-        "draft-pr-blocked"
-    } else {
-        "draft-pr-push-attempt"
+    let kind = match suffix {
+        ".blocked" => "draft-pr-blocked",
+        ".push-attempted" => "draft-pr-push-attempt",
+        ".pr-attempted" => "draft-pr-create-attempt",
+        _ => return Err(park("invalid-sidecar")),
     };
     let V::Obj(fields) = &value else {
         return Err(park("invalid-sidecar"));
@@ -445,6 +483,29 @@ fn checked_sidecar(repo: &Path, path: &Path, suffix: &str, row: &V) -> Result<bo
     }
     Ok(true)
 }
+fn arm(repo: &Path, path: &Path, suffix: &str, kind: &str, row: &V) -> Result<()> {
+    storage::replace(
+        repo,
+        &sidecar(path, suffix),
+        None,
+        &obj([
+            ("schema", 1usize.into()),
+            ("kind", kind.into()),
+            (
+                "intent_name",
+                path.file_name().unwrap().to_string_lossy().as_ref().into(),
+            ),
+            (
+                "repo_id",
+                digest(repo.as_os_str().as_encoded_bytes()).into(),
+            ),
+            ("immutable_sha256", immutable_digest(row)?.into()),
+            ("created_at", now().into()),
+        ])
+        .json(false)?,
+    )
+}
+
 fn block(repo: &Path, path: &Path) -> Result<()> {
     let target = sidecar(path, ".blocked");
     if !present(&target)? {
@@ -474,6 +535,398 @@ fn block(repo: &Path, path: &Path) -> Result<()> {
     }
     Ok(())
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DraftAction {
+    Observe,
+    Prepare,
+    Publish,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DraftObservation {
+    NotStarted,
+    Prepared {
+        intent_sha256: String,
+    },
+    Published {
+        intent_sha256: String,
+        number: u64,
+        url: String,
+    },
+}
+
+pub struct AutopilotPublication<'a> {
+    pub repo: &'a Path,
+    pub state: &'a Path,
+    pub request: &'a V,
+    pub verify: &'a str,
+    pub intent_sha256: Option<&'a str>,
+    pub action: DraftAction,
+    pub fence: &'a dyn Fn() -> Result<()>,
+}
+
+struct BoundRequest<'a> {
+    request: &'a V,
+    state: &'a Path,
+    sha256: String,
+    fence: &'a dyn Fn() -> Result<()>,
+}
+
+impl BoundRequest<'_> {
+    fn check_fence(&self, c: &Context<'_>, repo: &Path) -> Result<()> {
+        require(
+            c.state(repo)? == self.state,
+            "draft publication state root changed",
+        )?;
+        (self.fence)()
+    }
+
+    fn disclosure(&self) -> String {
+        let review = self.request.get("review");
+        if *review == V::Null {
+            "not requested".into()
+        } else {
+            format!("retained evidence {}", string(review, "sha256"))
+        }
+    }
+
+    fn matches_intent(&self, row: &V) -> Result<()> {
+        require(
+            string(row, "request_sha256") == self.sha256,
+            "draft intent belongs to a different publication request",
+        )?;
+        for field in [
+            "branch",
+            "base",
+            "base_sha",
+            "head_sha",
+            "tree_sha",
+            "remote",
+            "spec_sha256",
+            "verify_sha256",
+        ] {
+            require(
+                row.get(field) == self.request.get(field),
+                "draft intent differs from the frozen request",
+            )?;
+        }
+        for field in ["repo_slug", "fetch_url", "push_url", "viewer_login"] {
+            require(
+                row.get(field) == self.request.get("destination").get(field),
+                "draft intent destination or viewer changed",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn publication_context<'a>(
+    repo: &'a Path,
+    services: &'a dyn crate::Services,
+    interrupted: &'a AtomicBool,
+) -> Context<'a> {
+    Context {
+        cwd: repo,
+        source: repo,
+        interrupted,
+        services,
+        relay_receipt: std::cell::RefCell::new(None),
+    }
+}
+
+fn destination(c: &Context<'_>, git: &Git<'_>, remote: &str) -> Result<V> {
+    let (slug, fetch, push) = remotes(git, remote)?;
+    let viewer = github_write(c, &slug)?;
+    Ok(obj([
+        ("repo_slug", slug.into()),
+        ("fetch_url", fetch.into()),
+        ("push_url", push.into()),
+        ("viewer_login", viewer.into()),
+    ]))
+}
+
+pub fn freeze_destination(
+    repo: &Path,
+    remote: &str,
+    services: &dyn crate::Services,
+    interrupted: &AtomicBool,
+) -> Result<V> {
+    parent()?;
+    crate::check(interrupted)?;
+    let _groups = storage::with_group_resolver(
+        services
+            .plan()
+            .and_then(|plan| plan.group_membership_resolver()),
+    );
+    let git = Git::new(repo, interrupted);
+    git.safe()?;
+    destination(
+        &publication_context(repo, services, interrupted),
+        &git,
+        remote,
+    )
+}
+
+fn validate_bound_request(input: &AutopilotPublication<'_>) -> Result<()> {
+    let req = input.request;
+    require(
+        req.get("schema") == &1usize.into()
+            && Path::new(&string(req, "repo")) == input.repo
+            && Path::new(&string(req, "state")) == input.state
+            && string(req, "owner_id")
+                .strip_prefix("owner_")
+                .is_some_and(|id| crate::hex(id, 32))
+            && string(req, "verify_sha256") == digest(input.verify.as_bytes())
+            && !input.verify.is_empty()
+            && input.verify.len() <= 4096
+            && input.intent_sha256.is_none_or(|sha| crate::hex(sha, 64)),
+        "invalid draft publication owner, repository or verifier",
+    )?;
+    for key in [
+        "contract_sha256",
+        "proposal_sha256",
+        "spec_sha256",
+        "plan_sha256",
+        "verify_sha256",
+    ] {
+        require(
+            crate::hex(&string(req, key), 64),
+            "invalid draft publication digest",
+        )?;
+    }
+    for key in ["base_sha", "head_sha", "tree_sha"] {
+        let id = string(req, key);
+        require(
+            crate::hex(&id, 40) || crate::hex(&id, 64),
+            "invalid draft publication Git identity",
+        )?;
+    }
+    require(
+        crate::hex(&string(req.get("acceptance"), "sha256"), 64)
+            && (req.get("review") == &V::Null
+                || crate::hex(&string(req.get("review"), "sha256"), 64)),
+        "missing draft publication verification or review evidence",
+    )
+}
+
+/// Typed create-only producer for the durable autopilot request. The same
+/// canonical lock serializes preparation, readback and all remote effects.
+pub fn autopilot_publication(
+    input: AutopilotPublication<'_>,
+    services: &dyn crate::Services,
+    interrupted: &AtomicBool,
+) -> Result<DraftObservation> {
+    parent()?;
+    crate::check(interrupted)?;
+    validate_bound_request(&input)?;
+    let _groups = storage::with_group_resolver(
+        services
+            .plan()
+            .and_then(|plan| plan.group_membership_resolver()),
+    );
+    let c = publication_context(input.repo, services, interrupted);
+    require(
+        Git::root(input.repo, interrupted)? == input.repo && c.state(input.repo)? == input.state,
+        "draft publication repository roots changed",
+    )?;
+    let _guard = services.publication_guard(input.state, interrupted)?;
+    let git = Git::new(input.repo, interrupted);
+    git.safe()?;
+    git.clean()?;
+    let request = input.request;
+    let (head, tree, base, branch, remote) = (
+        string(request, "head_sha"),
+        string(request, "tree_sha"),
+        string(request, "base"),
+        string(request, "branch"),
+        string(request, "remote"),
+    );
+    require(
+        !base.starts_with('-') && !branch.starts_with('-') && base != branch,
+        "invalid draft source or target branch",
+    )?;
+    for name in [&base, &branch] {
+        git.run(&["check-ref-format", &format!("refs/heads/{name}")])?;
+    }
+    require(
+        git.commit("HEAD")? == head
+            && git.text(&["rev-parse", "HEAD^{tree}"])? == tree
+            && git.text(&["symbolic-ref", "--quiet", "--short", "HEAD"])? == branch,
+        "draft publication head, tree or branch changed",
+    )?;
+    spec(&git, &string(request, "spec_sha256"))?;
+    let destination = destination(&c, &git, &remote)?;
+    require(
+        &destination == request.get("destination"),
+        "draft publication destination or viewer changed",
+    )?;
+    let binding = BoundRequest {
+        request,
+        state: input.state,
+        sha256: digest(&request.json(false)?),
+        fence: input.fence,
+    };
+    let path = intent_path(input.repo, &branch, &head);
+    match publication_record(input.repo, &path, INTENT_LIMIT)? {
+        Some(_) => {}
+        None => {
+            require(
+                input.intent_sha256.is_none() && input.action != DraftAction::Publish,
+                "recorded draft intent is missing",
+            )?;
+            for suffix in [".blocked", ".push-attempted", ".pr-attempted"] {
+                require(
+                    !present(&sidecar(&path, suffix))?,
+                    "draft intent sidecar exists without an intent",
+                )?;
+            }
+            require(
+                remote_tip(&git, &string(&destination, "push_url"), &branch)?.is_none()
+                    && query_prs(&c, &string(&destination, "repo_slug"), &branch, true)?
+                        .array()
+                        .is_empty(),
+                "remote source or PR exists without a prepared intent",
+            )?;
+            if input.action == DraftAction::Observe {
+                return Ok(DraftObservation::NotStarted);
+            }
+            let options = Options {
+                values: [
+                    ("base", base),
+                    ("remote", remote),
+                    ("verify", input.verify.into()),
+                    ("expected-head", head),
+                    ("expected-tree", tree),
+                    ("expected-base-sha", string(request, "base_sha")),
+                    ("expected-spec-sha256", string(request, "spec_sha256")),
+                    ("review-evidence", binding.disclosure()),
+                ]
+                .into_iter()
+                .map(|(key, v)| (key.into(), vec![v.into()]))
+                .collect(),
+                ..Options::default()
+            };
+            let path = prepare(&c, &options, &git, Some(&binding))?;
+            let row = saved(input.repo, &path)?;
+            binding.matches_intent(&row)?;
+            return Ok(DraftObservation::Prepared {
+                intent_sha256: immutable_digest(&row)?,
+            });
+        }
+    }
+    let _intent = storage::lock(&path, interrupted)?;
+    let row = saved(input.repo, &path)?;
+    check_ignored(&git, &path)?;
+    binding.matches_intent(&row)?;
+    let intent_sha256 = immutable_digest(&row)?;
+    require(
+        input
+            .intent_sha256
+            .is_none_or(|expected| expected == intent_sha256),
+        "draft intent immutable digest changed",
+    )?;
+    let (title, body) = draft_content(
+        &git,
+        &string(request, "base_sha"),
+        &head,
+        &binding.disclosure(),
+        Some(&binding),
+    )?;
+    require(
+        title == string(&row, "title")
+            && body == string(&row, "body")
+            && string(&row, "verify") == input.verify,
+        "prepared intent content differs from the frozen request",
+    )?;
+    let observed = observe_bound(&c, &git, &path, &row, &binding)?;
+    if let Some(pr) = observed {
+        return published(intent_sha256, &pr);
+    }
+    if input.action != DraftAction::Publish {
+        return Ok(DraftObservation::Prepared { intent_sha256 });
+    }
+    require(
+        input.intent_sha256.is_some(),
+        "autopilot must bind the prepared intent before publishing",
+    )?;
+    let pr = publish(&c, &git, &path, row, Some(&binding))?;
+    published(intent_sha256, &pr)
+}
+
+fn published(intent_sha256: String, pr: &V) -> Result<DraftObservation> {
+    Ok(DraftObservation::Published {
+        intent_sha256,
+        number: pr
+            .get("number")
+            .py()
+            .parse()
+            .map_err(|_| park("invalid-pr-number"))?,
+        url: string(pr, "url"),
+    })
+}
+
+fn observe_bound(
+    c: &Context<'_>,
+    git: &Git<'_>,
+    path: &Path,
+    row: &V,
+    binding: &BoundRequest<'_>,
+) -> Result<Option<V>> {
+    let repo = git.repo;
+    require(
+        !checked_sidecar(repo, path, ".blocked", row)?,
+        "publication intent is terminally blocked",
+    )?;
+    let phase = string(row, "phase");
+    let push_attempt = checked_sidecar(repo, path, ".push-attempted", row)?;
+    let pr_attempt = checked_sidecar(repo, path, ".pr-attempted", row)?;
+    require(
+        push_attempt == (phase != "prepared")
+            && pr_attempt == ["creating", "complete"].contains(&phase.as_str()),
+        "inconsistent draft publication dispatch evidence",
+    )?;
+    let branch = string(row, "branch");
+    let head = string(row, "head_sha");
+    let tip = remote_tip(git, &string(row, "push_url"), &branch)?;
+    require(
+        if push_attempt {
+            tip.as_deref() == Some(head.as_str())
+        } else {
+            tip.is_none()
+        },
+        "remote source branch differs from the recorded push dispatch",
+    )?;
+    let prs = query_prs(c, &string(row, "repo_slug"), &branch, true)?;
+    if !pr_attempt {
+        require(
+            prs.array().is_empty(),
+            "remote PR appeared before a create dispatch",
+        )?;
+        return Ok(None);
+    }
+    let current_base = remote_tip(git, &string(row, "fetch_url"), &string(row, "base"))?
+        .ok_or_else(|| park("base-missing"))?;
+    let pr = exact_bound_pr(&prs, row, &current_base)?;
+    binding.check_fence(c, repo)?;
+    record_pr(repo, path, row, pr)?;
+    Ok(Some(pr.clone()))
+}
+
+fn exact_bound_pr<'a>(rows: &'a V, row: &V, observed_base: &str) -> Result<&'a V> {
+    let pr = exact_pr(rows, row, observed_base)?;
+    let url = format!(
+        "https://github.com/{}/pull/{}",
+        string(row, "repo_slug"),
+        pr.get("number").py()
+    );
+    require(
+        string(pr, "url").eq_ignore_ascii_case(&url)
+            && string(pr.get("author"), "login").eq_ignore_ascii_case(&string(row, "viewer_login")),
+        "existing PR does not match the frozen repository or viewer",
+    )?;
+    Ok(pr)
+}
+
 pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     parent()?;
     require(
@@ -492,7 +945,8 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         .services
         .publication_guard(&c.state(&repo)?, c.interrupted)?;
     if action == "prepare" {
-        return prepare(c, o, &git);
+        let path = prepare(c, o, &git, None)?;
+        return Ok(Output::text(format!("intent: {}\n", path.display())));
     }
     let path = o
         .path("intent", c.cwd)
@@ -503,7 +957,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         .transpose()?
         .unwrap()
         .join(path.file_name().unwrap());
-    let mut row = saved(&repo, &path)?;
+    let row = saved(&repo, &path)?;
     if action == "comments" || action == "merged" {
         require(
             string(&row, "phase") == "complete",
@@ -526,22 +980,33 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         )?;
     }
     let _lock = storage::lock(&path, c.interrupted)?;
-    row = saved(&repo, &path)?;
+    let row = saved(&repo, &path)?;
     require(
-        !checked_sidecar(&repo, &path, ".blocked", &row)?,
+        !row.has("request_sha256"),
+        "use the owning autopilot receipt to continue this intent",
+    )?;
+    let pr = publish(c, &git, &path, row, None)?;
+    Ok(Output::text(format!(
+        "draft-pr: published {}\n",
+        string(&pr, "url")
+    )))
+}
+
+fn publish(
+    c: &Context<'_>,
+    git: &Git<'_>,
+    path: &Path,
+    mut row: V,
+    bound: Option<&BoundRequest<'_>>,
+) -> Result<V> {
+    let repo = git.repo;
+    require(
+        !checked_sidecar(repo, path, ".blocked", &row)?,
         "publication intent is terminally blocked",
     )?;
-    require(
-        git.succeeds(&[
-            "check-ignore",
-            "-q",
-            "--",
-            path.to_str().ok_or_else(|| park("intent-path-invalid"))?,
-        ])?,
-        "publication intent must remain Git-ignored",
-    )?;
+    check_ignored(git, path)?;
     let remote = string(&row, "remote");
-    let (slug, fetch, push) = remotes(&git, &remote)?;
+    let (slug, fetch, push) = remotes(git, &remote)?;
     require(
         slug.eq_ignore_ascii_case(&string(&row, "repo_slug"))
             && fetch == string(&row, "fetch_url")
@@ -552,62 +1017,37 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         github_write(c, &slug)? == string(&row, "viewer_login"),
         "GitHub viewer changed",
     )?;
-    snapshot(&git, &row)?;
-    let original = storage::read(&repo, &path, false)?;
+    snapshot(git, &row)?;
+    let original = publication_bytes(repo, path)?;
     let verification =
-        admission::verify(c, &repo, &string(&row, "verify"), Duration::from_secs(1200));
-    if storage::read(&repo, &path, false)? != original {
-        block(&repo, &path)?;
+        admission::verify(c, repo, &string(&row, "verify"), Duration::from_secs(1200));
+    if publication_bytes(repo, path)? != original {
+        block(repo, path)?;
         return Err(park("intent-changed-by-verifier"));
     }
-    require(verification?.code == 0, "acceptance verification failed")?;
-    snapshot(&git, &row)?;
+    require_verified(c, verification?)?;
+    snapshot(git, &row)?;
     require(
-        remotes(&git, &remote)? == (slug.clone(), fetch.clone(), push.clone())
+        remotes(git, &remote)? == (slug.clone(), fetch.clone(), push.clone())
             && github_write(c, &slug)? == string(&row, "viewer_login"),
         "publication destination or viewer changed during verification",
     )?;
-    scan_range(
-        c,
-        &git,
-        &string(&row, "base_sha"),
-        &string(&row, "head_sha"),
-    )?;
+    scan_range(c, git, &string(&row, "base_sha"), &string(&row, "head_sha"))?;
     let branch = string(&row, "branch");
     let head = string(&row, "head_sha");
     let mut phase = string(&row, "phase");
-    let armed = sidecar(&path, ".push-attempted");
-    let existing = remote_tip(&git, &push, &branch)?;
+    if let Some(binding) = bound {
+        binding.check_fence(c, repo)?;
+        snapshot(git, &row)?;
+    }
+    let existing = remote_tip(git, &push, &branch)?;
     if existing.is_none() {
         require(
-            phase == "prepared" && !checked_sidecar(&repo, &path, ".push-attempted", &row)?,
+            phase == "prepared" && !checked_sidecar(repo, path, ".push-attempted", &row)?,
             "an armed intent never recreates an absent remote branch",
         )?;
-        storage::replace(
-            &repo,
-            &armed,
-            None,
-            &obj([
-                ("schema", 1usize.into()),
-                ("kind", "draft-pr-push-attempt".into()),
-                (
-                    "intent_name",
-                    path.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned()
-                        .into(),
-                ),
-                (
-                    "repo_id",
-                    digest(repo.as_os_str().as_encoded_bytes()).into(),
-                ),
-                ("immutable_sha256", immutable_digest(&row)?.into()),
-                ("created_at", now().into()),
-            ])
-            .json(false)?,
-        )?;
-        mark(&repo, &path, &mut row, "pushing")?;
+        arm(repo, path, ".push-attempted", "draft-pr-push-attempt", &row)?;
+        mark(repo, path, &mut row, "pushing")?;
         phase = "pushing".into();
         let pushed = git.run(&[
             "push",
@@ -619,7 +1059,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             &push,
             &format!("{head}:refs/heads/{branch}"),
         ]);
-        let observed = remote_tip(&git, &push, &branch)?;
+        let observed = remote_tip(git, &push, &branch)?;
         if observed.as_deref() != Some(&head) {
             return Err(park(if pushed.is_err() {
                 "create-only-push-rejected-or-unknown"
@@ -633,49 +1073,36 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             "existing remote source branch differs; it will never be updated",
         )?;
         if phase == "prepared" {
-            if !checked_sidecar(&repo, &path, ".push-attempted", &row)? {
-                storage::replace(
-                    &repo,
-                    &armed,
-                    None,
-                    &obj([
-                        ("schema", 1usize.into()),
-                        ("kind", "draft-pr-push-attempt".into()),
-                        (
-                            "intent_name",
-                            path.file_name()
-                                .unwrap()
-                                .to_string_lossy()
-                                .into_owned()
-                                .into(),
-                        ),
-                        (
-                            "repo_id",
-                            digest(repo.as_os_str().as_encoded_bytes()).into(),
-                        ),
-                        ("immutable_sha256", immutable_digest(&row)?.into()),
-                        ("created_at", now().into()),
-                    ])
-                    .json(false)?,
+            if !checked_sidecar(repo, path, ".push-attempted", &row)? {
+                require(
+                    bound.is_none(),
+                    "remote source branch appeared before a push dispatch",
                 )?;
+                arm(repo, path, ".push-attempted", "draft-pr-push-attempt", &row)?;
             }
-            mark(&repo, &path, &mut row, "pushing")?;
+            mark(repo, path, &mut row, "pushing")?;
             phase = "pushing".into();
         } else {
             require(
-                checked_sidecar(&repo, &path, ".push-attempted", &row)?,
+                checked_sidecar(repo, path, ".push-attempted", &row)?,
                 "push-attempt state missing",
             )?;
         }
     }
     if phase == "pushing" {
-        mark(&repo, &path, &mut row, "pushed")?;
+        mark(repo, path, &mut row, "pushed")?;
     }
-    let mut prs = query_prs(c, &slug, &branch)?;
+    let mut prs = query_prs(c, &slug, &branch, bound.is_some())?;
     if prs.array().is_empty() {
-        snapshot(&git, &row)?;
+        if bound.is_some() {
+            require(
+                !checked_sidecar(repo, path, ".pr-attempted", &row)?,
+                "PR create outcome is unknown; reconcile before any new effect",
+            )?;
+        }
+        snapshot(git, &row)?;
         require(
-            remote_tip(&git, &push, &branch)?.as_deref() == Some(&head),
+            remote_tip(git, &push, &branch)?.as_deref() == Some(&head),
             "source branch moved before PR creation",
         )?;
         let tmp = storage::Temp::new("oms-draft-pr")?;
@@ -703,48 +1130,66 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             "--body-file".into(),
             body.into_os_string(),
         ];
+        if let Some(binding) = bound {
+            binding.check_fence(c, repo)?;
+            snapshot(git, &row)?;
+            arm(repo, path, ".pr-attempted", "draft-pr-create-attempt", &row)?;
+            mark(repo, path, &mut row, "creating")?;
+        }
         let result = process(
-            &repo,
+            repo,
             argv,
             None,
             Duration::from_secs(30),
             c.interrupted,
             &[("GH_HOST".into(), "github.com".into())],
         )?;
+        if result.code == 130 {
+            return Err(Error::new(130, "draft-pr create interrupted"));
+        }
         if result.code != 0 {
             return Err(park("draft-pr-create-failed-or-unknown"));
         }
-        prs = query_prs(c, &slug, &branch)?;
+        prs = query_prs(c, &slug, &branch, bound.is_some())?;
     }
-    let pr = exact_pr(&prs, &row)?;
-    snapshot(&git, &row)?;
+    let pr = if bound.is_some() {
+        require(
+            checked_sidecar(repo, path, ".pr-attempted", &row)?,
+            "remote PR appeared before a create dispatch",
+        )?;
+        exact_bound_pr(&prs, &row, &string(&row, "base_sha"))?
+    } else {
+        exact_pr(&prs, &row, &string(&row, "base_sha"))?
+    };
+    snapshot(git, &row)?;
     require(
-        remote_tip(&git, &push, &branch)?.as_deref() == Some(&head),
+        remote_tip(git, &push, &branch)?.as_deref() == Some(&head),
         "source branch moved after PR creation",
     )?;
-    if string(&row, "phase") == "complete" {
-        require(
+    crate::check(c.interrupted)?;
+    record_pr(repo, path, &row, pr)?;
+    Ok(pr.clone())
+}
+
+fn record_pr(repo: &Path, path: &Path, row: &V, pr: &V) -> Result<()> {
+    if string(row, "phase") == "complete" {
+        return require(
             row.get("pr_url") == pr.get("url") && row.get("pr_number") == pr.get("number"),
             "completed PR identity changed",
-        )?;
-    } else {
-        let raw = storage::read(&repo, &path, false)?;
-        let mut current = V::parse(&raw)?;
-        require(
-            current == row,
-            "publication intent changed before recording its PR",
-        )?;
-        current.set("pr_url", pr.get("url").clone());
-        current.set("pr_number", pr.get("number").clone());
-        current.set("phase", "complete");
-        current.set("updated_at", now());
-        validate_intent(&current, &repo)?;
-        storage::replace(&repo, &path, Some(&raw), &current.json(false)?)?;
+        );
     }
-    Ok(Output::text(format!(
-        "draft-pr: published {}\n",
-        string(pr, "url")
-    )))
+    let raw = publication_bytes(repo, path)?;
+    let mut current = V::parse(&raw)?;
+    require(
+        &current == row,
+        "publication intent changed before recording its PR",
+    )?;
+    current.set("pr_url", pr.get("url").clone());
+    current.set("pr_number", pr.get("number").clone());
+    current.set("phase", "complete");
+    current.set("updated_at", now());
+    validate_intent(&current, repo)?;
+    storage::replace(repo, path, Some(&raw), &current.json(false)?)
 }
 pub fn immutable_digest(row: &V) -> Result<String> {
     let V::Obj(fields) = row else {
@@ -769,7 +1214,13 @@ pub fn immutable_digest(row: &V) -> Result<String> {
     );
     Ok(digest(&frozen.json(false)?))
 }
-fn query_prs(c: &Context<'_>, slug: &str, branch: &str) -> Result<V> {
+fn query_prs(c: &Context<'_>, slug: &str, branch: &str, bound: bool) -> Result<V> {
+    let fields = "number,url,state,isDraft,title,body,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository";
+    let fields = if bound {
+        format!("{fields},author")
+    } else {
+        fields.into()
+    };
     let rows = ci::gh(
         c,
         &[
@@ -784,14 +1235,14 @@ fn query_prs(c: &Context<'_>, slug: &str, branch: &str) -> Result<V> {
             "--limit",
             "10",
             "--json",
-            "number,url,state,isDraft,title,body,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository",
+            &fields,
         ],
         Duration::from_secs(30),
     )?;
     require(matches!(rows, V::Arr(_)), "GitHub PR list is unreadable")?;
     Ok(rows)
 }
-fn exact_pr<'a>(rows: &'a V, intent: &V) -> Result<&'a V> {
+fn exact_pr<'a>(rows: &'a V, intent: &V, observed_base: &str) -> Result<&'a V> {
     require(rows.array().len() == 1, "PR is absent or ambiguous")?;
     let pr = &rows.array()[0];
     require(
@@ -804,13 +1255,16 @@ fn exact_pr<'a>(rows: &'a V, intent: &V) -> Result<&'a V> {
         ("headRefName", "branch"),
         ("headRefOid", "head_sha"),
         ("baseRefName", "base"),
-        ("baseRefOid", "base_sha"),
     ] {
         require(
             pr.get(actual) == intent.get(expected),
             "existing PR does not match the frozen refs",
         )?;
     }
+    require(
+        pr.get("baseRefOid") == intent.get("base_sha") || string(pr, "baseRefOid") == observed_base,
+        "existing PR target object differs from the observed base",
+    )?;
     for key in ["title", "body"] {
         require(
             digest(string(pr, key).as_bytes()) == string(intent, &format!("{key}_sha256")),
@@ -823,7 +1277,12 @@ fn exact_pr<'a>(rows: &'a V, intent: &V) -> Result<&'a V> {
     )?;
     Ok(pr)
 }
-fn prepare(c: &Context<'_>, o: &Options, git: &Git<'_>) -> Result<Output> {
+fn prepare(
+    c: &Context<'_>,
+    o: &Options,
+    git: &Git<'_>,
+    bound: Option<&BoundRequest<'_>>,
+) -> Result<PathBuf> {
     storage::ensure_ignore(git.repo, c.interrupted)?;
     require(
         !o.has("intent") && o.has("base") && o.has("verify"),
@@ -868,19 +1327,7 @@ fn prepare(c: &Context<'_>, o: &Options, git: &Git<'_>) -> Result<Output> {
         "invalid --review-evidence",
     )?;
     safe(o.get("verify").as_bytes())?;
-    let title = git.text(&["log", "-1", "--format=%s", &head])?;
-    let body = format!(
-        "## Summary\n\n{}\n\n## Verification\n\n- Local acceptance passed for `{}`.\n- Semantic review: {disclosure}.\n- This remains a Draft PR; merge and release require separate authority.\n",
-        git.text(&[
-            "log",
-            "--reverse",
-            "--format=- %s",
-            &format!("{base_sha}..{head}")
-        ])?,
-        &head[..12]
-    );
-    safe(title.as_bytes())?;
-    safe(body.as_bytes())?;
+    let (title, body) = draft_content(git, &base_sha, &head, disclosure, bound)?;
     let mut row = obj([
         ("schema", 1usize.into()),
         ("kind", "draft-pr-intent".into()),
@@ -916,22 +1363,13 @@ fn prepare(c: &Context<'_>, o: &Options, git: &Git<'_>) -> Result<Output> {
         ("pr_number", V::Null),
         ("push_attempted", false.into()),
     ]);
+    if let Some(binding) = bound {
+        row.set("schema", 2usize);
+        row.set("request_sha256", binding.sha256.as_str());
+        binding.matches_intent(&row)?;
+    }
     validate_intent(&row, git.repo)?;
-    let name = format!(
-        "{}-{}-{}.json",
-        branch
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) {
-                c
-            } else {
-                '-'
-            })
-            .take(80)
-            .collect::<String>(),
-        &digest(branch.as_bytes())[..12],
-        &head[..12]
-    );
-    let path = git.repo.join(".oms/publish").join(name);
+    let path = intent_path(git.repo, &branch, &head);
     require(
         !present(&path)?
             && !present(&sidecar(&path, ".blocked"))?
@@ -944,7 +1382,7 @@ fn prepare(c: &Context<'_>, o: &Options, git: &Git<'_>) -> Result<Output> {
         block(git.repo, &path)?;
         return Err(park("intent-created-by-verifier"));
     }
-    require(result.code == 0, "acceptance verification failed")?;
+    require_verified(c, result)?;
     require(
         git.snapshot()? == before,
         "source tree changed during verification",
@@ -962,13 +1400,97 @@ fn prepare(c: &Context<'_>, o: &Options, git: &Git<'_>) -> Result<Output> {
     )?;
     scan_range(c, git, &base_sha, &head)?;
     let _lock = storage::lock(&path, c.interrupted)?;
+    if let Some(binding) = bound {
+        binding.check_fence(c, git.repo)?;
+        require(
+            remote_tip(git, &string(&row, "push_url"), &branch)?.is_none(),
+            "remote source branch appeared during prepare",
+        )?;
+        // A bound producer writes its intent only after the verifier and all
+        // preflight checks. There is no external prepare dispatch to replay.
+        require(
+            git.succeeds(&[
+                "check-ignore",
+                "-q",
+                "--",
+                path.to_str().ok_or_else(|| park("intent-path-invalid"))?,
+            ])?,
+            "publication intent is not Git-ignored",
+        )?;
+    }
     row.set("updated_at", now());
     storage::replace(git.repo, &path, None, &row.json(false)?)?;
     require(
         git.succeeds(&["check-ignore", "-q", "--", path.to_str().unwrap()])?,
         "publication intent is not Git-ignored",
     )?;
-    Ok(Output::text(format!("intent: {}\n", path.display())))
+    Ok(path)
+}
+
+fn intent_path(repo: &Path, branch: &str, head: &str) -> PathBuf {
+    let name = format!(
+        "{}-{}-{}.json",
+        branch
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '-'
+            })
+            .take(80)
+            .collect::<String>(),
+        &digest(branch.as_bytes())[..12],
+        &head[..12]
+    );
+    repo.join(".oms/publish").join(name)
+}
+
+fn check_ignored(git: &Git<'_>, path: &Path) -> Result<()> {
+    require(
+        git.succeeds(&[
+            "check-ignore",
+            "-q",
+            "--",
+            path.to_str().ok_or_else(|| park("intent-path-invalid"))?,
+        ])?,
+        "publication intent must remain Git-ignored",
+    )
+}
+
+fn draft_content(
+    git: &Git<'_>,
+    base: &str,
+    head: &str,
+    disclosure: &str,
+    bound: Option<&BoundRequest<'_>>,
+) -> Result<(String, String)> {
+    let title = git.text(&["log", "-1", "--format=%s", head])?;
+    let mut body = format!(
+        "## Summary\n\n{}\n\n## Verification\n\n- Local acceptance passed for `{}`.\n- Semantic review: {disclosure}.\n- This remains a Draft PR; merge and release require separate authority.\n",
+        git.text(&[
+            "log",
+            "--reverse",
+            "--format=- %s",
+            &format!("{base}..{head}")
+        ])?,
+        &head[..12]
+    );
+    if let Some(binding) = bound {
+        body.push_str(&format!(
+            "\n<!-- oms-autopilot-publication {} -->\n",
+            binding.sha256
+        ));
+    }
+    safe(title.as_bytes())?;
+    safe(body.as_bytes())?;
+    Ok((title, body))
+}
+fn require_verified(c: &Context<'_>, verification: crate::git::Execution) -> Result<()> {
+    crate::check(c.interrupted)?;
+    if verification.code == 130 {
+        return Err(Error::new(130, "publication acceptance interrupted"));
+    }
+    require(verification.code == 0, "acceptance verification failed")
 }
 fn followup(c: &Context<'_>, repo: &Path, row: &V, action: &str, json: bool) -> Result<Output> {
     let slug = string(row, "repo_slug");

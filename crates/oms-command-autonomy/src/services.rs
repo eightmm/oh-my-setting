@@ -49,6 +49,36 @@ pub struct JournalEvent<'a> {
     pub outcome: &'a str,
     pub verification: &'static str,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftAction {
+    Observe,
+    Prepare,
+    Publish,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DraftObservation {
+    NotStarted,
+    Prepared {
+        intent_sha256: String,
+    },
+    Published {
+        intent_sha256: String,
+        number: u64,
+        url: String,
+    },
+}
+
+pub struct DraftPublication<'a> {
+    pub repo: &'a Path,
+    pub state: &'a Path,
+    pub request: &'a serde_json::Value,
+    pub verify: &'a str,
+    pub intent_sha256: Option<&'a str>,
+    pub action: DraftAction,
+    /// Recheck outer authority after any verifier, before publication writes.
+    pub fence: &'a dyn Fn() -> Result<()>,
+}
 impl Invocation {
     pub fn new(tool: &str, cwd: &Path, args: Vec<OsString>) -> Self {
         Self {
@@ -182,6 +212,24 @@ pub trait Services: oms_command_plan::Services + Sync {
             2,
             "native feedback repair revalidation unavailable",
         ))
+    }
+    /// Resolve the producer's exact fetch/push destination and viewer.
+    fn draft_destination(
+        &self,
+        _repo: &Path,
+        _remote: &str,
+        _interrupted: &AtomicBool,
+    ) -> Result<serde_json::Value> {
+        Err(Error::new(2, "native draft destination unavailable"))
+    }
+    /// Operate only on the supplied frozen request. Unknown observations
+    /// must refuse rather than return NotStarted.
+    fn draft_publication(
+        &self,
+        _publication: DraftPublication<'_>,
+        _interrupted: &AtomicBool,
+    ) -> Result<DraftObservation> {
+        Err(Error::new(2, "native draft publication unavailable"))
     }
     fn work_repository(&self, path: &Path, _interrupted: &AtomicBool) -> Result<PathBuf> {
         let physical = std::fs::canonicalize(path)
