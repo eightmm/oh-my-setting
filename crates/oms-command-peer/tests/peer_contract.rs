@@ -12680,6 +12680,27 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         let call = |id: &str, goal: &str, peer: &str| assign(id, goal, "claude", peer);
         assert_ne!(assign("self", "Self assignment.", "codex", "claude").0, 0);
         assert_ne!(call("missing", "Unapproved helper.", "antigravity").0, 0);
+        let wrong_task = oms_command_peer::run_with_executor(
+            "consult",
+            &args(&[
+                "--auto",
+                "--to",
+                "claude",
+                "--peer-if-needed",
+                "codex",
+                "--task-id",
+                "other",
+                "--request-id",
+                "wrong-task",
+                "--prompt",
+                "Review the proposal.",
+            ]),
+            &repo.0,
+            source,
+            &STOP,
+            &fixture,
+        );
+        assert_ne!(wrong_task.0, 0);
         assert!(fixture.probe.calls.lock().unwrap().is_empty());
         let checked = |out: Output| {
             assert_eq!(out.0, 0, "{}", String::from_utf8_lossy(&out.2));
@@ -12698,6 +12719,22 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         let continuation = String::from_utf8_lossy(&calls[2].prompt);
         assert!(continuation.contains(ANSWER) && continuation.contains("Review the proposal."));
         drop(calls);
+        let usage = oms_command_telemetry::store::usage::load(&repo.0).unwrap();
+        assert_eq!(usage.calls.len(), 3);
+        assert_eq!(
+            usage
+                .calls
+                .iter()
+                .map(|c| c.receipt.identity.provider.as_str())
+                .collect::<Vec<_>>(),
+            ["claude", "codex", "claude"]
+        );
+        assert!(
+            usage
+                .calls
+                .iter()
+                .all(|c| c.receipt.identity.attempt_id.is_some())
+        );
         assert_eq!(
             checked(call("flow-a", "Review the proposal.", "codex")).trim(),
             FINAL
@@ -12798,6 +12835,38 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             "Direct answer replayed after an hour."
         );
         assert_eq!(fixture.probe.calls.lock().unwrap().len(), 14);
+        assert_eq!(
+            oms_command_telemetry::store::usage::load(&repo.0)
+                .unwrap()
+                .calls
+                .len(),
+            14
+        );
+        // Simulate a response lost after the durable reservation. A retry must
+        // neither dispatch again nor overwrite an earlier completed result.
+        let saved = std::cell::RefCell::new(None);
+        rewrite_grant(&|calls| {
+            let pending = calls
+                .iter_mut()
+                .find(|c| {
+                    c["request_id"].as_str().unwrap().ends_with("-start")
+                        && c["result"]["text"] == "Direct answer replayed after an hour."
+                })
+                .unwrap();
+            *saved.borrow_mut() = Some(pending["result"].clone());
+            pending["result"] = serde_json::Value::Null;
+        });
+        let lost = call("flow-i", "Answer directly later.", "codex");
+        assert_ne!(lost.0, 0);
+        assert!(String::from_utf8_lossy(&lost.2).contains("outcome is unknown"));
+        let prior = call("flow-h", "Review the proposal later.", "codex");
+        assert_eq!(checked(prior).trim(), FINAL);
+        rewrite_grant(&|calls| {
+            let pending = calls.iter_mut().find(|c| c["result"].is_null()).unwrap();
+            pending["result"] = saved.borrow_mut().take().unwrap();
+        });
+        assert_eq!(fixture.probe.calls.lock().unwrap().len(), 14);
+
         // Without its recorded helper stages, the aged question is a new admission.
         rewrite_grant(&|calls| {
             calls.retain(|c| {
