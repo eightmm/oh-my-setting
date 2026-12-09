@@ -377,6 +377,14 @@ pub fn physical_model_argument(route: &Route) -> Option<String> {
     (route.model != "provider-default").then(|| cli_model(route, &route.model))
 }
 
+/// Explicit effort argument the existing transport would pass, without a
+/// call; `None` means omitted. An Antigravity selector suffix is part of the
+/// model argument and is read from it separately, never merged here.
+pub fn physical_effort_argument(route: &Route) -> Option<String> {
+    let effort = crate::native_model::normalized_effort(&route.effort);
+    (!effort.is_empty()).then(|| effort.to_owned())
+}
+
 fn antigravity_catalog() -> Option<BTreeSet<String>> {
     let dir = nonempty_env("OMS_CAPABILITY_DIR")
         .map(PathBuf::from)
@@ -5133,6 +5141,30 @@ mod bridge_route_tests {
                     .windows(2)
                     .any(|w| w[0] == "--model" && w[1] == "gemini-4-carbon-high")
             );
+            // Strict shadow preflight reads the same physical effort the argv carries.
+            assert_eq!(physical_effort_argument(&tier_agy).as_deref(), Some("high"));
+            assert_eq!(command.selected_effort.as_deref(), Some("high"));
+            // A suffixed selector with a contradictory effort sends both; the
+            // helpers report each argv value so the comparison sees both.
+            let contradictory =
+                resolve_route(source, "agy", "gemini-4-carbon-high", "low", "worker").unwrap();
+            let command = transport(&contradictory, b"inspect", source, false, 30).unwrap();
+            let option = |flag: &str| {
+                command
+                    .argv
+                    .windows(2)
+                    .find(|w| w[0] == flag)
+                    .and_then(|w| w[1].to_str().map(str::to_owned))
+            };
+            assert_eq!(
+                (option("--model"), option("--effort")),
+                (
+                    physical_model_argument(&contradictory),
+                    physical_effort_argument(&contradictory)
+                )
+            );
+            assert_eq!(option("--effort").as_deref(), Some("low"));
+            assert_eq!(option("--model").as_deref(), Some("gemini-4-carbon-high"));
             assert!(!tier_agy.explicit);
             let tier_agy_override = resolve_route(source, "agy", "", "medium", "reviewer").unwrap();
             assert_eq!(tier_agy_override.model, "gemini-4-carbon");
@@ -5148,9 +5180,22 @@ mod bridge_route_tests {
             assert_eq!(automatic.model, "gpt-6.1-terra");
             assert_eq!(automatic.effort, "medium");
             assert!(!automatic.explicit);
+            assert_eq!(
+                physical_effort_argument(&automatic),
+                transport(&automatic, b"inspect", source, false, 30)
+                    .unwrap()
+                    .selected_effort
+            );
+            let codex_auto =
+                resolve_route(source, "codex", "gpt-6.1-terra", "auto", "worker").unwrap();
+            assert_eq!(physical_effort_argument(&codex_auto), None);
             let claude_tier = resolve_route(source, "claude", "", "auto", "reviewer").unwrap();
             assert_eq!(claude_tier.model, "opus");
             assert_eq!(claude_tier.effort, "high");
+            assert_eq!(
+                physical_effort_argument(&claude_tier).as_deref(),
+                Some("high")
+            );
             assert!(!claude_tier.explicit);
             for effort in ["xhigh", "max"] {
                 let claude =
@@ -5166,6 +5211,8 @@ mod bridge_route_tests {
                 let command = transport(&fixed, b"inspect", source, false, 30).unwrap();
                 assert!(!command.argv.iter().any(|arg| arg == "--effort"));
                 assert_eq!(command.selected_effort, None);
+                assert_eq!(physical_effort_argument(&fixed), None);
+                assert_eq!(physical_model_argument(&fixed).as_deref(), Some(model));
                 assert!(resolve_route(source, "agy", model, "high", "worker").is_err());
                 let seat = format!("agy:effort=auto:model={model}");
                 let override_route = resolve_route(source, &seat, "", "high", "worker").unwrap();

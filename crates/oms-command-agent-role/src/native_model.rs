@@ -52,6 +52,11 @@ pub fn is_agy_suffixed_selector(model: &str) -> bool {
     split_agy_effort_suffix(model).is_some()
 }
 
+/// Effort encoded in an exact AGY selector, if any.
+pub fn agy_selector_effort(model: &str) -> Option<&'static str> {
+    split_agy_effort_suffix(model).map(|(_, effort)| effort)
+}
+
 /// Strip a known `-<effort>` suffix from an Antigravity selector, returning
 /// `model` unchanged when no known effort suffix is present.
 pub fn agy_base_model(model: &str) -> &str {

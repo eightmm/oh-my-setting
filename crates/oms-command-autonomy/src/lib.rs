@@ -40,7 +40,10 @@ pub use oms_command_task::{
     state_fingerprint,
 };
 pub use oms_work_inspect as work_inspect;
-pub use services::{Invocation, JournalEvent, LocalServices, ModelRoute, Services};
+pub use services::{
+    Invocation, JournalEvent, LocalServices, ModelRoute, PlannedLaunch, Services,
+    StrictRouteRequest, StrictRouteShadow,
+};
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
