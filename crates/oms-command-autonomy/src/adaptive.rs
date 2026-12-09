@@ -1051,7 +1051,15 @@ pub(crate) fn decision(ctx: &Context<'_>, row: &Value, raw: &[u8]) -> Result<Che
             "consumed_result_sha256",
         ));
     let mut allowed = vec!["inspect"];
+    let cancelled = row["contract"]["candidate_review_version"]
+        == oms_command_plan::candidate_review::VERSION
+        && row["contract"]["review_mode"] == "gate"
+        && crate::goal::candidate_cancelled(&plan, Some(&crate::receipt::contract_digest(row)));
     let (action, why) = match stage {
+        _ if cancelled => (
+            "stop",
+            "A candidate task was cancelled; the contract is stopped",
+        ),
         "parked" if reason == "parent-stopped" => (
             "stop",
             "The Parent stopped this owner. Retained waits and results cannot restart it; inspect the preserved handoff",
@@ -1117,7 +1125,8 @@ pub(crate) fn decision(ctx: &Context<'_>, row: &Value, raw: &[u8]) -> Result<Che
     if stage != "done" {
         allowed.push("stop");
     }
-    if stage == "parked"
+    if !cancelled
+        && stage == "parked"
         && reason != "parent-stopped"
         && can_bind_wait
         && !allowed.contains(&"wait")

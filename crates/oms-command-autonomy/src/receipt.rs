@@ -2411,6 +2411,12 @@ fn decide(
     };
     live_binding(ctx, row, current_base)?;
     options_match(args, row)?;
+    if !["inspect", "stop"].contains(&action)
+        && candidate_requirement(row)?.is_some()
+        && crate::goal::candidate_cancelled(&ctx.plan_value()?, Some(&contract_digest(row)))
+    {
+        return Err(Error::new(130, "candidate contract was cancelled"));
+    }
     let decision = adaptive::decision(ctx, row, raw)?;
     let expected = args.required("expected-decision-sha256")?;
     require(
@@ -4206,6 +4212,39 @@ mod tests {
         row["stage"] = "approved".into();
         let approved = save(&ctx, &mut row, Some(&frozen)).unwrap();
         live(&ctx, &row).unwrap();
+
+        let plan = ctx.plan().unwrap();
+        let snapshot = plan.load().unwrap();
+        let task_sha = oms_command_plan::json::hash(snapshot.task("t1").unwrap()).unwrap();
+        let decision_bytes = b"Cancel the candidate.\n";
+        private(&dir.plan("cancel.txt"), decision_bytes);
+        ctx.action(
+            &oms_command_plan::Request::new(oms_command_plan::Action::Cancel)
+                .with("id", "t1")
+                .with("expected-plan-sha256", value::hash(snapshot.raw.unwrap()))
+                .with("expected-task-sha256", task_sha)
+                .with("expected-state", "ready")
+                .with("expected-lease-id", "none")
+                .with("operator-consent", "cancel")
+                .with("reason", "cancel candidate")
+                .with("decision-artifact", ".oms/plan/cancel.txt")
+                .with(
+                    "expected-decision-artifact-sha256",
+                    value::hash(decision_bytes),
+                ),
+        )
+        .unwrap();
+        let next = adaptive::decision(&ctx, &row, &approved).unwrap();
+        assert_eq!(next.value()["action"], "stop");
+        assert!(next.allows("inspect"));
+        assert!(!next.allows("resume"));
+        let mut args = Args::default();
+        args.set("action", "resume");
+        let refusal = decide(&ctx, &args, &mut row, &approved, None)
+            .err()
+            .unwrap();
+        assert_eq!(refusal.code, 130);
+        std::fs::write(&active, &stored).unwrap();
 
         // A spent two-seat reservation belongs to the original owner even
         // when its review start and outcome were never acknowledged.

@@ -47,6 +47,17 @@ pub(crate) fn required(task: &Value) -> Result<bool> {
     Ok(true)
 }
 
+pub(crate) fn cancelled(snapshot: &crate::engine::Snapshot, task: &Value) -> Result<bool> {
+    if !required(task)? {
+        return Ok(false);
+    }
+    let digest = task.get(REQUIREMENT).text("admission_contract_sha256");
+    Ok(snapshot.tasks()?.iter().any(|(_, other)| {
+        other.text("state") == "cancelled"
+            && other.get(REQUIREMENT).text("admission_contract_sha256") == digest
+    }))
+}
+
 pub(crate) fn verifier_consent(task: &mut Value, consent: &Value) -> Result<()> {
     require(
         matches!(consent, Value::Bool(_)),
@@ -550,6 +561,10 @@ pub(crate) fn current_candidate(source: &Plan<'_>, task_id: &str) -> Result<Cand
     let snapshot = source.load()?;
     snapshot.require_contract()?;
     let task = snapshot.task(task_id)?;
+    require(
+        !cancelled(&snapshot, task)?,
+        "candidate contract was cancelled",
+    )?;
     require(
         crate::contracts::stale(&snapshot.registry, task)?.is_empty(),
         "candidate Plan contract is stale",

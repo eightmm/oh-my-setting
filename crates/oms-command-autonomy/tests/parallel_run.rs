@@ -180,6 +180,7 @@ fn group_with_review_race(gid: u32) -> oms_command_plan::Result<GroupMembership>
 struct Mock {
     goal: bool,
     mutate_ready: bool,
+    cancel_ready: bool,
     switch_ref: bool,
     mutation_done: AtomicBool,
     acceptance_after: usize,
@@ -393,6 +394,36 @@ impl Mock {
         self.peak.fetch_max(live, Ordering::SeqCst);
         self.started.lock().unwrap().push(id.clone());
         self.wake.notify_all();
+        if self.cancel_ready && id == "a" {
+            let (_, raw) = self.plan(&call.cwd, &["evidence-snapshot", "--id", "b"]);
+            let selected: Value = serde_json::from_str(&raw).unwrap();
+            let decision = b"Cancel the candidate.\n";
+            fs::write(call.cwd.join(".oms/plan/cancel.txt"), decision).unwrap();
+            self.plan(
+                &call.cwd,
+                &[
+                    "cancel",
+                    "--id",
+                    "b",
+                    "--expected-plan-sha256",
+                    &plan_json::sha(fs::read(call.cwd.join(ACTIVE)).unwrap()),
+                    "--expected-task-sha256",
+                    selected["task_sha256"].as_str().unwrap(),
+                    "--expected-state",
+                    "ready",
+                    "--expected-lease-id",
+                    "none",
+                    "--operator-consent",
+                    "cancel",
+                    "--reason",
+                    "cancel candidate",
+                    "--decision-artifact",
+                    ".oms/plan/cancel.txt",
+                    "--expected-decision-artifact-sha256",
+                    &plan_json::sha(decision),
+                ],
+            );
+        }
         if self.rendezvous > 0 {
             self.wait_for(|s| s.len() >= self.rendezvous);
         }
@@ -978,6 +1009,124 @@ fn strict_review_holds_scope_and_resources_across_parallel_windows() {
     assert_eq!(state(&repo, "b")["state"], "ready");
     assert_eq!(state(&repo, "c")["state"], "ready");
     assert_eq!(state(&repo, "d")["state"], "review");
+}
+
+#[test]
+fn cancelled_candidate_contract_is_not_dispatched() {
+    if scrubbed_child("cancelled_candidate_contract_is_not_dispatched") {
+        return;
+    }
+    let repo = goal_fixture(&[("a", "a/"), ("b", "b/"), ("c", "c/"), ("d", "d/")]);
+    let active = repo.0.join(ACTIVE);
+    let mut plan: Value = serde_json::from_slice(&fs::read(&active).unwrap()).unwrap();
+    for id in ["a", "b"] {
+        plan["tasks"][id]["candidate_review_requirement"] = json!({
+            "version": 1, "mode": "gate", "admission_contract_sha256": "d".repeat(64)
+        });
+    }
+    plan["tasks"]["d"]["candidate_review_requirement"] = json!({
+        "version": 1, "mode": "gate", "admission_contract_sha256": "e".repeat(64)
+    });
+    fs::write(&active, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let mock = Mock::default();
+    let (_, raw) = mock.plan(&repo.0, &["evidence-snapshot", "--id", "a"]);
+    let snap: Value = serde_json::from_str(&raw).unwrap();
+    let decision = b"Cancel the candidate.\n";
+    fs::write(repo.0.join(".oms/plan/cancel.txt"), decision).unwrap();
+    mock.plan(
+        &repo.0,
+        &[
+            "cancel",
+            "--id",
+            "a",
+            "--expected-plan-sha256",
+            &plan_json::sha(fs::read(&active).unwrap()),
+            "--expected-task-sha256",
+            snap["task_sha256"].as_str().unwrap(),
+            "--expected-state",
+            "ready",
+            "--expected-lease-id",
+            "none",
+            "--operator-consent",
+            "cancel",
+            "--reason",
+            "cancel candidate",
+            "--decision-artifact",
+            ".oms/plan/cancel.txt",
+            "--expected-decision-artifact-sha256",
+            &plan_json::sha(decision),
+        ],
+    );
+    let stop = AtomicBool::new(false);
+    let request = Request::new(Action::Show).with("id", "b");
+    let context = Context::from_environment_at(&request, &repo.0, &repo.0, None).unwrap();
+    let canonical = Plan::open(context, &mock, &stop).unwrap();
+    for action in [Action::Claim, Action::Repair, Action::Land] {
+        let error = canonical
+            .execute(
+                &Request::new(action)
+                    .with("id", "b")
+                    .with("provider", "codex"),
+            )
+            .unwrap_err();
+        assert!(
+            error.message.contains("candidate contract was cancelled"),
+            "{}",
+            error.message
+        );
+    }
+    let error = canonical
+        .execute(&Request::new(Action::Finish).with("id", "b"))
+        .unwrap_err();
+    assert!(
+        error.message.contains("accepted proof"),
+        "{}",
+        error.message
+    );
+    let error = oms_command_plan::candidate_review::expected_candidate(&canonical, "b")
+        .err()
+        .unwrap();
+    assert!(
+        error.message.contains("candidate contract was cancelled"),
+        "{}",
+        error.message
+    );
+    canonical
+        .execute(
+            &Request::new(Action::Claim)
+                .with("id", "d")
+                .with("provider", "codex"),
+        )
+        .unwrap();
+    let (code, out, err) = run(&repo, &mock, &["--parallel", "--max-writers", "2"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(mock.started.lock().unwrap().as_slice(), ["c"]);
+    assert_eq!(state(&repo, "b")["state"], "ready");
+}
+
+#[test]
+fn parallel_refill_skips_cancelled_candidate_contract() {
+    if scrubbed_child("parallel_refill_skips_cancelled_candidate_contract") {
+        return;
+    }
+    let repo = goal_fixture(&[("a", "shared/"), ("b", "shared/"), ("c", "shared/")]);
+    let active = repo.0.join(ACTIVE);
+    let mut plan: Value = serde_json::from_slice(&fs::read(&active).unwrap()).unwrap();
+    for id in ["b", "c"] {
+        plan["tasks"][id]["candidate_review_requirement"] = json!({
+            "version": 1, "mode": "gate", "admission_contract_sha256": "d".repeat(64)
+        });
+    }
+    fs::write(active, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let mock = Mock {
+        cancel_ready: true,
+        ..Mock::default()
+    };
+    let (code, out, err) = run(&repo, &mock, &["--parallel", "--max-writers", "2"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(mock.started.lock().unwrap().as_slice(), ["a"]);
+    assert_eq!(state(&repo, "b")["state"], "cancelled");
+    assert_eq!(state(&repo, "c")["state"], "ready");
 }
 
 fn autopilot_parallel_fixture(tasks: &[(&str, &str, Option<&str>)]) -> Repo {

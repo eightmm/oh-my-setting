@@ -1375,7 +1375,14 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
                 if args.flag("retry-known") {
                     batch.flags.insert("retry-known".into());
                 }
-                match crate::parallel::execute_goal(ctx, &batch, max, &facts, &tranche) {
+                match crate::parallel::execute_goal(
+                    ctx,
+                    &batch,
+                    max,
+                    &facts,
+                    &tranche,
+                    strict_contract.as_deref(),
+                ) {
                     Ok(out) => {
                         dispatch_failed = out.code != 0;
                         if dispatch_failed {
