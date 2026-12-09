@@ -930,15 +930,24 @@ pub fn check_repair_finding(
     expected: &CandidateBinding,
     raw: &[u8],
 ) -> Result<()> {
+    check_frozen_repair_finding(source, expected, raw)?;
+    require(
+        source.git().text(&["rev-parse", "HEAD"])? == expected.evidence().text("base_sha"),
+        "candidate repair base moved",
+    )
+}
+
+/// Verify the sealed source-bound finding without requiring its base to be current.
+pub fn check_frozen_repair_finding(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    raw: &[u8],
+) -> Result<()> {
     let packet = json::parse(raw)?;
     let finding = repair_finding(source, expected, packet.text("operation_id"))?;
     require(
         json::canonical(&finding)? == raw,
         "sealed candidate repair finding changed",
-    )?;
-    require(
-        source.git().text(&["rev-parse", "HEAD"])? == expected.evidence().text("base_sha"),
-        "candidate repair base moved",
     )
 }
 
@@ -1064,15 +1073,23 @@ pub fn require_unreviewed(source: &Plan<'_>, expected: &CandidateBinding) -> Res
 /// whose native review outcome has never been indexed.
 pub fn require_no_review_outcome(source: &Plan<'_>, expected: &CandidateBinding) -> Result<()> {
     with_current_candidate(source, expected, || {
-        require(
-            !source.store.rows(INDEX, false)?.iter().any(|row| {
-                row.text("kind") == "review-outcome"
-                    && row.get("review").get("candidate").get("event_id")
-                        == expected.evidence().get("event_id")
-            }),
-            "indexed candidate review outcome lacks its exact owner reservation",
-        )
+        require_no_frozen_review_outcome(source, expected)
     })?
+}
+
+/// Check an authenticated frozen closure after its task has left review.
+pub fn require_no_frozen_review_outcome(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+) -> Result<()> {
+    require(
+        !source.store.rows(INDEX, false)?.iter().any(|row| {
+            row.text("kind") == "review-outcome"
+                && row.get("review").get("candidate").get("event_id")
+                    == expected.evidence().get("event_id")
+        }),
+        "indexed candidate review outcome lacks its exact owner reservation",
+    )
 }
 
 fn require_unreviewed_rows(
