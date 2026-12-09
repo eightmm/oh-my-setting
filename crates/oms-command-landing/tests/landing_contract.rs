@@ -243,6 +243,8 @@ fn child_entry() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             cancelled.store(true, Ordering::Release);
+            // Lets a fixture wait for the observed cancellation, not a delay.
+            let _ = fs::write(marker.with_extension("ack"), "");
         });
     }
     let (code, out, err) = if tool == "exact-ci-observation" {
@@ -279,6 +281,27 @@ fn child_entry() {
                     }
                     Ok(())
                 },
+            },
+            &TestServices,
+            &flag,
+        );
+        match result {
+            Ok(observation) => (0, format!("{observation:?}").into_bytes(), vec![]),
+            Err(e) => (e.code, vec![], e.message.into_bytes()),
+        }
+    } else if tool == "delivery-observation" {
+        use oms_command_landing::reconcile::{DeliveryRequest, observe_delivery};
+        let text = |i: usize| args[i].to_str().unwrap();
+        let result = observe_delivery(
+            &DeliveryRequest {
+                repo: &cwd,
+                repository: text(0),
+                remote: text(1),
+                target: text(2),
+                head_branch: text(3),
+                reviewed_head: text(4),
+                pr_number: text(5).parse().unwrap(),
+                request: args.get(6).map(|_| text(6)),
             },
             &TestServices,
             &flag,
@@ -5978,6 +6001,23 @@ fn land_reconcile_verifies_existing_pr_receipt_and_refuses_wrong_or_malformed_pi
         reconcile(&["--request", stamp]).1.get("reason").text(),
         Some("same-tree")
     );
+    // A pinned push followed by a crash after `merge.requested` is observed,
+    // not replayed; GitHub's merged state still has to prove it.
+    let mut dispatched = V::parse(&saved).unwrap();
+    if let V::Obj(fields) = &mut dispatched {
+        fields.remove(b"finished_at".as_slice());
+    }
+    dispatched.set("state", "running");
+    dispatched.set(
+        "merge",
+        obj([("method", "squash".into()), ("state", "requested".into())]),
+    );
+    fs::write(&path, dispatched.json(false).unwrap()).unwrap();
+    assert_eq!(
+        reconcile(&["--request", stamp]).1.get("reason").text(),
+        Some("same-tree")
+    );
+    fs::write(&path, &saved).unwrap();
     assert_eq!(main_before.len(), head.len());
 }
 
@@ -6100,6 +6140,539 @@ fn land_reconcile_superseded_existing_pr_preserves_variant_rules() {
     let row = V::parse(refused.1.as_bytes()).unwrap();
     assert_eq!(row.get("verdict").text(), Some("refused"));
     assert_eq!(row.get("reason").text(), Some("request-identity-mismatch"));
+}
+
+/// Crash `land --expected-head` right after `gh pr merge` (DL-01 fixture).
+/// The branch was already published at the exact head, so land skips the push.
+struct ExactHeadCrash {
+    iso: Isolated,
+    repo: PathBuf,
+    bare: PathBuf,
+    gh: PathBuf,
+    log: PathBuf,
+    head: String,
+    main_before: String,
+}
+
+impl ExactHeadCrash {
+    fn new(pinned: bool) -> Self {
+        let iso = Isolated::new();
+        let (repo, bare) = iso.with_github_remote("recon");
+        let main_before = iso.git_out(&bare, &["rev-parse", "refs/heads/main"]);
+        iso.git(&repo, &["checkout", "-qb", "feature"]);
+        let head = iso.commit_as(&repo, "feat.txt", "feat\n", &["feat: recover", "Reason."]);
+        iso.git(&repo, &["push", "-q", "origin", "HEAD:refs/heads/feature"]);
+        let (gh, log) = iso.fake_gh(&bare, "success");
+        iso.use_canonical_github_transport(&repo, &bare, "https://github.com/owner/recon.git");
+        let wrapper = iso.bin.join("git");
+        let text = fs::read_to_string(&wrapper).unwrap().replace(
+            "for a in \"$@\"; do",
+            "if [ \"$1\" = push ]; then : > \"$HOME/land-push\"; fi\nfor a in \"$@\"; do",
+        );
+        fs::write(&wrapper, text).unwrap();
+        for tool in ["cat", "sleep"] {
+            std::os::unix::fs::symlink(which(tool), iso.bin.join(tool)).unwrap();
+        }
+        let fake = fs::read_to_string(&gh)
+            .unwrap()
+            .replace(
+                "https://example.invalid/pull/7",
+                "https://github.com/owner/recon/pull/7",
+            )
+            .replace(
+                "case \"$1 $2\" in",
+                r#"if [ -f "$HOME/interrupt-on-view" ] && [ "$1 $2" = "pr view" ]; then
+  : > "$HOME/interrupt"
+  for ((n = 0; n < 2000; n++)); do
+    [ -f "$HOME/interrupt.ack" ] && break
+    sleep 0.01
+  done
+fi
+if [ -f "$HOME/view-fails" ] && [ "$1 $2" = "pr view" ]; then exit 1; fi
+case "$1 $2" in
+  "api --method")
+     case "${!#}" in
+       repos/owner/recon/actions/workflows/test.yml/runs*event=pull_request*) cat "$HOME/gh.run";;
+       repos/owner/recon/actions/runs/99/attempts/1/jobs*) cat "$HOME/gh.jobs";;
+       repos/owner/recon/pulls*) cat "$HOME/gh.pulls";;
+       *) exit 1;;
+     esac ;;"#,
+            )
+            // The merge applies, then the landing process dies before recording it.
+            .replace(
+                "  \"pr merge\")\n",
+                "  \"pr merge\")\n    trap 'kill -KILL $PPID' EXIT\n",
+            );
+        fs::write(&gh, fake).unwrap();
+        let home = iso.home.path();
+        fs::write(home.join("gh.pr"), "").unwrap();
+        fs::write(home.join("gh.pr.squash"), "").unwrap();
+        let f = Self {
+            iso,
+            repo,
+            bare,
+            gh,
+            log,
+            head,
+            main_before,
+        };
+        f.forge(&f.head.clone(), "OPEN", &f.main_before.clone(), true);
+        let mut args = vec!["--pr", "--head-branch", "feature"];
+        if pinned {
+            args.extend(["--existing-pr", "7"]);
+        }
+        args.extend([
+            "--expected-head",
+            f.head.as_str(),
+            "--merge",
+            "--gate",
+            "true",
+            "--ignore-siblings",
+            "--no-update",
+        ]);
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.iso.run_with_services("land", &f.repo, &args, &f.env())
+        }));
+        assert!(crashed.is_err(), "land was expected to die: {crashed:?}");
+        f
+    }
+    fn env(&self) -> [(&str, &str); 2] {
+        [
+            ("OMS_GH_BIN", self.gh.to_str().unwrap()),
+            ("OMS_CT_INTERRUPT_AT", "/nonexistent/interrupt"),
+        ]
+    }
+    /// GitHub PR view and Actions evidence for the reviewed head.
+    fn forge(&self, view_head: &str, state: &str, merge: &str, full: bool) {
+        let (home, head) = (self.iso.home.path(), &self.head);
+        fs::write(
+            home.join("gh.pr.view"),
+            format!(
+                r#"{{"number":7,"state":"{state}","url":"https://github.com/owner/recon/pull/7","statusCheckRollup":[{{"__typename":"CheckRun","name":"gate","conclusion":"SUCCESS","detailsUrl":"https://github.com/owner/recon/actions/runs/99/job/101"}}],"headRefOid":"{view_head}","headRefName":"feature","baseRefName":"main","isCrossRepository":false,"mergeCommit":{{"oid":"{merge}"}}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            home.join("gh.run"),
+            format!(
+                r#"{{"workflow_runs":[{{"id":99,"run_attempt":1,"head_sha":"{head}","head_branch":"feature","status":"completed","conclusion":"success","event":"pull_request","path":".github/workflows/test.yml","repository":{{"full_name":"owner/recon","id":11}},"head_repository":{{"full_name":"owner/recon","id":11}},"pull_requests":[]}}]}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            home.join("gh.pulls"),
+            format!(
+                r#"[{{"number":7,"head":{{"sha":"{head}","ref":"feature","repo":{{"full_name":"owner/recon"}}}},"base":{{"ref":"main","repo":{{"full_name":"owner/recon"}}}}}}]"#
+            ),
+        )
+        .unwrap();
+        let names: &[(&str, &str)] = if full {
+            &[
+                ("gate", "success"),
+                ("lint", "success"),
+                ("focused", "success"),
+                ("native (ubuntu-latest, copy)", "success"),
+            ]
+        } else {
+            &[
+                ("gate", "success"),
+                ("lint", "skipped"),
+                ("affected_plan", "success"),
+            ]
+        };
+        let prefix = "https://github.com/owner/recon/actions/runs/99/job";
+        let jobs = names
+            .iter()
+            .enumerate()
+            .map(|(n, (name, conclusion))| {
+                let id = 101 + n;
+                format!(
+                    r#"{{"id":{id},"run_id":99,"run_attempt":1,"head_sha":"{head}","status":"completed","name":"{name}","conclusion":"{conclusion}","html_url":"{prefix}/{id}"}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        fs::write(
+            home.join("gh.jobs"),
+            format!(r#"{{"total_count":{},"jobs":[{jobs}]}}"#, names.len()),
+        )
+        .unwrap();
+    }
+    fn receipt_path(&self) -> PathBuf {
+        let directory = fs::read_dir(self.iso.home.path().join(".local/state/oh-my-setting/land"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.extension().is_some_and(|e| e == "json")
+                    && p.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .starts_with(&self.head)
+            })
+            .unwrap()
+    }
+    fn reconcile(&self) -> (i32, Option<String>, Option<String>) {
+        let r = self.iso.run_with_services(
+            "land",
+            &self.repo,
+            &["reconcile", "--reviewed-head", &self.head, "--json"],
+            &self.env(),
+        );
+        let row = V::parse(r.1.as_bytes()).unwrap_or(V::Null);
+        assert_eq!(row.get("writes").text(), Some("none"), "{r:?}");
+        let field = |k: &str| row.get(k).text().map(str::to_owned);
+        (r.0, field("verdict"), field("reason"))
+    }
+    /// Typed observation for the frozen `(branch, PR, head, request)`.
+    fn observe(&self, branch: &str, pr: &str, request: Option<&str>) -> (i32, String) {
+        self.observe_in("owner/recon", branch, pr, request)
+    }
+    fn observe_in(
+        &self,
+        repository: &str,
+        branch: &str,
+        pr: &str,
+        request: Option<&str>,
+    ) -> (i32, String) {
+        let mut args = vec![repository, "origin", "main", branch, &self.head, pr];
+        args.extend(request);
+        let r = self
+            .iso
+            .run_env("delivery-observation", &self.repo, &args, &self.env());
+        (r.0, if r.0 == 0 { r.1 } else { r.2 })
+    }
+}
+
+#[test]
+fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
+    let f = ExactHeadCrash::new(true);
+    let home = f.iso.home.path();
+    let path = f.receipt_path();
+    let saved = fs::read(&path).unwrap();
+    let row = V::parse(&saved).unwrap();
+    // The crash left the dispatch record, not a merge result, and no push.
+    assert_eq!(row.get("state").text(), Some("running"));
+    assert_eq!(row.get("push"), &obj([("rc", "pending".into())]));
+    assert_eq!(row.get("merge").get("state").text(), Some("requested"));
+    assert_eq!(row.get("expected_head").text(), Some(f.head.as_str()));
+    assert!(!home.join("land-push").exists());
+    let stamp = row.get("request").text().unwrap().to_owned();
+    let merges = || {
+        fs::read_to_string(&f.log)
+            .unwrap()
+            .matches("pr merge")
+            .count()
+    };
+    assert_eq!(merges(), 1);
+    let merge = f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/main"]);
+    assert_ne!(merge, f.main_before);
+
+    // Observation does not fetch: the merge commit is not yet local.
+    f.forge(&f.head, "MERGED", &merge, true);
+    assert_eq!(
+        f.reconcile(),
+        (
+            1,
+            Some("unverified".into()),
+            Some("objects-not-local".into())
+        )
+    );
+    f.iso.git(&f.repo, &["fetch", "-q", "origin", "main"]);
+    strip_group_world_write(&f.repo);
+    let refs = || {
+        (
+            f.iso.git_out(&f.repo, &["for-each-ref"]),
+            f.iso.git_out(&f.bare, &["for-each-ref"]),
+            f.iso.git_out(&f.repo, &["status", "--porcelain"]),
+        )
+    };
+    let before = refs();
+
+    // (a) merged with full PR CI: verified, and typed merged-verified.
+    assert_eq!(
+        f.reconcile(),
+        (0, Some("verified".into()), Some("same-tree".into()))
+    );
+    let tree = f
+        .iso
+        .git_out(&f.repo, &["rev-parse", &format!("{}^{{tree}}", f.head)]);
+    assert_eq!(
+        f.observe("feature", "7", Some(&stamp)),
+        (
+            0,
+            format!(
+                r#"MergedVerified {{ request: "{stamp}", merge_commit: "{merge}", reviewed_tree: "{tree}", target_tip: "{merge}", run_id: "99", attempt: "1" }}"#
+            )
+        )
+    );
+    // (b) affected-only CI is never verified.
+    f.forge(&f.head, "MERGED", &merge, false);
+    assert_eq!(
+        f.reconcile(),
+        (
+            1,
+            Some("unverified".into()),
+            Some("pr-ci-unverified".into())
+        )
+    );
+    assert_eq!(
+        f.observe("feature", "7", Some(&stamp)).1,
+        r#"Unknown { reason: "merged-ci-unverified" }"#
+    );
+    // (c) PR still open after the dispatch: pending, never a new dispatch.
+    f.forge(&f.head, "OPEN", "", true);
+    assert_eq!(
+        f.reconcile(),
+        (1, Some("refused".into()), Some("pr-not-merged".into()))
+    );
+    assert_eq!(
+        f.observe("feature", "7", Some(&stamp)).1,
+        r#"Pending { reason: "merge-dispatched" }"#
+    );
+    f.forge(&f.main_before, "OPEN", "", true);
+    assert_eq!(
+        f.observe("feature", "7", Some(&stamp)).1,
+        r#"IdentityChanged { reason: "pr-head-moved" }"#
+    );
+    // A different frozen PR or branch never adopts this receipt.
+    f.forge(&f.head, "MERGED", &merge, true);
+    for (branch, pr) in [("feature", "8"), ("other", "7")] {
+        assert_eq!(
+            f.observe(branch, pr, Some(&stamp)).1,
+            r#"IdentityChanged { reason: "frozen-identity-mismatch" }"#
+        );
+    }
+    // (d) Tampered receipts are refused before GitHub. A changed frozen field
+    // is an identity change; an intact identity with an unaccepted state,
+    // push or gate shape (including a failed dispatch) is a named unknown.
+    let calls = fs::read_to_string(&f.log).unwrap();
+    let pin = |row: &mut V| {
+        row.set("pr_number", 8usize);
+        row.set("pr_url", "https://github.com/owner/recon/pull/8");
+    };
+    let expected = |row: &mut V| row.set("expected_head", f.main_before.as_str());
+    let remote = |row: &mut V| row.set("remote", "upstream");
+    let moved = |row: &mut V| {
+        row.set(
+            "push",
+            obj([("rc", "pending".into()), ("moved", 1usize.into())]),
+        )
+    };
+    let unrequested = |row: &mut V| row.set("merge", obj([("state", "not-requested".into())]));
+    let recorded = |row: &mut V| {
+        let mut merge = row.get("merge").clone();
+        merge.set("state", "MERGED");
+        row.set("merge", merge);
+    };
+    let finished = |row: &mut V| row.set("finished_at", "2026-01-01T00:00:00Z");
+    let failed = |row: &mut V| {
+        row.set("state", "failed");
+        row.set("finished_at", "2026-01-01T00:00:00Z");
+    };
+    let no_gate_base = |row: &mut V| {
+        let mut gate = row.get("gate").clone();
+        gate.set("base", "main");
+        row.set("gate", gate);
+    };
+    type Tamper<'a> = &'a dyn Fn(&mut V);
+    let changed = "IdentityChanged { reason: \"frozen-identity-mismatch\" }";
+    let shape = "Unknown { reason: \"receipt-state-unaccepted\" }";
+    for (what, tamper, reason, observed) in [
+        (
+            "pin",
+            &pin as Tamper,
+            "request-identity-mismatch",
+            "IdentityChanged { reason: \"request-identity-mismatch\" }",
+        ),
+        (
+            "expected head",
+            &expected,
+            "receipt-identity-mismatch",
+            changed,
+        ),
+        (
+            "remote",
+            &remote,
+            "receipt-identity-mismatch",
+            "IdentityChanged { reason: \"receipt-identity-mismatch\" }",
+        ),
+        ("push moved", &moved, "receipt-identity-mismatch", shape),
+        (
+            "merge not requested",
+            &unrequested,
+            "receipt-identity-mismatch",
+            "Unknown { reason: \"merge-not-requested\" }",
+        ),
+        (
+            "merge recorded",
+            &recorded,
+            "receipt-identity-mismatch",
+            shape,
+        ),
+        (
+            "finished running",
+            &finished,
+            "receipt-identity-mismatch",
+            shape,
+        ),
+        (
+            "failed dispatch",
+            &failed,
+            "receipt-identity-mismatch",
+            shape,
+        ),
+        (
+            "gate base",
+            &no_gate_base,
+            "receipt-identity-mismatch",
+            shape,
+        ),
+    ] {
+        let mut row = V::parse(&saved).unwrap();
+        tamper(&mut row);
+        fs::write(&path, row.json(false).unwrap()).unwrap();
+        assert_eq!(
+            f.reconcile(),
+            (1, Some("refused".into()), Some(reason.into())),
+            "{what}"
+        );
+        assert_eq!(
+            f.observe("feature", "7", Some(&stamp)),
+            (0, observed.into()),
+            "{what}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&f.log).unwrap(), calls);
+    fs::write(&path, &saved).unwrap();
+    // A re-pointed destination is never the frozen repository.
+    assert_eq!(
+        f.observe_in("owner/other", "feature", "7", Some(&stamp)).1,
+        r#"IdentityChanged { reason: "destination-changed" }"#
+    );
+    // An unreadable GitHub without cancellation is a named unknown.
+    fs::write(home.join("view-fails"), "").unwrap();
+    assert_eq!(
+        f.observe("feature", "7", Some(&stamp)),
+        (0, r#"Unknown { reason: "github-unreadable" }"#.into())
+    );
+    fs::remove_file(home.join("view-fails")).unwrap();
+
+    // A cancelled read is 130, never an unknown observation.
+    fs::write(home.join("interrupt-on-view"), "").unwrap();
+    let cancelled = f.iso.run_env(
+        "delivery-observation",
+        &f.repo,
+        &[
+            "owner/recon",
+            "origin",
+            "main",
+            "feature",
+            &f.head,
+            "7",
+            &stamp,
+        ],
+        &[
+            ("OMS_GH_BIN", f.gh.to_str().unwrap()),
+            (
+                "OMS_CT_INTERRUPT_AT",
+                home.join("interrupt").to_str().unwrap(),
+            ),
+        ],
+    );
+    assert_eq!(cancelled.0, 130, "{cancelled:?}");
+    assert!(home.join("interrupt.ack").exists());
+    for name in ["interrupt-on-view", "interrupt", "interrupt.ack"] {
+        fs::remove_file(home.join(name)).unwrap();
+    }
+
+    // Every observation above was read-only: one merge, no push, same bytes.
+    assert_eq!(merges(), 1);
+    assert!(!home.join("land-push").exists());
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    assert_eq!(refs(), before);
+}
+
+#[test]
+fn land_delivery_observation_classifies_the_open_pr_before_dispatch() {
+    let f = ExactHeadCrash::new(true);
+    let observe = || f.observe("feature", "7", None).1;
+    // The GitHub fixture still presents the PR as open at the frozen head.
+    f.forge(&f.head, "OPEN", "", true);
+    assert_eq!(
+        observe(),
+        r#"OpenAtReviewedHead { run_id: "99", attempt: "1" }"#
+    );
+    f.forge(&f.head, "OPEN", "", false);
+    assert_eq!(observe(), r#"Unknown { reason: "ci-not-full" }"#);
+    f.forge(&f.head, "OPEN", "", true);
+    let run = fs::read_to_string(f.iso.home.path().join("gh.run")).unwrap();
+    fs::write(
+        f.iso.home.path().join("gh.run"),
+        run.replace("completed", "in_progress"),
+    )
+    .unwrap();
+    assert_eq!(observe(), r#"Pending { reason: "pr-ci-pending" }"#);
+    fs::write(
+        f.iso.home.path().join("gh.run"),
+        run.replace("success", "failure"),
+    )
+    .unwrap();
+    assert_eq!(observe(), r#"Unknown { reason: "pr-ci-not-successful" }"#);
+    f.forge(&f.head, "MERGED", &f.main_before, true);
+    // GitHub's merged state without a dispatch receipt proves nothing.
+    assert_eq!(observe(), r#"Unknown { reason: "merge-not-recorded" }"#);
+    f.forge(&f.head, "OPEN", "", true);
+    f.iso.git(
+        &f.bare,
+        &["update-ref", "refs/heads/feature", &f.main_before],
+    );
+    assert_eq!(
+        observe(),
+        r#"IdentityChanged { reason: "remote-head-moved" }"#
+    );
+    let (code, err) = f.observe("feature", "0", None);
+    assert_eq!(code, 2, "{err}");
+    assert_eq!(
+        fs::read_to_string(&f.log)
+            .unwrap()
+            .matches("pr merge")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn land_reconcile_refuses_an_unpinned_exact_head_merge_crash() {
+    let f = ExactHeadCrash::new(false);
+    let row = V::parse(&fs::read(f.receipt_path()).unwrap()).unwrap();
+    assert_eq!(row.get("push"), &obj([("rc", "pending".into())]));
+    assert_eq!(row.get("merge").get("state").text(), Some("requested"));
+    let merge = f.iso.git_out(&f.bare, &["rev-parse", "refs/heads/main"]);
+    f.iso.git(&f.repo, &["fetch", "-q", "origin", "main"]);
+    strip_group_world_write(&f.repo);
+    f.forge(&f.head, "MERGED", &merge, true);
+    // Without a pinned PR, neither the dispatch record nor the skipped push counts.
+    assert_eq!(
+        f.reconcile(),
+        (
+            1,
+            Some("refused".into()),
+            Some("receipt-identity-mismatch".into())
+        )
+    );
+    let stamp = row.get("request").text().unwrap();
+    assert!(
+        f.observe("feature", "7", Some(stamp))
+            .1
+            .starts_with("IdentityChanged")
+    );
 }
 
 #[test]
