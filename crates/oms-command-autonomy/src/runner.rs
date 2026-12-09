@@ -12,9 +12,10 @@ use std::time::Duration;
 
 const FEEDBACK_REPAIRS: &str = ".oms/feedback/repairs.jsonl";
 const LATE_RESULTS: &str = ".oms/plan/late-results.jsonl";
-/// Strict-route shadow evidence. Kept out of `PROGRESS` so it never consumes
-/// the ledger cap or changes a row that dispatch and recovery read.
-const STRICT_SHADOW: &str = ".oms/plan/strict-route-shadow.jsonl";
+/// Strict-route shadow evidence. Kept out of `PROGRESS` and out of `.oms/plan`,
+/// whose entries retirement cleanup and lease recovery count under a fixed
+/// bound; no bounded walker lists this directory.
+const STRICT_SHADOW: &str = ".oms/strict-route/shadow.jsonl";
 const PATCH_LAND_WALL: Duration = Duration::from_secs(20 * 60);
 
 fn feedback_reference(task: &Value) -> Result<Option<String>> {
@@ -462,21 +463,78 @@ fn strict_preflight(
         |error| json!({"schema":1,"mode":"shadow","status":"unknown","reason":error.message}),
     )
 }
-/// Best effort: a contended lock is skipped rather than waited on, and every
-/// failure (lock, cap, I/O) is discarded, so shadow evidence never delays,
-/// blocks or alters dispatch, settlement or recovery.
-fn record_strict_shadow(ctx: &Context<'_>, task: &Value, operation: &str, shadow: &Value) {
+/// Runs only after the single dispatch returned and never once interrupted.
+/// Best effort: a contended lock is skipped rather than waited on, nothing is
+/// synced, and every failure is discarded, so shadow evidence never delays,
+/// blocks or alters dispatch, settlement, interruption or recovery.
+fn record_strict_shadow(
+    ctx: &Context<'_>,
+    task: &Value,
+    operation: &str,
+    exit: i32,
+    shadow: &Value,
+) {
+    if ctx.interrupted.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let row = json!({"schema":1,"kind":"strict-route-shadow","run_id":ctx.run_id,
         "operation_id":operation,"plan_id":task["plan_id"],"task_id":task["id"],
-        "lease_id":task["lease_id"],"lease_epoch":task["lease_epoch"],
+        "lease_id":task["lease_id"],"lease_epoch":task["lease_epoch"],"exit":exit,
         "strict_route":shadow,"ts":value::now()});
+    let Ok(mut line) = serde_json::to_vec(&row) else {
+        return;
+    };
+    line.push(b'\n');
     let Ok(_lock) = oms_lock::Settings::from_env()
         .and_then(|settings| oms_lock::Lock::for_file(&ctx.state.join(STRICT_SHADOW), settings))
         .and_then(|lock| lock.try_acquire())
     else {
         return;
     };
-    let _ = ctx.append(STRICT_SHADOW, &row);
+    let _ = append_unsynced(&ctx.state, &line);
+}
+/// One unsynced append below `state` that follows no link, creates private
+/// parents, and accepts only an owned single-link regular file within the cap.
+fn append_unsynced(state: &Path, line: &[u8]) -> std::io::Result<()> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, mkdirat, open, openat};
+    let refused = || std::io::Error::other("shadow ledger refused");
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let path = Path::new(STRICT_SHADOW);
+    let (Some(parents), Some(leaf)) = (path.parent(), path.file_name()) else {
+        return Err(refused());
+    };
+    let mut parent = open(state, directory, Mode::empty())?;
+    for name in parents {
+        match mkdirat(&parent, name, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        parent = openat(&parent, name, directory, Mode::empty())?;
+    }
+    let file = openat(
+        &parent,
+        leaf,
+        OFlags::WRONLY
+            | OFlags::APPEND
+            | OFlags::CREATE
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    let stat = fstat(&file)?;
+    let size = usize::try_from(stat.st_size).map_err(|_| refused())?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        || stat.st_nlink != 1
+        || stat.st_uid != rustix::process::geteuid().as_raw()
+        || size.saturating_add(line.len()) > MAX_LEDGER
+    {
+        return Err(refused());
+    }
+    if rustix::io::write(&file, line)? != line.len() {
+        return Err(refused());
+    }
+    Ok(())
 }
 #[allow(clippy::too_many_arguments)]
 fn delegate(
@@ -562,11 +620,6 @@ fn delegate(
         let _lock = ctx.lock(PROGRESS)?;
         ctx.append(PROGRESS, &dispatch)?;
     }
-    // After the mandatory intent row; with no owner there is no intent row,
-    // and the evidence is still recorded here only.
-    if let Some(shadow) = &shadow {
-        record_strict_shadow(ctx, task, &operation, shadow);
-    }
     let mut environment = vec![
         (
             "OMS_MODEL_WORKLOAD".into(),
@@ -615,6 +668,11 @@ fn delegate(
         dispatch["ts"] = value::now().into();
         let _lock = ctx.lock(PROGRESS)?;
         ctx.append(PROGRESS, &dispatch)?;
+    }
+    // Only the panic-caught, read-only comparison above runs before the
+    // launch; its row is written once the dispatch and mandatory rows returned.
+    if let Some(shadow) = &shadow {
+        record_strict_shadow(ctx, task, &operation, output.code, shadow);
     }
     let review = if output.code == 0 {
         crate::checkpoint(ctx.interrupted)?;
@@ -1817,11 +1875,17 @@ mod tests {
         classified: Mutex<Vec<String>>,
         seam_down: bool,
         seam_panics: bool,
+        interrupt_in_child: bool,
     }
     impl oms_command_plan::Services for Host {}
     impl Services for Host {
-        fn invoke(&self, call: &Invocation, _: &AtomicBool) -> Result<CommandResult> {
+        fn invoke(&self, call: &Invocation, stop: &AtomicBool) -> Result<CommandResult> {
+            // A child already running when SIGINT arrives exits 130.
             self.calls.lock().unwrap().push(call.clone());
+            if self.interrupt_in_child {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                return Ok((130, Vec::new(), Vec::new()));
+            }
             Ok((1, b"peer output\n".to_vec(), b"peer error\n".to_vec()))
         }
         fn classify_autonomy_failure(&self, text: &str, exit: i32) -> Result<Value> {
@@ -1889,12 +1953,19 @@ mod tests {
     /// only in the best-effort shadow ledger.
     #[test]
     fn strict_shadow_records_evidence_without_changing_the_single_launch() {
-        let dir = std::env::temp_dir().join(value::random("oms-runner-strict-").unwrap());
-        std::fs::create_dir(&dir).unwrap();
-        let repo = std::fs::canonicalize(&dir).unwrap();
-        git(&repo, &["init", "-q"]);
-        git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
-        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let fresh = || {
+            let dir = std::env::temp_dir().join(value::random("oms-runner-strict-").unwrap());
+            std::fs::create_dir(&dir).unwrap();
+            let repo = std::fs::canonicalize(&dir).unwrap();
+            git(&repo, &["init", "-q"]);
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+            let head = git(&repo, &["rev-parse", "HEAD"]);
+            (repo, head)
+        };
+        let (repo, head) = fresh();
+        // Retirement cleanup and lease recovery list `.oms/plan` under a fixed
+        // entry bound, so shadow evidence must never add an entry there.
+        let plan_entries = |repo: &Path| std::fs::read_dir(repo.join(".oms/plan")).unwrap().count();
         let hex = |n: usize| "a".repeat(n);
         let task = json!({"id":"t1","plan_id":format!("plan_{}", hex(32)),"task_sha256":hex(64),
             "lease_id":format!("lease_{}", hex(32)),"lease_epoch":1,"role":"builder","title":"t"});
@@ -1932,6 +2003,7 @@ mod tests {
         };
         let mut observed = Vec::new();
         let mut shadow_rows = 0;
+        let mut legacy_entries = None;
         for (case, (run, strict, seam_down, seam_panics, blocked)) in cases.into_iter().enumerate()
         {
             let host = Host {
@@ -1945,7 +2017,7 @@ mod tests {
             let ledger = ctx.state.join(STRICT_SHADOW);
             if blocked {
                 let _ = std::fs::remove_file(&ledger);
-                std::fs::create_dir(&ledger).unwrap();
+                std::fs::create_dir_all(&ledger).unwrap();
             }
             // Both seams panic in one run: resolve becomes unresolved evidence,
             // preflight becomes unknown evidence, and one dispatch follows.
@@ -1991,6 +2063,11 @@ mod tests {
             );
             let rows = ctx.rows(PROGRESS).unwrap();
             assert_eq!(rows.len(), 2 * (case + 1), "{run}");
+            assert_eq!(
+                *legacy_entries.get_or_insert(plan_entries(&repo)),
+                plan_entries(&repo),
+                "{run}: shadow evidence changed the .oms/plan entry count"
+            );
             let mandatory = &rows[2 * case..];
             assert!(
                 mandatory.iter().all(|r| r.get("strict_route").is_none()),
@@ -2020,11 +2097,17 @@ mod tests {
             assert_eq!(shadow.len(), shadow_rows, "{run}");
             let row = &shadow[shadow_rows - 1];
             assert_eq!(
-                (&row["kind"], &row["operation_id"], &row["task_id"]),
+                (
+                    &row["kind"],
+                    &row["operation_id"],
+                    &row["task_id"],
+                    &row["exit"]
+                ),
                 (
                     &json!("strict-route-shadow"),
                     &json!("op_fixed"),
-                    &json!("t1")
+                    &json!("t1"),
+                    &json!(1)
                 )
             );
             let expected = match run {
@@ -2048,5 +2131,65 @@ mod tests {
         // A host without a strict policy keeps the legacy path.
         assert_eq!(strict_route(&ctx, "", &legacy), None);
         std::fs::remove_dir_all(&repo).unwrap();
+
+        // SIGINT before the spawn or while the child runs, with or without an
+        // owner: the outcome is the legacy outcome and no shadow row is written
+        // before or after the launch.
+        for (pre_spawn, owner) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut outcomes = Vec::new();
+            for strict in [None, Some(&resolved)] {
+                let (repo, head) = fresh();
+                let stop = AtomicBool::new(pre_spawn);
+                let host = Host {
+                    interrupt_in_child: !pre_spawn,
+                    ..Host::default()
+                };
+                let mut ctx = Context::new(repo.clone(), repo.clone(), &host, &stop).unwrap();
+                if owner {
+                    ctx.owner_id = "owner".into();
+                    ctx.run_id = "run".into();
+                }
+                let outcome = delegate(
+                    &ctx,
+                    &args,
+                    &task,
+                    &route,
+                    strict,
+                    0,
+                    None,
+                    &head,
+                    ProviderWall::Unpinned,
+                    "op_fixed",
+                )
+                .map(|(output, review)| (output.code, review))
+                .map_err(|error| (error.code, error.message));
+                let case = format!(
+                    "pre_spawn={pre_spawn} owner={owner} strict={}",
+                    strict.is_some()
+                );
+                assert!(!ctx.state.join(STRICT_SHADOW).exists(), "{case}");
+                assert!(!ctx.state.join(".oms/strict-route").exists(), "{case}");
+                let calls = host.calls.lock().unwrap().len();
+                // Each fresh repository has its own base commit.
+                let mut rows = ctx.rows(PROGRESS).unwrap();
+                rows.iter_mut().for_each(|row| row["head"] = Value::Null);
+                outcomes.push((outcome, calls, normalized(&rows)));
+                std::fs::remove_dir_all(&repo).unwrap();
+            }
+            // A flag already set stops at the base check before any launch, on
+            // the base revision as well; only identity is asserted for it.
+            if !pre_spawn {
+                let expected = if owner {
+                    Err((130, "autonomy command interrupted".to_owned()))
+                } else {
+                    Ok((130, None))
+                };
+                assert_eq!(outcomes[0].0, expected, "owner={owner}");
+            }
+            assert_eq!(
+                outcomes[0], outcomes[1],
+                "pre_spawn={pre_spawn} owner={owner}"
+            );
+        }
     }
 }
