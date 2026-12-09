@@ -19,6 +19,10 @@ pub struct GoalProjection {
 pub struct CoverageGap {
     pub operation_id: Option<String>,
     pub call_id: Option<String>,
+    pub run_id: Option<String>,
+    pub cycle: Option<u64>,
+    pub task_id: Option<String>,
+    pub lease_id: Option<String>,
     pub reason: &'static str,
     /// Unattributed physical evidence retained when a join is rejected.
     pub calls: Vec<GoalCall>,
@@ -57,6 +61,10 @@ fn gap(
     gaps.push(CoverageGap {
         operation_id: operation.map(str::to_owned),
         call_id: call.map(str::to_owned),
+        run_id: None,
+        cycle: None,
+        task_id: None,
+        lease_id: None,
         reason,
         calls: Vec::new(),
     });
@@ -165,10 +173,12 @@ pub fn goal_projection(
     let mut grouped = BTreeMap::<&str, Vec<&Value>>::new();
     for row in progress {
         crate::checkpoint(interrupted)?;
-        if value::text(row, "owner_id") != owner {
+        let kind = value::text(row, "kind");
+        if value::text(row, "owner_id") != owner
+            && !(kind == "autopilot-cycle" && value::text(row, "contract_id") == owner)
+        {
             continue;
         }
-        let kind = value::text(row, "kind");
         if kind == "autopilot-planning"
             && !result
                 .gaps
@@ -195,8 +205,9 @@ pub fn goal_projection(
                 grouped.entry(op).or_default().push(row);
             }
         } else {
-            result.owner_events.push(selected(
-                row,
+            let fields: &[&str] = if kind == "autopilot-cycle" {
+                &["kind", "run_id", "cycle", "task_id", "lease_id"]
+            } else {
                 &[
                     "kind",
                     "phase",
@@ -205,8 +216,53 @@ pub fn goal_projection(
                     "reason",
                     "outcome",
                     "operation_id",
-                ],
-            ));
+                ]
+            };
+            result.owner_events.push(selected(row, fields));
+        }
+    }
+    for row in progress.iter().filter(|row| {
+        value::text(row, "kind") == "autopilot-cycle"
+            && (value::text(row, "owner_id") == owner || value::text(row, "contract_id") == owner)
+    }) {
+        crate::checkpoint(interrupted)?;
+        let keys = ["run_id", "task_id", "lease_id"];
+        let matches = |other: &Value| {
+            keys.iter().all(|key| {
+                !value::text(row, key).is_empty()
+                    && value::text(row, key) == value::text(other, key)
+            })
+        };
+        let cycle_count = progress
+            .iter()
+            .filter(|other| {
+                value::text(other, "kind") == "autopilot-cycle"
+                    && (value::text(other, "owner_id") == owner
+                        || value::text(other, "contract_id") == owner)
+                    && matches(other)
+            })
+            .count();
+        let operation_count = grouped
+            .iter()
+            .filter(|(op, rows)| {
+                owners.get(**op).is_some_and(|v| v.len() == 1)
+                    && rows
+                        .iter()
+                        .any(|other| value::text(other, "phase") == "intent" && matches(other))
+            })
+            .count();
+        if cycle_count != 1 || operation_count != 1 {
+            gap(
+                &mut result.gaps,
+                None,
+                None,
+                "cycle attempt has no matching worker operation",
+            );
+            let attempt = result.gaps.last_mut().unwrap();
+            attempt.run_id = row["run_id"].as_str().map(str::to_owned);
+            attempt.cycle = row["cycle"].as_u64();
+            attempt.task_id = row["task_id"].as_str().map(str::to_owned);
+            attempt.lease_id = row["lease_id"].as_str().map(str::to_owned);
         }
     }
     for (op, rows) in grouped {
@@ -598,6 +654,50 @@ mod tests {
             campaign_manifest_sha256: None,
             resource_binding: None,
         }
+    }
+
+    #[test]
+    fn cycle_attempts_preserve_owner_and_unmatched_bindings() {
+        let stop = AtomicBool::new(false);
+        let mut progress: Vec<_> = (0..105)
+            .map(|n| {
+                json!({"kind":"autopilot-cycle", "contract_id":"owner", "run_id":"run",
+                "cycle":n, "task_id":format!("task{n}"), "lease_id":format!("lease{n}")})
+            })
+            .collect();
+        progress.push(
+            json!({"kind":"autopilot-cycle", "contract_id":"other", "run_id":"run",
+            "cycle":999, "task_id":"foreign", "lease_id":"foreign"}),
+        );
+        let mut matched = worker("owner", "op", "intent", 0);
+        matched["task_id"] = json!("task0");
+        matched["lease_id"] = json!("lease0");
+        progress.push(matched);
+        let result = goal_projection(
+            "owner",
+            &progress,
+            &[],
+            &[],
+            &usage::Projection::default(),
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(result.owner_events.len(), 105);
+        assert!(
+            result
+                .owner_events
+                .iter()
+                .any(|row| row["task_id"] == "task104" && row["lease_id"] == "lease104")
+        );
+        let gaps: Vec<_> = result
+            .gaps
+            .iter()
+            .filter(|g| g.reason == "cycle attempt has no matching worker operation")
+            .collect();
+        assert_eq!(gaps.len(), 104);
+        assert!(gaps.iter().any(|g| g.task_id.as_deref() == Some("task104")
+            && g.lease_id.as_deref() == Some("lease104")
+            && g.cycle == Some(104)));
     }
 
     #[test]
