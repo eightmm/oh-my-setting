@@ -3202,6 +3202,81 @@ fn reviewed_evidence_refuses_substitution_and_keeps_exact_frozen_finish() {
     fs::write(repo.join(artifact), report).unwrap();
     plan.execute(&land(original)).unwrap();
     let landing = plan.load().unwrap().task("exact").unwrap().clone();
+    for id in ["cancel-sibling", "new-sibling"] {
+        plan.execute(&Request::new(Action::Add).with("id", id).with("title", id))
+            .unwrap();
+    }
+    let requirement =
+        oms_command_plan::candidate_review::CandidateReviewRequirement::gate(&"d".repeat(64))
+            .unwrap()
+            .value();
+    let mut fixture = json::parse(&fs::read(&active).unwrap()).unwrap();
+    let mut siblings = fixture.get("tasks").clone();
+    for id in ["exact", "cancel-sibling", "new-sibling"] {
+        let mut task = siblings.get(id).clone();
+        task.set("candidate_review_requirement", requirement.clone())
+            .unwrap();
+        siblings.set(id, task).unwrap();
+    }
+    fixture.set("tasks", siblings).unwrap();
+    fs::write(&active, json::encoded(&fixture).unwrap()).unwrap();
+    let sibling = plan.load().unwrap().task("cancel-sibling").unwrap().clone();
+    let decision = b"Stop this candidate contract.\n";
+    fs::write(repo.join(".oms/artifacts/stop.md"), decision).unwrap();
+    plan.execute(
+        &Request::new(Action::Cancel)
+            .with("id", "cancel-sibling")
+            .with("operator-consent", "cancel")
+            .with("expected-state", "ready")
+            .with("expected-lease-id", "none")
+            .with(
+                "expected-plan-sha256",
+                json::sha(fs::read(&active).unwrap()),
+            )
+            .with("expected-task-sha256", json::hash(&sibling).unwrap())
+            .with("decision-artifact", ".oms/artifacts/stop.md")
+            .with("expected-decision-artifact-sha256", json::sha(decision))
+            .with("reason", "stop candidate"),
+    )
+    .unwrap();
+    let refused = plan
+        .execute(&Request::new(Action::Land).with("id", "new-sibling"))
+        .unwrap_err();
+    assert!(refused.message.contains("candidate contract was cancelled"));
+    let strict_finish = Request::new(Action::Finish)
+        .with("id", "exact")
+        .with("lease-id", &lease);
+    assert!(
+        plan.execute(&strict_finish)
+            .unwrap_err()
+            .message
+            .contains("accepted proof")
+    );
+    let mut replay_fixture = json::parse(&fs::read(&active).unwrap()).unwrap();
+    let mut replay_tasks = replay_fixture.get("tasks").clone();
+    let mut replay_task = replay_tasks.get("exact").clone();
+    replay_task.set("state", json::string("done")).unwrap();
+    replay_tasks.set("exact", replay_task).unwrap();
+    replay_fixture.set("tasks", replay_tasks).unwrap();
+    fs::write(&active, json::encoded(&replay_fixture).unwrap()).unwrap();
+    for replay in [
+        strict_finish.clone(),
+        strict_finish.clone().with("landed-commit", "a".repeat(40)),
+    ] {
+        assert!(
+            plan.execute(&replay)
+                .unwrap_err()
+                .message
+                .contains("completion receipt")
+        );
+    }
+    // This synthetic strict fixture has no accepted review proof. Restore the
+    // original landing to exercise completion with its real evidence below.
+    let mut fixture = json::parse(&fs::read(&active).unwrap()).unwrap();
+    let mut siblings = fixture.get("tasks").clone();
+    siblings.set("exact", landing.clone()).unwrap();
+    fixture.set("tasks", siblings).unwrap();
+    fs::write(&active, json::encoded(&fixture).unwrap()).unwrap();
     let frozen = ".oms/artifacts/frozen.patch";
     let finish = Request::new(Action::Finish)
         .with("id", "exact")

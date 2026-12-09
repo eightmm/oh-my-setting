@@ -2246,7 +2246,7 @@ impl<'a> Plan<'a> {
         require(valid_id(id), "--id must match [A-Za-z0-9._-]+")?;
         let mut t = s.task(id)?.clone();
         let state = t.text("state").to_owned();
-        if matches!(req.action, Claim | Repair | Land | Finish) {
+        if matches!(req.action, Claim | Repair | Land) {
             require(
                 !candidate_review::cancelled(s, &t)?,
                 "candidate contract was cancelled",
