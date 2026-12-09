@@ -13,6 +13,7 @@ mod candidate;
 mod cli;
 pub mod conflicts;
 pub mod contract;
+mod delivery;
 pub mod discovery;
 mod github;
 pub mod goal;

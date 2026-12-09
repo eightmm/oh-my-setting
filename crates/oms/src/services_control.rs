@@ -1430,6 +1430,86 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
             },
         })
     }
+    fn pinned_land(
+        &self,
+        identity: &oms_command_autonomy::services::LandIdentity<'_>,
+        interrupted: &AtomicBool,
+    ) -> oms_command_autonomy::Result<oms_command_autonomy::services::PinnedLand> {
+        use oms_command_landing::delivery::{PinnedLandInput, pinned_land};
+        let pinned = pinned_land(
+            &PinnedLandInput {
+                repo: identity.repo,
+                repository: identity.repository,
+                destination: identity.destination,
+                base: identity.base,
+                remote: identity.remote,
+                target: identity.target,
+                gate: identity.gate,
+                head_branch: identity.head_branch,
+                reviewed_head: identity.reviewed_head,
+                pr_number: identity.pr_number,
+            },
+            interrupted,
+        )
+        .map_err(|e| autonomy_error(e.code, e.message))?;
+        Ok(oms_command_autonomy::services::PinnedLand {
+            request: pinned.request,
+            args: pinned.args,
+        })
+    }
+    fn delivery_observation(
+        &self,
+        query: &oms_command_autonomy::services::DeliveryQuery<'_>,
+        interrupted: &AtomicBool,
+    ) -> oms_command_autonomy::Result<oms_command_autonomy::services::LandObservation> {
+        use oms_command_autonomy::services::LandObservation as Out;
+        use oms_command_landing::reconcile::{DeliveryObservation as In, DeliveryRequest};
+        let observed = oms_command_landing::reconcile::observe_delivery(
+            &DeliveryRequest {
+                repo: query.repo,
+                repository: query.repository,
+                remote: query.remote,
+                target: query.target,
+                head_branch: query.head_branch,
+                reviewed_head: query.reviewed_head,
+                pr_number: query.pr_number,
+                publication_intent_sha256: query.publication_intent_sha256,
+                request: query.request,
+            },
+            self,
+            interrupted,
+        )
+        .map_err(|e| autonomy_error(e.code, e.message))?;
+        Ok(match observed {
+            In::OpenAtReviewedHead { run_id, attempt } => {
+                Out::OpenAtReviewedHead { run_id, attempt }
+            }
+            In::MergedVerified {
+                request,
+                merge_commit,
+                reviewed_tree,
+                target_tip,
+                run_id,
+                attempt,
+            } => Out::MergedVerified {
+                request,
+                merge_commit,
+                reviewed_tree,
+                target_tip,
+                run_id,
+                attempt,
+            },
+            In::Pending { reason } => Out::Pending {
+                reason: reason.into(),
+            },
+            In::Unknown { reason } => Out::Unknown {
+                reason: reason.into(),
+            },
+            In::IdentityChanged { reason } => Out::IdentityChanged {
+                reason: reason.into(),
+            },
+        })
+    }
     fn state_repository(
         &self,
         work: &Path,

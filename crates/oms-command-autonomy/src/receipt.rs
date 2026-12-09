@@ -203,8 +203,10 @@ pub fn validate(row: &Value) -> Result<()> {
             "council",
             "max_writers",
             "candidate_review_version",
+            "land",
         ],
     )?;
+    crate::delivery::validate_contract(contract)?;
     if let Some(version) = contract.get("candidate_review_version") {
         require(
             version.as_u64() == Some(oms_command_plan::candidate_review::VERSION),
@@ -390,7 +392,11 @@ fn validate_publication(row: &Value) -> Result<()> {
     let Some(publication) = row.get("publication") else {
         return Ok(());
     };
-    value::keys(publication, &["request", "intent_sha256", "pr"], &[])?;
+    value::keys(
+        publication,
+        &["request", "intent_sha256", "pr"],
+        &["delivery"],
+    )?;
     let request = &publication["request"];
     value::keys(
         request,
@@ -478,9 +484,15 @@ fn validate_publication(row: &Value) -> Result<()> {
     }
     let intent = &publication["intent_sha256"];
     let pr = &publication["pr"];
+    // An authorized merge binds the PR while still publishing; its `done`
+    // additionally needs the verified delivery result.
     require(
         (intent.is_null() || intent.as_str().is_some_and(value::digest))
-            && (row["stage"] == "done") != pr.is_null(),
+            && if crate::delivery::authorized(row) {
+                row["stage"] != "done" || !pr.is_null() && publication.get("delivery").is_some()
+            } else {
+                (row["stage"] == "done") != pr.is_null()
+            },
         "invalid draft publication progress",
     )?;
     if !pr.is_null() {
@@ -497,7 +509,7 @@ fn validate_publication(row: &Value) -> Result<()> {
             "invalid draft publication result",
         )?;
     }
-    Ok(())
+    crate::delivery::validate(row)
 }
 
 fn base(ctx: &Context<'_>, remote: &str, branch: &str) -> Result<String> {
@@ -736,7 +748,7 @@ pub const APPROVALS: &str = ".oms/plan/autopilot-approvals.jsonl";
 pub const WAKE_RESUME_ENV: &str = "OMS_AUTOPILOT_WAKE_RESUME";
 pub const APPROVAL_MAX_AGE_ENV: &str = "OMS_TICK_AUTOPILOT_MAX_AGE_DAYS";
 pub const APPROVAL_MAX_AGE_DAYS: i64 = 7;
-const RECEIPT_LIMIT: usize = 64 * 1024;
+pub(crate) const RECEIPT_LIMIT: usize = 64 * 1024;
 
 /// A schema-valid `.oms/plan/autopilot-run.json` read from its canonical location.
 #[derive(Clone, Debug)]
@@ -993,6 +1005,7 @@ pub fn continuation_argv(row: &Value) -> Vec<String> {
         ("auto-repair", "auto_repair"),
         ("retry-known", "retry_known"),
         ("draft-pr", "draft_pr"),
+        ("land", "land"),
         ("allow-verifier-change", "allow_verifier_change"),
     ] {
         if contract[key] == true {
@@ -1361,7 +1374,7 @@ fn note_approval(ctx: &Context<'_>, row: &Value, wake: bool) -> Result<()> {
         &json!({"schema": 1, "kind": "autopilot-approval", "at": row["updated"], "source": if wake { "wake" } else { "run" }, "owner_id": row["owner_id"], "spec_sha256": row["spec_sha256"], "branch": row["branch"], "proposal_sha256": row["proposal"]["sha256"]}),
     )
 }
-fn save(ctx: &Context<'_>, row: &mut Value, old: Option<&[u8]>) -> Result<Vec<u8>> {
+pub(crate) fn save(ctx: &Context<'_>, row: &mut Value, old: Option<&[u8]>) -> Result<Vec<u8>> {
     row["updated"] = value::now().into();
     validate(row)?;
     if let Some(old) = old {
@@ -1387,6 +1400,7 @@ fn save(ctx: &Context<'_>, row: &mut Value, old: Option<&[u8]>) -> Result<Vec<u8
                         || publication["pr"] == row["publication"]["pr"]),
                 "outer publication request or observed identity changed",
             )?;
+            crate::delivery::check_transition(&before, row)?;
         } else if row.get("publication").is_some() {
             require(
                 before["stage"] == "reviewing"
@@ -1430,7 +1444,7 @@ fn save(ctx: &Context<'_>, row: &mut Value, old: Option<&[u8]>) -> Result<Vec<u8
     )?;
     Ok(raw)
 }
-fn park(
+pub(crate) fn park(
     ctx: &Context<'_>,
     row: &mut Value,
     raw: &[u8],
@@ -1527,6 +1541,9 @@ fn fresh(ctx: &Context<'_>, args: &Args) -> Result<Value> {
     if args.flag("unattended") {
         row["contract"]["candidate_review_version"] =
             oms_command_plan::candidate_review::VERSION.into();
+    }
+    if args.flag("land") {
+        row["contract"]["land"] = true.into();
     }
     if row["contract"]["collaboration"] == "auto" {
         row["contract"]["council"] = value::from_plan(&council.value())?;
@@ -1647,6 +1664,7 @@ fn options_match(args: &Args, row: &Value) -> Result<()> {
         ("retry-known", "retry_known"),
         ("allow-verifier-change", "allow_verifier_change"),
         ("draft-pr", "draft_pr"),
+        ("land", "land"),
     ] {
         if args.flag(option) {
             require(
@@ -2383,7 +2401,15 @@ fn decide(
     raw: &[u8],
     wait_input: Option<Value>,
 ) -> Result<Output> {
-    live_binding(ctx, row, row["stage"] != "publishing")?;
+    let action = args.required("action")?;
+    // Read-only inspection binds a publication like status does; every
+    // other action still requires the current base.
+    let current_base = if action == "inspect" {
+        row["stage"] != "publishing" && row.get("publication").is_none()
+    } else {
+        row["stage"] != "publishing"
+    };
+    live_binding(ctx, row, current_base)?;
     options_match(args, row)?;
     let decision = adaptive::decision(ctx, row, raw)?;
     let expected = args.required("expected-decision-sha256")?;
@@ -2391,7 +2417,6 @@ fn decide(
         value::digest(expected) && expected == decision.sha256(),
         "autopilot decision changed; observe status again",
     )?;
-    let action = args.required("action")?;
     require(
         (row.get("publication").is_none()
             && row["stage"] != "publishing"
@@ -2654,6 +2679,24 @@ fn continue_publication(
     }
     let plan = ctx.plan_value()?;
     let verify = value::text(&plan, "accept");
+    // Before a new dispatch: the frozen sources and the unmoved base fence.
+    let preflight = |row: &Value| {
+        check_publication_sources(ctx, row, verify)?;
+        let request = &row["publication"]["request"];
+        require(
+            base(
+                ctx,
+                value::text(request, "remote"),
+                value::text(request, "base"),
+            )? == request["base_sha"],
+            "bound base ref moved before delivery dispatch",
+        )
+    };
+    if crate::delivery::authorized(row) && !row["publication"]["pr"].is_null() {
+        // A bound PR is never re-observed as a draft: only DL-01 classifies it.
+        live_binding(ctx, row, false)?;
+        return crate::delivery::advance(ctx, row, raw, output, verify, &preflight);
+    }
     check_publication_sources(ctx, row, verify)?;
     let dispatch = |row: &Value, raw: &[u8], action| {
         crate::checkpoint(ctx.interrupted)?;
@@ -2730,10 +2773,19 @@ fn continue_publication(
     row["publication"]["pr"] = json!({"number":number,"url":url});
     row.as_object_mut().unwrap().remove("diagnostic");
     output.append(Output::text(format!("draft-pr: published {url}")));
+    if crate::delivery::authorized(row) {
+        *raw = save(ctx, row, Some(raw))?;
+        return crate::delivery::advance(ctx, row, raw, output, verify, &preflight);
+    }
     finish(ctx, row, raw, output)
 }
 
-fn finish(ctx: &Context<'_>, row: &mut Value, raw: &[u8], mut output: Output) -> Result<Output> {
+pub(crate) fn finish(
+    ctx: &Context<'_>,
+    row: &mut Value,
+    raw: &[u8],
+    mut output: Output,
+) -> Result<Output> {
     row["stage"] = "done".into();
     save(ctx, row, Some(raw))?;
     let _ = ctx.services.observe_journal(
@@ -3121,6 +3173,15 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
         if let Some(mut record) = reenter_record {
             record["updated"] = value::now().into();
             ctx.append(".oms/plan/autopilot-reentries.jsonl", &record)?;
+        }
+        // Reenter never reapplies the proposal, but it keeps the fresh
+        // approval record the driving path writes. The receipt is not saved
+        // here, so the record carries the current time, not its last write.
+        if args.action == "reenter" {
+            let wake = std::env::var_os(WAKE_RESUME_ENV).is_some_and(|v| v == "1");
+            let mut approved = row.clone();
+            approved["updated"] = value::now().into();
+            note_approval(ctx, &approved, wake)?;
         }
         return resume_publication(ctx, &mut row, raw, Output::default());
     }
@@ -4051,6 +4112,25 @@ mod tests {
         }
         let unattended_draft = fresh(&ctx, &parse(&["--draft-pr", "--unattended"])).unwrap();
         assert!(candidate_requirement(&unattended_draft).unwrap().is_some());
+        // Merge authority is a separate frozen opt-in over gated publication.
+        assert!(advisory["contract"].get("land").is_none());
+        let land = fresh(&ctx, &parse(&["--draft-pr", "--land"])).unwrap();
+        assert_eq!(land["contract"]["land"], true);
+        assert_eq!(land["contract"]["review_mode"], "gate");
+        assert_ne!(contract_digest(&land), {
+            let mut publish_only = land.clone();
+            publish_only["contract"]
+                .as_object_mut()
+                .unwrap()
+                .remove("land");
+            contract_digest(&publish_only)
+        });
+        for flags in [
+            &["--land"][..],
+            &["--draft-pr", "--land", "--review-mode", "shadow"],
+        ] {
+            assert!(fresh(&ctx, &parse(flags)).is_err(), "{flags:?}");
+        }
 
         let mut row = fresh(&ctx, &parse(&["--unattended"])).unwrap();
         assert_eq!(row["contract"]["draft_pr"], false);
@@ -6046,6 +6126,536 @@ mod tests {
     }
 
     #[test]
+    fn land_delivery_records_intent_before_one_dispatch_and_recovers_read_only() {
+        use crate::services::PinnedLand;
+        use crate::services::{DeliveryQuery, Invocation, LandIdentity, LandObservation as Obs};
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Land {
+            Lost,
+            Exit(i32),
+            Cancel,
+            Crash,
+        }
+        #[derive(Default)]
+        struct Host {
+            observations: Mutex<VecDeque<Obs>>,
+            queries: Mutex<Vec<Option<String>>>,
+            land: Mutex<VecDeque<Land>>,
+            dispatches: Mutex<Vec<Vec<String>>>,
+            /// Receipt bytes seen by each dispatch, proving the intent was durable first.
+            seen: Mutex<Vec<Value>>,
+            pinned_calls: AtomicUsize,
+            pinned_crash: AtomicBool,
+            /// Only a read-only inspection reads discovery evidence.
+            inspecting: AtomicBool,
+        }
+        impl oms_command_plan::Services for Host {}
+        impl crate::Services for Host {
+            fn state_repository(&self, work: &Path, _: &AtomicBool) -> Result<PathBuf> {
+                Ok(work.to_owned())
+            }
+            fn pinned_land(&self, id: &LandIdentity<'_>, _: &AtomicBool) -> Result<PinnedLand> {
+                self.pinned_calls.fetch_add(1, SeqCst);
+                assert!(
+                    !self.pinned_crash.swap(false, SeqCst),
+                    "crash before intent"
+                );
+                assert_eq!(id.gate, "bash tests/check.sh");
+                assert_eq!(
+                    (id.repository, id.destination),
+                    ("owner/recon", "https://github.com/owner/recon.git")
+                );
+                let request = format!("{}-{}", id.reviewed_head, "0".repeat(24));
+                Ok(PinnedLand {
+                    request: request.clone(),
+                    args: [
+                        "--pr",
+                        "--merge",
+                        "--remote",
+                        id.remote,
+                        "--target",
+                        id.target,
+                        "--head-branch",
+                        id.head_branch,
+                        "--existing-pr",
+                        "7",
+                        "--expected-head",
+                        id.reviewed_head,
+                        "--gate",
+                        id.gate,
+                        "--no-update",
+                        "--expected-request",
+                        &request,
+                        "--expected-repository",
+                        id.repository,
+                        "--expected-base",
+                        id.base,
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                })
+            }
+            fn delivery_observation(&self, q: &DeliveryQuery<'_>, _: &AtomicBool) -> Result<Obs> {
+                assert_eq!(
+                    (q.repository, q.remote, q.target, q.pr_number),
+                    ("owner/recon", "origin", "main", 7)
+                );
+                assert_eq!(q.publication_intent_sha256, "e".repeat(64));
+                self.queries
+                    .lock()
+                    .unwrap()
+                    .push(q.request.map(str::to_owned));
+                Ok(self
+                    .observations
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unscripted observation"))
+            }
+            fn invoke(
+                &self,
+                command: &Invocation,
+                stop: &AtomicBool,
+            ) -> Result<crate::CommandResult> {
+                if self.inspecting.load(SeqCst) {
+                    return match command.tool.as_str() {
+                        "agent-memory" => Ok((0, vec![], vec![])),
+                        other => Err(Error::new(127, format!("{other} unavailable"))),
+                    };
+                }
+                assert_eq!(command.tool, "land");
+                let receipt = value::parse(
+                    &std::fs::read(command.cwd.join(".oms/plan/autopilot-run.json")).unwrap(),
+                )
+                .unwrap();
+                let behaviour = self
+                    .land
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unscripted land");
+                assert!(behaviour != Land::Crash, "controller died before dispatch");
+                self.seen.lock().unwrap().push(receipt);
+                self.dispatches.lock().unwrap().push(
+                    command
+                        .args
+                        .iter()
+                        .map(|a| a.to_str().unwrap().to_owned())
+                        .collect(),
+                );
+                match behaviour {
+                    Land::Lost => Err(Error::new(125, "land response lost")),
+                    Land::Exit(code) => Ok((code, vec![], vec![])),
+                    Land::Cancel => {
+                        stop.store(true, SeqCst);
+                        Ok((130, vec![], vec![]))
+                    }
+                    Land::Crash => unreachable!(),
+                }
+            }
+        }
+
+        let (dir, mut base_row) = live_fixture();
+        // A runnable spec, so status can decide over a parked delivery.
+        let spec = b"# Project\n\n## Status\n- State: confirmed\n\n## Goal\n- Goal: Deliver the change\n\n## Scope\n- Allowed: src\n\n## Acceptance\n- The change is delivered\n\n## Verification\n- Required checks: bash tests/check.sh\n- Required check files: tests/check.sh\n";
+        std::fs::write(dir.0.join("PROJECT.md"), spec).unwrap();
+        std::fs::create_dir(dir.0.join("tests")).unwrap();
+        private(&dir.0.join("tests/check.sh"), b"exit 0\n");
+        git(&dir.0, &["add", "PROJECT.md", "tests"]);
+        git(&dir.0, &["commit", "--quiet", "-m", "spec"]);
+        base_row["spec_sha256"] = value::hash(spec).into();
+        base_row["branch"] = format!("oms/autopilot-{}", &value::hash(spec)[..12]).into();
+        git(&dir.0, &["branch", "-m", value::text(&base_row, "branch")]);
+        let head = "1".repeat(40);
+        let tree = "2".repeat(40);
+        base_row["stage"] = "publishing".into();
+        base_row["contract"]["draft_pr"] = true.into();
+        base_row["contract"]["review_mode"] = "gate".into();
+        base_row["contract"]["land"] = true.into();
+        // Retained, so a status decision over the parked receipt can read it.
+        let review = {
+            let idle = AtomicBool::new(false);
+            let host = Host::default();
+            let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &idle).unwrap();
+            crate::adaptive::retain(&ctx, &json!({"schema": 1, "kind": "delivery-fixture"}))
+                .unwrap()
+        };
+        crate::adaptive::state(&mut base_row)["review"] = review.clone();
+        let url = "https://github.com/owner/recon";
+        let request = json!({
+            "schema": 1, "owner_id": base_row["owner_id"], "contract_sha256": contract_digest(&base_row),
+            "proposal_sha256": base_row["proposal"]["sha256"], "repo": base_row["repo"], "state": dir.0,
+            "spec_sha256": base_row["spec_sha256"], "branch": base_row["branch"], "base": "main",
+            "base_sha": base_row["contract"]["base_sha"], "head_sha": head, "tree_sha": tree, "remote": "origin",
+            "destination": {"repo_slug": "owner/recon", "fetch_url": format!("{url}.git"), "push_url": format!("{url}.git"), "viewer_login": "fixture"},
+            "plan_sha256": "4".repeat(64), "verify_sha256": value::hash("bash tests/check.sh"),
+            "acceptance": {"run_id": "publication-accept-fixture", "sha256": "5".repeat(64)}, "review": review,
+        });
+        base_row["publication"] = json!({"request": request, "intent_sha256": "e".repeat(64), "pr": {"number": 7, "url": format!("{url}/pull/7")}});
+        validate(&base_row).unwrap();
+        let stamp = format!("{head}-{}", "0".repeat(24));
+        let merged = |request: &str, tree: &str| Obs::MergedVerified {
+            request: request.into(),
+            merge_commit: "6".repeat(40),
+            reviewed_tree: tree.into(),
+            target_tip: "6".repeat(40),
+            run_id: "99".into(),
+            attempt: "1".into(),
+        };
+        let open = || Obs::OpenAtReviewedHead {
+            run_id: "99".into(),
+            attempt: "1".into(),
+        };
+        let stop = AtomicBool::new(false);
+        let read = || std::fs::read(dir.plan("autopilot-run.json")).unwrap();
+        let run = |host: &Host| {
+            let ctx = Context::new(dir.0.clone(), dir.0.clone(), host, &stop).unwrap();
+            let mut raw = read();
+            let mut row = value::parse(&raw).unwrap();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::delivery::advance(
+                    &ctx,
+                    &mut row,
+                    &mut raw,
+                    Output::default(),
+                    "bash tests/check.sh",
+                    &|_| Ok(()),
+                )
+            }))
+        };
+        let reset = || {
+            stop.store(false, SeqCst);
+            dir.write_receipt(&base_row);
+        };
+
+        // Crash before the intent write: nothing recorded, nothing dispatched;
+        // the restart observes, records once and dispatches once. The land
+        // response is lost and only the read-only observation completes it.
+        reset();
+        let host = Host::default();
+        host.pinned_crash.store(true, SeqCst);
+        host.observations.lock().unwrap().push_back(open());
+        assert!(run(&host).is_err());
+        assert!(
+            value::parse(&read()).unwrap()["publication"]
+                .get("delivery")
+                .is_none()
+        );
+        host.observations
+            .lock()
+            .unwrap()
+            .extend([open(), merged(&stamp, &tree)]);
+        host.land.lock().unwrap().push_back(Land::Lost);
+        let out = run(&host).unwrap().unwrap();
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("installation not requested"));
+        let done = value::parse(&read()).unwrap();
+        assert_eq!(done["stage"], "done");
+        assert_eq!(
+            done["publication"]["delivery"]["result"]["merge_commit"],
+            "6".repeat(40)
+        );
+        let dispatches = host.dispatches.lock().unwrap().clone();
+        assert_eq!(dispatches.len(), 1);
+        for flag in ["--existing-pr", "--expected-head", "--no-update", "--merge"] {
+            assert!(dispatches[0].iter().any(|a| a == flag), "{dispatches:?}");
+        }
+        // Land itself re-checks the frozen stamp, repository and base.
+        let base_sha = value::text(&base_row["contract"], "base_sha");
+        for (flag, expected) in [
+            ("--expected-request", stamp.as_str()),
+            ("--expected-repository", "owner/recon"),
+            ("--expected-base", base_sha),
+        ] {
+            assert!(
+                dispatches[0]
+                    .windows(2)
+                    .any(|w| w[0] == flag && w[1] == expected),
+                "{dispatches:?}"
+            );
+        }
+        let seen = &host.seen.lock().unwrap()[0];
+        assert_eq!(seen["stage"], "publishing");
+        assert_eq!(seen["publication"]["delivery"]["intent"]["request"], stamp);
+        assert!(seen["publication"]["delivery"]["result"].is_null());
+        assert_eq!(
+            *host.queries.lock().unwrap(),
+            [None, None, Some(stamp.clone())]
+        );
+        // A done delivery is history: no observation, dispatch or rewrite.
+        let before = read();
+        assert!(run(&host).unwrap().is_err());
+        assert_eq!(read(), before);
+        assert_eq!(host.dispatches.lock().unwrap().len(), 1);
+
+        // Crash after the intent write, before the dispatch: the restart never
+        // re-dispatches; a missing land receipt is a named unknown hold.
+        reset();
+        let host = Host::default();
+        host.observations.lock().unwrap().push_back(open());
+        host.land.lock().unwrap().push_back(Land::Crash);
+        assert!(run(&host).is_err());
+        let recorded = read();
+        assert_eq!(
+            value::parse(&recorded).unwrap()["publication"]["delivery"]["intent"]["request"],
+            stamp
+        );
+        host.observations.lock().unwrap().push_back(Obs::Unknown {
+            reason: "receipt-missing".into(),
+        });
+        let out = run(&host).unwrap().unwrap();
+        assert_eq!(out.code, 3);
+        let held = value::parse(&read()).unwrap();
+        assert_eq!(held["stage"], "parked");
+        assert_eq!(
+            held["diagnostic"]["reason_code"],
+            "delivery-unknown-receipt-missing"
+        );
+        assert!(host.dispatches.lock().unwrap().is_empty());
+        assert_eq!(host.pinned_calls.load(SeqCst), 1);
+        // After the local target moves, the status-advertised inspection of
+        // the parked delivery binds the publication, read-only; a mutating
+        // decision still requires the bound base.
+        let parked = read();
+        let base_sha = value::text(&base_row["contract"], "base_sha").to_owned();
+        let moved = git(
+            &dir.0,
+            &["commit-tree", "HEAD^{tree}", "-p", &base_sha, "-m", "moved"],
+        );
+        git(&dir.0, &["update-ref", "refs/heads/main", &moved]);
+        let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let init = ctx
+            .action(
+                &Request::new(Action::Init)
+                    .with("goal", "Deliver the change")
+                    .with("accept", "bash tests/check.sh"),
+            )
+            .unwrap();
+        assert_eq!(init.code, 0, "{}", String::from_utf8_lossy(&init.stderr));
+        let decision = crate::adaptive::decision(&ctx, &held, &parked).unwrap();
+        let decide = |action: &str| {
+            let mut args = Args::parse("autopilot", &["decide".into()]).unwrap();
+            args.set("action", action);
+            args.set("expected-decision-sha256", decision.sha256());
+            execute(&ctx, &args)
+        };
+        host.inspecting.store(true, SeqCst);
+        let shown = decide("inspect").unwrap();
+        host.inspecting.store(false, SeqCst);
+        assert!(String::from_utf8_lossy(&shown.stdout).contains("next_action"));
+        assert_eq!(read(), parked);
+        let refused = decide("stop").err().unwrap();
+        assert!(
+            refused.message.contains("bound base ref moved"),
+            "{refused:?}"
+        );
+        assert_eq!(read(), parked);
+        git(&dir.0, &["update-ref", "refs/heads/main", &base_sha]);
+
+        // Lost response while the merge is still pending: receipt unchanged
+        // (exit 75); a later observation completes it without a second merge.
+        reset();
+        let host = Host::default();
+        host.observations.lock().unwrap().extend([
+            open(),
+            Obs::Pending {
+                reason: "merge-dispatched".into(),
+            },
+        ]);
+        host.land.lock().unwrap().push_back(Land::Exit(1));
+        assert_eq!(run(&host).unwrap().unwrap().code, 75);
+        let pending = read();
+        // The observer never fetches: a merge commit not yet local is a
+        // rerunnable unknown, not a terminal hold and never a resend.
+        for observed in [
+            Obs::Pending {
+                reason: "pr-ci-pending".into(),
+            },
+            Obs::Unknown {
+                reason: "objects-not-local".into(),
+            },
+        ] {
+            host.observations.lock().unwrap().push_back(observed);
+            assert_eq!(run(&host).unwrap().unwrap().code, 75);
+            assert_eq!(read(), pending);
+        }
+        host.observations
+            .lock()
+            .unwrap()
+            .push_back(merged(&stamp, &tree));
+        assert_eq!(run(&host).unwrap().unwrap().code, 0);
+        assert_eq!(value::parse(&read()).unwrap()["stage"], "done");
+        assert_eq!(host.dispatches.lock().unwrap().len(), 1);
+
+        // An open PR after the recorded dispatch is unconfirmed, never re-sent;
+        // a merge of a different request or tree is changed identity.
+        for (observed, code) in [
+            (open(), "delivery-unknown-dispatch-unconfirmed"),
+            (
+                merged(&format!("{head}-{}", "f".repeat(24)), &tree),
+                "delivery-identity-changed-merged-request",
+            ),
+            (
+                merged(&stamp, &"9".repeat(40)),
+                "delivery-identity-changed-merged-request",
+            ),
+        ] {
+            reset();
+            let host = Host::default();
+            host.observations.lock().unwrap().extend([open(), observed]);
+            host.land.lock().unwrap().push_back(Land::Exit(0));
+            assert_eq!(run(&host).unwrap().unwrap().code, 3);
+            let held = value::parse(&read()).unwrap();
+            assert_eq!(held["diagnostic"]["reason_code"], code);
+            assert!(held["publication"]["delivery"]["result"].is_null());
+            assert_eq!(host.dispatches.lock().unwrap().len(), 1);
+        }
+
+        // Changed identity or non-full CI before dispatch: hold, no intent,
+        // no stamp and no dispatch.
+        for (observed, code) in [
+            (
+                Obs::IdentityChanged {
+                    reason: "pr-head-moved".into(),
+                },
+                "delivery-identity-changed-pr-head-moved",
+            ),
+            (
+                Obs::Unknown {
+                    reason: "ci-not-full".into(),
+                },
+                "delivery-unknown-ci-not-full",
+            ),
+            (
+                merged(&stamp, &tree),
+                "delivery-unknown-merged-without-intent",
+            ),
+        ] {
+            reset();
+            let host = Host::default();
+            host.observations.lock().unwrap().push_back(observed);
+            assert_eq!(run(&host).unwrap().unwrap().code, 3);
+            let held = value::parse(&read()).unwrap();
+            assert_eq!(held["diagnostic"]["reason_code"], code);
+            assert!(held["publication"].get("delivery").is_none());
+            assert_eq!(host.pinned_calls.load(SeqCst), 0);
+            assert!(host.dispatches.lock().unwrap().is_empty());
+        }
+
+        // Cancellation during the dispatch: 130 with no fallback observation,
+        // and the stop parks the receipt so no owner can dispatch again.
+        reset();
+        let host = Host::default();
+        host.observations.lock().unwrap().push_back(open());
+        host.land.lock().unwrap().push_back(Land::Cancel);
+        let Err(err) = run(&host).unwrap() else {
+            panic!("cancelled dispatch must not return an output")
+        };
+        assert_eq!(err.code, 130);
+        assert_eq!(host.queries.lock().unwrap().len(), 1);
+        let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        assert_eq!(stop_publication(&ctx, &read()).unwrap().code, 130);
+        let stopped = value::parse(&read()).unwrap();
+        assert_eq!(stopped["diagnostic"]["reason_code"], "parent-stopped");
+        assert_eq!(
+            stopped["publication"]["delivery"]["intent"]["request"],
+            stamp
+        );
+        assert_eq!(host.dispatches.lock().unwrap().len(), 1);
+        // A land child exiting 130 is cancellation even without the flag.
+        reset();
+        let host = Host::default();
+        host.observations.lock().unwrap().push_back(open());
+        host.land.lock().unwrap().push_back(Land::Exit(130));
+        let Err(err) = run(&host).unwrap() else {
+            panic!("an interrupted land must not return an output")
+        };
+        assert_eq!(err.code, 130);
+        assert_eq!(host.queries.lock().unwrap().len(), 1);
+
+        // Binding, CAS and contract rules.
+        let recorded = value::parse(&recorded).unwrap();
+        validate(&recorded).unwrap();
+        for (path, bad) in [
+            ("pr_number", json!(8)),
+            ("reviewed_head", json!("7".repeat(40))),
+            ("reviewed_tree", json!("7".repeat(40))),
+            ("gate", json!("true")),
+            ("publication_intent_sha256", json!("8".repeat(64))),
+            (
+                "request",
+                json!(format!("{}-{}", "7".repeat(40), "0".repeat(24))),
+            ),
+        ] {
+            let mut wrong = recorded.clone();
+            wrong["publication"]["delivery"]["intent"][path] = bad;
+            let intent = wrong["publication"]["delivery"]["intent"].clone();
+            wrong["publication"]["delivery"]["intent_sha256"] =
+                value::hash(value::canonical(&intent).unwrap()).into();
+            assert!(validate(&wrong).is_err(), "{path}");
+        }
+        let mut wrong = recorded.clone();
+        wrong["publication"]["delivery"]["intent"]["args"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|a| a != "--no-update");
+        assert!(validate(&wrong).is_err());
+        for flag in [
+            "--expected-request",
+            "--expected-repository",
+            "--expected-base",
+        ] {
+            let mut wrong = recorded.clone();
+            let args = wrong["publication"]["delivery"]["intent"]["args"]
+                .as_array_mut()
+                .unwrap();
+            let at = args.iter().position(|a| a == flag).unwrap();
+            args[at + 1] = "7".repeat(40).into();
+            let intent = wrong["publication"]["delivery"]["intent"].clone();
+            wrong["publication"]["delivery"]["intent_sha256"] =
+                value::hash(value::canonical(&intent).unwrap()).into();
+            assert!(validate(&wrong).is_err(), "{flag}");
+        }
+        let mut wrong = recorded.clone();
+        wrong["publication"]["delivery"]["intent_sha256"] = "7".repeat(64).into();
+        assert!(validate(&wrong).is_err());
+        let mut legacy = recorded.clone();
+        legacy["contract"].as_object_mut().unwrap().remove("land");
+        assert!(validate(&legacy).is_err());
+        for (field, bad) in [("review_mode", json!("shadow")), ("draft_pr", json!(false))] {
+            let mut contract = base_row.clone();
+            contract.as_object_mut().unwrap().remove("publication");
+            contract["stage"] = "approved".into();
+            contract["contract"][field] = bad;
+            assert!(validate(&contract).is_err(), "{field}");
+        }
+        let mut moved = recorded.clone();
+        moved["publication"]["delivery"]["intent"]["ci"]["run_id"] = "100".into();
+        assert!(crate::delivery::check_transition(&recorded, &moved).is_err());
+        assert!(crate::delivery::check_transition(&base_row, &recorded).is_ok());
+        let mut early = recorded.clone();
+        early["publication"]["delivery"]["result"] =
+            done["publication"]["delivery"]["result"].clone();
+        assert!(crate::delivery::check_transition(&base_row, &early).is_err());
+        let mut dropped = recorded.clone();
+        dropped["publication"]
+            .as_object_mut()
+            .unwrap()
+            .remove("delivery");
+        assert!(crate::delivery::check_transition(&recorded, &dropped).is_err());
+        // The opt-in is frozen: it cannot be added on resume, and it continues.
+        assert!(continuation_argv(&recorded).iter().any(|a| a == "--land"));
+        assert!(!continuation_argv(&legacy).iter().any(|a| a == "--land"));
+        let land = Args::parse("autopilot", &["--land".into(), "run".into()]).unwrap();
+        assert!(options_match(&land, &recorded).is_ok());
+        assert!(options_match(&land, &legacy).is_err());
+    }
+
+    #[test]
     fn wake_continuation_resumes_after_proposal_applied_and_head_moves() {
         use crate::services::{DraftAction, DraftObservation, DraftPublication, Invocation};
         use std::os::unix::fs::PermissionsExt;
@@ -6428,12 +7038,46 @@ mod tests {
             [DraftAction::Observe]
         );
         services.draft_calls.lock().unwrap().clear();
-        dir.write_receipt(&publishing);
+        // The receipt was last written long ago; a person's reenter now is a
+        // fresh approval, not one dated at that old write.
+        let unix_now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+        };
+        let mut aged = publishing.clone();
+        aged["updated"] = chrono::DateTime::from_timestamp(unix_now() - 9 * 86400, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+            .into();
+        dir.write_receipt(&aged);
 
+        let approvals =
+            || std::fs::read_to_string(dir.plan("autopilot-approvals.jsonl")).unwrap_or_default();
+        let approved = approvals().lines().count();
+        let before = unix_now();
         let first = execute(&ctx, &reenter_args)
             .err()
             .expect("lost prepare response");
+        let after = unix_now();
         assert_eq!(first.message, "prepare response lost");
+        // A publishing reenter records the fresh approval, as driving does.
+        let ledger = approvals();
+        assert_eq!(ledger.lines().count(), approved + 1);
+        let entry: Value = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            (&entry["kind"], &entry["source"], &entry["owner_id"]),
+            (
+                &json!("autopilot-approval"),
+                &json!("run"),
+                &publishing["owner_id"]
+            )
+        );
+        let at = approval_stamp(value::text(&entry, "at")).expect("approval time");
+        assert!(before <= at && at <= after, "{entry}");
+        assert_eq!(stale_approval(&dir.0, &aged, after, None), "");
         let after_prepare = load_checked_receipt(&dir.0).unwrap().unwrap().row;
         assert_eq!(after_prepare["stage"], "publishing");
         assert!(after_prepare["publication"]["intent_sha256"].is_null());

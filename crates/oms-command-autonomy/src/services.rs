@@ -79,6 +79,74 @@ pub struct DraftPublication<'a> {
     /// Recheck outer authority after any verifier, before publication writes.
     pub fence: &'a dyn Fn() -> Result<()>,
 }
+/// Frozen identity of one pinned exact-head land dispatch (DL-02).
+#[derive(Clone, Copy, Debug)]
+pub struct LandIdentity<'a> {
+    pub repo: &'a Path,
+    /// GitHub `owner/name`, exact push URL and authorized base frozen with
+    /// the publication; land refuses before any GitHub call if they differ.
+    pub repository: &'a str,
+    pub destination: &'a str,
+    pub base: &'a str,
+    pub remote: &'a str,
+    pub target: &'a str,
+    /// Frozen gate text; land hashes it into the request stamp.
+    pub gate: &'a str,
+    pub head_branch: &'a str,
+    pub reviewed_head: &'a str,
+    pub pr_number: u64,
+}
+
+/// The land request stamp and argv derived by the landing producer before
+/// dispatch; the stamp is what that exact argv will record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedLand {
+    pub request: String,
+    pub args: Vec<String>,
+}
+
+/// Read-only DL-01 delivery query; `request` is `None` before any dispatch.
+#[derive(Clone, Copy, Debug)]
+pub struct DeliveryQuery<'a> {
+    pub repo: &'a Path,
+    /// GitHub `owner/name` frozen with the publication destination.
+    pub repository: &'a str,
+    pub remote: &'a str,
+    pub target: &'a str,
+    pub head_branch: &'a str,
+    pub reviewed_head: &'a str,
+    pub pr_number: u64,
+    pub publication_intent_sha256: &'a str,
+    pub request: Option<&'a str>,
+}
+
+/// Typed DL-01 observation. Only `MergedVerified` proves a merge and only
+/// `OpenAtReviewedHead` (full PR CI at the frozen head) permits a dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LandObservation {
+    OpenAtReviewedHead {
+        run_id: String,
+        attempt: String,
+    },
+    MergedVerified {
+        request: String,
+        merge_commit: String,
+        reviewed_tree: String,
+        target_tip: String,
+        run_id: String,
+        attempt: String,
+    },
+    Pending {
+        reason: String,
+    },
+    Unknown {
+        reason: String,
+    },
+    IdentityChanged {
+        reason: String,
+    },
+}
+
 impl Invocation {
     pub fn new(tool: &str, cwd: &Path, args: Vec<OsString>) -> Self {
         Self {
@@ -230,6 +298,23 @@ pub trait Services: oms_command_plan::Services + Sync {
         _interrupted: &AtomicBool,
     ) -> Result<DraftObservation> {
         Err(Error::new(2, "native draft publication unavailable"))
+    }
+    /// Derive the pinned land request stamp and argv without any effect.
+    fn pinned_land(
+        &self,
+        _identity: &LandIdentity<'_>,
+        _interrupted: &AtomicBool,
+    ) -> Result<PinnedLand> {
+        Err(Error::new(2, "native pinned land request unavailable"))
+    }
+    /// DL-01 read-only delivery observation; never writes, merges or installs.
+    /// Cancellation is an error with code 130, never an observation.
+    fn delivery_observation(
+        &self,
+        _query: &DeliveryQuery<'_>,
+        _interrupted: &AtomicBool,
+    ) -> Result<LandObservation> {
+        Err(Error::new(2, "native delivery observation unavailable"))
     }
     fn work_repository(&self, path: &Path, _interrupted: &AtomicBool) -> Result<PathBuf> {
         let physical = std::fs::canonicalize(path)
