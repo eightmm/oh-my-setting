@@ -83,6 +83,11 @@ pub struct DraftPublication<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct LandIdentity<'a> {
     pub repo: &'a Path,
+    /// GitHub `owner/name`, exact push URL and authorized base frozen with
+    /// the publication; land refuses before any GitHub call if they differ.
+    pub repository: &'a str,
+    pub destination: &'a str,
+    pub base: &'a str,
     pub remote: &'a str,
     pub target: &'a str,
     /// Frozen gate text; land hashes it into the request stamp.

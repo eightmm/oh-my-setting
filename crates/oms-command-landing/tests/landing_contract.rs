@@ -295,6 +295,9 @@ fn child_entry() {
         let result = pinned_land(
             &PinnedLandInput {
                 repo: &cwd,
+                repository: text(6),
+                destination: text(7),
+                base: text(8),
                 remote: text(0),
                 target: text(1),
                 gate: text(2),
@@ -6205,6 +6208,50 @@ impl ExactHeadCrash {
     }
     /// Land with `gate`; `exit` is its status, or `None` when land dies.
     fn landed(pinned: bool, gate: &str, exit: Option<i32>) -> Self {
+        let mut f = Self::prepared();
+        let mut args = vec!["--pr", "--head-branch", "feature"];
+        let dispatch;
+        if pinned {
+            // DL-02 dispatches exactly the argv `pinned_land` derives.
+            dispatch = f.pinned(gate);
+            args = dispatch[1..].iter().map(String::as_str).collect();
+        } else {
+            args.extend([
+                "--expected-head",
+                f.head.as_str(),
+                "--merge",
+                "--gate",
+                gate,
+                "--no-update",
+            ]);
+        }
+        let landed = f.land(&args);
+        match exit {
+            None => assert!(landed.is_err(), "land was expected to die: {landed:?}"),
+            Some(code) => assert_eq!(landed.as_ref().map(|r| r.0).ok(), Some(code), "{landed:?}"),
+        }
+        f.bind_intent();
+        f
+    }
+    /// Run land with `args` (plus `--ignore-siblings`); `Err` when it dies.
+    fn land(&self, args: &[&str]) -> std::thread::Result<(i32, String, String)> {
+        let mut args = args.to_vec();
+        args.push("--ignore-siblings");
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.iso
+                .run_with_services("land", &self.repo, &args, &self.env())
+        }))
+    }
+    /// Exclude `.oms/` and write the completed DL-00 intent.
+    fn bind_intent(&mut self) {
+        let mut exclude =
+            fs::read_to_string(self.repo.join(".git/info/exclude")).unwrap_or_default();
+        exclude.push_str(".oms/\n");
+        fs::write(self.repo.join(".git/info/exclude"), exclude).unwrap();
+        self.intent = self.write_intent(|_| {});
+    }
+    /// The published PR 7 at the reviewed head before any land.
+    fn prepared() -> Self {
         let iso = Isolated::new();
         let (repo, bare) = iso.with_github_remote("recon");
         let main_before = iso.git_out(&bare, &["rev-parse", "refs/heads/main"]);
@@ -6219,6 +6266,8 @@ impl ExactHeadCrash {
             "if [ \"$1\" = push ]; then : > \"$HOME/land-push\"; fi\n\
              if [ -f \"$HOME/git-130\" ]; then for a in \"$@\"; do \
              [ \"$a\" = \"$(< \"$HOME/git-130\")\" ] && exit 130; done; fi\n\
+             if [ -f \"$HOME/git-fail\" ]; then for a in \"$@\"; do \
+             [ \"$a\" = \"$(< \"$HOME/git-fail\")\" ] && exit 1; done; fi\n\
              for a in \"$@\"; do",
         );
         fs::write(&wrapper, text).unwrap();
@@ -6242,6 +6291,11 @@ impl ExactHeadCrash {
 fi
 if [ -f "$HOME/view-fails" ] && [ "$1 $2" = "pr view" ]; then exit 1; fi
 if [ -f "$HOME/view-130" ] && [ "$1 $2" = "pr view" ]; then exit 130; fi
+if [ -f "$HOME/ready-130" ] && [ "$1 $2" = "pr ready" ]; then exit 130; fi
+if [ -f "$HOME/merge-view" ] && [ "$1 $2" = "pr view" ] && [ "${!#}" = state,mergeCommit ]; then
+  printf '{"state":"MERGED","mergeCommit":{"oid":"%s"}}\n' "$(git --git-dir='@BARE@' rev-parse refs/heads/main)"
+  exit 0
+fi
 case "$1 $2" in
   "api --method")
      case "${!#}" in
@@ -6251,16 +6305,21 @@ case "$1 $2" in
        *) exit 1;;
      esac ;;"#,
             )
+            .replace("@BARE@", bare.to_str().unwrap())
             // The merge applies, then the landing process dies before recording it.
+            // `merge-130`: interrupted before any effect; `merge-exit`: the
+            // merge applies, then gh exits with that status and land continues.
             .replace(
                 "  \"pr merge\")\n",
-                "  \"pr merge\")\n    trap 'kill -KILL $PPID' EXIT\n",
+                "  \"pr merge\")\n    [ -f \"$HOME/merge-130\" ] && exit 130\n    \
+                 if [ -f \"$HOME/merge-exit\" ]; then trap \"exit $(< \"$HOME/merge-exit\")\" EXIT; \
+                 else trap 'kill -KILL $PPID' EXIT; fi\n",
             );
         fs::write(&gh, fake).unwrap();
         let home = iso.home.path();
         fs::write(home.join("gh.pr"), "").unwrap();
         fs::write(home.join("gh.pr.squash"), "").unwrap();
-        let mut f = Self {
+        let f = Self {
             iso,
             repo,
             bare,
@@ -6271,45 +6330,13 @@ case "$1 $2" in
             intent: String::new(),
         };
         f.forge(&f.head.clone(), "OPEN", &f.main_before.clone(), true);
-        let mut args = vec!["--pr", "--head-branch", "feature"];
-        let dispatch;
-        if pinned {
-            // DL-02 dispatches exactly the argv `pinned_land` derives.
-            dispatch = f.pinned(gate);
-            args = dispatch[1..].iter().map(String::as_str).collect();
-            args.push("--ignore-siblings");
-        } else {
-            args.extend([
-                "--expected-head",
-                f.head.as_str(),
-                "--merge",
-                "--gate",
-                gate,
-                "--ignore-siblings",
-                "--no-update",
-            ]);
-        }
-        let landed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            f.iso.run_with_services("land", &f.repo, &args, &f.env())
-        }));
-        match exit {
-            None => assert!(landed.is_err(), "land was expected to die: {landed:?}"),
-            Some(code) => assert_eq!(landed.as_ref().map(|r| r.0).ok(), Some(code), "{landed:?}"),
-        }
-        let mut exclude = fs::read_to_string(f.repo.join(".git/info/exclude")).unwrap_or_default();
-        exclude.push_str(".oms/\n");
-        fs::write(f.repo.join(".git/info/exclude"), exclude).unwrap();
-        f.intent = f.write_intent(|_| {});
         f
     }
     /// `pinned_land` for PR 7: the request stamp, then the land argv.
     fn pinned(&self, gate: &str) -> Vec<String> {
-        let r = self.iso.run_env(
-            "pinned-land",
-            &self.repo,
-            &["origin", "main", gate, "feature", &self.head, "7"],
-            &self.env(),
-        );
+        let r = self
+            .iso
+            .run_env("pinned-land", &self.repo, &self.pin_args(gate), &self.env());
         assert_eq!(r.0, 0, "{r:?}");
         r.1.lines().map(str::to_owned).collect()
     }
@@ -6688,12 +6715,6 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
             shape,
         ),
         (
-            "failed dispatch",
-            &failed,
-            "receipt-identity-mismatch",
-            shape,
-        ),
-        (
             "gate base",
             &no_gate_base,
             "receipt-identity-mismatch",
@@ -6715,6 +6736,25 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
         );
     }
     assert_eq!(fs::read_to_string(&f.log).unwrap(), calls);
+    // A failed dispatch is a lost merge response: the CLI still refuses it,
+    // and only the frozen owner proves the merged PR, read-only.
+    let mut row = V::parse(&saved).unwrap();
+    failed(&mut row);
+    fs::write(&path, row.json(false).unwrap()).unwrap();
+    assert_eq!(
+        f.reconcile(),
+        (
+            1,
+            Some("refused".into()),
+            Some("receipt-identity-mismatch".into())
+        )
+    );
+    assert!(
+        f.observe("feature", "7", Some(&stamp))
+            .1
+            .starts_with("MergedVerified {"),
+    );
+    fs::write(&path, &saved).unwrap();
     // Land accepts `--expected-head` in any case and skips the push; the CLI
     // accepts that receipt too, while a frozen owner requires the exact head.
     let mut row = V::parse(&saved).unwrap();
@@ -6873,6 +6913,210 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
     assert_eq!(fs::read(&path).unwrap(), saved);
     assert_eq!(fs::read(f.intent_path()).unwrap(), intent);
     assert_eq!(refs(), before);
+}
+
+impl ExactHeadCrash {
+    /// Point `origin` at another GitHub repository served by the same bare
+    /// repository: the same PR number, branches and head.
+    fn retarget(&self, url: &str) {
+        self.iso
+            .git(&self.repo, &["remote", "set-url", "origin", url]);
+        let wrapper = self.iso.bin.join("git");
+        let text = fs::read_to_string(&wrapper).unwrap().replace(
+            " \"$@\";;",
+            &format!(" -c 'url.{}.insteadOf={url}' \"$@\";;", self.bare.display()),
+        );
+        fs::write(&wrapper, text).unwrap();
+    }
+    /// `pinned_land` output, or `None` when it refuses.
+    fn try_pinned(&self, gate: &str) -> Option<Vec<String>> {
+        let r = self
+            .iso
+            .run_env("pinned-land", &self.repo, &self.pin_args(gate), &self.env());
+        (r.0 == 0).then(|| r.1.lines().map(str::to_owned).collect())
+    }
+    /// The frozen publication: remote, target, gate, branch, head, PR,
+    /// repository, push URL and authorized base.
+    fn pin_args<'a>(&'a self, gate: &'a str) -> [&'a str; 9] {
+        [
+            "origin",
+            "main",
+            gate,
+            "feature",
+            &self.head,
+            "7",
+            "owner/recon",
+            "https://github.com/owner/recon.git",
+            &self.main_before,
+        ]
+    }
+    fn land_pinned(&self, pinned: &[String]) -> std::thread::Result<(i32, String, String)> {
+        self.land(&pinned[1..].iter().map(String::as_str).collect::<Vec<_>>())
+    }
+    fn gh_calls(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+    fn target(&self) -> String {
+        self.iso
+            .git_out(&self.bare, &["rev-parse", "refs/heads/main"])
+    }
+}
+
+#[test]
+fn pinned_land_refuses_a_redirected_destination_before_github() {
+    // `origin` moves to another repository with the same PR, branches and
+    // head, before `pinned_land` or between it and the land child.
+    for before_pinning in [true, false] {
+        let f = ExactHeadCrash::prepared();
+        let other = "https://github.com/owner/other.git";
+        if before_pinning {
+            f.retarget(other);
+        }
+        let pinned = f.try_pinned("true");
+        if !before_pinning {
+            f.retarget(other);
+        }
+        if let Some(pinned) = pinned {
+            let landed = f.land_pinned(&pinned);
+            assert!(
+                matches!(&landed, Ok((2, _, _))),
+                "{before_pinning}: {landed:?}"
+            );
+        }
+        assert_eq!(f.gh_calls(), "", "{before_pinning}");
+        assert_eq!(f.target(), f.main_before, "{before_pinning}");
+    }
+}
+
+#[test]
+fn pinned_land_refuses_a_target_moved_to_a_contained_commit() {
+    let mut f = ExactHeadCrash::prepared();
+    let first = f.head.clone();
+    f.head = f
+        .iso
+        .commit_as(&f.repo, "more.txt", "more\n", &["feat: more", "Reason."]);
+    f.iso.git(
+        &f.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/feature"],
+    );
+    f.forge(&f.head.clone(), "OPEN", &f.main_before.clone(), true);
+    let pinned = f.pinned("true");
+    // The target advances to a commit the candidate already contains; the
+    // local tracking ref stays at the reviewed base.
+    f.iso
+        .git(&f.bare, &["update-ref", "refs/heads/main", &first]);
+    let landed = f.land_pinned(&pinned);
+    assert!(matches!(&landed, Ok((2, _, _))), "{landed:?}");
+    assert_eq!(f.gh_calls(), "");
+    assert_eq!(f.target(), first);
+}
+
+#[test]
+fn pinned_land_lost_merge_response_is_reconciled_read_only() {
+    // (a) GitHub applies the merge and gh exits 1; (b) the merge is
+    // confirmed, then the target fetch fails.
+    for fetch_fails in [false, true] {
+        let mut f = ExactHeadCrash::prepared();
+        let home = f.iso.home.path().to_owned();
+        fs::write(home.join("merge-exit"), if fetch_fails { "0" } else { "1" }).unwrap();
+        if fetch_fails {
+            fs::write(home.join("merge-view"), "").unwrap();
+            fs::write(home.join("git-fail"), "fetch.writeCommitGraph=false").unwrap();
+        }
+        let pinned = f.pinned("true");
+        let landed = f.land_pinned(&pinned).expect("land returns");
+        assert_eq!(landed.0, 1, "{landed:?}");
+        f.bind_intent();
+        let _ = fs::remove_file(home.join("git-fail"));
+        let path = f.receipt_path();
+        let saved = fs::read(&path).unwrap();
+        let row = V::parse(&saved).unwrap();
+        let merge = f.target();
+        assert_ne!(merge, f.main_before);
+        assert_eq!(row.get("state").text(), Some("failed"));
+        if fetch_fails {
+            assert_eq!(row.get("merge").get("state").text(), Some("MERGED"));
+            assert_eq!(row.get("merge").get("commit").text(), Some(merge.as_str()));
+            assert_eq!(row.get("update").get("reason").text(), Some("not-reached"));
+        } else {
+            assert_eq!(row.get("merge").get("state").text(), Some("requested"));
+        }
+        let stamp = row.get("request").text().unwrap().to_owned();
+        assert_eq!(pinned[0], stamp);
+        // A failed dispatch beside an open PR stays a named unknown, never pending.
+        f.forge(&f.head, "OPEN", "", true);
+        assert_eq!(
+            f.observe("feature", "7", Some(&stamp)).1,
+            r#"Unknown { reason: "receipt-state-unaccepted" }"#,
+            "{fetch_fails}"
+        );
+        f.forge(&f.head, "MERGED", &merge, true);
+        f.iso.git(&f.repo, &["fetch", "-q", "origin", "main"]);
+        strip_group_world_write(&f.repo);
+        fs::set_permissions(f.repo.join(".git"), fs::Permissions::from_mode(0o775)).unwrap();
+        let tree = f
+            .iso
+            .git_out(&f.repo, &["rev-parse", &format!("{}^{{tree}}", f.head)]);
+        assert_eq!(
+            f.observe("feature", "7", Some(&stamp)),
+            (
+                0,
+                format!(
+                    r#"MergedVerified {{ request: "{stamp}", merge_commit: "{merge}", reviewed_tree: "{tree}", target_tip: "{merge}", run_id: "99", attempt: "1" }}"#
+                )
+            ),
+            "{fetch_fails}"
+        );
+        // Only the frozen typed owner adopts these shapes; the CLI verdict is unchanged.
+        assert_eq!(
+            f.reconcile(),
+            (
+                1,
+                Some("refused".into()),
+                Some("receipt-identity-mismatch".into())
+            )
+        );
+        if fetch_fails {
+            // A recorded merge commit must be the one GitHub reports.
+            let mut row = row.clone();
+            let mut recorded = row.get("merge").clone();
+            recorded.set("commit", f.main_before.as_str());
+            row.set("merge", recorded);
+            fs::write(&path, row.json(false).unwrap()).unwrap();
+            assert_eq!(
+                f.observe("feature", "7", Some(&stamp)).1,
+                r#"Unknown { reason: "receipt-contradicts-pr" }"#
+            );
+            fs::write(&path, &saved).unwrap();
+        }
+        let merges = f.gh_calls().matches("pr merge").count();
+        assert_eq!(merges, 1);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+    }
+}
+
+#[test]
+fn pinned_land_propagates_a_github_child_interrupt_without_reading_the_pr() {
+    for (marker, draft, last) in [
+        ("merge-130", false, "pr merge"),
+        ("ready-130", true, "pr ready"),
+    ] {
+        let f = ExactHeadCrash::prepared();
+        let home = f.iso.home.path();
+        fs::write(home.join(marker), "").unwrap();
+        if draft {
+            fs::write(home.join("gh.pr.draft"), "true\n").unwrap();
+        }
+        let pinned = f.pinned("true");
+        let landed = f.land_pinned(&pinned).expect("land returns");
+        assert_eq!(landed.0, 130, "{marker}: {landed:?}");
+        let calls = f.gh_calls();
+        assert!(
+            calls.lines().last().is_some_and(|l| l.starts_with(last)),
+            "{marker}: {calls}"
+        );
+        assert_eq!(f.target(), f.main_before);
+    }
 }
 
 #[test]
@@ -11816,6 +12060,37 @@ fn expected_head_requires_pr_branch_and_full_sha() {
         ],
     ] {
         assert_refused(&iso.run("land", &repo, &args), "--expected-head requires");
+    }
+    // Pinned-dispatch fences need the exact PR and head, and exact values.
+    let pinned = [
+        "--pr",
+        "--head-branch",
+        "feature",
+        "--existing-pr",
+        "7",
+        "--expected-head",
+        sha,
+    ];
+    let stamp = format!("{sha}-{}", "a".repeat(24));
+    for (key, value, with_pin) in [
+        ("expected-request", stamp.as_str(), false),
+        ("expected-request", "0123-aaaaaaaaaaaaaaaaaaaaaaaa", true),
+        ("expected-repository", "owner/recon", false),
+        ("expected-repository", "owner/recon/extra", true),
+        ("expected-repository", "-owner/recon", true),
+        ("expected-base", sha, false),
+        (
+            "expected-base",
+            "ABCDEF0123456789012345678901234567890123",
+            true,
+        ),
+    ] {
+        let flag = format!("--{key}");
+        let mut args = vec!["--pr", "--head-branch", "feature", &flag, value];
+        if with_pin {
+            args = [&pinned[..], &[flag.as_str(), value]].concat();
+        }
+        assert_refused(&iso.run("land", &repo, &args), &format!("{flag} requires"));
     }
 }
 

@@ -94,7 +94,13 @@ pub(crate) fn validate(row: &Value) -> Result<()> {
             && pair("--expected-head", head)
             && pair("--head-branch", value::text(request, "branch"))
             && pair("--remote", value::text(request, "remote"))
-            && pair("--target", value::text(request, "base")),
+            && pair("--target", value::text(request, "base"))
+            && pair("--expected-request", stamp)
+            && pair(
+                "--expected-repository",
+                value::text(&request["destination"], "repo_slug"),
+            )
+            && pair("--expected-base", value::text(request, "base_sha")),
         "delivery land arguments are not the pinned merge-only dispatch",
     )?;
     value::keys(&intent["ci"], &["run_id", "attempt"], &[])?;
@@ -282,6 +288,9 @@ fn record_intent(
     let pinned = ctx.services.pinned_land(
         &LandIdentity {
             repo: &ctx.repo,
+            repository: value::text(&bound["destination"], "repo_slug"),
+            destination: value::text(&bound["destination"], "push_url"),
+            base: value::text(&bound, "base_sha"),
             remote: value::text(&bound, "remote"),
             target: value::text(&bound, "base"),
             gate,

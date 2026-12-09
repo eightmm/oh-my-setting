@@ -1428,6 +1428,9 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
         let pinned = pinned_land(
             &PinnedLandInput {
                 repo: identity.repo,
+                repository: identity.repository,
+                destination: identity.destination,
+                base: identity.base,
                 remote: identity.remote,
                 target: identity.target,
                 gate: identity.gate,

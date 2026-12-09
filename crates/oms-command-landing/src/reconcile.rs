@@ -863,6 +863,21 @@ fn observe(
             .is_some_and(|m| !m.is_empty());
     let dispatch_recorded =
         row.get("state").text() == Some("running") && !row.has("finished_at") && merge_requested;
+    // A pinned land can finish `failed` after GitHub applied its merge: the
+    // response was lost (still `requested`), or the merge was confirmed and
+    // the target fetch failed before any update. Only a frozen owner adopts
+    // these, and only through the full merged-PR proof below.
+    let merge_recorded = row.get("merge").get("state").text() == Some("MERGED")
+        && row
+            .get("merge")
+            .get("commit")
+            .text()
+            .is_some_and(|c| hex(c, 40) || hex(c, 64))
+        && row.get("update").get("reason").text() == Some("not-reached");
+    let lost_response = frozen.is_some()
+        && row.get("state").text() == Some("failed")
+        && row.has("finished_at")
+        && (merge_requested || merge_recorded);
     // `--expected-head` skips the push when the remote branch already holds
     // the reviewed head. The base then comes from the successful gate.
     let push_skipped = matches!(row.get("push"), V::Obj(fields) if fields.len() == 1)
@@ -896,6 +911,7 @@ fn observe(
         || (row.get("gate").get("rc") == &0usize.into()
             && (published_running
                 || dispatch_recorded
+                || lost_response
                 || matches!(row.get("state").text(), Some("awaiting-merge" | "passed")))
             && (pushed || push_skipped)
             && row.get("gate").get("scope").text()
@@ -963,7 +979,7 @@ fn observe(
     need!(
         superseded
             || matches!(shape, RequestShape::Pinned(_))
-            || !(dispatch_recorded || push_skipped),
+            || !(dispatch_recorded || push_skipped || lost_response),
         R,
         "receipt-identity-mismatch"
     );
@@ -1056,6 +1072,12 @@ fn observe(
         if string(&view, "state") != "OPEN" {
             return typed(DeliveryObservation::refused("pr-not-merged"));
         }
+        // A failed dispatch beside an open PR is not a merge still in flight.
+        if lost_response {
+            return typed(DeliveryObservation::Unknown {
+                reason: "receipt-state-unaccepted",
+            });
+        }
         let passed = row.get("state").text() == Some("passed");
         // A sibling-busy rerun can finish `awaiting-merge` and keep the request.
         if !passed && (dispatch_recorded || merge_requested) {
@@ -1099,6 +1121,11 @@ fn observe(
         R,
         "merge-commit-missing"
     );
+    if lost_response && merge_recorded && row.get("merge").get("commit").text() != Some(&merge) {
+        return typed(DeliveryObservation::Unknown {
+            reason: "receipt-contradicts-pr",
+        });
+    }
 
     let tip = tri!(
         c,

@@ -3167,6 +3167,12 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             record["updated"] = value::now().into();
             ctx.append(".oms/plan/autopilot-reentries.jsonl", &record)?;
         }
+        // Reenter never reapplies the proposal, but it keeps the fresh
+        // approval record the driving path writes.
+        if args.action == "reenter" {
+            let wake = std::env::var_os(WAKE_RESUME_ENV).is_some_and(|v| v == "1");
+            note_approval(ctx, &row, wake)?;
+        }
         return resume_publication(ctx, &mut row, raw, Output::default());
     }
     live(ctx, &row)?;
@@ -6147,8 +6153,13 @@ mod tests {
                     "crash before intent"
                 );
                 assert_eq!(id.gate, "bash tests/check.sh");
+                assert_eq!(
+                    (id.repository, id.destination),
+                    ("owner/recon", "https://github.com/owner/recon.git")
+                );
+                let request = format!("{}-{}", id.reviewed_head, "0".repeat(24));
                 Ok(PinnedLand {
-                    request: format!("{}-{}", id.reviewed_head, "0".repeat(24)),
+                    request: request.clone(),
                     args: [
                         "--pr",
                         "--merge",
@@ -6165,6 +6176,12 @@ mod tests {
                         "--gate",
                         id.gate,
                         "--no-update",
+                        "--expected-request",
+                        &request,
+                        "--expected-repository",
+                        id.repository,
+                        "--expected-base",
+                        id.base,
                     ]
                     .map(String::from)
                     .to_vec(),
@@ -6311,6 +6328,20 @@ mod tests {
         assert_eq!(dispatches.len(), 1);
         for flag in ["--existing-pr", "--expected-head", "--no-update", "--merge"] {
             assert!(dispatches[0].iter().any(|a| a == flag), "{dispatches:?}");
+        }
+        // Land itself re-checks the frozen stamp, repository and base.
+        let base_sha = value::text(&base_row["contract"], "base_sha");
+        for (flag, expected) in [
+            ("--expected-request", stamp.as_str()),
+            ("--expected-repository", "owner/recon"),
+            ("--expected-base", base_sha),
+        ] {
+            assert!(
+                dispatches[0]
+                    .windows(2)
+                    .any(|w| w[0] == flag && w[1] == expected),
+                "{dispatches:?}"
+            );
         }
         let seen = &host.seen.lock().unwrap()[0];
         assert_eq!(seen["stage"], "publishing");
@@ -6462,6 +6493,16 @@ mod tests {
             stamp
         );
         assert_eq!(host.dispatches.lock().unwrap().len(), 1);
+        // A land child exiting 130 is cancellation even without the flag.
+        reset();
+        let host = Host::default();
+        host.observations.lock().unwrap().push_back(open());
+        host.land.lock().unwrap().push_back(Land::Exit(130));
+        let Err(err) = run(&host).unwrap() else {
+            panic!("an interrupted land must not return an output")
+        };
+        assert_eq!(err.code, 130);
+        assert_eq!(host.queries.lock().unwrap().len(), 1);
 
         // Binding, CAS and contract rules.
         let recorded = value::parse(&recorded).unwrap();
@@ -6490,6 +6531,22 @@ mod tests {
             .unwrap()
             .retain(|a| a != "--no-update");
         assert!(validate(&wrong).is_err());
+        for flag in [
+            "--expected-request",
+            "--expected-repository",
+            "--expected-base",
+        ] {
+            let mut wrong = recorded.clone();
+            let args = wrong["publication"]["delivery"]["intent"]["args"]
+                .as_array_mut()
+                .unwrap();
+            let at = args.iter().position(|a| a == flag).unwrap();
+            args[at + 1] = "7".repeat(40).into();
+            let intent = wrong["publication"]["delivery"]["intent"].clone();
+            wrong["publication"]["delivery"]["intent_sha256"] =
+                value::hash(value::canonical(&intent).unwrap()).into();
+            assert!(validate(&wrong).is_err(), "{flag}");
+        }
         let mut wrong = recorded.clone();
         wrong["publication"]["delivery"]["intent_sha256"] = "7".repeat(64).into();
         assert!(validate(&wrong).is_err());
@@ -6910,10 +6967,25 @@ mod tests {
         services.draft_calls.lock().unwrap().clear();
         dir.write_receipt(&publishing);
 
+        let approvals =
+            || std::fs::read_to_string(dir.plan("autopilot-approvals.jsonl")).unwrap_or_default();
+        let approved = approvals().lines().count();
         let first = execute(&ctx, &reenter_args)
             .err()
             .expect("lost prepare response");
         assert_eq!(first.message, "prepare response lost");
+        // A publishing reenter records the fresh approval, as driving does.
+        let ledger = approvals();
+        assert_eq!(ledger.lines().count(), approved + 1);
+        let entry: Value = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            (&entry["kind"], &entry["source"], &entry["owner_id"]),
+            (
+                &json!("autopilot-approval"),
+                &json!("run"),
+                &publishing["owner_id"]
+            )
+        );
         let after_prepare = load_checked_receipt(&dir.0).unwrap().unwrap().row;
         assert_eq!(after_prepare["stage"], "publishing");
         assert!(after_prepare["publication"]["intent_sha256"].is_null());
