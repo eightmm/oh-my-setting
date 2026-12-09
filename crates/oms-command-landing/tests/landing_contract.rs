@@ -2378,7 +2378,17 @@ esac
     let load_intent = || V::parse(&fs::read(&intent_path).unwrap()).unwrap();
     let intent = load_intent();
     let intent_sha = immutable_digest(&intent).unwrap();
+    // The producer has persisted its intent, but the owner has not yet saved
+    // its digest. Observation must recover the same intent without verification.
+    let verifies_after_prepare = fs::read(repo.join(".oms/verify-count")).unwrap();
     assert_eq!(run("observe", &request, "", None), prepared);
+    assert_eq!(load_intent(), intent);
+    assert_eq!(
+        fs::read(repo.join(".oms/verify-count")).unwrap(),
+        verifies_after_prepare
+    );
+    assert!(!home.join("push-calls").exists());
+    assert!(!home.join("pr-create-calls").exists());
     assert_eq!(run("prepare", &request, "", None), prepared);
     assert_eq!(
         fs::read_to_string(repo.join(".oms/verify-count"))
@@ -2462,6 +2472,10 @@ esac
     assert_ne!(after_create.0, 0, "{after_create:?}");
     assert_eq!(load_intent().get("phase").text(), Some("creating"));
     assert!(home.join("pr-created").exists());
+    assert_eq!(
+        fs::read_to_string(home.join("pr-create-calls")).unwrap(),
+        "create\n"
+    );
     assert_ne!(
         run("publish", &request, "hidden-pr", Some(&intent_sha)).0,
         0

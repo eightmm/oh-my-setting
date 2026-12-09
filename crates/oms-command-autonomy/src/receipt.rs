@@ -7061,8 +7061,15 @@ mod tests {
             "semantic_verdict":"unknown","evidence_path":"",
         });
         dir.write_receipt(&stopped);
+        let stopped_before = std::fs::read(dir.plan("autopilot-run.json")).unwrap();
         assert!(execute(&ctx, &reenter_args).is_err());
         assert!(services.draft_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(dir.plan("autopilot-run.json")).unwrap(),
+            stopped_before
+        );
+        assert_eq!(services.provider_calls.load(SeqCst), provider_calls);
+        assert_eq!(ctx.store.read(ACTIVE, 8 * MAX_FILE).unwrap(), plan_before);
         dir.write_receipt(&publishing);
 
         services.cancel_next.store(true, SeqCst);

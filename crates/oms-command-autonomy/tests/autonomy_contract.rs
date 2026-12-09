@@ -2082,10 +2082,11 @@ fn plan_run_retains_exact_running_lease_on_unknown_worker_outcome() {
         assert!(!running["lease_id"].as_str().unwrap().is_empty());
         assert_ne!(run(&["--next"]).0, 0);
         assert_eq!(FeedbackMock::count(&mock.sends), 1);
-        assert_eq!(
-            mock.plan(&repo.0, &["show", "--id", "fresh"])["lease_id"],
-            running["lease_id"]
-        );
+        let held = mock.plan(&repo.0, &["show", "--id", "fresh"]);
+        assert_eq!(held["state"], "running");
+        assert_eq!(held["lease_id"], running["lease_id"]);
+        assert_eq!(held["delegate_result"], running["delegate_result"]);
+        assert_eq!(FeedbackMock::count(&mock.lands), 0);
     }
 }
 
