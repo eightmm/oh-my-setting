@@ -232,6 +232,11 @@ pub trait Services: oms_command_plan::Services + Sync {
     ) -> Result<serde_json::Value> {
         Err(Error::new(2, "native strict route preflight unavailable"))
     }
+    /// Private per-user OMS state root for best-effort strict shadow evidence,
+    /// outside both checkouts. `None`, the default, records no evidence.
+    fn strict_shadow_root(&self, _repo: &Path, _state: &Path) -> Option<PathBuf> {
+        None
+    }
     /// Adapter to the canonical native Work Journal source observer. Errors
     /// remain advisory after the source producer durably completed its work.
     fn observe_journal(&self, _event: JournalEvent<'_>, _interrupted: &AtomicBool) -> Result<()> {

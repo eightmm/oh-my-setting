@@ -416,6 +416,16 @@ fn strict_preflight_evidence(
     }
 }
 
+/// The private OMS state root panel-control records use, refused when it
+/// resolves inside either checkout so shadow evidence never dirties one.
+fn strict_shadow_root_at(home: &Path, repo: &Path, state: &Path) -> Option<PathBuf> {
+    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let outside = |checkout: &Path| {
+        std::fs::canonicalize(checkout).is_ok_and(|checkout| !home.starts_with(checkout))
+    };
+    (home.is_absolute() && outside(repo) && outside(state)).then(|| home.join("oh-my-setting"))
+}
+
 /// Explicit `OMS_STATE_REPO` wins; otherwise the room producer resolves the
 /// physical work root and refuses unverified managed scratch worktrees.
 pub(crate) fn state_repository_for(work: &Path) -> Result<PathBuf, String> {
@@ -1472,6 +1482,9 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
         }
         strict_preflight_evidence(&self.source, strict, launch)
             .map_err(|e| autonomy_error(2, e.message))
+    }
+    fn strict_shadow_root(&self, repo: &Path, state: &Path) -> Option<PathBuf> {
+        strict_shadow_root_at(&oms_panel_core::terminals::state_home().ok()?, repo, state)
     }
     fn observe_journal(
         &self,
@@ -5481,6 +5494,43 @@ mod tests {
         assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), committed);
     }
 
+    /// Shadow evidence uses the private OMS state root and never a checkout.
+    #[test]
+    fn strict_shadow_root_stays_outside_both_checkouts() {
+        let (home, work, state) = (Tmp::new(), Tmp::new(), Tmp::new());
+        let (work, state) = (work.path(), state.path());
+        assert_eq!(
+            strict_shadow_root_at(home.path(), work, state),
+            Some(home.path().join("oh-my-setting"))
+        );
+        // A home not created yet is still placed by its spelled path.
+        let missing = home.path().join("later");
+        assert_eq!(
+            strict_shadow_root_at(&missing, work, state),
+            Some(missing.join("oh-my-setting"))
+        );
+        for inside in [
+            work.to_path_buf(),
+            state.join(".state"),
+            work.join("absent"),
+        ] {
+            assert_eq!(
+                strict_shadow_root_at(&inside, work, state),
+                None,
+                "{inside:?}"
+            );
+        }
+        // A symlinked home that resolves into a checkout is refused too.
+        let link = home.path().join("link");
+        std::os::unix::fs::symlink(state, &link).unwrap();
+        assert_eq!(strict_shadow_root_at(&link, work, state), None);
+        assert_eq!(strict_shadow_root_at(Path::new("rel"), work, state), None);
+        assert_eq!(
+            strict_shadow_root_at(home.path(), &home.path().join("gone"), state),
+            None
+        );
+    }
+
     #[test]
     fn plan_and_autonomy_resolve_explicit_and_policy_routes() {
         let root = Tmp::repo(&[("a", "x")]);
@@ -5803,6 +5853,15 @@ mod tests {
                 ),
                 "{actual}"
             );
+            // The runner appends one shadow row per dispatch in a single write
+            // of at most 4096 bytes; the evidence plus its envelope fits.
+            let hex = "a".repeat(32);
+            let row = serde_json::json!({"schema":1,"kind":"strict-route-shadow",
+                "run_id":format!("run_{hex}"),"operation_id":format!("op_{hex}"),
+                "plan_id":format!("plan_{hex}"),"task_id":"x".repeat(64),
+                "lease_id":format!("lease_{hex}"),"lease_epoch":u64::MAX,"exit":i32::MIN,
+                "strict_route":actual,"ts":"2026-12-10T00:00:00.000000Z"});
+            assert!(row.to_string().len() < 4096, "{}", row.to_string().len());
             let wrong = preflight(&strict, launch, Some("other"), "read").unwrap();
             assert_eq!(wrong["planned"]["differs"], serde_json::json!(["account"]));
         }
