@@ -103,34 +103,86 @@ pub(crate) fn request_stamp(head: &str, parts: &[&str]) -> Result<String> {
     Ok(format!("{head}-{}", &hash[..24]))
 }
 
-/// Inputs used by `land --pr --existing-pr` to identify a pinned request.
-pub struct PinnedPrRequest<'a> {
-    pub destination: &'a str,
+/// Frozen inputs of one pinned exact-head `land --pr --merge` dispatch.
+pub struct PinnedLandInput<'a> {
+    pub repo: &'a Path,
     pub remote: &'a str,
     pub target: &'a str,
+    /// Explicit gate text; land hashes it into the request identity.
     pub gate: &'a str,
     pub head_branch: &'a str,
     pub reviewed_head: &'a str,
     pub pr_number: u64,
 }
 
-/// Compute the same request stamp as land before dispatching it.
-pub fn pinned_pr_request_stamp(request: &PinnedPrRequest<'_>) -> Result<String> {
+/// The request stamp land will record for `args`, computed before dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedLand {
+    pub request: String,
+    /// `land` arguments: merge-only (`--no-update`), pinned to the frozen PR.
+    pub args: Vec<String>,
+}
+
+/// Resolve the exact push destination land will read and derive the same
+/// request stamp. No GitHub call, ref or receipt write happens here.
+pub fn pinned_land(input: &PinnedLandInput<'_>, interrupted: &AtomicBool) -> Result<PinnedLand> {
+    crate::check(interrupted)?;
+    let (remote, target, branch) = (input.remote, input.target, input.head_branch);
     require(
-        request.pr_number > 0
-            && (crate::hex(request.reviewed_head, 40) || crate::hex(request.reviewed_head, 64)),
-        "pinned request requires a PR number and full reviewed head",
+        input.pr_number > 0
+            && (crate::hex(input.reviewed_head, 40) || crate::hex(input.reviewed_head, 64))
+            && !remote.is_empty()
+            && !remote.starts_with('-')
+            && remote
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && !branch.starts_with('-')
+            && !target.starts_with('-')
+            && branch != target
+            && !input.gate.trim().is_empty(),
+        "pinned land requires a PR number, full reviewed head, remote, branches and gate",
     )?;
-    let number = request.pr_number.to_string();
+    crate::safe(input.gate.as_bytes())?;
+    let git = Git::new(input.repo, interrupted);
+    for name in [target, branch] {
+        git.run(&["check-ref-format", &format!("refs/heads/{name}")])?;
+    }
+    let destination = git.text(&["remote", "get-url", "--push", remote])?;
+    require(
+        destination.lines().count() == 1
+            && git.text(&["remote", "get-url", "--push", "--all", remote])? == destination,
+        "pinned land requires one exact push destination",
+    )?;
+    let number = input.pr_number.to_string();
     let parts = pr_request_parts(
-        request.destination,
-        request.remote,
-        request.target,
-        request.gate,
-        request.head_branch,
+        &destination,
+        remote,
+        target,
+        input.gate,
+        branch,
         Some(&number),
     );
-    request_stamp(request.reviewed_head, &parts)
+    let request = request_stamp(input.reviewed_head, &parts)?;
+    let args = [
+        "--pr",
+        "--merge",
+        "--remote",
+        remote,
+        "--target",
+        target,
+        "--head-branch",
+        branch,
+        "--existing-pr",
+        &number,
+        "--expected-head",
+        input.reviewed_head,
+        "--gate",
+        input.gate,
+        "--no-update",
+    ]
+    .map(String::from)
+    .to_vec();
+    Ok(PinnedLand { request, args })
 }
 fn save(path: &Path, row: &V, interrupted: &std::sync::atomic::AtomicBool) -> Result<()> {
     let raw = storage::read_external(path, true)?;

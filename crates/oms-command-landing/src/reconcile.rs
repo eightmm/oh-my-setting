@@ -1217,52 +1217,6 @@ fn observe(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn public_pinned_stamp_matches_land_request_identity() {
-        let head = "a".repeat(40);
-        let input = crate::delivery::PinnedPrRequest {
-            destination: "https://github.com/example/repo.git",
-            remote: "origin",
-            target: "main",
-            gate: "bash scripts/check.sh",
-            head_branch: "oms/example",
-            reviewed_head: &head,
-            pr_number: 42,
-        };
-        let stamp = crate::delivery::pinned_pr_request_stamp(&input).unwrap();
-        let parts = crate::delivery::pr_request_parts(
-            input.destination,
-            input.remote,
-            input.target,
-            input.gate,
-            input.head_branch,
-            Some("42"),
-        );
-        assert_eq!(
-            stamp,
-            crate::delivery::request_stamp(&head, &parts).unwrap()
-        );
-        assert_ne!(
-            stamp,
-            crate::delivery::request_stamp(
-                &head,
-                &crate::delivery::pr_request_parts(
-                    input.destination,
-                    input.remote,
-                    input.target,
-                    input.gate,
-                    input.head_branch,
-                    Some("43")
-                )
-            )
-            .unwrap()
-        );
-        let invalid = crate::delivery::PinnedPrRequest {
-            pr_number: 0,
-            ..input
-        };
-        assert!(crate::delivery::pinned_pr_request_stamp(&invalid).is_err());
-    }
     use super::*;
 
     const DEST: &str = "https://github.com/owner/repo.git";

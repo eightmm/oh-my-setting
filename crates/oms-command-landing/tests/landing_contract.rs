@@ -289,6 +289,32 @@ fn child_entry() {
             Ok(observation) => (0, format!("{observation:?}").into_bytes(), vec![]),
             Err(e) => (e.code, vec![], e.message.into_bytes()),
         }
+    } else if tool == "pinned-land" {
+        use oms_command_landing::delivery::{PinnedLandInput, pinned_land};
+        let text = |i: usize| args[i].to_str().unwrap();
+        let result = pinned_land(
+            &PinnedLandInput {
+                repo: &cwd,
+                remote: text(0),
+                target: text(1),
+                gate: text(2),
+                head_branch: text(3),
+                reviewed_head: text(4),
+                pr_number: text(5).parse().unwrap(),
+            },
+            &flag,
+        );
+        match result {
+            Ok(pinned) => (
+                0,
+                [vec![pinned.request], pinned.args]
+                    .concat()
+                    .join("\n")
+                    .into_bytes(),
+                vec![],
+            ),
+            Err(e) => (e.code, vec![], e.message.into_bytes()),
+        }
     } else if tool == "delivery-observation" {
         use oms_command_landing::reconcile::{DeliveryRequest, observe_delivery};
         let text = |i: usize| args[i].to_str().unwrap();
@@ -6246,18 +6272,23 @@ case "$1 $2" in
         };
         f.forge(&f.head.clone(), "OPEN", &f.main_before.clone(), true);
         let mut args = vec!["--pr", "--head-branch", "feature"];
+        let dispatch;
         if pinned {
-            args.extend(["--existing-pr", "7"]);
+            // DL-02 dispatches exactly the argv `pinned_land` derives.
+            dispatch = f.pinned(gate);
+            args = dispatch[1..].iter().map(String::as_str).collect();
+            args.push("--ignore-siblings");
+        } else {
+            args.extend([
+                "--expected-head",
+                f.head.as_str(),
+                "--merge",
+                "--gate",
+                gate,
+                "--ignore-siblings",
+                "--no-update",
+            ]);
         }
-        args.extend([
-            "--expected-head",
-            f.head.as_str(),
-            "--merge",
-            "--gate",
-            gate,
-            "--ignore-siblings",
-            "--no-update",
-        ]);
         let landed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             f.iso.run_with_services("land", &f.repo, &args, &f.env())
         }));
@@ -6270,6 +6301,17 @@ case "$1 $2" in
         fs::write(f.repo.join(".git/info/exclude"), exclude).unwrap();
         f.intent = f.write_intent(|_| {});
         f
+    }
+    /// `pinned_land` for PR 7: the request stamp, then the land argv.
+    fn pinned(&self, gate: &str) -> Vec<String> {
+        let r = self.iso.run_env(
+            "pinned-land",
+            &self.repo,
+            &["origin", "main", gate, "feature", &self.head, "7"],
+            &self.env(),
+        );
+        assert_eq!(r.0, 0, "{r:?}");
+        r.1.lines().map(str::to_owned).collect()
     }
     fn intent_path(&self) -> PathBuf {
         let digest = oms_reference::digest(b"feature");
@@ -6461,6 +6503,13 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
     assert_eq!(row.get("expected_head").text(), Some(f.head.as_str()));
     assert!(!home.join("land-push").exists());
     let stamp = row.get("request").text().unwrap().to_owned();
+    // The pre-dispatch stamp is the one the real land recorded.
+    let pinned = f.pinned("true");
+    assert_eq!(pinned[0], stamp);
+    for flag in ["--existing-pr", "--expected-head", "--no-update", "--merge"] {
+        assert!(pinned.iter().any(|a| a == flag), "{pinned:?}");
+    }
+    assert_ne!(f.pinned("false")[0], stamp);
     let merges = || {
         fs::read_to_string(&f.log)
             .unwrap()
@@ -6480,6 +6529,11 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
             Some("unverified".into()),
             Some("objects-not-local".into())
         )
+    );
+    // Pinned before the fetch so DL-02 can tell this apart from a terminal unknown.
+    assert_eq!(
+        f.observe("feature", "7", Some(&stamp)).1,
+        r#"Unknown { reason: "objects-not-local" }"#
     );
     f.iso.git(&f.repo, &["fetch", "-q", "origin", "main"]);
     strip_group_world_write(&f.repo);
