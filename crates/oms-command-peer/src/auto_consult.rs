@@ -52,6 +52,8 @@ struct Call {
     operation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lease_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease_epoch: Option<u64>,
     result: Option<Settlement>,
 }
 
@@ -302,8 +304,16 @@ fn grant_targets(args: &Args) -> Result<Vec<String>> {
 }
 
 pub(crate) fn plan_binding(repo: &Path, task_id: &str) -> Result<(String, String)> {
+    let (plan, revision, _) = plan_binding_with_epoch(repo, task_id)?;
+    Ok((plan, revision))
+}
+
+pub(crate) fn plan_binding_with_epoch(
+    repo: &Path,
+    task_id: &str,
+) -> Result<(String, String, Option<u64>)> {
     if task_id.is_empty() {
-        return Ok((String::new(), String::new()));
+        return Ok((String::new(), String::new(), None));
     }
     if !storage::identifier(task_id) {
         return fail("invalid consultation task id");
@@ -334,7 +344,13 @@ pub(crate) fn plan_binding(repo: &Path, task_id: &str) -> Result<(String, String
     let bytes = serde_json::to_vec(task).map_err(|_| Error::new(2, "cannot encode Plan task"))?;
     let hash = oms_command_plan::stored_task_revision(&bytes)
         .map_err(|e| Error::new(e.code, e.message))?;
-    Ok((plan_id.to_owned(), hash))
+    let epoch =
+        crate::dispatch_context::DispatchContext::consultation_binding().and_then(|(_, lease)| {
+            (task["lease_id"].as_str() == Some(lease.as_str()))
+                .then(|| task["lease_epoch"].as_u64())
+                .flatten()
+        });
+    Ok((plan_id.to_owned(), hash, epoch))
 }
 
 pub(crate) fn requested(argv: &[OsString]) -> bool {
@@ -509,7 +525,7 @@ fn automatic(
     };
     // A second request waits for the active dispatch. Revocation/status use a separate lock.
     let _dispatch = state.dispatch_lock(context.interrupted)?;
-    let (plan_id, task_sha) = plan_binding(repo, task_id)?;
+    let (plan_id, task_sha, lease_epoch) = plan_binding_with_epoch(repo, task_id)?;
     if let Some(o) = origin
         && (task_id.is_empty() || o.plan_id != plan_id || o.task_sha256 != task_sha)
     {
@@ -602,6 +618,7 @@ fn automatic(
             task_sha256: task_sha.clone(),
             operation_id: binding.as_ref().map(|(operation, _)| operation.clone()),
             lease_id: binding.as_ref().map(|(_, lease)| lease.clone()),
+            lease_epoch,
             result: None,
         });
         Ok(())
@@ -717,6 +734,7 @@ mod tests {
                 task_sha256: "s".into(),
                 operation_id: None,
                 lease_id: None,
+                lease_epoch: None,
                 result: Some(Settlement {
                     attempt_id: attempt.into(),
                     settled_at: unix_seconds(),

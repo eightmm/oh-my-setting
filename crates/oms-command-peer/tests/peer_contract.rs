@@ -577,7 +577,7 @@ fn project_auto_consult_replays_one_read_only_native_call() {
             repo.write(".oms/task/current.md", "private task marker");
             let plan_id = format!("plan_{}", "a".repeat(32));
             let write_plan = |state: &str| {
-                repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":plan_id,"tasks":{"task":{"id":"task","state":state}}})).unwrap())
+                repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":plan_id,"tasks":{"task":{"id":"task","state":state,"lease_id":"lease","lease_epoch":3}}})).unwrap())
             };
             write_plan("done");
             assert_ne!(
@@ -610,6 +610,7 @@ fn project_auto_consult_replays_one_read_only_native_call() {
                 serde_json::from_slice(&fs::read(grant_path).unwrap()).unwrap();
             assert_eq!(grant["calls"][0]["operation_id"], "op");
             assert_eq!(grant["calls"][0]["lease_id"], "lease");
+            assert_eq!(grant["calls"][0]["lease_epoch"], 3);
             assert_eq!(status()["pending"], 0);
             let calls = probe.calls.lock().unwrap();
             assert_eq!(calls.len(), 1);
@@ -2409,7 +2410,7 @@ fn managed_consultation_observation_records_binding() {
         || {
             let repo = Repo::new();
             let source = Path::new(env!("CARGO_MANIFEST_DIR"));
-            repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":format!("plan_{}", "a".repeat(32)),"tasks":{"task":{"id":"task","state":"ready"}}})).unwrap());
+            repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":format!("plan_{}", "a".repeat(32)),"tasks":{"task":{"id":"task","state":"ready","lease_id":"lease","lease_epoch":3}}})).unwrap());
             let args = [
                 "--observe-auto",
                 "--request-id",
@@ -2425,7 +2426,15 @@ fn managed_consultation_observation_records_binding() {
             let record: serde_json::Value = serde_json::from_slice(&first).unwrap();
             assert_eq!(record["operation_id"], "op");
             assert_eq!(record["lease_id"], "lease");
+            assert_eq!(record["lease_epoch"], 3);
             assert_eq!(success(run(&repo, source, "consult", &args)), first);
+            repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":format!("plan_{}", "a".repeat(32)),"tasks":{"task":{"id":"task","state":"ready","lease_id":"other","lease_epoch":4}}})).unwrap());
+            let mut mismatch_args = args;
+            mismatch_args[2] = "other-binding";
+            let mismatch: serde_json::Value =
+                serde_json::from_slice(&success(run(&repo, source, "consult", &mismatch_args)))
+                    .unwrap();
+            assert!(mismatch.get("lease_epoch").is_none());
             assert_eq!(
                 fs::read(repo.0.join(".oms/consult-observations/bound.json")).unwrap(),
                 first
