@@ -1988,9 +1988,10 @@ mod tests {
         found
     }
 
+    type DispatchResult = std::result::Result<(i32, Option<Value>, Output), (i32, String)>;
+
     /// `delegate` followed by the shadow flush `run_task` performs as it
     /// returns; `delegate` itself never reads the shadow root.
-    #[allow(clippy::type_complexity)]
     fn dispatch(
         ctx: &Context<'_>,
         host: &Host,
@@ -1998,7 +1999,7 @@ mod tests {
         task: &Value,
         route: &Value,
         head: &str,
-    ) -> std::result::Result<(i32, Option<Value>, Output), (i32, String)> {
+    ) -> DispatchResult {
         let rows = std::cell::RefCell::new(Vec::new());
         let outcome = delegate(
             ctx,
