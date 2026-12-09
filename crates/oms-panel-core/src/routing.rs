@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 mod enumerate;
 pub use enumerate::{
     DEFAULT_CATALOG_MAX_AGE_SECONDS, EnumerationOutcome, EnumerationRequest, MAX_TUPLE_CANDIDATES,
-    PoolRow, TupleEnumeration, TuplePins, TupleRow, TupleStatus, enumerate_tuples,
+    PhysicalRoute, PoolRow, StrictEffortMode, StrictRoute, TupleEnumeration, TuplePins, TupleRow,
+    TupleStatus, enumerate_tuples, resolve_strict_route,
 };
 
 pub const TIERS: &[&str] = &["light", "routine", "deep", "frontier"];
@@ -212,7 +213,7 @@ fn valid_candidate_id(id: &str) -> Result<()> {
 fn declared_tuple(route: &Candidate) -> (&str, &str, &str, &str, bool) {
     (
         &route.provider,
-        &route.model,
+        native_model::fixed_effort_model(&route.provider, &route.model).unwrap_or(&route.model),
         native_model::normalized_effort(&route.effort),
         route.access.as_deref().unwrap_or("write"),
         route.public_only,
@@ -226,14 +227,14 @@ fn resolved_tuple<'a>(
 ) -> (&'a str, &'a str, &'a str, Option<&'a str>) {
     (
         &route.provider,
-        &route.model,
+        native_model::fixed_effort_model(&route.provider, &route.model).unwrap_or(&route.model),
         native_model::normalized_effort(&route.effort),
         account.as_deref(),
     )
 }
 /// Bounded metadata returned by the existing catalog reader. A cached probe
 /// or identifier never establishes live model capability, entitlement or price.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ProviderEvidence {
     pub source: String,
     pub read_at: Option<u64>,
@@ -3190,6 +3191,83 @@ mod tests {
             {"id":"opus-medium","provider":"claude","model":"claude-opus-5-5","effort":"medium"},
             {"id":"terra","provider":"codex","model":"gpt-6.1-terra","effort":"medium"},
         ])
+    }
+    #[test]
+    fn strict_selector_rejects_inconsistent_and_excluded_routes() {
+        let now = crate::timestamp();
+        let mut inputs = enum_inputs(now);
+        let candidate = |model: &str, effort: &str| Candidate {
+            provider: "antigravity".into(),
+            model: model.into(),
+            effort: effort.into(),
+            public_only: false,
+            access: Some("read".into()),
+            id: Some("test".into()),
+        };
+        inputs.provider_evidence.insert(
+            "antigravity".into(),
+            enum_evidence(
+                now,
+                json!({"selectors":{"gemini-4-carbon":{"high":"gemini-4-carbon-low"}}}),
+            ),
+        );
+        assert!(enumerate::exact_selector(&candidate("gemini-4-carbon", "high"), &inputs).is_err());
+        assert!(
+            enumerate::exact_selector(&candidate("gemini-4-argon-high", "high"), &inputs).is_err()
+        );
+        assert!(
+            enumerate::exact_selector(&candidate("gemini-pro-orchestrator-argon", ""), &inputs)
+                .is_err()
+        );
+        assert!(
+            enumerate::exact_selector(&candidate("gemini-pro-orchestrator", "high"), &inputs)
+                .is_err()
+        );
+        assert_eq!(
+            declared_tuple(&candidate("Gemini-Pro-Orchestrator", "")),
+            declared_tuple(&candidate("gemini-pro-orchestrator", ""))
+        );
+    }
+    #[test]
+    fn strict_route_is_read_only_bound_and_compares_physical_identity() {
+        let now = crate::timestamp();
+        let policy = enum_policy("routine", enum_routine());
+        let mut inputs = enum_inputs(now);
+        inputs.accounts = Some(Accounts {
+            providers: BTreeMap::from([(
+                "claude".into(),
+                ProviderAccounts {
+                    policy: "ordered".into(),
+                    accounts: vec![Account {
+                        id: "seat".into(),
+                        home: PathBuf::from("/nonexistent"),
+                    }],
+                },
+            )]),
+        });
+        let mut request = enum_request("worker", now);
+        request.pins.model = Some("claude-opus-5-5".into());
+        let strict =
+            resolve_strict_route(&policy, &request, &inputs, "opus-medium", "seat").unwrap();
+        assert_eq!(strict.configured.model, "claude-opus-5-5");
+        assert_eq!(strict.requested.model.as_deref(), Some("claude-opus-5-5"));
+        assert!(strict.served.is_none());
+        assert!(strict.matches_physical(&strict.resolved));
+        let mut physical = strict.resolved.clone();
+        physical.account = "other".into();
+        assert!(!strict.matches_physical(&physical));
+        physical = strict.resolved.clone();
+        physical.model = "claude-sonnet-5-6".into();
+        assert!(!strict.matches_physical(&physical));
+        assert!(resolve_strict_route(&policy, &request, &inputs, "opus-medium", "other").is_err());
+        assert!(resolve_strict_route(&policy, &request, &inputs, "sonnet-medium", "seat").is_err());
+        request.access = "write".into();
+        assert!(resolve_strict_route(&policy, &request, &inputs, "opus-medium", "seat").is_err());
+        let encoded = serde_json::to_vec(&strict).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<StrictRoute>(&encoded).unwrap(),
+            strict
+        );
     }
     #[test]
     fn tuple_enumeration_keeps_distinct_tuples_and_filters_exact_pins() {

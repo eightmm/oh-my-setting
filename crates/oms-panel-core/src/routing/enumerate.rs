@@ -13,7 +13,7 @@ pub const DEFAULT_CATALOG_MAX_AGE_SECONDS: u64 = 24 * 60 * 60;
 
 /// Explicit pins filter declared tuples and never rewrite them. `model`
 /// matches the declared base model or the resolved exact selector.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TuplePins {
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -29,7 +29,7 @@ impl TuplePins {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct EnumerationRequest {
     pub owner: String,
     pub role: String,
@@ -164,6 +164,121 @@ impl TupleEnumeration {
     }
 }
 
+/// Read-only selection for supervised preflight; it grants no authority.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StrictRoute {
+    pub schema: u64,
+    pub configured: Candidate,
+    pub requested: TuplePins,
+    pub resolved: PhysicalRoute,
+    pub identity: CandidateIdentity,
+    pub policy_sha256: String,
+    pub evidence_sha256: String,
+    pub effort_mode: StrictEffortMode,
+    pub execution_profile: Option<String>,
+    pub served: Option<PhysicalRoute>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StrictEffortMode {
+    NativeFixed,
+    ProviderDefault,
+    Explicit,
+}
+
+/// Values extracted from the would-be physical invocation or receipt.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalRoute {
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub account: String,
+    pub access: String,
+}
+
+impl StrictRoute {
+    /// Compare only; this neither invokes a provider nor retries another route.
+    pub fn matches_physical(&self, physical: &PhysicalRoute) -> bool {
+        self.resolved == *physical
+    }
+}
+
+/// Resolve only the named eligible policy entry and account, without reselection.
+pub fn resolve_strict_route(
+    policy: &Policy,
+    request: &EnumerationRequest,
+    inputs: &RoutingInputs,
+    entry_id: &str,
+    account: &str,
+) -> Result<StrictRoute> {
+    require(
+        request.access == "read",
+        "strict preflight requires read-only access",
+    )?;
+    require(!account.is_empty(), "strict preflight requires an account")?;
+    let enumeration = enumerate_tuples(policy, request, inputs)?;
+    let row = enumeration
+        .tuples
+        .iter()
+        .find(|row| row.entry_id == entry_id && row.account.as_deref() == Some(account))
+        .ok_or_else(|| Error::new("strict tuple unavailable"))?;
+    require(
+        row.status == TupleStatus::Eligible,
+        "strict tuple is not eligible",
+    )?;
+    let configured = policy
+        .tiers
+        .get(&row.tier)
+        .and_then(|rows| rows.get(row.index))
+        .ok_or_else(|| Error::new("strict candidate unavailable"))?
+        .clone();
+    let selector = row
+        .selector
+        .clone()
+        .ok_or_else(|| Error::new("exact selector unknown"))?;
+    let mode = if row.execution_profile == Some("native_fixed") {
+        StrictEffortMode::NativeFixed
+    } else if row.effort.is_empty() {
+        StrictEffortMode::ProviderDefault
+    } else {
+        StrictEffortMode::Explicit
+    };
+    let evidence = inputs
+        .provider_evidence
+        .get(&row.provider)
+        .ok_or_else(|| Error::new("strict evidence unavailable"))?;
+    let evidence_value = serde_json::json!({"provider_evidence":evidence,"catalog":inputs.catalogs.get(&row.provider),"family":row.family,"family_evidence":row.family_evidence,"request":request,"status":inputs.status,"installed":inputs.installed});
+    let evidence_sha256 = crate::digest(&crate::value::encoded(&evidence_value)?);
+    Ok(StrictRoute {
+        schema: 1,
+        configured,
+        requested: request.pins.clone(),
+        resolved: PhysicalRoute {
+            provider: row.provider.clone(),
+            model: selector,
+            effort: (mode == StrictEffortMode::Explicit).then(|| row.effort.clone()),
+            account: account.into(),
+            access: row.access.clone(),
+        },
+        identity: CandidateIdentity {
+            tier: row.tier.clone(),
+            index: row.index,
+            tuple_sha256: row
+                .tuple_sha256
+                .clone()
+                .ok_or_else(|| Error::new("strict tuple digest unavailable"))?,
+        },
+        policy_sha256: enumeration.policy_sha256,
+        evidence_sha256,
+        effort_mode: mode,
+        execution_profile: row.execution_profile.map(str::to_owned),
+        served: None,
+    })
+}
+
 /// Refusals the legacy allocation would override (data destination, budget)
 /// or route around by substituting a selector or family.
 const NO_LEGACY_FALLBACK: &[&str] = &[
@@ -174,6 +289,8 @@ const NO_LEGACY_FALLBACK: &[&str] = &[
     "selector_effort_mismatch",
     "family_fallback_refused",
     "served_family_mismatch",
+    "exact_selector_unknown",
+    "excluded_or_missing_selector",
 ];
 
 type Verdict = Option<(TupleStatus, &'static str)>;
@@ -197,25 +314,38 @@ fn base_family(provider: &str, model: &str) -> Option<String> {
 
 /// Exact selector for a declared entry without version upgrade, catalog-wide
 /// fallback or invented identifiers.
-fn exact_selector(
+pub(super) fn exact_selector(
     entry: &Candidate,
     inputs: &RoutingInputs,
 ) -> std::result::Result<String, Verdict> {
     let (provider, declared) = (entry.provider.as_str(), entry.model.as_str());
     let effort = native_model::normalized_effort(&entry.effort);
     if provider == "antigravity" {
+        if native_model::agy_excluded_model(declared) {
+            return Err(exclude("excluded_or_missing_selector"));
+        }
         if let Some(fixed) = native_model::fixed_effort_model(provider, declared) {
-            return Ok(fixed.into());
+            return native_model::validate_agy_exact_selector(declared, fixed, effort)
+                .map(|()| fixed.into())
+                .map_err(|_| exclude("selector_effort_mismatch"));
         }
         if native_model::is_agy_suffixed_selector(declared) {
             let suffix = &declared[native_model::agy_base_model(declared).len() + 1..];
-            return if effort.is_empty() || effort == suffix {
+            let mapped = inputs
+                .provider_evidence
+                .get(provider)
+                .and_then(|e| e.selectors.get(native_model::agy_base_model(declared)))
+                .and_then(|m| m.get(suffix));
+            return if (effort.is_empty() || effort == suffix)
+                && mapped.is_none_or(|value| value == declared)
+                && native_model::validate_agy_exact_selector(declared, declared, effort).is_ok()
+            {
                 Ok(declared.into())
             } else {
                 Err(exclude("selector_effort_mismatch"))
             };
         }
-        return resolve_route_model(
+        let selector = resolve_route_model(
             inputs.provider_evidence.get(provider),
             provider,
             declared,
@@ -224,7 +354,12 @@ fn exact_selector(
         .map_err(|reason| match reason {
             "model_effort_unavailable" => exclude(reason),
             _ => hold("catalog_selector_unknown"),
-        });
+        })?;
+        if base_family(provider, &selector) != base_family(provider, declared) {
+            return Ok(selector);
+        }
+        native_model::validate_agy_exact_selector(declared, &selector, effort).map_err(exclude)?;
+        return Ok(selector);
     }
     // Claude aliases name a family, not a served identifier.
     if route_family(provider, declared).is_some_and(|f| f.1 == [u64::MAX]) {
