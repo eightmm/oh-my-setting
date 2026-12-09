@@ -1,12 +1,11 @@
 //! Frozen schema-1 autopilot contracts and exact proposal approval boundaries.
 use crate::cli::Args;
-use crate::planning::{self, envelope, invoke};
+use crate::planning::{self, envelope};
 use crate::storage::{ACTIVE, Context, MAX_FILE, PROGRESS, RECEIPT};
 use crate::{Error, Output, Result, adaptive, require, value, verify};
 use oms_command_plan::{Action, Request};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub const STAGES: &[&str] = &[
     "proposing",
@@ -33,6 +32,7 @@ pub fn immutable_view(row: &Value) -> Value {
             "issue_source_sha256",
             "blocked",
             "adaptive",
+            "publication",
         ] {
             map.remove(key);
         }
@@ -63,14 +63,7 @@ pub fn valid_transition(before: &str, after: &str) -> bool {
             "parked",
         ]
         .contains(&after),
-        "publishing" => [
-            "proposal-review",
-            "approved",
-            "publishing",
-            "done",
-            "parked",
-        ]
-        .contains(&after),
+        "publishing" => ["publishing", "done", "parked"].contains(&after),
         "parked" => [
             "parked",
             "proposing",
@@ -108,9 +101,11 @@ pub fn validate(row: &Value) -> Result<()> {
             "issue_source_sha256",
             "blocked",
             "adaptive",
+            "publication",
         ],
     )?;
     adaptive::validate_state(row)?;
+    validate_publication(row)?;
     if let Some(issue) = row.get("issue") {
         require(
             issue.as_str().is_some_and(crate::github::shaped),
@@ -391,6 +386,120 @@ pub fn validate(row: &Value) -> Result<()> {
     }
     Ok(())
 }
+fn validate_publication(row: &Value) -> Result<()> {
+    let Some(publication) = row.get("publication") else {
+        return Ok(());
+    };
+    value::keys(publication, &["request", "intent_sha256", "pr"], &[])?;
+    let request = &publication["request"];
+    value::keys(
+        request,
+        &[
+            "schema",
+            "owner_id",
+            "contract_sha256",
+            "proposal_sha256",
+            "repo",
+            "state",
+            "spec_sha256",
+            "branch",
+            "base",
+            "base_sha",
+            "head_sha",
+            "tree_sha",
+            "remote",
+            "destination",
+            "plan_sha256",
+            "verify_sha256",
+            "acceptance",
+            "review",
+        ],
+        &[],
+    )?;
+    require(
+        row["contract"]["draft_pr"] == true
+            && ["publishing", "parked", "done"].contains(&value::text(row, "stage"))
+            && request["schema"] == 1
+            && request["repo"] == row["repo"]
+            && Path::new(value::text(request, "state")).is_absolute()
+            && request["owner_id"] == row["owner_id"]
+            && valid_owner_id(value::text(request, "owner_id"))
+            && request["contract_sha256"] == contract_digest(row)
+            && request["proposal_sha256"] == row["proposal"]["sha256"]
+            && request["spec_sha256"] == row["spec_sha256"]
+            && request["branch"] == row["branch"],
+        "draft publication does not match the approved owner contract",
+    )?;
+    for field in ["base", "base_sha", "remote"] {
+        require(
+            request[field] == row["contract"][field],
+            "draft publication base or remote changed",
+        )?;
+    }
+    for field in ["proposal_sha256", "plan_sha256", "verify_sha256"] {
+        require(
+            value::digest(value::text(request, field)),
+            "invalid draft publication digest",
+        )?;
+    }
+    for field in ["head_sha", "tree_sha"] {
+        require(
+            value::commit(value::text(request, field)),
+            "invalid draft publication Git identity",
+        )?;
+    }
+    let acceptance = &request["acceptance"];
+    value::keys(acceptance, &["run_id", "sha256"], &[])?;
+    require(
+        value::id(value::text(acceptance, "run_id"), 80)
+            && value::text(acceptance, "run_id").starts_with("publication-accept-")
+            && value::digest(value::text(acceptance, "sha256")),
+        "invalid draft publication acceptance reference",
+    )?;
+    require(
+        row["contract"]["review_mode"] == "off" && request["review"].is_null()
+            || row["contract"]["review_mode"] != "off"
+                && request["review"].is_object()
+                && request["review"] == row["adaptive"]["review"],
+        "draft publication review reference changed",
+    )?;
+    let destination = &request["destination"];
+    value::keys(
+        destination,
+        &["repo_slug", "fetch_url", "push_url", "viewer_login"],
+        &[],
+    )?;
+    for field in ["repo_slug", "fetch_url", "push_url", "viewer_login"] {
+        let text = value::text(destination, field);
+        require(
+            !text.is_empty() && text.len() <= 4096 && value::clean_text(text),
+            "invalid draft publication destination",
+        )?;
+    }
+    let intent = &publication["intent_sha256"];
+    let pr = &publication["pr"];
+    require(
+        (intent.is_null() || intent.as_str().is_some_and(value::digest))
+            && (row["stage"] == "done") != pr.is_null(),
+        "invalid draft publication progress",
+    )?;
+    if !pr.is_null() {
+        value::keys(pr, &["number", "url"], &[])?;
+        let number = pr["number"].as_u64().filter(|n| *n > 0);
+        require(
+            !intent.is_null()
+                && number.is_some_and(|n| {
+                    value::text(pr, "url").eq_ignore_ascii_case(&format!(
+                        "https://github.com/{}/pull/{n}",
+                        value::text(destination, "repo_slug"),
+                    ))
+                }),
+            "invalid draft publication result",
+        )?;
+    }
+    Ok(())
+}
+
 fn base(ctx: &Context<'_>, remote: &str, branch: &str) -> Result<String> {
     require(
         !branch.starts_with('-') && !branch.contains("..") && value::id(remote, 160),
@@ -560,6 +669,14 @@ fn validate_bound_proposal(ctx: &Context<'_>, row: &Value, proposal: &Value) -> 
 }
 
 pub(crate) fn live(ctx: &Context<'_>, row: &Value) -> Result<()> {
+    live_binding(
+        ctx,
+        row,
+        row["stage"] != "publishing" && row.get("publication").is_none(),
+    )
+}
+
+fn live_binding(ctx: &Context<'_>, row: &Value, current_base: bool) -> Result<()> {
     validate(row)?;
     require(
         std::fs::canonicalize(value::text(row, "repo"))
@@ -574,11 +691,12 @@ pub(crate) fn live(ctx: &Context<'_>, row: &Value) -> Result<()> {
     )?;
     let contract = &row["contract"];
     require(
-        base(
-            ctx,
-            value::text(contract, "remote"),
-            value::text(contract, "base"),
-        )? == value::text(contract, "base_sha"),
+        !current_base
+            || base(
+                ctx,
+                value::text(contract, "remote"),
+                value::text(contract, "base"),
+            )? == value::text(contract, "base_sha"),
         "bound base ref moved",
     )?;
     let current = ctx
@@ -953,7 +1071,7 @@ pub fn reentry_refusal(
     let root = std::fs::canonicalize(repo)
         .map_err(|_| Error::new(2, "autopilot receipt repository is unavailable"))?;
     let ctx = Context::new(root.clone(), root.clone(), services, interrupted)?;
-    if let Err(e) = live(&ctx, row) {
+    if let Err(e) = live_binding(&ctx, row, row["stage"] != "publishing") {
         return Ok(format!("digest gate: {}", e.message));
     }
     // `probe` never proves a lock that exists free, so take the lock and drop it at once:
@@ -1260,6 +1378,23 @@ fn save(ctx: &Context<'_>, row: &mut Value, old: Option<&[u8]>) -> Result<Vec<u8
             before["branch"] == row["branch"],
             "outer receipt branch changed",
         )?;
+        if let Some(publication) = before.get("publication") {
+            require(
+                publication["request"] == row["publication"]["request"]
+                    && (publication["intent_sha256"].is_null()
+                        || publication["intent_sha256"] == row["publication"]["intent_sha256"])
+                    && (publication["pr"].is_null()
+                        || publication["pr"] == row["publication"]["pr"]),
+                "outer publication request or observed identity changed",
+            )?;
+        } else if row.get("publication").is_some() {
+            require(
+                before["stage"] == "reviewing"
+                    && row["stage"] == "publishing"
+                    && row["publication"]["intent_sha256"].is_null(),
+                "outer publication must start from the final review boundary",
+            )?;
+        }
         require(
             before.get("issue").is_none() || before.get("issue") == row.get("issue"),
             "outer receipt issue changed",
@@ -2248,7 +2383,7 @@ fn decide(
     raw: &[u8],
     wait_input: Option<Value>,
 ) -> Result<Output> {
-    live(ctx, row)?;
+    live_binding(ctx, row, row["stage"] != "publishing")?;
     options_match(args, row)?;
     let decision = adaptive::decision(ctx, row, raw)?;
     let expected = args.required("expected-decision-sha256")?;
@@ -2257,6 +2392,13 @@ fn decide(
         "autopilot decision changed; observe status again",
     )?;
     let action = args.required("action")?;
+    require(
+        (row.get("publication").is_none()
+            && row["stage"] != "publishing"
+            && row["diagnostic"]["reason_code"] != "draft-publication-unbound")
+            || ["inspect", "stop"].contains(&action),
+        "publication receipts cannot re-enter goal drive through an adaptive decision",
+    )?;
     require(
         decision.allows(action),
         "action is not admissible for the current decision",
@@ -2406,6 +2548,209 @@ fn decide(
     Output::json(adaptive::decision(ctx, row, &raw)?.value())
 }
 
+fn publication_acceptance(ctx: &Context<'_>, request: &Value, run: &str) -> Result<Value> {
+    let mut matches = ctx
+        .rows(PROGRESS)?
+        .into_iter()
+        .filter(|entry| entry["kind"] == "acceptance" && entry["run_id"] == run);
+    let entry = matches
+        .next()
+        .ok_or_else(|| Error::new(3, "missing post-review acceptance evidence"))?;
+    require(
+        matches.next().is_none()
+            && entry["schema"] == 1
+            && entry["status"] == "pass"
+            && entry["exit"] == 0
+            && entry["base_sha"] == request["head_sha"]
+            && entry["git_ref"] == format!("refs/heads/{}", value::text(request, "branch"))
+            && entry["plan_sha256"] == request["plan_sha256"]
+            && entry["accept_sha256_full"] == request["verify_sha256"]
+            && entry["repo_snapshot_sha256"] == ctx.plan()?.git().acceptance_snapshot()?,
+        "post-review acceptance differs from the frozen publication",
+    )?;
+    Ok(json!({"run_id":run,"sha256":value::hash(value::canonical(&entry)?)}))
+}
+
+fn check_publication_sources(ctx: &Context<'_>, row: &Value, verify: &str) -> Result<()> {
+    let request = &row["publication"]["request"];
+    live_binding(ctx, row, false)?;
+    ctx.clean()?;
+    require(
+        request["state"] == json!(ctx.state)
+            && request["head_sha"] == ctx.git(&["rev-parse", "HEAD"])?
+            && request["tree_sha"] == ctx.git(&["rev-parse", "HEAD^{tree}"])?
+            && request["plan_sha256"] == value::hash(ctx.store.read(ACTIVE, 8 * MAX_FILE)?)
+            && request["verify_sha256"] == value::hash(verify),
+        "draft publication repository, head, tree, plan or verifier changed",
+    )?;
+    let acceptance = &request["acceptance"];
+    require(
+        *acceptance == publication_acceptance(ctx, request, value::text(acceptance, "run_id"))?,
+        "post-review acceptance evidence changed",
+    )?;
+    if !request["review"].is_null() {
+        let review = adaptive::evidence(ctx, &request["review"])?;
+        require(
+            review["kind"] == "autopilot-review-evidence"
+                && review["purpose"] == "goal"
+                && review["owner_id"] == row["owner_id"]
+                && review["spec_sha256"] == row["spec_sha256"]
+                && review["head"] == request["head_sha"]
+                && review["tree"] == request["tree_sha"]
+                && review["plan_sha256"] == request["plan_sha256"]
+                && review["verify_sha256"] == request["verify_sha256"]
+                && (row["contract"]["review_mode"] != "gate"
+                    || review["verdict"]["overall"] == 0 && review["verification"]["exit"] == 0),
+            "final semantic review differs from the frozen publication",
+        )?;
+        adaptive::check_review_sources(ctx, &review)?;
+    }
+    Ok(())
+}
+
+fn resume_publication(
+    ctx: &Context<'_>,
+    row: &mut Value,
+    mut raw: Vec<u8>,
+    output: Output,
+) -> Result<Output> {
+    match continue_publication(ctx, row, &mut raw, output) {
+        Err(e) if e.code == 130 => stop_publication(ctx, &raw),
+        result => result,
+    }
+}
+
+fn stop_publication(ctx: &Context<'_>, raw: &[u8]) -> Result<Output> {
+    // The foreground controller retains the writer locks while settling the
+    // stop, even if cancellation arrived after a remote effect.
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let settling = Context::new(ctx.repo.clone(), ctx.state.clone(), ctx.services, &stopped)?;
+    let mut row = value::parse(raw)?;
+    let mut output = park(
+        &settling,
+        &mut row,
+        raw,
+        "parent-stopped",
+        Output::default(),
+    )?;
+    output.code = 130;
+    Ok(output)
+}
+
+fn continue_publication(
+    ctx: &Context<'_>,
+    row: &mut Value,
+    raw: &mut Vec<u8>,
+    mut output: Output,
+) -> Result<Output> {
+    use crate::services::{DraftAction, DraftObservation, DraftPublication};
+
+    require(
+        row["stage"] == "publishing" && row["diagnostic"]["reason_code"] != "parent-stopped",
+        "draft publication owner is stopped",
+    )?;
+    if row.get("publication").is_none() {
+        return park(ctx, row, raw, "draft-publication-unbound", output);
+    }
+    let plan = ctx.plan_value()?;
+    let verify = value::text(&plan, "accept");
+    check_publication_sources(ctx, row, verify)?;
+    let dispatch = |row: &Value, raw: &[u8], action| {
+        crate::checkpoint(ctx.interrupted)?;
+        let current_base = || {
+            let request = &row["publication"]["request"];
+            require(
+                action == DraftAction::Observe
+                    || base(
+                        ctx,
+                        value::text(request, "remote"),
+                        value::text(request, "base"),
+                    )? == request["base_sha"],
+                "bound base ref moved before draft publication",
+            )
+        };
+        current_base()?;
+        let fence = || {
+            crate::checkpoint(ctx.interrupted)?;
+            require(
+                ctx.store.read(RECEIPT, RECEIPT_LIMIT)? == raw,
+                "draft publication owner receipt changed",
+            )?;
+            check_publication_sources(ctx, row, verify)?;
+            current_base()
+        };
+        let observation = ctx.services.draft_publication(
+            DraftPublication {
+                repo: &ctx.repo,
+                state: &ctx.state,
+                request: &row["publication"]["request"],
+                verify,
+                intent_sha256: row["publication"]["intent_sha256"].as_str(),
+                action,
+                fence: &fence,
+            },
+            ctx.interrupted,
+        );
+        crate::checkpoint(ctx.interrupted)?;
+        observation
+    };
+    let mut observation = dispatch(row, raw, DraftAction::Observe)?;
+    if observation == DraftObservation::NotStarted {
+        require(
+            row["publication"]["intent_sha256"].is_null(),
+            "draft intent disappeared",
+        )?;
+        observation = dispatch(row, raw, DraftAction::Prepare)?;
+    }
+    if let DraftObservation::Prepared { intent_sha256 } = &observation {
+        if row["publication"]["intent_sha256"].is_null() {
+            row["publication"]["intent_sha256"] = json!(intent_sha256);
+            *raw = save(ctx, row, Some(raw))?;
+        }
+        require(
+            row["publication"]["intent_sha256"] == *intent_sha256,
+            "draft intent differs from the recorded identity",
+        )?;
+        observation = dispatch(row, raw, DraftAction::Publish)?;
+    }
+    let DraftObservation::Published {
+        intent_sha256,
+        number,
+        url,
+    } = observation
+    else {
+        return Err(Error::new(3, "draft publication outcome is unknown"));
+    };
+    crate::checkpoint(ctx.interrupted)?;
+    check_publication_sources(ctx, row, verify)?;
+    require(
+        row["publication"]["intent_sha256"] == intent_sha256,
+        "published draft differs from the recorded intent",
+    )?;
+    row["publication"]["pr"] = json!({"number":number,"url":url});
+    row.as_object_mut().unwrap().remove("diagnostic");
+    output.append(Output::text(format!("draft-pr: published {url}")));
+    finish(ctx, row, raw, output)
+}
+
+fn finish(ctx: &Context<'_>, row: &mut Value, raw: &[u8], mut output: Output) -> Result<Output> {
+    row["stage"] = "done".into();
+    save(ctx, row, Some(raw))?;
+    let _ = ctx.services.observe_journal(
+        crate::services::JournalEvent {
+            repo: &ctx.repo,
+            source_kind: "autopilot",
+            source_path: &ctx.state.join(RECEIPT),
+            source_id: value::text(row, "owner_id"),
+            outcome: "done",
+            verification: "passed",
+        },
+        ctx.interrupted,
+    );
+    output.append(Output::text("autopilot: done (acceptance passed)"));
+    Ok(output)
+}
+
 pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
     let pin = planning::issue_pin(args)?;
     require(
@@ -2509,7 +2854,7 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
         if proposal.get("issue_source").is_some() {
             if let Some(before) = old.as_deref() {
                 let row = value::parse(before)?;
-                live(ctx, &row)?;
+                live_binding(ctx, &row, row["stage"] != "publishing")?;
                 options_match(args, &row)?;
                 require(
                     row["proposal"]["sha256"] == expected,
@@ -2517,7 +2862,16 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
                 )?;
             }
             checked_issue_input = true;
-            planning::observe_issue(ctx, &supplied, expected)?
+            if old
+                .as_deref()
+                .map(value::parse)
+                .transpose()?
+                .is_some_and(|row| row["stage"] == "publishing")
+            {
+                None
+            } else {
+                planning::observe_issue(ctx, &supplied, expected)?
+            }
         } else {
             None
         }
@@ -2608,7 +2962,7 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
                 Err(Error::new(3, "no live autopilot receipt"))
             };
         };
-        let judgment = live(ctx, bound)
+        let judgment = live_binding(ctx, bound, bound["stage"] != "publishing")
             .and_then(|_| {
                 require(
                     !["proposal-review", "parked", "done"].contains(&value::text(bound, "stage")),
@@ -2733,6 +3087,43 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
     )?;
     owned.owner_id = value::text(&row, "owner_id").to_owned();
     let ctx = &owned;
+    if row["stage"] == "parked"
+        && (row.get("publication").is_some()
+            || row["diagnostic"]["reason_code"] == "draft-publication-unbound"
+            || row["diagnostic"]["reason_code"] == "parent-stopped")
+    {
+        return Err(Error::new(
+            3,
+            "draft publication is parked; inspect the retained receipt",
+        ));
+    }
+    if row["stage"] == "done" && row.get("publication").is_some() {
+        options_match(args, &row)?;
+        validate(&row)?;
+        return Ok(Output::text("autopilot: done (acceptance passed)"));
+    }
+    if row["stage"] == "publishing" {
+        options_match(args, &row)?;
+        require(
+            ["run", "reenter"].contains(&args.action.as_str()),
+            "continue publication through autopilot run or reenter",
+        )?;
+        let claim = legacy_claim_refusal(&ctx.state.join(".oms/plan"), &row, std::process::id());
+        require(claim.is_empty(), claim)?;
+        if args.has("proposal") || args.has("expected-proposal-sha256") {
+            let path = args.path("proposal", &ctx.repo);
+            require(
+                args.required("expected-proposal-sha256")? == row["proposal"]["sha256"]
+                    && value::hash(ctx.bytes(&path, MAX_FILE)?) == row["proposal"]["sha256"],
+                "proposal differs from the exact parent-reviewed binding",
+            )?;
+        }
+        if let Some(mut record) = reenter_record {
+            record["updated"] = value::now().into();
+            ctx.append(".oms/plan/autopilot-reentries.jsonl", &record)?;
+        }
+        return resume_publication(ctx, &mut row, raw, Output::default());
+    }
     live(ctx, &row)?;
     options_match(args, &row)?;
     if let Some(packet) = adaptive::reserved_recovery(ctx, &row, &raw)? {
@@ -2981,7 +3372,7 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
         ctx.clean()?;
         assert_scope(ctx, &row)?;
     }
-    if matches!(value::text(&row, "stage"), "reviewing" | "publishing") {
+    if row["stage"] == "reviewing" {
         row["stage"] = "approved".into();
         raw = save(ctx, &mut row, Some(&raw))?;
     }
@@ -3179,7 +3570,22 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             output.code = 0;
         }
     }
-    let final_acceptance = ctx.action(&Request::new(Action::Accept))?;
+    let mut publication_accept = None;
+    let final_acceptance = if row["contract"]["draft_pr"] == true {
+        let mut accept_ctx = Context::new(
+            ctx.repo.clone(),
+            ctx.state.clone(),
+            ctx.services,
+            ctx.interrupted,
+        )?;
+        accept_ctx.owner_id.clone_from(&ctx.owner_id);
+        accept_ctx.run_id = value::random("publication-accept-")?;
+        let result = accept_ctx.action(&Request::new(Action::Accept))?;
+        publication_accept = Some(accept_ctx.run_id);
+        result
+    } else {
+        ctx.action(&Request::new(Action::Accept))?
+    };
     if final_acceptance.code != 0 {
         output.append(final_acceptance);
         return park(ctx, &mut row, &raw, "post-review-acceptance-failed", output);
@@ -3222,83 +3628,44 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             raw = save(ctx, &mut row, Some(&raw))?;
         }
     }
-    if row["contract"]["draft_pr"] == true {
+    if let Some(run) = publication_accept {
+        let remote = value::text(&row["contract"], "remote");
+        let destination = ctx
+            .services
+            .draft_destination(&ctx.repo, remote, ctx.interrupted);
+        if destination.as_ref().is_err_and(|e| e.code == 130)
+            || crate::checkpoint(ctx.interrupted).is_err()
+        {
+            return stop_publication(ctx, &raw);
+        }
+        let destination = destination?;
+        let mut request = json!({
+            "schema": 1,
+            "owner_id": row["owner_id"],
+            "contract_sha256": contract_digest(&row),
+            "proposal_sha256": row["proposal"]["sha256"],
+            "repo": ctx.repo,
+            "state": ctx.state,
+            "spec_sha256": row["spec_sha256"],
+            "branch": work_branch,
+            "base": base_branch,
+            "base_sha": row["contract"]["base_sha"],
+            "head_sha": final_head,
+            "tree_sha": final_tree,
+            "remote": remote,
+            "destination": destination,
+            "plan_sha256": value::hash(&final_plan),
+            "verify_sha256": value::hash(accept),
+            "review": if mode == "off" { Value::Null } else { row["adaptive"]["review"].clone() },
+        });
+        request["acceptance"] = publication_acceptance(ctx, &request, &run)?;
         row["stage"] = "publishing".into();
+        row["publication"] = json!({"request":request,"intent_sha256":null,"pr":null});
+        check_publication_sources(ctx, &row, accept)?;
         raw = save(ctx, &mut row, Some(&raw))?;
-        let prepared = invoke(
-            ctx,
-            "draft-pr",
-            vec![
-                "prepare".into(),
-                "--repo".into(),
-                ctx.repo.as_os_str().to_owned(),
-                "--remote".into(),
-                value::text(&row["contract"], "remote").into(),
-                "--base".into(),
-                base_branch.into(),
-                "--verify".into(),
-                accept.into(),
-                "--expected-head".into(),
-                final_head.clone().into(),
-                "--expected-tree".into(),
-                final_tree.into(),
-                "--expected-base-sha".into(),
-                value::text(&row["contract"], "base_sha").into(),
-                "--expected-spec-sha256".into(),
-                value::text(&row, "spec_sha256").into(),
-            ],
-            Duration::from_secs(1800),
-        )?;
-        if prepared.code != 0 {
-            output.append(prepared);
-            return park(ctx, &mut row, &raw, "draft-prepare-failed", output);
-        }
-        let text = String::from_utf8_lossy(&prepared.stdout);
-        let intent = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("intent: "))
-            .next_back()
-            .ok_or_else(|| Error::new(3, "draft-pr prepare returned no publication intent"))?
-            .to_owned();
-        output.append(prepared);
-        ctx.clean()?;
-        require(
-            ctx.git(&["rev-parse", "HEAD"])? == final_head,
-            "HEAD changed before publication",
-        )?;
-        let published = invoke(
-            ctx,
-            "draft-pr",
-            vec![
-                "publish".into(),
-                "--repo".into(),
-                ctx.repo.as_os_str().to_owned(),
-                "--intent".into(),
-                intent.into(),
-            ],
-            Duration::from_secs(1800),
-        )?;
-        if published.code != 0 {
-            output.append(published);
-            return park(ctx, &mut row, &raw, "draft-publish-failed", output);
-        }
-        output.append(published);
+        return resume_publication(ctx, &mut row, raw, output);
     }
-    row["stage"] = "done".into();
-    save(ctx, &mut row, Some(&raw))?;
-    let _ = ctx.services.observe_journal(
-        crate::services::JournalEvent {
-            repo: &ctx.repo,
-            source_kind: "autopilot",
-            source_path: &ctx.state.join(RECEIPT),
-            source_id: value::text(&row, "owner_id"),
-            outcome: "done",
-            verification: "passed",
-        },
-        ctx.interrupted,
-    );
-    output.append(Output::text("autopilot: done (acceptance passed)"));
-    Ok(output)
+    finish(ctx, &mut row, &raw, output)
 }
 
 #[cfg(test)]
@@ -3308,6 +3675,7 @@ mod tests {
     use std::ffi::OsString;
     use std::process::Command;
     use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     const PYTHON_DIGEST: &str = "688c60bcc4a9fa5049bfaed2666c2601688f4ac152c8308a910aaf6039018e48";
 
@@ -5679,9 +6047,42 @@ mod tests {
 
     #[test]
     fn wake_continuation_resumes_after_proposal_applied_and_head_moves() {
+        use crate::services::{DraftAction, DraftObservation, DraftPublication, Invocation};
         use std::os::unix::fs::PermissionsExt;
-        struct Host;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        #[derive(Default)]
+        struct Host {
+            draft_stage: AtomicUsize,
+            draft_calls: std::sync::Mutex<Vec<DraftAction>>,
+            provider_calls: AtomicUsize,
+            accept_allowed: AtomicBool,
+            cancel_next: AtomicBool,
+        }
         impl oms_command_plan::Services for Host {
+            fn supervise(
+                &self,
+                command: &oms_command_plan::services::SupervisedCommand,
+            ) -> oms_command_plan::Result<oms_command_plan::services::Execution> {
+                if !self.accept_allowed.load(SeqCst) {
+                    return Err(oms_command_plan::Error {
+                        code: 2,
+                        message: "fixture verifier unavailable before publication".into(),
+                    });
+                }
+                assert_eq!(command.label, "acceptance");
+                Ok(oms_command_plan::services::Execution {
+                    exit: 0,
+                    runner_exit: 0,
+                    timed_out: false,
+                    output_limited: false,
+                    launch_error: false,
+                    supervision_error: false,
+                    output: vec![],
+                    duration_s: 0,
+                })
+            }
+
             fn group_membership_resolver(
                 &self,
             ) -> Option<oms_command_plan::services::GroupResolver> {
@@ -5702,6 +6103,54 @@ mod tests {
         impl crate::Services for Host {
             fn state_repository(&self, work: &Path, _: &AtomicBool) -> Result<PathBuf> {
                 Ok(work.to_owned())
+            }
+
+            fn invoke(&self, _: &Invocation, _: &AtomicBool) -> Result<crate::CommandResult> {
+                self.provider_calls.fetch_add(1, SeqCst);
+                Err(Error::new(
+                    2,
+                    "native OMS command service unavailable; parent CLI injection is required",
+                ))
+            }
+
+            fn draft_publication(
+                &self,
+                publication: DraftPublication<'_>,
+                interrupted: &AtomicBool,
+            ) -> Result<DraftObservation> {
+                self.draft_calls.lock().unwrap().push(publication.action);
+                if self.cancel_next.swap(false, SeqCst) {
+                    interrupted.store(true, SeqCst);
+                    return Err(Error::new(130, "fixture interrupted"));
+                }
+                let intent_sha256 = "d".repeat(64);
+                let current = self.draft_stage.load(SeqCst);
+                match publication.action {
+                    DraftAction::Observe => Ok(match current {
+                        0 => DraftObservation::NotStarted,
+                        1 => DraftObservation::Prepared { intent_sha256 },
+                        2 => DraftObservation::Published {
+                            intent_sha256,
+                            number: 19,
+                            url: "https://github.com/example/project/pull/19".into(),
+                        },
+                        _ => unreachable!(),
+                    }),
+                    DraftAction::Prepare => {
+                        assert_eq!(current, 0);
+                        assert!(publication.intent_sha256.is_none());
+                        (publication.fence)()?;
+                        self.draft_stage.store(1, SeqCst);
+                        Err(Error::new(125, "prepare response lost"))
+                    }
+                    DraftAction::Publish => {
+                        assert_eq!(current, 1);
+                        assert_eq!(publication.intent_sha256, Some(intent_sha256.as_str()));
+                        (publication.fence)()?;
+                        self.draft_stage.store(2, SeqCst);
+                        Err(Error::new(125, "publish response lost"))
+                    }
+                }
             }
         }
         let dir = Dir::new();
@@ -5765,7 +6214,7 @@ mod tests {
         missing_row["proposal"] = json!({"path": missing_path, "sha256": missing_digest});
         dir.write_receipt(&missing_row);
         let stop = AtomicBool::new(false);
-        let services = Host;
+        let services = Host::default();
         let missing_ctx = Context::new(dir.0.clone(), dir.0.clone(), &services, &stop).unwrap();
         let argv: Vec<std::ffi::OsString> = approved_continuation(&missing_row)
             .unwrap()
@@ -5787,7 +6236,7 @@ mod tests {
         row["proposal"] = json!({"path": prop_path, "sha256": prop_digest});
 
         let stop = AtomicBool::new(false);
-        let services = Host;
+        let services = Host::default();
         let ctx = Context::new(dir.0.clone(), dir.0.clone(), &services, &stop).unwrap();
 
         row["stage"] = "proposal-review".into();
@@ -5875,9 +6324,10 @@ mod tests {
             "expected dead-owner task recovery on wake run: {reentries}"
         );
 
-        // Plain reenter without --proposal also steps publishing -> approved -> driving cleanly.
+        // Legacy publishing lacks enough evidence to re-enter goal drive.
         let mut publishing = after_wake;
         publishing["stage"] = "publishing".into();
+        publishing["contract"]["draft_pr"] = true.into();
         let _ = std::fs::remove_file(dir.plan("autopilot-run.json"));
         private(
             &dir.plan("autopilot-run.json"),
@@ -5886,7 +6336,140 @@ mod tests {
         let reenter_args = Args::parse("autopilot", &["reenter".into()]).unwrap();
         let _ = execute(&ctx, &reenter_args);
         let after_reenter = load_checked_receipt(&dir.0).unwrap().unwrap().row;
-        assert_eq!(after_reenter["stage"], "driving");
+        assert_eq!(after_reenter["stage"], "parked");
+        assert_eq!(
+            after_reenter["diagnostic"]["reason_code"],
+            "draft-publication-unbound"
+        );
+
+        let accept_row = publishing["owner_id"].as_str().unwrap();
+        let mut accept_ctx = Context::new(dir.0.clone(), dir.0.clone(), &services, &stop).unwrap();
+        accept_ctx.owner_id = accept_row.into();
+        accept_ctx.run_id = value::random("publication-accept-").unwrap();
+        services.accept_allowed.store(true, SeqCst);
+        assert_eq!(
+            accept_ctx
+                .action(&Request::new(Action::Accept))
+                .unwrap()
+                .code,
+            0
+        );
+
+        publishing["contract"]["draft_pr"] = true.into();
+        publishing["contract"]["review_mode"] = "off".into();
+        let head = git(&dir.0, &["rev-parse", "HEAD"]);
+        let tree = git(&dir.0, &["rev-parse", "HEAD^{tree}"]);
+        let plan = ctx.plan_value().unwrap();
+        let mut request = json!({
+            "schema": 1,
+            "owner_id": publishing["owner_id"],
+            "contract_sha256": contract_digest(&publishing),
+            "proposal_sha256": publishing["proposal"]["sha256"],
+            "repo": ctx.repo,
+            "state": ctx.state,
+            "spec_sha256": spec,
+            "branch": publishing["branch"],
+            "base": "main",
+            "base_sha": base,
+            "head_sha": head,
+            "tree_sha": tree,
+            "remote": "origin",
+            "destination": {
+                "repo_slug":"example/project",
+                "fetch_url":"https://github.com/example/project.git",
+                "push_url":"https://github.com/example/project.git",
+                "viewer_login":"fixture",
+            },
+            "plan_sha256": value::hash(ctx.store.read(ACTIVE, 8 * MAX_FILE).unwrap()),
+            "verify_sha256": value::hash(value::text(&plan, "accept")),
+            "review": null,
+        });
+        request["acceptance"] = publication_acceptance(&ctx, &request, &accept_ctx.run_id).unwrap();
+        publishing["publication"] = json!({"request":request,"intent_sha256":null,"pr":null});
+        let provider_calls = services.provider_calls.load(SeqCst);
+        let plan_before = ctx.store.read(ACTIVE, 8 * MAX_FILE).unwrap();
+        for field in [
+            "owner_id",
+            "head_sha",
+            "tree_sha",
+            "remote",
+            "verify_sha256",
+        ] {
+            let mut wrong = publishing.clone();
+            wrong["publication"]["request"][field] = "different".into();
+            dir.write_receipt(&wrong);
+            assert!(execute(&ctx, &reenter_args).is_err(), "{field}");
+            assert!(services.draft_calls.lock().unwrap().is_empty(), "{field}");
+        }
+        dir.write_receipt(&publishing);
+        stop.store(true, SeqCst);
+        assert!(matches!(execute(&ctx, &reenter_args), Err(e) if e.code == 130));
+        stop.store(false, SeqCst);
+        let mut stopped = publishing.clone();
+        stopped["stage"] = "parked".into();
+        stopped["diagnostic"] = json!({
+            "phase":"autopilot","reason_code":"parent-stopped","reason":"parent-stopped",
+            "semantic_verdict":"unknown","evidence_path":"",
+        });
+        dir.write_receipt(&stopped);
+        assert!(execute(&ctx, &reenter_args).is_err());
+        assert!(services.draft_calls.lock().unwrap().is_empty());
+        dir.write_receipt(&publishing);
+
+        services.cancel_next.store(true, SeqCst);
+        assert_eq!(execute(&ctx, &reenter_args).unwrap().code, 130);
+        stop.store(false, SeqCst);
+        let cancelled = load_checked_receipt(&dir.0).unwrap().unwrap().row;
+        assert_eq!(cancelled["stage"], "parked");
+        assert_eq!(cancelled["diagnostic"]["reason_code"], "parent-stopped");
+        assert!(execute(&ctx, &reenter_args).is_err());
+        assert_eq!(
+            *services.draft_calls.lock().unwrap(),
+            [DraftAction::Observe]
+        );
+        services.draft_calls.lock().unwrap().clear();
+        dir.write_receipt(&publishing);
+
+        let first = execute(&ctx, &reenter_args)
+            .err()
+            .expect("lost prepare response");
+        assert_eq!(first.message, "prepare response lost");
+        let after_prepare = load_checked_receipt(&dir.0).unwrap().unwrap().row;
+        assert_eq!(after_prepare["stage"], "publishing");
+        assert!(after_prepare["publication"]["intent_sha256"].is_null());
+        let second = execute(&ctx, &reenter_args)
+            .err()
+            .expect("lost publish response");
+        assert_eq!(second.message, "publish response lost");
+        let after_publish = load_checked_receipt(&dir.0).unwrap().unwrap().row;
+        assert_eq!(after_publish["stage"], "publishing");
+        assert_eq!(
+            after_publish["publication"]["intent_sha256"],
+            "d".repeat(64)
+        );
+
+        git(&dir.0, &["update-ref", "refs/remotes/origin/main", &head]);
+        let result = execute(&ctx, &reenter_args).unwrap();
+        assert_eq!(result.code, 0);
+        let done = load_checked_receipt(&dir.0).unwrap().unwrap().row;
+        assert_eq!(done["stage"], "done");
+        assert_eq!(
+            done["publication"]["request"],
+            publishing["publication"]["request"]
+        );
+        assert_eq!(done["publication"]["pr"]["number"], 19);
+        assert_eq!(
+            *services.draft_calls.lock().unwrap(),
+            [
+                DraftAction::Observe,
+                DraftAction::Prepare,
+                DraftAction::Observe,
+                DraftAction::Publish,
+                DraftAction::Observe,
+            ]
+        );
+        assert_eq!(services.provider_calls.load(SeqCst), provider_calls);
+        assert_eq!(ctx.store.read(ACTIVE, 8 * MAX_FILE).unwrap(), plan_before);
 
         // On replay (all proposal tasks already exist), an external dependency that is not
         // verified_done must still be rejected consistently with oms-command-plan.

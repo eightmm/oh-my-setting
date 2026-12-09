@@ -253,6 +253,40 @@ fn child_entry() {
             Ok(raw) => (0, raw, vec![]),
             Err(e) => (e.code, vec![], e.message.into_bytes()),
         }
+    } else if tool == "autopilot-publication-fixture" {
+        use oms_command_landing::review::{self, AutopilotPublication, DraftAction};
+        let request = V::parse(&fs::read(&args[1]).unwrap()).unwrap();
+        let action = match args[0].to_str().unwrap() {
+            "observe" => DraftAction::Observe,
+            "prepare" => DraftAction::Prepare,
+            "publish" => DraftAction::Publish,
+            _ => panic!("unknown fixture action"),
+        };
+        let result = review::autopilot_publication(
+            AutopilotPublication {
+                repo: &cwd,
+                state: &cwd,
+                request: &request,
+                verify: args[2].to_str().unwrap(),
+                intent_sha256: args.get(3).map(|sha| sha.to_str().unwrap()),
+                action,
+                fence: &|| {
+                    if std::env::var("OMS_CT_DRAFT_FAULT").as_deref() == Ok("stopped") {
+                        return Err(oms_command_landing::Error::new(
+                            130,
+                            "fixture owner stopped",
+                        ));
+                    }
+                    Ok(())
+                },
+            },
+            &TestServices,
+            &flag,
+        );
+        match result {
+            Ok(observation) => (0, format!("{observation:?}").into_bytes(), vec![]),
+            Err(e) => (e.code, vec![], e.message.into_bytes()),
+        }
     } else if tool == "feedback-candidate" {
         let result = oms_command_landing::feedback::repair_candidate(
             &cwd,
@@ -477,6 +511,18 @@ impl Services for TestServices {
                 });
             }
         }
+    }
+
+    fn publication_scan(
+        &self,
+        _: &oms_command_landing::services::PublicationScan,
+        _: &AtomicBool,
+    ) -> oms_command_landing::Result<()> {
+        assert_eq!(
+            std::env::var("OMS_CT_TOOL").as_deref(),
+            Ok("autopilot-publication-fixture")
+        );
+        Ok(())
     }
 
     fn publication_guard(
@@ -2137,6 +2183,277 @@ esac
             ],
         )
     }
+}
+
+#[test]
+fn bound_draft_recovers_prepare_push_and_create_exactly_once() {
+    use oms_command_landing::review::immutable_digest;
+
+    let iso = Isolated::new();
+    let repo = iso.repo("draft-repo");
+    let home = iso.home.path();
+    let git_text = |args: &[&str]| {
+        let result = command_output(iso.command(&repo).args(args)).unwrap();
+        assert!(result.status.success(), "{args:?}");
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    fs::write(repo.join(".git/info/exclude"), ".oms/\n").unwrap();
+    fs::write(repo.join("PROJECT.md"), "# Project\n").unwrap();
+    iso.git(&repo, &["add", "PROJECT.md"]);
+    iso.git(&repo, &["commit", "-qm", "spec"]);
+    let base = git_text(&["rev-parse", "HEAD"]);
+    iso.git(&repo, &["switch", "-qc", "oms/autopilot-draft"]);
+    iso.git(&repo, &["commit", "--allow-empty", "-qm", "candidate"]);
+    let head = git_text(&["rev-parse", "HEAD"]);
+    let tree = git_text(&["rev-parse", "HEAD^{tree}"]);
+    let remote = "https://github.com/example/project.git";
+    iso.git(&repo, &["remote", "add", "origin", remote]);
+    fs::write(home.join("base-tip"), &base).unwrap();
+
+    let git = iso.bin.join("git");
+    fs::remove_file(&git).unwrap();
+    fs::write(
+        &git,
+        format!(
+            "#!/bin/bash\n{}\nexec '{}' \"$@\"\n",
+            r#"case " $* " in
+  *' ls-remote '*)
+    [[ " $* " == *' https://github.com/example/project.git '* ]] || exit 51
+    ref="${@: -1}"
+    if [[ "$ref" == refs/heads/main ]]; then
+      printf '%s\t%s\n' "$(< "$HOME/base-tip")" "$ref"
+    elif [[ -f "$HOME/push" ]]; then
+      [[ "$OMS_CT_DRAFT_FAULT" != after-push ]] || exit 52
+      printf '%s\t%s\n' "$(< "$HOME/push")" "$ref"
+    fi
+    exit 0;;
+  *' push '*)
+    printf 'push\n' >> "$HOME/push-calls"
+    [[ ! -e "$HOME/push" && " $* " == *' --force-with-lease=refs/heads/oms/autopilot-draft: '* ]] || exit 53
+    ref="${@: -1}"; printf '%s' "${ref%%:*}" > "$HOME/push"; exit 0;;
+esac"#,
+            which("git").display(),
+        ),
+    ).unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let gh = home.join("draft-gh");
+    fs::write(
+        &gh,
+        r#"#!/bin/bash
+case "$1 $2" in
+  'repo view') printf '%s\n' '{"nameWithOwner":"example/project","viewerPermission":"WRITE"}';;
+  'api --method') [[ "${@: -1}" == user ]] || exit 54; printf '%s\n' '{"login":"fixture"}';;
+  'pr list')
+    if [[ "$OMS_CT_DRAFT_FAULT" == unarmed-pr || ( -f "$HOME/pr-created" && "$OMS_CT_DRAFT_FAULT" != hidden-pr ) ]]; then
+      printf '%s\n' "$(< "$HOME/pr-response")"
+    else
+      printf '[]\n'
+    fi;;
+  'pr create')
+    printf 'create\n' >> "$HOME/pr-create-calls"
+    [[ ! -e "$HOME/pr-created" && " $* " == *' --draft '* ]] || exit 55
+    printf '1\n' > "$HOME/pr-created"
+    exit 56;;
+  *) printf '%s\n' "$1 $2" >> "$HOME/unexpected-effect"; exit 57;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let verify = "printf 'verified\\n' >> .oms/verify-count";
+    let sha = |s: &str| oms_reference::digest(s.as_bytes());
+    let request = obj([
+        ("schema", 1usize.into()),
+        ("repo", repo.to_str().unwrap().into()),
+        ("state", repo.to_str().unwrap().into()),
+        ("owner_id", format!("owner_{}", "a".repeat(32)).into()),
+        ("proposal_sha256", sha("proposal").into()),
+        ("contract_sha256", sha("contract").into()),
+        ("spec_sha256", oms_reference::digest(b"# Project\n").into()),
+        ("branch", "oms/autopilot-draft".into()),
+        ("base", "main".into()),
+        ("base_sha", base.clone().into()),
+        ("head_sha", head.clone().into()),
+        ("tree_sha", tree.clone().into()),
+        ("remote", "origin".into()),
+        (
+            "destination",
+            obj([
+                ("repo_slug", "example/project".into()),
+                ("fetch_url", remote.into()),
+                ("push_url", remote.into()),
+                ("viewer_login", "fixture".into()),
+            ]),
+        ),
+        ("plan_sha256", sha("plan").into()),
+        ("verify_sha256", sha(verify).into()),
+        ("acceptance", obj([("sha256", sha("acceptance").into())])),
+        ("review", V::Null),
+    ]);
+    let request_path = home.join("publication-request");
+    let run = |action: &str, request: &V, fault: &str, intent: Option<&str>| {
+        fs::write(&request_path, request.json(false).unwrap()).unwrap();
+        let args: Vec<_> = [action, request_path.to_str().unwrap(), verify]
+            .into_iter()
+            .chain(intent)
+            .collect();
+        iso.run_env(
+            "autopilot-publication-fixture",
+            &repo,
+            &args,
+            &[
+                ("OMS_GH_BIN", gh.to_str().unwrap()),
+                ("OMS_CT_DRAFT_FAULT", fault),
+            ],
+        )
+    };
+
+    assert_eq!(
+        run("observe", &request, "", None),
+        (0, "NotStarted".into(), String::new())
+    );
+    assert_eq!(run("prepare", &request, "stopped", None).0, 130);
+    assert_eq!(run("observe", &request, "", None).1, "NotStarted");
+    let prepared = run("prepare", &request, "", None);
+    assert_eq!(prepared.0, 0, "{prepared:?}");
+    let intent_path = fs::read_dir(repo.join(".oms/publish"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let load_intent = || V::parse(&fs::read(&intent_path).unwrap()).unwrap();
+    let intent = load_intent();
+    let intent_sha = immutable_digest(&intent).unwrap();
+    assert_eq!(run("observe", &request, "", None), prepared);
+    assert_eq!(run("prepare", &request, "", None), prepared);
+    assert_eq!(
+        fs::read_to_string(repo.join(".oms/verify-count"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+
+    for (field, tampered) in [
+        ("owner_id", format!("owner_{}", "b".repeat(32))),
+        ("proposal_sha256", sha("wrong proposal")),
+        ("spec_sha256", sha("wrong spec")),
+        ("head_sha", base.clone()),
+        ("tree_sha", "a".repeat(40)),
+        ("base_sha", head.clone()),
+        ("remote", "wrong-remote".into()),
+        ("branch", "oms/other".into()),
+        ("verify_sha256", sha("different check")),
+    ] {
+        let mut wrong = request.clone();
+        wrong.set(field, tampered);
+        assert_ne!(
+            run("observe", &wrong, "", Some(&intent_sha)).0,
+            0,
+            "{field}"
+        );
+    }
+    let mut wrong = request.clone();
+    let mut destination = wrong.get("destination").clone();
+    destination.set("push_url", "git@github.com:elsewhere/project");
+    wrong.set("destination", destination);
+    assert_ne!(run("observe", &wrong, "", Some(&intent_sha)).0, 0);
+    assert_ne!(run("publish", &request, "", None).0, 0);
+    assert_ne!(
+        run("observe", &request, "", Some(&sha("wrong intent"))).0,
+        0
+    );
+    assert!(!home.join("push").exists());
+
+    let after_push = run("publish", &request, "after-push", Some(&intent_sha));
+    assert_ne!(after_push.0, 0, "{after_push:?}");
+    assert_eq!(load_intent().get("phase").text(), Some("pushing"));
+    assert_eq!(fs::read_to_string(home.join("push")).unwrap(), head);
+    assert!(!home.join("pr-created").exists());
+    assert_eq!(run("observe", &request, "", Some(&intent_sha)), prepared);
+    fs::write(home.join("base-tip"), &head).unwrap();
+    let drift = run("publish", &request, "", Some(&intent_sha));
+    assert_ne!(drift.0, 0, "{drift:?}");
+    assert!(!home.join("pr-created").exists());
+    fs::write(home.join("base-tip"), &base).unwrap();
+
+    let pr = obj([
+        ("number", 19usize.into()),
+        ("url", "https://github.com/example/project/pull/19".into()),
+        ("state", "OPEN".into()),
+        ("isDraft", true.into()),
+        ("isCrossRepository", false.into()),
+        ("headRefName", "oms/autopilot-draft".into()),
+        ("headRefOid", head.as_str().into()),
+        ("baseRefName", "main".into()),
+        ("baseRefOid", base.as_str().into()),
+        ("title", intent.get("title").clone()),
+        ("body", intent.get("body").clone()),
+        ("author", obj([("login", "fixture".into())])),
+    ]);
+    let response = |row: &V| {
+        fs::write(
+            home.join("pr-response"),
+            V::Arr(vec![row.clone()]).json(false).unwrap(),
+        )
+        .unwrap()
+    };
+    response(&pr);
+    assert_ne!(
+        run("publish", &request, "unarmed-pr", Some(&intent_sha)).0,
+        0
+    );
+    assert!(!home.join("pr-created").exists());
+    let after_create = run("publish", &request, "", Some(&intent_sha));
+    assert_ne!(after_create.0, 0, "{after_create:?}");
+    assert_eq!(load_intent().get("phase").text(), Some("creating"));
+    assert!(home.join("pr-created").exists());
+    assert_ne!(
+        run("publish", &request, "hidden-pr", Some(&intent_sha)).0,
+        0
+    );
+    let attempt_path = PathBuf::from(format!("{}.pr-attempted", intent_path.display()));
+    let held_attempt = home.join("held-pr-attempt");
+    fs::rename(&attempt_path, &held_attempt).unwrap();
+    assert_ne!(
+        run("publish", &request, "hidden-pr", Some(&intent_sha)).0,
+        0
+    );
+    fs::rename(&held_attempt, &attempt_path).unwrap();
+    let mut wrong_pr = pr.clone();
+    wrong_pr.set("body", "unbound PR");
+    response(&wrong_pr);
+    assert_ne!(run("observe", &request, "", Some(&intent_sha)).0, 0);
+
+    let mut advanced = pr.clone();
+    advanced.set("baseRefOid", head.as_str());
+    response(&advanced);
+    fs::write(home.join("base-tip"), &head).unwrap();
+    let verifies_before = fs::read(repo.join(".oms/verify-count")).unwrap();
+    let result = run("observe", &request, "", Some(&intent_sha));
+    assert_eq!(result.0, 0, "{result:?}");
+    assert!(result.1.contains("number: 19"), "{result:?}");
+    assert_eq!(load_intent().get("phase").text(), Some("complete"));
+    assert_eq!(run("observe", &request, "", Some(&intent_sha)), result);
+    assert_eq!(run("publish", &request, "", Some(&intent_sha)), result);
+    assert_eq!(
+        fs::read(repo.join(".oms/verify-count")).unwrap(),
+        verifies_before
+    );
+    advanced.set("number", 20usize);
+    advanced.set("url", "https://github.com/example/project/pull/20");
+    response(&advanced);
+    assert_ne!(run("observe", &request, "", Some(&intent_sha)).0, 0);
+    assert!(!home.join("unexpected-effect").exists());
+    assert_eq!(
+        fs::read_to_string(home.join("push-calls")).unwrap(),
+        "push\n"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("pr-create-calls")).unwrap(),
+        "create\n"
+    );
 }
 
 #[test]
