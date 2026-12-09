@@ -41,6 +41,33 @@ impl ModelRoute {
         )
     }
 }
+/// The legacy route a strict shadow route is resolved against.
+#[derive(Clone, Copy, Debug)]
+pub struct StrictRouteRequest<'a> {
+    pub role: &'a str,
+    pub route: &'a ModelRoute,
+    /// Only an explicitly pinned account; `None` leaves the route unresolved.
+    pub account: Option<&'a str>,
+}
+/// Host-supplied strict route kept beside, never inside, the legacy route.
+/// `Resolved` holds the canonical serialized strict route. Shadow evidence
+/// only: it never selects, launches, widens access or gates a call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StrictRouteShadow {
+    Resolved(serde_json::Value),
+    Unresolved(String),
+}
+/// Values the runner is about to pass to the physical launcher.
+#[derive(Clone, Copy, Debug)]
+pub struct PlannedLaunch<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub reasoning_effort: &'a str,
+    pub role: &'a str,
+    /// `None`: the launcher binds an account after this preflight.
+    pub account: Option<&'a str>,
+    pub access: &'static str,
+}
 pub struct JournalEvent<'a> {
     pub repo: &'a Path,
     pub source_kind: &'static str,
@@ -183,6 +210,32 @@ pub trait Services: oms_command_plan::Services + Sync {
         _interrupted: &AtomicBool,
     ) -> Result<ModelRoute> {
         Err(Error::new(2, "native model-routing service unavailable"))
+    }
+    /// Opt-in strict shadow route for an already resolved legacy route.
+    /// `None` means no strict policy applies; the launch is then unchanged
+    /// and no strict evidence is recorded.
+    fn resolve_strict_route(
+        &self,
+        _repo: &Path,
+        _request: &StrictRouteRequest<'_>,
+        _interrupted: &AtomicBool,
+    ) -> Result<Option<StrictRouteShadow>> {
+        Ok(None)
+    }
+    /// Compare a strict shadow route with the planned physical launch and
+    /// return match/mismatch/unknown evidence. Never invokes a provider.
+    fn strict_route_preflight(
+        &self,
+        _strict: &StrictRouteShadow,
+        _launch: &PlannedLaunch<'_>,
+        _interrupted: &AtomicBool,
+    ) -> Result<serde_json::Value> {
+        Err(Error::new(2, "native strict route preflight unavailable"))
+    }
+    /// Private per-user OMS state root for best-effort strict shadow evidence,
+    /// outside both checkouts. `None`, the default, records no evidence.
+    fn strict_shadow_root(&self, _repo: &Path, _state: &Path) -> Option<PathBuf> {
+        None
     }
     /// Adapter to the canonical native Work Journal source observer. Errors
     /// remain advisory after the source producer durably completed its work.
