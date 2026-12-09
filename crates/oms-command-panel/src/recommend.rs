@@ -3,10 +3,13 @@ use crate::{Error, Output, Result, Services, cli::Options, json, require};
 use oms_panel_core::{Value, services::ExecutionRequest};
 use regex::Regex;
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+
+pub(crate) mod profile;
 
 pub const KINDS: &[&str] = &[
     "explore",
@@ -22,6 +25,7 @@ const SIZES: &[&str] = &["small", "medium", "large"];
 const EFFORTS: &[&str] = &["low", "medium", "high"];
 const TIERS: &[&str] = &["light", "routine", "deep"];
 const MAX_PATCH: usize = 4 * 1024 * 1024;
+const MAX_TABLE: usize = 1024 * 1024;
 const FRONTIER_PATTERNS: &[&str] = &[
     "plugins/*",
     "hooks/*",
@@ -48,6 +52,17 @@ const FRONTIER_PATTERNS: &[&str] = &[
     "*settings*",
     "*policy*",
 ];
+const SECRET_PATTERNS: &[&str] = &["*secret*", "*scanner*", "*credential*"];
+const DELETION_PATTERN: &str = r"\bos\.(?:remove|unlink)\s*\(|\bshutil\.rmtree\s*\(|\.unlink\s*\(|\brm\s+-[^\s]*[rf][^\s]*(?:\s|$)|\bfind\b[^\n]*\s-delete\b";
+const LIFECYCLE_PATTERN: &str = r#""(?:preinstall|install|postinstall|prepare|prepack|postpack|prepublish|prepublishOnly|simple-git-hooks|husky)"\s*:"#;
+/// Documentation suffixes and directory; deleted or deletion-adding
+/// documentation is exempt from the deletion audit.
+const DOC_SUFFIXES: &[&str] = &[".md", ".rst"];
+const DOC_DIR: &str = "docs/";
+/// Low-risk documentation is these exact files or a suffixed file under
+/// DOC_DIR; agent instruction files are excluded by base name.
+const ROUTINE_DOC_FILES: &[&str] = &["README.md", "CHANGELOG.md"];
+const AGENT_DOC_NAMES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 const ON_OPEN_PATTERNS: &[&str] = &[
     ".vscode/tasks.json",
     ".envrc",
@@ -97,14 +112,12 @@ pub fn run(
             problems.is_empty(),
             &format!("task routing rules are invalid: {}", problems.join("; ")),
         )?;
-        let found = loaded["categories"]
-            .get(requested.as_str())
-            .map(|c| Category {
-                name: requested.clone(),
-                kind: c["kind"].as_str().unwrap_or("").to_owned(),
-                risk: c["risk"].as_str().unwrap_or("").to_owned(),
-                size: c["size"].as_str().unwrap_or("").to_owned(),
-            });
+        let found = category_entry(&loaded, &requested).map(|c| Category {
+            name: requested.clone(),
+            kind: c["kind"].as_str().unwrap_or("").to_owned(),
+            risk: c["risk"].as_str().unwrap_or("").to_owned(),
+            size: c["size"].as_str().unwrap_or("").to_owned(),
+        });
         let Some(found) = found else {
             let mut allowed: Vec<&str> = KINDS.to_vec();
             if let Some(map) = loaded["categories"].as_object() {
@@ -260,21 +273,29 @@ struct RangeMetrics {
 }
 
 fn load_table(source: &Path) -> Result<Value> {
+    oms_panel_core::decode(&table_bytes(source)?, MAX_TABLE)
+}
+
+fn table_bytes(source: &Path) -> Result<Cow<'static, [u8]>> {
     let path = source.join("config/task-routing-rules.json");
     if path.exists() {
         let store = oms_panel_core::Store::open(source)?;
-        let bytes = store.read(
-            Path::new("config/task-routing-rules.json"),
-            1024 * 1024,
-            false,
-        )?;
-        oms_panel_core::decode(&bytes, 1024 * 1024)
+        store
+            .read(
+                Path::new("config/task-routing-rules.json"),
+                MAX_TABLE,
+                false,
+            )
+            .map(Cow::Owned)
     } else {
-        oms_panel_core::decode(
-            include_bytes!("../../../config/task-routing-rules.json"),
-            1024 * 1024,
-        )
+        Ok(Cow::Borrowed(include_bytes!(
+            "../../../config/task-routing-rules.json"
+        )))
     }
+}
+
+fn category_entry<'a>(table: &'a Value, name: &str) -> Option<&'a Value> {
+    table["categories"].get(name)
 }
 
 fn axis_values<'a>(row: &'a Value, axis: &str) -> Vec<&'a str> {
@@ -595,31 +616,50 @@ fn inspect_range(
     require(diff.code == 0, &format!("git diff failed for {range}"))?;
     let patch_slice = &diff.stdout[..diff.stdout.len().min(MAX_PATCH)];
 
-    let (paths, lines) = match oms_panel_core::files::patch_changes(&diff.stdout) {
-        Ok(changes) => (
-            changes.iter().map(|c| c.path.clone()).collect::<Vec<_>>(),
-            changes.iter().map(|c| c.added + c.removed).sum::<usize>(),
-        ),
+    let (paths, lines) = match patch_metrics(&diff.stdout) {
+        Ok(metrics) => metrics,
         // Oversized, non-UTF-8 or unparsable patches keep the numstat view.
         Err(_) => numstat(repo, range, services, stop)?,
     };
 
+    Ok(range_metrics(table, lines, &paths, patch_slice, &[]))
+}
+
+fn patch_metrics(patch: &[u8]) -> Result<(Vec<String>, usize)> {
+    let changes = oms_panel_core::files::patch_changes(patch)?;
+    let lines = changes.iter().map(|c| c.added + c.removed).sum();
+    Ok((changes.into_iter().map(|c| c.path).collect(), lines))
+}
+
+fn range_metrics(
+    table: &Value,
+    lines: usize,
+    paths: &[String],
+    patch: &[u8],
+    additional_protected: &[&str],
+) -> RangeMetrics {
     let risk = if paths.is_empty() {
         "low"
-    } else if !security_audit_paths(&paths, patch_slice).is_empty() {
+    } else if !security_audit_paths(paths, patch).is_empty()
+        || paths.iter().any(|path| {
+            additional_protected
+                .iter()
+                .any(|pattern| glob_match(pattern, path))
+        })
+    {
         "high"
-    } else if is_routine_doc_workload(&paths) {
+    } else if is_routine_doc_workload(paths) {
         "low"
     } else {
         "medium"
     };
     let size = size_bucket(table, lines, paths.len());
-    Ok(RangeMetrics {
+    RangeMetrics {
         risk,
         size,
         lines,
         files: paths.len(),
-    })
+    }
 }
 
 fn is_safe_patch_path(path: &str) -> bool {
@@ -631,7 +671,7 @@ fn is_safe_patch_path(path: &str) -> bool {
 }
 
 fn is_documentation(path: &str) -> bool {
-    path.ends_with(".md") || path.ends_with(".rst") || path.starts_with("docs/")
+    DOC_SUFFIXES.iter().any(|suffix| path.ends_with(suffix)) || path.starts_with(DOC_DIR)
 }
 
 fn is_routine_doc_workload(paths: &[String]) -> bool {
@@ -646,9 +686,9 @@ fn is_routine_doc_workload(paths: &[String]) -> bool {
     }
     paths.iter().all(|p| {
         let base = p.rsplit('/').next().unwrap_or(p);
-        let doc = matches!(p.as_str(), "README.md" | "CHANGELOG.md")
-            || (p.starts_with("docs/") && (p.ends_with(".md") || p.ends_with(".rst")));
-        doc && !matches!(base, "AGENTS.md" | "CLAUDE.md")
+        let doc = ROUTINE_DOC_FILES.contains(&p.as_str())
+            || (p.starts_with(DOC_DIR) && DOC_SUFFIXES.iter().any(|suffix| p.ends_with(suffix)));
+        doc && !AGENT_DOC_NAMES.contains(&base)
     })
 }
 
@@ -659,14 +699,8 @@ fn security_audit_paths(changed_files: &[String], patch_bytes: &[u8]) -> Vec<Str
         touched.extend(extra);
     }
 
-    let deletion = Regex::new(
-        r"\bos\.(?:remove|unlink)\s*\(|\bshutil\.rmtree\s*\(|\.unlink\s*\(|\brm\s+-[^\s]*[rf][^\s]*(?:\s|$)|\bfind\b[^\n]*\s-delete\b",
-    )
-    .expect("valid regex");
-    let lifecycle = Regex::new(
-        r#""(?:preinstall|install|postinstall|prepare|prepack|postpack|prepublish|prepublishOnly|simple-git-hooks|husky)"\s*:"#,
-    )
-    .expect("valid regex");
+    let deletion = Regex::new(DELETION_PATTERN).expect("valid regex");
+    let lifecycle = Regex::new(LIFECYCLE_PATTERN).expect("valid regex");
     let hunk_re =
         Regex::new(r"^@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@").expect("valid regex");
 
@@ -732,7 +766,7 @@ fn security_audit_paths(changed_files: &[String], patch_bytes: &[u8]) -> Vec<Str
     for path in &touched {
         let matches_base = FRONTIER_PATTERNS
             .iter()
-            .chain(["*secret*", "*scanner*", "*credential*"].iter())
+            .chain(SECRET_PATTERNS)
             .chain(ON_OPEN_PATTERNS.iter())
             .any(|pat| glob_match(pat, path));
         let matches_nested = ON_OPEN_PATTERNS.iter().any(|pat| {
