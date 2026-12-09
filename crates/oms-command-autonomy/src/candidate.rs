@@ -158,12 +158,18 @@ fn reviewer_routes(
         };
         requested["provider"] = provider.into();
         checkpoint(ctx.interrupted)?;
-        let Ok(route) =
-            ctx.services
+        let route =
+            match ctx
+                .services
                 .resolve_route(&ctx.repo, &requested, "reviewer", ctx.interrupted)
-        else {
-            continue;
-        };
+            {
+                Ok(route) => route,
+                Err(error) if error.code == 130 => return Err(error),
+                Err(_) => {
+                    checkpoint(ctx.interrupted)?;
+                    continue;
+                }
+            };
         if route.provider != provider
             || crate::verify::model(&route.primary).is_err()
             || crate::verify::effort(&route.effort).is_err()

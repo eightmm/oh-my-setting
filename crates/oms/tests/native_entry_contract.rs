@@ -3702,6 +3702,7 @@ if role=='review' and mode=='cancelled-seat':
             assert_eq!(calls[5]["states"]["t2"], "running");
             assert_eq!(calls[6]["states"]["t2"], "review");
             assert_eq!(calls[7]["states"]["t2"], "done");
+            assert_eq!(calls[7]["outer"], "good");
             let progress = rows(&f.repo.join(".oms/plan/progress.jsonl"));
             let a_done = progress
                 .iter()
@@ -3843,6 +3844,20 @@ if role=='review' and mode=='cancelled-seat':
         let fresh = read(".oms/plan/tasks.json");
         let b = &fresh["tasks"]["t2"];
         assert_eq!(b["state"], "done");
+        assert_eq!(
+            f.git(&["rev-list", "--count", &format!("{moved}..HEAD")]),
+            "1"
+        );
+        for event in ["intent", "complete"] {
+            assert_eq!(
+                rows(&landings)
+                    .iter()
+                    .filter(|row| row["task"] == "t2" && row["event"] == event)
+                    .count(),
+                1,
+                "t2 landing {event}"
+            );
+        }
         let after = rows(&artifact_path);
         let new_review = after
             .iter()
