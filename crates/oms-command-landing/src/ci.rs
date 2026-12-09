@@ -493,8 +493,12 @@ pub(crate) fn run_details(c: &Context<'_>, destination: &str, id: &V, sha: &str)
     }
 }
 pub(crate) enum ReconciledCi {
+    /// The exact head has no PR workflow run yet; Actions creates it later.
+    NotStarted,
     Pending,
     Unsuccessful,
+    /// Completed, successful and identity-bound, but a non-full selection.
+    NotFull,
     Full(V),
 }
 
@@ -519,6 +523,9 @@ pub(crate) fn reconciled_pr(
         ),
     )?;
     let [run] = runs.get("workflow_runs").array() else {
+        if matches!(runs.get("workflow_runs"), V::Arr(rows) if rows.is_empty()) {
+            return Ok(ReconciledCi::NotStarted);
+        }
         return Err(Error::new(2, "latest PR workflow run unavailable"));
     };
     let id = run.get("id");
@@ -636,10 +643,9 @@ pub(crate) fn reconciled_pr(
         "PR gate job mismatch",
     )?;
     detail.set("jobs", response.get("jobs").clone());
-    require(
-        full_scope(&detail, sha)? == "full",
-        "full CI proof unavailable",
-    )?;
+    if full_scope(&detail, sha)? != "full" {
+        return Ok(ReconciledCi::NotFull);
+    }
     Ok(ReconciledCi::Full(obj([
         ("run_id", id.clone()),
         ("attempt", attempt.clone()),

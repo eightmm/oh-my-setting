@@ -1319,6 +1319,30 @@ fn settle_review_and_recommend_parity() {
     let rec: Value = serde_json::from_slice(&rout).unwrap();
     assert_eq!(rec["schema"], json!(1));
     assert!(rec["escalation"].is_object());
+    assert_eq!(
+        rout,
+        br#"{
+  "schema": 1,
+  "kind": "oms-route-recommendation",
+  "task_kind": "debug",
+  "risk": "medium",
+  "size": "small",
+  "rule": 8,
+  "default": false,
+  "tier": "routine",
+  "effort": "medium",
+  "reason": "small bounded bug",
+  "executes": false,
+  "failed": 2,
+  "escalation": {
+    "tier": "routine",
+    "effort": "high",
+    "step": "effort",
+    "suggestion": true
+  }
+}
+"#
+    );
 
     // Configured categories fill defaults only; explicit risk never loses to them.
     let cat = |args: &[&str]| {
@@ -1383,6 +1407,28 @@ fn settle_review_and_recommend_parity() {
     assert_eq!(dcode, 0, "stderr={}", String::from_utf8_lossy(&derr));
     let drec: Value = serde_json::from_slice(&dout).unwrap();
     assert_eq!(drec["diff"]["files"], json!(1));
+    assert_eq!(
+        dout,
+        br#"{
+  "schema": 1,
+  "kind": "oms-route-recommendation",
+  "task_kind": "implement",
+  "risk": "low",
+  "size": "small",
+  "rule": 10,
+  "default": false,
+  "tier": "routine",
+  "effort": "medium",
+  "reason": "small implementation with a verifier",
+  "executes": false,
+  "diff": {
+    "range": "HEAD~1..HEAD",
+    "lines": 2,
+    "files": 1
+  }
+}
+"#
+    );
 
     // Native dispatcher changes receive the same audit routing as legacy entrypoints.
     let native = "crates/oms/src/main.rs";
@@ -1401,6 +1447,501 @@ fn settle_review_and_recommend_parity() {
     let native_rec: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(native_rec["risk"], "high");
     assert_eq!(native_rec["diff"]["files"], 1);
+
+    let tree = git_ok(repo.path(), &["write-tree"]);
+    let range = format!("HEAD..{}", tree.trim());
+    let profile = |args: &[&str]| {
+        let mut argv = vec!["--recommend-profile"];
+        argv.extend_from_slice(args);
+        argv.push("--json");
+        let (code, bytes, err) = run_with_services(
+            "panel",
+            &os(&argv),
+            repo.path(),
+            repo.path(),
+            &STOP,
+            &services,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["schema"], 1);
+        assert_eq!(value["kind"], "oms-task-profile");
+        assert_eq!(value["executes"], false);
+        (bytes, value)
+    };
+    let seen = services.commands_seen.borrow().len();
+    let native_seen = services.native_seen.borrow().len();
+    let has_reason = |profile: &Value, reason: &str| {
+        profile["reason_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == reason)
+    };
+    let assignment = json!({
+        "provider": "codex",
+        "model": "Pinned/Exact",
+        "fallback_model": "Pinned/Fallback",
+        "reasoning_effort": "max",
+        "workload": "routine"
+    });
+    let assignment_json = assignment.to_string();
+    let args = [
+        "implement",
+        "--diff",
+        &range,
+        "--risk",
+        "low",
+        "--role",
+        "builder",
+        "--model",
+        "Pinned/Exact",
+        "--account",
+        "account-a",
+        "--reasoning-effort",
+        "max",
+        "--workload",
+        "deep",
+        "--assignment-json",
+        &assignment_json,
+    ];
+    let (pbytes, protected) = profile(&args);
+    assert_eq!(pbytes, profile(&args).0);
+    assert_eq!(protected["diff"]["lines"], 1);
+    assert_eq!(protected["size"], "small");
+    assert_eq!(protected["risk"], "high");
+    assert_eq!(protected["level"], "L3");
+    assert_eq!(protected["rule_advice"]["tier"], "deep");
+    assert_eq!(protected["explicit"]["model"], "Pinned/Exact");
+    assert_eq!(protected["explicit"]["account"], "account-a");
+    assert_eq!(protected["explicit"]["reasoning_effort"], "max");
+    assert_eq!(protected["explicit"]["workload"], "deep");
+    assert_eq!(protected["assignment"], assignment);
+    assert_eq!(protected["model_call"], "hold");
+    for field in ["input_sha256", "policy_sha256", "evidence_sha256"] {
+        assert_eq!(protected[field].as_str().unwrap().len(), 64);
+    }
+    assert!(has_reason(&protected, "protected_change"));
+    assert!(has_reason(&protected, "capability_unknown"));
+
+    let doc_args = ["implement", "--diff", "HEAD~1..HEAD"];
+    let doc = profile(&doc_args).1;
+    assert_eq!(doc["risk"], "low");
+    assert_eq!(doc["level"], protected["level"]);
+    assert_eq!(doc["policy_sha256"], protected["policy_sha256"]);
+    assert_ne!(doc["evidence_sha256"], protected["evidence_sha256"]);
+    assert_ne!(doc["input_sha256"], protected["input_sha256"]);
+    let unresolved = profile(&["unresolved", "--diff", "HEAD~1..HEAD"]).1;
+    assert_eq!(unresolved["level"], "L6");
+    assert_eq!(unresolved["risk"], "medium");
+    for risk in ["low", "medium", "high"] {
+        let mut args = doc_args.to_vec();
+        args.extend(["--risk", risk]);
+        assert_eq!(profile(&args).1["risk"], risk);
+    }
+    let with_role = profile(&[
+        "implement",
+        "--diff",
+        "HEAD~1..HEAD",
+        "--role",
+        "security-auditor",
+    ])
+    .1;
+    assert_eq!(with_role["risk"], "high");
+    assert_eq!(with_role["independent_review_role"], true);
+    assert!(has_reason(&with_role, "security_role"));
+    let conflicted = profile(&[
+        "typo",
+        "--model",
+        "Other/Exact",
+        "--assignment-json",
+        &assignment_json,
+    ])
+    .1;
+    assert_eq!(conflicted["explicit"]["model"], "Other/Exact");
+    assert_eq!(conflicted["assignment"], assignment);
+    assert!(has_reason(&conflicted, "conflicting_pins"));
+    assert_eq!(conflicted["level"], "L6");
+
+    std::fs::write(repo.path().join("opaque.bin"), b"binary\0contents").unwrap();
+    git_ok(repo.path(), &["add", "opaque.bin"]);
+    let opaque_tree = git_ok(repo.path(), &["write-tree"]);
+    let opaque_range = format!("HEAD..{}", opaque_tree.trim());
+
+    let l0 = profile(&["deterministic"]).1;
+    assert_eq!(l0["level"], "L0");
+    assert_eq!(l0["model_call"], "none");
+    assert!(l0["rule_advice"].is_null());
+    for (request, level) in [
+        ("summarize", "L1"),
+        ("mechanical-edit", "L2"),
+        ("implement", "L3"),
+        ("debug", "L4"),
+        ("design", "L5"),
+        ("unresolved", "L6"),
+    ] {
+        assert_eq!(
+            profile(&[request, "--risk", "low", "--size", "medium"]).1["level"],
+            level
+        );
+    }
+    for (args, reason) in [
+        (&["nosuchword"][..], "unknown_kind"),
+        (&["typo", "--risk", "invalid"], "invalid_risk"),
+        (&["typo", "--size", "invalid"], "invalid_size"),
+        (&["typo", "--role", "unknown"], "unknown_role"),
+        (&["implement"], "missing_size"),
+        (
+            &[
+                "typo",
+                "--assignment-json",
+                r#"{"provider":"codex","account":"a"}"#,
+            ],
+            "invalid_assignment",
+        ),
+        (
+            &["implement", "--diff", "HEAD..does-not-exist"],
+            "diff_unavailable",
+        ),
+        (
+            &["implement", "--diff", "HEAD"],
+            "diff_range_requires_two_trees",
+        ),
+        (&["implement", "--diff", &opaque_range], "diff_opaque"),
+        (
+            &["implement", "--diff", "HEAD~1...HEAD"],
+            "diff_range_requires_two_trees",
+        ),
+        (
+            &["implement", "--diff", "-p..HEAD"],
+            "diff_range_requires_two_trees",
+        ),
+        (
+            &["implement", "--diff", "HEAD..-p"],
+            "diff_range_requires_two_trees",
+        ),
+        (
+            &["implement", "--diff", "HEAD:README.md..HEAD"],
+            "diff_unavailable",
+        ),
+        (&["typo", "--role", &"r".repeat(4097)], "input_too_large"),
+        // An empty range is no size evidence.
+        (&["implement", "--diff", "HEAD..HEAD"], "missing_size"),
+        (
+            &["deterministic", "--role", "builder"],
+            "conflicting_profile",
+        ),
+        (
+            &["deterministic", "--model", "Pinned/Exact"],
+            "conflicting_profile",
+        ),
+        (
+            &["deterministic", "--workload", "light"],
+            "conflicting_profile",
+        ),
+        (
+            &["deterministic", "--assignment-json", &assignment_json],
+            "conflicting_profile",
+        ),
+        (
+            &["deterministic", "--risk", "medium"],
+            "conflicting_profile",
+        ),
+        (&["deterministic", "--diff", &range], "conflicting_profile"),
+        (
+            &["deterministic", "--diff", "HEAD..HEAD"],
+            "conflicting_profile",
+        ),
+    ] {
+        let uncertain = profile(args).1;
+        assert_eq!(uncertain["level"], "L6", "{args:?}");
+        assert_eq!(uncertain["risk"], "high");
+        assert_eq!(uncertain["model_call"], "hold");
+        assert!(has_reason(&uncertain, reason), "{uncertain}");
+    }
+    for args in [
+        &["deterministic", "--risk", "low"][..],
+        &["deterministic", "--diff", "HEAD~1..HEAD"],
+    ] {
+        let l0 = profile(args).1;
+        assert_eq!(
+            (l0["level"].as_str(), l0["model_call"].as_str()),
+            (Some("L0"), Some("none"))
+        );
+    }
+    // An empty patch keeps the unmeasured floor instead of proving low risk.
+    let empty = profile(&[
+        "implement",
+        "--diff",
+        "HEAD..HEAD",
+        "--size",
+        "small",
+        "--risk",
+        "low",
+    ])
+    .1;
+    assert_eq!(
+        (empty["level"].as_str(), empty["risk"].as_str()),
+        (Some("L3"), Some("medium"))
+    );
+    assert_eq!(empty["diff"]["files"], 0);
+    assert!(has_reason(&empty, "diff_empty") && !has_reason(&empty, "measured_diff"));
+    for (args, message) in [
+        (
+            &[
+                "--recommend-profile",
+                "typo",
+                "--risk",
+                "low",
+                "--risk",
+                "high",
+                "--json",
+            ][..],
+            "accepts each value option once",
+        ),
+        (&["--recommend-profile", "typo"], "requires --json"),
+    ] {
+        let (code, out, err) = run_with_services(
+            "panel",
+            &os(args),
+            repo.path(),
+            repo.path(),
+            &STOP,
+            &services,
+        );
+        assert_ne!(code, 0);
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8_lossy(&err).contains(message),
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+    }
+
+    // Trees built in a private index keep each protected path the only change.
+    let index = repo.path().join(".git/oms-profile-index");
+    let staged_git = |args: &[&str], stdin: Option<&str>| {
+        let mut child = Command::new("git")
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .current_dir(repo.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.unwrap_or("").as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let tree_with = |entries: &[(&str, &str)]| {
+        staged_git(&["read-tree", "HEAD"], None);
+        for (path, body) in entries {
+            let blob = staged_git(&["hash-object", "-w", "--stdin"], Some(body));
+            let info = format!("100644,{blob},{path}");
+            staged_git(&["update-index", "--add", "--cacheinfo", &info], None);
+        }
+        staged_git(&["write-tree"], None)
+    };
+    for (path, risk) in [
+        ("Cargo.toml", "high"),
+        ("tests/x", "high"),
+        ("verify", "high"),
+        ("src/lib.rs", "medium"),
+    ] {
+        let one_line = format!("HEAD..{}", tree_with(&[(path, "one line\n")]));
+        let measured = profile(&["implement", "--diff", &one_line]).1;
+        assert_eq!(measured["diff"]["lines"], 1);
+        assert_eq!(measured["risk"], risk, "{path}");
+        assert_eq!(has_reason(&measured, "protected_change"), risk == "high");
+    }
+
+    // Ambient and repository Git configuration cannot change measured patch bytes.
+    let pinned = format!(
+        "{}..{}",
+        tree_with(&[("h.txt", "y\n}\nx\nz\nx\n{\n{\n{\n")]),
+        tree_with(&[("h.txt", "{\ny\nx\n{\nx\n{\n{\n}\n")])
+    );
+    let exe = std::env::current_exe().unwrap();
+    let named = format!(
+        "HEAD..{}",
+        tree_with(&[("a.txt", "a\n"), ("\u{e9}.txt", "e\n")])
+    );
+    let child_profile = |range: &str, env: Option<(&str, &str)>| {
+        let mut command = Command::new(&exe);
+        clean_env_child(&mut command);
+        command
+            .env("OMS_PANEL_PARITY_CLI", "1")
+            .args([
+                "--recommend-profile",
+                "implement",
+                "--diff",
+                range,
+                "--json",
+            ])
+            .current_dir(repo.path());
+        if let Some((key, value)) = env {
+            command.env(key, value);
+        }
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let baseline = child_profile(&pinned, None);
+    assert_eq!(
+        child_profile(
+            &pinned,
+            Some(("GIT_CONFIG_PARAMETERS", "'diff.algorithm'='histogram'"))
+        ),
+        baseline
+    );
+    let missing = repo.path().join(".git/oms-missing-git-dir");
+    let redirected = Some(("GIT_DIR", missing.to_str().unwrap()));
+    assert_eq!(child_profile(&pinned, redirected), baseline);
+    let named_baseline = child_profile(&named, None);
+    let measured: Value = serde_json::from_slice(&named_baseline).unwrap();
+    assert_eq!(measured["diff"]["files"], 2, "{measured}");
+    let order = repo.path().join(".git/oms-profile-order");
+    std::fs::write(&order, "\u{e9}.txt\na.txt\n").unwrap();
+    let order_path = order.to_string_lossy();
+    let local_config = |args: &[&str]| {
+        let mut argv = vec!["config"];
+        argv.extend_from_slice(args);
+        git_ok(repo.path(), &argv);
+    };
+    for (key, value) in [
+        ("diff.algorithm", "histogram"),
+        ("diff.context", "9"),
+        ("diff.noprefix", "true"),
+        ("diff.relative", "true"),
+        ("core.abbrev", "12"),
+        ("core.quotePath", "false"),
+        ("diff.orderFile", &order_path),
+    ] {
+        local_config(&[key, value]);
+    }
+    assert_eq!(child_profile(&pinned, None), baseline);
+    assert_eq!(child_profile(&named, None), named_baseline);
+    for key in [
+        "diff.algorithm",
+        "diff.context",
+        "diff.noprefix",
+        "diff.relative",
+        "core.abbrev",
+        "core.quotePath",
+        "diff.orderFile",
+    ] {
+        local_config(&["--unset", key]);
+    }
+
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    // Replacement refs cannot swap a protected tree or commit for a docs-only one.
+    let cargo_tree = tree_with(&[("Cargo.toml", "one line\n")]);
+    let doc_tree = tree_with(&[("README.md", "replaced\n")]);
+    let commit = |tree: &str| git_ok(repo.path(), &["commit-tree", tree, "-m", "r"]);
+    let (cargo_commit, doc_commit) = (commit(&cargo_tree), commit(&doc_tree));
+    for (original, replacement) in [(&cargo_tree, &doc_tree), (&cargo_commit, &doc_commit)] {
+        let replaced = format!("HEAD..{}", original.trim());
+        let before = String::from_utf8(child_profile(&replaced, None)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&before).unwrap()["risk"],
+            "high"
+        );
+        git_ok(
+            repo.path(),
+            &["replace", original.trim(), replacement.trim()],
+        );
+        assert_eq!(text(child_profile(&replaced, None)), before);
+        assert_eq!(text(profile(&["implement", "--diff", &replaced]).0), before);
+        git_ok(repo.path(), &["replace", "-d", original.trim()]);
+    }
+
+    // Attributes, diff drivers and per-user configuration cannot turn text into
+    // binary or rewrite hunk headers.
+    let body: String = (1..=12).map(|n| format!("line {n}\n")).collect();
+    let edited = body.replace("line 10\n", "changed\n");
+    let readme_base = format!(
+        "{}..{}",
+        tree_with(&[("README.md", &body), ("notes.txt", &body)]),
+        tree_with(&[("README.md", &edited), ("notes.txt", &edited)])
+    );
+    let readme_baseline = text(child_profile(&readme_base, None));
+    assert_eq!(
+        serde_json::from_str::<Value>(&readme_baseline).unwrap()["diff"]["lines"],
+        4
+    );
+    let attributes = repo.path().join(".git/info/attributes");
+    std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+    std::fs::write(
+        &attributes,
+        "README.md -diff\nnotes.txt diff=drv\nh.txt diff=drv\n",
+    )
+    .unwrap();
+    local_config(&["diff.drv.binary", "true"]);
+    local_config(&["diff.drv.xfuncname", "^(never)$"]);
+    let home = TempDir::new("oms-panel-profile-home");
+    std::fs::write(
+        home.path().join(".gitconfig"),
+        "[diff \"drv\"]\n\tbinary = true\n[diff]\n\tnoprefix = true\n",
+    )
+    .unwrap();
+    let home_env = Some(("HOME", home.path().to_str().unwrap()));
+    let pinned_baseline = text(baseline.clone());
+    assert_eq!(text(child_profile(&pinned, None)), pinned_baseline);
+    assert_eq!(text(child_profile(&pinned, home_env)), pinned_baseline);
+    assert_eq!(text(child_profile(&readme_base, None)), readme_baseline);
+    assert_eq!(text(child_profile(&readme_base, home_env)), readme_baseline);
+    std::fs::remove_file(&attributes).unwrap();
+    local_config(&["--remove-section", "diff.drv"]);
+
+    // A path literally named `sample^{tree}` resolves to a blob and is refused.
+    let left = commit(&tree_with(&[("sample^{tree}", "left\n")]));
+    let right = commit(&tree_with(&[("sample^{tree}", "right\n")]));
+    let blobs = format!("{}:sample..{}:sample", left.trim(), right.trim());
+    let refused = profile(&["implement", "--diff", &blobs]).1;
+    assert_eq!(refused["level"], "L6", "{refused}");
+    assert!(has_reason(&refused, "diff_unavailable"), "{refused}");
+    assert!(refused["diff"].is_null(), "{refused}");
+    let _ = std::fs::remove_file(&index);
+
+    let config = repo.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    let rules = config.join("task-routing-rules.json");
+    std::fs::write(&rules, table_val.to_string()).unwrap();
+    let repacked = profile(&doc_args).1;
+    assert_eq!(repacked["input_sha256"], doc["input_sha256"]);
+    assert_eq!(repacked["evidence_sha256"], doc["evidence_sha256"]);
+    assert_ne!(repacked["policy_sha256"], doc["policy_sha256"]);
+    std::fs::write(rules, br#"{"schema":1,"schema":1}"#).unwrap();
+    let invalid_policy = profile(&doc_args).1;
+    assert_eq!(invalid_policy["level"], "L6");
+    assert_eq!(invalid_policy["risk"], "high");
+    assert!(has_reason(&invalid_policy, "invalid_policy"));
+    assert!(
+        services.commands_seen.borrow()[seen..]
+            .iter()
+            .all(|(_, argv)| argv[0..2] == ["git", "--no-replace-objects"]
+                && argv[2..14].chunks(2).all(|pair| pair[0] == "-c")
+                && argv[14] == "--no-pager"
+                && match argv[15].as_str() {
+                    "diff" =>
+                        argv[16] == "--text" && argv.contains(&"--diff-algorithm=myers".into()),
+                    "rev-parse" => argv[16..18] == ["--verify", "--quiet"],
+                    "cat-file" => argv[16] == "-t",
+                    _ => false,
+                })
+    );
+    assert_eq!(services.native_seen.borrow().len(), native_seen);
 }
 
 fn catalog_full_models_are_used_for_routing() {
