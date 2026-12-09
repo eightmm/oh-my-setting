@@ -22,6 +22,7 @@ pub mod intent;
 mod parallel;
 pub mod planning;
 pub mod receipt;
+pub mod review_allowance;
 pub mod runner;
 pub mod selectors;
 pub mod services;
