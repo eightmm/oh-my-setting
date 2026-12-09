@@ -31,6 +31,7 @@ pub mod providers;
 mod receipts;
 mod request_context;
 mod review;
+pub use review::discovery::section as review_discovery;
 mod review_red;
 pub mod safety;
 mod session;

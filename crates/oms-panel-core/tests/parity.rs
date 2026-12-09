@@ -647,18 +647,18 @@ fn council_catalog_shapes() {
     request.allow_partial = false;
 
     let mut fixed = policy.clone();
-    fixed.council.extra[0].model = "gemini-pro-orchestrator-argon".into();
+    fixed.council.extra[0].model = "gemini-pro-orchestrator".into();
     fixed.council.extra[0].effort.clear();
     let mut mixed = catalog.clone();
     mixed["providers"][3]["routable"] = json!([
         "gemini-4-carbon-high\tGemini 4 Carbon (High)",
-        "gemini-pro-orchestrator-argon\tOrchestrator Argon"
+        "gemini-pro-orchestrator\tOrchestrator"
     ]);
     *fake.catalog.borrow_mut() = Some(mixed);
     let plan = review::council_plan(Path::new("."), &request, &fixed, &fake, &STOP).unwrap();
     assert_eq!(
         plan["argv"][1],
-        "claude:effort=medium:model=sonnet,codex:effort=medium:model=gpt-6.2-terra,antigravity:effort=auto:model=gemini-pro-orchestrator-argon"
+        "claude:effort=medium:model=sonnet,codex:effort=medium:model=gpt-6.2-terra,antigravity:effort=auto:model=gemini-pro-orchestrator"
     );
     assert_eq!(plan["seat_routes"][0]["effort"], "medium");
     assert_eq!(plan["seat_routes"][2]["effort"], "");

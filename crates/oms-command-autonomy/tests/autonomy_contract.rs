@@ -3992,6 +3992,7 @@ struct Planner {
     issue_reads: std::sync::atomic::AtomicUsize,
     acceptance_checks: std::sync::atomic::AtomicUsize,
     discovery_metrics: Option<oms_command_autonomy::Result<serde_json::Value>>,
+    discovery_reviews: Option<serde_json::Value>,
 }
 /// Treats every gid as the caller's private group, as a host account proof would
 /// for a default user, so group-writable Git metadata under umask 0002 is trusted.
@@ -4038,6 +4039,11 @@ impl Services for Planner {
             && let Some(observed) = &self.discovery_metrics
         {
             return observed.clone();
+        }
+        if section == "reviews"
+            && let Some(observed) = &self.discovery_reviews
+        {
+            return Ok(observed.clone());
         }
         Err(oms_command_autonomy::Error::new(
             2,
@@ -4122,10 +4128,22 @@ impl Services for Planner {
                 .and_then(|pair| pair[1].to_str())
                 .unwrap_or("")
         };
+        // Linux MAX_ARG_STRLEN counts the terminating NUL: execve fails with
+        // E2BIG for any single argument of 131072 bytes or more.
+        assert!(
+            call.args.iter().all(|arg| arg.len() < 131072),
+            "{} argument exceeds the per-argument exec limit",
+            call.tool
+        );
+        let prompt = match option("--prompt-file") {
+            "" => option("--prompt").to_owned(),
+            path => fs::read_to_string(path).unwrap(),
+        };
+        let prompt = prompt.as_str();
         if call.tool == "peer-ask" {
             let providers = option("--providers").split(',').collect::<Vec<_>>();
             let rounds = option("--debate").parse().unwrap_or(0);
-            let (report, files) = council_fixture_for(option("--prompt"), &providers, rounds);
+            let (report, files) = council_fixture_for(prompt, &providers, rounds);
             let dir = Path::new(option("--artifact-dir"));
             for (name, bytes) in files {
                 write_private(&dir.join(name), &bytes);
@@ -4145,15 +4163,14 @@ impl Services for Planner {
             let path = Path::new(option("--artifact-dir")).join(&name);
             let mut answer = self.answer.lock().unwrap().clone();
             if answer == "grounded-fixture" {
-                let title = if option("--prompt").contains(r#""body":"Require audited red pixels""#)
-                {
+                let title = if prompt.contains(r#""body":"Require audited red pixels""#) {
                     "Verify audited red pixels"
                 } else {
                     "Issue requirements absent"
                 };
                 answer = ANSWER.replace("one", title);
             }
-            let mut raw = format!("# OMS agent-call\n\n- provider: {provider}\n- model: {model}\n- run: {run}\n- round: 0\n\n## Prompt\n\n{}\n\n## Output\n\n", option("--prompt")).into_bytes();
+            let mut raw = format!("# OMS agent-call\n\n- provider: {provider}\n- model: {model}\n- run: {run}\n- round: 0\n\n## Prompt\n\n{}\n\n## Output\n\n", prompt).into_bytes();
             let start = raw.len();
             raw.extend_from_slice(answer.as_bytes());
             raw.extend_from_slice(b"\n\n## Exit\n\n0\n");
@@ -4173,11 +4190,7 @@ impl Services for Planner {
             };
             return Ok((
                 0,
-                oms_command_plan::discussion::encode_agent_output(
-                    option("--prompt"),
-                    &run,
-                    &output,
-                )?,
+                oms_command_plan::discussion::encode_agent_output(prompt, &run, &output)?,
                 vec![],
             ));
         }
@@ -4240,6 +4253,7 @@ impl Repo {
             issue_reads: 0.into(),
             acceptance_checks: 0.into(),
             discovery_metrics: None,
+            discovery_reviews: None,
         }
     }
 }
@@ -4262,15 +4276,22 @@ fn intake(tool: &str, repo: &Repo, services: &Planner, args: &[&str]) -> (i32, S
     )
 }
 
-/// Consumer contract only: a fixed metrics section reaches the packet, prompt
-/// and citation check. Producer regressions are anchored by the native test
-/// `autonomy_metrics_discovery_reports_retained_evidence_and_gaps` in oms.
+/// Consumer contract only: fixed metrics and reviews sections reach the
+/// packet, prompt and citation check. Producer regressions are anchored by the
+/// native tests `autonomy_metrics_discovery_reports_retained_evidence_and_gaps`
+/// and `autonomy_reviews_discovery_binds_findings_to_current_sources` in oms.
+/// The reviews section is filled to its budget and the spec carries enough
+/// text that the planner prompt outgrows one exec argument (#771).
 #[test]
 fn discovery_metrics_reach_the_planner_prompt_and_citation_check() {
     if scrubbed_child("discovery_metrics_reach_the_planner_prompt_and_citation_check") {
         return;
     }
-    let repo = Repo::github("git@github.com:example-org/other.git", Some(SPEC));
+    let background = (0..1200)
+        .map(|n| format!("- Background note {n}: long review history stays advisory.\n"))
+        .collect::<String>();
+    let spec = format!("{SPEC}## Background\n{background}");
+    let repo = Repo::github("git@github.com:example-org/other.git", Some(&spec));
     let reference = format!("metrics:{}", value::hash(b"retained source fixture"));
     let candidate = |id: &str, reference: &str| {
         json!({
@@ -4280,8 +4301,14 @@ fn discovery_metrics_reach_the_planner_prompt_and_citation_check() {
             "expected_cost": "One check", "duplicate_disposition": "new",
         })
     };
+    let finding = "review:0123456789abcdef";
     let answer = json!({
-        "candidates": [candidate("recorded", &reference), candidate("invented", "metrics:unknown")],
+        "candidates": [
+            candidate("recorded", &reference),
+            candidate("invented", "metrics:unknown"),
+            candidate("reviewed", finding),
+            candidate("unreviewed", "review:fedcba9876543210"),
+        ],
         "tasks": [],
     });
     let mut planner = repo.planner(&answer.to_string());
@@ -4290,6 +4317,21 @@ fn discovery_metrics_reach_the_planner_prompt_and_citation_check() {
         "items": [{"kind": "retained-panel-aggregate", "ref": reference, "implementation":{"failed":1}}],
     });
     planner.discovery_metrics = Some(Ok(metrics.clone()));
+    let review = |reference: &str| {
+        json!({"kind": "historical-review-finding", "authority": "advisory-history",
+            "ref": reference, "basis": "stale", "severity": "blocking"})
+    };
+    let section = |items: &[serde_json::Value]| {
+        json!({"status": "available", "reason": null,
+            "coverage": {"complete": false, "selected": items.len()}, "items": items})
+    };
+    let mut items = vec![review(finding)];
+    while value::canonical(&section(&items)).unwrap().len() <= 65536 {
+        items.push(review(&format!("review:{:016x}", items.len())));
+    }
+    items.pop();
+    let reviews = section(&items);
+    planner.discovery_reviews = Some(reviews.clone());
     let (code, out, err) = intake("plan-from-spec", &repo, &planner, &["--discover"]);
     assert_eq!(code, 0, "{out}{err}");
     let report_path = |label| {
@@ -4299,15 +4341,22 @@ fn discovery_metrics_reach_the_planner_prompt_and_citation_check() {
     };
     let packet = json_file(report_path("plan-from-spec: evidence packet: "));
     assert_eq!(packet["sections"]["metrics"], metrics);
-    assert_eq!(packet["sections"]["reviews"]["status"], "unavailable");
+    assert_eq!(packet["sections"]["reviews"], reviews);
     let report = json_file(report_path("plan-from-spec: candidate report: "));
+    let statuses = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["disposition_status"].as_str().unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(
-        report["candidates"][0]["disposition_status"],
-        "eligible_no_task"
-    );
-    assert_eq!(
-        report["candidates"][1]["disposition_status"],
-        "unresolved_evidence_report_only"
+        statuses,
+        [
+            "eligible_no_task",
+            "unresolved_evidence_report_only",
+            "eligible_no_task",
+            "unresolved_evidence_report_only",
+        ]
     );
     let plan_dir = repo.0.join(".oms/plan");
     let transported = fs::read_dir(plan_dir).unwrap().any(|entry| {
@@ -4323,6 +4372,19 @@ fn discovery_metrics_reach_the_planner_prompt_and_citation_check() {
     assert!(
         transported,
         "the captured planner prompt must contain the packet"
+    );
+    let prompt_file = fs::read_dir(repo.0.join(".oms/plan"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("question.md"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let mode = fs::metadata(&prompt_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "the planner prompt file stays private");
+    let prompt = fs::read(prompt_file).unwrap();
+    assert!(
+        prompt.len() >= 131072,
+        "fixture must exceed one exec argument: {}",
+        prompt.len()
     );
     planner.discovery_metrics = Some(Err(oms_command_autonomy::Error::new(130, "interrupted")));
     let (code, _, _) = intake("plan-from-spec", &repo, &planner, &["--discover"]);

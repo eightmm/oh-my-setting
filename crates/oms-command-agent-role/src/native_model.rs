@@ -58,6 +58,49 @@ pub fn agy_base_model(model: &str) -> &str {
     split_agy_effort_suffix(model).map_or(model, |(base, _)| base)
 }
 
+/// Phase-2 policy excludes the Argon family, including its fixed profile.
+pub fn agy_excluded_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower
+        .split(['-', '/', '.', '_'])
+        .any(|part| part == "argon")
+}
+
+/// Check an exact selector without deriving or substituting a model.
+pub fn validate_agy_exact_selector(
+    model: &str,
+    selector: &str,
+    effort: &str,
+) -> Result<(), &'static str> {
+    if model.is_empty()
+        || selector.is_empty()
+        || agy_excluded_model(model)
+        || agy_excluded_model(selector)
+    {
+        return Err("excluded_or_missing_selector");
+    }
+    validate_effort("antigravity", model, effort)?;
+    validate_effort("antigravity", selector, effort)?;
+    if let Some(fixed) = fixed_effort_model("antigravity", model) {
+        return if selector == fixed {
+            Ok(())
+        } else {
+            Err("selector_mismatch")
+        };
+    }
+    let (base, suffix) = split_agy_effort_suffix(selector).ok_or("exact_selector_unknown")?;
+    validate_effort("antigravity", base, suffix)?;
+    if base != agy_base_model(model)
+        || (!normalized_effort(effort).is_empty() && suffix != normalized_effort(effort))
+    {
+        return Err("selector_effort_mismatch");
+    }
+    if is_agy_suffixed_selector(model) && model != selector {
+        return Err("selector_mismatch");
+    }
+    Ok(())
+}
+
 /// Derive the exact Antigravity CLI selector `<base>-<effort>` from a base
 /// model and effort. Fixed-effort models, already-suffixed selectors,
 /// `provider-default`, and empty/auto/unknown efforts are returned unchanged.

@@ -8,7 +8,7 @@
 pub mod adaptive;
 pub mod advisory;
 pub mod campaign;
-mod campaign_usage;
+pub mod campaign_usage;
 mod candidate;
 mod cli;
 pub mod conflicts;
