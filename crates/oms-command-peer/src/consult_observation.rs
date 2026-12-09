@@ -33,12 +33,21 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
     } else {
         ""
     };
-    let (plan, revision) = crate::auto_consult::plan_binding(&repo, task)?;
-    let record = json!({
+    let (plan, revision, lease_epoch) = crate::auto_consult::plan_binding_with_epoch(&repo, task)?;
+    let mut record = json!({
         "schema":1, "kind":"consult-observation", "request_id":id, "target":target,
         "reason":reason, "plan_id":plan, "task_id":task, "task_revision":revision,
         "provider_calls":0
     });
+    if let Some((operation, lease)) =
+        crate::dispatch_context::DispatchContext::consultation_binding()
+    {
+        record["operation_id"] = json!(operation);
+        record["lease_id"] = json!(lease);
+        if let Some(epoch) = lease_epoch {
+            record["lease_epoch"] = json!(epoch);
+        }
+    }
     let mut bytes =
         serde_json::to_vec(&record).map_err(|_| Error::new(2, "cannot serialize observation"))?;
     bytes.push(b'\n');

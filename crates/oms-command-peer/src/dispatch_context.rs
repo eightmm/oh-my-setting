@@ -28,12 +28,6 @@ pub struct PanelDispatch {
 
 impl DispatchContext {
     pub(crate) fn from_environment(cli_task: &str) -> Self {
-        let read = |key: &str| {
-            std::env::var(key)
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        };
         Self {
             task_id: if cli_task.is_empty() {
                 read("OMS_TASK_ID").unwrap_or_default()
@@ -57,6 +51,16 @@ impl DispatchContext {
                     continues: read("OMS_PANEL_CONTINUES"),
                 }),
         }
+    }
+
+    pub(crate) fn consultation_binding() -> Option<(String, String)> {
+        let context = Self::from_environment("");
+        let operation = read("OMS_OPERATION_ID")?;
+        let lease = read("OMS_PLAN_LEASE_ID")?;
+        (crate::storage::identifier(&context.task_id)
+            && crate::storage::identifier(&operation)
+            && crate::storage::identifier(&lease))
+        .then_some((operation, lease))
     }
 
     /// Projects only supplied metadata. The launch owner retains responsibility
@@ -133,6 +137,13 @@ impl DispatchContext {
             refs.set("panel_role", if read { "researcher" } else { "delegate" });
         }
     }
+}
+
+fn read(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 impl PanelDispatch {
