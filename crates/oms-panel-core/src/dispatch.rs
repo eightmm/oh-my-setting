@@ -1900,6 +1900,7 @@ mod tests {
                     effort: "medium".into(),
                     public_only: false,
                     access: None,
+                    id: None,
                 },
                 role: "builder".into(),
                 kind: "worker".into(),
