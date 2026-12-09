@@ -983,6 +983,43 @@ impl<'a> Plan<'a> {
         })
     }
 
+    /// Requeue an owner's exact Review after integration advances its base.
+    /// Preserve the old binding and repair count for replay and budget accounting.
+    pub fn requeue_candidate_on_base(
+        &self,
+        expected: &Value,
+        base: &str,
+        reference: &str,
+    ) -> Result<()> {
+        self.context.parent()?;
+        self.locked(true, None, || {
+            let id = expected.text("task_id");
+            let mut snapshot = self.load()?;
+            let mut task = snapshot.task(id)?.clone();
+            let candidate = candidate_review::current_candidate(self, id)?;
+            let old_base = expected.text("base_sha");
+            require(
+                candidate.evidence() == expected
+                    && candidate_review::required(&task)?
+                    && !self.context.owner_id.is_empty()
+                    && self.context.owner_id == expected.text("owner_id")
+                    && task.opt(candidate_review::ACCEPTANCE).is_none()
+                    && old_base != base
+                    && self.git().text(&["rev-parse", "HEAD"])? == base
+                    && self.git().text(&["symbolic-ref", "--quiet", "HEAD"])? == reference
+                    && !self.open_commit_intent(id, expected.text("lease_id"))?,
+                "base refresh requires the exact owned Review, current work ref and no open landing",
+            )?;
+            self.git().ancestor(old_base, base)?;
+            self.live_veto(&mut snapshot, &[id], "candidate base refresh", true)?;
+            self.record_candidate_closure(&mut task, "base-refresh", None)?;
+            clear_claim(&mut snapshot, &mut task)?;
+            task.set("updated", string(&self.context.ts))?;
+            snapshot.put(id, task)?;
+            self.save(&mut snapshot)
+        })
+    }
+
     /// Shared proof that a seeded repair candidate changes the retained one.
     pub fn seeded_change(&self, base: &str, seed: &[u8], candidate: &[u8]) -> Result<bool> {
         crate::repository::seeded_change(&self.git(), base, seed, candidate)
@@ -1945,6 +1982,9 @@ impl<'a> Plan<'a> {
         if !(t.text("state") == "claimed" || running && t.text("state") == "running") {
             return Ok(false);
         }
+        if candidate_review::required(t)? && t.opt("repair_feedback_sha256").is_some() {
+            return Ok(false);
+        }
         let Some(age) = age(t, now) else {
             return Ok(false);
         };
@@ -2108,7 +2148,20 @@ impl<'a> Plan<'a> {
             format!("task {id} is {state}; claim it first"),
         )?;
         self.lease(req, task)?;
+        self.require_repair_owner(req, task)?;
         task.set("state", string("running"))
+    }
+
+    fn require_repair_owner(&self, req: &Request, task: &Value) -> Result<()> {
+        if candidate_review::required(task)? && task.opt("repair_feedback_sha256").is_some() {
+            require(
+                !self.context.owner_id.is_empty()
+                    && self.context.owner_id == task.text("autopilot_owner_id")
+                    && req.value("lease-id")? == task.text("lease_id"),
+                "strict repair custody belongs to the owning autonomy recovery",
+            )?;
+        }
+        Ok(())
     }
 
     fn mutate(
@@ -2396,6 +2449,25 @@ impl<'a> Plan<'a> {
                 if ["claimed", "running", "review", "landing"].contains(&state.as_str()) {
                     self.lease(req, &t)?;
                 }
+                self.require_repair_owner(req, &t)?;
+                if state == "review" && candidate_review::required(&t)? {
+                    self.record_candidate_closure(&mut t, "blocked", None)?;
+                } else if candidate_review::required(&t)?
+                    && t.opt("repair_feedback_sha256").is_some()
+                {
+                    let closure = object([
+                        ("kind", string("candidate-repair-blocked")),
+                        ("id", t.get("id").clone()),
+                        ("owner_id", t.get("autopilot_owner_id").clone()),
+                        ("lease_id", t.get("lease_id").clone()),
+                        ("lease_epoch", t.get("lease_epoch").clone()),
+                        (
+                            "repair_feedback_sha256",
+                            t.get("repair_feedback_sha256").clone(),
+                        ),
+                    ]);
+                    history(&mut t, closure)?;
+                }
                 if t.get("completion_kind").truth() {
                     self.context.parent()?;
                     let kind = t.remove("completion_kind").unwrap();
@@ -2425,12 +2497,27 @@ impl<'a> Plan<'a> {
                     ),
                 )?;
                 self.lease(req, &t)?;
+                require(
+                    !candidate_review::required(&t)? || t.opt("repair_feedback_sha256").is_none(),
+                    "strict repair custody belongs to the owning autonomy recovery",
+                )?;
                 if req.has("expected-landing-receipt-sha256")
                     || t.opt(LANDING_REVIEW_SHA256).is_some()
                     || state == "landing" && candidate_review::required(&t)?
                 {
                     self.context.parent()?;
                     self.require_landing_transition(req, &s.plan, &t)?;
+                }
+                if state == "review" && candidate_review::required(&t)? {
+                    self.record_candidate_closure(&mut t, "released", None)?;
+                } else if state == "landing" && candidate_review::required(&t)? {
+                    let accepted =
+                        candidate_review::replay_acceptance(self, s.plan.text("plan_id"), &t)?;
+                    self.record_candidate_closure(
+                        &mut t,
+                        "landing-released",
+                        Some(accepted.frozen_task()),
+                    )?;
                 }
                 clear_claim(s, &mut t)?;
             }
@@ -2442,6 +2529,10 @@ impl<'a> Plan<'a> {
                 clear_claim(s, &mut t)?;
             }
             RecoverLease => {
+                require(
+                    !candidate_review::required(&t)? || t.opt("repair_feedback_sha256").is_none(),
+                    "strict repair custody belongs to the owning autonomy recovery",
+                )?;
                 let expected = req.value("expected-state")?;
                 require(
                     STATES.contains(&expected),
@@ -2488,6 +2579,32 @@ impl<'a> Plan<'a> {
             return Response::json(&issued);
         }
         Ok(Response::text(format!("plan: {id} -> {after}")))
+    }
+    fn record_candidate_closure(
+        &self,
+        task: &mut Value,
+        reason: &str,
+        frozen: Option<&Value>,
+    ) -> Result<()> {
+        let frozen = frozen.unwrap_or(task);
+        let raw = json::canonical(frozen)?;
+        screen(&raw)?;
+        let (snapshot, _) =
+            self.store
+                .immutable(crate::decision::CATALOG, &raw, ".json", MAX_JSON)?;
+        history(
+            task,
+            object([
+                ("kind", string("candidate-review-closed")),
+                ("reason", string(reason)),
+                ("ts", string(&self.context.ts)),
+                ("task_sha256", snapshot.get("sha256").clone()),
+                ("snapshot", snapshot),
+                ("lease_id", task.get("lease_id").clone()),
+                ("lease_epoch", task.get("lease_epoch").clone()),
+                ("owner_id", task.get("autopilot_owner_id").clone()),
+            ]),
+        )
     }
     pub(crate) fn lease(&self, req: &Request, t: &Value) -> Result<()> {
         let supplied = if req.has("lease-id") {
@@ -3229,6 +3346,11 @@ impl<'a> Plan<'a> {
             if !(state == "claimed"
                 || state == "running" && req.has("include-running")
                 || state == "review" && req.has("include-review"))
+            {
+                continue;
+            }
+            if candidate_review::required(&t)?
+                && (t.opt("repair_feedback_sha256").is_some() || state == "review")
             {
                 continue;
             }

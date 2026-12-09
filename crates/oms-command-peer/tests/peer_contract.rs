@@ -3625,13 +3625,24 @@ exec "$real_git" "$@"
                 fs::write(&index, unindexed).unwrap();
                 refuse(patch, sha, base, &[]);
                 fs::write(&index, &good_index).unwrap();
-                for field in ["attempt_id", "operation_id"] {
+                for field in ["event_id", "attempt_id", "operation_id", "lease_id"] {
                     let rows = oms_command_plan::storage::rows(&good_index).unwrap();
                     let changed = rows
                         .into_iter()
                         .flat_map(|mut row| {
                             if row.text("kind") == "delegate" {
-                                row.set(field, json::string("another-execution")).unwrap();
+                                if field == "lease_id" {
+                                    let mut binding = row.get("plan_binding").clone();
+                                    binding
+                                        .set(
+                                            field,
+                                            json::string(format!("lease_{}", "a".repeat(32))),
+                                        )
+                                        .unwrap();
+                                    row.set("plan_binding", binding).unwrap();
+                                } else {
+                                    row.set(field, json::string("another-execution")).unwrap();
+                                }
                             }
                             json::encoded(&row).unwrap()
                         })
@@ -3652,6 +3663,11 @@ exec "$real_git" "$@"
                 fs::write(&path, "changed candidate bytes").unwrap();
                 refuse(patch, sha, base, &[]);
                 fs::write(&path, bytes).unwrap();
+                let artifact = host.repo.join(delegate.get("artifact").text().unwrap());
+                let bytes = fs::read(&artifact).unwrap();
+                fs::write(&artifact, b"changed delegate artifact").unwrap();
+                refuse(patch, sha, base, &[]);
+                fs::write(&artifact, bytes).unwrap();
                 assert_eq!(fs::read(index).unwrap(), good_index);
                 assert_eq!(
                     fs::read_to_string(host.repo.join("tracked.txt")).unwrap(),
@@ -3674,6 +3690,21 @@ exec "$real_git" "$@"
                     };
                     let shown = query();
                     let fence = plan.landing_review_fence(&shown, base).unwrap();
+                    let active = host.repo.join(oms_command_plan::storage::ACTIVE);
+                    let mutate_task = |clean: &[u8], field: &str, replacement: &str| {
+                        let mut document: serde_json::Value =
+                            serde_json::from_slice(clean).unwrap();
+                        document["tasks"]["t1"][field] = replacement.into();
+                        fs::write(&active, serde_json::to_vec(&document).unwrap()).unwrap();
+                    };
+                    let changed_contracts = [
+                        ("title", "Changed task"),
+                        (
+                            "autopilot_owner_id",
+                            "owner_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        ),
+                        ("verify", "false"),
+                    ];
                     let encoded = String::from_utf8(fence.encode().unwrap()).unwrap();
                     let augmented = plan.check_landing_review(&fence).unwrap();
                     assert_eq!(
@@ -3694,6 +3725,12 @@ exec "$real_git" "$@"
                         .with("expected-review-executor-id", "")
                         .with("expected-review-executor-soul-sha256", "")
                         .with("expected-review-binding", &encoded);
+                    let review_plan = fs::read(&active).unwrap();
+                    for (field, replacement) in changed_contracts {
+                        mutate_task(&review_plan, field, replacement);
+                        assert!(plan.execute(&land).is_err(), "accepted changed {field}");
+                    }
+                    fs::write(&active, review_plan).unwrap();
                     plan.execute(&land).unwrap();
                     let landing = plan.load().unwrap().task("t1").unwrap().clone();
                     let receipt = json::receipt_digest(&landing).unwrap();
@@ -3728,6 +3765,12 @@ exec "$real_git" "$@"
                     assert!(plan.execute(&finish).is_err());
                     assert_eq!(plan.load().unwrap().task("t1").unwrap(), &landing);
                     fs::write(&landing_proof, &proof_bytes).unwrap();
+                    let landing_plan = fs::read(&active).unwrap();
+                    for (field, replacement) in changed_contracts {
+                        mutate_task(&landing_plan, field, replacement);
+                        assert!(plan.execute(&finish).is_err(), "finished changed {field}");
+                    }
+                    fs::write(&active, landing_plan).unwrap();
                     plan.execute(&finish).unwrap();
                     plan.execute(&finish).unwrap();
                     let done = plan.load().unwrap();

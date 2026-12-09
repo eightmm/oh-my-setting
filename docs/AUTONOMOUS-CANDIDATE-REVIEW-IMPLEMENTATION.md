@@ -312,7 +312,7 @@ A의 semantic PASS 전 land 호출 0, B로의 task 재결속 0, 중복 patch 적
 | repair 승인 후 crash/feedback 변조 | 원래 one-shot 유지; 변조 시 provider 호출 0 |
 | repair가 이전 후보/base와 같은 결과 | 성공 거부; 두 번째 repair 없음 |
 | provider/verifier cleanup unknown | custody 보존; 중복 worker 시작 없음 |
-| 사용자 취소/명시적 stop | 새 dispatch/land 0; 필요한 제한된 cleanup만 수행 |
+| 사용자 취소/명시적 stop | candidate-v1 계약의 strict task 하나라도 취소하면 전체 unattended run을 parent-stopped로 중단하고 해당 계약의 모든 task에 새 dispatch/land를 금지한다. 재개에는 새로 승인된 run이 필요하며 필요한 제한된 cleanup만 수행한다. |
 | sibling 통합으로 base 이동 | 새 후보 고정과 필요한 새 review; 기존 PASS 재사용 없음 |
 | review 중 겹치는 sibling scope | 충돌 작업 추가 배정 없음 |
 | direct land/finish에 proof 인자 생략 | strict task 거부; legacy 동작과 구분 |
