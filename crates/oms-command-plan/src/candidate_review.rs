@@ -5,9 +5,68 @@ use crate::repository::{self, ProductIndex, trim};
 use crate::storage::{MAX_JSON, MAX_PATCH, MAX_STREAM, Store};
 use crate::{DelegateBinding, Plan, Result, error, require};
 use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
 
 pub const PROOF_DIRECTORY: &str = ".oms/artifacts/candidate-review-proofs-v1";
 const INDEX: &str = ".oms/artifacts/index.jsonl";
+
+fn verifier_paths(command: &str, root: &Path) -> Result<BTreeSet<PathBuf>> {
+    // shlex handles quoting and escaping. Separate unquoted shell operators
+    // first so adjacent redirects and command separators are boundaries.
+    let mut input = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut word_start = true;
+    let mut comment = false;
+    for ch in command.chars() {
+        let mut next = ch;
+        if comment {
+            comment = ch != '\n';
+        } else if escaped {
+            escaped = false;
+            word_start &= ch == '\n';
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            word_start = false;
+        } else if ch == '#' && word_start {
+            comment = true;
+        } else if ";|&<>()`".contains(ch) {
+            next = ' ';
+            word_start = true;
+        } else {
+            word_start = matches!(ch, ' ' | '\t' | '\n');
+        }
+        input.push(next);
+    }
+    let words = shlex::split(&input).ok_or_else(|| error("invalid frozen verifier shell words"))?;
+    Ok(words
+        .iter()
+        .filter_map(|word| {
+            let mut path = PathBuf::new();
+            for part in Path::new(word).components() {
+                match part {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if !path.pop() && !path.has_root() {
+                            return None;
+                        }
+                    }
+                    _ => path.push(part),
+                }
+            }
+            if path.is_absolute() {
+                path = path.strip_prefix(root).ok()?.to_owned();
+            }
+            Some(path)
+        })
+        .collect())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
@@ -333,6 +392,11 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
     let matches =
         |path, pattern| oms_contract_markdown::scope::matches(path, pattern).unwrap_or(false);
     let allow_verifier_change = matches!(task.get("allow_verifier_change"), Value::Bool(true));
+    let verifier_paths = if allow_verifier_change {
+        BTreeSet::new()
+    } else {
+        verifier_paths(command, &source.context.execution_repo)?
+    };
     require(!paths.is_empty(), "candidate does not change the base tree")?;
     for raw in paths
         .strip_suffix(&[0])
@@ -351,7 +415,7 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
             "candidate patch changes a path outside its Plan scope",
         )?;
         require(
-            allow_verifier_change || !command.contains(path),
+            !verifier_paths.contains(Path::new(path)),
             "verifier-surface-changed: candidate changes a file named by the frozen verifier",
         )?;
     }
@@ -376,7 +440,12 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
     // Advisory review can still use its runtime review-depth configuration.
     let policy = json::parse(include_bytes!("../../../config/review-depth.json"))?;
     let depth = crate::review_depth::classify(&sizes, &review_diff, &policy)?;
-    let minimum_seats = if depth.get("spec_stage").truth() {
+    let instruction_change = depth
+        .get("paths")
+        .strings()?
+        .into_iter()
+        .any(crate::review_depth::candidate_instruction_path);
+    let minimum_seats = if depth.get("spec_stage").truth() || instruction_change {
         2
     } else {
         1
@@ -549,7 +618,8 @@ pub fn disposition(
         (Disposition::Inconclusive, "seat-launch-failed")
     } else if !independent
         || seats.iter().any(|seat| {
-            seat.get("execution") != &Value::Null && !seat.get("family_confirmed").truth()
+            seat.get("execution") != &Value::Null
+                && !matches!(seat.text("family_evidence"), "reported" | "pinned")
         })
     {
         (Disposition::Inconclusive, "independent-seats-unavailable")
@@ -1064,7 +1134,7 @@ fn validate_proof(
                 "account",
                 "execution",
                 "launch_failed",
-                "family_confirmed",
+                "family_evidence",
             ],
             &[],
         )?;
@@ -1073,11 +1143,16 @@ fn validate_proof(
         }
         require(
             matches!(seat.get("launch_failed"), Value::Bool(_))
-                && matches!(seat.get("family_confirmed"), Value::Bool(_)),
-            "candidate seat launch or served family status is missing",
+                && (seat.get("family_evidence") == &Value::Null
+                    || matches!(seat.text("family_evidence"), "reported" | "pinned")),
+            "invalid candidate seat launch or served family evidence",
         )?;
         let execution = seat.get("execution");
         if execution == &Value::Null {
+            require(
+                seat.get("family_evidence") == &Value::Null,
+                "unexecuted candidate seat has served family evidence",
+            )?;
             continue;
         }
         json::keys(
@@ -1121,7 +1196,7 @@ fn validate_proof(
                     && row.get("complete") == execution.get("complete")
                     && row.get("quality") == execution.get("quality")
                     && row.get("launch_failed") == seat.get("launch_failed")
-                    && row.get("family_confirmed") == seat.get("family_confirmed")
+                    && row.opt("family_evidence") == seat.opt("family_evidence")
                     && row.get("output_start") == execution.get("output_start")
                     && row.get("output_bytes") == execution.get("output_bytes")
             }) && seat_rows.next().is_none(),

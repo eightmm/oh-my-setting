@@ -83,6 +83,7 @@ Options:
                        Uses --task-id ID or OMS_TASK_ID. The owning repository
                        retains the proof and artifacts. Explicit provider
                        seats must meet risk and family independence checks.
+                       An explicitly pinned model establishes family when the provider omits its served model.
                        Exit 0 pass, 1 blocking verdict, 2 inconclusive, 130
                        cancelled. Dry run, export and incremental modes are
                        unavailable for a candidate.

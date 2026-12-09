@@ -1693,7 +1693,10 @@ pub(crate) fn call_routed(
         index_row.set("state", "timed_out");
     }
     if let Some((_, call)) = candidate {
-        index_row.set("family_confirmed", call.family_confirmed.get());
+        index_row.set(
+            "family_evidence",
+            call.family_evidence.get().map_or(V::Null, V::from),
+        );
         index_row.set("launch_failed", call.launched_cleanup.get().is_none());
         index_row.set("artifact_sha256", artifact_sha256.clone());
         index_row.set("account", route.account.clone());

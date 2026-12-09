@@ -2943,8 +2943,24 @@ exec "$real_git" "$@"
                         Some("bash") => {
                             self.verifies.fetch_add(1, Ordering::SeqCst);
                             *self.checkout.lock().unwrap() = Some(request.cwd.clone());
+                            if self.behavior == "verify-exclude" {
+                                fs::write(
+                                    self.host.repo.join(".git/info/exclude"),
+                                    "verifier-extra\n",
+                                )
+                                .unwrap();
+                            }
+                            if self.behavior == "verify-excludes-config" {
+                                git_at(
+                                    &request.cwd,
+                                    &["config", "core.excludesFile", "fixture-excludes"],
+                                );
+                            }
                             if let Some(script) = match self.behavior {
                                 "verify-mutation" => Some("printf changed > verifier-extra"),
+                                "verify-ignored" => Some(
+                                    "mkdir __pycache__ .pytest_cache && touch __pycache__/fixture .pytest_cache/fixture && sh verify-fixture.sh",
+                                ),
                                 "verify-fail" => Some("exit 9"),
                                 _ => None,
                             } {
@@ -3091,6 +3107,9 @@ exec "$real_git" "$@"
                     }
                     call.extend(extra.iter().map(OsString::from));
                     let stop = AtomicBool::new(false);
+                    let exclude = host.repo.join(".git/info/exclude");
+                    let prior_exclude =
+                        (behavior == "verify-exclude").then(|| fs::read(&exclude).unwrap());
                     let output = oms_command_peer::run_with_executor(
                         TOOL,
                         &call,
@@ -3099,6 +3118,12 @@ exec "$real_git" "$@"
                         &stop,
                         &reviewer,
                     );
+                    if let Some(prior) = prior_exclude {
+                        fs::write(exclude, prior).unwrap();
+                    }
+                    if behavior == "verify-excludes-config" {
+                        git_at(&host.repo, &["config", "--unset", "core.excludesFile"]);
+                    }
                     let checkout = reviewer.checkout.into_inner().unwrap();
                     if behavior == "cancel" {
                         assert!(stop.load(Ordering::Acquire));
@@ -3244,6 +3269,14 @@ exec "$real_git" "$@"
                         "verified-independent-pass",
                     ),
                     (
+                        "verify-ignored",
+                        CODEX,
+                        0,
+                        1,
+                        Disposition::Pass,
+                        "verified-independent-pass",
+                    ),
+                    (
                         "fail",
                         CODEX,
                         1,
@@ -3293,6 +3326,22 @@ exec "$real_git" "$@"
                     ),
                     (
                         "verify-mutation",
+                        CODEX,
+                        2,
+                        0,
+                        Disposition::Inconclusive,
+                        "verifier-mutated-checkout",
+                    ),
+                    (
+                        "verify-exclude",
+                        CODEX,
+                        2,
+                        0,
+                        Disposition::Inconclusive,
+                        "verifier-mutated-checkout",
+                    ),
+                    (
+                        "verify-excludes-config",
                         CODEX,
                         2,
                         0,
@@ -3426,6 +3475,14 @@ exec "$real_git" "$@"
                         let path = host.repo.join(reference.text("path"));
                         let bytes = fs::read(&path).unwrap();
                         let proof = json::parse(&bytes).unwrap();
+                        assert_eq!(
+                            proof.get("required_seats").array().unwrap()[0].text("family_evidence"),
+                            if behavior == "reported" {
+                                "reported"
+                            } else {
+                                "pinned"
+                            },
+                        );
                         let verification = host
                             .repo
                             .join(proof.get("verifier").get("artifact").text("path"));
@@ -3669,7 +3726,7 @@ exec "$real_git" "$@"
             for &mode in modes {
                 let repo = provider_repo();
                 repo.write("denied.txt", "unchanged\n");
-                repo.write(".gitignore", ".oms/\n");
+                repo.write(".gitignore", ".oms/\n__pycache__/\n.pytest_cache/\n");
                 repo.write(".agents/fixture", "original fixture instructions\n");
                 repo.write("tests/fixture.txt", "original fixture test\n");
                 repo.write("verify-fixture.sh", r#"test "$(cat tracked.txt)" = changed && test "$(git show :tracked.txt)" = changed && test "$(git show HEAD:tracked.txt)" = baseline"#);
@@ -3708,7 +3765,8 @@ exec "$real_git" "$@"
                 )
                 .unwrap();
                 let frozen_verify = match mode {
-                    "candidate-verifier-command" => "test -s tracked.txt",
+                    "candidate-verifier-command" => "true;test -s './tracked.txt';true",
+                    "candidate" => "test -n tracked.txt.backup;sh verify-fixture.sh",
                     mode if mode.starts_with("candidate") => "sh verify-fixture.sh",
                     _ => "test -s tracked.txt",
                 };
@@ -7545,6 +7603,7 @@ fn review_depth_preserves_risk_globs() {
             "hooks.json",
             "AGENTS.md",
             "nested/CLAUDE.md",
+            "rules/guide.md",
             "nested/rules/guide.md",
             ".claude/instructions",
             ".codex/instructions",
@@ -7579,12 +7638,13 @@ fn review_depth_preserves_risk_globs() {
             ("scripts/lib/hook_state.py", true),
             ("crates/oms-command-room/src/lib.rs", false),
             ("hooks.json", false),
-            ("AGENTS.md", true),
-            ("nested/CLAUDE.md", true),
-            ("nested/rules/guide.md", true),
-            (".claude/instructions", true),
-            (".codex/instructions", true),
-            (".agents/instructions", true),
+            ("AGENTS.md", false),
+            ("nested/CLAUDE.md", false),
+            ("rules/guide.md", true),
+            ("nested/rules/guide.md", false),
+            (".claude/instructions", false),
+            (".codex/instructions", false),
+            (".agents/instructions", false),
         ] {
             repo.write(path, "changed\n");
             let value = advice();

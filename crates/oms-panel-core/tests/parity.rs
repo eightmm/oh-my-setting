@@ -37,10 +37,6 @@ struct Fake {
     plans: RefCell<Vec<Vec<OsString>>>,
     fail_plan: RefCell<bool>,
     publication: RefCell<Vec<u8>>,
-    publication_calls: std::cell::Cell<usize>,
-    replace_artifacts_on_publication: std::cell::Cell<usize>,
-    retirement_calls: std::cell::Cell<usize>,
-    fail_retirement: std::cell::Cell<bool>,
     land_calls: std::cell::Cell<usize>,
 }
 impl PeerExecutor for Fake {
@@ -127,7 +123,6 @@ impl Services for Fake {
         record: &Value,
         _: &AtomicBool,
     ) -> Result<Option<Value>> {
-        self.retirement_calls.set(self.retirement_calls.get() + 1);
         let plan: Value =
             serde_json::from_slice(&std::fs::read(repo.join(".oms/plan/tasks.json")).unwrap())
                 .unwrap();
@@ -150,11 +145,6 @@ impl Services for Fake {
             rows.iter().any(|row| row["kind"] == "panel-accept"
                 && row["patch_sha256"] == record["patch_sha256"])
         );
-        if self.fail_retirement.get() {
-            return Err(Error::new(
-                "fixture custody writer interrupted after acceptance",
-            ));
-        }
         Ok(Some(json!({"status":"retired"})))
     }
     fn command(
@@ -429,24 +419,12 @@ impl Services for Fake {
     }
     fn publication_receipt(
         &self,
-        repo: &Path,
+        _: &Path,
         _: &Path,
         _: &str,
         _: &str,
         _: &AtomicBool,
     ) -> Result<Vec<u8>> {
-        let call = self.publication_calls.get() + 1;
-        self.publication_calls.set(call);
-        if call == self.replace_artifacts_on_publication.get() {
-            let artifacts = repo.join(".oms/artifacts");
-            let prev = repo.join(".oms/artifacts-prev");
-            let _ = std::fs::remove_dir_all(&prev);
-            std::fs::rename(&artifacts, &prev).unwrap();
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&artifacts)
-                .unwrap();
-        }
         Ok(self.publication.borrow().clone())
     }
     fn host_absent(&self, _: &Path, _: &Value) -> Result<bool> {
