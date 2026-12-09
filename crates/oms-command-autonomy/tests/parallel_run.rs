@@ -1061,7 +1061,7 @@ fn cancelled_candidate_contract_is_not_dispatched() {
     let request = Request::new(Action::Show).with("id", "b");
     let context = Context::from_environment_at(&request, &repo.0, &repo.0, None).unwrap();
     let canonical = Plan::open(context, &mock, &stop).unwrap();
-    for action in [Action::Claim, Action::Repair, Action::Land, Action::Finish] {
+    for action in [Action::Claim, Action::Repair, Action::Land] {
         let error = canonical
             .execute(
                 &Request::new(action)
@@ -1075,6 +1075,14 @@ fn cancelled_candidate_contract_is_not_dispatched() {
             error.message
         );
     }
+    let error = canonical
+        .execute(&Request::new(Action::Finish).with("id", "b"))
+        .unwrap_err();
+    assert!(
+        error.message.contains("accepted proof"),
+        "{}",
+        error.message
+    );
     let error = oms_command_plan::candidate_review::expected_candidate(&canonical, "b")
         .err()
         .unwrap();
