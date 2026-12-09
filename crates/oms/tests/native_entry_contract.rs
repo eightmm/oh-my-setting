@@ -3365,6 +3365,26 @@ fn native_autopilot_parks_a_stale_parallel_candidate_with_insufficient_budget() 
 }
 
 #[test]
+fn native_autopilot_fixed_policy_runs_the_frozen_pair_with_one_writer() {
+    unattended_candidate("fixed-1");
+}
+
+#[test]
+fn native_autopilot_fixed_policy_overlaps_two_writers_with_deterministic_admission() {
+    unattended_candidate("fixed-2");
+}
+
+#[test]
+fn native_autopilot_fixed_policy_never_dispatches_conflicting_scopes_together() {
+    unattended_candidate("fixed-conflict");
+}
+
+#[test]
+fn native_autopilot_fixed_policy_publishes_one_bound_draft_and_replays_locally() {
+    unattended_candidate("fixed-publish");
+}
+
+#[test]
 fn native_autopilot_replays_an_old_pass_only_to_close_its_base_drift_reservation() {
     unattended_candidate("reviewed-drift");
 }
@@ -3378,6 +3398,151 @@ fn native_autopilot_refreshes_repaired_candidate_after_base_drift() {
 fn native_autopilot_refuses_second_repair_after_base_refresh() {
     unattended_candidate("repaired-drift-second-failure");
 }
+
+/// A genuine stale proof for the fixed pair: t2's PASS on t1's landed commit
+/// goes stale when a sibling lands first. The owner is restored to that
+/// review moment (prepared t2 intent, t1 landing only) and resumed; recovery
+/// must re-review the same patch on the moved base, never admit the old PASS.
+fn stale_fixed_pass(
+    f: &Landing,
+    log: &std::path::Path,
+    starts: &std::path::Path,
+    index: &[serde_json::Value],
+    old_pass: &serde_json::Value,
+    run: &dyn Fn() -> (i32, String, String),
+    rows: &dyn Fn(&std::path::Path) -> Vec<serde_json::Value>,
+) {
+    let calls = rows(log);
+    let entries = rows(starts).len();
+    let old_base = f.git(&["rev-parse", "HEAD^"]);
+    assert_eq!(old_pass["review"]["candidate"]["base"], old_base);
+    let finished = f.git(&["rev-parse", "HEAD"]);
+    let work_ref = f.git(&["symbolic-ref", "HEAD"]);
+    f.git(&["switch", "--detach", &old_base]);
+    // A distinct blob whose checked content (trailing newlines dropped) stays `good`.
+    std::fs::write(f.repo.join("a.txt"), "good\n\n").unwrap();
+    f.git(&["add", "a.txt"]);
+    f.git(&["commit", "-qm", "integrate a sibling before t2 lands"]);
+    let moved = f.git(&["rev-parse", "HEAD"]);
+    f.git(&["update-ref", &work_ref, &moved, &finished]);
+    f.git(&["switch", work_ref.strip_prefix("refs/heads/").unwrap()]);
+    std::fs::copy(
+        log.with_extension("b-review"),
+        f.repo.join(".oms/plan/tasks.json"),
+    )
+    .unwrap();
+    let progress = f.repo.join(".oms/plan/progress.jsonl");
+    let prepared = rows(&progress)
+        .into_iter()
+        .find(|row| {
+            row["kind"] == "commit-intent" && row["phase"] == "prepared" && row["task_id"] == "t2"
+        })
+        .unwrap();
+    let mut crashed = rows(&log.with_extension("b-progress"));
+    crashed.push(prepared.clone());
+    write_native_rows(&progress, &crashed);
+    std::fs::copy(
+        log.with_extension("driving"),
+        f.repo.join(".oms/plan/autopilot-run.json"),
+    )
+    .unwrap();
+    let artifact_path = f.repo.join(".oms/artifacts/index.jsonl");
+    let verdict = index
+        .iter()
+        .position(|row| row["event_id"] == old_pass["event_id"])
+        .unwrap();
+    write_native_rows(&artifact_path, &index[..=verdict]);
+    let landings = f.repo.join(".oms/landings.jsonl");
+    let records = rows(&landings);
+    let a_landing = &records.iter().find(|row| row["task"] == "t1").unwrap()["landing_id"];
+    let before_b: Vec<_> = records
+        .iter()
+        .filter(|row| row["landing_id"] == *a_landing)
+        .cloned()
+        .collect();
+    write_native_rows(&landings, &before_b);
+
+    let (code, out, err) = run();
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        rows(&progress)
+            .iter()
+            .any(|r| r["intent_id"] == prepared["intent_id"] && r["phase"] == "abandoned")
+    );
+    let b = &serde_json::from_slice::<serde_json::Value>(
+        &std::fs::read(f.repo.join(".oms/plan/tasks.json")).unwrap(),
+    )
+    .unwrap()["tasks"]["t2"];
+    assert_eq!(b["state"], "done");
+    assert_eq!(
+        f.git(&["rev-list", "--count", &format!("{moved}..HEAD")]),
+        "1"
+    );
+    for event in ["intent", "complete"] {
+        assert_eq!(
+            rows(&landings)
+                .iter()
+                .filter(|row| row["task"] == "t2" && row["event"] == event)
+                .count(),
+            1,
+            "t2 landing {event}"
+        );
+    }
+    let new_review = rows(&artifact_path)
+        .into_iter()
+        .rev()
+        .find(|row| row["kind"] == "review-outcome" && row["task_id"] == "t2")
+        .unwrap();
+    let (prior, current) = (
+        &old_pass["review"]["candidate"],
+        &new_review["review"]["candidate"],
+    );
+    assert_eq!(prior["patch_sha256"], current["patch_sha256"]);
+    assert_eq!(current["base"], moved, "re-proven on the sibling's commit");
+    assert_ne!(prior["result_tree"], current["result_tree"]);
+    assert_eq!(current["result_tree"], f.git(&["rev-parse", "HEAD^{tree}"]));
+    assert_ne!(new_review["operation_id"], old_pass["operation_id"]);
+    assert_eq!(
+        b["candidate_review_acceptance"]["outcome_event_id"],
+        new_review["event_id"]
+    );
+    assert_eq!(f.git(&["show", "HEAD:b.txt"]), "good");
+    let recovered_entries = rows(starts);
+    let recovery = &recovered_entries[entries..];
+    let roles: Vec<_> = recovery
+        .iter()
+        .filter(|r| r["event"] == "entry")
+        .map(|entry| {
+            let start = recovery
+                .iter()
+                .find(|r| r["pid"] == entry["pid"] && r["event"] == "start")
+                .expect("every recovery entry must reach its prompt");
+            start["role"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(roles, ["worker", "review", "review"]);
+    let recovered = rows(log);
+    assert_eq!(
+        recovered[calls.len()..]
+            .iter()
+            .map(|row| row["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["worker", "review", "review"]
+    );
+}
+
+/// The one base tree all AE-08 fixed-policy runs commit; any fixture byte
+/// change must update it.
+const FIXED_POLICY_BASE_TREE: &str = "e64099f4ab95846f6b381e5aa66b650701d65f91";
+/// AE-08 fixed-policy verifier bodies; every paired run commits exactly these.
+const FIXED_POLICY_CHECKS: [(&str, &str); 3] = [
+    ("a.sh", "test \"$(cat a.txt)\" = good\n"),
+    ("b.sh", "test \"$(cat b.txt)\" = good\n"),
+    (
+        "check.sh",
+        "test \"$(cat a.txt)\" = good && test \"$(cat b.txt)\" = good\n",
+    ),
+];
 
 fn unattended_candidate(mode: &str) {
     use std::os::unix::fs::PermissionsExt;
@@ -3393,19 +3558,45 @@ fn unattended_candidate(mode: &str) {
     } else {
         mode
     };
+    // AE-08 fixed-policy pair: `fixed-1`/`fixed-2` differ only in --max-writers;
+    // `fixed-conflict` overlaps the two scopes; `fixed-publish` adds --draft-pr.
+    let fixed = mode.starts_with("fixed-");
     let f = Landing::new();
     f.provider_config();
     std::fs::create_dir(f.repo.join("tests")).unwrap();
     std::fs::write(f.repo.join("b.txt"), "b\n").unwrap();
-    std::fs::write(
-        f.repo.join("tests/check.sh"),
-        "test \"$(cat a.txt)\" != a || test \"$(cat b.txt)\" != b\n",
-    )
-    .unwrap();
-    std::fs::write(f.repo.join("PROJECT.md"), "# Project\n## Status\n- State: confirmed\n## Project\n- Goal: deliver a semantically correct result\n## Verification\n- Required checks: `bash tests/check.sh`\n- Required check files: tests/check.sh\n## Scope\n- Scope defaults: a.txt, b.txt\n## Acceptance\n- The native checks pass and the result is correct\n").unwrap();
+    let verifier_log = f.f.0.join("candidate-verifier.jsonl");
+    let verifier = f.f.0.join("candidate-verifier");
+    if fixed {
+        // Tracked bytes name the logger only through the environment, so the
+        // paired runs commit one identical base tree. Each invocation logs a
+        // start row before its check and an exit row from the trap; a start
+        // without an exit is a killed invocation that still counts.
+        for (name, check) in FIXED_POLICY_CHECKS {
+            std::fs::write(
+                f.repo.join("tests").join(name),
+                format!("\"$CANDIDATE_VERIFIER\" start \"$0\" 0 || exit 97\ntrap '\"$CANDIDATE_VERIFIER\" exit \"$0\" $?' EXIT\n{check}"),
+            )
+            .unwrap();
+        }
+    } else {
+        std::fs::write(
+            f.repo.join("tests/check.sh"),
+            "test \"$(cat a.txt)\" != a || test \"$(cat b.txt)\" != b\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(f.repo.join("PROJECT.md"), format!("# Project\n## Status\n- State: confirmed\n## Project\n- Goal: deliver a semantically correct result\n## Verification\n- Required checks: `bash tests/check.sh`\n- Required check files: tests/check.sh{}\n## Scope\n- Scope defaults: a.txt, b.txt\n## Acceptance\n- The native checks pass and the result is correct\n", if fixed { ", tests/a.sh, tests/b.sh" } else { "" })).unwrap();
     f.git(&["add", "PROJECT.md", "tests", "b.txt"]);
     f.git(&["commit", "-qm", "freeze the unattended fixture"]);
     let base = f.git(&["rev-parse", "HEAD"]);
+    if fixed {
+        assert_eq!(
+            f.git(&["rev-parse", "HEAD^{tree}"]),
+            FIXED_POLICY_BASE_TREE,
+            "every paired run starts from the same source tree"
+        );
+    }
     let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|p| p.join("python3"))
         .find(|p| p.is_file())
@@ -3413,13 +3604,25 @@ fn unattended_candidate(mode: &str) {
     let script = format!(
         "#!{}\n{}",
         python.display(),
-        r#"import json, os, pathlib, sys
+        r#"import json, os, pathlib, sys, time
+role='review' if pathlib.Path(sys.argv[0]).name=='codex' else None
+target=None
+def mark(event):
+    row={'event':event,'pid':os.getpid(),'role':role,'target':target if role=='worker' else None}
+    for path in (os.environ['CANDIDATE_STARTS'],os.environ['CANDIDATE_ORDER']):
+        with open(path,'a') as out: out.write(json.dumps(row)+'\n')
+# Process entry precedes stdin EOF: a child killed before its prompt ends still counts.
+mark('entry')
 prompt=sys.stdin.read()
+mode=os.environ['CANDIDATE_CASE']
+role='review' if pathlib.Path(sys.argv[0]).name=='codex' else 'planner' if 'Decompose remaining work into at most' in prompt else 'worker'
+target='b.txt' if 'Write the correct result to b.txt.' in prompt else 'a.txt'
+mark('start')
 file=pathlib.Path('a.txt')
 prior=file.read_text().strip()
 owner=pathlib.Path(os.environ['CANDIDATE_OWNER'])
 outer=(owner/'a.txt').read_text().strip()
-mode=os.environ['CANDIDATE_CASE']
+fixed=mode.startswith('fixed-')
 log=pathlib.Path(os.environ['CANDIDATE_LOG'])
 plan=owner/'.oms/plan/tasks.json'
 tasks=json.loads(plan.read_text())['tasks'] if plan.exists() else {}
@@ -3437,6 +3640,11 @@ if pathlib.Path(sys.argv[0]).name=='codex':
     if mode in ('reviewed-drift','repaired-drift') and tasks.get('t2',{}).get('state')=='review' and (mode!='repaired-drift' or pathlib.Path('b.txt').read_text().strip()=='good') and not log.with_suffix('.b-review').exists():
         log.with_suffix('.b-review').write_bytes(plan.read_bytes())
         log.with_suffix('.b-progress').write_bytes(progress.read_bytes())
+    # The fixed pair keeps t2's review moment on t1's landed commit for the stale-PASS probe.
+    if mode in ('fixed-1','fixed-2') and tasks.get('t2',{}).get('state')=='review' and tasks.get('t1',{}).get('state')=='done' and not log.with_suffix('.b-review').exists():
+        log.with_suffix('.b-review').write_bytes(plan.read_bytes())
+        log.with_suffix('.b-progress').write_bytes(progress.read_bytes())
+        log.with_suffix('.driving').write_bytes((owner/'.oms/plan/autopilot-run.json').read_bytes())
     b_bad=mode=='repaired-drift' and (pathlib.Path('b.txt').read_text().strip()=='bad-b' or (owner/'.oms/fail-refreshed').exists())
     blocked=prior=='bad' or b_bad or (mode=='second-failure' and pathlib.Path('b.txt').read_text().strip()=='b')
     if blocked:
@@ -3451,11 +3659,30 @@ if pathlib.Path(sys.argv[0]).name=='codex':
     print(json.dumps({'type':'turn.completed','usage':{'input_tokens':1,'output_tokens':1}}))
 elif 'Decompose remaining work into at most' in prompt:
     role='planner'
-    planned=[{'id':'t1','title':'Fix the first output','brief':'Write the correct result to a.txt.','allowed':['a.txt'],'verify':'bash tests/check.sh','depends':[]}]
-    if mode in ('pass','parallel','parallel-budget','malformed-seat','reviewed-drift','repaired-drift','second-failure'):
+    planned=[{'id':'t1','title':'Fix the first output','brief':'Write the correct result to a.txt.','allowed':['a.txt'],'verify':'bash tests/a.sh' if fixed else 'bash tests/check.sh','depends':[]}]
+    if fixed:
+        # The frozen independent pair; the conflict variant only widens t2's paths onto t1's.
+        planned.append({'id':'t2','title':'Fix the second output','brief':'Write the correct result to b.txt.','allowed':['a.txt','b.txt'] if mode=='fixed-conflict' else ['b.txt'],'verify':'bash tests/b.sh','depends':[]})
+    elif mode in ('pass','parallel','parallel-budget','malformed-seat','reviewed-drift','repaired-drift','second-failure'):
         planned.append({'id':'t2','title':'Fix the second output','brief':'Write the correct result to b.txt.','allowed':['b.txt'],'verify':'bash tests/check.sh','depends':[] if mode.startswith('parallel') or mode=='second-failure' else ['t1']})
     answer=json.dumps({'tasks':planned})
     print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':answer}))
+elif fixed:
+    if mode=='fixed-2':
+        deadline=time.monotonic()+float(os.environ['CANDIDATE_WAIT'])
+        pathlib.Path(str(log)+'.'+target+'.started').write_text('started\n')
+        peer=pathlib.Path(str(log)+'.'+('a.txt' if target=='b.txt' else 'b.txt')+'.started')
+        while not peer.exists() and time.monotonic()<deadline: time.sleep(.02)
+        assert peer.exists(), 'both writers must start before either finishes'
+        def sibling():
+            try: return json.loads(plan.read_text())['tasks']['t2']['state']
+            except (OSError, ValueError, KeyError): return None
+        # Invert the finish order: the first-dispatched writer ends only after
+        # the controller has recorded its later sibling's finished candidate.
+        while target=='a.txt' and sibling() not in ('review','done') and time.monotonic()<deadline: time.sleep(.02)
+        assert target=='b.txt' or sibling() in ('review','done'), 'the second writer must finish first'
+    pathlib.Path(target).write_text('good\n')
+    print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'wrote the task result'}))
 else:
     role='worker'
     if 'Write the correct result to b.txt.' in prompt:
@@ -3470,6 +3697,7 @@ else:
     print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'wrote the task result'}))
 with log.open('a') as out:
     out.write(json.dumps({'role':role,'prior':prior,'outer':outer,'landings':landing_rows,'acceptances':acceptances,'states':{i:t['state'] for i,t in tasks.items()}})+'\n')
+mark('exit')
 if role=='review' and mode=='cancelled-seat':
     sys.exit(130)
 "#
@@ -3479,7 +3707,42 @@ if role=='review' and mode=='cancelled-seat':
         std::fs::write(&file, &script).unwrap();
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    std::fs::write(
+        &verifier,
+        format!(
+            "#!{}\n{}",
+            python.display(),
+            r#"import json, os, pathlib, sys, time
+def read(name):
+    try: return pathlib.Path(name).read_text().strip()
+    except OSError: return None
+progress=pathlib.Path(os.environ['CANDIDATE_OWNER'])/'.oms/plan/progress.jsonl'
+acceptances=sum(r['kind']=='acceptance' for r in map(json.loads, progress.read_text().splitlines())) if progress.exists() else 0
+row={'event':sys.argv[1],'pid':os.getppid(),'acceptances':acceptances,'script':sys.argv[2],'cwd':os.environ.get('PWD') or os.getcwd(),'a':read('a.txt'),'b':read('b.txt'),'exit':int(sys.argv[3]),'seat':'OMS_AUTOPILOT_OWNER_ID' in os.environ}
+for path in (os.environ['CANDIDATE_VERIFIER_LOG'],os.environ['CANDIDATE_ORDER']):
+    with open(path,'a') as out: out.write(json.dumps(row)+'\n')
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let gh = f.f.0.join("fake-gh");
+    let gh_log = f.f.0.join("gh-calls.log");
+    if mode == "fixed-publish" {
+        f.publication_transport(&python, &gh, &gh_log);
+    }
     let log = f.f.0.join("candidate-calls.jsonl");
+    let starts = f.f.0.join("candidate-starts.jsonl");
+    let order = f.f.0.join("candidate-order.jsonl");
+    // The fixed pair pins one provider wall from the suite call bound; the
+    // rendezvous wait stays below it so a missed overlap fails visibly.
+    let bound = std::env::var("OMS_TEST_CALL_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(120);
+    let wait = (bound / 2).max(1).to_string();
+    let wall = format!("{bound}s");
     let invoke = |args: &[&str]| {
         f.oms_env(
             args,
@@ -3487,14 +3750,25 @@ if role=='review' and mode=='cancelled-seat':
                 ("CANDIDATE_OWNER", f.repo.to_str().unwrap()),
                 ("CANDIDATE_CASE", mode),
                 ("CANDIDATE_LOG", log.to_str().unwrap()),
+                ("CANDIDATE_STARTS", starts.to_str().unwrap()),
+                ("CANDIDATE_ORDER", order.to_str().unwrap()),
+                ("CANDIDATE_VERIFIER", verifier.to_str().unwrap()),
+                ("CANDIDATE_VERIFIER_LOG", verifier_log.to_str().unwrap()),
+                ("CANDIDATE_WAIT", &wait),
+                ("OMS_GH_BIN", gh.to_str().unwrap()),
             ],
         )
     };
     let parallel = mode.starts_with("parallel");
     let fallback = mode.starts_with("route-");
     let serial = matches!(mode, "pass" | "reviewed-drift" | "repaired-drift");
-    let success = serial || mode == "parallel";
-    let (code, out, err) = invoke(&[
+    let success = serial || mode == "parallel" || fixed;
+    let writers = if parallel || matches!(mode, "fixed-2" | "fixed-conflict") {
+        "2"
+    } else {
+        "1"
+    };
+    let mut propose = vec![
         "autopilot",
         "propose",
         "--unattended",
@@ -3524,19 +3798,24 @@ if role=='review' and mode=='cancelled-seat':
             "parallel" => "7",
             "parallel-budget" => "6",
             "repair-budget" => "2",
+            _ if fixed => "10",
             _ => "4",
         },
         "--max-writers",
-        if parallel { "2" } else { "1" },
+        writers,
         "--initial-tasks",
-        if serial || parallel || matches!(mode, "malformed-seat" | "second-failure") {
+        if serial || parallel || fixed || matches!(mode, "malformed-seat" | "second-failure") {
             "2"
         } else {
             "1"
         },
         "--provider-timeout",
-        "30s",
-    ]);
+        if fixed { &wall } else { "30s" },
+    ];
+    if mode == "fixed-publish" {
+        propose.push("--draft-pr");
+    }
+    let (code, out, err) = invoke(&propose);
     assert_eq!(code, 4, "{out}{err}");
     let read = |path: &str| -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(f.repo.join(path)).unwrap()).unwrap()
@@ -3552,6 +3831,8 @@ if role=='review' and mode=='cancelled-seat':
             receipt["proposal"]["sha256"].as_str().unwrap(),
         ])
     };
+    let owner_refs_before = (mode == "fixed-publish")
+        .then(|| f.git(&["for-each-ref", "--format=%(refname) %(objectname)"]));
     let (code, out, err) = run();
     assert_eq!(code, if success { 0 } else { 3 }, "{out}{err}");
     let rows = |path: &std::path::Path| -> Vec<serde_json::Value> {
@@ -3570,6 +3851,673 @@ if role=='review' and mode=='cancelled-seat':
         .filter(|r| r["review"]["proof"].is_object())
         .collect();
     let workers: Vec<_> = index.iter().filter(|r| r["kind"] == "delegate").collect();
+    if fixed {
+        let writers: i64 = writers.parse().unwrap();
+        let by_role = |rows: &[serde_json::Value]| {
+            let mut tally = std::collections::BTreeMap::<String, usize>::new();
+            for row in rows.iter().filter(|r| r["event"] == "start") {
+                *tally
+                    .entry(row["role"].as_str().unwrap().into())
+                    .or_default() += 1;
+            }
+            tally
+        };
+        // One verifier invocation is its start row paired by pid with the next
+        // exit row; a start left open is a killed invocation and still counts.
+        let invocations = |rows: &[serde_json::Value]| {
+            let mut open = std::collections::BTreeMap::<i64, usize>::new();
+            let mut paired: Vec<(serde_json::Value, Option<serde_json::Value>)> = Vec::new();
+            for row in rows {
+                let pid = row["pid"].as_i64().unwrap();
+                if row["event"] == "start" {
+                    assert!(open.insert(pid, paired.len()).is_none(), "{rows:?}");
+                    paired.push((row.clone(), None));
+                } else {
+                    let at = open.remove(&pid).expect("verifier exit without a start");
+                    assert_eq!(
+                        (&paired[at].0["script"], &paired[at].0["cwd"]),
+                        (&row["script"], &row["cwd"])
+                    );
+                    paired[at].1 = Some(row.clone());
+                }
+            }
+            paired
+        };
+        // Purpose from the verifier's tree: owner tree (acceptance, goal review,
+        // draft), candidate checkout (worker and candidate gate) or landing admission.
+        let verifiers = |rows: &[serde_json::Value]| {
+            let mut tally = std::collections::BTreeMap::<String, [usize; 3]>::new();
+            for (start, exit) in invocations(rows) {
+                let cwd = std::path::Path::new(start["cwd"].as_str().unwrap());
+                let place = if cwd == f.repo {
+                    "owner"
+                } else if cwd.starts_with(f.repo.join(".oms/tmp")) {
+                    "candidate"
+                } else if cwd.starts_with(f.f.0.join("tmp")) {
+                    "landing"
+                } else {
+                    "unknown"
+                };
+                let script = start["script"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("tests/");
+                tally.entry(format!("{place}:{script}")).or_default()[match exit {
+                    Some(exit) if exit["exit"] == 0 => 0,
+                    Some(_) => 1,
+                    None => 2,
+                }] += 1;
+            }
+            tally
+                .into_iter()
+                .map(|(k, [pass, fail, killed])| {
+                    (
+                        k,
+                        serde_json::json!({"pass": pass, "fail": fail, "killed": killed}),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>()
+        };
+        let gh_calls = || -> Vec<String> {
+            std::fs::read_to_string(&gh_log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+        let started = rows(&starts);
+        let checked = rows(&verifier_log);
+        let published = gh_calls();
+        let (mut live, mut peak) = (0i64, 0i64);
+        let worker_events: Vec<_> = started.iter().filter(|r| r["role"] == "worker").collect();
+        for row in &worker_events {
+            live += if row["event"] == "start" { 1 } else { -1 };
+            peak = peak.max(live);
+        }
+        assert_eq!(
+            peak,
+            writers.min(if mode == "fixed-conflict" { 1 } else { 2 }),
+            "{started:?}"
+        );
+        assert_eq!(live, 0, "every writer ended: {started:?}");
+        assert_eq!(receipt["contract"]["max_writers"], writers);
+        // The two-writer window really ran; the conflicting task was held out of it.
+        let window = |n: usize| format!("plan-run: parallel started={n} failed=0 writers=2");
+        match mode {
+            "fixed-2" => assert!(out.contains(&window(2)), "{out}{err}"),
+            "fixed-conflict" => assert!(
+                out.contains(&window(1)) && !out.contains(&window(2)),
+                "{out}{err}"
+            ),
+            _ => assert!(!out.contains("plan-run: parallel"), "{out}{err}"),
+        }
+        let expected = [
+            ("planner", 1),
+            ("review", 3),
+            ("worker", if mode == "fixed-2" { 3 } else { 2 }),
+        ];
+        assert_eq!(
+            by_role(&started),
+            expected.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            "{out}{err}"
+        );
+        // Every provider child that entered (before reading its prompt) reached
+        // its prompt and exited; a duplicate killed before stdin EOF shows here.
+        let mut children = std::collections::BTreeMap::<i64, Vec<&str>>::new();
+        for row in &started {
+            let pid = row["pid"].as_i64().unwrap();
+            let seen = children.entry(pid).or_default();
+            if row["event"] == "entry" {
+                assert!(seen.is_empty() || seen.ends_with(&["exit"]), "{started:?}");
+                seen.clear();
+            }
+            seen.push(row["event"].as_str().unwrap());
+        }
+        assert!(
+            children.values().all(|e| e == &["entry", "start", "exit"]),
+            "{started:?}"
+        );
+        assert_eq!(
+            started.iter().filter(|r| r["event"] == "entry").count(),
+            started.iter().filter(|r| r["event"] == "start").count(),
+            "{started:?}"
+        );
+        let paired = invocations(&checked);
+        assert!(
+            !paired.is_empty() && paired.iter().all(|(_, exit)| exit.is_some()),
+            "every verifier start has its exit: {checked:?}"
+        );
+        let ordered = rows(&order);
+        let position = |row: &serde_json::Value| ordered.iter().position(|r| r == row).unwrap();
+        let outputs = |row: &serde_json::Value| {
+            (
+                row["script"].clone(),
+                row["a"].clone(),
+                row["b"].clone(),
+                row["exit"].clone(),
+            )
+        };
+        let good = (
+            serde_json::json!("tests/check.sh"),
+            serde_json::json!("good"),
+            serde_json::json!("good"),
+            serde_json::json!(0),
+        );
+        // Owner-tree runs by purpose: Plan acceptances, then exactly one
+        // goal-review mechanical check (the only one launched from the
+        // autopilot owner's review seat), then one fresh Plan acceptance, and
+        // for a draft only the publication's own two verifier runs after it.
+        let owner: Vec<_> = paired
+            .iter()
+            .filter(|(start, _)| start["cwd"] == f.repo.to_str().unwrap())
+            .collect();
+        assert!(
+            owner
+                .iter()
+                .all(|(start, _)| start["script"] == "tests/check.sh"),
+            "{checked:?}"
+        );
+        let seats: Vec<_> = (0..owner.len())
+            .filter(|i| owner[*i].0["seat"] == true)
+            .collect();
+        assert_eq!(seats.len(), 1, "one goal-review check: {checked:?}");
+        let seat = seats[0];
+        let drafts = if mode == "fixed-publish" { 2 } else { 0 };
+        assert_eq!(
+            owner.len(),
+            seat + 2 + drafts,
+            "after the goal-review check: one fresh Plan acceptance and only draft runs: {checked:?}"
+        );
+        let fresh = owner[seat + 1];
+        let goal_review = started
+            .iter()
+            .rfind(|r| r["event"] == "start" && r["role"] == "review")
+            .unwrap();
+        let seat_exit = owner[seat].1.as_ref().unwrap();
+        assert!(
+            position(goal_review) < position(&owner[seat].0)
+                && position(seat_exit) < position(&fresh.0),
+            "the fresh Plan acceptance starts after the whole-goal review check: {checked:?}"
+        );
+        assert_eq!(outputs(seat_exit), good, "{checked:?}");
+        assert_eq!(
+            outputs(fresh.1.as_ref().unwrap()),
+            good,
+            "final combined verification sees both outputs at the owner: {checked:?}"
+        );
+        let tail: Vec<_> = paired[paired.len() - 1 - drafts..]
+            .iter()
+            .map(|(start, _)| position(start))
+            .collect();
+        assert_eq!(
+            tail,
+            owner[seat + 1..]
+                .iter()
+                .map(|(start, _)| position(start))
+                .collect::<Vec<_>>(),
+            "nothing but draft verification follows the fresh acceptance: {checked:?}"
+        );
+        for (_, exit) in &owner[seat + 2..] {
+            assert_eq!(outputs(exit.as_ref().unwrap()), good);
+        }
+        assert_eq!(f.git(&["show", "HEAD:a.txt"]), "good");
+        assert_eq!(f.git(&["show", "HEAD:b.txt"]), "good");
+        let accepted: Vec<_> = rows(&f.repo.join(".oms/plan/progress.jsonl"))
+            .into_iter()
+            .filter(|r| r["kind"] == "acceptance")
+            .collect();
+        let ledger = accepted.len();
+        let status = |exit: &Option<serde_json::Value>| {
+            if exit.as_ref().unwrap()["exit"] == 0 {
+                "pass"
+            } else {
+                "fail"
+            }
+        };
+        assert_eq!(
+            accepted
+                .iter()
+                .map(|r| r["status"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            owner[..seat]
+                .iter()
+                .chain([&fresh])
+                .map(|(_, exit)| status(exit))
+                .collect::<Vec<_>>(),
+            "each Plan acceptance row has exactly one verifier run, in order: {checked:?}"
+        );
+        let last_acceptance = accepted.last().unwrap();
+        assert_eq!(
+            (&last_acceptance["status"], &last_acceptance["base_sha"]),
+            (&"pass".into(), &f.git(&["rev-parse", "HEAD"]).into())
+        );
+        assert_eq!(
+            fresh.0["acceptances"].as_u64().unwrap() as usize + 1,
+            accepted.len(),
+            "the final acceptance is recorded after the goal review and fresh verifier"
+        );
+        let landed: Vec<_> = rows(&f.repo.join(".oms/landings.jsonl"))
+            .into_iter()
+            .filter(|row| row["event"] == "complete")
+            .map(|row| row["task"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            landed,
+            ["t1", "t2"],
+            "admission follows task id, not finish order"
+        );
+        let commits = f.git(&["rev-list", "--count", &format!("{base}..HEAD")]);
+        assert_eq!(commits, "2");
+        let delegated = |id: &str| -> Vec<&serde_json::Value> {
+            workers
+                .iter()
+                .copied()
+                .filter(|r| r["task_id"] == id)
+                .collect()
+        };
+        let (a, b) = (delegated("t1"), delegated("t2"));
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0]["base_sha"], base);
+        let b_review = reviews.iter().rev().find(|r| r["task_id"] == "t2").unwrap();
+        assert_eq!(
+            b_review["review"]["candidate"]["base"],
+            f.git(&["rev-parse", "HEAD^"])
+        );
+        assert_eq!(
+            b_review["review"]["candidate"]["result_tree"],
+            f.git(&["rev-parse", "HEAD^{tree}"])
+        );
+        assert_eq!(
+            plan["tasks"]["t2"]["candidate_review_acceptance"]["outcome_event_id"],
+            b_review["event_id"]
+        );
+        if mode == "fixed-2" {
+            // Physical overlap, then the inverted finish: t2's writer ends first.
+            assert_eq!(
+                worker_events
+                    .iter()
+                    .take(3)
+                    .map(|r| (r["event"].as_str().unwrap(), r["target"].as_str().unwrap()))
+                    .filter(|(event, _)| *event == "exit")
+                    .collect::<Vec<_>>(),
+                [("exit", "b.txt")],
+                "{started:?}"
+            );
+            // The sibling candidate proven on the old base is never admitted:
+            // the same patch is re-proven on t1's landed commit.
+            assert_eq!(b.len(), 2, "{out}{err}");
+            assert_eq!(b[0]["base_sha"], base);
+            assert_eq!(b[1]["base_sha"], f.git(&["rev-parse", "HEAD^"]));
+            assert_eq!(b[0]["patch_sha256"], b[1]["patch_sha256"]);
+            assert!(
+                !reviews
+                    .iter()
+                    .any(|r| r["review"]["candidate"]["base"] == base && r["task_id"] == "t2")
+            );
+        } else {
+            assert_eq!(b.len(), 1, "{out}{err}");
+            assert_eq!(b[0]["base_sha"], f.git(&["rev-parse", "HEAD^"]));
+        }
+        let remote = f.f.0.join("remote.git");
+        let remote_refs = || {
+            f.git_in(
+                &remote,
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            )
+        };
+        // Every rewritten remote call, in order, as its original argv.
+        let remote_calls = || -> Vec<Vec<String>> {
+            std::fs::read_to_string(f.f.0.join("git-remote.log"))
+                .unwrap()
+                .lines()
+                .map(|line| line.split('\t').map(str::to_owned).collect())
+                .collect()
+        };
+        let git_verb = |args: &Vec<String>| -> String {
+            let mut it = args.iter();
+            while let Some(arg) = it.next() {
+                if arg == "-c" || arg == "-C" {
+                    it.next();
+                } else if !arg.starts_with('-') {
+                    return arg.clone();
+                }
+            }
+            String::new()
+        };
+        let owner_state = || {
+            (
+                f.git(&["rev-parse", "HEAD"]),
+                f.git(&["rev-list", "--count", "HEAD"]),
+                f.git(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+                std::fs::read(f.repo.join(".oms/landings.jsonl")).unwrap(),
+                std::fs::read(f.repo.join(".oms/plan/tasks.json")).unwrap(),
+            )
+        };
+        let receipt_path = f.repo.join(".oms/plan/autopilot-run.json");
+        let terminal = std::fs::read(&receipt_path).unwrap();
+        let finished: serde_json::Value = serde_json::from_slice(&terminal).unwrap();
+        assert_eq!(finished["stage"], "done");
+        let creates = published
+            .iter()
+            .filter(|c| c.starts_with("pr create "))
+            .count();
+        if mode == "fixed-publish" {
+            assert_eq!(creates, 1, "{published:?}");
+            assert!(
+                published.iter().all(|c| [
+                    "repo view ",
+                    "api --method GET ",
+                    "pr list ",
+                    "pr create "
+                ]
+                .iter()
+                .any(|verb| c.starts_with(verb))),
+                "no ready, merge or other GitHub effect: {published:?}"
+            );
+            assert!(
+                published
+                    .iter()
+                    .any(|c| c.starts_with("pr create ") && c.contains(" --draft "))
+            );
+            assert!(finished["contract"].get("land").is_none());
+            let publication = &finished["publication"];
+            let head = f.git(&["rev-parse", "HEAD"]);
+            assert_eq!(publication["request"]["head_sha"], head);
+            assert_eq!(
+                publication["request"]["tree_sha"],
+                f.git(&["rev-parse", "HEAD^{tree}"])
+            );
+            assert_eq!(publication["request"]["branch"], finished["branch"]);
+            assert_eq!(
+                publication["pr"],
+                serde_json::json!({"number": 1, "url": "https://github.com/example/project/pull/1"})
+            );
+            let intents: Vec<_> = std::fs::read_dir(f.repo.join(".oms/publish"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+                .collect();
+            assert_eq!(intents.len(), 1, "{intents:?}");
+            let intent =
+                oms_command_landing::V::parse(&std::fs::read(&intents[0]).unwrap()).unwrap();
+            assert_eq!(
+                publication["intent_sha256"],
+                oms_command_landing::review::immutable_digest(&intent).unwrap()
+            );
+            let intent: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&intents[0]).unwrap()).unwrap();
+            assert_eq!(
+                (&intent["phase"], &intent["pr_number"], &intent["head_sha"]),
+                (&"complete".into(), &1.into(), &head.clone().into())
+            );
+            assert_eq!(
+                f.git_in(&f.f.0.join("remote.git"), &["rev-parse", "refs/heads/main"]),
+                base,
+                "publication never moves the target branch"
+            );
+            let pr: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(gh_log.with_extension("log.pr")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                (&pr["isDraft"], &pr["headRefOid"]),
+                (&true.into(), &head.clone().into())
+            );
+            let branch = format!("refs/heads/{}", finished["branch"].as_str().unwrap());
+            let owner_refs = || f.git(&["for-each-ref", "--format=%(refname) %(objectname)"]);
+            let mut expected: std::collections::BTreeMap<String, String> = owner_refs_before
+                .as_ref()
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let (name, oid) = line.split_once(' ').unwrap();
+                    (name.to_owned(), oid.to_owned())
+                })
+                .collect();
+            expected.insert(branch.clone(), head.clone());
+            let tracking = format!(
+                "refs/remotes/origin/{}",
+                finished["branch"].as_str().unwrap()
+            );
+            let actual = owner_refs();
+            if actual
+                .lines()
+                .any(|line| line.starts_with(&format!("{tracking} ")))
+            {
+                expected.insert(tracking, head.clone());
+            }
+            let expected_refs = expected
+                .into_iter()
+                .map(|(name, oid)| format!("{name} {oid}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                actual, expected_refs,
+                "only the reviewed branch and its tracking ref may move"
+            );
+            assert_eq!(
+                f.git_in(&f.f.0.join("remote.git"), &["rev-parse", &branch]),
+                head,
+                "the pushed source is exactly the reviewed head"
+            );
+            assert_eq!(
+                (&pr["headRefName"], &pr["baseRefName"]),
+                (&finished["branch"], &"main".into())
+            );
+            assert_eq!(
+                last_acceptance["run_id"], publication["request"]["acceptance"]["run_id"],
+                "the draft binds the fresh post-review acceptance"
+            );
+            assert!(
+                !gh_log.with_extension("log.refused").exists()
+                    && !f.f.0.join("git-refused.log").exists(),
+                "no foreign repository, URL or GitHub call was attempted"
+            );
+            assert_eq!(
+                remote_refs(),
+                format!("refs/heads/main {base}\n{branch} {head}"),
+                "the remote gained exactly the reviewed source branch"
+            );
+            let calls = remote_calls();
+            assert!(
+                calls
+                    .iter()
+                    .all(|c| ["ls-remote", "push", "fetch", "remote"]
+                        .contains(&git_verb(c).as_str())),
+                "{calls:?}"
+            );
+            let pushes: Vec<_> = calls.iter().filter(|c| git_verb(c) == "push").collect();
+            assert_eq!(pushes.len(), 1, "{calls:?}");
+            assert_eq!(
+                pushes[0][pushes[0].len() - 2..],
+                [
+                    "https://github.com/example/project.git".to_owned(),
+                    format!("{head}:{branch}")
+                ],
+                "one creation-only push of the reviewed head: {calls:?}"
+            );
+            assert!(
+                pushes[0].contains(&format!("--force-with-lease={branch}:")),
+                "{calls:?}"
+            );
+        } else {
+            assert!(published.is_empty() && finished.get("publication").is_none());
+        }
+        let settled = owner_state();
+        let published_remote = (mode == "fixed-publish").then(|| (remote_refs(), remote_calls()));
+        let (code, again, again_err) = run();
+        assert_eq!(
+            code, 0,
+            "completed-owner replay succeeds: {again}{again_err}"
+        );
+        assert!(again.contains("autopilot: done"), "{again}{again_err}");
+        let stale = invoke(&[
+            "autopilot",
+            "run",
+            "--proposal",
+            receipt["proposal"]["path"].as_str().unwrap(),
+            "--expected-proposal-sha256",
+            &"0".repeat(64),
+        ]);
+        assert_eq!(stale.0, 2, "{stale:?}");
+        assert!(
+            stale
+                .2
+                .contains("differs from the exact parent-reviewed binding"),
+            "{stale:?}"
+        );
+        assert_eq!(
+            std::fs::read(&receipt_path).unwrap(),
+            terminal,
+            "same terminal receipt"
+        );
+        assert_eq!(
+            owner_state(),
+            settled,
+            "replay moves no commit, ref, landing or task"
+        );
+        let replayed = rows(&starts);
+        assert_eq!(
+            replayed, started,
+            "replay adds no planner, worker or review start"
+        );
+        let rechecked = rows(&verifier_log);
+        assert_eq!(rechecked, checked, "replay runs no verifier");
+        assert_eq!(gh_calls(), published, "replay adds no GitHub call");
+        assert!(
+            !verifiers(&rechecked)
+                .keys()
+                .any(|k| k.starts_with("unknown:")),
+            "every verifier invocation has a derivable purpose: {rechecked:?}"
+        );
+        if let Some(before) = published_remote {
+            assert_eq!(
+                (remote_refs(), remote_calls()),
+                before,
+                "replay adds no remote mutation"
+            );
+            // The fakes refuse what the run never attempted: a foreign
+            // repository or URL, an unexpected GitHub call and the GitHub URL
+            // reached through the configured remote name.
+            let probe = |program: &std::path::Path, args: &[&str]| {
+                let mut command = Command::new(program);
+                f.env(&mut command);
+                let out = command.args(args).current_dir(&f.repo).output().unwrap();
+                (
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            };
+            let git = f.tools.join("git");
+            for (program, args, code) in [
+                (
+                    &gh,
+                    &["pr", "list", "--repo", "github.com/other/project"][..],
+                    57,
+                ),
+                (
+                    &gh,
+                    &[
+                        "pr",
+                        "list",
+                        "--repo",
+                        "github.com/example/project",
+                        "--repo=github.com/other/project",
+                    ],
+                    57,
+                ),
+                (
+                    &gh,
+                    &[
+                        "pr",
+                        "list",
+                        "--repo",
+                        "github.com/example/project",
+                        "-R",
+                        "github.com/other/project",
+                    ],
+                    57,
+                ),
+                (&git, &["push", ".", "HEAD:refs/heads/extra"], 97),
+                (
+                    &git,
+                    &["push", "../remote.git", "HEAD:refs/heads/extra"],
+                    97,
+                ),
+                (
+                    &gh,
+                    &["pr", "merge", "1", "--repo", "github.com/example/project"],
+                    57,
+                ),
+                (
+                    &git,
+                    &["ls-remote", "https://github.com/other/project.git"],
+                    97,
+                ),
+            ] {
+                assert_eq!(probe(program, args).0, Some(code), "{args:?}");
+            }
+            let named = probe(&git, &["ls-remote", "origin"]);
+            assert!(
+                named.0 != Some(0) && named.1.contains("transport 'https' not allowed"),
+                "{named:?}"
+            );
+            assert_eq!(
+                rows(&gh_log.with_extension("log.refused"))
+                    .iter()
+                    .map(|r| r["why"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>(),
+                [
+                    "foreign repository",
+                    "foreign repository",
+                    "foreign repository",
+                    "unexpected call"
+                ]
+            );
+            assert_eq!(
+                std::fs::read_to_string(f.f.0.join("git-refused.log")).unwrap(),
+                ".\n../remote.git\nhttps://github.com/other/project.git\n"
+            );
+            assert_eq!(remote_refs(), before.0);
+            assert!(
+                remote_calls().len() > before.1.len(),
+                "every probe is logged"
+            );
+            assert_eq!(
+                owner_state(),
+                settled,
+                "refused probes do not alter owner refs"
+            );
+        }
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "fixture": "ae08-fixed-policy",
+                "run": mode,
+                "max_writers": writers,
+                "provider_starts": by_role(&started),
+                "replay_provider_starts": by_role(&replayed[started.len()..]),
+                "verifier_invocations": verifiers(&checked),
+                "replay_verifier_invocations": verifiers(&rechecked[checked.len()..]),
+                "owner_verifier_purposes": {
+                    "plan_acceptance": seat,
+                    "goal_review": 1,
+                    "fresh_final_acceptance": 1,
+                    "draft_publication": drafts,
+                },
+                "acceptance_ledger_rows": ledger,
+                "peak_writers": peak,
+                "admitted_order": landed,
+                "commits": 2,
+                "base_tree": FIXED_POLICY_BASE_TREE,
+                "pr_creates": creates,
+                "github_calls": published.len(),
+            })
+        );
+        if matches!(mode, "fixed-1" | "fixed-2") {
+            stale_fixed_pass(&f, &log, &starts, &index, b_review, &run, &rows);
+        }
+        return;
+    }
     if fallback {
         assert_eq!(
             (workers.len(), reviews.len(), calls.len()),
@@ -5032,6 +5980,139 @@ impl Landing {
                 .unwrap();
             }
         }
+    }
+    /// Fake GitHub transport for native draft publication: `origin` names a
+    /// GitHub URL whose Git traffic reaches a local bare clone, and `gh`
+    /// (`OMS_GH_BIN`) logs argv and answers from one created-PR state file.
+    /// The Git wrapper logs transport and remote calls to `git-remote.log`,
+    /// refuses foreign push destinations and remote URLs into `git-refused.log` and allows only the
+    /// file transport; `gh` refuses any other repository or call into
+    /// `<log>.refused`.
+    fn publication_transport(
+        &self,
+        python: &std::path::Path,
+        gh: &std::path::Path,
+        log: &std::path::Path,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let url = "https://github.com/example/project.git";
+        let bare = self.f.0.join("remote.git");
+        self.git(&["clone", "-q", "--bare", ".", bare.to_str().unwrap()]);
+        self.git(&["remote", "add", "origin", url]);
+        let git = self.tools.join("git");
+        let real = std::fs::canonicalize(&git).unwrap();
+        std::fs::remove_file(&git).unwrap();
+        let wrapper = r#"#!@BASH@
+export GIT_ALLOW_PROTOCOL=file
+args=() verb= skip=0
+for a in "$@"; do
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    if [ -z "$verb" ]; then
+        case "$a" in
+            -c|-C|--git-dir|--work-tree|--namespace) skip=1 ;;
+            -*) ;;
+            *) verb=$a ;;
+        esac
+    fi
+done
+case "$verb" in push|fetch|remote|ls-remote) (IFS=$'\t'; printf '%s\n' "$*" >> '@LOG@') ;; esac
+if [ "$verb" = push ]; then
+    found=0 destination=
+    for a in "$@"; do
+        if [ "$found" = 0 ]; then [ "$a" = push ] && found=1; continue; fi
+        case "$a" in
+            --) continue ;;
+            --force-with-lease=*|--porcelain|--set-upstream|-u|--quiet|-q|--verbose|-v|--no-verify|--no-signed|--no-follow-tags|--recurse-submodules=no) continue ;;
+            -*) printf '%s\n' "$a" >> '@REFUSED@'; exit 97 ;;
+            *) destination=$a; break ;;
+        esac
+    done
+    if [ "$destination" != '@URL@' ]; then
+        printf '%s\n' "$destination" >> '@REFUSED@'
+        exit 97
+    fi
+fi
+for a in "$@"; do
+    if [ "$a" = '@URL@' ]; then
+        args+=('@BARE@')
+    elif [[ $a == *://* || $a =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+: ]]; then
+        printf '%s\n' "$a" >> '@REFUSED@'
+        exit 97
+    else
+        args+=("$a")
+    fi
+done
+exec '@REAL@' "${args[@]}"
+"#
+        .replace(
+            "@BASH@",
+            &std::fs::canonicalize(self.tools.join("bash"))
+                .unwrap()
+                .display()
+                .to_string(),
+        )
+        .replace("@URL@", url)
+        .replace("@BARE@", &bare.display().to_string())
+        .replace(
+            "@REFUSED@",
+            &self.f.0.join("git-refused.log").display().to_string(),
+        )
+        .replace(
+            "@LOG@",
+            &self.f.0.join("git-remote.log").display().to_string(),
+        )
+        .replace("@REAL@", &real.display().to_string());
+        std::fs::write(&git, wrapper).unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!(
+            "#!{}\n{}",
+            python.display(),
+            r#"import json, pathlib, subprocess, sys
+args=sys.argv[1:]
+with open(@LOG@,'a') as out: out.write(' '.join(args)+'\n')
+pr=pathlib.Path(@LOG@+'.pr')
+REPO='github.com/example/project'
+def refuse(why):
+    with open(@LOG@+'.refused','a') as out: out.write(json.dumps({'why':why,'args':args})+'\n')
+    sys.exit(57)
+def value(name):
+    if name=='--repo' and repos: return repos[0]
+    if args.count(name)!=1 or args.index(name)+1>=len(args): refuse('need exactly one '+name)
+    return args[args.index(name)+1]
+repos=[]
+for i, arg in enumerate(args):
+    if arg in ('--repo','-R'):
+        if i+1>=len(args): refuse('foreign repository')
+        repos.append(args[i+1])
+    elif arg.startswith('--repo='):
+        repos.append(arg.split('=',1)[1])
+    elif arg.startswith('-R') and arg!='-R':
+        repos.append(arg[2:])
+if any(repo!=REPO for repo in repos): refuse('foreign repository')
+def tip(ref):
+    found=subprocess.run([@GIT@,'--git-dir',@BARE@,'rev-parse','--verify','--quiet',ref],capture_output=True,text=True)
+    if found.returncode: refuse('missing remote ref '+ref)
+    return found.stdout.strip()
+verb=' '.join(args[:2])
+if verb=='repo view' and args[2:4]==[REPO,'--json']:
+    print(json.dumps({'nameWithOwner':'example/project','viewerPermission':'WRITE'}))
+elif args==['api','--method','GET','-H','Accept: application/vnd.github+json','user']:
+    print(json.dumps({'login':'fixture'}))
+elif verb=='pr list' and value('--repo')==REPO:
+    print('['+pr.read_text()+']' if pr.exists() else '[]')
+elif verb=='pr create' and value('--repo')==REPO and '--draft' in args and value('--base')=='main' and not pr.exists():
+    head,base=value('--head'),value('--base')
+    pr.write_text(json.dumps({'number':1,'url':'https://github.com/example/project/pull/1','state':'OPEN','isDraft':True,'isCrossRepository':False,'headRefName':head,'headRefOid':tip('refs/heads/'+head),'baseRefName':base,'baseRefOid':tip('refs/heads/'+base),'title':value('--title'),'body':pathlib.Path(value('--body-file')).read_text(),'author':{'login':'fixture'}}))
+    print('https://github.com/example/project/pull/1')
+else:
+    refuse('unexpected call')
+"#
+            .replace("@LOG@", &format!("{:?}", log.display().to_string()))
+            .replace("@GIT@", &format!("{:?}", real.display().to_string()))
+            .replace("@BARE@", &format!("{:?}", bare.display().to_string()))
+        );
+        std::fs::write(gh, script).unwrap();
+        std::fs::set_permissions(gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     fn env(&self, command: &mut Command) {
         command
