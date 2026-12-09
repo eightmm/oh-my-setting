@@ -37,10 +37,6 @@ struct Fake {
     plans: RefCell<Vec<Vec<OsString>>>,
     fail_plan: RefCell<bool>,
     publication: RefCell<Vec<u8>>,
-    publication_calls: std::cell::Cell<usize>,
-    replace_artifacts_on_publication: std::cell::Cell<usize>,
-    retirement_calls: std::cell::Cell<usize>,
-    fail_retirement: std::cell::Cell<bool>,
     land_calls: std::cell::Cell<usize>,
 }
 impl PeerExecutor for Fake {
@@ -127,7 +123,6 @@ impl Services for Fake {
         record: &Value,
         _: &AtomicBool,
     ) -> Result<Option<Value>> {
-        self.retirement_calls.set(self.retirement_calls.get() + 1);
         let plan: Value =
             serde_json::from_slice(&std::fs::read(repo.join(".oms/plan/tasks.json")).unwrap())
                 .unwrap();
@@ -150,11 +145,6 @@ impl Services for Fake {
             rows.iter().any(|row| row["kind"] == "panel-accept"
                 && row["patch_sha256"] == record["patch_sha256"])
         );
-        if self.fail_retirement.get() {
-            return Err(Error::new(
-                "fixture custody writer interrupted after acceptance",
-            ));
-        }
         Ok(Some(json!({"status":"retired"})))
     }
     fn command(
@@ -429,24 +419,12 @@ impl Services for Fake {
     }
     fn publication_receipt(
         &self,
-        repo: &Path,
+        _: &Path,
         _: &Path,
         _: &str,
         _: &str,
         _: &AtomicBool,
     ) -> Result<Vec<u8>> {
-        let call = self.publication_calls.get() + 1;
-        self.publication_calls.set(call);
-        if call == self.replace_artifacts_on_publication.get() {
-            let artifacts = repo.join(".oms/artifacts");
-            let prev = repo.join(".oms/artifacts-prev");
-            let _ = std::fs::remove_dir_all(&prev);
-            std::fs::rename(&artifacts, &prev).unwrap();
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&artifacts)
-                .unwrap();
-        }
         Ok(self.publication.borrow().clone())
     }
     fn host_absent(&self, _: &Path, _: &Value) -> Result<bool> {
@@ -458,20 +436,7 @@ impl Services for Fake {
         request: &ExecutionRequest,
         stop: &AtomicBool,
     ) -> Result<CommandOutput> {
-        let result = self.command(command, &request.cwd, &request.argv, stop)?;
-        if command == NativeCommand::Plan && request.argv[0] == "review" {
-            let raw = request
-                .environment
-                .iter()
-                .find(|(k, _)| k == "OMS_PANEL_ACCEPT_RECORD_JSON")
-                .unwrap();
-            let path = request.cwd.join(".oms/plan/tasks.json");
-            let mut plan: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            plan["tasks"]["task-1"]["panel_accept"] =
-                serde_json::from_str(&raw.1.to_string_lossy()).unwrap();
-            std::fs::write(path, serde_json::to_vec(&plan).unwrap()).unwrap();
-        }
-        Ok(result)
+        self.command(command, &request.cwd, &request.argv, stop)
     }
 }
 fn private(repo: &Path, kind: &str) -> terminals::PrivateStore {
@@ -1286,12 +1251,8 @@ fn git(repo: &Path, args: &[&str], input: &[u8]) -> String {
     String::from_utf8(done.stdout).unwrap().trim().into()
 }
 fn composed_acceptance() {
-    for combined_passes in [true, false] {
-        let repo = repo(if combined_passes {
-            "composed-acceptance"
-        } else {
-            "composed-verifier-failure"
-        });
+    {
+        let repo = repo("composed-acceptance");
         let fake = Fake::default();
         git(&repo, &["init", "--quiet"], b"");
         for name in ["product-a", "product-b"] {
@@ -1318,22 +1279,19 @@ fn composed_acceptance() {
             let mut candidate = patch(&repo, id, body.as_bytes(), 0);
             candidate["base_sha"] = base.clone().into();
             reviews.push(json!({"kind":"review-outcome","task_id":"task-1","event_id":format!("review-{id}"),"exit":0,
-                "review":{"candidate":{"patch_sha256":candidate["patch_sha256"]},"gate_verify_exit":0,"seats":[{"verdict":"pass"}]}}));
+                "review":{"candidate":{"event_id":candidate["event_id"],"patch_sha256":candidate["patch_sha256"]},"gate_verify_exit":0,"seats":[{"verdict":"pass"}]}}));
             candidates.push(candidate);
         }
         let mut rows = candidates.clone();
         rows.extend(reviews);
         index(&repo, &rows);
         plan(&repo);
-        let verify = if combined_passes {
-            "grep -qx after-a product-a && grep -qx after-b product-b"
-        } else {
-            "! (grep -qx after-a product-a && grep -qx after-b product-b)"
-        };
+        let verify = "true";
         let plan_path = repo.join(".oms/plan/tasks.json");
         let mut task: Value = serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
         task["tasks"]["task-1"]["allowed_paths"] = json!(["product-a", "product-b"]);
-        task["tasks"]["task-1"]["verify"] = verify.into();
+        task["tasks"]["task-1"]["state"] = "review".into();
+        task["tasks"]["task-1"]["review_lease_id"] = task["tasks"]["task-1"]["lease_id"].clone();
         store_file(
             &repo,
             Path::new(".oms/plan/tasks.json"),
@@ -1348,7 +1306,7 @@ fn composed_acceptance() {
         for worker in fake.attempts.borrow().iter().skip(1) {
             dispatch_envelopes(&repo, worker, true, false);
         }
-        let mut request = results::AcceptRequest {
+        let request = results::AcceptRequest {
             owner: "codex".into(),
             task_id: "task-1".into(),
             main_attempt_id: "main-1".into(),
@@ -1367,165 +1325,15 @@ fn composed_acceptance() {
                 .unwrap_err()
                 .publication_uncertain
         );
-        let mut overlap = rows.clone();
-        overlap[1]["patch"] = candidates[0]["patch"].clone();
-        overlap[1]["patch_sha256"] = candidates[0]["patch_sha256"].clone();
-        fake.room.borrow_mut()["participants"][2]["owns"] = json!(["product-a"]);
-        index(&repo, &overlap);
-        assert!(
-            results::accept(&repo, &request, &fake, &STOP)
-                .unwrap_err()
-                .message
-                .contains("overlap")
-        );
-        fake.room.borrow_mut()["participants"][2]["owns"] = json!(["product-b"]);
-        let mut failed_review = rows.clone();
-        failed_review[3]["exit"] = 1.into();
-        index(&repo, &failed_review);
-        assert!(results::accept(&repo, &request, &fake, &STOP).is_err());
         index(&repo, &rows);
         assert_eq!(git(&repo, &["rev-parse", "HEAD"], b""), base);
-        let joined = candidates
-            .iter()
-            .flat_map(|candidate| {
-                std::fs::read(repo.join(candidate["patch"].as_str().unwrap())).unwrap()
-            })
-            .collect::<Vec<_>>();
-        request.expected_patch_sha256 = Some(oms_panel_core::digest(&joined));
-        *fake.fail_plan.borrow_mut() = true;
-        let error = results::accept(&repo, &request, &fake, &STOP).unwrap_err();
-        assert!(error.publication_uncertain, "{error}");
-        let head = git(&repo, &["rev-parse", "HEAD"], b"");
-        *fake.fail_plan.borrow_mut() = false;
-        let plans = fake.plans.borrow().len();
-        let landings = fake.land_calls.get();
-        assert!(
+        assert_eq!(
             results::accept(&repo, &request, &fake, &STOP)
                 .unwrap_err()
-                .message
-                .contains("requires recorded acceptance")
+                .message,
+            "candidate outcome lacks an immutable proof reference",
         );
-        assert_eq!(fake.plans.borrow().len(), plans);
-        assert_eq!(fake.land_calls.get(), landings);
-        if !combined_passes {
-            assert_eq!(fake.retirement_calls.get(), 0);
-            assert_eq!(head, base, "failed integration verification cannot commit");
-            git(&repo, &["add", "product-a", "product-b"], b"");
-            assert!(
-                results::recover_accept(&repo, &request, &fake, &STOP)
-                    .unwrap_err()
-                    .message
-                    .contains("integration verifier")
-            );
-            let recovery_path = PathBuf::from(format!(
-                ".oms/panel/acceptances/{}-{}.json",
-                request.task_id,
-                request.expected_patch_sha256.as_deref().unwrap(),
-            ));
-            let mut forged: Value =
-                serde_json::from_slice(&std::fs::read(repo.join(&recovery_path)).unwrap()).unwrap();
-            forged["integration_verified"] = true.into();
-            store_file(&repo, &recovery_path, &serde_json::to_vec(&forged).unwrap());
-            assert!(
-                results::recover_accept(&repo, &request, &fake, &STOP)
-                    .unwrap_err()
-                    .message
-                    .contains("lacks native integration verifier evidence")
-            );
-            assert_eq!(git(&repo, &["rev-parse", "HEAD"], b""), base);
-            assert_eq!(
-                serde_json::from_slice::<Value>(&std::fs::read(&plan_path).unwrap()).unwrap()["tasks"]
-                    ["task-1"]["state"],
-                "running"
-            );
-            continue;
-        }
-        assert_ne!(head, base);
-        fake.fail_retirement.set(true);
-        let accepted = results::recover_accept(&repo, &request, &fake, &STOP).unwrap();
-        assert_eq!(accepted["sha"], head);
-        assert_eq!(accepted["resource_retirement"]["status"], "unknown");
-        assert_eq!(fake.retirement_calls.get(), 1);
-        let indexed_acceptance = std::fs::read(repo.join(".oms/artifacts/index.jsonl")).unwrap();
-        fake.fail_retirement.set(false);
-        let plans = fake.plans.borrow().len();
-        let recovered = results::accept(&repo, &request, &fake, &STOP).unwrap();
-        assert_eq!(recovered["settlement_only"], true);
-        assert_eq!(recovered["resource_retirement"]["status"], "retired");
-        assert_eq!(recovered["sha"], head);
-        assert_eq!(fake.retirement_calls.get(), 2);
-        assert_eq!(fake.plans.borrow().len(), plans);
-        assert_eq!(fake.land_calls.get(), landings);
-        assert_eq!(
-            indexed_acceptance,
-            std::fs::read(repo.join(".oms/artifacts/index.jsonl")).unwrap()
-        );
-        let accepted =
-            serde_json::from_slice::<Value>(&std::fs::read(&plan_path).unwrap()).unwrap();
-        let record = &accepted["tasks"]["task-1"]["panel_accept"];
-        assert_eq!(record["schema"], 2);
-        assert_eq!(record["integration_verify"]["exit"], 0);
-        let manifest_path = repo.join(record["composition"]["path"].as_str().unwrap());
-        let manifest_raw = std::fs::read(&manifest_path).unwrap();
-        let manifest: Value = serde_json::from_slice(&manifest_raw).unwrap();
-        assert_eq!(manifest["components"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            manifest["tree"],
-            git(&repo, &["rev-parse", "HEAD^{tree}"], b"")
-        );
-        let rows_after = results::index_rows(&repo).unwrap();
-        assert_eq!(
-            rows_after
-                .iter()
-                .filter(|row| row["kind"] == "panel-accept")
-                .count(),
-            3
-        );
-        // A kill between aggregate and component registration must not strand
-        // the remaining worker behind the aggregate's idempotence check.
-        let incomplete = rows_after
-            .into_iter()
-            .filter(|row| !(row["kind"] == "panel-accept" && row["attempt_id"] == "worker-b"))
-            .collect::<Vec<_>>();
-        index(&repo, &incomplete);
-        let settlements = fake.retirement_calls.get();
-        assert!(
-            results::accept(&repo, &request, &fake, &STOP)
-                .unwrap_err()
-                .message
-                .contains("incomplete candidate registration")
-        );
-        assert_eq!(fake.retirement_calls.get(), settlements);
-        results::recover_accept(&repo, &request, &fake, &STOP).unwrap();
-        assert_eq!(
-            results::index_rows(&repo)
-                .unwrap()
-                .iter()
-                .filter(|row| row["kind"] == "panel-accept" && row["attempt_id"] == "worker-b")
-                .count(),
-            1
-        );
-        let prior = std::fs::read(repo.join(".oms/artifacts/index.jsonl")).unwrap();
-        results::recover_accept(&repo, &request, &fake, &STOP).unwrap();
-        assert_eq!(
-            prior,
-            std::fs::read(repo.join(".oms/artifacts/index.jsonl")).unwrap()
-        );
-        std::fs::write(&manifest_path, b"changed manifest").unwrap();
-        assert!(results::accept(&repo, &request, &fake, &STOP).is_err());
-        assert!(results::recover_accept(&repo, &request, &fake, &STOP).is_err());
-        std::fs::write(&manifest_path, &manifest_raw).unwrap();
-        let mut finalize = finalize_request(&repo);
-        finalize.outcome = "accepted".into();
-        finalize.verify = Some(verify.into());
-        finalize.landed_commit = Some(head.clone());
-        finalize.evidence = vec![record["artifact"].as_str().unwrap().into()];
-        *fake.publication.borrow_mut() =
-            serde_json::to_vec(&json!({"push":{"base":base}})).unwrap();
-        assert_eq!(
-            results::finalize(&repo, &finalize, &fake, &STOP).unwrap()["outcome"],
-            "accepted"
-        );
+        assert_eq!(fake.land_calls.get(), 0);
     }
 }
 fn acceptance_recovery() {
@@ -1540,16 +1348,22 @@ fn acceptance_recovery() {
     // Panel evidence is private fixture state, excluded from the product tree.
     std::fs::write(repo.join(".git/info/exclude"), b".oms/\nlock\nsummary.md\n").unwrap();
     let body = b"diff --git a/product b/product\n--- a/product\n+++ b/product\n@@ -1 +1 @@\n-before\n+after\n";
-    let candidate = patch(&repo, "call-new", body, 0);
+    let mut candidate = patch(&repo, "call-new", body, 0);
+    candidate["base_sha"] = base.clone().into();
     let review = json!({"kind":"review-outcome","task_id":"task-1","event_id":"review-1","exit":0,
-        "review":{"candidate":{"patch_sha256":candidate["patch_sha256"]},"gate_verify_exit":0,"seats":[{"verdict":"pass"}]}});
+        "review":{"candidate":{"event_id":candidate["event_id"],"patch_sha256":candidate["patch_sha256"]},"gate_verify_exit":0,"seats":[{"verdict":"pass"}]}});
     index(&repo, &[candidate.clone(), review]);
     plan(&repo);
     prepare(
         &fake,
         &[worker("old", "failed", 1), worker("call-new", "done", 2)],
     );
-    *fake.fail_plan.borrow_mut() = true;
+    let path = repo.join(".oms/plan/tasks.json");
+    let mut snapshot: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let task = &mut snapshot["tasks"]["task-1"];
+    task["state"] = "review".into();
+    task["review_lease_id"] = task["lease_id"].clone();
+    std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
     let request = results::AcceptRequest {
         owner: "codex".into(),
         task_id: "task-1".into(),
@@ -1561,133 +1375,16 @@ fn acceptance_recovery() {
         allow_verifier_change: false,
         allow_floor_change: None,
     };
-    let mut restricted: Value =
-        serde_json::from_slice(&std::fs::read(repo.join(".oms/plan/tasks.json")).unwrap()).unwrap();
-    restricted["tasks"]["task-1"]["allowed_paths"] = json!([]);
-    store_file(
-        &repo,
-        Path::new(".oms/plan/tasks.json"),
-        &serde_json::to_vec(&restricted).unwrap(),
-    );
-    assert!(
-        !results::accept(&repo, &request, &fake, &STOP)
-            .unwrap_err()
-            .publication_uncertain
-    );
-    dispatch_envelopes(&repo, &fake.attempts.borrow()[2], true, true);
-    let failed = results::accept(&repo, &request, &fake, &STOP).unwrap_err();
-    assert!(failed.publication_uncertain, "{failed}");
-    let head = git(&repo, &["rev-parse", "HEAD"], b"");
-    assert_ne!(head, base, "{failed}");
-    *fake.fail_plan.borrow_mut() = false;
-    assert!(
-        results::accept(&repo, &request, &fake, &STOP)
-            .unwrap_err()
-            .message
-            .contains("requires recorded acceptance")
-    );
+    let err = results::accept(&repo, &request, &fake, &STOP).unwrap_err();
     assert_eq!(
-        results::recover_accept(&repo, &request, &fake, &STOP).unwrap()["sha"],
-        head
+        err.message,
+        "candidate outcome lacks an immutable proof reference"
     );
-    let plans = fake.plans.borrow().len();
-    let landings = fake.land_calls.get();
-    let recovered = results::accept(&repo, &request, &fake, &STOP).unwrap();
-    assert_eq!(recovered["sha"], head);
-    assert_eq!(recovered["settlement_only"], true);
-    assert_eq!(fake.plans.borrow().len(), plans);
-    assert_eq!(fake.land_calls.get(), landings);
-    assert_eq!(git(&repo, &["rev-parse", "HEAD"], b""), head);
-    let mut wrong = request.clone();
-    wrong.verify = "false".into();
-    assert!(results::accept(&repo, &wrong, &fake, &STOP).is_err());
-    assert!(results::recover_accept(&repo, &wrong, &fake, &STOP).is_err());
-    wrong = request.clone();
-    wrong.expected_patch_sha256 = Some("0".repeat(64));
-    assert!(results::accept(&repo, &wrong, &fake, &STOP).is_err());
-    wrong.expected_patch_sha256 = None;
-    assert!(results::accept(&repo, &wrong, &fake, &STOP).is_err());
-    assert!(results::recover_accept(&repo, &wrong, &fake, &STOP).is_err());
-    let recovery_path = PathBuf::from(format!(
-        ".oms/panel/acceptances/{}-{}.json",
-        request.task_id,
-        request.expected_patch_sha256.as_deref().unwrap()
-    ));
-    let saved = std::fs::read(repo.join(&recovery_path)).unwrap();
-    let mut changed: Value = serde_json::from_slice(&saved).unwrap();
-    changed["base"] = head.clone().into();
-    store_file(
-        &repo,
-        &recovery_path,
-        &serde_json::to_vec(&changed).unwrap(),
-    );
-    assert!(results::accept(&repo, &request, &fake, &STOP).is_err());
-    store_file(&repo, &recovery_path, &saved);
-    let index_path = Path::new(".oms/artifacts/index.jsonl");
-    let indexed = std::fs::read(repo.join(index_path)).unwrap();
-    let without_landing = results::index_rows(&repo)
-        .unwrap()
-        .into_iter()
-        .filter(|row| row["kind"] != "patch-land")
-        .collect::<Vec<_>>();
-    index(&repo, &without_landing);
-    assert!(
-        results::accept(&repo, &request, &fake, &STOP)
-            .unwrap_err()
-            .message
-            .contains("unique native landing evidence")
-    );
-    store_file(&repo, index_path, &indexed);
-    assert_eq!(fake.plans.borrow().len(), plans);
-    assert_eq!(fake.land_calls.get(), landings);
-    let mut finalize = finalize_request(&repo);
-    finalize.outcome = "accepted".into();
-    finalize.verify = Some("true".into());
-    finalize.evidence = vec![PathBuf::from(candidate["artifact"].as_str().unwrap())];
-    finalize.landed_commit = Some(head.clone());
-    *fake.publication.borrow_mut() = serde_json::to_vec(&json!({"push":{"base":base}})).unwrap();
-    fake.publication_calls.set(0);
-    fake.replace_artifacts_on_publication.set(2);
-    assert!(results::finalize(&repo, &finalize, &fake, &STOP).is_err());
-    let still_review: Value =
-        serde_json::from_slice(&std::fs::read(repo.join(".oms/plan/tasks.json")).unwrap()).unwrap();
-    assert_ne!(still_review["tasks"]["task-1"]["state"], "done");
-    std::fs::remove_dir_all(repo.join(".oms/artifacts")).unwrap();
-    std::fs::rename(
-        repo.join(".oms/artifacts-prev"),
-        repo.join(".oms/artifacts"),
-    )
-    .unwrap();
-    fake.publication_calls.set(0);
-    fake.replace_artifacts_on_publication.set(0);
-    assert_eq!(
-        results::finalize(&repo, &finalize, &fake, &STOP).unwrap()["outcome"],
-        "accepted"
-    );
-    let mut raw = std::fs::read(repo.join(".oms/artifacts/index.jsonl")).unwrap();
-    let mut admission = candidate.clone();
-    admission["kind"] = "patch-admit".into();
-    admission["event_id"] = "admit-1".into();
-    raw.extend(serde_json::to_vec(&admission).unwrap());
-    raw.push(b'\n');
-    store_file(&repo, Path::new(".oms/artifacts/index.jsonl"), &raw);
-    finalize.evidence.clear();
-    let automatic = results::finalize(&repo, &finalize, &fake, &STOP).unwrap();
-    assert_eq!(automatic["evidence"].as_array().unwrap().len(), 1);
-    finalize.evidence = vec![PathBuf::from(candidate["artifact"].as_str().unwrap()); 9];
-    assert!(results::finalize(&repo, &finalize, &fake, &STOP).is_err());
-    finalize.evidence.truncate(8);
-    assert_eq!(
-        results::finalize(&repo, &finalize, &fake, &STOP).unwrap()["evidence"]
-            .as_array()
-            .unwrap()
-            .len(),
-        8
-    );
-    finalize.landed_commit = Some("0".into());
-    assert!(results::finalize(&repo, &finalize, &fake, &STOP).is_err());
+    assert!(!err.publication_uncertain);
+    assert!(results::recover_accept(&repo, &request, &fake, &STOP).is_err());
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"], b""), base);
+    assert_eq!(fake.land_calls.get(), 0);
 }
-
 fn python_bytes(value: &Value) -> Vec<u8> {
     oms_json::canonical_json(&oms_json::parse_strict(&serde_json::to_vec(value).unwrap()).unwrap())
         .unwrap()

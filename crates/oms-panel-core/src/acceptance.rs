@@ -1,6 +1,6 @@
 //! Reviewed local acceptance. No push, plan finish or publication is implied.
 use crate::results::{AcceptRequest, MAX_RESULT, index_rows, verified_patch};
-use crate::services::{ExecutionRequest, NativeCommand, args, query};
+use crate::services::{NativeCommand, args, candidate_plan, candidate_plan_error, query};
 use crate::value::{array, text};
 use crate::{Error, Result, Services, Store, Value, require};
 use std::io::Write;
@@ -105,17 +105,6 @@ fn preflight<S: Services + ?Sized>(
                 .is_some_and(|v| crate::hex(v, 32)),
         "plan task owner/lease does not match the current main",
     )?;
-    require(
-        ["claimed", "running"].contains(&text(&task, "state").as_str())
-            || (matches!(application, Application::AfterApply)
-                && ["review", "done"].contains(&text(&task, "state").as_str())),
-        "accept requires a claimed/running task; reconcile prior acceptance before retry",
-    )?;
-    require(
-        !request.verify.is_empty()
-            && request.verify.replace('\r', "") == text(&task, "verify").replace('\r', ""),
-        "--verify does not match the plan task verify contract",
-    )?;
     let scoped_attempts = crate::results::attempts_with_main_binding(array(&attempts), main);
     let related = array(&attempts)
         .iter()
@@ -130,7 +119,22 @@ fn preflight<S: Services + ?Sized>(
             }),
         "task has live or unconfirmed attempts",
     )?;
+    require(
+        (task["state"] == "review" && task["review_lease_id"] == task["lease_id"])
+            || (matches!(application, Application::AfterApply) && task["state"] == "done"),
+        "accept requires a retained native delegate in Plan Review",
+    )?;
+    require(
+        !request.verify.is_empty()
+            && request.verify.replace('\r', "") == text(&task, "verify").replace('\r', ""),
+        "--verify does not match the plan task verify contract",
+    )?;
     let rows = index_rows(repo)?;
+    let replay = !task["panel_accept"].is_null();
+    require(
+        !matches!(application, Application::BeforeApply { .. }) || !replay,
+        "candidate already accepted; reconcile the saved acceptance",
+    )?;
     let selection = crate::control::select(
         repo,
         related
@@ -201,7 +205,7 @@ fn preflight<S: Services + ?Sized>(
         let candidate = candidates[0];
         require(
             candidate["exit"] == 0
-                && candidate["plan_id"] == plan_id
+                && crate::control::delegate_plan_id(candidate).as_str() == Some(&plan_id)
                 && (workers.len() > 1
                     || request
                         .expected_patch_sha256
@@ -209,6 +213,12 @@ fn preflight<S: Services + ?Sized>(
                         .is_none_or(|v| candidate["patch_sha256"] == *v)),
             "candidate does not match current plan/digest",
         )?;
+        if let Application::BeforeApply { base } = application {
+            require(
+                candidate["base_sha"] == base,
+                "candidate requires its reviewed base",
+            )?;
+        }
         require_unapplied(candidate)?;
         let body = verified_patch(&store, candidate)?;
         require(!body.is_empty(), "empty candidate cannot be accepted")?;
@@ -224,22 +234,13 @@ fn preflight<S: Services + ?Sized>(
                 .is_some_and(|v| crate::hex(v, 64) && crate::digest(&evidence) == v),
             "candidate artifact digest differs",
         )?;
-        let review = rows
-            .iter()
-            .rev()
-            .find(|v| {
-                v["kind"] == "review-outcome"
-                    && v["task_id"] == request.task_id
-                    && v["review"]["candidate"]["patch_sha256"] == candidate["patch_sha256"]
-            })
-            .ok_or_else(|| Error::new("candidate lacks a passing review gate"))?;
-        let seats = array(&review["review"]["seats"]);
+        let source = candidate_plan(repo, &request.execution_repo, service, stop)?;
+        let gate = crate::control::review_gate(&source, &request.task_id, candidate, replay)?;
         require(
-            review["exit"] == 0
-                && review["review"]["gate_verify_exit"] == 0
-                && !seats.is_empty()
-                && seats.iter().all(|v| v["verdict"] == "pass"),
-            "candidate lacks a passing review gate",
+            source.context.panel_main_attempt == request.main_attempt_id
+                && source.context.room_id == room_id
+                && source.context.participant == participant,
+            "candidate requires the current Main and Room context",
         )?;
         let worker_room_id = text(&worker["refs"], "panel_room_id");
         let worker_room = if worker_room_id == room_id {
@@ -283,7 +284,6 @@ fn preflight<S: Services + ?Sized>(
                 "candidate patch leaves its declared/plan scope",
             )?;
         }
-        let gate = serde_json::json!({"event_id":review["event_id"],"patch_sha256":candidate["patch_sha256"],"exit":review["exit"],"gate_verify_exit":review["review"]["gate_verify_exit"],"seat_verdicts":seats.iter().map(|v| &v["verdict"]).collect::<Vec<_>>()});
         components.push(serde_json::json!({"candidate":candidate,"worker":{"attempt_id":worker["attempt_id"],"task_id":worker["task_id"],"parent_attempt_id":worker["parent_attempt_id"],"refs":worker["refs"]},"review_gate":gate}));
     }
     if components.len() == 1 {
@@ -833,37 +833,23 @@ fn complete<S: Services + ?Sized>(
     let store = Store::open(repo)?;
     let candidate = &snapshot["candidate"];
     let record = acceptance_record(request, snapshot, base, tree, commit);
-    let mut review = ExecutionRequest::new(
-        args(&[
-            "review",
-            "--id",
-            &request.task_id,
-            "--lease-id",
-            &text(&snapshot["task"], "lease_id"),
-            "--artifact",
-            &text(candidate, "artifact"),
-            "--patch",
-            &text(candidate, "patch"),
-        ]),
-        execution,
-    );
-    review.environment.push((
-        "OMS_PANEL_ACCEPT_RECORD_JSON".into(),
-        serde_json::to_string(&record).map_err(Error::new)?.into(),
-    ));
-    if ["claimed", "running"].contains(&text(&snapshot["task"], "state").as_str()) {
-        service
-            .command_context(NativeCommand::Plan, &review, stop)?
-            .success()?;
+    if snapshot["task"]["panel_accept"].is_null() {
+        let source = candidate_plan(repo, execution, service, stop)?;
+        let value = oms_command_plan::json::parse(&crate::value::encoded(&record)?)
+            .map_err(candidate_plan_error)?;
+        source
+            .record_panel_acceptance(&value)
+            .map_err(candidate_plan_error)?;
         let plan = store
             .json(Path::new(".oms/plan/tasks.json"), 4 * MAX_RESULT, false)?
-            .unwrap();
+            .ok_or_else(|| Error::new("canonical Plan disappeared after acceptance"))?;
         let task = &plan["tasks"][&request.task_id];
         require(
             task["panel_accept"] == record
                 && task["state"] == "review"
-                && task["review_lease_id"] == snapshot["task"]["lease_id"],
-            "native plan review did not record the exact acceptance",
+                && task["review_lease_id"] == snapshot["task"]["lease_id"]
+                && task["delegate_result"] == snapshot["task"]["delegate_result"],
+            "native Plan did not record the exact retained Review acceptance",
         )?;
     } else {
         require(
@@ -1338,48 +1324,42 @@ pub(crate) fn validate_landed<S: Services + ?Sized>(
     let record = &task["panel_accept"];
     let finished = task["state"] == "done" && task["landing"]["sha"] == commit;
     require(
-        ["claimed", "running", "review"].contains(&text(task, "state").as_str()) || finished,
+        task["state"] == "review" || finished,
         "landing does not match current task state",
     )?;
-    if ["review", "done"].contains(&text(task, "state").as_str()) {
+    require(
+        record.is_object() && task["review_lease_id"] == task["lease_id"],
+        "landing requires a saved candidate acceptance on the reviewed lease",
+    )?;
+    require(
+        record["schema"]
+            == (if snapshot.get("composition").is_some() {
+                2
+            } else {
+                1
+            })
+            && record["task_id"] == request.task_id
+            && ["plan_id", "lease_id"]
+                .iter()
+                .all(|key| record[*key] == task[*key])
+            && record["candidate_event_id"] == candidate["event_id"]
+            && record["candidate_attempt_id"] == snapshot["worker"]["attempt_id"]
+            && ["patch_sha256", "artifact", "patch"]
+                .iter()
+                .all(|key| record[*key] == candidate[*key])
+            && record["review_gate"] == snapshot["review_gate"],
+        "stored acceptance identity changed",
+    )?;
+    if snapshot.get("composition").is_some() {
         require(
-            task["review_lease_id"] == task["lease_id"]
-                && task["artifact"] == candidate["artifact"]
-                && task["patch"] == candidate["patch"],
-            "reviewed task lease or candidate changed",
+            record["composition"]
+                == serde_json::json!({"path":candidate["artifact"],"sha256":candidate["artifact_sha256"]})
+                && record["integration_verify"]
+                    == serde_json::json!({"command":accept.verify,"tree":record["tree"],"exit":0}),
+            "composed acceptance verification changed",
         )?;
     }
-    if record.is_object() {
-        require(
-            record["schema"]
-                == (if snapshot.get("composition").is_some() {
-                    2
-                } else {
-                    1
-                })
-                && record["task_id"] == request.task_id
-                && ["plan_id", "lease_id"]
-                    .iter()
-                    .all(|key| record[*key] == task[*key])
-                && record["candidate_event_id"] == candidate["event_id"]
-                && record["candidate_attempt_id"] == snapshot["worker"]["attempt_id"]
-                && ["patch_sha256", "artifact", "patch"]
-                    .iter()
-                    .all(|key| record[*key] == candidate[*key])
-                && record["review_gate"] == snapshot["review_gate"],
-            "stored acceptance identity changed",
-        )?;
-        if snapshot.get("composition").is_some() {
-            require(
-                record["composition"]
-                    == serde_json::json!({"path":candidate["artifact"],"sha256":candidate["artifact_sha256"]})
-                    && record["integration_verify"]
-                        == serde_json::json!({"command":accept.verify,"tree":record["tree"],"exit":0}),
-                "composed acceptance verification changed",
-            )?;
-        }
-        accepted_product(&execution, record, &patch, service, stop)?;
-    }
+    accepted_product(&execution, record, &patch, service, stop)?;
     // Exercise the native finish proof against a private plan before moving the
     // canonical task. The native domain owns publication receipt authentication.
     let mut shadow = store
@@ -1388,8 +1368,6 @@ pub(crate) fn validate_landed<S: Services + ?Sized>(
     let mut shadow_task = shadow["tasks"][&request.task_id].clone();
     shadow_task["state"] = "review".into();
     shadow_task["review_lease_id"] = task["lease_id"].clone();
-    shadow_task["artifact"] = candidate["artifact"].clone();
-    shadow_task["patch"] = candidate["patch"].clone();
     shadow["tasks"] = serde_json::json!({request.task_id.clone():shadow_task});
     let scratch = crate::git::Scratch::new()?;
     let shadow_store = Store::open(&scratch.0)?;
@@ -1407,9 +1385,9 @@ pub(crate) fn validate_landed<S: Services + ?Sized>(
         "--landed-commit",
         commit,
         "--artifact",
-        &text(candidate, "artifact"),
+        &text(task, "artifact"),
         "--patch",
-        &text(candidate, "patch"),
+        &text(task, "patch"),
     ]));
     service
         .command(NativeCommand::Plan, &execution, &finish, stop)?
@@ -1558,38 +1536,29 @@ pub(crate) fn finish_landed<S: Services + ?Sized>(
         return Ok(());
     }
     tx.check()?;
-    for verb in if task["state"] == "claimed" || task["state"] == "running" {
-        &["review", "finish"][..]
-    } else {
-        &["finish"][..]
-    } {
-        let mut argv = args(&[
-            verb,
-            "--id",
-            &request.task_id,
-            "--lease-id",
-            &text(&task, "lease_id"),
-            "--artifact",
-            &text(&snapshot["candidate"], "artifact"),
-            "--patch",
-            &text(&snapshot["candidate"], "patch"),
-        ]);
-        if *verb == "finish" {
-            argv.extend(args(&[
-                "--landed-commit",
-                request.landed_commit.as_deref().unwrap(),
-            ]));
-        }
-        service
-            .command(NativeCommand::Plan, &execution, &argv, stop)?
-            .success()?;
-    }
+    let argv = args(&[
+        "finish",
+        "--id",
+        &request.task_id,
+        "--lease-id",
+        &text(&task, "lease_id"),
+        "--artifact",
+        &text(&task, "artifact"),
+        "--patch",
+        &text(&task, "patch"),
+        "--landed-commit",
+        request.landed_commit.as_deref().unwrap(),
+    ]);
+    service
+        .command(NativeCommand::Plan, &execution, &argv, stop)?
+        .success()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::ExecutionRequest;
     use crate::{CommandOutput, PeerExecutor};
     use serde_json::json;
     use std::ffi::OsString;
@@ -1640,8 +1609,18 @@ mod tests {
 
     #[test]
     fn preflight_binds_native_main_to_its_room_and_worker_lease() {
+        use std::os::unix::fs::DirBuilderExt;
+
         let scratch = crate::git::Scratch::new().unwrap();
         let repo = &scratch.0;
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        );
         let plan = format!("plan_{}", "1".repeat(32));
         let lease = format!("lease_{}", "2".repeat(32));
         let patch = b"diff --git a/product b/product\n--- a/product\n+++ b/product\n@@ -1 +1 @@\n-before\n+after\n";
@@ -1649,24 +1628,36 @@ mod tests {
         let patch_sha = crate::digest(patch);
         let candidate = json!({
             "kind": "delegate", "task_id": TASK, "attempt_id": WORKER,
-            "event_id": "candidate", "exit": 0, "plan_id": plan,
+            "event_id": "candidate", "exit": 0, "plan_binding": {"plan_id": plan},
+            "base_sha": "1".repeat(40),
             "patch": ".oms/artifacts/candidate.patch", "patch_sha256": patch_sha,
             "artifact": ".oms/artifacts/candidate.md", "artifact_sha256": crate::digest(artifact)
         });
         let review = json!({
             "kind": "review-outcome", "task_id": TASK, "event_id": "review", "exit": 0,
-            "review": {"candidate": {"patch_sha256": patch_sha}, "gate_verify_exit": 0,
+            "review": {"candidate": {"event_id": "candidate", "patch_sha256": patch_sha}, "gate_verify_exit": 0,
                        "seats": [{"verdict": "pass"}]}
         });
         let task = json!({"plan_id": plan, "tasks": {TASK: {
-            "id": TASK, "state": "running", "provider": "codex",
+            "id": TASK, "state": "review", "provider": "codex", "review_lease_id": lease,
             "claimed_by_participant": MAIN, "lease_id": lease, "verify": "true",
             "allowed_paths": ["product"], "forbidden_paths": []
         }}});
         let write = |relative: &str, bytes: &[u8]| {
             let path = repo.join(relative);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, bytes).unwrap();
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path.parent().unwrap())
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
         };
         write(".oms/plan/tasks.json", task.to_string().as_bytes());
         write(".oms/artifacts/candidate.patch", patch);
@@ -1719,16 +1710,40 @@ mod tests {
             )
         };
         crate::control::tests::launch_bindings();
-        let snapshot = check(&service).unwrap();
+        assert_eq!(
+            check(&service).unwrap_err().message,
+            "candidate outcome lacks an immutable proof reference"
+        );
         assert_eq!(crate::control::tests::launch_bindings(), [json!(MAIN)]);
-        assert_eq!(snapshot["worker"]["attempt_id"], WORKER);
-        assert_eq!(snapshot["candidate"], candidate);
-        assert_eq!(snapshot["task"]["lease_id"], lease);
-
         service.attempts[1]["refs"]["panel_lease_id"] = format!("lease_{}", "3".repeat(32)).into();
         assert_eq!(
             check(&service).unwrap_err().message,
             "candidate worker is not bound to this main/lease or is report-only",
+        );
+
+        // The shared before-apply/replay composition builder also refuses
+        // overlaps when reached with components from an accepted manifest.
+        let mut other = candidate.clone();
+        other["event_id"] = "another-candidate".into();
+        other["attempt_id"] = "another-worker".into();
+        let components = vec![
+            json!({"candidate": candidate, "worker": {"attempt_id": WORKER}}),
+            json!({"candidate": other, "worker": {"attempt_id": "another-worker"}}),
+        ];
+        assert!(
+            composition::snapshot(
+                repo,
+                &request,
+                &task["tasks"][TASK],
+                components,
+                &["product".into()],
+                &[],
+                &service,
+                &stop,
+            )
+            .unwrap_err()
+            .message
+            .contains("component patches overlap")
         );
     }
 }

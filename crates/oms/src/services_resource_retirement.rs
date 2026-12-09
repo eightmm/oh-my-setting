@@ -407,6 +407,10 @@ pub(super) fn accepted(
             guard.check()?;
             let (decision, reference) = retain(&plan.store, body, revision)?;
             guard.check()?;
+            require(
+                plan.accepted_panel_candidates(record, owner)? == candidates,
+                "accepted candidate proof changed before resource retirement",
+            )?;
             resources::retire_write_checked(
                 &plan.context.state_repo,
                 &write.binding,

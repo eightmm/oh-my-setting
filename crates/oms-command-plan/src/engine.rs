@@ -9,7 +9,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_general_category::{GeneralCategory, get_general_category};
 
+pub(crate) fn check_indexed_delegate(store: &Store, index: &Value) -> Result<()> {
+    let rows = store.rows(".oms/artifacts/index.jsonl", false)?;
+    let mut matching = rows
+        .iter()
+        .filter(|row| row.get("event_id") == index.get("event_id"));
+    require(
+        matching.next().map(json::canonical).transpose()? == Some(json::canonical(index)?)
+            && matching.next().is_none(),
+        "native delegation index is missing, changed or ambiguous",
+    )
+}
+
 pub(crate) const MAX_BRIEF: usize = 64 * 1024;
+pub(crate) const REVIEW_TTL: u64 = 86_400;
 pub const STATES: &[&str] = &[
     "ready",
     "claimed",
@@ -1279,15 +1292,7 @@ impl<'a> Plan<'a> {
                     .all(|key| issued.0.get(key) == binding.0.get(key)),
             "native delegation index does not bind this verified task result",
         )?;
-        let rows = self.source.rows(".oms/artifacts/index.jsonl", false)?;
-        let matching = rows
-            .iter()
-            .filter(|row| row.get("event_id") == index.get("event_id"))
-            .collect::<Vec<_>>();
-        require(
-            matching.len() == 1 && matching[0] == index,
-            "native delegation index changed before capture",
-        )?;
+        check_indexed_delegate(&self.source, index)?;
         for (flag, digest) in [
             ("expected-review-artifact-sha256", "artifact_sha256"),
             ("expected-review-patch-sha256", "patch_sha256"),
@@ -1406,15 +1411,7 @@ impl<'a> Plan<'a> {
         Ok((request, retained))
     }
 
-    fn delegate_review_evidence(
-        &self,
-        task: &Value,
-        expected_patch: &str,
-        base: DelegateBase<'_>,
-    ) -> Result<Option<Value>> {
-        let Some(result) = task.opt("delegate_result") else {
-            return Ok(None);
-        };
+    pub(crate) fn retained_delegate_index(&self, task: &Value, result: &Value) -> Result<Value> {
         json::keys(
             result,
             &[
@@ -1435,6 +1432,38 @@ impl<'a> Plan<'a> {
             "retained native delegate index changed",
         )?;
         let index = json::parse(&index_raw)?;
+        Ok(index)
+    }
+
+    pub(crate) fn retained_delegate_bytes(
+        &self,
+        task: &Value,
+        index: &Value,
+        field: &str,
+        digest: &str,
+    ) -> Result<Vec<u8>> {
+        let reference = task.get("delegate_result").get(field);
+        let bytes = self.store.read(reference.text("path"), MAX_PATCH)?;
+        require(
+            json::sha(&bytes) == reference.text("sha256")
+                && reference.get("sha256") == index.get(digest)
+                && Path::new(task.text(field))
+                    == self.context.state_repo.join(reference.text("path")),
+            "retained native delegate review bytes or paths changed",
+        )?;
+        Ok(bytes)
+    }
+
+    fn delegate_review_evidence(
+        &self,
+        task: &Value,
+        expected_patch: &str,
+        base: DelegateBase<'_>,
+    ) -> Result<Option<Value>> {
+        let Some(result) = task.opt("delegate_result") else {
+            return Ok(None);
+        };
+        let index = self.retained_delegate_index(task, result)?;
         let index_base = index.text("base_sha");
         require(
             index.text("task_id") == task.text("id")
@@ -1459,17 +1488,8 @@ impl<'a> Plan<'a> {
                 ),
             )?,
         }
-        for (field, digest) in [("artifact", "artifact_sha256"), ("patch", "patch_sha256")] {
-            let reference = result.get(field);
-            let bytes = self.store.read(reference.text("path"), MAX_PATCH)?;
-            require(
-                json::sha(&bytes) == reference.text("sha256")
-                    && reference.get("sha256") == index.get(digest)
-                    && Path::new(task.text(field))
-                        == self.context.state_repo.join(reference.text("path")),
-                "retained native delegate review bytes or paths changed",
-            )?;
-        }
+        self.retained_delegate_bytes(task, &index, "artifact", "artifact_sha256")?;
+        self.retained_delegate_bytes(task, &index, "patch", "patch_sha256")?;
         require(
             result.get("patch").text("sha256") == expected_patch,
             "landing patch is not the exact native delegated result",
@@ -1824,42 +1844,132 @@ impl<'a> Plan<'a> {
                 && (!marker_typed(m) || marker_alive(m))
         }))
     }
-    /// Fence a native panel application against the same lease expiry used by
-    /// the plan's review mutation, including running tasks and live markers.
-    pub fn verify_panel_review_lease(&self, expected: &Value) -> Result<()> {
-        let id = expected.text("id");
+    fn panel_candidate_authority(&self, task: &Value, candidate: &Value) -> Result<()> {
+        let room = &self.context.room_id;
+        let participant = &self.context.participant;
+        let main_id = &self.context.panel_main_attempt;
         require(
             self.context.canonical()
-                && valid_id(id)
-                && lineage(expected.text("plan_id"), "plan_")
-                && lineage(expected.text("lease_id"), "lease_")
-                && !expected.text("claimed_by_participant").is_empty(),
-            "invalid canonical panel acceptance lease",
+                && room_id(room)
+                && receipt_id(participant, 160)
+                && receipt_id(main_id, 160)
+                && task.text("claimed_by_participant") == participant,
+            "candidate acceptance requires the canonical Main and Room",
         )?;
-        let mut snapshot = self.load()?;
-        let task = snapshot.task(id)?.clone();
-        require(
-            snapshot.plan.get("plan_id") == expected.get("plan_id")
-                && ["claimed", "running"].contains(&task.text("state"))
-                && [
-                    "id",
-                    "state",
-                    "lease_id",
-                    "claimed_by_participant",
-                    "provider",
-                    "verify",
-                    "claimed_at",
-                    "updated",
-                    "ttl",
-                ]
-                .iter()
-                .all(|&field| task.get(field) == expected.get(field)),
-            "canonical panel acceptance task or lease changed",
+        let lifecycle = crate::provenance::lifecycle_projection(
+            self,
+            &self
+                .store
+                .read(".oms/lifecycle/events.jsonl", storage::MAX_STREAM)?,
         )?;
+        let main = lifecycle.get(main_id);
+        let worker = lifecycle.get(candidate.text("attempt_id"));
+        let main_refs = main.get("refs");
+        let main_participant = crate::provenance::participant(main)?;
+        let room_raw = self
+            .store
+            .read(format!(".oms/threads/{room}.jsonl"), storage::MAX_STREAM)?;
+        let room_state = crate::provenance::room_projection(self, room, &room_raw)?;
         require(
-            !self.expired(&mut snapshot, &task, true)?,
-            "canonical panel acceptance task lease expired",
-        )
+            main.text("tool") == "panel-main"
+                && main.get("terminal") == &Value::Bool(false)
+                && main_refs.text("panel_room_id") == room
+                && main_participant == participant
+                && room_state.get("closed") == &Value::Bool(false)
+                && room_state.get("successor") == &Value::Null
+                && room_state
+                    .get("participants")
+                    .array()?
+                    .iter()
+                    .filter(|member| {
+                        member.get("joined") == &Value::Bool(true) && member.text("role") == "main"
+                    })
+                    .map(|member| (member.text("participant"), member.text("provider")))
+                    .eq([(participant.as_str(), main.text("provider"))])
+                && worker.get("task_id") == task.get("id")
+                && worker.get("provider") == task.get("provider")
+                && worker.get("refs").text("panel_role") == "worker"
+                && worker.get("refs").text("panel_access") == "write"
+                && worker.get("refs").text("panel_purpose") != "investigate"
+                && worker.get("refs").get("panel_lease_id") == task.get("lease_id")
+                && (worker.get("terminal") == &Value::Bool(true)
+                    || worker.text("state") == "review"),
+            "candidate acceptance Main, Room or worker custody changed",
+        )?;
+        let parent_id = worker.text("parent_attempt_id");
+        if parent_id != main_id {
+            let parent = lifecycle.get(parent_id);
+            require(
+                parent.text("tool") == "panel-main"
+                    && parent.get("refs").text("panel_room_id") == room
+                    && crate::provenance::released_panel_parent(
+                        &storage::rows(&room_raw)?,
+                        parent,
+                        participant,
+                        main.text("provider"),
+                    )?,
+                "candidate worker belongs to a different Main",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Fence application against the retained Review, without extending its lease.
+    pub fn verify_panel_candidate_lease(&self, expected: &Value, gate: &Value) -> Result<()> {
+        self.context.parent()?;
+        self.locked(false, None, || {
+            let current = crate::candidate_review::current_candidate(self, expected.text("id"))?;
+            let mut task = current.frozen_task().clone();
+            task.set("plan_id", current.evidence().get("plan_id").clone())?;
+            require(
+                json::hash(&task)? == json::hash(expected)?
+                    && task.get("panel_accept") == &Value::Null,
+                "canonical panel candidate task or lease changed",
+            )?;
+            self.panel_candidate_authority(current.frozen_task(), current.evidence())?;
+            crate::candidate_review::verify_current_gate(self, &current, gate)
+        })
+    }
+
+    /// Attach an acceptance to the task's existing native delegate Review.
+    /// The original Review and evidence paths remain the source for replay.
+    pub fn record_panel_acceptance(&self, record: &Value) -> Result<()> {
+        self.context.parent()?;
+        require(
+            record.get("schema").is_int(1),
+            "native Review has one retained delegate",
+        )?;
+        self.locked(false, Some(&self.context.room_id), || {
+            let id = record.text("task_id");
+            let mut snapshot = self.load()?;
+            let current = crate::candidate_review::current_candidate(self, id)?;
+            let mut task = current.frozen_task().clone();
+            require(
+                task.get("panel_accept") == &Value::Null
+                    && current.evidence().get("event_id") == record.get("candidate_event_id")
+                    && current.evidence().get("attempt_id") == record.get("candidate_attempt_id")
+                    && current.evidence().get("base_sha") == record.get("base")
+                    && current.evidence().get("result_tree") == record.get("tree")
+                    && current.evidence().get("artifact").get("path") == record.get("artifact")
+                    && current.evidence().get("patch").get("path") == record.get("patch")
+                    && current.evidence().get("patch").get("sha256") == record.get("patch_sha256"),
+                "acceptance differs from the retained native delegate Review",
+            )?;
+            self.panel_candidate_authority(&task, current.evidence())?;
+            self.panel_accept_record(&task, &snapshot.plan, record)?;
+            require(
+                self.git().text(&["rev-parse", "HEAD"])? == record.text("commit"),
+                "acceptance commit differs from HEAD",
+            )?;
+            crate::candidate_review::verify_current_gate(
+                self,
+                &current,
+                record.get("review_gate"),
+            )?;
+            task.set("panel_accept", record.clone())?;
+            snapshot.put(id, task)?;
+            self.save(&mut snapshot)
+        })
     }
     pub(crate) fn actionable(&self, s: &mut Snapshot, t: &Value) -> Result<bool> {
         if !crate::contracts::stale(&s.registry, t)?.is_empty()
@@ -2052,14 +2162,11 @@ impl<'a> Plan<'a> {
                         && req.text("executor-soul-sha256")?.is_empty(),
                     "Soul executor receipts cannot be created; use task brief and lease",
                 )?;
-                let acceptance = std::env::var("OMS_PANEL_ACCEPT_RECORD_JSON")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| json::parse_legacy(s.as_bytes(), MAX_JSON))
-                    .transpose()?;
-                if let Some(record) = &acceptance {
-                    self.panel_accept_record(id, &t, &s.plan, record, req, false)?;
-                }
+                require(
+                    std::env::var_os("OMS_PANEL_ACCEPT_RECORD_JSON")
+                        .is_none_or(|value| value.is_empty()),
+                    "Panel acceptance requires the guarded native Review transition",
+                )?;
                 require(
                     t.opt("repair_feedback_sha256").is_none() || delegate_result.is_some(),
                     "approved repair feedback requires an exact native delegate result",
@@ -2077,11 +2184,7 @@ impl<'a> Plan<'a> {
                 } else {
                     t.remove("delegate_result");
                 }
-                if let Some(record) = acceptance {
-                    t.set("panel_accept", record)?;
-                } else {
-                    t.remove("panel_accept");
-                }
+                t.remove("panel_accept");
                 if let Some(record) = reviewed {
                     t.set("review_evidence", record)?;
                 } else {
@@ -2993,7 +3096,7 @@ impl<'a> Plan<'a> {
                 continue;
             };
             let ttl = if state == "review" {
-                supplied.unwrap_or(86400)
+                supplied.unwrap_or(REVIEW_TTL)
             } else {
                 task_ttl(&t, supplied.unwrap_or(self.context.claim_ttl))
             };
@@ -3281,7 +3384,7 @@ impl<'a> Plan<'a> {
                     t.text("review_lease_id") == t.text("lease_id"),
                     "panel acceptance differs from reviewed lease",
                 )?;
-                self.panel_accept_record(t.text("id"), t, &s.plan, record, req, true)?;
+                self.panel_accept_record(t, &s.plan, record)?;
                 let patch = self.evidence_read(record.text("patch"), MAX_PATCH)?;
                 let product = self.services.publication_product(
                     &self.context.execution_repo,
@@ -3657,14 +3760,7 @@ impl<'a> Plan<'a> {
                 && self.context.participant == self.context.panel_main_attempt,
             "accepted candidate task, owner or reviewed lease changed",
         )?;
-        self.panel_accept_record(
-            task.text("id"),
-            task,
-            &snapshot.plan,
-            expected,
-            &Request::new(Action::Status),
-            true,
-        )?;
+        let composition = self.panel_accept_record(task, &snapshot.plan, expected)?;
         let lifecycle = crate::provenance::lifecycle_projection(
             self,
             &self
@@ -3690,8 +3786,8 @@ impl<'a> Plan<'a> {
             )?;
             Ok(row)
         };
-        let components = if expected.get("schema").is_int(2) {
-            json::parse(&self.evidence_read(expected.text("artifact"), MAX_JSON)?)?
+        let components = if let Some(manifest) = composition {
+            manifest
                 .get("components")
                 .array()?
                 .iter()
@@ -3715,7 +3811,7 @@ impl<'a> Plan<'a> {
             require(
                 indexed(candidate.text("event_id"), "delegate")? == &candidate
                     && candidate.get("exit").is_int(0)
-                    && candidate.get("plan_id") == expected.get("plan_id")
+                    && candidate.get("plan_binding").get("plan_id") == expected.get("plan_id")
                     && candidate.get("task_id") == expected.get("task_id")
                     && candidate.text("base_sha") == expected.text("base")
                     && worker.get("task_id") == expected.get("task_id")
@@ -3752,23 +3848,9 @@ impl<'a> Plan<'a> {
                     "accepted candidate artifact changed",
                 )?;
             }
-            let review = indexed(gate.text("event_id"), "review-outcome")?;
-            let seats = review.get("review").get("seats").array()?;
-            require(
-                review.get("task_id") == expected.get("task_id")
-                    && review.get("exit").is_int(0)
-                    && review.get("review").get("gate_verify_exit").is_int(0)
-                    && review.get("review").get("candidate").get("patch_sha256")
-                        == candidate.get("patch_sha256")
-                    && !seats.is_empty()
-                    && seats.iter().all(|seat| seat.text("verdict") == "pass")
-                    && gate.get("seat_verdicts").strings()?
-                        == seats
-                            .iter()
-                            .map(|seat| seat.text("verdict"))
-                            .collect::<Vec<_>>(),
-                "accepted candidate review evidence changed",
-            )?;
+            if expected.get("schema").is_int(1) {
+                self.replay_single_panel_gate(task, expected, &candidate, &gate, &rows)?;
+            }
             require(
                 rows.iter().any(|row| {
                     row.text("kind") == "panel-accept"
@@ -3786,15 +3868,71 @@ impl<'a> Plan<'a> {
         Ok(result)
     }
 
+    fn replay_single_panel_gate(
+        &self,
+        task: &Value,
+        record: &Value,
+        candidate: &Value,
+        gate: &Value,
+        rows: &[Value],
+    ) -> Result<()> {
+        require(
+            task.get("delegate_result") == gate.get("frozen_task").get("delegate_result")
+                && candidate.get("event_id") == record.get("candidate_event_id")
+                && candidate.get("attempt_id") == record.get("candidate_attempt_id")
+                && candidate.get("base_sha") == record.get("base")
+                && ["patch", "patch_sha256", "artifact"]
+                    .iter()
+                    .all(|key| candidate.get(key) == record.get(key)),
+            "accepted candidate differs from the retained Review or saved acceptance",
+        )?;
+        crate::candidate_review::replay_gate(
+            self,
+            record.text("plan_id"),
+            task,
+            candidate,
+            gate,
+            rows,
+        )
+    }
+
+    /// Read the pinned gate for Panel reconciliation from the canonical task.
+    /// Registration can still be pending when an interrupted acceptance resumes.
+    pub fn replay_panel_candidate_gate(&self, task_id: &str, candidate: &Value) -> Result<Value> {
+        self.context.parent()?;
+        self.locked(false, None, || {
+            let snapshot = self.load()?;
+            let task = snapshot.task(task_id)?;
+            let record = task.get("panel_accept");
+            require(
+                self.context.canonical()
+                    && ["review", "done"].contains(&task.text("state"))
+                    && !task.text("lease_id").is_empty()
+                    && task.get("lease_id") == task.get("review_lease_id"),
+                "candidate replay requires the canonical accepted Review",
+            )?;
+            if let Some(manifest) = self.panel_accept_record(task, &snapshot.plan, record)? {
+                return manifest
+                    .get("components")
+                    .array()?
+                    .iter()
+                    .find(|component| component.get("candidate") == candidate)
+                    .map(|component| component.get("review_gate").clone())
+                    .ok_or_else(|| error("accepted composition lacks the selected candidate"));
+            }
+            let gate = record.get("review_gate");
+            let rows = self.store.rows(".oms/artifacts/index.jsonl", false)?;
+            self.replay_single_panel_gate(task, record, candidate, gate, &rows)?;
+            Ok(gate.clone())
+        })
+    }
+
     fn panel_accept_record(
         &self,
-        id: &str,
         t: &Value,
         plan: &Value,
         record: &Value,
-        req: &Request,
-        from_task: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Value>> {
         let composed = record.get("schema").is_int(2);
         json::keys(
             record,
@@ -3821,7 +3959,7 @@ impl<'a> Plan<'a> {
         )?;
         require(
             (record.get("schema").is_int(1) || composed)
-                && record.text("task_id") == id
+                && record.get("task_id") == t.get("id")
                 && record.get("plan_id") == plan.get("plan_id")
                 && record.get("lease_id") == t.get("lease_id")
                 && receipt_id(record.text("candidate_event_id"), 160)
@@ -3853,27 +3991,46 @@ impl<'a> Plan<'a> {
                 "panel acceptance full commit identities required",
             )?;
         }
-        for name in ["artifact", "patch"] {
+        for (name, limit) in [("artifact", MAX_JSON), ("patch", MAX_PATCH)] {
             let value = record.get(name).str()?;
             require(
-                clean_path(value)? == value
-                    && value
-                        == if from_task {
-                            t.text(name)
-                        } else {
-                            req.text(name)?
-                        },
-                "panel acceptance differs from reviewed evidence",
+                clean_path(value)? == value,
+                "invalid Panel acceptance evidence path",
             )?;
+            let retained = t.get("delegate_result").get(name);
+            let matches = if !composed && t.opt("delegate_result").is_some() {
+                Path::new(t.text(name)) == self.context.state_repo.join(retained.text("path"))
+                    && json::sha(self.evidence_read(value, limit)?) == retained.text("sha256")
+            } else {
+                value == t.text(name)
+            };
+            require(matches, "panel acceptance differs from reviewed evidence")?;
         }
         let patch = self.evidence_read(record.text("patch"), MAX_PATCH)?;
         require(
             json::sha(&patch) == record.text("patch_sha256"),
             "panel acceptance patch digest changed",
         )?;
-        if composed {
-            crate::panel_composition::validate(self, t, record, &patch)?;
-        }
+        let manifest = if !composed {
+            None
+        } else if self.context.canonical() {
+            Some(crate::panel_composition::validate(self, t, record, &patch)?)
+        } else {
+            // Panel checks publication with a private Plan copy. Component
+            // custody and frozen revisions still belong to the canonical Plan.
+            let mut context = self.context.clone();
+            context.plan_file = context.state_repo.join(ACTIVE);
+            let source = Self::open(context, self.services, self.interrupted)?;
+            let canonical = source.load()?;
+            let task = canonical.task(t.text("id"))?;
+            require(
+                task.get("panel_accept") == record,
+                "private Plan copy differs from the canonical composed acceptance",
+            )?;
+            Some(crate::panel_composition::validate(
+                &source, task, record, &patch,
+            )?)
+        };
         let index = crate::repository::ProductIndex::new(&self.git())?;
         index.run(&self.git(), &["read-tree", record.text("base")], None)?;
         index.run(
@@ -3913,12 +4070,9 @@ impl<'a> Plan<'a> {
                 "panel acceptance commit tree differs from reviewed patch",
             )?;
         } else {
-            require(
-                found.code == 1 && from_task,
-                "panel acceptance commit is unavailable",
-            )?;
+            require(found.code == 1, "panel acceptance commit is unavailable")?;
         }
-        Ok(())
+        Ok(manifest)
     }
 }
 pub(crate) fn valid_id(s: &str) -> bool {

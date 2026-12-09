@@ -10,6 +10,7 @@
 pub mod acceptance;
 mod approval;
 mod batch;
+pub mod candidate_review;
 mod cli;
 pub mod completion;
 mod contracts;
@@ -26,6 +27,7 @@ mod query;
 pub mod repository;
 pub mod request;
 pub mod retirement;
+pub mod review_depth;
 pub mod reviewed_context;
 pub mod services;
 pub mod storage;

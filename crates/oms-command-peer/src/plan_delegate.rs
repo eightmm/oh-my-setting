@@ -11,11 +11,11 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-fn domain(error: oms_command_plan::Error) -> Error {
+pub(crate) fn domain(error: oms_command_plan::Error) -> Error {
     Error::new(error.code, error.message)
 }
 
-fn open_plan_before<'a>(
+pub(crate) fn open_plan_before<'a>(
     repo: &Path,
     state: &Path,
     cwd: &Path,

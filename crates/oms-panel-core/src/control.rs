@@ -411,31 +411,35 @@ pub(crate) fn admission<'a>(rows: &'a [Value], worker: &Value) -> Option<&'a Val
                 || landing_admit(rows, v).is_some())
             && (v["task_id"].is_null() || v["task_id"] == "" || v["task_id"] == worker["task_id"])
             && v["patch_sha256"] == patch["patch_sha256"]
-            && (patch["plan_id"].is_null() || v["plan_id"] == patch["plan_id"])
+            && (delegate_plan_id(patch).is_null() || v["plan_id"] == *delegate_plan_id(patch))
     })
 }
 
-pub(crate) fn review_gate(rows: &[Value], task: &str, digest: &Value) -> Result<Value> {
-    let row = rows
-        .iter()
-        .rev()
-        .find(|v| {
-            v["kind"] == "review-outcome"
-                && v["task_id"] == task
-                && v["review"]["candidate"]["patch_sha256"] == *digest
-        })
-        .ok_or_else(|| Error::new("candidate lacks a passing review gate"))?;
-    let seats = array(&row["review"]["seats"]);
-    require(
-        row["exit"] == 0
-            && row["review"]["gate_verify_exit"] == 0
-            && !seats.is_empty()
-            && seats.iter().all(|v| v["verdict"] == "pass"),
-        "candidate lacks a passing review gate",
-    )?;
-    Ok(
-        serde_json::json!({"event_id":row["event_id"],"patch_sha256":digest,"exit":row["exit"],
-        "gate_verify_exit":row["review"]["gate_verify_exit"],"seat_verdicts":seats.iter().map(|v| &v["verdict"]).collect::<Vec<_>>()}),
+pub(crate) fn delegate_plan_id(row: &Value) -> &Value {
+    row["plan_binding"]
+        .get("plan_id")
+        .unwrap_or(&row["plan_id"])
+}
+
+pub(crate) fn review_gate(
+    plan: &oms_command_plan::Plan<'_>,
+    task: &str,
+    candidate: &Value,
+    replay: bool,
+) -> Result<Value> {
+    use crate::services::candidate_plan_error;
+    use oms_command_plan::json;
+    let candidate =
+        json::parse(&crate::value::encoded(candidate)?).map_err(candidate_plan_error)?;
+    let gate = if replay {
+        plan.replay_panel_candidate_gate(task, &candidate)
+    } else {
+        oms_command_plan::candidate_review::review_gate(plan, task, &candidate)
+    }
+    .map_err(candidate_plan_error)?;
+    crate::decode(
+        &json::encoded(&gate).map_err(candidate_plan_error)?,
+        crate::results::MAX_RESULT,
     )
 }
 

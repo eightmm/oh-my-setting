@@ -821,6 +821,7 @@ fn call_round(
                 warnings,
                 context,
                 routes[0].clone(),
+                None,
             )?);
             continue;
         }
@@ -842,6 +843,7 @@ fn call_round(
                         &mut warnings,
                         context,
                         route.clone(),
+                        None,
                     );
                     (seat, warnings)
                 });
@@ -901,6 +903,7 @@ pub(crate) struct Seat {
     pub findings: Option<crate::review::ParsedFindings>,
     pub code: i32,
     pub complete: bool,
+    pub cleanup_complete: bool,
     pub quality: String,
     /// Review verdict read from the raw answer before redaction, so a redacted tail cannot change it.
     pub verdict: Option<(&'static str, Option<f64>)>,
@@ -960,7 +963,7 @@ fn output_mode(args: &Args) -> providers::OutputMode<'static> {
     }
 }
 
-fn call_route(
+pub(crate) fn call_route(
     tool: &str,
     args: &Args,
     repo: &Path,
@@ -1033,12 +1036,39 @@ pub(crate) fn call(
 ) -> Result<Seat> {
     let route = call_route(tool, args, repo, target, context)?;
     call_routed(
-        tool, args, repo, dir, run, target, body, round, warnings, context, route,
+        tool, args, repo, dir, run, target, body, round, warnings, context, route, None,
     )
 }
 
+pub(crate) fn with_settling_context<T>(
+    context: &Context<'_>,
+    f: impl FnOnce(&Context<'_>) -> T,
+) -> T {
+    let settling = std::sync::atomic::AtomicBool::new(false);
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watchdog = scope.spawn(|| {
+            std::thread::park_timeout(std::time::Duration::from_secs(2));
+            if !finished.load(Ordering::Acquire) {
+                settling.store(true, Ordering::Release);
+            }
+        });
+        let bounded = Context {
+            cwd: context.cwd,
+            source: context.source,
+            interrupted: &settling,
+            executor: context.executor,
+            heartbeat: None,
+        };
+        let result = f(&bounded);
+        finished.store(true, Ordering::Release);
+        watchdog.thread().unpark();
+        result
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-fn call_routed(
+pub(crate) fn call_routed(
     tool: &str,
     args: &Args,
     repo: &Path,
@@ -1050,7 +1080,9 @@ fn call_routed(
     warnings: &mut Vec<u8>,
     context: &Context<'_>,
     mut route: providers::Route,
+    candidate: Option<(&Path, &providers::CandidateCall)>,
 ) -> Result<Seat> {
+    let candidate_checkout = candidate.map(|(checkout, _)| checkout);
     let (seat_kind, cmd_key) = seat_cmd(tool, &target.provider);
     let (unresolved_count, last_exit) = if round == 0 && tool != "_synthesis" {
         seat_unresolved(repo, &cmd_key)
@@ -1076,7 +1108,12 @@ fn call_routed(
         dir.join(format!("_synthesis-{run}{suffix}.md"))
     } else {
         dir.join(format!(
-            "{}-{}{}-{run}{suffix}.md",
+            "{}{}-{}{}-{run}{suffix}.md",
+            if candidate_checkout.is_some() {
+                "_candidate-"
+            } else {
+                ""
+            },
             target.provider,
             crate::board::slug(args.value("prompt", "call")),
             if target.account.is_empty() && target.model.is_empty() {
@@ -1149,6 +1186,7 @@ fn call_routed(
             findings: None,
             code: 0,
             complete: false,
+            cleanup_complete: false,
             quality: "empty".into(),
             verdict: None,
             round,
@@ -1188,7 +1226,7 @@ fn call_routed(
             &target.provider,
             context,
         );
-    let before = if lead_write {
+    let before = if lead_write || candidate_checkout.is_some() {
         Err(Error::new(1, "skipped for lead write"))
     } else {
         process::git(
@@ -1205,7 +1243,7 @@ fn call_routed(
             ],
         )
     };
-    let private = if lead_write {
+    let private = if lead_write || candidate_checkout.is_some() {
         None
     } else if before.is_ok() {
         Some(crate::delegate::Worktree::create(repo, "HEAD", context)?)
@@ -1226,7 +1264,8 @@ fn call_routed(
             Some(patch.clone()),
         )?;
     }
-    let workdir = private.as_ref().map_or(repo, |tree| tree.path.as_path());
+    let workdir = candidate_checkout
+        .unwrap_or_else(|| private.as_ref().map_or(repo, |tree| tree.path.as_path()));
     let live_attempt = if repo.join(".oms").is_dir() && tool != "_synthesis" {
         let mut refs = obj([("artifact", artifact.to_string_lossy().into_owned().into())]);
         if let Some(mcp_op) = mcp_operation_id(repo, dir) {
@@ -1269,6 +1308,9 @@ fn call_routed(
     } else {
         None
     };
+    if candidate_checkout.is_some() && live_attempt.is_none() {
+        return fail("candidate review could not record the reviewer attempt");
+    }
     if args.has("_consult-request-id") && live_attempt.is_none() {
         return fail("automatic consultation could not record its attempt");
     }
@@ -1347,14 +1389,20 @@ fn call_routed(
     } else {
         providers::execute_with_fallback_output(
             &mut route,
-            args.get("fallback-model"),
+            if candidate_checkout.is_some() {
+                ""
+            } else {
+                args.get("fallback-model")
+            },
             body,
             workdir,
             lead_write,
             timeouts,
             repo,
             &usage_env,
-            if scope.is_some() {
+            if let Some((_, call)) = candidate {
+                providers::OutputMode::Candidate(call)
+            } else if scope.is_some() {
                 providers::OutputMode::Observed(&observed, stream.as_ref())
             } else {
                 output_mode(args)
@@ -1371,35 +1419,17 @@ fn call_routed(
             stderr: error.message.into_bytes(),
             complete: false,
             stalled: None,
-            cleanup_complete: None,
+            cleanup_complete: candidate
+                .map(|(_, call)| call.launched_cleanup.get().unwrap_or(true)),
             owned_cleanup: None,
             elapsed: call_started.elapsed(),
         },
     };
-    let stalled_secs = result.stalled.map(rounded_secs);
-    fn with_settling_context<T>(context: &Context<'_>, f: impl FnOnce(&Context<'_>) -> T) -> T {
-        let settling = std::sync::atomic::AtomicBool::new(false);
-        let finished = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let watchdog = scope.spawn(|| {
-                std::thread::park_timeout(std::time::Duration::from_secs(2));
-                if !finished.load(Ordering::Acquire) {
-                    settling.store(true, Ordering::Release);
-                }
-            });
-            let bounded = Context {
-                cwd: context.cwd,
-                source: context.source,
-                interrupted: &settling,
-                executor: context.executor,
-                heartbeat: None,
-            };
-            let result = f(&bounded);
-            finished.store(true, Ordering::Release);
-            watchdog.thread().unpark();
-            result
-        })
+    if candidate_checkout.is_some() && context.interrupted.load(Ordering::Acquire) {
+        result.code = 130;
+        result.complete = false;
     }
+    let stalled_secs = result.stalled.map(rounded_secs);
     if let Some(tree) = private {
         let check_and_remove = |ctx: &Context<'_>| -> Option<&'static [u8]> {
             let unchanged = tree.identity(ctx).is_ok()
@@ -1444,6 +1474,16 @@ fn call_routed(
             result.stderr.extend_from_slice(msg);
         }
     }
+    let settling = std::sync::atomic::AtomicBool::new(false);
+    let context = if candidate_checkout.is_some() && result.code == 130 {
+        &Context {
+            interrupted: &settling,
+            heartbeat: None,
+            ..*context
+        }
+    } else {
+        context
+    };
     let shareable = safety::redact_outbound(&result.stdout);
     if args.has("_consult-request-id") && result.code == 0 && result.complete {
         let usable = shareable.as_ref().is_ok_and(|(answer, redactions)| {
@@ -1512,7 +1552,13 @@ fn call_routed(
                 .extend_from_slice(format!("\nfailed finalizing attempt {id}: {err}\n").as_bytes());
         }
     }
-    let answer = String::from_utf8_lossy(&safety::redact(&result.stdout)?).into_owned();
+    let mut answer = String::from_utf8_lossy(&safety::redact(&result.stdout)?).into_owned();
+    if candidate_checkout.is_some() {
+        use oms_command_plan::candidate_review::terminal_verdict;
+        if terminal_verdict(&String::from_utf8_lossy(&result.stdout)) != terminal_verdict(&answer) {
+            answer = "[candidate verdict could not be preserved through redaction]".into();
+        }
+    }
     let findings = if tool == "peer-review" {
         Some(crate::review::seat_findings(&String::from_utf8_lossy(
             &result.stdout,
@@ -1575,6 +1621,13 @@ fn call_routed(
     }
     // Only a completed answer can lose its verdict to redaction; timeouts keep the diagnostics path.
     let verdict = (tool == "peer-review" && result.complete).then(|| {
+        if candidate_checkout.is_some() {
+            return (
+                oms_command_plan::candidate_review::terminal_verdict(&answer)
+                    .unwrap_or("unavailable"),
+                None,
+            );
+        }
         crate::review::verdict(
             &String::from_utf8_lossy(&result.stdout),
             Some(result.code),
@@ -1605,7 +1658,10 @@ fn call_routed(
             if unresolved_count > 0 {
                 seat_resolve(repo, &cmd_key, context.interrupted)?;
             }
-            if tool == "peer-review" && seat_unresolved(repo, "peer-review read guard").0 > 0 {
+            if tool == "peer-review"
+                && candidate_checkout.is_none()
+                && seat_unresolved(repo, "peer-review read guard").0 > 0
+            {
                 seat_resolve(repo, "peer-review read guard", context.interrupted)?;
             }
         }
@@ -1635,6 +1691,18 @@ fn call_routed(
         index_row.set("state", "stalled");
     } else if timed_out {
         index_row.set("state", "timed_out");
+    }
+    if let Some((_, call)) = candidate {
+        index_row.set(
+            "family_evidence",
+            call.family_evidence.get().map_or(V::Null, V::from),
+        );
+        index_row.set("launch_failed", call.launched_cleanup.get().is_none());
+        index_row.set("artifact_sha256", artifact_sha256.clone());
+        index_row.set("account", route.account.clone());
+        index_row.set("complete", result.complete);
+        index_row.set("output_start", output_start);
+        index_row.set("output_bytes", answer.len());
     }
     index(repo, &index_row, context).map_err(publication_error("artifact index write"))?;
     let (shown_answer, redacted_lines, answer_withheld) = match shareable {
@@ -1700,6 +1768,7 @@ fn call_routed(
         findings,
         code: result.code,
         complete: result.complete,
+        cleanup_complete: result.cleanup_complete == Some(true),
         quality,
         verdict,
         round,
@@ -2209,6 +2278,7 @@ pub(crate) fn council(tool: &str, args: &Args, context: &Context<'_>) -> Result<
                 &mut warnings,
                 context,
                 route,
+                None,
             )?
         } else {
             let target = Target::parse(args.get("synthesize"))?;

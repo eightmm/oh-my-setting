@@ -370,7 +370,7 @@ impl<'a> CollabServices<'a> {
     }
 
     #[cfg(test)]
-    fn with_supervise_worker(mut self, worker: Vec<OsString>) -> Self {
+    pub(crate) fn with_supervise_worker(mut self, worker: Vec<OsString>) -> Self {
         self.control.set_supervise_worker(worker);
         self
     }
@@ -1736,6 +1736,10 @@ impl oms_command_room::Services for CollabServices<'_> {
 }
 
 impl PanelServices for CollabServices<'_> {
+    fn candidate_plan_services(&self) -> &dyn oms_command_plan::Services {
+        &self.control
+    }
+
     fn workspace_group_resolver(&self) -> Option<oms_panel_core::services::WorkspaceGroupResolver> {
         Some(|gid, deadline, stop| {
             crate::services_runtime::resolve_group_membership_before(gid, deadline, stop).ok()

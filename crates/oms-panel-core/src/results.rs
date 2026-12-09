@@ -315,6 +315,10 @@ pub fn finalize_snapshot<S: Services + ?Sized>(
         stop,
     )?;
     if request.outcome == "accepted" || request.landed_commit.is_some() {
+        require(
+            task["panel_accept"].is_null() || !selection.workers.is_empty(),
+            "saved candidate acceptance has no selected worker",
+        )?;
         for worker in &selection.workers {
             require(
                 worker["refs"]["panel_purpose"] != "investigate",
@@ -332,7 +336,9 @@ pub fn finalize_snapshot<S: Services + ?Sized>(
                 admission["patch_sha256"] == crate::digest(&bytes),
                 "admission bytes changed",
             )?;
-            crate::control::review_gate(&result_rows, &request.task_id, &patch["patch_sha256"])?;
+            let source =
+                crate::services::candidate_plan(repo, &request.execution_repo, service, stop)?;
+            crate::control::review_gate(&source, &request.task_id, patch, true)?;
             let scopes = crate::control::scopes(repo, worker, service, stop)?;
             for path in crate::files::patch_paths(&bytes)? {
                 require(

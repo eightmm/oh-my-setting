@@ -2,11 +2,14 @@ use crate::{
     Context, Error, Output, Result, V, cli::Args, fail, json, now, obj, out, peer, process,
     providers, safety, storage, text,
 };
+use oms_command_plan::candidate_review::model_family as adaptive_family;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     path::{Path, PathBuf},
 };
+
+mod candidate;
 
 pub(crate) const GATE_INSTRUCTION: &str = "\nGate verdict:\nImmediately before the final line, emit CONFIDENCE: <value between 0.0 and 1.0>.\nEnd with exactly one final line: GATE: pass or GATE: fail. A pass requires no blocking bug, regression, unclear contract or unsafe operation.\nReport findings before confidence in one fenced block opened by ```findings, one JSON object per line with file (repository-relative), line (positive integer), severity (blocking or advisory), summary, quote (exact source text), and optional rule. Omit the block if there are no findings.\n";
 pub(crate) const ADAPTIVE_FINDINGS_INSTRUCTION: &str = "\nThis is an advisory review, not a gate. Report findings in one fenced block opened by ```findings, one JSON object per line with file (repository-relative), line (positive integer), severity (blocking or advisory), summary, quote (exact source text), and optional rule. Omit the block if there are no findings; state that briefly. Do not claim verification from agreement or from a reported fix.\n";
@@ -25,6 +28,12 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
     if args.has("help") {
         return Ok(out(peer::help("peer-review").to_vec()));
     }
+    if ["candidate-patch", "candidate-sha256", "candidate-base"]
+        .iter()
+        .any(|option| args.has(option))
+    {
+        return candidate::run_candidate(&mut args, context);
+    }
     for option in [
         "verify",
         "security-audit",
@@ -35,11 +44,6 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
         if args.has(option) && !args.has("gate") {
             return fail(format!("--{option} requires --gate"));
         }
-    }
-    if args.has("candidate-patch") {
-        return fail(
-            "candidate review requires native indexed-patch admission and a pinned private checkout; no reviewer started",
-        );
     }
     if args.has("gate") {
         let repo = storage::repository(context, &args.path("repo", context.cwd))?;
@@ -79,9 +83,7 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
         if !args.has("base") || args.has("no-diff") {
             return fail("--since-last requires --base and cannot combine with --no-diff");
         }
-        if args.has("candidate-patch")
-            || std::env::var_os("OMS_PANEL_DISPATCH").is_some_and(|s| s == "1")
-        {
+        if std::env::var_os("OMS_PANEL_DISPATCH").is_some_and(|s| s == "1") {
             return fail("--since-last is advisory and cannot run as a candidate or panel gate");
         }
         let repo = storage::repository(context, &args.path("repo", context.cwd))?;
@@ -285,38 +287,6 @@ fn adaptive(args: &mut Args, repo: &Path, context: &Context<'_>) -> Result<Optio
     Ok(None)
 }
 
-fn adaptive_family(provider: &str, model: &str) -> Option<&'static str> {
-    let model = model.to_ascii_lowercase();
-    let model = model.rsplit('/').next().unwrap_or(&model);
-    if model.is_empty() || model == "provider-default" {
-        return match provider {
-            "codex" => Some("openai"),
-            "claude" => Some("anthropic"),
-            "antigravity" => Some("google"),
-            _ => None,
-        };
-    }
-    if model.starts_with("gpt-")
-        || model.starts_with("gpt ")
-        || ["o1", "o3", "o4"]
-            .iter()
-            .any(|prefix| model.starts_with(prefix))
-    {
-        Some("openai")
-    } else if model.starts_with("claude-")
-        || model.starts_with("claude ")
-        || provider == "claude" && matches!(model, "opus" | "sonnet" | "fable" | "haiku")
-    {
-        Some("anthropic")
-    } else if model.starts_with("gemini-")
-        || model.starts_with("gemini ")
-        || provider == "antigravity" && model.starts_with("orchestrator")
-    {
-        Some("google")
-    } else {
-        None
-    }
-}
 fn base(repo: &Path, value: &str, context: &Context<'_>) -> Result<String> {
     if value.starts_with('-') || value.is_empty() {
         return fail("invalid revision");
@@ -1460,7 +1430,9 @@ pub(crate) fn finish(
                 .filter_map(V::text)
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
-            if option == "security-audit" && risk_paths(&paths, &patch).is_empty() {
+            if option == "security-audit"
+                && oms_command_plan::review_depth::risk_paths(&paths, &patch).is_empty()
+            {
                 continue;
             }
             let target = providers::Target::parse(args.get(option))?;
@@ -1923,267 +1895,26 @@ fn findings(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
     )?;
     Ok(out(format!("{}: {state}\n", text(entry, "id")).into_bytes()))
 }
-fn glob(pattern: &str, value: &str) -> bool {
-    let mut regex = String::from("\\A");
-    for c in pattern.chars() {
-        match c {
-            '*' => regex.push_str(".*"),
-            '?' => regex.push('.'),
-            c => regex.push_str(&regex::escape(&c.to_string())),
-        }
-    }
-    regex.push_str("\\z");
-    regex::Regex::new(&regex).is_ok_and(|r| r.is_match(value))
-}
-fn risk_paths(paths: &[String], patch: &[u8]) -> Vec<String> {
-    const PATTERNS: &[&str] = &[
-        "plugins/*",
-        "hooks/*",
-        "install.sh",
-        "uninstall.sh",
-        "scripts/install*",
-        "scripts/uninstall*",
-        "scripts/*hook*",
-        "scripts/lib/*hook*",
-        "crates/oms-command-providers-skills/assets/pi-oms-extension.mjs",
-        "scripts/land.sh",
-        "scripts/patch-land.sh",
-        "scripts/patch-admit.sh",
-        "scripts/lib/landing-capture.py",
-        "scripts/provider-permissions.sh",
-        ".github/workflows/*",
-        "rules/*",
-        "*permission*",
-        "*settings*",
-        "*policy*",
-        "*secret*",
-        "*scanner*",
-        "*credential*",
-    ];
-    const ON_OPEN: &[&str] = &[
-        ".vscode/tasks.json",
-        ".envrc",
-        ".husky/*",
-        ".githooks/*",
-        ".lefthook/*",
-        "lefthook.y*ml",
-        ".lefthook.y*ml",
-        "lefthook-local.y*ml",
-        ".lefthook-local.y*ml",
-        ".overcommit.yml",
-        ".pre-commit-config.yaml",
-        ".devcontainer.json",
-        ".devcontainer/*",
-        ".gitlab-ci.yml",
-        ".circleci/*",
-        ".buildkite/*",
-        ".azure-pipelines/*",
-        "azure-pipelines.y*ml",
-        "Jenkinsfile",
-        ".github/actions/*",
-        ".npmrc",
-        ".yarnrc",
-        ".yarnrc.yml",
-        ".pnpmfile.cjs",
-    ];
-    let mut selected = paths
-        .iter()
-        .filter(|p| {
-            PATTERNS.iter().any(|g| glob(g, p))
-                || ON_OPEN
-                    .iter()
-                    .any(|g| glob(g, p) || glob(&format!("*/{g}"), p))
-        })
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let deletion = cached_regex!(
-        r"\bos\.(?:remove|unlink)\s*\(|\bshutil\.rmtree\s*\(|\.unlink\s*\(|\brm\s+-[^\s]*[rf][^\s]*(?:\s|$)|\bfind\b[^\n]*\s-delete\b"
-    );
-    let lifecycle = cached_regex!(
-        r#""(?:preinstall|install|postinstall|prepare|prepack|postpack|prepublish|prepublishOnly|simple-git-hooks|husky)"\s*:"#
-    );
-    let mut current = String::new();
-    let mut deleted = false;
-    for line in String::from_utf8_lossy(patch).lines() {
-        if line.starts_with("diff --git ") {
-            current.clear();
-            deleted = false;
-        } else if line.starts_with("deleted file mode ") {
-            deleted = true;
-        } else if let Some(path) = line.strip_prefix("--- a/") {
-            current = path.split('\t').next().unwrap_or("").into();
-            if deleted
-                && !current.ends_with(".md")
-                && !current.ends_with(".rst")
-                && !current.starts_with("docs/")
-            {
-                selected.insert(current.clone());
-            }
-        } else if let Some(path) = line.strip_prefix("+++ b/") {
-            current = path.split('\t').next().unwrap_or("").into();
-        } else if line.starts_with('+') && !current.is_empty() {
-            let doc = current.ends_with(".md")
-                || current.ends_with(".rst")
-                || current.starts_with("docs/");
-            if !doc && deletion.is_match(&line[1..])
-                || current.rsplit('/').next() == Some("package.json")
-                    && lifecycle.is_match(&line[1..])
-            {
-                selected.insert(current.clone());
-            }
-        }
-    }
-    selected.into_iter().collect()
-}
 fn review_depth(repo: &Path, base: &str, context: &Context<'_>) -> Result<(V, Vec<u8>)> {
-    let bytes = process::git(
-        context,
-        repo,
-        &["diff", "--numstat", "-z", "--no-renames", base, "--"],
-    )?;
-    let mut paths = Vec::new();
-    let mut lines = 0usize;
-    let mut opaque = false;
-    for entry in bytes.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
-        let cells = entry.splitn(3, |b| *b == b'\t').collect::<Vec<_>>();
-        if cells.len() != 3 {
-            return fail("invalid diff size record");
-        }
-        for cell in &cells[..2] {
-            match std::str::from_utf8(cell)
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-            {
-                Some(count) => lines = lines.saturating_add(count),
-                None => opaque = true,
-            }
-        }
-        opaque |= std::str::from_utf8(cells[2]).is_err();
-        paths.push(String::from_utf8_lossy(cells[2]).into_owned());
-    }
+    let diff = |options: &[&str]| {
+        let mut args = vec!["diff"];
+        args.extend_from_slice(options);
+        args.extend([base, "--"]);
+        process::git(context, repo, &args)
+    };
+    let bytes = diff(&["--numstat", "-z", "--no-renames"])?;
+    let patch = diff(&[
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--full-index",
+    ])?;
+    use oms_command_plan::{json, review_depth};
     let config = providers::config(context, "review-depth.json")?;
-    for key in ["contract_paths", "risk_paths"] {
-        if config.has(key)
-            && (!matches!(config.get(key), V::Arr(_))
-                || config
-                    .get(key)
-                    .array()
-                    .iter()
-                    .any(|value| value.text().is_none_or(str::is_empty)))
-        {
-            return fail(format!(
-                "review-depth.json {key} must be an array of nonempty strings"
-            ));
-        }
-    }
-    let contracts = paths
-        .iter()
-        .filter(|p| {
-            config
-                .get("contract_paths")
-                .array()
-                .iter()
-                .filter_map(V::text)
-                .any(|g| glob(g, p))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let patch = process::git(
-        context,
-        repo,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--full-index",
-            base,
-            "--",
-        ],
-    )?;
-    opaque |= String::from_utf8_lossy(&patch).lines().any(|line| {
-        (line.starts_with("index ")
-            || line.starts_with("new file mode ")
-            || line.starts_with("deleted file mode ")
-            || line.starts_with("new mode ")
-            || line.starts_with("old mode "))
-            && line
-                .split_whitespace()
-                .last()
-                .is_some_and(|mode| ["100755", "120000", "160000"].contains(&mode))
-    });
-    let mut risks = risk_paths(&paths, &patch)
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    risks.extend(
-        paths
-            .iter()
-            .filter(|path| {
-                config
-                    .get("risk_paths")
-                    .array()
-                    .iter()
-                    .filter_map(V::text)
-                    .any(|pattern| glob(pattern, path))
-            })
-            .cloned(),
-    );
-    let limit = |key: &str| crate::number(config.get(key)).unwrap_or(0.0) as usize;
-    let mut depth = "none";
-    let mut reasons = Vec::new();
-    if !paths.is_empty()
-        && (!risks.is_empty() || !contracts.is_empty() || lines > limit("none_lines"))
-    {
-        depth = "single";
-        reasons.push(format!(
-            "single: {lines} line(s) in {} file(s)",
-            paths.len()
-        ));
-    }
-    if !risks.is_empty()
-        || !contracts.is_empty()
-        || lines >= limit("gate_lines")
-        || paths.len() >= limit("gate_files")
-    {
-        depth = "gate+security";
-        reasons.push("gate+security: risk, contract or size threshold".into());
-    }
-    if !risks.is_empty() && !contracts.is_empty()
-        || lines >= limit("council_lines")
-        || paths.len() >= limit("council_files")
-    {
-        depth = "council";
-        reasons.push("council: combined risk and contract or size threshold".into());
-    }
-    if reasons.is_empty() {
-        reasons.push("none: no risk or contract path above the size floor".into());
-    }
-    let value = obj([
-        ("schema", 1usize.into()),
-        ("advisory", true.into()),
-        ("depth", depth.into()),
-        (
-            "spec_stage",
-            matches!(depth, "gate+security" | "council").into(),
-        ),
-        (
-            "reasons",
-            V::Arr(reasons.iter().map(|s| s.as_str().into()).collect()),
-        ),
-        (
-            "risk_paths",
-            V::Arr(risks.into_iter().map(V::from).collect()),
-        ),
-        (
-            "contract_paths",
-            V::Arr(contracts.into_iter().map(V::from).collect()),
-        ),
-        ("lines", V::Num(lines.to_string())),
-        ("files", V::Num(paths.len().to_string())),
-        ("paths", V::Arr(paths.into_iter().map(V::from).collect())),
-        ("opaque", opaque.into()),
-        ("diff_sha256", storage::hash(&patch).into()),
-    ]);
+    let config = json::parse(&config.json(false)?).map_err(crate::plan_delegate::domain)?;
+    let value =
+        review_depth::classify(&bytes, &patch, &config).map_err(crate::plan_delegate::domain)?;
+    let value = V::parse(&json::encoded(&value).map_err(crate::plan_delegate::domain)?)?;
     Ok((value, patch))
 }
 

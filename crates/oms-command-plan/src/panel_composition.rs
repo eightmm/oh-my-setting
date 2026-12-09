@@ -71,7 +71,12 @@ pub fn verify_landing<'a>(
     Ok(admission)
 }
 
-pub(crate) fn validate(plan: &Plan<'_>, task: &Value, record: &Value, patch: &[u8]) -> Result<()> {
+pub(crate) fn validate(
+    plan: &Plan<'_>,
+    task: &Value,
+    record: &Value,
+    patch: &[u8],
+) -> Result<Value> {
     let reference = record.get("composition");
     json::keys(reference, &["path", "sha256"], &[])?;
     let path = reference.text("path");
@@ -167,7 +172,7 @@ pub(crate) fn validate(plan: &Plan<'_>, task: &Value, record: &Value, patch: &[u
                 && candidate.get("exit").is_int(0)
                 && candidate.get("task_id") == record.get("task_id")
                 && worker.get("task_id") == record.get("task_id")
-                && candidate.get("plan_id") == record.get("plan_id")
+                && candidate.get("plan_binding").get("plan_id") == record.get("plan_id")
                 && candidate.text("base_sha") == record.text("base")
                 && worker.get("refs").get("panel_lease_id") == record.get("lease_id")
                 && worker.get("refs").text("panel_role") == "worker"
@@ -205,38 +210,23 @@ pub(crate) fn validate(plan: &Plan<'_>, task: &Value, record: &Value, patch: &[u
         )?;
         joined.extend(bytes);
         let gate = component.get("review_gate");
-        let verdicts = gate.get("seat_verdicts").strings()?;
-        let reviewed = indexed(&rows, gate.text("event_id"), "review-outcome")?;
-        let indexed_review = reviewed.get("review");
-        let indexed_verdicts = indexed_review
-            .get("seats")
-            .array()?
-            .iter()
-            .map(|seat| seat.get("verdict").str())
-            .collect::<Result<Vec<_>>>()?;
-        require(
-            gate.get("patch_sha256") == candidate.get("patch_sha256")
-                && receipt_id(gate.text("event_id"), 160)
-                && gate.get("exit").is_int(0)
-                && gate.get("gate_verify_exit").is_int(0)
-                && !verdicts.is_empty()
-                && verdicts.iter().all(|verdict| *verdict == "pass")
-                && reviewed.get("task_id") == record.get("task_id")
-                && reviewed.get("exit").is_int(0)
-                && indexed_review.get("gate_verify_exit").is_int(0)
-                && indexed_review.get("candidate").get("patch_sha256")
-                    == candidate.get("patch_sha256")
-                && indexed_verdicts == verdicts,
-            "composed component review failed",
+        crate::candidate_review::replay_gate(
+            plan,
+            record.text("plan_id"),
+            task,
+            candidate,
+            gate,
+            &rows,
         )?;
-        seats.extend(verdicts);
+        seats.extend(gate.get("seat_verdicts").strings()?);
     }
     require(
         joined == patch
             && record.get("review_gate").get("seat_verdicts").strings()? == seats
             && record.get("review_gate").text("event_id") == record.text("candidate_event_id"),
         "composed patch omits or changes a reviewed component",
-    )
+    )?;
+    Ok(manifest)
 }
 
 #[cfg(test)]
@@ -309,7 +299,7 @@ mod tests {
                         ("attempt_id", string(name)),
                         ("exit", number(0)),
                         ("task_id", string("task-a")),
-                        ("plan_id", string("plan-a")),
+                        ("plan_binding", object([("plan_id", string("plan-a"))])),
                         ("base_sha", string("a".repeat(40))),
                         ("patch", patch_ref.get("path").clone()),
                         ("patch_sha256", patch_ref.get("sha256").clone()),
@@ -493,7 +483,22 @@ mod tests {
                 ]),
             )
             .unwrap();
-        validate(&plan, &task, &record, &patch).unwrap();
+        let rows = plan.store.rows(index, false).unwrap();
+        assert_eq!(
+            verify_landing(
+                &rows,
+                &manifest,
+                record.get("composition").text("sha256"),
+                task.text("claimed_by_participant")
+            )
+            .unwrap()
+            .text("event_id"),
+            "integration-admit"
+        );
+        assert_eq!(
+            validate(&plan, &task, &record, &patch).unwrap_err().message,
+            "accepted candidate lacks a pinned review proof",
+        );
         let mut forged_owner = manifest.clone();
         forged_owner.set("owner", string("invented-owner")).unwrap();
         assert!(validate(&plan, &task, &record_for(&forged_owner), &patch).is_err());
