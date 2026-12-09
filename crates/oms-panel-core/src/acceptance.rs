@@ -235,8 +235,7 @@ fn preflight<S: Services + ?Sized>(
             "candidate artifact digest differs",
         )?;
         let source = candidate_plan(repo, &request.execution_repo, service, stop)?;
-        let gate =
-            crate::control::review_gate(&source, &rows, &request.task_id, candidate, replay)?;
+        let gate = crate::control::review_gate(&source, &request.task_id, candidate, replay)?;
         require(
             source.context.panel_main_attempt == request.main_attempt_id
                 && source.context.room_id == room_id
@@ -1707,6 +1706,31 @@ mod tests {
         assert_eq!(
             check(&service).unwrap_err().message,
             "candidate worker is not bound to this main/lease or is report-only",
+        );
+
+        // The shared before-apply/replay composition builder also refuses
+        // overlaps when reached with components from an accepted manifest.
+        let mut other = candidate.clone();
+        other["event_id"] = "another-candidate".into();
+        other["attempt_id"] = "another-worker".into();
+        let components = vec![
+            json!({"candidate": candidate, "worker": {"attempt_id": WORKER}}),
+            json!({"candidate": other, "worker": {"attempt_id": "another-worker"}}),
+        ];
+        assert!(
+            composition::snapshot(
+                repo,
+                &request,
+                &task["tasks"][TASK],
+                components,
+                &["product".into()],
+                &[],
+                &service,
+                &stop,
+            )
+            .unwrap_err()
+            .message
+            .contains("component patches overlap")
         );
     }
 }

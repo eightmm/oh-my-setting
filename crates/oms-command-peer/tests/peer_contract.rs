@@ -2872,8 +2872,14 @@ exec "$real_git" "$@"
                     )
                     .unwrap();
                     if self.mode == "candidate-risk" {
-                        fs::write(request.cwd.join("policy.txt"), "revised fixture policy\n")
-                            .unwrap();
+                        fs::write(
+                            request.cwd.join(".agents/fixture"),
+                            "revised instructions\n",
+                        )
+                        .unwrap();
+                    }
+                    if self.mode == "candidate-verifier-surface" {
+                        fs::write(request.cwd.join("tests/fixture.txt"), "revised test\n").unwrap();
                     }
                     if self.mode == "forbidden" {
                         fs::write(request.cwd.join("denied.txt"), "forbidden edit\n").unwrap();
@@ -2904,18 +2910,49 @@ exec "$real_git" "$@"
                 host: &'a Host,
                 behavior: &'static str,
                 calls: AtomicU64,
+                verifies: AtomicU64,
+                checkout: Mutex<Option<PathBuf>>,
             }
             impl Executor for Reviewer<'_> {
                 fn plan_delegate_services(&self) -> Option<&dyn oms_command_plan::Services> {
                     Some(self.host)
+                }
+                fn with_physical_contract(
+                    &self,
+                    _: &PhysicalAttempt<'_>,
+                    _: std::time::Instant,
+                    _: &AtomicBool,
+                    register: RegisterPhysical<'_>,
+                ) -> oms_command_peer::Result<()> {
+                    if self.behavior == "launch-fail" {
+                        return Err(oms_command_peer::Error::new(
+                            75,
+                            "fixture admission refused before launch",
+                        ));
+                    }
+                    register(PhysicalContract::default()).map(|_| ())
                 }
                 fn execute(
                     &self,
                     request: Invocation,
                     stop: &AtomicBool,
                 ) -> oms_command_peer::Result<Completed> {
-                    if matches!(request.argv[0].to_str(), Some("git" | "bash")) {
-                        return Native.execute(request, stop);
+                    let mut request = request;
+                    match request.argv[0].to_str() {
+                        Some("git") => return Native.execute(request, stop),
+                        Some("bash") => {
+                            self.verifies.fetch_add(1, Ordering::SeqCst);
+                            *self.checkout.lock().unwrap() = Some(request.cwd.clone());
+                            if let Some(script) = match self.behavior {
+                                "verify-mutation" => Some("printf changed > verifier-extra"),
+                                "verify-fail" => Some("exit 9"),
+                                _ => None,
+                            } {
+                                request.argv[4] = script.into();
+                            }
+                            return Native.execute(request, stop);
+                        }
+                        _ => {}
                     }
                     self.calls.fetch_add(1, Ordering::SeqCst);
                     assert_ne!(request.cwd, self.host.repo);
@@ -2941,6 +2978,10 @@ exec "$real_git" "$@"
                                 .unwrap();
                             "Reviewed.\nGATE: pass"
                         }
+                        "untracked" => {
+                            fs::write(request.cwd.join("reviewer-extra"), "new file").unwrap();
+                            "Reviewed.\nGATE: pass"
+                        }
                         "malformed" => "GATE: fail\nGATE: pass",
                         "missing" => "Reviewed without a terminal verdict.",
                         "fail" => "The candidate has a blocking error.\nGATE: fail",
@@ -2948,12 +2989,17 @@ exec "$real_git" "$@"
                     };
                     let code = match self.behavior {
                         "timeout" => 124,
-                        "cancel" => 130,
+                        "cancel" => {
+                            stop.store(true, Ordering::SeqCst);
+                            130
+                        }
                         _ => 0,
                     };
                     let mut terminal = serde_json::json!({"type":"turn.completed"});
                     if self.behavior == "fallback-family" {
                         terminal["model"] = serde_json::json!("claude-fixture");
+                    } else if self.behavior == "reported" {
+                        terminal["model"] = serde_json::json!("gpt-fixture");
                     }
                     let stdout = if Path::new(&request.argv[0])
                         .file_name()
@@ -2989,7 +3035,7 @@ exec "$real_git" "$@"
                 let patch = delegate.get("patch").text().unwrap();
                 let sha = delegate.get("patch_sha256").text().unwrap();
                 let base = delegate.get("base_sha").text().unwrap();
-                let expected = expected_candidate(plan, "t1").unwrap();
+                let task = plan.load().unwrap().task("t1").unwrap().clone();
                 let latest = || {
                     let rows = fs::read(&index).unwrap();
                     oms_command_plan::storage::rows(&rows)
@@ -3020,6 +3066,8 @@ exec "$real_git" "$@"
                         host,
                         behavior,
                         calls: AtomicU64::new(0),
+                        verifies: AtomicU64::new(0),
+                        checkout: Mutex::new(None),
                     };
                     let mut call = args(&[
                         "--repo",
@@ -3028,7 +3076,7 @@ exec "$real_git" "$@"
                         provider,
                         "--gate",
                         "--verify",
-                        expected.verifier(),
+                        task.text("verify"),
                         "--prompt",
                         "Review the retained fixture",
                         "--candidate-patch",
@@ -3042,56 +3090,154 @@ exec "$real_git" "$@"
                         call.extend(args(&["--task-id", "t1"]));
                     }
                     call.extend(extra.iter().map(OsString::from));
+                    let stop = AtomicBool::new(false);
                     let output = oms_command_peer::run_with_executor(
                         TOOL,
                         &call,
                         &execution,
                         Path::new(SOURCE),
-                        &STOP,
+                        &stop,
                         &reviewer,
                     );
-                    (output, reviewer.calls.load(Ordering::SeqCst))
+                    let checkout = reviewer.checkout.into_inner().unwrap();
+                    if behavior == "cancel" {
+                        assert!(stop.load(Ordering::Acquire));
+                    }
+                    if let Some(path) = checkout {
+                        assert_eq!(
+                            path.exists(),
+                            behavior == "unknown-cleanup",
+                            "custody: {behavior}"
+                        );
+                    }
+                    (
+                        output,
+                        reviewer.calls.load(Ordering::SeqCst),
+                        reviewer.verifies.load(Ordering::SeqCst),
+                    )
                 };
                 const TOOL: &str = "peer-review";
                 const CODEX: &str = "codex:model=gpt-fixture";
-                if host.mode == "candidate-risk" {
-                    for (providers, calls, disposition) in [
-                        (CODEX, 0, Disposition::Inconclusive),
-                        (
-                            "codex:model=gpt-fixture,antigravity:model=gemini-fixture",
-                            2,
-                            Disposition::Pass,
-                        ),
-                    ] {
-                        let (output, count) = review(patch, sha, base, providers, "pass", &[]);
+                let initial_index = fs::read(&index).unwrap();
+                if matches!(
+                    host.mode,
+                    "candidate-verifier-command" | "candidate-verifier-surface"
+                ) {
+                    let ((code, _, stderr), calls, verifies) =
+                        review(patch, sha, base, CODEX, "pass", &[]);
+                    assert!(String::from_utf8_lossy(&stderr).contains("verifier-surface-changed"));
+                    assert_eq!((code, calls, verifies), (2, 0, 0));
+                    assert_eq!(fs::read(&index).unwrap(), initial_index);
+                    if host.mode == "candidate-verifier-surface" {
+                        let task_path = host.repo.join(oms_command_plan::storage::ACTIVE);
+                        let mut stored: serde_json::Value =
+                            serde_json::from_slice(&fs::read(&task_path).unwrap()).unwrap();
+                        stored["tasks"]["t1"]["allow_verifier_change"] = true.into();
+                        fs::write(&task_path, serde_json::to_vec(&stored).unwrap()).unwrap();
+                        let ((code, _, stderr), calls, verifies) =
+                            review(patch, sha, base, CODEX, "pass", &[]);
                         assert_eq!(
-                            output.0,
-                            disposition.exit() as i32,
-                            "{:?}",
-                            (
-                                String::from_utf8_lossy(&output.1),
-                                String::from_utf8_lossy(&output.2)
-                            )
-                        );
-                        assert_eq!(count, calls);
-                        assert_eq!(
-                            validate_candidate_review(
-                                plan,
-                                &expected,
-                                &latest(),
-                                Phase::BeforeAcceptance
-                            )
-                            .unwrap()
-                            .disposition,
-                            disposition
+                            (code, calls, verifies),
+                            (0, 1, 1),
+                            "{}",
+                            String::from_utf8_lossy(&stderr)
                         );
                     }
                     return;
                 }
+                let expected = expected_candidate(plan, "t1").unwrap();
+                if host.mode.ends_with("-writer") {
+                    assert_eq!(
+                        expected.evidence().text("writer_model"),
+                        if host.mode == "candidate-default-writer" {
+                            "provider-default"
+                        } else {
+                            "fixture"
+                        },
+                    );
+                    let ((code, stdout, _), calls, verifies) =
+                        review(patch, sha, base, CODEX, "reported", &[]);
+                    assert_eq!((code, calls, verifies), (2, 0, 0));
+                    assert!(
+                        String::from_utf8_lossy(&stdout).contains("independent-seats-unavailable")
+                    );
+                    return;
+                }
+                if host.mode == "candidate-risk" {
+                    let ((code, _, stderr), calls, verifies) =
+                        review(patch, sha, base, CODEX, "pass", &[]);
+                    assert_eq!(
+                        (code, calls, verifies),
+                        (2, 0, 0),
+                        "{}",
+                        String::from_utf8_lossy(&stderr)
+                    );
+                    let ((code, _, stderr), calls, verifies) = review(
+                        patch,
+                        sha,
+                        base,
+                        "codex:model=gpt-fixture,antigravity:model=gemini-fixture",
+                        "pass",
+                        &[],
+                    );
+                    assert_eq!(
+                        (code, calls, verifies),
+                        (0, 2, 1),
+                        "{}",
+                        String::from_utf8_lossy(&stderr)
+                    );
+                    let row = latest();
+                    let validate = |row| {
+                        validate_candidate_review(plan, &expected, row, Phase::BeforeAcceptance)
+                    };
+                    assert_eq!(validate(&row).unwrap().disposition, Disposition::Pass);
+                    let reference = row.get("review").get("proof");
+                    let bytes = fs::read(host.repo.join(reference.text("path"))).unwrap();
+                    let mut proof = json::parse(&bytes).unwrap();
+                    assert!(proof.get("minimum_seats").is_int(2));
+                    proof.set("minimum_seats", json::number(1)).unwrap();
+                    let (reference, _) = plan
+                        .store
+                        .immutable(
+                            oms_command_plan::candidate_review::PROOF_DIRECTORY,
+                            &json::encoded(&proof).unwrap(),
+                            ".json",
+                            65536,
+                        )
+                        .unwrap();
+                    let mut review_data = row.get("review").clone();
+                    review_data.set("proof", reference).unwrap();
+                    let mut changed = row.clone();
+                    changed.set("review", review_data).unwrap();
+                    let indexed = fs::read(&index).unwrap();
+                    let mut updated = indexed
+                        .strip_suffix(json::encoded(&row).unwrap().as_slice())
+                        .unwrap()
+                        .to_vec();
+                    updated.extend(json::encoded(&changed).unwrap());
+                    fs::write(&index, updated).unwrap();
+                    assert!(
+                        validate(&changed)
+                            .unwrap_err()
+                            .message
+                            .contains("seat minimum differs")
+                    );
+                    fs::write(&index, indexed).unwrap();
+                    return;
+                }
+                let mut pass_rows = Vec::new();
                 for (behavior, providers, exit, calls, disposition, reason) in [
                     (
                         "pass",
                         CODEX,
+                        0,
+                        1,
+                        Disposition::Pass,
+                        "verified-independent-pass",
+                    ),
+                    (
+                        "reported",
+                        "codex",
                         0,
                         1,
                         Disposition::Pass,
@@ -3112,6 +3258,62 @@ exec "$real_git" "$@"
                         0,
                         Disposition::Inconclusive,
                         "independent-seats-unavailable",
+                    ),
+                    (
+                        "pass",
+                        "codex:model=provider-default",
+                        2,
+                        0,
+                        Disposition::Inconclusive,
+                        "independent-seats-unavailable",
+                    ),
+                    (
+                        "pass",
+                        "codex:model=unknown",
+                        2,
+                        0,
+                        Disposition::Inconclusive,
+                        "independent-seats-unavailable",
+                    ),
+                    (
+                        "pass",
+                        "codex",
+                        2,
+                        1,
+                        Disposition::Inconclusive,
+                        "independent-seats-unavailable",
+                    ),
+                    (
+                        "untracked",
+                        CODEX,
+                        2,
+                        1,
+                        Disposition::Inconclusive,
+                        "seat-mutated-checkout",
+                    ),
+                    (
+                        "verify-mutation",
+                        CODEX,
+                        2,
+                        0,
+                        Disposition::Inconclusive,
+                        "verifier-mutated-checkout",
+                    ),
+                    (
+                        "verify-fail",
+                        CODEX,
+                        2,
+                        0,
+                        Disposition::Inconclusive,
+                        "verifier-incomplete",
+                    ),
+                    (
+                        "launch-fail",
+                        CODEX,
+                        2,
+                        0,
+                        Disposition::Inconclusive,
+                        "seat-launch-failed",
                     ),
                     (
                         "index",
@@ -3143,7 +3345,7 @@ exec "$real_git" "$@"
                         2,
                         1,
                         Disposition::Inconclusive,
-                        "seat-incomplete",
+                        "independent-seats-unavailable",
                     ),
                     (
                         "missing",
@@ -3178,8 +3380,11 @@ exec "$real_git" "$@"
                         "cleanup-unconfirmed",
                     ),
                 ] {
-                    let ((code, stdout, stderr), count) =
+                    fs::write(&index, &initial_index).unwrap();
+                    let ((code, stdout, stderr), count, verifies) =
                         review(patch, sha, base, providers, behavior, &[]);
+                    let skipped = calls == 0 && reason == "independent-seats-unavailable";
+                    assert_eq!(verifies, u64::from(!skipped), "{behavior} {providers}");
                     let diagnostics = format!(
                         "{behavior}: {}{}",
                         String::from_utf8_lossy(&stdout),
@@ -3198,6 +3403,19 @@ exec "$real_git" "$@"
                     );
                     assert_eq!(row.get("exit").int().unwrap(), i128::from(exit));
                     if disposition == Disposition::Pass {
+                        let before = fs::read(&index).unwrap();
+                        let ((code, _, stderr), calls, verifies) =
+                            review(patch, sha, base, CODEX, "pass", &[]);
+                        assert_eq!(
+                            (code, calls, verifies),
+                            (2, 0, 0),
+                            "{}",
+                            String::from_utf8_lossy(&stderr)
+                        );
+                        assert!(
+                            String::from_utf8_lossy(&stderr).contains("candidate-already-reviewed")
+                        );
+                        assert_eq!(fs::read(&index).unwrap(), before);
                         assert_eq!(
                             validate_candidate_review(plan, &expected, &row, Phase::AcceptedReplay)
                                 .unwrap()
@@ -3243,15 +3461,90 @@ exec "$real_git" "$@"
                         );
                         fs::write(&index, prior).unwrap();
                     }
+                    if behavior == "pass" && disposition == Disposition::Pass {
+                        pass_rows = fs::read(&index).unwrap()[initial_index.len()..].to_vec();
+                    }
+                    if disposition == Disposition::BlockingFail {
+                        let blocked = fs::read(&index).unwrap();
+                        let ((code, _, _), calls, verifies) =
+                            review(patch, sha, base, CODEX, "pass", &[]);
+                        assert_eq!((code, calls, verifies), (2, 0, 0));
+                        assert_eq!(fs::read(&index).unwrap(), blocked);
+                        let mut conflicting = blocked.clone();
+                        conflicting.extend_from_slice(&pass_rows);
+                        fs::write(&index, conflicting).unwrap();
+                        assert!(
+                            validate_candidate_review(
+                                plan,
+                                &expected,
+                                &latest(),
+                                Phase::BeforeAcceptance
+                            )
+                            .unwrap_err()
+                            .message
+                            .contains("earlier BlockingFail")
+                        );
+                        let mut later_fail = initial_index.clone();
+                        later_fail.extend_from_slice(&pass_rows);
+                        later_fail.extend_from_slice(&blocked[initial_index.len()..]);
+                        fs::write(&index, later_fail).unwrap();
+                        assert_eq!(
+                            validate_candidate_review(
+                                plan,
+                                &expected,
+                                &latest(),
+                                Phase::AcceptedReplay
+                            )
+                            .unwrap()
+                            .disposition,
+                            Disposition::BlockingFail
+                        );
+                        fs::write(&index, blocked).unwrap();
+                    }
                 }
                 let good_index = fs::read(&index).unwrap();
+                let unknown = latest();
+                let mut pass_and_unknown = initial_index.clone();
+                pass_and_unknown.extend_from_slice(&pass_rows);
+                pass_and_unknown.extend_from_slice(&good_index[initial_index.len()..]);
+                fs::write(&index, pass_and_unknown).unwrap();
+                assert!(
+                    validate_candidate_review(plan, &expected, &unknown, Phase::BeforeAcceptance)
+                        .unwrap_err()
+                        .message
+                        .contains("latest complete outcome")
+                );
+                let pass = oms_command_plan::storage::rows(&pass_rows)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                assert_eq!(
+                    validate_candidate_review(plan, &expected, &pass, Phase::AcceptedReplay)
+                        .unwrap()
+                        .disposition,
+                    Disposition::Pass
+                );
+                fs::write(&index, &good_index).unwrap();
                 let refuse = |path: &str, sha: &str, base: &str, extra: &[&str]| {
-                    let ((code, _, stderr), calls) = review(path, sha, base, CODEX, "pass", extra);
-                    assert_eq!(code, 2, "{}", String::from_utf8_lossy(&stderr));
-                    assert_eq!(calls, 0);
+                    let before = fs::read(&index).unwrap();
+                    let ((code, _, stderr), calls, verifies) =
+                        review(path, sha, base, CODEX, "pass", extra);
+                    assert_eq!(
+                        (code, calls, verifies),
+                        (2, 0, 0),
+                        "{}",
+                        String::from_utf8_lossy(&stderr)
+                    );
+                    assert_eq!(fs::read(&index).unwrap(), before);
                 };
                 refuse(patch, &"0".repeat(64), base, &[]);
                 refuse(patch, sha, &"0".repeat(40), &[]);
+                let another_base = git_at(&host.repo, &["rev-parse", "HEAD^"]);
+                assert_ne!(
+                    git_at(&host.repo, &["rev-parse", "HEAD^{tree}"]),
+                    git_at(&host.repo, &["rev-parse", "HEAD^^{tree}"]),
+                );
+                refuse(patch, sha, &another_base, &[]);
                 for mode in [
                     "--since-last",
                     "--no-diff",
@@ -3313,6 +3606,10 @@ exec "$real_git" "$@"
                 "ok",
                 "candidate",
                 "candidate-risk",
+                "candidate-verifier-command",
+                "candidate-verifier-surface",
+                "candidate-unknown-writer",
+                "candidate-default-writer",
                 "foreign-provider",
                 "foreign-model",
                 "read-role",
@@ -3373,8 +3670,17 @@ exec "$real_git" "$@"
                 let repo = provider_repo();
                 repo.write("denied.txt", "unchanged\n");
                 repo.write(".gitignore", ".oms/\n");
-                repo.write("policy.txt", "original fixture policy\n");
-                repo.git(&["add", "denied.txt", ".gitignore", "policy.txt"]);
+                repo.write(".agents/fixture", "original fixture instructions\n");
+                repo.write("tests/fixture.txt", "original fixture test\n");
+                repo.write("verify-fixture.sh", r#"test "$(cat tracked.txt)" = changed && test "$(git show :tracked.txt)" = changed && test "$(git show HEAD:tracked.txt)" = baseline"#);
+                repo.git(&[
+                    "add",
+                    "denied.txt",
+                    ".gitignore",
+                    ".agents/fixture",
+                    "tests/fixture.txt",
+                    "verify-fixture.sh",
+                ]);
                 repo.git(&[
                     "-c",
                     "user.name=Fixture",
@@ -3401,23 +3707,25 @@ exec "$real_git" "$@"
                     fs::Permissions::from_mode(0o600),
                 )
                 .unwrap();
-                let frozen_verify = if mode.starts_with("candidate") {
-                    r#"test "$(cat tracked.txt)" = changed && test "$(git show :tracked.txt)" = changed && test "$(git show HEAD:tracked.txt)" = baseline"#
-                } else {
-                    "test -s tracked.txt"
+                let frozen_verify = match mode {
+                    "candidate-verifier-command" => "test -s tracked.txt",
+                    mode if mode.starts_with("candidate") => "sh verify-fixture.sh",
+                    _ => "test -s tracked.txt",
                 };
                 let mut task_request = Request::new(Action::Add)
                     .with("id", "t1")
                     .with("title", "update tracked.txt")
                     .with("brief-file", ".oms/fixture-brief")
-                    .with("allowed", "tracked.txt,denied.txt,policy.txt")
+                    .with("allowed", "tracked.txt,denied.txt,.agents/fixture,tests/fixture.txt")
                     .with("forbidden", "denied.txt")
                     .with("verify", frozen_verify)
                     .with(
                         "assignment",
                         if mode == "unknown-stderr-only" {
                             "{\"provider\":\"claude\",\"model\":\"fixture\",\"fallback_model\":\"fixture-fallback\"}"
-                        } else if mode.starts_with("candidate") {
+                        } else if mode == "candidate-default-writer" {
+                            r#"{"provider":"claude"}"#
+                        } else if mode.starts_with("candidate") && mode != "candidate-unknown-writer" {
                             r#"{"provider":"claude","model":"claude-fixture"}"#
                         } else {
                             "{\"provider\":\"claude\",\"model\":\"fixture\"}"
@@ -3706,7 +4014,9 @@ exec "$real_git" "$@"
                     "--model".into(),
                     if mode == "foreign-model" {
                         "other-model"
-                    } else if mode.starts_with("candidate") {
+                    } else if mode == "candidate-default-writer" {
+                        "provider-default"
+                    } else if mode.starts_with("candidate") && mode != "candidate-unknown-writer" {
                         "claude-fixture"
                     } else {
                         "fixture"
@@ -3908,6 +4218,10 @@ exec "$real_git" "$@"
                     mode,
                     "ok" | "candidate"
                         | "candidate-risk"
+                        | "candidate-verifier-command"
+                        | "candidate-verifier-surface"
+                        | "candidate-unknown-writer"
+                        | "candidate-default-writer"
                         | "repair"
                         | "ok-footer"
                         | "worktree-split-index"
@@ -7229,6 +7543,12 @@ fn review_depth_preserves_risk_globs() {
             "scripts/lib/hook_state.py",
             "crates/oms-command-room/src/lib.rs",
             "hooks.json",
+            "AGENTS.md",
+            "nested/CLAUDE.md",
+            "nested/rules/guide.md",
+            ".claude/instructions",
+            ".codex/instructions",
+            ".agents/instructions",
         ] {
             repo.write(path, "baseline\n");
         }
@@ -7259,6 +7579,12 @@ fn review_depth_preserves_risk_globs() {
             ("scripts/lib/hook_state.py", true),
             ("crates/oms-command-room/src/lib.rs", false),
             ("hooks.json", false),
+            ("AGENTS.md", true),
+            ("nested/CLAUDE.md", true),
+            ("nested/rules/guide.md", true),
+            (".claude/instructions", true),
+            (".codex/instructions", true),
+            (".agents/instructions", true),
         ] {
             repo.write(path, "changed\n");
             let value = advice();

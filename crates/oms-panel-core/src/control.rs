@@ -423,7 +423,6 @@ pub(crate) fn delegate_plan_id(row: &Value) -> &Value {
 
 pub(crate) fn review_gate(
     plan: &oms_command_plan::Plan<'_>,
-    rows: &[Value],
     task: &str,
     candidate: &Value,
     replay: bool,
@@ -435,12 +434,7 @@ pub(crate) fn review_gate(
     let gate = if replay {
         plan.replay_panel_candidate_gate(task, &candidate)
     } else {
-        let rows = rows
-            .iter()
-            .filter(|row| row["kind"] == "review-outcome")
-            .map(|row| json::parse(&crate::value::encoded(row)?).map_err(candidate_plan_error))
-            .collect::<Result<Vec<_>>>()?;
-        oms_command_plan::candidate_review::review_gate(plan, task, &candidate, &rows)
+        oms_command_plan::candidate_review::review_gate(plan, task, &candidate)
     }
     .map_err(candidate_plan_error)?;
     crate::decode(

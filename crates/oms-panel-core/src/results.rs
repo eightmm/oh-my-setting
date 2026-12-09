@@ -338,7 +338,7 @@ pub fn finalize_snapshot<S: Services + ?Sized>(
             )?;
             let source =
                 crate::services::candidate_plan(repo, &request.execution_repo, service, stop)?;
-            crate::control::review_gate(&source, &result_rows, &request.task_id, patch, true)?;
+            crate::control::review_gate(&source, &request.task_id, patch, true)?;
             let scopes = crate::control::scopes(repo, worker, service, stop)?;
             for path in crate::files::patch_paths(&bytes)? {
                 require(

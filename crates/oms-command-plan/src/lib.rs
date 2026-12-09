@@ -27,6 +27,7 @@ mod query;
 pub mod repository;
 pub mod request;
 pub mod retirement;
+pub mod review_depth;
 pub mod reviewed_context;
 pub mod services;
 pub mod storage;

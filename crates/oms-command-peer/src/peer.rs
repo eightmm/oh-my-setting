@@ -1080,8 +1080,9 @@ pub(crate) fn call_routed(
     warnings: &mut Vec<u8>,
     context: &Context<'_>,
     mut route: providers::Route,
-    candidate_checkout: Option<&Path>,
+    candidate: Option<(&Path, &providers::CandidateCall)>,
 ) -> Result<Seat> {
+    let candidate_checkout = candidate.map(|(checkout, _)| checkout);
     let (seat_kind, cmd_key) = seat_cmd(tool, &target.provider);
     let (unresolved_count, last_exit) = if round == 0 && tool != "_synthesis" {
         seat_unresolved(repo, &cmd_key)
@@ -1399,8 +1400,8 @@ pub(crate) fn call_routed(
             timeouts,
             repo,
             &usage_env,
-            if candidate_checkout.is_some() {
-                providers::OutputMode::Candidate
+            if let Some((_, call)) = candidate {
+                providers::OutputMode::Candidate(call)
             } else if scope.is_some() {
                 providers::OutputMode::Observed(&observed, stream.as_ref())
             } else {
@@ -1418,11 +1419,16 @@ pub(crate) fn call_routed(
             stderr: error.message.into_bytes(),
             complete: false,
             stalled: None,
-            cleanup_complete: None,
+            cleanup_complete: candidate
+                .map(|(_, call)| call.launched_cleanup.get().unwrap_or(true)),
             owned_cleanup: None,
             elapsed: call_started.elapsed(),
         },
     };
+    if candidate_checkout.is_some() && context.interrupted.load(Ordering::Acquire) {
+        result.code = 130;
+        result.complete = false;
+    }
     let stalled_secs = result.stalled.map(rounded_secs);
     if let Some(tree) = private {
         let check_and_remove = |ctx: &Context<'_>| -> Option<&'static [u8]> {
@@ -1686,7 +1692,9 @@ pub(crate) fn call_routed(
     } else if timed_out {
         index_row.set("state", "timed_out");
     }
-    if candidate_checkout.is_some() {
+    if let Some((_, call)) = candidate {
+        index_row.set("family_confirmed", call.family_confirmed.get());
+        index_row.set("launch_failed", call.launched_cleanup.get().is_none());
         index_row.set("artifact_sha256", artifact_sha256.clone());
         index_row.set("account", route.account.clone());
         index_row.set("complete", result.complete);

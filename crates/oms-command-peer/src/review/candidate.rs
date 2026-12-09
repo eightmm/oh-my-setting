@@ -120,6 +120,7 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
     {
         return fail("candidate operands differ from the retained indexed patch, base or verifier");
     }
+    proof::require_unreviewed(&plan, &candidate).map_err(domain)?;
     args.set_value("task-id", &task_id);
     args.set_value("_review-base", &base);
     let question = peer::question(args, context)?;
@@ -145,20 +146,26 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
             return fail("private checkout tree differs from independent candidate result");
         }
         let baseline = tree.candidate_snapshot(context)?;
-        let (depth, diff) =
-            super::review_depth_for(&tree.path, &base, Some(bound.text("result_tree")), context)?;
-        let minimum = if matches!(crate::text(&depth, "depth"), "gate+security" | "council") {
-            2
-        } else {
-            1
-        };
+        let minimum = candidate.minimum_seats();
+        let diff = candidate.review_diff();
         args.set_value("_review-diff-bytes", diff.len().to_string());
-        let selected = routes(args, &owner, bound, minimum, &mut warnings, context)?;
-        let body = peer::prompt(TOOL, args, &tree.path, &question, Some(&diff), context)?;
+        let selected = match routes(args, &owner, bound, minimum, &mut warnings, context)? {
+            Routes::Ready(selected) => selected,
+            Routes::Unavailable(reason) => {
+                return Ok((
+                    minimum,
+                    execution_evidence(2, false, &baseline, Some(&baseline)),
+                    Vec::new(),
+                    Vec::new(),
+                    reason,
+                ));
+            }
+        };
+        let body = peer::prompt(TOOL, args, &tree.path, &question, Some(diff), context)?;
         if tree.candidate_snapshot(context)? != baseline {
             return fail("candidate checkout changed during review preparation");
         }
-        proof::with_current_candidate(&plan, &candidate, || ()).map_err(domain)?;
+        proof::require_unreviewed(&plan, &candidate).map_err(domain)?;
 
         custody = false;
         let verified = verify(&tree, candidate.verifier(), context);
@@ -170,15 +177,13 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
             Err(error) => (error.code, false, error.message.into_bytes()),
         };
         let post = snapshot_after(&tree, context);
-        let mut verifier = execution_evidence(exit, complete, &baseline, post.as_deref());
-        verifier
-            .set("command_sha256", bound.get("command_sha256").clone())
-            .map_err(domain)?;
-        verifier
-            .set("cleanup_complete", Value::Bool(custody))
-            .map_err(domain)?;
+        let verifier = execution_evidence(exit, complete, &baseline, post.as_deref());
         let mut seats = Vec::new();
-        let mut may_run = custody && exit == 0 && complete && post.as_deref() == Some(&baseline);
+        let mut may_run = custody
+            && exit == 0
+            && complete
+            && post.as_deref() == Some(&baseline)
+            && !context.interrupted.load(Ordering::Acquire);
         for (target, route) in selected {
             let mut row = object([
                 ("provider", string(&route.provider)),
@@ -189,14 +194,20 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
                     string(proof::model_family(&route.provider, &route.model).unwrap_or("")),
                 ),
                 ("execution", Value::Null),
+                ("family_confirmed", Value::Bool(false)),
+                ("launch_failed", Value::Bool(false)),
             ]);
             if may_run {
                 let pre = tree.candidate_snapshot(context)?;
                 if pre != baseline {
                     return fail("candidate checkout changed before a reviewer started");
                 }
-                proof::with_current_candidate(&plan, &candidate, || ()).map_err(domain)?;
-                custody = false;
+                proof::require_unreviewed(&plan, &candidate).map_err(domain)?;
+                let call = providers::CandidateCall {
+                    model_pinned: !args.get("model").is_empty() || !target.model.is_empty(),
+                    launched_cleanup: std::cell::Cell::new(None),
+                    family_confirmed: std::cell::Cell::new(false),
+                };
                 let result = peer::call_routed(
                     TOOL,
                     args,
@@ -209,8 +220,16 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
                     &mut warnings,
                     context,
                     route.clone(),
-                    Some(&tree.path),
+                    Some((&tree.path, &call)),
                 );
+                custody = call.launched_cleanup.get().unwrap_or(true);
+                row.set(
+                    "launch_failed",
+                    Value::Bool(call.launched_cleanup.get().is_none()),
+                )
+                .map_err(domain)?;
+                row.set("family_confirmed", Value::Bool(call.family_confirmed.get()))
+                    .map_err(domain)?;
                 let post = snapshot_after(&tree, context);
                 match result {
                     Ok(seat) => {
@@ -257,9 +276,12 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
                             .set("output_bytes", number(seat.answer.len()))
                             .map_err(domain)?;
                         row.set("execution", execution).map_err(domain)?;
-                        may_run = custody && post.as_deref() == Some(&pre) && seat.code != 130;
+                        may_run = custody
+                            && post.as_deref() == Some(&pre)
+                            && !row.get("launch_failed").truth()
+                            && seat.code != 130
+                            && !context.interrupted.load(Ordering::Acquire);
                     }
-                    Err(error) if error.code == 130 => return Err(error),
                     Err(error) => {
                         may_run = false;
                         warnings.extend_from_slice(
@@ -274,7 +296,7 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
             }
             seats.push(row);
         }
-        Ok((minimum, verifier, output, seats))
+        Ok((minimum, verifier, output, seats, "started"))
     })();
 
     let remove = |ctx: &Context<'_>| {
@@ -297,7 +319,17 @@ pub(super) fn run_candidate(args: &mut Args, context: &Context<'_>) -> Result<Ou
     if let Err(error) = &cleanup {
         warnings.extend_from_slice(format!("{}\n", error.message).as_bytes());
     }
-    let (minimum, mut verifier, output, seats) = reviewed?;
+    let (minimum, mut verifier, output, seats, status) = reviewed?;
+    for (key, value) in [
+        ("command_sha256", bound.get("command_sha256").clone()),
+        ("status", string(status)),
+        (
+            "interrupted",
+            Value::Bool(context.interrupted.load(Ordering::Acquire)),
+        ),
+    ] {
+        verifier.set(key, value).map_err(domain)?;
+    }
     verifier
         .set("cleanup_complete", Value::Bool(cleanup.is_ok()))
         .map_err(domain)?;
@@ -359,6 +391,11 @@ fn repositories(args: &Args, context: &Context<'_>) -> Result<(PathBuf, PathBuf)
     Ok((owner.unwrap_or_else(|| execution.clone()), execution))
 }
 
+enum Routes {
+    Ready(Vec<(providers::Target, providers::Route)>),
+    Unavailable(&'static str),
+}
+
 fn routes(
     args: &Args,
     owner: &Path,
@@ -366,7 +403,7 @@ fn routes(
     minimum: usize,
     warnings: &mut Vec<u8>,
     context: &Context<'_>,
-) -> Result<Vec<(providers::Target, providers::Route)>> {
+) -> Result<Routes> {
     let writer = proof::model_family(
         binding.text("writer_provider"),
         binding.text("writer_model"),
@@ -381,6 +418,7 @@ fn routes(
     peer::apply_account(args, &mut targets)?;
     let mut families = BTreeSet::new();
     let mut selected = Vec::new();
+    let mut unavailable = "independent-seats-unavailable";
     for target in targets {
         let checked = (|| {
             if target.optional
@@ -391,7 +429,6 @@ fn routes(
             if args.has("model") && !target.model.is_empty() && target.model != args.get("model") {
                 return fail("candidate reviewer model selectors disagree");
             }
-            providers::require_native_output(&target.provider)?;
             let mut route = peer::call_route(TOOL, args, owner, &target, context)?;
             let family = proof::model_family(&route.provider, &route.model);
             if writer.is_none()
@@ -401,6 +438,7 @@ fn routes(
             {
                 return fail("candidate reviewer family is unknown or correlated");
             }
+            providers::require_native_output(&target.provider)?;
             // Freeze a named account before execution. Candidate mode also
             // checks the selected account again and disables account overflow.
             route.account_pinned |= !route.account.is_empty();
@@ -417,16 +455,20 @@ fn routes(
             }
             Err(error) => {
                 warnings.extend_from_slice(format!("{}\n", error.message).as_bytes());
+                if error.code == 127 {
+                    unavailable = "seat-launch-failed";
+                }
                 if explicit {
-                    return Ok(Vec::new());
+                    return Ok(Routes::Unavailable(unavailable));
                 }
             }
         }
     }
-    if selected.len() < minimum {
-        selected.clear();
-    }
-    Ok(selected)
+    Ok(if selected.len() < minimum {
+        Routes::Unavailable(unavailable)
+    } else {
+        Routes::Ready(selected)
+    })
 }
 
 fn execution_evidence(exit: i32, complete: bool, pre: &str, post: Option<&str>) -> Value {
@@ -526,6 +568,7 @@ fn record(
         .map_err(domain)?;
     verifier.set("artifact", artifact.clone()).map_err(domain)?;
     let verify_exit = verifier.get("exit").clone();
+    let verify_status = verifier.get("status").clone();
     let event = crate::id("evt_")?;
     let compatibility_seats = proof::compatibility_seats(seats.array().map_err(domain)?);
     let document = object([
@@ -551,6 +594,7 @@ fn record(
         ("artifact", artifact.get("path").clone()),
         ("artifact_sha256", artifact.get("sha256").clone()),
         ("exit", verify_exit.clone()),
+        ("status", verify_status),
     ]);
     let (reference, _) = plan
         .store

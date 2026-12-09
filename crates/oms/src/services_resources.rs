@@ -1278,7 +1278,9 @@ mod tests {
         std::fs::write(bin.join("agy"), br#"#!/bin/sh
 set -eu
 grep -qx after src/base
-printf '%s\n' '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Reviewed.\nGATE: pass"}'
+verdict=pass
+[ ! -e "$(dirname "$0")/blocking-review" ] || verdict=fail
+printf '{"status":"SUCCESS","conversation_id":"fixture-review","response":"Reviewed.\\nGATE: %s"}\n' "$verdict"
 "#).unwrap();
         std::fs::set_permissions(bin.join("agy"), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
@@ -1421,9 +1423,105 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"fixture-review","response"
         mode: &str,
     ) {
         use oms_command_plan::json;
+        use oms_command_plan::services as plan_services;
         use oms_command_telemetry::store::{AppendArtifactRequest, append_artifact_index};
-        use oms_panel_core::{NativeCommand, Services, results};
+        use oms_panel_core::{
+            CommandOutput, NativeCommand, PeerExecutor, Services, results,
+            services::{ExecutionRequest, WorkspaceGroupResolver},
+        };
         use serde_json::json as j;
+        use std::cell::Cell;
+
+        struct AcceptanceHost<'a, 'host> {
+            native: &'a crate::services_collab::CollabServices<'host>,
+            plan: &'a dyn oms_command_plan::Services,
+            plan_path: PathBuf,
+            fail_plan: Cell<bool>,
+            plan_writes: Cell<usize>,
+            land_calls: Cell<usize>,
+        }
+        impl PeerExecutor for AcceptanceHost<'_, '_> {
+            fn execute(
+                &self,
+                request: &ExecutionRequest,
+                stop: &AtomicBool,
+            ) -> oms_panel_core::Result<CommandOutput> {
+                self.native.execute(request, stop)
+            }
+        }
+        impl Services for AcceptanceHost<'_, '_> {
+            fn candidate_plan_services(&self) -> &dyn oms_command_plan::Services {
+                self
+            }
+            fn workspace_group_resolver(&self) -> Option<WorkspaceGroupResolver> {
+                self.native.workspace_group_resolver()
+            }
+            fn command(
+                &self,
+                command: NativeCommand,
+                repo: &Path,
+                args: &[OsString],
+                stop: &AtomicBool,
+            ) -> oms_panel_core::Result<CommandOutput> {
+                if command == NativeCommand::Land {
+                    self.land_calls.set(self.land_calls.get() + 1);
+                }
+                self.native.command(command, repo, args, stop)
+            }
+            fn accepted_writes(
+                &self,
+                repo: &Path,
+                request: &results::AcceptRequest,
+                record: &serde_json::Value,
+                stop: &AtomicBool,
+            ) -> oms_panel_core::Result<Option<serde_json::Value>> {
+                self.native.accepted_writes(repo, request, record, stop)
+            }
+        }
+        impl oms_command_plan::Services for AcceptanceHost<'_, '_> {
+            fn group_membership_resolver(&self) -> Option<plan_services::GroupResolver> {
+                self.plan.group_membership_resolver()
+            }
+            fn group_membership_before(
+                &self,
+                gid: u32,
+                deadline: Instant,
+                stop: &AtomicBool,
+            ) -> oms_command_plan::Result<plan_services::GroupMembership> {
+                self.plan.group_membership_before(gid, deadline, stop)
+            }
+            fn lifecycle_writer(
+                &self,
+                repo: &Path,
+            ) -> oms_command_plan::Result<Box<dyn plan_services::LifecycleGuard + '_>> {
+                self.plan_writes.set(self.plan_writes.get() + 1);
+                self.plan.lifecycle_writer(repo)
+            }
+            fn project_lifecycle(
+                &self,
+                raw: &[u8],
+            ) -> oms_command_plan::Result<plan_services::ProjectedLifecycle> {
+                if self.plan_writes.get() > 0 && self.fail_plan.replace(false) {
+                    // The guarded writer already loaded the Plan. A byte-level
+                    // stale write should fail CAS even when the task is identical.
+                    use std::io::Write;
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&self.plan_path)
+                        .unwrap()
+                        .write_all(b"\n")
+                        .unwrap();
+                }
+                self.plan.project_lifecycle(raw)
+            }
+            fn project_room(
+                &self,
+                room: &str,
+                raw: &[u8],
+            ) -> oms_command_plan::Result<plan_services::ProjectedRoom> {
+                self.plan.project_room(room, raw)
+            }
+        }
         let collab = crate::services_collab::CollabServices::new(stop, source).unwrap();
         #[cfg(target_os = "linux")]
         let collab = collab.with_supervise_worker(vec![
@@ -1438,6 +1536,14 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"fixture-review","response"
             "--test-threads=1".into(),
         ]);
         let source_plan = collab.candidate_plan_services();
+        let host = AcceptanceHost {
+            native: &collab,
+            plan: source_plan,
+            plan_path: repo.join(oms_command_plan::storage::ACTIVE),
+            fail_plan: Cell::new(mode == "accept"),
+            plan_writes: Cell::new(0),
+            land_calls: Cell::new(0),
+        };
         let context = oms_command_plan::Context::from_selected_state_before(
             &oms_command_plan::Request::new(oms_command_plan::Action::Status),
             repo,
@@ -1466,7 +1572,8 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"fixture-review","response"
             allow_floor_change: None,
         };
         let index = repo.join(".oms/artifacts/index.jsonl");
-        let accept = || results::accept_native(repo, &request, &collab, stop);
+        let accept = || results::accept_native(repo, &request, &host, stop);
+        let recovery = || results::recover_accept(repo, &request, &host, stop);
         let append_outcome = |review: &serde_json::Value| {
             append_artifact_index(
                 repo,
@@ -1517,9 +1624,27 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"fixture-review","response"
                 "--candidate-base",
                 field("base_sha"),
             ];
-            let output = collab
-                .command(NativeCommand::Review, repo, &argv.map(OsString::from), stop)
-                .unwrap();
+            let review = || {
+                collab
+                    .command(NativeCommand::Review, repo, &argv.map(OsString::from), stop)
+                    .unwrap()
+            };
+            let marker = repo.join(".oms/fixture-bin/blocking-review");
+            std::fs::write(&marker, b"blocking review fixture").unwrap();
+            let output = review();
+            std::fs::remove_file(marker).unwrap();
+            assert_eq!(
+                output.code,
+                1,
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let err = accept().unwrap_err();
+            assert!(err.message.contains("passing review gate"), "{err}");
+            assert!(!err.publication_uncertain);
+            assert_eq!((host.plan_writes.get(), host.land_calls.get()), (0, 0));
+            std::fs::write(&index, &before).unwrap();
+            let output = review();
             let rows = results::index_rows(repo).unwrap();
             assert_eq!(
                 output.code,
@@ -1549,16 +1674,53 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"fixture-review","response"
             return;
         }
         if mode == "accept" {
-            let result = accept().unwrap_or_else(|error| {
-                let report = results::index_rows(repo)
-                    .unwrap()
-                    .iter()
-                    .rev()
-                    .find(|row| row["kind"] == "patch-admit")
-                    .and_then(|row| row["artifact"].as_str())
-                    .and_then(|path| std::fs::read_to_string(repo.join(path)).ok());
-                panic!("{error}\n{report:?}");
-            });
+            let prior_plan = std::fs::read(&host.plan_path).unwrap();
+            let error = accept().unwrap_err();
+            assert!(error.publication_uncertain, "{error}");
+            assert!(error.message.contains("plan review"), "{error}");
+            assert!(
+                !host.fail_plan.get(),
+                "the guarded Plan write was not reached"
+            );
+            let mut drift = prior_plan.clone();
+            drift.push(b'\n');
+            assert_eq!(std::fs::read(&host.plan_path).unwrap(), drift);
+            std::fs::write(&host.plan_path, prior_plan).unwrap();
+            let head = plan.git().text(&["rev-parse", "HEAD"]).unwrap();
+            assert_ne!(head, field("base_sha"));
+            let calls = || (host.plan_writes.get(), host.land_calls.get());
+            assert_eq!(calls(), (1, 1));
+            let error = accept().unwrap_err();
+            assert!(
+                error.message.contains("requires recorded acceptance"),
+                "{error}"
+            );
+            assert_eq!(calls(), (1, 1));
+            assert_eq!(plan.git().text(&["rev-parse", "HEAD"]).unwrap(), head);
+
+            let recovery_path = repo.join(format!(
+                ".oms/panel/acceptances/{task}-{}.json",
+                request.expected_patch_sha256.as_deref().unwrap()
+            ));
+            let saved = std::fs::read(&recovery_path).unwrap();
+            let mut forged: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+            forged["snapshot"]["review_gate"]["event_id"] = "forged-review-event".into();
+            std::fs::write(&recovery_path, serde_json::to_vec(&forged).unwrap()).unwrap();
+            let error = recovery().unwrap_err();
+            assert!(
+                error.message.contains("authority changed before recovery"),
+                "{error}"
+            );
+            assert_eq!(calls(), (1, 1));
+            std::fs::write(&recovery_path, saved).unwrap();
+
+            let result = recovery().unwrap();
+            assert_eq!(result["sha"], head);
+            assert_eq!(calls(), (2, 1));
+            let retry = accept().unwrap();
+            assert_eq!(retry["sha"], head);
+            assert_eq!(retry["settlement_only"], true);
+            assert_eq!(calls(), (2, 1));
             assert_eq!(result["resource_retirement"]["status"], "pending");
             assert_ne!(result["sha"], field("base_sha"));
         } else {
@@ -1582,7 +1744,6 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"fixture-review","response"
         let proof_path = repo.join(gate.get("proof").text("path"));
         let proof = json::parse(&std::fs::read(&proof_path).unwrap()).unwrap();
         let report_path = repo.join(proof.get("verifier").get("artifact").text("path"));
-        let recovery = || results::recover_accept(repo, &request, &collab, stop);
         let finalize = results::FinalizeRequest {
             owner: request.owner.clone(),
             task_id: task.into(),
@@ -1645,6 +1806,95 @@ printf '%s\n' '{"status":"SUCCESS","conversation_id":"fixture-review","response"
             std::fs::read(repo.join(dispatch::REGISTRY)).unwrap()
         );
         if mode == "accept" {
+            let acceptance_path = repo.join(format!(
+                ".oms/panel/acceptances/{task}-{}.json",
+                request.expected_patch_sha256.as_deref().unwrap()
+            ));
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(acceptance_path).unwrap()).unwrap();
+            let component = &saved["snapshot"];
+            // Exercise the schema-2 recovery reader with the real producer's
+            // component and landing. Integration is checked before replaying
+            // component proofs, so only this component needs to be populated.
+            let manifest = j!({
+                "schema":1,"kind":"oms-composed-candidate","owner":request.owner,
+                "main_attempt_id":request.main_attempt_id,"task_id":task,
+                "plan_id":record.text("plan_id"),"lease_id":record.text("lease_id"),
+                "verify_sha256":json::sha(&request.verify),"base_sha":record.text("base"),
+                "tree":record.text("tree"),"patch_sha256":record.text("patch_sha256"),
+                "components":[{"candidate":component["candidate"],"worker":component["worker"],
+                               "review_gate":component["review_gate"]}],
+            });
+            let bytes =
+                json::canonical(&json::parse(&serde_json::to_vec(&manifest).unwrap()).unwrap())
+                    .unwrap();
+            let (manifest_ref, _) = plan
+                .store
+                .immutable(".oms/artifacts/compositions", &bytes, ".json", 65536)
+                .unwrap();
+            let mut composed = record_json.clone();
+            composed["schema"] = 2.into();
+            composed["composition"] =
+                j!({"path":manifest_ref.text("path"),"sha256":manifest_ref.text("sha256")});
+            composed["artifact"] = manifest_ref.text("path").into();
+            composed["candidate_event_id"] =
+                format!("composition_{}", manifest_ref.text("sha256")).into();
+            composed["candidate_attempt_id"] = request.main_attempt_id.clone().into();
+            composed["review_gate"] = j!({
+                "kind":"component-reviews","event_id":composed["candidate_event_id"],
+                "patch_sha256":record.text("patch_sha256"),"exit":0,
+                "seat_verdicts":component["review_gate"]["seat_verdicts"],
+            });
+            composed["integration_verify"] =
+                j!({"command":request.verify,"tree":record.text("tree"),"exit":0});
+            let plan_bytes = std::fs::read(&host.plan_path).unwrap();
+            let mut historical: serde_json::Value = serde_json::from_slice(&plan_bytes).unwrap();
+            historical["tasks"][task]["artifact"] = composed["artifact"].clone();
+            historical["tasks"][task]["patch"] = composed["patch"].clone();
+            historical["tasks"][task]["panel_accept"] = composed;
+            std::fs::write(&host.plan_path, serde_json::to_vec(&historical).unwrap()).unwrap();
+            let calls = (host.plan_writes.get(), host.land_calls.get());
+            let error = recovery().unwrap_err();
+            assert!(
+                error
+                    .message
+                    .contains("lacks native integration verifier evidence"),
+                "{error}"
+            );
+            let mut failed_integration = results::index_rows(repo).unwrap();
+            let admission = failed_integration
+                .iter_mut()
+                .find(|row| {
+                    row["kind"] == "patch-admit"
+                        && row["patch_sha256"] == record.text("patch_sha256")
+                })
+                .unwrap();
+            let admission_event = admission["event_id"].clone();
+            admission["verify_exit"] = 1.into();
+            let landing = failed_integration
+                .iter_mut()
+                .find(|row| {
+                    row["kind"] == "patch-land"
+                        && row["patch_sha256"] == record.text("patch_sha256")
+                })
+                .unwrap();
+            landing["panel_composition"] = j!({
+                "manifest_sha256":manifest_ref.text("sha256"),"participant":plan.context.participant,
+                "tree":record.text("tree"),"verify_sha256":manifest["verify_sha256"],
+                "admission_event_id":admission_event,
+            });
+            write_rows(&failed_integration);
+            let error = recovery().unwrap_err();
+            assert!(
+                error
+                    .message
+                    .contains("native integration verifier did not pass"),
+                "{error}"
+            );
+            assert_eq!(calls, (host.plan_writes.get(), host.land_calls.get()));
+            std::fs::write(&host.plan_path, plan_bytes).unwrap();
+            std::fs::write(&index, &prior).unwrap();
+
             let incomplete = results::index_rows(repo)
                 .unwrap()
                 .into_iter()

@@ -434,7 +434,7 @@ impl Worktree {
             &["rev-parse", "HEAD"][..],
             &["write-tree"],
             &["ls-files", "-v", "-z"],
-            &["ls-files", "--others", "--exclude-standard", "-z"],
+            &["ls-files", "--others", "-z"],
         ] {
             let bytes = process::git(context, &self.path, args)?;
             digest.update(bytes.len().to_le_bytes());

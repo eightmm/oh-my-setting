@@ -1318,12 +1318,12 @@ pub(crate) enum OutputMode<'a> {
     ),
     Native,
     /// Exact read route and terminal native answer for an indexed candidate.
-    Candidate,
+    Candidate(&'a CandidateCall),
 }
 
 impl OutputMode<'_> {
     fn native(self) -> bool {
-        matches!(self, Self::Native | Self::Candidate)
+        matches!(self, Self::Native | Self::Candidate(_))
     }
 }
 
@@ -1362,33 +1362,50 @@ pub(crate) fn native_stopped_early(row: &oms_json::Value) -> bool {
             .is_some_and(|reason| incomplete_stop(&reason))
 }
 
-fn candidate_family_confirmed(route: &Route, raw: &[u8]) -> bool {
+pub(crate) struct CandidateCall {
+    pub model_pinned: bool,
+    // None means the provider launch boundary has not been entered.
+    pub launched_cleanup: std::cell::Cell<Option<bool>>,
+    pub family_confirmed: std::cell::Cell<bool>,
+}
+
+fn candidate_family_confirmed(route: &Route, raw: &[u8], pinned: bool) -> bool {
     use oms_command_plan::candidate_review::model_family;
-    let expected = model_family(&route.provider, &route.model);
-    let consistent = |row: &oms_json::Value| {
-        !matches!(row.get("fallback_used"), Some(oms_json::Value::Bool(true)))
-            && ["model", "modelVersion", "served_model"].iter().all(|key| {
-                row.get(key).is_none_or(|model| {
-                    model
-                        .as_string()
-                        .and_then(|name| name.to_str_checked())
-                        .and_then(|name| model_family(&route.provider, &name))
-                        == expected
-                })
-            })
+    let Some(expected) = model_family(&route.provider, &route.model) else {
+        return false;
     };
-    expected.is_some()
-        && if route.provider == "antigravity" {
-            oms_json::parse_strict(raw).is_ok_and(|row| consistent(&row))
-        } else {
-            std::str::from_utf8(raw).is_ok_and(|raw| {
-                raw.lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .all(|line| {
-                        oms_json::parse_strict(line.as_bytes()).is_ok_and(|row| consistent(&row))
+    let mut reported = false;
+    let mut consistent = |row: &oms_json::Value| {
+        let message = (route.provider == "claude"
+            && native_text(row, "type").as_deref() == Some("assistant"))
+        .then(|| row.get("message"))
+        .flatten();
+        [Some(row), message].into_iter().flatten().all(|row| {
+            !matches!(row.get("fallback_used"), Some(oms_json::Value::Bool(true)))
+                && ["model", "modelVersion", "served_model"].iter().all(|key| {
+                    row.get(key).is_none_or(|model| {
+                        reported = true;
+                        model
+                            .as_string()
+                            .and_then(|name| name.to_str_checked())
+                            .and_then(|name| model_family(&route.provider, &name))
+                            == Some(expected)
                     })
-            })
-        }
+                })
+        })
+    };
+    let valid = if route.provider == "antigravity" {
+        oms_json::parse_strict(raw).is_ok_and(|row| consistent(&row))
+    } else {
+        std::str::from_utf8(raw).is_ok_and(|raw| {
+            raw.lines()
+                .filter(|line| !line.trim().is_empty())
+                .all(|line| {
+                    oms_json::parse_strict(line.as_bytes()).is_ok_and(|row| consistent(&row))
+                })
+        })
+    };
+    valid && (reported || pinned)
 }
 
 fn decode_native_output(provider: &str, raw: &[u8]) -> Option<String> {
@@ -2573,7 +2590,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
             id: account,
             home: account_home,
         } = bound;
-        if matches!(output_mode, OutputMode::Candidate)
+        if matches!(output_mode, OutputMode::Candidate(_))
             && route.account != account.as_deref().unwrap_or_default()
         {
             return fail("candidate reviewer account changed before execution");
@@ -2809,12 +2826,20 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
                         context.interrupted,
                     )
                 } else {
-                    context.executor.execute_provider(
+                    if let OutputMode::Candidate(call) = output_mode {
+                        call.launched_cleanup.set(Some(false));
+                    }
+                    let result = context.executor.execute_provider(
                         invocation,
                         &usage_receipt.identity,
                         direct,
                         context.interrupted,
-                    )
+                    );
+                    if let (OutputMode::Candidate(call), Ok(done)) = (output_mode, &result) {
+                        call.launched_cleanup
+                            .set(Some(done.cleanup_complete == Some(true)));
+                    }
+                    result
                 }
             });
         let mut result = match result {
@@ -2832,6 +2857,11 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         if result.elapsed.is_zero() {
             result.elapsed = elapsed;
         }
+        let mut family_confirmed = true;
+        if let OutputMode::Candidate(call) = output_mode {
+            family_confirmed = candidate_family_confirmed(route, &result.stdout, call.model_pinned);
+            call.family_confirmed.set(family_confirmed);
+        }
         let (decoded, terminal) = if team_protocol.is_some() {
             (
                 String::from_utf8_lossy(&result.stdout).into_owned(),
@@ -2839,12 +2869,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
             )
         } else if output_mode.native() {
             match decode_native_output(&route.provider, &result.stdout) {
-                Some(answer)
-                    if !matches!(output_mode, OutputMode::Candidate)
-                        || candidate_family_confirmed(route, &result.stdout) =>
-                {
-                    (answer, result.code == 0)
-                }
+                Some(answer) if family_confirmed => (answer, result.code == 0),
                 Some(_) => {
                     result.stderr.extend_from_slice(
                         b"\ncandidate reviewer served model family could not be confirmed\n",
@@ -2954,7 +2979,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         );
         // One same-provider retry on another account when the worktree stays untouched.
         if !plan_bound
-            && !matches!(output_mode, OutputMode::Candidate)
+            && !matches!(output_mode, OutputMode::Candidate(_))
             && overflow == 0
             && cap_hit
             && !route.account_pinned

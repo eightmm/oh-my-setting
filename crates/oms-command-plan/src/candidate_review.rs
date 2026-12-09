@@ -24,6 +24,10 @@ pub enum Disposition {
 }
 
 impl Disposition {
+    fn complete(self) -> bool {
+        matches!(self, Self::Pass | Self::BlockingFail)
+    }
+
     pub fn exit(self) -> usize {
         match self {
             Self::Pass => 0,
@@ -64,6 +68,8 @@ pub struct CandidateBinding {
     value: Value,
     task: Value,
     patch: Vec<u8>,
+    review_diff: Vec<u8>,
+    minimum_seats: usize,
 }
 
 impl CandidateBinding {
@@ -73,6 +79,14 @@ impl CandidateBinding {
 
     pub fn patch(&self) -> &[u8] {
         &self.patch
+    }
+
+    pub fn review_diff(&self) -> &[u8] {
+        &self.review_diff
+    }
+
+    pub fn minimum_seats(&self) -> usize {
+        self.minimum_seats
     }
 
     /// The caller must retain this pre-review revision in its acceptance receipt.
@@ -101,18 +115,16 @@ pub fn model_family(provider: &str, model: &str) -> Option<&'static str> {
     let model = model.to_ascii_lowercase();
     let model = model.rsplit('/').next().unwrap_or(&model);
     if model.is_empty() || model == "provider-default" {
-        return match provider {
-            "codex" => Some("openai"),
-            "claude" => Some("anthropic"),
-            "antigravity" => Some("google"),
-            _ => None,
-        };
+        return None;
     }
     if model.starts_with("gpt-")
         || model.starts_with("gpt ")
-        || ["o1", "o3", "o4"]
-            .iter()
-            .any(|prefix| model.starts_with(prefix))
+        || ["o1", "o3", "o4"].iter().any(|prefix| {
+            model == *prefix
+                || model
+                    .strip_prefix(prefix)
+                    .is_some_and(|tail| tail.starts_with('-'))
+        })
     {
         Some("openai")
     } else if model.starts_with("claude-")
@@ -120,10 +132,7 @@ pub fn model_family(provider: &str, model: &str) -> Option<&'static str> {
         || provider == "claude" && matches!(model, "opus" | "sonnet" | "fable" | "haiku")
     {
         Some("anthropic")
-    } else if model.starts_with("gemini-")
-        || model.starts_with("gemini ")
-        || provider == "antigravity" && model.starts_with("orchestrator")
-    {
+    } else if model.starts_with("gemini-") || model.starts_with("gemini ") {
         Some("google")
     } else {
         None
@@ -146,6 +155,30 @@ pub fn terminal_verdict(answer: &str) -> Option<&'static str> {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GATE:"))
     }))
     .then_some(terminal)
+}
+
+pub fn test_path(path: &str) -> bool {
+    static TEST_PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    TEST_PATH
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"(^|/)(tests?|spec)/|(^|/)test_[^/]+$|[^/]*(_test|_spec|\.test|\.spec)\.[^/.]+$",
+            )
+            .expect("valid verifier test path pattern")
+        })
+        .is_match(path)
+}
+
+pub fn verifier_surface(path: &str) -> bool {
+    test_path(path)
+        || [
+            "pytest.ini",
+            "tox.ini",
+            "pyproject.toml",
+            "package.json",
+            "Makefile",
+        ]
+        .contains(&path)
 }
 
 fn read_ref(store: &Store, reference: &Value, limit: usize) -> Result<Vec<u8>> {
@@ -299,6 +332,7 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
     }
     let matches =
         |path, pattern| oms_contract_markdown::scope::matches(path, pattern).unwrap_or(false);
+    let allow_verifier_change = matches!(task.get("allow_verifier_change"), Value::Bool(true));
     require(!paths.is_empty(), "candidate does not change the base tree")?;
     for raw in paths
         .strip_suffix(&[0])
@@ -316,7 +350,37 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
                 && (allowed.is_empty() || allowed.iter().any(|pattern| matches(path, pattern))),
             "candidate patch changes a path outside its Plan scope",
         )?;
+        require(
+            allow_verifier_change || !command.contains(path),
+            "verifier-surface-changed: candidate changes a file named by the frozen verifier",
+        )?;
     }
+    let diff = |options: &[&str]| {
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-renames"];
+        args.extend_from_slice(options);
+        args.extend([base, tree, "--"]);
+        product.run(&git, &args, None)
+    };
+    if !allow_verifier_change {
+        let existing = diff(&["--name-only", "-z", "--diff-filter=a"])?;
+        require(
+            !existing
+                .split(|byte| *byte == 0)
+                .any(|path| std::str::from_utf8(path).is_ok_and(verifier_surface)),
+            "verifier-surface-changed: candidate changes an existing verification surface",
+        )?;
+    }
+    let sizes = diff(&["--numstat", "-z"])?;
+    let review_diff = diff(&["--full-index"])?;
+    // The native producer and every replay share the release's candidate floor.
+    // Advisory review can still use its runtime review-depth configuration.
+    let policy = json::parse(include_bytes!("../../../config/review-depth.json"))?;
+    let depth = crate::review_depth::classify(&sizes, &review_diff, &policy)?;
+    let minimum_seats = if depth.get("spec_stage").truth() {
+        2
+    } else {
+        1
+    };
     let contract = object([
         ("allowed_paths", task.get("allowed_paths").clone()),
         ("forbidden_paths", task.get("forbidden_paths").clone()),
@@ -352,6 +416,8 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
         value,
         task: task.clone(),
         patch,
+        review_diff,
+        minimum_seats,
     })
 }
 
@@ -453,7 +519,8 @@ pub fn disposition(
             })
         });
     let executions = seats.iter().map(|seat| seat.get("execution"));
-    let (disposition, reason) = if verifier.get("exit").is_int(130)
+    let (disposition, reason) = if verifier.get("interrupted").truth()
+        || verifier.get("exit").is_int(130)
         || executions
             .clone()
             .any(|execution| execution.get("exit").is_int(130))
@@ -465,17 +532,27 @@ pub fn disposition(
         })
     {
         (Disposition::Inconclusive, "cleanup-unconfirmed")
+    } else if verifier.text("status") == "seat-launch-failed" {
+        (Disposition::Inconclusive, "seat-launch-failed")
+    } else if verifier.text("status") == "independent-seats-unavailable" {
+        (Disposition::Inconclusive, "independent-seats-unavailable")
     } else if !same_snapshot(verifier) {
         (Disposition::Inconclusive, "verifier-mutated-checkout")
     } else if !verifier.get("exit").is_int(0) || verifier.get("complete") != &Value::Bool(true) {
         (Disposition::Inconclusive, "verifier-incomplete")
-    } else if !independent {
-        (Disposition::Inconclusive, "independent-seats-unavailable")
     } else if executions
         .clone()
         .any(|execution| execution != &Value::Null && !same_snapshot(execution))
     {
         (Disposition::Inconclusive, "seat-mutated-checkout")
+    } else if seats.iter().any(|seat| seat.get("launch_failed").truth()) {
+        (Disposition::Inconclusive, "seat-launch-failed")
+    } else if !independent
+        || seats.iter().any(|seat| {
+            seat.get("execution") != &Value::Null && !seat.get("family_confirmed").truth()
+        })
+    {
+        (Disposition::Inconclusive, "independent-seats-unavailable")
     } else if executions.clone().any(|execution| {
         !execution.get("exit").is_int(0)
             || execution.get("complete") != &Value::Bool(true)
@@ -544,7 +621,7 @@ pub fn validate_candidate_review(
             "candidate task, lease or source changed",
         )?;
         let rows = source.store.rows(INDEX, false)?;
-        validate_proof(source, &current, outcome_row, &rows)
+        validate_selected_outcome(source, &current, outcome_row, &rows)
     };
     match phase {
         Phase::BeforeAcceptance => source.locked(false, None, verify),
@@ -552,35 +629,126 @@ pub fn validate_candidate_review(
     }
 }
 
-/// Select a passing outcome for the exact retained delegate. Once saved, the
-/// gate pins the outcome and its frozen Plan input, regardless of later reviews.
-pub fn review_gate(
-    source: &Plan<'_>,
-    task_id: &str,
-    candidate: &Value,
-    rows: &[Value],
-) -> Result<Value> {
-    let delegate_event = candidate.text("event_id");
-    let row = rows
-        .iter()
-        .rev()
-        .find(|row| {
-            row.text("kind") == "review-outcome"
-                && row.text("task_id") == task_id
-                && row.get("review").get("candidate").text("event_id") == delegate_event
-        })
-        .ok_or_else(|| error("candidate lacks a passing review gate for its delegate event"))?;
+/// Select the current passing proof and freeze its Plan input for replay.
+pub fn review_gate(source: &Plan<'_>, task_id: &str, candidate: &Value) -> Result<Value> {
+    source.locked(false, None, || {
+        let delegate_event = candidate.text("event_id");
+        let rows = source.store.rows(INDEX, false)?;
+        require(
+            rows.iter().any(|row| {
+                row.text("kind") == "review-outcome"
+                    && row.text("task_id") == task_id
+                    && row.get("review").get("candidate").text("event_id") == delegate_event
+                    && row.get("review").get("proof").object().is_ok()
+            }),
+            "candidate outcome lacks an immutable proof reference",
+        )?;
+        let expected = current_candidate(source, task_id)?;
+        require(
+            expected.evidence().text("index_sha256") == json::hash(candidate)?,
+            "selected candidate index differs from the retained Review",
+        )?;
+        let (row, checked) = selected_outcome(source, &expected, &rows)?.ok_or_else(|| {
+            error("candidate lacks a passing review gate with an immutable proof reference")
+        })?;
+        passing_gate(&expected, delegate_event, row, &checked)
+    })
+}
+
+fn outcome_proof(store: &Store, outcome: &Value) -> Result<Value> {
+    let reference = outcome.get("review").get("proof");
     require(
-        row.get("review").get("proof").object().is_ok(),
+        reference.text("path") == format!("{PROOF_DIRECTORY}/{}.json", reference.text("sha256")),
         "candidate outcome lacks an immutable proof reference",
     )?;
-    let expected = expected_candidate(source, task_id)?;
-    require(
-        expected.evidence().text("index_sha256") == json::hash(candidate)?,
-        "selected candidate index differs from the retained Review",
+    json::parse(&read_ref(store, reference, MAX_JSON)?)
+}
+
+fn selected_outcome<'a>(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    rows: &'a [Value],
+) -> Result<Option<(&'a Value, CheckedCandidateReview)>> {
+    let candidate = expected.candidate();
+    let mut latest = None;
+    let mut complete: Option<(&Value, CheckedCandidateReview)> = None;
+    for row in rows.iter().rev().filter(|row| {
+        row.text("kind") == "review-outcome"
+            && row.get("task_id") == expected.evidence().get("task_id")
+            && row.get("review").get("candidate").get("event_id") == candidate.get("event_id")
+    }) {
+        let review = row.get("review");
+        if review.get("proof").object().is_err() && review.get("candidate") != &candidate {
+            continue;
+        }
+        let proof = outcome_proof(&source.store, row)?;
+        let bound = proof.get("binding");
+        let current = expected.evidence();
+        if [
+            "plan_id",
+            "task_id",
+            "task_sha256",
+            "event_id",
+            "base_sha",
+            "result_tree",
+            "command_sha256",
+        ]
+        .iter()
+        .any(|key| bound.get(key) != current.get(key))
+            || bound.get("patch").get("sha256") != current.get("patch").get("sha256")
+        {
+            continue;
+        }
+        let checked = validate_proof(source, expected, row, &proof, rows)?;
+        if checked.disposition.complete() {
+            if let Some((_, newest)) = &complete {
+                require(
+                    newest.disposition != Disposition::Pass
+                        || checked.disposition != Disposition::BlockingFail,
+                    "candidate later Pass conflicts with an earlier BlockingFail",
+                )?;
+            } else {
+                complete = Some((row, checked));
+            }
+        } else if latest.is_none() {
+            latest = Some((row, checked));
+        }
+    }
+    Ok(complete.or(latest))
+}
+
+fn validate_selected_outcome(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    outcome: &Value,
+    rows: &[Value],
+) -> Result<CheckedCandidateReview> {
+    let (row, checked) = selected_outcome(source, expected, rows)?
+        .ok_or_else(|| error("candidate outcome lacks an immutable proof for its binding"))?;
+    same_value(
+        outcome,
+        row,
+        "candidate outcome is not the latest complete outcome for its binding",
     )?;
-    let checked = validate_candidate_review(source, &expected, row, Phase::BeforeAcceptance)?;
-    passing_gate(&expected, delegate_event, row, &checked)
+    Ok(checked)
+}
+
+pub fn require_unreviewed(source: &Plan<'_>, expected: &CandidateBinding) -> Result<()> {
+    with_current_candidate(source, expected, || {
+        require_unreviewed_rows(source, expected, &source.store.rows(INDEX, false)?)
+    })?
+}
+
+fn require_unreviewed_rows(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    rows: &[Value],
+) -> Result<()> {
+    require(
+        !selected_outcome(source, expected, rows)?
+            .is_some_and(|(_, checked)| checked.disposition.complete()),
+        "candidate-already-reviewed: candidate binding already has a complete proof",
+    )
 }
 
 fn passing_gate(
@@ -655,6 +823,7 @@ pub(crate) fn replay_gate(
             "verify",
             "allowed_paths",
             "forbidden_paths",
+            "allow_verifier_change",
         ]
         .iter()
         .all(|field| frozen.get(field) == task.get(field)),
@@ -694,7 +863,7 @@ pub(crate) fn verify_current_gate(
 ) -> Result<()> {
     let rows = source.store.rows(INDEX, false)?;
     let row = pinned_outcome(gate, &rows)?;
-    let checked = validate_proof(source, expected, row, &rows)?;
+    let checked = validate_selected_outcome(source, expected, row, &rows)?;
     same_value(
         gate,
         &passing_gate(
@@ -716,8 +885,10 @@ pub fn check_candidate_publication(
     outcome: &Value,
 ) -> Result<()> {
     let mut rows = crate::storage::rows(indexed)?;
+    require_unreviewed_rows(source, expected, &rows)?;
     rows.extend([verifier.clone(), outcome.clone()]);
-    validate_proof(source, expected, outcome, &rows).map(|_| ())
+    let proof = outcome_proof(&source.store, outcome)?;
+    validate_proof(source, expected, outcome, &proof, &rows).map(|_| ())
 }
 
 fn check_execution(execution: &Value) -> Result<()> {
@@ -736,6 +907,7 @@ fn validate_proof(
     source: &Plan<'_>,
     expected: &CandidateBinding,
     outcome: &Value,
+    proof: &Value,
     rows: &[Value],
 ) -> Result<CheckedCandidateReview> {
     let binding = expected.evidence();
@@ -768,15 +940,8 @@ fn validate_proof(
         &expected.candidate(),
         "candidate outcome selects different evidence",
     )?;
-    let reference = review.get("proof");
-    require(
-        reference.text("path") == format!("{PROOF_DIRECTORY}/{}.json", reference.text("sha256")),
-        "candidate outcome lacks an immutable proof reference",
-    )?;
-    let raw = read_ref(&source.store, reference, MAX_JSON)?;
-    let proof = json::parse(&raw)?;
     json::keys(
-        &proof,
+        proof,
         &[
             "schema",
             "kind",
@@ -814,6 +979,8 @@ fn validate_proof(
             "post_snapshot_sha256",
             "artifact",
             "cleanup_complete",
+            "status",
+            "interrupted",
         ],
         &[],
     )?;
@@ -822,6 +989,13 @@ fn validate_proof(
         "candidate verifier contract mismatch",
     )?;
     check_execution(verifier)?;
+    require(
+        matches!(
+            verifier.text("status"),
+            "started" | "seat-launch-failed" | "independent-seats-unavailable"
+        ) && matches!(verifier.get("interrupted"), Value::Bool(_)),
+        "candidate verifier start or interruption status is missing",
+    )?;
     let verify_artifact = read_ref(&source.store, verifier.get("artifact"), MAX_JSON)?;
     let report = json::parse(&verify_artifact)?;
     for field in [
@@ -831,6 +1005,8 @@ fn validate_proof(
         "pre_snapshot_sha256",
         "post_snapshot_sha256",
         "cleanup_complete",
+        "status",
+        "interrupted",
     ] {
         same_value(
             report.get(field),
@@ -851,16 +1027,24 @@ fn validate_proof(
             row.get("artifact") == verifier.get("artifact").get("path")
                 && row.get("artifact_sha256") == verifier.get("artifact").get("sha256")
                 && row.get("exit") == verifier.get("exit")
+                && row.get("status") == verifier.get("status")
         }) && verify_rows.next().is_none(),
         "candidate verifier index mismatch",
     )?;
 
-    let minimum = match proof.get("minimum_seats").int()? {
-        1 => 1,
-        2 => 2,
-        _ => return Err(error("invalid candidate review seat minimum")),
-    };
+    let minimum = expected.minimum_seats();
+    require(
+        proof.get("minimum_seats").is_int(minimum as i128),
+        "candidate review seat minimum differs from the candidate diff",
+    )?;
     let seats = proof.get("required_seats").array()?;
+    require(
+        verifier.text("status") == "started"
+            || seats.is_empty()
+                && verifier.get("exit").is_int(2)
+                && verifier.get("complete") == &Value::Bool(false),
+        "candidate proof records execution after a skipped verifier",
+    )?;
     let seat_manifest = object([
         ("minimum_seats", proof.get("minimum_seats").clone()),
         ("required_seats", proof.get("required_seats").clone()),
@@ -873,12 +1057,25 @@ fn validate_proof(
     for seat in seats {
         json::keys(
             seat,
-            &["provider", "model", "family", "account", "execution"],
+            &[
+                "provider",
+                "model",
+                "family",
+                "account",
+                "execution",
+                "launch_failed",
+                "family_confirmed",
+            ],
             &[],
         )?;
         for key in ["provider", "model", "family", "account"] {
             seat.get(key).str()?;
         }
+        require(
+            matches!(seat.get("launch_failed"), Value::Bool(_))
+                && matches!(seat.get("family_confirmed"), Value::Bool(_)),
+            "candidate seat launch or served family status is missing",
+        )?;
         let execution = seat.get("execution");
         if execution == &Value::Null {
             continue;
@@ -923,6 +1120,8 @@ fn validate_proof(
                     && row.get("exit") == execution.get("exit")
                     && row.get("complete") == execution.get("complete")
                     && row.get("quality") == execution.get("quality")
+                    && row.get("launch_failed") == seat.get("launch_failed")
+                    && row.get("family_confirmed") == seat.get("family_confirmed")
                     && row.get("output_start") == execution.get("output_start")
                     && row.get("output_bytes") == execution.get("output_bytes")
             }) && seat_rows.next().is_none(),

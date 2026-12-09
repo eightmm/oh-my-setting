@@ -11,6 +11,7 @@ use crate::{
     storage, string,
     worktree::Sandbox,
 };
+use oms_command_plan::candidate_review::{test_path, verifier_surface};
 use oms_reference::{capture::CaptureIndex, scope::Protocol};
 use std::{
     ffi::OsString,
@@ -127,13 +128,6 @@ pub(crate) fn task_with_review(
         "Soul executor receipt is retired; create a fresh plan task",
     )?;
     Ok(row)
-}
-fn test_path(path: &str) -> bool {
-    regex::Regex::new(
-        r"(^|/)(tests?|spec)/|(^|/)test_[^/]+$|[^/]*(_test|_spec|\.test|\.spec)\.[^/.]+$",
-    )
-    .unwrap()
-    .is_match(path)
 }
 pub(crate) fn verify(
     c: &Context<'_>,
@@ -561,17 +555,7 @@ pub(crate) fn admit(
             "patch hunk encoding preservation".into(),
         ));
         for file in &changed {
-            if test_path(file)
-                || policy.verify.contains(file)
-                || [
-                    "pytest.ini",
-                    "tox.ini",
-                    "pyproject.toml",
-                    "package.json",
-                    "Makefile",
-                ]
-                .contains(&file.as_str())
-            {
+            if verifier_surface(file) || policy.verify.contains(file) {
                 surface.push(file.clone());
             }
         }
