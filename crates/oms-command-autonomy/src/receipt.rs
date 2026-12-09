@@ -3875,6 +3875,10 @@ mod tests {
         /// Dies at the first worker failure-ledger check: after the cycle
         /// reserve, before the claim, the worker-call intent and launch.
         cut_before_claim: AtomicBool,
+        /// The worker persists its native Review, then its response is lost.
+        retained_review: AtomicBool,
+        /// Each requested provider resolves to its own model family.
+        independent_routes: AtomicBool,
     }
     impl oms_command_plan::Services for AdaptiveHost {
         fn group_membership_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
@@ -3917,14 +3921,31 @@ mod tests {
         fn resolve_route(
             &self,
             _: &Path,
-            _: &Value,
+            requested: &Value,
             _: &str,
             _: &AtomicBool,
         ) -> Result<crate::services::ModelRoute> {
+            let (provider, primary) = match value::text(requested, "provider") {
+                "claude"
+                    if self
+                        .independent_routes
+                        .load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    ("claude", "claude-opus-5-5")
+                }
+                "antigravity"
+                    if self
+                        .independent_routes
+                        .load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    ("antigravity", "gemini-3-pro")
+                }
+                _ => ("codex", "gpt-6-sol"),
+            };
             Ok(crate::services::ModelRoute {
-                provider: "codex".into(),
+                provider: provider.into(),
                 model_class: "standard".into(),
-                primary: "gpt-6-sol".into(),
+                primary: primary.into(),
                 fallback: String::new(),
                 effort: "high".into(),
                 fallback_effort: String::new(),
@@ -3983,6 +4004,83 @@ mod tests {
                 .push((call.tool.clone(), call.wall, peer_timeout));
             if call.tool == "peer-review" {
                 self.review_calls.lock().unwrap().push(call.args.clone());
+            }
+            if call.tool == "peer-delegate"
+                && self
+                    .retained_review
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                // Stand in for the native delegate: Start, then a retained Review.
+                use oms_command_plan::{DelegateBinding, Plan};
+                let arg = |name: &str| {
+                    call.args.windows(2).find(|p| p[0] == name).unwrap()[1]
+                        .to_str()
+                        .unwrap()
+                        .to_owned()
+                };
+                let id = arg("--plan-task");
+                let binding: Value = serde_json::from_str(&arg("--plan-binding")).unwrap();
+                let issued =
+                    DelegateBinding::parse(&serde_json::to_vec(&binding).unwrap()).unwrap();
+                let quiet = AtomicBool::new(false);
+                let start = Request::new(Action::Start)
+                    .with("id", id.as_str())
+                    .with("lease-id", issued.lease_id());
+                let plan = Plan::open(
+                    oms_command_plan::Context::from_environment(&start, &call.cwd).unwrap(),
+                    self,
+                    &quiet,
+                )
+                .unwrap();
+                let running = plan.execute_bound_task(&start, &issued, None).unwrap();
+                let report = b"verified worker report\n";
+                let patch = b"diff --git a/src/two.rs b/src/two.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/two.rs\n@@ -0,0 +1 @@\n+pub fn two() {}\n";
+                let artifacts = call.cwd.join(".oms/artifacts");
+                std::fs::create_dir_all(&artifacts).unwrap();
+                private(&artifacts.join("retained.md"), report);
+                private(&artifacts.join("retained.patch"), patch);
+                let operation = call
+                    .environment
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "OMS_OPERATION_ID")
+                    .unwrap()
+                    .1
+                    .to_str()
+                    .unwrap();
+                let mut index = serde_json::to_vec(&json!({
+                    "schema": 1, "kind": "delegate", "event_id": "evt_retained",
+                    "attempt_id": "att_retained", "operation_id": operation,
+                    "task_id": id, "provider": "codex", "model": "gpt-6-sol",
+                    "base_sha": issued.base_sha(), "exit": 0, "verify_exit": 0,
+                    "verification": "passed", "state": "review", "no_change": false,
+                    "plan_binding": binding,
+                    "artifact": ".oms/artifacts/retained.md",
+                    "artifact_sha256": value::hash(report),
+                    "patch": ".oms/artifacts/retained.patch",
+                    "patch_sha256": value::hash(patch),
+                }))
+                .unwrap();
+                index.push(b'\n');
+                private(&artifacts.join("index.jsonl"), &index);
+                let review = Request::new(Action::Review)
+                    .with("id", id.as_str())
+                    .with("lease-id", running.lease_id())
+                    .with("artifact", artifacts.join("retained.md").as_os_str())
+                    .with("patch", artifacts.join("retained.patch").as_os_str());
+                Plan::open(
+                    oms_command_plan::Context::from_environment(&review, &call.cwd).unwrap(),
+                    self,
+                    &quiet,
+                )
+                .unwrap()
+                .execute_bound_task(
+                    &review,
+                    &running,
+                    Some(&oms_command_plan::json::parse(&index).unwrap()),
+                )
+                .unwrap();
+                return Err(Error::new(2, "worker response unavailable"));
             }
             if call.tool == "peer-delegate"
                 && self.worker_return.load(std::sync::atomic::Ordering::SeqCst)
@@ -4499,6 +4597,139 @@ mod tests {
     }
 
     #[test]
+    fn candidate_gate_reviews_a_retained_result_once_without_another_worker() {
+        let host = AdaptiveHost::default();
+        host.retained_review
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        host.independent_routes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let stop = AtomicBool::new(false);
+        let (dir, _) = adaptive_fixture(&host, &stop);
+        let mut ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let argv = ["run", "--base", "main", "--unattended"].map(std::ffi::OsString::from);
+        let mut row = fresh(&ctx, &Args::parse("autopilot", &argv).unwrap()).unwrap();
+        let spec = planning::contract(&ctx).unwrap();
+        let proposal = json!({
+            "schema": 1, "kind": "agent-plan-proposal",
+            "spec_sha256": spec.sha256,
+            "plan_sha256": value::hash(std::fs::read(dir.plan("tasks.json")).unwrap()),
+            "base_sha": row["contract"]["base_sha"], "id_prefix": "", "allowed_envelope": ["src"],
+            "acceptance_files": ["tests/check.sh"],
+            "tasks": [{"id":"t1", "title":"Check two", "brief":"Implement two scoped changes.",
+                "allowed":["src"], "verify":"true", "depends":[], "allow_verifier_change":true}]
+        });
+        let raw = value::pretty(&proposal).unwrap();
+        let digest = value::hash(&raw);
+        let path = dir.plan(&format!("approved-proposal-{digest}.json"));
+        private(&path, &raw);
+        row["proposal"] = json!({"path":path,"sha256":digest});
+        row["stage"] = "driving".into();
+        dir.write_receipt(&row);
+        let mut apply = Args::default();
+        apply.set("apply", path.as_os_str().to_owned());
+        apply.set("expected-proposal-sha256", &digest);
+        planning::apply_observed(&ctx, &apply, None, candidate_requirement(&row).unwrap()).unwrap();
+        live(&ctx, &row).unwrap();
+        ctx.owner_id = value::text(&row, "owner_id").into();
+        let mut drive = Args::default();
+        drive.set("to", "codex");
+        drive.set("max-cycles", row["contract"]["max_cycles"].to_string());
+        drive.set("contract-id", &ctx.owner_id);
+        drive.set(
+            "expected-ref",
+            format!("refs/heads/{}", value::text(&row, "branch")),
+        );
+        let tools = |tool: &str| {
+            host.invocations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _, _)| name == tool)
+                .count()
+        };
+        let reserved = || {
+            ctx.rows(PROGRESS)
+                .unwrap()
+                .into_iter()
+                .filter(|r| {
+                    r["kind"] == "autopilot-candidate-review-reserved"
+                        && r["owner_id"] == ctx.owner_id
+                })
+                .collect::<Vec<_>>()
+        };
+        drive.set("run-id", "worker-lost");
+        let lost = crate::goal::execute(&ctx, &drive).unwrap();
+        let shown = |out: &Output| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        };
+        assert_eq!(lost.code, 3, "{}", shown(&lost));
+        assert!(
+            shown(&lost).contains("reason=task-failed"),
+            "{}",
+            shown(&lost)
+        );
+        assert_eq!(tools("peer-delegate"), 1);
+        assert_eq!(tools("peer-review"), 0);
+        let retained = ctx.plan_value().unwrap()["tasks"]["t1"].clone();
+        assert_eq!(retained["state"], "review");
+        assert!(retained["delegate_result"].is_object());
+        let spent = crate::goal::spent_attempts(&ctx).unwrap();
+
+        // Resume admits the retained result into the strict gate: one reviewer
+        // dispatch under one reservation, and no second worker.
+        drive.set("run-id", "gate-resume");
+        let gated = crate::goal::execute(&ctx, &drive).unwrap();
+        assert_eq!(gated.code, 3, "{}", shown(&gated));
+        assert!(
+            shown(&gated).contains("reason=candidate-review-held"),
+            "{}",
+            shown(&gated)
+        );
+        assert_eq!(tools("peer-delegate"), 1);
+        let calls = host.review_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        let patch = std::fs::read(dir.0.join(".oms/artifacts/retained.patch")).unwrap();
+        for pair in [
+            ["--candidate-patch", ".oms/artifacts/retained.patch"],
+            ["--candidate-sha256", &value::hash(&patch)],
+            ["--task-id", "t1"],
+        ] {
+            assert!(
+                calls[0]
+                    .windows(2)
+                    .any(|w| w[0] == pair[0] && w[1] == pair[1]),
+                "{calls:?}"
+            );
+        }
+        assert!(calls[0].iter().any(|arg| arg == "--gate"));
+        assert_eq!(tools("peer-review"), 1);
+        let review = reserved();
+        assert_eq!(review.len(), 1, "{review:?}");
+        let seats = review[0]["budget_units"].as_u64().unwrap();
+        assert_eq!(review[0]["binding"]["event_id"], "evt_retained");
+        assert_eq!(crate::goal::spent_attempts(&ctx).unwrap(), spent + seats);
+
+        // A further resume replays that reservation without another review.
+        drive.set("run-id", "gate-replay");
+        let replay = crate::goal::execute(&ctx, &drive).unwrap();
+        assert_eq!(replay.code, 3, "{}", shown(&replay));
+        assert!(
+            shown(&replay).contains("reason=candidate-review-held"),
+            "{}",
+            shown(&replay)
+        );
+        assert_eq!(tools("peer-delegate"), 1);
+        assert_eq!(tools("peer-review"), 1);
+        assert_eq!(reserved(), review);
+        assert_eq!(crate::goal::spent_attempts(&ctx).unwrap(), spent + seats);
+        assert_eq!(ctx.plan_value().unwrap()["tasks"]["t1"]["state"], "review");
+    }
+
+    #[test]
     fn adaptive_initial_planner_unknown_survives_receipt_refresh_without_resend() {
         let host = AdaptiveHost::default();
         let stop = AtomicBool::new(false);
@@ -4686,6 +4917,14 @@ mod tests {
             crate::goal::execute(&ctx, &drive)
         }));
         assert!(cut.is_err());
+        // The dispatch counter of a restarted owner keeps the unlaunched spend.
+        let spent = |run: &str| {
+            let mut restarted = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+            restarted.owner_id = ctx.owner_id.clone();
+            restarted.run_id = run.into();
+            crate::goal::spent_attempts(&restarted).unwrap()
+        };
+        assert_eq!(spent("restarted-owner"), 1);
         assert_eq!(count("autopilot-cycle"), 1);
         assert_eq!(count("autopilot-worker-call"), 0);
         assert_eq!(adaptive::budget(&ctx, &row).unwrap()["cycles_spent"], 1);
@@ -4701,6 +4940,8 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&resumed.stdout)
         );
+        assert_eq!(spent("after-cut"), 1);
+        assert_eq!(spent("restarted-owner"), 1);
         assert_eq!(count("autopilot-cycle"), 1);
         assert_eq!(count("autopilot-worker-call"), 0);
         assert_eq!(adaptive::budget(&ctx, &row).unwrap()["cycles_spent"], 1);
