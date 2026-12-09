@@ -582,76 +582,72 @@ fn discovery_source(
 }
 
 fn retained_lifecycle(
-    root: &oms_safe_fs::Root,
+    state: &Path,
     stop: &AtomicBool,
     coverage: &mut Value,
 ) -> Result<Option<Vec<Value>>> {
-    let bytes = discovery_source(
-        root,
-        LIFECYCLE_SOURCE,
-        oms_command_plan::storage::MAX_STREAM,
+    use oms_command_operations::LedgerReplay;
+    let replay = oms_command_operations::replay_ledger_attempts(
+        state,
+        oms_command_plan::storage::MAX_JSON,
+        stop,
     );
     crate::checkpoint(stop)?;
     let source = &mut coverage["lifecycle"];
-    let raw = match bytes {
-        Ok(raw) => raw,
-        Err(reason) => {
-            source["gap"] = json!(reason);
-            return Ok(None);
-        }
-    };
-    source["sha256"] = json!(crate::digest(&raw));
-    let torn = oms_safe_fs::unfinished_jsonl(&raw);
-    let prefix = if torn {
-        source["gap"] = json!("truncated_final_row");
-        source["dropped_rows"] = json!(1);
-        let end = raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        if end == 0 {
-            return Ok(None);
-        }
-        &raw[..end]
-    } else {
-        &raw
-    };
-    let replay = std::str::from_utf8(prefix)
-        .map_err(|_| "invalid lifecycle encoding".to_owned())
-        .and_then(|_| oms_command_operations::project_captured_attempts(prefix, stop));
-    crate::checkpoint(stop)?;
-    match replay {
-        Ok(rows) if rows.is_empty() && torn => Ok(None),
-        Ok(rows) => {
-            let mut attempts = Vec::with_capacity(rows.len());
-            for row in rows {
-                crate::checkpoint(stop)?;
-                let refs = row.get("refs");
-                attempts.push(json!({
-                    "task_id": row.get("task_id").text(),
-                    "provider": row.get("provider").text(),
-                    "state": row.get("state").text(),
-                    "created_at": row.get("created_at").text(),
-                    "updated_at": row.get("updated_at").text(),
-                    "terminal": row.get("terminal").truth(),
-                    "refs": {
-                        "panel_role": refs.get("panel_role").text(),
-                        "panel_access": refs.get("panel_access").text(),
-                        "panel_model": refs.get("panel_model").text(),
-                        "panel_effort": refs.get("panel_effort").text(),
-                    },
-                }));
+    let (rows, torn) = match replay {
+        Ok(LedgerReplay::Replayed {
+            attempts,
+            bytes,
+            sha256,
+            truncated_final_row,
+        }) => {
+            source["bytes"] = json!(bytes);
+            source["sha256"] = json!(sha256);
+            if truncated_final_row {
+                source["gap"] = json!("truncated_final_row");
+                source["dropped_rows"] = json!(1);
+                if attempts.is_empty() {
+                    return Ok(None);
+                }
             }
-            source["complete"] = json!(!torn);
-            source["dropped_rows"] = json!(usize::from(torn));
-            source["retained_attempts"] = json!(attempts.len());
-            Ok(Some(attempts))
+            (attempts, truncated_final_row)
         }
-        Err(_) => {
-            // A malformed complete row can invalidate later transitions.
-            // The lifecycle producer refuses the replay as a unit.
-            source["gap"] = json!("invalid_lifecycle");
-            source["dropped_rows"] = Value::Null;
-            Ok(None)
+        replay => {
+            source["gap"] = json!(match replay {
+                Ok(LedgerReplay::Absent) => "missing",
+                Ok(LedgerReplay::Changed) => "source_changed",
+                Ok(LedgerReplay::LineCap) => "input_line_cap",
+                // A malformed complete row can invalidate later transitions.
+                // The lifecycle producer refuses the replay as a unit.
+                Ok(LedgerReplay::Invalid) => "invalid_lifecycle",
+                _ => "unreadable",
+            });
+            return Ok(None);
         }
+    };
+    let mut attempts = Vec::with_capacity(rows.len());
+    for row in rows {
+        crate::checkpoint(stop)?;
+        let refs = row.get("refs");
+        attempts.push(json!({
+            "task_id": row.get("task_id").text(),
+            "provider": row.get("provider").text(),
+            "state": row.get("state").text(),
+            "created_at": row.get("created_at").text(),
+            "updated_at": row.get("updated_at").text(),
+            "terminal": row.get("terminal").truth(),
+            "refs": {
+                "panel_role": refs.get("panel_role").text(),
+                "panel_access": refs.get("panel_access").text(),
+                "panel_model": refs.get("panel_model").text(),
+                "panel_effort": refs.get("panel_effort").text(),
+            },
+        }));
     }
+    source["complete"] = json!(!torn);
+    source["dropped_rows"] = json!(usize::from(torn));
+    source["retained_attempts"] = json!(attempts.len());
+    Ok(Some(attempts))
 }
 
 fn plan_tasks(
@@ -701,16 +697,30 @@ fn plan_tasks(
     Some(Some(tasks))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanScope {
+    In,
+    OutsidePlan,
+    BeforeTaskCreation,
+    UnparseableTimestamp,
+}
+
+fn plan_scope(tasks: &serde_json::Map<String, Value>, row: &Value, timestamp: &str) -> PlanScope {
+    let Some(task) = row["task_id"].as_str().and_then(|id| tasks.get(id)) else {
+        return PlanScope::OutsidePlan;
+    };
+    let Some(created) = stamp(&task["created"]) else {
+        return PlanScope::In;
+    };
+    match stamp(&row[timestamp]) {
+        None => PlanScope::UnparseableTimestamp,
+        Some(t) if t < created => PlanScope::BeforeTaskCreation,
+        Some(_) => PlanScope::In,
+    }
+}
+
 fn in_plan(tasks: Option<&serde_json::Map<String, Value>>, row: &Value, timestamp: &str) -> bool {
-    tasks.is_none_or(|tasks| {
-        row["task_id"]
-            .as_str()
-            .and_then(|id| tasks.get(id))
-            .is_some_and(|task| {
-                stamp(&task["created"])
-                    .is_none_or(|created| stamp(&row[timestamp]).is_some_and(|t| t >= created))
-            })
-    })
+    tasks.is_none_or(|tasks| plan_scope(tasks, row, timestamp) == PlanScope::In)
 }
 
 fn retained_reviews(
@@ -826,7 +836,7 @@ pub fn discovery(execution: &Path, state: &Path, cap: usize, stop: &AtomicBool) 
     });
     let scoped = plan_tasks(&root, &mut coverage);
     crate::checkpoint(stop)?;
-    let attempts = retained_lifecycle(&root, stop, &mut coverage)?;
+    let attempts = retained_lifecycle(state, stop, &mut coverage)?;
     let (Some(tasks), Some(mut attempts)) = (scoped, attempts) else {
         let unavailable = json!({
             "status": "unavailable", "reason": "no usable scoped lifecycle metrics",
@@ -840,7 +850,23 @@ pub fn discovery(execution: &Path, state: &Path, cap: usize, stop: &AtomicBool) 
     };
     if let Some(tasks) = &tasks {
         coverage["scope"] = json!("active-plan-task-history");
-        attempts.retain(|row| in_plan(Some(tasks), row, "created_at"));
+        let mut excluded = [0usize; 3];
+        attempts.retain(|row| {
+            let slot = match plan_scope(tasks, row, "created_at") {
+                PlanScope::In => return true,
+                PlanScope::OutsidePlan => 0,
+                PlanScope::BeforeTaskCreation => 1,
+                PlanScope::UnparseableTimestamp => 2,
+            };
+            excluded[slot] += 1;
+            false
+        });
+        // Only an unreadable creation time leaves scope membership unknown.
+        coverage["lifecycle"]["excluded_attempts"] = json!({
+            "outside_plan": excluded[0],
+            "before_task_creation": excluded[1],
+            "unparseable_created_at": excluded[2],
+        });
     }
     let artifacts = retained_reviews(&root, tasks.as_ref(), stop, &mut coverage)?;
     let tasks = tasks.map(|tasks| tasks.into_values().collect::<Vec<_>>());
@@ -938,6 +964,9 @@ pub fn discovery(execution: &Path, state: &Path, cap: usize, stop: &AtomicBool) 
         (unknown == 0).then_some(&report["plan"]["completed"])
     });
     let lifecycle_complete = coverage["lifecycle"]["complete"] == true;
+    let unparseable_created = coverage["lifecycle"]["excluded_attempts"]["unparseable_created_at"]
+        .as_u64()
+        .unwrap_or_default();
     let artifact_complete = coverage["artifact_index"]["complete"] == true;
     let mut section = json!({
         "status": "available", "reason": null, "coverage": coverage,
@@ -946,10 +975,16 @@ pub fn discovery(execution: &Path, state: &Path, cap: usize, stop: &AtomicBool) 
             "implementation": report["implementation"], "duration": report["duration"],
             "plan_completed": plan_completed,
             "tasks_with_recorded_review": (artifact_complete || !artifacts.is_empty()).then_some(&report["review"]["tasks_with_recorded_review"]),
+            "tasks_with_recorded_review_bound": if artifact_complete {
+                Some("exact")
+            } else {
+                (!artifacts.is_empty()).then_some("lower_bound")
+            },
             "usage": null,
         }]
     });
     let complete = lifecycle_complete
+        && unparseable_created == 0
         && artifact_complete
         && unattributed == 0
         && (tasks.is_none() || plan_completed.is_some());

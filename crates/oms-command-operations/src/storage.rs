@@ -774,21 +774,16 @@ fn open_verified_child_dir(
     Ok(Some((file, (opened.dev(), opened.ino()))))
 }
 
-pub(crate) fn read_events_snapshot(
-    canonical_repo: PathBuf,
-    prev: Option<&LedgerPrefixMeta>,
-    interrupted: &AtomicBool,
-) -> Result<EventsReadSnapshot> {
-    const CHUNK_SIZE: usize = 65_536;
-
-    crate::checkpoint(interrupted)?;
+/// Open the canonical ledger with its repository, `.oms` and `lifecycle`
+/// ancestors bound to real directories; `None` when any of them is absent.
+fn open_events_ledger(canonical_repo: &Path) -> Result<Option<(Ledger, AncestorIds)>> {
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
 
-    let repo_before = fs::symlink_metadata(&canonical_repo).map_err(|e| e.to_string())?;
+    let repo_before = fs::symlink_metadata(canonical_repo).map_err(|e| e.to_string())?;
     if !repo_before.is_dir() {
         return Err("ledger parent must be a real directory".into());
     }
-    let repo_file: File = rfs::open(&canonical_repo, dir_flags, Mode::empty())
+    let repo_file: File = rfs::open(canonical_repo, dir_flags, Mode::empty())
         .map_err(map_dir_open_err)?
         .into();
     let repo_opened = repo_file.metadata().map_err(|e| e.to_string())?;
@@ -800,8 +795,8 @@ pub(crate) fn read_events_snapshot(
     let Some((oms_file, oms_id)) =
         open_verified_child_dir(&repo_file, &canonical_repo.join(".oms"), ".oms", dir_flags)?
     else {
-        verify_ancestors(&canonical_repo, repo_id, None, None)?;
-        return Ok(EventsReadSnapshot::Absent { canonical_repo });
+        verify_ancestors(canonical_repo, repo_id, None, None)?;
+        return Ok(None);
     };
 
     let Some((_lifecycle_file, lifecycle_id)) = open_verified_child_dir(
@@ -811,20 +806,20 @@ pub(crate) fn read_events_snapshot(
         dir_flags,
     )?
     else {
-        verify_ancestors(&canonical_repo, repo_id, Some(oms_id), None)?;
-        return Ok(EventsReadSnapshot::Absent { canonical_repo });
+        verify_ancestors(canonical_repo, repo_id, Some(oms_id), None)?;
+        return Ok(None);
     };
-    verify_ancestors(&canonical_repo, repo_id, Some(oms_id), Some(lifecycle_id))?;
+    verify_ancestors(canonical_repo, repo_id, Some(oms_id), Some(lifecycle_id))?;
 
-    let path = event_path(&canonical_repo);
-    let mut ledger = match Ledger::open(&path, false, false) {
+    let path = event_path(canonical_repo);
+    let ledger = match Ledger::open(&path, false, false) {
         Ok(ledger) => ledger,
         Err(e) => {
             if fs::symlink_metadata(&path)
                 .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
             {
-                verify_ancestors(&canonical_repo, repo_id, Some(oms_id), Some(lifecycle_id))?;
-                return Ok(EventsReadSnapshot::Absent { canonical_repo });
+                verify_ancestors(canonical_repo, repo_id, Some(oms_id), Some(lifecycle_id))?;
+                return Ok(None);
             }
             return Err(e);
         }
@@ -832,13 +827,29 @@ pub(crate) fn read_events_snapshot(
     if (ledger.parent_before.dev(), ledger.parent_before.ino()) != lifecycle_id {
         return Err("ledger pathname changed during access".into());
     }
-    verify_ancestors(&canonical_repo, repo_id, Some(oms_id), Some(lifecycle_id))?;
+    verify_ancestors(canonical_repo, repo_id, Some(oms_id), Some(lifecycle_id))?;
+    Ok(Some((
+        ledger,
+        AncestorIds {
+            repo: repo_id,
+            oms: oms_id,
+            lifecycle: lifecycle_id,
+        },
+    )))
+}
 
-    let ancestors = AncestorIds {
-        repo: repo_id,
-        oms: oms_id,
-        lifecycle: lifecycle_id,
+pub(crate) fn read_events_snapshot(
+    canonical_repo: PathBuf,
+    prev: Option<&LedgerPrefixMeta>,
+    interrupted: &AtomicBool,
+) -> Result<EventsReadSnapshot> {
+    const CHUNK_SIZE: usize = 65_536;
+
+    crate::checkpoint(interrupted)?;
+    let Some((mut ledger, ancestors)) = open_events_ledger(&canonical_repo)? else {
+        return Ok(EventsReadSnapshot::Absent { canonical_repo });
     };
+    let path = event_path(&canonical_repo);
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut allow_incremental = prev.is_some();
     let max_attempts = if allow_incremental { 4 } else { 3 };
@@ -963,4 +974,70 @@ pub(crate) fn read_events_snapshot(
     }
 
     Err("ledger changed during access".into())
+}
+
+pub(crate) enum PrefixStream {
+    Absent,
+    Changed,
+    Read { bytes: u64, sha256: String },
+}
+
+/// Stream the ledger bytes present at open through `consume` in fixed chunks.
+/// Appends after open fall outside the snapshot. A replaced, shrunk or
+/// same-length rewritten ledger, or a changed ancestor, reports `Changed`.
+pub(crate) fn stream_events_prefix(
+    canonical_repo: &Path,
+    interrupted: &AtomicBool,
+    mut consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<PrefixStream> {
+    const CHUNK_SIZE: usize = 65_536;
+    crate::checkpoint(interrupted)?;
+    let Some((mut ledger, ancestors)) = open_events_ledger(canonical_repo)? else {
+        return Ok(PrefixStream::Absent);
+    };
+    ledger
+        .file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| e.to_string())?;
+    let m0 = ledger.file.metadata().map_err(|e| e.to_string())?;
+    if !regular(&m0) {
+        return Err("ledger must be a regular non-linked file".into());
+    }
+    let (expected, stamp0) = (m0.len(), file_stamp(&m0));
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut remaining = expected;
+    while remaining > 0 {
+        crate::checkpoint(interrupted)?;
+        let want = remaining.min(CHUNK_SIZE as u64) as usize;
+        let n = match ledger.file.read(&mut buf[..want]) {
+            Ok(0) => return Ok(PrefixStream::Changed),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        hasher.update(&buf[..n]);
+        consume(&buf[..n])?;
+        remaining -= n as u64;
+    }
+    crate::checkpoint(interrupted)?;
+    let stable = ledger.check().is_ok()
+        && verify_ancestors(
+            canonical_repo,
+            ancestors.repo,
+            Some(ancestors.oms),
+            Some(ancestors.lifecycle),
+        )
+        .is_ok()
+        && ledger.file.metadata().is_ok_and(|m1| {
+            m1.len() > expected || (m1.len() == expected && file_stamp(&m1) == stamp0)
+        });
+    Ok(if stable {
+        PrefixStream::Read {
+            bytes: expected,
+            sha256: format!("{:x}", hasher.finalize()),
+        }
+    } else {
+        PrefixStream::Changed
+    })
 }

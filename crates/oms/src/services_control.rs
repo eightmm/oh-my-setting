@@ -8152,6 +8152,11 @@ done
         assert!(aggregate["usage"].is_null());
         assert_eq!(aggregate["plan_completed"], 1);
         assert_eq!(aggregate["tasks_with_recorded_review"], 0);
+        assert_eq!(aggregate["tasks_with_recorded_review_bound"], "exact");
+        assert_eq!(
+            full["coverage"]["lifecycle"]["excluded_attempts"],
+            serde_json::json!({"outside_plan": 1, "before_task_creation": 1, "unparseable_created_at": 0})
+        );
         assert_eq!(full["items"][1]["route"]["model"], "old-failure-route");
         assert_eq!(full["items"][1]["failed"], 1);
         assert!(!full.to_string().contains("PRIVATE_FIXTURE_LABEL"));
@@ -8186,19 +8191,67 @@ done
         assert_eq!(invalid["status"], "unavailable");
         assert_eq!(invalid["coverage"]["lifecycle"]["gap"], "invalid_lifecycle");
         assert_eq!(invalid["items"], serde_json::json!([]));
-        std::fs::File::options()
-            .write(true)
-            .open(&ledger)
-            .unwrap()
-            .set_len(oms_command_plan::storage::MAX_STREAM as u64 + 1)
-            .unwrap();
-        let oversized = read().unwrap();
-        assert_eq!(oversized["status"], "unavailable");
-        assert_eq!(oversized["coverage"]["lifecycle"]["gap"], "input_byte_cap");
+        // The shared ledger outgrows any whole-file read cap; replay streams it
+        // and still counts the oldest failure, which precedes the padding.
+        let pad_ref = "x".repeat(240);
+        let pad_refs = (0..64)
+            .map(|n| (format!("pad_{n:02}"), serde_json::json!(pad_ref)))
+            .collect::<serde_json::Map<_, _>>();
+        let mut large = raw.clone();
+        large.push_str(&format!(
+            "{}\n",
+            attempt(129, "active", recent, "padding-route", "read")
+        ));
+        let mut seq = 1;
+        while large.len() <= oms_command_plan::storage::MAX_STREAM {
+            seq += 1;
+            large.push_str(&format!(
+                "{}\n",
+                serde_json::json!({
+                    "schema": 1, "event_id": format!("pad-{seq}"), "attempt_id": "attempt-129",
+                    "ts": recent, "seq": seq, "event_type": "attempt.heartbeat", "refs": pad_refs,
+                })
+            ));
+        }
+        std::fs::write(&ledger, &large).unwrap();
+        let streamed = read().unwrap();
+        assert_eq!(streamed["status"], "available", "{streamed}");
+        assert_eq!(streamed["coverage"]["lifecycle"]["complete"], true);
+        assert_eq!(streamed["coverage"]["lifecycle"]["retained_attempts"], 130);
+        assert_eq!(
+            streamed["coverage"]["lifecycle"]["sha256"],
+            oms_panel_core::digest(large.as_bytes())
+        );
+        assert_eq!(streamed["items"][0]["implementation"]["calls"], 126);
+        assert_eq!(streamed["items"][0]["implementation"]["failed"], 1);
+        assert_eq!(streamed["items"][1]["route"]["model"], "old-failure-route");
+        assert_eq!(streamed["coverage"]["lifecycle"]["bytes"], large.len());
+        drop(large);
+        // The ledger accepts this creation time; metrics cannot order it
+        // against the task, so the attempt is counted as unscoped.
+        let unscoped = format!(
+            "{raw}{}\n",
+            attempt(129, "active", "2026-1-3T0:0:0Z", "unscoped-route", "write")
+        );
+        std::fs::write(&ledger, unscoped).unwrap();
+        let unscoped = read().unwrap();
+        assert_eq!(
+            unscoped["coverage"]["lifecycle"]["excluded_attempts"]["unparseable_created_at"],
+            1
+        );
+        assert_eq!(unscoped["items"][0]["implementation"]["calls"], 126);
+        assert_eq!(unscoped["coverage"]["complete"], false);
+        let mut overlong = raw.clone().into_bytes();
+        overlong.resize(raw.len() + oms_command_plan::storage::MAX_JSON + 1, b'x');
+        std::fs::write(&ledger, overlong).unwrap();
+        let overlong = read().unwrap();
+        assert_eq!(overlong["status"], "unavailable");
+        assert_eq!(overlong["coverage"]["lifecycle"]["gap"], "input_line_cap");
         std::fs::write(&ledger, &raw).unwrap();
         std::fs::write(&index, b"invalid\n{").unwrap();
         let bad_index = read().unwrap();
         assert!(bad_index["items"][0]["tasks_with_recorded_review"].is_null());
+        assert!(bad_index["items"][0]["tasks_with_recorded_review_bound"].is_null());
         assert_eq!(
             bad_index["coverage"]["artifact_index"]["dropped_rows"],
             serde_json::json!({"invalid": 1, "truncated_final_row": 1})
@@ -8209,6 +8262,10 @@ done
         std::fs::write(&index, reviews).unwrap();
         let partial_index = read().unwrap();
         assert_eq!(partial_index["items"][0]["tasks_with_recorded_review"], 1);
+        assert_eq!(
+            partial_index["items"][0]["tasks_with_recorded_review_bound"],
+            "lower_bound"
+        );
         assert_eq!(
             partial_index["coverage"]["artifact_index"]["complete"],
             false

@@ -4262,6 +4262,9 @@ fn intake(tool: &str, repo: &Repo, services: &Planner, args: &[&str]) -> (i32, S
     )
 }
 
+/// Consumer contract only: a fixed metrics section reaches the packet, prompt
+/// and citation check. Producer regressions are anchored by the native test
+/// `autonomy_metrics_discovery_reports_retained_evidence_and_gaps` in oms.
 #[test]
 fn discovery_metrics_reach_the_planner_prompt_and_citation_check() {
     let repo = Repo::github("git@github.com:example-org/other.git", Some(SPEC));
