@@ -7,6 +7,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+mod enumerate;
+pub use enumerate::{
+    DEFAULT_CATALOG_MAX_AGE_SECONDS, EnumerationOutcome, EnumerationRequest, MAX_TUPLE_CANDIDATES,
+    PoolRow, TupleEnumeration, TuplePins, TupleRow, TupleStatus, enumerate_tuples,
+};
+
 pub const TIERS: &[&str] = &["light", "routine", "deep", "frontier"];
 pub const INDEPENDENT: &[&str] = &["reviewer", "verifier", "security-auditor", "critic"];
 pub const WRITERS: &[&str] = &[
@@ -1794,10 +1800,14 @@ fn is_fable_route(c: &Candidate) -> bool {
 }
 
 fn daily_capped(status: &Value, c: &Candidate) -> bool {
+    daily_capped_on(status, c, &crate::now())
+}
+
+/// `today` starts with the UTC `YYYY-MM-DD` date being checked.
+fn daily_capped_on(status: &Value, c: &Candidate, today: &str) -> bool {
     let Some(caps) = status[&c.provider]["daily_cap"].as_object() else {
         return false;
     };
-    let today = crate::now();
     let is_today = |v: &Value| {
         v.as_str()
             .is_some_and(|date| date.len() == 10 && today.starts_with(date))
@@ -2222,7 +2232,7 @@ fn weekly_reset(row: &Value) -> Option<&Value> {
         .find_map(|key| row.get(key).filter(|value| !value.is_null()))
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum QuotaFreshness {
     Fresh,
@@ -3095,6 +3105,716 @@ mod tests {
         assert_eq!(
             snapshot.candidate.map(|v| (v.tier, v.index)),
             Some(("deep".into(), 1))
+        );
+    }
+    /// Catalog evidence read one minute before `now`, ten minutes old then.
+    fn enum_evidence(now: u64, row: Value) -> ProviderEvidence {
+        let mut evidence = ProviderEvidence::from_catalog_row(&row).unwrap();
+        evidence.read_at = Some(now - 60);
+        evidence.catalog_age_seconds.get_or_insert(600);
+        evidence
+    }
+    fn enum_inputs(now: u64) -> RoutingInputs {
+        RoutingInputs {
+            installed: Some(["claude".into(), "codex".into(), "antigravity".into()].into()),
+            catalogs: BTreeMap::from([
+                (
+                    "claude".into(),
+                    vec!["claude-sonnet-5-6".into(), "claude-opus-5-5".into()],
+                ),
+                ("codex".into(), vec!["gpt-6.1-terra".into()]),
+            ]),
+            provider_evidence: BTreeMap::from([
+                (
+                    "claude".into(),
+                    enum_evidence(
+                        now,
+                        json!({"model_effort_scales":{
+                            "claude-sonnet-5-6":["low","medium","high"],
+                            "claude-opus-5-5":["medium","high"]
+                        }}),
+                    ),
+                ),
+                (
+                    "codex".into(),
+                    enum_evidence(
+                        now,
+                        json!({"model_effort_scales":{"gpt-6.1-terra":["medium"]}}),
+                    ),
+                ),
+            ]),
+            ..Default::default()
+        }
+    }
+    fn enum_request(role: &str, now: u64) -> EnumerationRequest {
+        let mut request = EnumerationRequest::new("codex", role, "read", now);
+        request.data_destinations =
+            Some(["claude", "codex", "antigravity"].map(String::from).into());
+        request
+    }
+    fn enum_policy(tier: &str, entries: Value) -> Policy {
+        let mut value = schema_three();
+        value["tiers"][tier] = entries;
+        parsed(&value).unwrap()
+    }
+    fn enum_rows(
+        result: &TupleEnumeration,
+    ) -> Vec<(&str, TupleStatus, Option<&str>, Option<usize>)> {
+        result
+            .tuples
+            .iter()
+            .map(|v| (v.entry_id.as_str(), v.status, v.reason, v.rank))
+            .collect()
+    }
+    fn enum_routine() -> Value {
+        json!([
+            {"id":"sonnet-medium","provider":"claude","model":"claude-sonnet-5-6","effort":"medium"},
+            {"id":"sonnet-high","provider":"claude","model":"claude-sonnet-5-6","effort":"high"},
+            {"id":"opus-medium","provider":"claude","model":"claude-opus-5-5","effort":"medium"},
+            {"id":"terra","provider":"codex","model":"gpt-6.1-terra","effort":"medium"},
+        ])
+    }
+    #[test]
+    fn tuple_enumeration_keeps_distinct_tuples_and_filters_exact_pins() {
+        use TupleStatus::Eligible;
+        let now = crate::timestamp();
+        let policy = enum_policy("routine", enum_routine());
+        let mut inputs = enum_inputs(now);
+        let request = enum_request("worker", now);
+        let result = enumerate_tuples(&policy, &request, &inputs).unwrap();
+        // Same provider, two models and two efforts: four tuples, one quota pool.
+        assert_eq!(
+            enum_rows(&result),
+            [
+                ("sonnet-medium", Eligible, None, Some(1)),
+                ("sonnet-high", Eligible, None, Some(2)),
+                ("opus-medium", Eligible, None, Some(3)),
+                ("terra", Eligible, None, Some(4)),
+            ]
+        );
+        assert_eq!(result.outcome, EnumerationOutcome::Recommended);
+        assert_eq!(result.ranking_basis, "policy_order");
+        assert_eq!(
+            result
+                .pools
+                .iter()
+                .map(|p| (p.provider.as_str(), p.scope, p.tuples))
+                .collect::<Vec<_>>(),
+            [("claude", "provider", 3), ("codex", "provider", 1)]
+        );
+        let digests: BTreeSet<_> = result.tuples.iter().map(|v| &v.tuple_sha256).collect();
+        assert_eq!(digests.len(), 4);
+        // The recommended tuple names the actual tuple legacy allocation resolves.
+        let legacy = allocate(&policy, "codex", "worker", None, "read", None, &inputs).unwrap();
+        assert_eq!(
+            result.recommended().unwrap().tuple_sha256,
+            Some(legacy.tuple_sha256().unwrap())
+        );
+
+        // An exact pin filters declared tuples. Legacy allocation rewrites the
+        // first entry's model instead, keeping that entry's id and effort.
+        let mut pinned = request.clone();
+        pinned.pins.model = Some("claude-opus-5-5".into());
+        pinned.pins.effort = Some("medium".into());
+        let result = enumerate_tuples(&policy, &pinned, &inputs).unwrap();
+        assert_eq!(
+            enum_rows(&result),
+            [("opus-medium", Eligible, None, Some(1))]
+        );
+        assert_eq!((result.pin_filtered, result.truncated), (3, 0));
+        inputs.requested_model = Some("claude-opus-5-5".into());
+        let legacy = allocate(&policy, "codex", "worker", None, "read", None, &inputs).unwrap();
+        let snapshot = legacy.snapshot.unwrap();
+        assert_eq!(
+            snapshot.configured.unwrap().id.as_deref(),
+            Some("sonnet-medium")
+        );
+        assert_eq!(snapshot.resolved.model, "claude-opus-5-5");
+        inputs.requested_model = None;
+        pinned.pins.effort = None;
+        pinned.pins.model = None;
+        pinned.pins.provider = Some("codex".into());
+        let result = enumerate_tuples(&policy, &pinned, &inputs).unwrap();
+        assert_eq!(enum_rows(&result), [("terra", Eligible, None, Some(1))]);
+        pinned.pins.provider = None;
+        pinned.pins.effort = Some("high".into());
+        let result = enumerate_tuples(&policy, &pinned, &inputs).unwrap();
+        assert_eq!(
+            enum_rows(&result),
+            [("sonnet-high", Eligible, None, Some(1))]
+        );
+        // An undeclared exact selector or effort holds; nothing is manufactured.
+        for (model, effort) in [("claude-opus-5-6", None), ("claude-opus-5-5", Some("max"))] {
+            pinned.pins.model = Some(model.into());
+            pinned.pins.effort = effort.map(str::to_owned);
+            let result = enumerate_tuples(&policy, &pinned, &inputs).unwrap();
+            assert!(result.tuples.is_empty(), "{model}");
+            assert_eq!(result.outcome, EnumerationOutcome::Hold);
+            assert_eq!(result.reason, Some("pinned_tuple_unavailable"));
+            assert!(!result.legacy_allowed);
+            assert!(result.recommended().is_none());
+        }
+    }
+    #[test]
+    fn tuple_enumeration_counts_quota_once_per_account_pool() {
+        use TupleStatus::{Eligible, Excluded};
+        let now = crate::timestamp();
+        let policy = enum_policy(
+            "routine",
+            json!([
+                {"id":"sonnet-medium","provider":"claude","model":"claude-sonnet-5-6","effort":"medium"},
+                {"id":"opus-medium","provider":"claude","model":"claude-opus-5-5","effort":"medium"},
+                {"id":"terra","provider":"codex","model":"gpt-6.1-terra","effort":"medium"},
+            ]),
+        );
+        let mut inputs = enum_inputs(now);
+        // Enumeration reads no account home; these paths never exist.
+        inputs.accounts = Some(Accounts {
+            providers: BTreeMap::from([(
+                "claude".into(),
+                ProviderAccounts {
+                    policy: "ordered".into(),
+                    accounts: ["alpha-seat", "beta-seat"]
+                        .map(|id| Account {
+                            id: id.into(),
+                            home: PathBuf::from("/nonexistent").join(id),
+                        })
+                        .into(),
+                },
+            )]),
+        });
+        let weekly = |used: u8| json!({"weekly_used":used,"observed_at":now - 10,"weekly_resets_at":now + 1000,"source":"HUD"});
+        inputs.status = json!({
+            "claude": {"accounts": {"alpha-seat": weekly(20), "beta-seat": weekly(95)}},
+            "codex": weekly(10),
+        });
+        let mut request = enum_request("worker", now);
+        let result = enumerate_tuples(&policy, &request, &inputs).unwrap();
+        assert_eq!(
+            enum_rows(&result),
+            [
+                ("sonnet-medium", Eligible, None, Some(1)),
+                ("sonnet-medium", Excluded, Some("account_weekly_cap"), None),
+                ("opus-medium", Eligible, None, Some(2)),
+                ("opus-medium", Excluded, Some("account_weekly_cap"), None),
+                ("terra", Eligible, None, Some(3)),
+            ]
+        );
+        assert_eq!(
+            result
+                .pools
+                .iter()
+                .map(|p| (p.scope, p.members, p.tuples, p.eligible, p.weekly_used))
+                .collect::<Vec<_>>(),
+            [
+                ("account", 1, 2, 2, Some(20)),
+                ("account", 1, 2, 0, Some(95)),
+                ("provider", 1, 1, 1, Some(10)),
+            ]
+        );
+        assert_eq!(result.pools[0].quota, QuotaFreshness::Fresh);
+        assert_eq!(
+            result
+                .tuples
+                .iter()
+                .map(|v| (v.account_index, v.pool))
+                .collect::<Vec<_>>(),
+            [
+                (Some(0), 0),
+                (Some(1), 1),
+                (Some(0), 0),
+                (Some(1), 1),
+                (None, 2)
+            ]
+        );
+        let trace = serde_json::to_string(&result).unwrap();
+        assert!(!trace.contains("alpha-seat") && !trace.contains("beta-seat"));
+        assert_eq!(
+            result.recommended().unwrap().account.as_deref(),
+            Some("alpha-seat")
+        );
+
+        // Different accounts in one declared pool share one reading: the most
+        // used member, so the 95% account cannot hide behind the 20% one.
+        request.pools = BTreeMap::from([
+            ("claude:alpha-seat".into(), "team".into()),
+            ("claude:beta-seat".into(), "team".into()),
+        ]);
+        let result = enumerate_tuples(&policy, &request, &inputs).unwrap();
+        assert_eq!(
+            result
+                .pools
+                .iter()
+                .map(|p| (p.scope, p.members, p.tuples, p.eligible, p.weekly_used))
+                .collect::<Vec<_>>(),
+            [
+                ("declared_pool", 2, 4, 0, Some(95)),
+                ("provider", 1, 1, 1, Some(10))
+            ]
+        );
+        assert_eq!(result.recommended().unwrap().entry_id, "terra");
+
+        // A capped account pool is skipped even alone, as account selection
+        // skips it; nothing remains to recommend.
+        inputs.installed = Some(["claude".into()].into());
+        let result = enumerate_tuples(&policy, &request, &inputs).unwrap();
+        assert!(
+            result.tuples[..4]
+                .iter()
+                .all(|v| v.reason == Some("account_weekly_cap"))
+        );
+        assert_eq!(result.tuples[4].reason, Some("provider_unavailable"));
+        assert_eq!(result.outcome, EnumerationOutcome::Unavailable);
+        // Tuples of one provider-level pool are no alternative to its own cap;
+        // another pool is.
+        let mut provider_level = inputs.clone();
+        provider_level.accounts = None;
+        provider_level.status["claude"] = weekly(95);
+        let result = enumerate_tuples(&policy, &request, &provider_level).unwrap();
+        assert_eq!(
+            enum_rows(&result)[..2],
+            [
+                ("sonnet-medium", Eligible, None, Some(1)),
+                ("opus-medium", Eligible, None, Some(2)),
+            ]
+        );
+        provider_level.installed = Some(["claude".into(), "codex".into()].into());
+        let result = enumerate_tuples(&policy, &request, &provider_level).unwrap();
+        assert_eq!(
+            enum_rows(&result),
+            [
+                ("sonnet-medium", Excluded, Some("weekly_cap"), None),
+                ("opus-medium", Excluded, Some("weekly_cap"), None),
+                ("terra", Eligible, None, Some(1)),
+            ]
+        );
+        // Quota spread across pools orders tuples outside the tie band.
+        inputs.installed = Some(["claude".into(), "codex".into()].into());
+        inputs.status["claude"]["accounts"]["beta-seat"] = weekly(60);
+        request.pools.clear();
+        let result = enumerate_tuples(&policy, &request, &inputs).unwrap();
+        assert_eq!(result.ranking_basis, "weekly_used");
+        assert_eq!(
+            result.tuples.iter().map(|v| v.rank).collect::<Vec<_>>(),
+            [Some(2), Some(4), Some(3), Some(5), Some(1)]
+        );
+        // An account pin filters to that account and never applies the cap.
+        inputs.status["claude"]["accounts"]["beta-seat"] = weekly(95);
+        request.pins.account = Some("beta-seat".into());
+        let result = enumerate_tuples(&policy, &request, &inputs).unwrap();
+        assert_eq!(
+            enum_rows(&result),
+            [
+                ("sonnet-medium", Eligible, None, Some(1)),
+                ("opus-medium", Eligible, None, Some(2)),
+            ]
+        );
+        assert_eq!(result.pin_filtered, 3);
+    }
+    #[test]
+    fn tuple_enumeration_holds_unknown_or_stale_evidence_without_family_fallback() {
+        use TupleStatus::{Eligible, Excluded, Hold};
+        let now = crate::timestamp();
+        let opus = json!([{"id":"opus-medium","provider":"claude","model":"claude-opus-5-5","effort":"medium"}]);
+        let policy = enum_policy("routine", opus.clone());
+        let request = enum_request("worker", now);
+        let check = |inputs: &RoutingInputs, request: &EnumerationRequest| {
+            let result = enumerate_tuples(&policy, request, inputs).unwrap();
+            let row = &result.tuples[0];
+            (
+                row.status,
+                row.reason,
+                result.outcome,
+                result.legacy_allowed,
+            )
+        };
+        let base = enum_inputs(now);
+        assert_eq!(
+            check(&base, &request),
+            (Eligible, None, EnumerationOutcome::Recommended, false)
+        );
+        // Unknown capability holds; legacy allocation accepts unknown effort.
+        let mut inputs = base.clone();
+        inputs.provider_evidence.insert(
+            "claude".into(),
+            enum_evidence(now, json!({"effort_values":["low","medium","high"]})),
+        );
+        assert_eq!(
+            check(&inputs, &request),
+            (
+                Hold,
+                Some("capability_unknown"),
+                EnumerationOutcome::Hold,
+                true
+            )
+        );
+        let legacy = allocate(&policy, "codex", "worker", None, "read", None, &inputs).unwrap();
+        assert_eq!(
+            legacy.snapshot.unwrap().capabilities.effort_support,
+            EffortSupport::Unknown
+        );
+        let mut inputs = base.clone();
+        inputs.provider_evidence.insert(
+            "claude".into(),
+            enum_evidence(
+                now,
+                json!({"model_effort_scales":{"claude-opus-5-5":["high"]}}),
+            ),
+        );
+        assert_eq!(check(&inputs, &request).1, Some("effort_unsupported"));
+        // Unbound, foreign-account or expired capability scope never applies.
+        for (scope, reason) in [
+            (
+                json!({"endpoint":"native-other"}),
+                "capability_endpoint_unbound",
+            ),
+            (
+                json!({"account_alias":"other"}),
+                "capability_account_scope_mismatch",
+            ),
+            (
+                json!({"observed_at":now - 100,"expires_at":now}),
+                "capability_stale",
+            ),
+        ] {
+            let mut inputs = base.clone();
+            let mut row = json!({"model_effort_scales":{"claude-opus-5-5":["medium"]},
+                "capability_evidence":{"schema":1,"source":"fixture"}});
+            for (key, value) in scope.as_object().unwrap() {
+                row["capability_evidence"][key] = value.clone();
+            }
+            inputs
+                .provider_evidence
+                .insert("claude".into(), enum_evidence(now, row));
+            assert_eq!(check(&inputs, &request).1, Some(reason));
+        }
+        // Stale or unknown catalog freshness holds even when the selector is
+        // absent: an old catalog cannot prove exclusion. Legacy still routes.
+        let mut stale = base.clone();
+        stale
+            .provider_evidence
+            .get_mut("claude")
+            .unwrap()
+            .catalog_age_seconds = Some(2 * 24 * 60 * 60);
+        assert_eq!(
+            check(&stale, &request),
+            (Hold, Some("catalog_stale"), EnumerationOutcome::Hold, true)
+        );
+        allocate(&policy, "codex", "worker", None, "read", None, &stale).unwrap();
+        stale
+            .catalogs
+            .insert("claude".into(), vec!["claude-sonnet-5-6".into()]);
+        assert_eq!(check(&stale, &request).1, Some("catalog_stale"));
+        let mut fresh_absent = base.clone();
+        fresh_absent
+            .catalogs
+            .insert("claude".into(), vec!["claude-sonnet-5-6".into()]);
+        assert_eq!(
+            check(&fresh_absent, &request).1,
+            Some("catalog_unsupported")
+        );
+        let mut unknown = base.clone();
+        unknown
+            .provider_evidence
+            .get_mut("claude")
+            .unwrap()
+            .catalog_age_seconds = None;
+        assert_eq!(
+            check(&unknown, &request).1,
+            Some("catalog_freshness_unknown")
+        );
+        unknown.provider_evidence.clear();
+        assert_eq!(
+            check(&unknown, &request).1,
+            Some("catalog_evidence_missing")
+        );
+        let mut unknown = base.clone();
+        unknown.installed = None;
+        assert_eq!(
+            check(&unknown, &request).1,
+            Some("provider_installation_unknown")
+        );
+        // Data destination and cost: unknown holds, never approved or free.
+        let mut strict = request.clone();
+        strict.data_destinations = None;
+        assert_eq!(check(&base, &strict).1, Some("data_authorization_unknown"));
+        // Refusals legacy allocation would override forbid the fallback.
+        strict.data_destinations = Some(["codex".to_owned()].into());
+        assert_eq!(
+            check(&base, &strict),
+            (
+                Excluded,
+                Some("data_destination_unapproved"),
+                EnumerationOutcome::Unavailable,
+                false
+            )
+        );
+        let mut strict = request.clone();
+        strict.cost_ceiling = Some(100);
+        assert_eq!(
+            check(&base, &strict),
+            (Hold, Some("cost_unknown"), EnumerationOutcome::Hold, false)
+        );
+        let held = enumerate_tuples(&policy, &strict, &base).unwrap();
+        assert_eq!(held.tuples[0].cost, None);
+        assert!(serde_json::to_value(&held).unwrap()["tuples"][0]["cost"].is_null());
+        let priced = "claude:claude-opus-5-5:medium".to_owned();
+        strict.costs.insert(priced.clone(), 150);
+        assert_eq!(
+            check(&base, &strict),
+            (
+                Excluded,
+                Some("cost_over_budget"),
+                EnumerationOutcome::Unavailable,
+                false
+            )
+        );
+        strict.costs.insert(priced, 50);
+        let result = enumerate_tuples(&policy, &strict, &base).unwrap();
+        assert_eq!(result.tuples[0].cost, Some(50));
+        assert_eq!(result.tuples[0].status, Eligible);
+        // A family alias is not an exact selector; legacy keeps the alias.
+        let alias = enum_policy(
+            "routine",
+            json!([{"id":"sonnet","provider":"claude","model":"sonnet","effort":"medium"}]),
+        );
+        let result = enumerate_tuples(&alias, &request, &base).unwrap();
+        assert_eq!(result.tuples[0].reason, Some("exact_selector_unknown"));
+        assert_eq!(result.tuples[0].selector, None);
+        assert_eq!(
+            allocate(&alias, "codex", "worker", None, "read", None, &base)
+                .unwrap()
+                .candidate
+                .model,
+            "sonnet"
+        );
+
+        // No silent family fallback: a single-family Antigravity catalog
+        // makes legacy resolution substitute Neon for declared Carbon.
+        let carbon = enum_policy(
+            "deep",
+            json!([{"id":"carbon","provider":"antigravity","model":"gemini-4-carbon","effort":"high","access":"read"}]),
+        );
+        let mut agy = base.clone();
+        agy.catalogs
+            .insert("antigravity".into(), vec!["gemini-4-neon-high".into()]);
+        agy.provider_evidence.insert(
+            "antigravity".into(),
+            enum_evidence(
+                now,
+                json!({"model_effort_scales":{"gemini-4-neon":["high"]},
+                    "selectors":{"gemini-4-neon":{"high":"gemini-4-neon-high"}}}),
+            ),
+        );
+        let legacy = allocate(&carbon, "codex", "architect", None, "read", None, &agy).unwrap();
+        assert_eq!(legacy.candidate.model, "gemini-4-neon-high");
+        let architect = enum_request("architect", now);
+        let result = enumerate_tuples(&carbon, &architect, &agy).unwrap();
+        assert_eq!(
+            enum_rows(&result),
+            [("carbon", Hold, Some("catalog_selector_unknown"), None)]
+        );
+        assert!(!result.legacy_allowed);
+        // A selector map pointing at another family is refused, not followed.
+        agy.provider_evidence.insert(
+            "antigravity".into(),
+            enum_evidence(
+                now,
+                json!({"model_effort_scales":{"gemini-4-neon":["high"]},
+                    "selectors":{"gemini-4-carbon":{"high":"gemini-4-neon-high"}}}),
+            ),
+        );
+        let result = enumerate_tuples(&carbon, &architect, &agy).unwrap();
+        assert_eq!(
+            result.tuples[0].selector.as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(result.tuples[0].reason, Some("family_fallback_refused"));
+        // Independent review needs verified, different served family.
+        agy.catalogs
+            .insert("antigravity".into(), vec!["gemini-4-carbon-high".into()]);
+        agy.provider_evidence.insert(
+            "antigravity".into(),
+            enum_evidence(
+                now,
+                json!({"model_effort_scales":{"gemini-4-carbon":["high"]},
+                    "selectors":{"gemini-4-carbon":{"high":"gemini-4-carbon-high"}}}),
+            ),
+        );
+        let mut reviewer = enum_request("reviewer", now);
+        let check_reviewer = |request: &EnumerationRequest| {
+            let result = enumerate_tuples(&carbon, request, &agy).unwrap();
+            (result.tuples[0].reason, result.tuples[0].family_evidence)
+        };
+        assert_eq!(
+            check_reviewer(&reviewer),
+            (Some("family_unverified"), "identifier_derived_unverified")
+        );
+        let served = "antigravity:gemini-4-carbon-high".to_owned();
+        reviewer
+            .verified_families
+            .insert(served.clone(), "openai".into());
+        assert_eq!(check_reviewer(&reviewer).0, Some("served_family_mismatch"));
+        reviewer.verified_families.insert(served, "google".into());
+        assert_eq!(check_reviewer(&reviewer), (None, "verified"));
+    }
+    #[test]
+    fn tuple_enumeration_is_schema_three_only_bounded_and_traces_duplicates() {
+        let now = crate::timestamp();
+        let inputs = enum_inputs(now);
+        let mut request = enum_request("worker", now);
+        let bundled = Policy::bundled().unwrap();
+        let before = serde_json::to_value(&bundled).unwrap();
+        assert_eq!(
+            enumerate_tuples(&bundled, &request, &inputs)
+                .unwrap_err()
+                .message,
+            "tuple enumeration requires routing schema 3"
+        );
+        assert_eq!(serde_json::to_value(&bundled).unwrap(), before);
+        let policy = enum_policy("routine", enum_routine());
+        for cap in [0, MAX_TUPLE_CANDIDATES + 1] {
+            request.cap = cap;
+            assert!(enumerate_tuples(&policy, &request, &inputs).is_err());
+        }
+        // Three Claude entries × two accounts plus Codex: seven combinations.
+        let mut accounts = inputs.clone();
+        accounts.accounts = Some(Accounts {
+            providers: BTreeMap::from([(
+                "claude".into(),
+                ProviderAccounts {
+                    policy: "ordered".into(),
+                    accounts: ["one", "two"]
+                        .map(|id| Account {
+                            id: id.into(),
+                            home: PathBuf::from("/nonexistent").join(id),
+                        })
+                        .into(),
+                },
+            )]),
+        });
+        request.cap = 4;
+        let result = enumerate_tuples(&policy, &request, &accounts).unwrap();
+        assert_eq!(
+            (
+                result.declared,
+                result.generated,
+                result.truncated,
+                result.first_truncated.as_deref()
+            ),
+            (4, 4, 3, Some("opus-medium"))
+        );
+        // Pins apply before the cap, so truncation cannot drop the pinned tuple.
+        request.cap = 2;
+        request.pins.model = Some("gpt-6.1-terra".into());
+        let result = enumerate_tuples(&policy, &request, &accounts).unwrap();
+        assert_eq!(
+            (result.generated, result.truncated, result.pin_filtered),
+            (1, 0, 6)
+        );
+        assert_eq!(result.recommended().unwrap().entry_id, "terra");
+
+        // A base entry and an exact suffixed selector resolving to one tuple:
+        // the second is reported as a duplicate of the first.
+        let deep = enum_policy(
+            "deep",
+            json!([
+                {"id":"carbon","provider":"antigravity","model":"gemini-4-carbon","effort":"high","access":"read"},
+                {"id":"carbon-high","provider":"antigravity","model":"gemini-4-carbon-high","effort":"high","access":"read"},
+            ]),
+        );
+        let mut agy = inputs.clone();
+        agy.catalogs
+            .insert("antigravity".into(), vec!["gemini-4-carbon-high".into()]);
+        agy.provider_evidence.insert(
+            "antigravity".into(),
+            enum_evidence(
+                now,
+                json!({"model_effort_scales":{"gemini-4-carbon":["high"]},
+                    "selectors":{"gemini-4-carbon":{"high":"gemini-4-carbon-high"}}}),
+            ),
+        );
+        let result = enumerate_tuples(&deep, &enum_request("architect", now), &agy).unwrap();
+        assert_eq!(result.duplicates, 1);
+        assert_eq!(
+            enum_rows(&result),
+            [
+                ("carbon", TupleStatus::Eligible, None, Some(1)),
+                (
+                    "carbon-high",
+                    TupleStatus::Excluded,
+                    Some("duplicate_tuple"),
+                    None
+                ),
+            ]
+        );
+        assert_eq!(result.tuples[1].duplicate_of, Some(0));
+        assert_eq!(
+            result.tuples[0].execution_profile, None,
+            "adjustable selectors claim no execution profile"
+        );
+        // An excluded row shadows nothing: a write request skips the
+        // read-only twin and keeps the writable tuple, as allocation does.
+        let twins = enum_policy(
+            "routine",
+            json!([
+                {"id":"terra-read","provider":"codex","model":"gpt-6.1-terra","effort":"medium","access":"read"},
+                {"id":"terra","provider":"codex","model":"gpt-6.1-terra","effort":"medium"},
+            ]),
+        );
+        let mut write = EnumerationRequest::new("codex", "worker", "write", now);
+        write.data_destinations = request.data_destinations.clone();
+        let result = enumerate_tuples(&twins, &write, &inputs).unwrap();
+        assert_eq!(
+            enum_rows(&result),
+            [
+                (
+                    "terra-read",
+                    TupleStatus::Excluded,
+                    Some("read_only_route"),
+                    None
+                ),
+                ("terra", TupleStatus::Eligible, None, Some(1)),
+            ]
+        );
+        assert_eq!(result.duplicates, 0);
+        let legacy = allocate(&twins, "codex", "worker", None, "write", None, &inputs).unwrap();
+        assert_eq!(
+            legacy.snapshot.unwrap().configured.unwrap().id.as_deref(),
+            Some("terra")
+        );
+
+        // Every time check uses the request's `now`: at a fixed past instant
+        // the catalog and quota are fresh and that day's model cap applies,
+        // although all three are stale or inapplicable by the wall clock.
+        let fixed = 1_700_000_000; // 2023-11-14T22:13:20Z
+        let mut past = enum_inputs(fixed);
+        past.status = json!({
+            "claude": {"daily_cap": {"claude-opus-5-5": "2023-11-14"}},
+            "codex": {"weekly_used":10,"observed_at":fixed - 10,"weekly_resets_at":fixed + 1000,"source":"HUD"},
+        });
+        let mut request = enum_request("worker", fixed);
+        request.data_destinations = write.data_destinations.clone();
+        let result = enumerate_tuples(&policy, &request, &past).unwrap();
+        assert_eq!(
+            enum_rows(&result),
+            [
+                ("sonnet-medium", TupleStatus::Eligible, None, Some(1)),
+                ("sonnet-high", TupleStatus::Eligible, None, Some(2)),
+                (
+                    "opus-medium",
+                    TupleStatus::Excluded,
+                    Some("model_daily_cap"),
+                    None
+                ),
+                ("terra", TupleStatus::Eligible, None, Some(3)),
+            ]
+        );
+        assert_eq!(result.pools[1].weekly_used, Some(10));
+        assert!(!daily_capped(&past.status, &policy.tiers["routine"][2]));
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            serde_json::to_value(enumerate_tuples(&policy, &request, &past).unwrap()).unwrap()
         );
     }
     #[test]

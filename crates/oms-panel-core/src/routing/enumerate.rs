@@ -1,0 +1,766 @@
+//! Opt-in bounded enumeration of schema-3 route tuples. It reads only the
+//! supplied policy, routing inputs and request: no clock, filesystem,
+//! environment or model call. The result is a recommendation, never launch
+//! authority; account homes, served models and entitlement are rechecked by
+//! the allocation and launch path. Unknown evidence holds or excludes a tuple
+//! with a reason and is never reported as eligible or free.
+use super::*;
+
+/// Hard upper bound on generated tuple rows, duplicates included.
+pub const MAX_TUPLE_CANDIDATES: usize = 64;
+/// Catalog age bound at decision time, unless the request narrows it.
+pub const DEFAULT_CATALOG_MAX_AGE_SECONDS: u64 = 24 * 60 * 60;
+
+/// Explicit pins filter declared tuples and never rewrite them. `model`
+/// matches the declared base model or the resolved exact selector.
+#[derive(Clone, Debug, Default)]
+pub struct TuplePins {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub account: Option<String>,
+}
+impl TuplePins {
+    fn is_empty(&self) -> bool {
+        self.provider.is_none()
+            && self.model.is_none()
+            && self.effort.is_none()
+            && self.account.is_none()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumerationRequest {
+    pub owner: String,
+    pub role: String,
+    pub tier: Option<String>,
+    pub access: String,
+    pub cap: usize,
+    /// Decision time; catalog, capability, quota and daily-cap checks use it.
+    pub now: u64,
+    pub pins: TuplePins,
+    pub catalog_max_age_seconds: u64,
+    /// Providers approved to receive this task's data; `None` is unknown.
+    pub data_destinations: Option<BTreeSet<String>>,
+    /// Shared quota pool label keyed by `provider` or `provider:account`.
+    /// Unlisted keys are their own pool.
+    pub pools: BTreeMap<String, String>,
+    /// Verified served family (`openai`/`anthropic`/`google`) keyed by
+    /// `provider:selector`; identifier-derived family stays unverified.
+    pub verified_families: BTreeMap<String, String>,
+    /// Reported comparable cost keyed by `provider:selector:effort`.
+    pub costs: BTreeMap<String, u64>,
+    /// When set, unknown cost holds and a higher reported cost excludes.
+    pub cost_ceiling: Option<u64>,
+}
+impl EnumerationRequest {
+    pub fn new(owner: &str, role: &str, access: &str, now: u64) -> Self {
+        Self {
+            owner: owner.into(),
+            role: role.into(),
+            tier: None,
+            access: access.into(),
+            cap: MAX_TUPLE_CANDIDATES,
+            now,
+            pins: TuplePins::default(),
+            catalog_max_age_seconds: DEFAULT_CATALOG_MAX_AGE_SECONDS,
+            data_destinations: None,
+            pools: BTreeMap::new(),
+            verified_families: BTreeMap::new(),
+            costs: BTreeMap::new(),
+            cost_ceiling: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TupleStatus {
+    Eligible,
+    Hold,
+    Excluded,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EnumerationOutcome {
+    Recommended,
+    Hold,
+    Unavailable,
+}
+
+/// One enumerated tuple. Account aliases stay out of serialized traces; the
+/// registry position and pool index identify them there.
+#[derive(Clone, Debug, Serialize)]
+pub struct TupleRow {
+    pub entry_id: String,
+    pub tier: String,
+    pub index: usize,
+    pub provider: String,
+    pub base_model: String,
+    pub selector: Option<String>,
+    pub effort: String,
+    #[serde(skip)]
+    pub account: Option<String>,
+    pub account_index: Option<usize>,
+    pub pool: usize,
+    pub execution_profile: Option<&'static str>,
+    pub role: String,
+    pub access: String,
+    pub family: Option<String>,
+    pub family_evidence: &'static str,
+    pub effort_support: Option<EffortSupport>,
+    pub catalog_age_seconds: Option<u64>,
+    /// `None` is unknown, never zero.
+    pub cost: Option<u64>,
+    pub status: TupleStatus,
+    pub reason: Option<&'static str>,
+    pub duplicate_of: Option<usize>,
+    pub rank: Option<usize>,
+    /// Same digest as `Route::tuple_sha256` once the exact selector is known.
+    pub tuple_sha256: Option<String>,
+}
+
+/// Shared availability, read once per account/pool however many tuples use it.
+#[derive(Clone, Debug, Serialize)]
+pub struct PoolRow {
+    pub provider: String,
+    pub scope: &'static str,
+    pub members: usize,
+    pub tuples: usize,
+    pub eligible: usize,
+    pub weekly_used: Option<u8>,
+    pub(super) quota: QuotaFreshness,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TupleEnumeration {
+    pub schema: u64,
+    pub policy_sha256: String,
+    pub tier: String,
+    pub role: String,
+    pub access: String,
+    pub cap: usize,
+    pub declared: usize,
+    pub pin_filtered: usize,
+    pub generated: usize,
+    pub truncated: usize,
+    pub first_truncated: Option<String>,
+    pub duplicates: usize,
+    pub ranking_basis: &'static str,
+    pub pools: Vec<PoolRow>,
+    pub tuples: Vec<TupleRow>,
+    pub outcome: EnumerationOutcome,
+    pub reason: Option<&'static str>,
+    /// Explicit pins never fall back; otherwise the caller may use the legacy
+    /// allocation when no tuple is recommended.
+    pub legacy_allowed: bool,
+}
+impl TupleEnumeration {
+    pub fn recommended(&self) -> Option<&TupleRow> {
+        self.tuples.iter().find(|row| row.rank == Some(1))
+    }
+}
+
+/// Refusals the legacy allocation would override (data destination, budget)
+/// or route around by substituting a selector or family.
+const NO_LEGACY_FALLBACK: &[&str] = &[
+    "data_destination_unapproved",
+    "cost_unknown",
+    "cost_over_budget",
+    "catalog_selector_unknown",
+    "selector_effort_mismatch",
+    "family_fallback_refused",
+    "served_family_mismatch",
+];
+
+type Verdict = Option<(TupleStatus, &'static str)>;
+const fn hold(reason: &'static str) -> Verdict {
+    Some((TupleStatus::Hold, reason))
+}
+const fn exclude(reason: &'static str) -> Verdict {
+    Some((TupleStatus::Excluded, reason))
+}
+
+/// Family of an exact or base identifier; Antigravity effort suffixes are
+/// stripped so a selector and its base share one family.
+fn base_family(provider: &str, model: &str) -> Option<String> {
+    let model = if provider == "antigravity" {
+        native_model::agy_base_model(model)
+    } else {
+        model
+    };
+    route_family(provider, model).map(|f| f.0)
+}
+
+/// Exact selector for a declared entry without version upgrade, catalog-wide
+/// fallback or invented identifiers.
+fn exact_selector(
+    entry: &Candidate,
+    inputs: &RoutingInputs,
+) -> std::result::Result<String, Verdict> {
+    let (provider, declared) = (entry.provider.as_str(), entry.model.as_str());
+    let effort = native_model::normalized_effort(&entry.effort);
+    if provider == "antigravity" {
+        if let Some(fixed) = native_model::fixed_effort_model(provider, declared) {
+            return Ok(fixed.into());
+        }
+        if native_model::is_agy_suffixed_selector(declared) {
+            let suffix = &declared[native_model::agy_base_model(declared).len() + 1..];
+            return if effort.is_empty() || effort == suffix {
+                Ok(declared.into())
+            } else {
+                Err(exclude("selector_effort_mismatch"))
+            };
+        }
+        return resolve_route_model(
+            inputs.provider_evidence.get(provider),
+            provider,
+            declared,
+            effort,
+        )
+        .map_err(|reason| match reason {
+            "model_effort_unavailable" => exclude(reason),
+            _ => hold("catalog_selector_unknown"),
+        });
+    }
+    // Claude aliases name a family, not a served identifier.
+    if route_family(provider, declared).is_some_and(|f| f.1 == [u64::MAX]) {
+        return Err(hold("exact_selector_unknown"));
+    }
+    Ok(declared.into())
+}
+
+fn tuple_digest(
+    provider: &str,
+    selector: &str,
+    effort: &str,
+    access: &str,
+    account: Option<&str>,
+) -> Result<String> {
+    let value = serde_json::json!({"provider":provider,"model":selector,"effort":effort,"access":access,"account":account});
+    Ok(crate::digest(&crate::value::encoded(&value)?))
+}
+
+/// Enumerate the tier's schema-3 entries × registered accounts, filter pins
+/// before the cap, check evidence per tuple, group quota by account/pool and
+/// rank eligible tuples deterministically.
+pub fn enumerate_tuples(
+    policy: &Policy,
+    request: &EnumerationRequest,
+    inputs: &RoutingInputs,
+) -> Result<TupleEnumeration> {
+    require(
+        policy.schema == 3,
+        "tuple enumeration requires routing schema 3",
+    )?;
+    require(
+        (1..=MAX_TUPLE_CANDIDATES).contains(&request.cap),
+        "tuple enumeration cap must be between 1 and 64",
+    )?;
+    let (role, access, now) = (request.role.as_str(), request.access.as_str(), request.now);
+    crate::identifier(&request.owner)?;
+    let board_kind = kind(role)?;
+    let tier = match &request.tier {
+        Some(tier) => tier.as_str(),
+        None => policy
+            .roles
+            .get(role)
+            .ok_or_else(|| Error::new("unsupported role"))?
+            .tier
+            .as_str(),
+    };
+    require(
+        TIERS.contains(&tier) && ["read", "write"].contains(&access),
+        "invalid workload/access",
+    )?;
+    require(
+        access != "write" || WRITERS.contains(&role),
+        "role is read-only",
+    )?;
+    require(
+        role != "researcher" || tier == "light",
+        "researchers use the light tier",
+    )?;
+    if let Some(effort) = &request.pins.effort {
+        require(
+            effort == "auto" || native_model::EFFORTS.contains(&effort.as_str()),
+            "invalid requested route effort",
+        )?;
+    }
+    let pins = &request.pins;
+    let independent = INDEPENDENT.contains(&role);
+    let judged_family = if independent {
+        let (provider, model) = inputs
+            .writer
+            .as_ref()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .unwrap_or((
+                request.owner.as_str(),
+                inputs.owner_model.as_deref().unwrap_or_default(),
+            ));
+        Some(model_family(provider, model)?.to_owned())
+    } else {
+        None
+    };
+    let mut entries: Vec<(&str, usize, &Candidate)> = policy.tiers[tier]
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (tier, index, entry))
+        .collect();
+    if independent && tier == "routine" {
+        entries.extend(
+            policy.tiers["deep"]
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.provider == "antigravity")
+                .map(|(index, entry)| ("deep", index, entry)),
+        );
+    }
+    let today = chrono::DateTime::<chrono::Utc>::from_timestamp(now as i64, 0)
+        .map(|v| v.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+
+    let mut rows: Vec<TupleRow> = Vec::new();
+    let (mut pin_filtered, mut truncated, mut first_truncated) = (0, 0, None);
+    for &(entry_tier, index, entry) in &entries {
+        let provider = entry.provider.as_str();
+        let effort = native_model::normalized_effort(&entry.effort);
+        let resolved = exact_selector(entry, inputs);
+        let selector = resolved.as_ref().ok().cloned();
+        let accounts: Vec<Option<(usize, &str)>> =
+            match inputs.accounts.as_ref().and_then(|a| a.provider(provider)) {
+                Some(config) => config
+                    .accounts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, account)| Some((i, account.id.as_str())))
+                    .collect(),
+                None => vec![None],
+            };
+        for account in accounts {
+            let account_id = account.map(|v| v.1);
+            if pins.provider.as_deref().is_some_and(|p| p != provider)
+                || pins
+                    .model
+                    .as_deref()
+                    .is_some_and(|m| m != entry.model && selector.as_deref() != Some(m))
+                || pins
+                    .effort
+                    .as_deref()
+                    .is_some_and(|e| native_model::normalized_effort(e) != effort)
+                || pins.account.is_some() && pins.account.as_deref() != account_id
+            {
+                pin_filtered += 1;
+                continue;
+            }
+            if rows.len() == request.cap {
+                truncated += 1;
+                first_truncated.get_or_insert_with(|| entry.id.clone().unwrap_or_default());
+                continue;
+            }
+            // Only a surviving row can shadow a later one, as in allocation.
+            let duplicate_of = rows.iter().position(|row| {
+                row.status != TupleStatus::Excluded
+                    && row.provider == provider
+                    && row.selector.as_deref().unwrap_or(&row.base_model)
+                        == selector.as_deref().unwrap_or(&entry.model)
+                    && row.effort == effort
+                    && row.account.as_deref() == account_id
+            });
+            let mut row = TupleRow {
+                entry_id: entry.id.clone().unwrap_or_default(),
+                tier: entry_tier.into(),
+                index,
+                provider: provider.into(),
+                base_model: entry.model.clone(),
+                selector: selector.clone(),
+                effort: effort.into(),
+                account: account_id.map(str::to_owned),
+                account_index: account.map(|v| v.0),
+                pool: 0,
+                execution_profile: native_model::fixed_effort_model(provider, &entry.model)
+                    .map(|_| "native_fixed"),
+                role: role.into(),
+                access: access.into(),
+                family: None,
+                family_evidence: "unknown",
+                effort_support: None,
+                catalog_age_seconds: None,
+                cost: None,
+                status: TupleStatus::Eligible,
+                reason: None,
+                duplicate_of,
+                rank: None,
+                tuple_sha256: selector
+                    .as_deref()
+                    .map(|s| tuple_digest(provider, s, effort, access, account_id))
+                    .transpose()?,
+            };
+            let verdict = if duplicate_of.is_some() {
+                exclude("duplicate_tuple")
+            } else {
+                evaluate(
+                    &mut row,
+                    entry,
+                    &resolved,
+                    request,
+                    inputs,
+                    judged_family.as_deref(),
+                    board_kind,
+                    &today,
+                )
+            };
+            if let Some((status, reason)) = verdict {
+                row.status = status;
+                row.reason = Some(reason);
+            }
+            rows.push(row);
+        }
+    }
+
+    // Quota is read once per account or provider member and once per pool.
+    let mut member_reading: BTreeMap<(String, Option<String>), QuotaReading> = BTreeMap::new();
+    let mut provider_accounts: BTreeMap<&str, Value> = BTreeMap::new();
+    let mut pool_ids: Vec<(String, String)> = Vec::new();
+    let mut pool_members: Vec<BTreeSet<Option<String>>> = Vec::new();
+    for row in &mut rows {
+        let member = match &row.account {
+            Some(account) => format!("{}:{account}", row.provider),
+            None => row.provider.clone(),
+        };
+        let key = (
+            row.provider.clone(),
+            request.pools.get(&member).cloned().unwrap_or(member),
+        );
+        row.pool = pool_ids.iter().position(|v| *v == key).unwrap_or_else(|| {
+            pool_ids.push(key);
+            pool_members.push(BTreeSet::new());
+            pool_ids.len() - 1
+        });
+        pool_members[row.pool].insert(row.account.clone());
+        member_reading
+            .entry((row.provider.clone(), row.account.clone()))
+            .or_insert_with(|| match (&row.account, &inputs.accounts) {
+                (Some(account), Some(accounts)) => {
+                    let readings = provider_accounts
+                        .entry(row.provider.as_str())
+                        .or_insert_with(|| {
+                            account_readings(&inputs.status, &row.provider, accounts, now)
+                        });
+                    account_weekly_reading(&readings[account.as_str()], now)
+                }
+                _ => provider_weekly_reading(&inputs.status, &row.provider, now),
+            });
+    }
+    let mut pools: Vec<PoolRow> = pool_ids
+        .iter()
+        .zip(&pool_members)
+        .map(|((provider, label), members)| {
+            let readings: Vec<_> = members
+                .iter()
+                .map(|m| &member_reading[&(provider.clone(), m.clone())])
+                .collect();
+            // Two accounts in one pool: the most-used reading, or unknown.
+            let weekly_used = readings
+                .iter()
+                .map(|r| r.used)
+                .collect::<Option<Vec<_>>>()
+                .and_then(|v| v.into_iter().max());
+            let quota = if weekly_used.is_some() {
+                readings
+                    .iter()
+                    .map(|r| r.freshness)
+                    .find(|f| matches!(f, QuotaFreshness::Unverified))
+                    .unwrap_or(QuotaFreshness::Fresh)
+            } else {
+                readings
+                    .iter()
+                    .map(|r| r.freshness)
+                    .find(|f| !matches!(f, QuotaFreshness::Fresh | QuotaFreshness::Unverified))
+                    .unwrap_or(QuotaFreshness::Unavailable)
+            };
+            PoolRow {
+                provider: provider.clone(),
+                scope: if request.pools.values().any(|v| v == label) {
+                    "declared_pool"
+                } else if members.iter().any(Option::is_some) {
+                    "account"
+                } else {
+                    "provider"
+                },
+                members: members.len(),
+                tuples: 0,
+                eligible: 0,
+                weekly_used,
+                quota,
+            }
+        })
+        .collect();
+    for row in &rows {
+        pools[row.pool].tuples += 1;
+        pools[row.pool].eligible += usize::from(row.status == TupleStatus::Eligible);
+    }
+    // An unpinned account pool at the cap is skipped as account selection
+    // does. A provider-level pool needs another pool as an alternative: other
+    // tuples of the same pool are none.
+    if pins.is_empty() {
+        let alternatives = pools.iter().filter(|p| p.eligible > 0).count() > 1;
+        for row in &mut rows {
+            let pool = &pools[row.pool];
+            let capped = pool.weekly_used.is_some_and(|v| v >= 90);
+            let reason = if row.account.is_some() {
+                "account_weekly_cap"
+            } else {
+                "weekly_cap"
+            };
+            if row.status == TupleStatus::Eligible
+                && capped
+                && (row.account.is_some()
+                    || alternatives
+                        && !["pi", "opencode", "antigravity"].contains(&pool.provider.as_str()))
+            {
+                row.status = TupleStatus::Excluded;
+                row.reason = Some(reason);
+            }
+        }
+        for pool in &mut pools {
+            pool.eligible = 0;
+        }
+        for row in rows.iter().filter(|r| r.status == TupleStatus::Eligible) {
+            pools[row.pool].eligible += 1;
+        }
+    }
+    let ranked: Vec<&PoolRow> = pools.iter().filter(|p| p.eligible > 0).collect();
+    let known: Vec<u8> = ranked.iter().filter_map(|p| p.weekly_used).collect();
+    let by_quota = ranked.len() > 1
+        && known.len() == ranked.len()
+        && known.iter().max().unwrap() - known.iter().min().unwrap() >= policy.tie_band.gap;
+    let mut order: Vec<usize> = (0..rows.len())
+        .filter(|&i| rows[i].status == TupleStatus::Eligible)
+        .collect();
+    // Row position is (entry order, account registry order): a total order.
+    order.sort_by_key(|&i| {
+        (
+            if by_quota {
+                pools[rows[i].pool].weekly_used.map_or(10, |v| v / 10)
+            } else {
+                0
+            },
+            i,
+        )
+    });
+    for (rank, &i) in order.iter().enumerate() {
+        rows[i].rank = Some(rank + 1);
+    }
+    let first_hold = rows
+        .iter()
+        .find(|r| r.status == TupleStatus::Hold)
+        .and_then(|r| r.reason);
+    let (outcome, reason) = if !order.is_empty() {
+        (EnumerationOutcome::Recommended, None)
+    } else if !pins.is_empty() {
+        (
+            EnumerationOutcome::Hold,
+            Some(first_hold.unwrap_or("pinned_tuple_unavailable")),
+        )
+    } else if let Some(reason) = first_hold {
+        (EnumerationOutcome::Hold, Some(reason))
+    } else {
+        (EnumerationOutcome::Unavailable, Some("no_eligible_tuple"))
+    };
+    let legacy_allowed = pins.is_empty()
+        && outcome != EnumerationOutcome::Recommended
+        && !rows
+            .iter()
+            .any(|r| r.reason.is_some_and(|v| NO_LEGACY_FALLBACK.contains(&v)));
+    Ok(TupleEnumeration {
+        schema: 1,
+        policy_sha256: crate::digest(&crate::value::encoded(
+            &serde_json::to_value(policy).map_err(Error::new)?,
+        )?),
+        tier: tier.into(),
+        role: role.into(),
+        access: access.into(),
+        cap: request.cap,
+        declared: entries.len(),
+        pin_filtered,
+        generated: rows.len(),
+        truncated,
+        first_truncated,
+        duplicates: rows.iter().filter(|r| r.duplicate_of.is_some()).count(),
+        ranking_basis: if by_quota {
+            "weekly_used"
+        } else {
+            "policy_order"
+        },
+        pools,
+        tuples: rows,
+        outcome,
+        reason,
+        legacy_allowed,
+    })
+}
+
+/// Hard eligibility first, then evidence; the first failing check names the
+/// tuple's status. Evidence fields are recorded on the row as they are read.
+#[allow(clippy::too_many_arguments)]
+fn evaluate(
+    row: &mut TupleRow,
+    entry: &Candidate,
+    resolved: &std::result::Result<String, Verdict>,
+    request: &EnumerationRequest,
+    inputs: &RoutingInputs,
+    judged_family: Option<&str>,
+    board_kind: &str,
+    today: &str,
+) -> Verdict {
+    let (provider, role, access, now) = (
+        entry.provider.as_str(),
+        request.role.as_str(),
+        request.access.as_str(),
+        request.now,
+    );
+    let identifier = row.selector.as_deref().unwrap_or(&entry.model);
+    let checked = Candidate {
+        model: identifier.into(),
+        id: None,
+        ..entry.clone()
+    };
+    let explicit = request.pins.model.is_some() || role == "security-auditor";
+    if access == "write" && entry.access.as_deref() == Some("read") {
+        return exclude("read_only_route");
+    }
+    if (INDEPENDENT.contains(&role) || board_kind == "advisor")
+        && !["codex", "claude", "antigravity"].contains(&provider)
+    {
+        return exclude("independent_native_provider_required");
+    }
+    if role == "researcher" {
+        if !route_family(provider, &entry.model)
+            .is_some_and(|f| ["luna", "haiku"].contains(&f.0.as_str()))
+        {
+            return exclude("research_model_required");
+        }
+        if row.effort != "low" {
+            return exclude("research_effort_required");
+        }
+    }
+    if entry.public_only && !inputs.public_repository {
+        return exclude("public_repository_required");
+    }
+    match &inputs.installed {
+        None => return hold("provider_installation_unknown"),
+        Some(installed) if !installed.contains(provider) => {
+            return exclude("provider_unavailable");
+        }
+        _ => {}
+    }
+    if access == "write" && provider == "codex" && inputs.codex_sandbox_blocked {
+        return exclude("write_sandbox_unavailable");
+    }
+    if !explicit && (is_fable_route(entry) || is_fable_route(&checked)) {
+        return exclude("explicit_model_required");
+    }
+    if daily_capped_on(&inputs.status, entry, today)
+        || daily_capped_on(&inputs.status, &checked, today)
+    {
+        return exclude("model_daily_cap");
+    }
+    match &request.data_destinations {
+        None => return hold("data_authorization_unknown"),
+        Some(approved) if !approved.contains(provider) => {
+            return exclude("data_destination_unapproved");
+        }
+        _ => {}
+    }
+    // A stale catalog cannot prove absence, so freshness precedes membership.
+    let evidence = inputs.provider_evidence.get(provider);
+    let Some(evidence) = evidence else {
+        return hold("catalog_evidence_missing");
+    };
+    let age = match (evidence.catalog_age_seconds, evidence.read_at) {
+        (Some(age), Some(read)) if read <= now => age.saturating_add(now - read),
+        _ => return hold("catalog_freshness_unknown"),
+    };
+    row.catalog_age_seconds = Some(age);
+    if age > request.catalog_max_age_seconds {
+        return hold("catalog_stale");
+    }
+    let selector = match resolved {
+        Ok(selector) => selector.as_str(),
+        Err(verdict) => return *verdict,
+    };
+    match inputs.catalogs.get(provider).filter(|v| !v.is_empty()) {
+        None => return hold("catalog_unknown"),
+        Some(catalog) if !catalog.iter().any(|v| v == selector) => {
+            return exclude("catalog_unsupported");
+        }
+        _ => {}
+    }
+    if base_family(provider, selector) != base_family(provider, &entry.model) {
+        return exclude("family_fallback_refused");
+    }
+    let derived = model_family(provider, selector).ok();
+    let verified = request
+        .verified_families
+        .get(&format!("{provider}:{selector}"));
+    row.family = verified.cloned().or(derived.map(str::to_owned));
+    row.family_evidence = match (verified, derived) {
+        (Some(_), _) => "verified",
+        (None, Some(_)) => "identifier_derived_unverified",
+        (None, None) => "unknown",
+    };
+    if verified.is_some_and(|v| derived.is_some_and(|d| d != v)) {
+        return exclude("served_family_mismatch");
+    }
+    if let Some(judged) = judged_family {
+        match verified {
+            None => return hold("family_unverified"),
+            Some(family) if family == judged => return exclude("judged_family"),
+            _ => {}
+        }
+    }
+    if let Some(scope) = &evidence.capability_evidence {
+        if scope.endpoint.is_some() {
+            return hold("capability_endpoint_unbound");
+        }
+        if scope
+            .account_alias
+            .as_deref()
+            .is_some_and(|alias| row.account.as_deref() != Some(alias))
+        {
+            return hold("capability_account_scope_mismatch");
+        }
+        if scope.observed_at.is_some_and(|v| v > now) || scope.expires_at.is_some_and(|v| v <= now)
+        {
+            return hold("capability_stale");
+        }
+    }
+    let support =
+        match evidence.effort_support(provider, selector, &entry.effort, row.account.as_deref()) {
+            native_model::EffortSupport::Fixed => EffortSupport::Fixed,
+            native_model::EffortSupport::ProviderDefault => EffortSupport::ProviderDefault,
+            native_model::EffortSupport::ReportedSupported => EffortSupport::ReportedSupported,
+            native_model::EffortSupport::ReportedUnsupported => EffortSupport::ReportedUnsupported,
+            native_model::EffortSupport::Unknown => EffortSupport::Unknown,
+        };
+    row.effort_support = Some(support.clone());
+    match support {
+        EffortSupport::ReportedUnsupported => return exclude("effort_unsupported"),
+        EffortSupport::Unknown => return hold("capability_unknown"),
+        _ => {}
+    }
+    row.cost = request
+        .costs
+        .get(&format!("{provider}:{selector}:{}", row.effort))
+        .copied();
+    if let Some(ceiling) = request.cost_ceiling {
+        match row.cost {
+            None => return hold("cost_unknown"),
+            Some(cost) if cost > ceiling => return exclude("cost_over_budget"),
+            _ => {}
+        }
+    }
+    None
+}
