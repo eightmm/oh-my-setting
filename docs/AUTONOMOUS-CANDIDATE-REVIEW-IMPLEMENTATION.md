@@ -194,7 +194,7 @@ fn validate_candidate_review(
 
 ## 6. CR-02: canonical 필수 gate와 호환
 
-현재 Plan에는 semantic-review-required 조건이 없다.
+기준 Plan에는 semantic-review-required 조건이 없다.
 review_evidence는 patch/artifact hash snapshot이고 ReviewFence는 exact binding이다.
 [contracts registry][src-contracts]는 accepted version의 staleness를 검사한다.
 [project_contract][src-proposal]는 spec/scope/acceptance manifest를 고정한다.
@@ -218,8 +218,16 @@ Review 정책과 전달 권한은 별개다. draft_pr=false는 local-only 실행
 draft_pr=true도 별도 merge 승인이 없으면 publish-only이며 후보 PASS가 이를 승격하지 않는다.
 기존 receipt를 일괄 publish-only로 해석하거나 원래 없던 게시 권한을 추가하지 않는다.
 
-새 unattended 보장 경로는 gate를 기본 정책으로 선택한다.
-기존 CLI/default와의 호환 표현은 CR-02에서 검토하며 이전 receipt를 재작성하지 않는다.
+새 실행을 만들 때 `oms autopilot propose --unattended` 또는
+`oms autopilot run --unattended`를 쓰면 gate가 기본값이다.
+`--review-mode gate`와 `--draft-pr`의 gate 기본값도 새 run에서는 동일한 후보 검사를 요구한다.
+일반 local 실행의 기본값은 shadow이며, 명시적 shadow/off는 full unattended 보장에 해당하지 않는다.
+`--unattended`는 새 gate 계약을 선택하는 옵션이다. 기존 receipt는 frozen
+정책으로 재개하며 gate 명령을 반복해서 전달할 필요가 없다.
+새 계약은 `candidate_review_version: 1`을 저장하며 이전 receipt에는 이 필드를 추가하지 않는다.
+`--draft-pr`가 게시 권한을 별도로 결정한다.
+
+Gate 실행은 reviewed admission 밖의 미완료 task를 거부한다.
 Requirement는 canonical 계약에 지속돼야 한다.
 claim metadata인 autopilot_owner_id나 호출자 env/flag만으로 필수 여부를 결정하지 않는다.
 
@@ -233,6 +241,11 @@ Panel·plan-run·goal-drive·직접 task landing·finish/replay가 같은 조건
 Proof의 입력 task revision과 증거 부착 후 전이 revision을 구분하고 순환 해시를 만들지 않는다.
 최종 field 배치는 코드 PR이 결정하되 receipt 누락·교체·downgrade는 fail closed여야 한다.
 Provider 실행 중 Plan lock을 오래 잡지 않고, 전이 직전 다시 lock/CAS와 증거를 확인한다.
+Reviewed proposal의 task에는 boolean `allow_verifier_change`를 둘 수 있다.
+Parent는 manual task를 만들 때 `agent-plan add --allow-verifier-change` 또는
+검토한 `add-batch` JSON으로도 같은 동의를 고정할 수 있다. 필드 생략은
+false이며, worker는 동의를 변경할 수 없다.
+
 
 ## 7. CR-03: durable review와 one-shot 수정
 

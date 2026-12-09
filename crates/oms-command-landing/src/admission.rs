@@ -101,17 +101,7 @@ pub(crate) fn task_with_review(
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
         "--plan-task must match [A-Za-z0-9._-]+",
     )?;
-    let services = c
-        .services
-        .plan()
-        .ok_or_else(|| Error::unavailable("plan"))?;
-    let mut request =
-        oms_command_plan::Request::new(oms_command_plan::Action::EvidenceSnapshot).with("id", id);
-    request.repo = Some(repo.to_owned());
-    let mut context = oms_command_plan::Context::from_environment(&request, repo)?;
-    context.state_repo = c.state(repo)?;
-    context.plan_file = context.state_repo.join(".oms/plan/tasks.json");
-    let plan = oms_command_plan::Plan::open(context, services, c.interrupted)?;
+    let (plan, request) = plan_task(c, repo, id)?;
     let row = if let Some(expected) = expected {
         require(
             expected.task_id() == id,
@@ -129,6 +119,38 @@ pub(crate) fn task_with_review(
     )?;
     Ok(row)
 }
+fn plan_task<'a>(
+    c: &'a Context<'_>,
+    repo: &Path,
+    id: &str,
+) -> Result<(oms_command_plan::Plan<'a>, oms_command_plan::Request)> {
+    let services = c
+        .services
+        .plan()
+        .ok_or_else(|| Error::unavailable("plan"))?;
+    let mut request =
+        oms_command_plan::Request::new(oms_command_plan::Action::EvidenceSnapshot).with("id", id);
+    request.repo = Some(repo.to_owned());
+    let mut context = oms_command_plan::Context::from_environment(&request, repo)?;
+    context.state_repo = c.state(repo)?;
+    context.plan_file = context.state_repo.join(".oms/plan/tasks.json");
+    Ok((
+        oms_command_plan::Plan::open(context, services, c.interrupted)?,
+        request,
+    ))
+}
+
+pub(crate) fn landing_review_fence(
+    c: &Context<'_>,
+    repo: &Path,
+    task: &V,
+    base: &str,
+) -> Result<oms_command_plan::ReviewFence> {
+    let (plan, _) = plan_task(c, repo, string(task, "id").as_str())?;
+    let snapshot = oms_command_plan::json::parse(&task.json(false)?)?;
+    Ok(plan.landing_review_fence(&snapshot, base)?)
+}
+
 pub(crate) fn verify(
     c: &Context<'_>,
     repo: &Path,

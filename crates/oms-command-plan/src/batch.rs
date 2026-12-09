@@ -90,6 +90,7 @@ impl Plan<'_> {
                     "priority",
                     "issue",
                     "brief",
+                    "allow_verifier_change",
                 ],
             )?;
             let id = row.get("id").str()?;
@@ -158,6 +159,9 @@ impl Plan<'_> {
                     i32::try_from(priority).map_err(|_| error("batch priority must be an i32"))?,
                 )?;
             }
+            if let Some(consent) = row.opt("allow_verifier_change") {
+                crate::candidate_review::verifier_consent(&mut task, consent)?;
+            }
             if let Some(brief) = row.opt("brief") {
                 let brief = brief.str()?;
                 require(
@@ -212,10 +216,12 @@ impl Plan<'_> {
                     "priority",
                     "issue",
                     "brief",
+                    "allow_verifier_change",
                 ] {
                     let default = match field {
                         "priority" => number(0),
                         "assignment" => empty(),
+                        "allow_verifier_change" => Value::Bool(false),
                         "verify" | "role" | "discovered_from" | "issue" | "brief" => string(""),
                         _ => Value::Array(vec![]),
                     };

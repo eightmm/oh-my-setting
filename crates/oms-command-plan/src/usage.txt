@@ -51,6 +51,8 @@ Commands:
                                      digest, scope envelope, dependencies, and
                                      duplicate definitions are checked under
                                      the plan lock. Exact replay is idempotent.
+                                     A task may include boolean
+                                     allow_verifier_change in the reviewed JSON.
   add-batch --tasks FILE --expected-tasks-sha256 SHA256
          --expected-plan-sha256 absent|SHA256
                                      Parent-only. Atomically add 1..12 typed
@@ -59,7 +61,7 @@ Commands:
                                      "agent-plan-batch","tasks":[{id,title,
                                      depends,allowed,forbidden,verify,role,
                                      assignment,resources,contracts,priority,
-                                     issue}]}).
+                                     issue,allow_verifier_change}]}).
                                      Same limits as add; contract-bound plans
                                      refuse. Exact replay is idempotent; any
                                      conflict or invalid row changes nothing.
@@ -67,8 +69,11 @@ Commands:
          [--depends a,b] [--allowed "p1,p2"] [--forbidden "p3"]
          [--resources CSV] [--contracts CSV] [--priority I32]
          [--assignment '{"provider":"claude","workload":"routine"}']
-         [--verify CMD] [--role NAME] [--discovered-from TASK_ID]
+         [--verify CMD] [--allow-verifier-change] [--role NAME] [--discovered-from TASK_ID]
          [--issue N|#N|owner/repo#N] [--brief-file PATH]
+                                     --allow-verifier-change freezes owner
+                                     consent to review changes to the task's
+                                     existing verification surfaces.
                                      --discovered-from records work found while
                                      doing TASK_ID (must exist): the new task
                                      carries a discovered_from link, TASK_ID

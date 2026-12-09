@@ -3600,6 +3600,93 @@ exec "$real_git" "$@"
                     fs::read_to_string(host.repo.join("tracked.txt")).unwrap(),
                     "baseline\n"
                 );
+                if host.mode == "candidate" {
+                    // Use the real producer PASS, including its immutable seat and verifier
+                    // receipts. Verify escrow, exact apply, recovery and later proof loss.
+                    let mut passing = initial_index;
+                    passing.extend_from_slice(&pass_rows);
+                    fs::write(host.repo.join(".oms/artifacts/index.jsonl"), passing).unwrap();
+                    let query = || {
+                        json::parse(
+                            &plan
+                                .execute(&Request::new(Action::EvidenceSnapshot).with("id", "t1"))
+                                .unwrap()
+                                .stdout,
+                        )
+                        .unwrap()
+                    };
+                    let shown = query();
+                    let fence = plan.landing_review_fence(&shown, base).unwrap();
+                    let encoded = String::from_utf8(fence.encode().unwrap()).unwrap();
+                    let augmented = plan.check_landing_review(&fence).unwrap();
+                    assert_eq!(
+                        augmented
+                            .get("candidate_review_acceptance")
+                            .text("input_task_sha256"),
+                        shown.text("task_sha256"),
+                    );
+                    assert_ne!(augmented.text("task_sha256"), shown.text("task_sha256"));
+                    let lease = task.text("lease_id");
+                    let land = Request::new(Action::Land)
+                        .with("id", "t1")
+                        .with("lease-id", lease)
+                        .with("expected-review-lease-id", lease)
+                        .with("expected-review-patch", task.text("patch"))
+                        .with("expected-review-patch-sha256", sha)
+                        .with("expected-review-verify", task.text("verify"))
+                        .with("expected-review-executor-id", "")
+                        .with("expected-review-executor-soul-sha256", "")
+                        .with("expected-review-binding", &encoded);
+                    plan.execute(&land).unwrap();
+                    let landing = plan.load().unwrap().task("t1").unwrap().clone();
+                    let receipt = json::receipt_digest(&landing).unwrap();
+                    let landing_proof = host.repo.join(
+                        landing
+                            .get("candidate_review_acceptance")
+                            .get("proof")
+                            .text("path"),
+                    );
+                    let proof_bytes = fs::read(&landing_proof).unwrap();
+                    let finish = Request::new(Action::Finish)
+                        .with("id", "t1")
+                        .with("lease-id", lease)
+                        .with("expected-landing-receipt-sha256", &receipt)
+                        .with("expected-review-binding", &encoded)
+                        .with("expected-landing-done-receipt-sha256", &receipt);
+                    assert!(
+                        plan.execute(&finish)
+                            .unwrap_err()
+                            .message
+                            .contains("applied tree")
+                    );
+                    fs::write(host.repo.join("tracked.txt"), b"wrong tree\n").unwrap();
+                    assert!(
+                        plan.execute(&finish)
+                            .unwrap_err()
+                            .message
+                            .contains("applied tree")
+                    );
+                    fs::write(host.repo.join("tracked.txt"), b"changed\n").unwrap();
+                    fs::write(&landing_proof, b"replaced proof").unwrap();
+                    assert!(plan.execute(&finish).is_err());
+                    assert_eq!(plan.load().unwrap().task("t1").unwrap(), &landing);
+                    fs::write(&landing_proof, &proof_bytes).unwrap();
+                    plan.execute(&finish).unwrap();
+                    plan.execute(&finish).unwrap();
+                    let done = plan.load().unwrap();
+                    assert!(done.verified_done(done.task("t1").unwrap()));
+                    plan.check_landing_done(&done, "t1", Some(&fence), sha, base)
+                        .unwrap();
+                    assert!(
+                        plan.check_landing_done(&done, "t1", Some(&fence), sha, &"a".repeat(40))
+                            .is_err()
+                    );
+                    fs::write(&landing_proof, b"downgraded proof").unwrap();
+                    assert!(plan.execute(&finish).is_err());
+                    let done = plan.load().unwrap();
+                    assert!(!done.verified_done(done.task("t1").unwrap()));
+                    fs::write(&landing_proof, proof_bytes).unwrap();
+                }
             }
 
             let regular = [
@@ -3743,6 +3830,15 @@ exec "$real_git" "$@"
                         .with("verify", "test -s tracked.txt");
                 }
                 host.plan(task_request);
+                if mode == "candidate" {
+                    let path = repo.0.join(oms_command_plan::storage::ACTIVE);
+                    let mut stored: serde_json::Value =
+                        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                    stored["tasks"]["t1"]["candidate_review_requirement"] = serde_json::json!({
+                        "version": 1, "mode": "gate", "admission_contract_sha256": "a".repeat(64)
+                    });
+                    fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+                }
                 let ready = mode
                     .starts_with("context-")
                     .then(|| host.plan(Request::new(Action::EvidenceSnapshot).with("id", "t1")));

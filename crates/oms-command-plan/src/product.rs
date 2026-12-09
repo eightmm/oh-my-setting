@@ -653,7 +653,13 @@ impl Plan<'_> {
             .map(|value| crate::ReviewFence::parse(&json::canonical(value)?))
             .transpose()?;
         let plan_identity = object([("plan_id", string(plan_id))]);
-        self.check_landing_result(&plan_identity, task, binding.as_ref(), digest)?;
+        self.check_landing_result(
+            &plan_identity,
+            task,
+            binding.as_ref(),
+            digest,
+            intent.text("base_sha"),
+        )?;
         crate::approval::landing_authority(self, intent, complete)?;
         Ok(intent.text("receipt_sha").to_owned())
     }
@@ -808,6 +814,7 @@ pub(crate) fn satisfaction(
         task,
         binding.as_ref(),
         patch_ref.text("sha256"),
+        intent.text("base_sha"),
     )?;
     let patch = reference(plan, &patch_ref)?;
     require(
@@ -955,6 +962,11 @@ fn validate_product_entry(
 fn commit_product(plan: &Plan<'_>, bundle: &Value, task: &Value) -> Result<Value> {
     let successor = bundle.get("successor");
     let commit = successor.get("commit_sha").str()?;
+    if crate::candidate_review::required(task)? {
+        let candidate =
+            crate::candidate_review::replay_acceptance(plan, successor.text("plan_id"), task)?;
+        crate::candidate_review::check_commit(plan, &candidate, commit)?;
+    }
     let wanted = object([
         ("kind", string("commit")),
         ("sha", string(commit)),

@@ -202,8 +202,20 @@ pub fn validate(row: &Value) -> Result<()> {
             "allow_floor_change",
             "collaboration",
         ],
-        &["milestones", "issue_requirements", "council", "max_writers"],
+        &[
+            "milestones",
+            "issue_requirements",
+            "council",
+            "max_writers",
+            "candidate_review_version",
+        ],
     )?;
+    if let Some(version) = contract.get("candidate_review_version") {
+        require(
+            version.as_u64() == Some(oms_command_plan::candidate_review::VERSION),
+            "unsupported autopilot candidate review version",
+        )?;
+    }
     if contract.get("council").is_some() {
         require(
             contract["collaboration"] == "auto",
@@ -529,13 +541,13 @@ fn validate_bound_proposal(ctx: &Context<'_>, row: &Value, proposal: &Value) -> 
                 "proposal base differs from HEAD",
             )?;
         } else {
-            let reference = value::plan(&proposal["discussion"])?;
+            let reference = proposal.get("discussion").map(value::plan).transpose()?;
             let replay = proposal["tasks"].as_array().is_some_and(|tasks| {
                 !tasks.is_empty()
                     && tasks.iter().all(|task| {
                         current
                             .task(value::text(task, "id"))
-                            .is_ok_and(|applied| applied.opt("discussion") == Some(&reference))
+                            .is_ok_and(|applied| applied.opt("discussion") == reference.as_ref())
                     })
             });
             require(
@@ -594,6 +606,11 @@ pub(crate) fn live(ctx: &Context<'_>, row: &Value) -> Result<()> {
         )?;
         validate_bound_proposal(ctx, row, &value::parse(&raw)?)?;
     }
+    check_candidate_admissions(
+        ctx,
+        row,
+        APPROVED_STAGES.contains(&value::text(row, "stage")) || row["stage"] == "done",
+    )?;
     Ok(())
 }
 pub const APPROVED_STAGES: &[&str] = &["approved", "driving", "reviewing", "publishing"];
@@ -690,6 +707,93 @@ pub fn contract_digest(row: &Value) -> String {
     let mut text = String::new();
     compact_sorted(&immutable_view(row), &mut text);
     value::hash(text)
+}
+
+fn candidate_requirement(
+    row: &Value,
+) -> Result<Option<oms_command_plan::candidate_review::CandidateReviewRequirement>> {
+    if row["contract"]["candidate_review_version"].as_u64()
+        == Some(oms_command_plan::candidate_review::VERSION)
+        && row["contract"]["review_mode"] == "gate"
+    {
+        Ok(Some(
+            oms_command_plan::candidate_review::CandidateReviewRequirement::gate(
+                &contract_digest(row),
+            )?,
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+fn check_candidate_admissions(
+    ctx: &Context<'_>,
+    row: &Value,
+    required_current: bool,
+) -> Result<()> {
+    let Some(requirement) = candidate_requirement(row)? else {
+        return Ok(());
+    };
+    let expected = value::from_plan(&requirement.value())?;
+    let plan = ctx.plan_value()?;
+    let admissions = plan["candidate_review_admissions"].as_object();
+    if let Some(admission) =
+        admissions.and_then(|all| all.get(value::text(&row["proposal"], "sha256")))
+    {
+        require(
+            admission["requirement"] == expected,
+            "approved proposal candidate review requirement changed",
+        )?;
+        let path = value::text(&row["proposal"], "path");
+        let proposal = value::parse(&ctx.store.read(path, MAX_FILE)?)?;
+        let ids = proposal["tasks"].as_array().map(|tasks| {
+            tasks
+                .iter()
+                .map(|task| task["id"].clone())
+                .collect::<Vec<_>>()
+        });
+        require(
+            ids.is_some_and(|ids| admission["tasks"] == Value::Array(ids)),
+            "approved proposal task set differs from canonical candidate review admission",
+        )?;
+    } else if required_current {
+        return Err(Error::new(
+            3,
+            "approved proposal lacks its canonical candidate review admission",
+        ));
+    }
+    if !required_current {
+        return Ok(());
+    }
+    let admitted = admissions
+        .into_iter()
+        .flat_map(|all| all.values())
+        .filter(|admission| admission["requirement"] == expected)
+        .filter_map(|admission| admission["tasks"].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    if row["stage"] == "done" {
+        let snapshot = ctx.plan()?.load()?;
+        for id in &admitted {
+            let task = snapshot.task(id)?;
+            require(
+                task.text("state") == "cancelled" || snapshot.verified_done(task),
+                "gated autopilot completion lacks an accepted candidate proof",
+            )?;
+        }
+    }
+    if let Some(tasks) = plan["tasks"].as_object() {
+        require(
+            tasks.iter().all(|(id, task)| {
+                matches!(value::text(task, "state"), "done" | "cancelled")
+                    || admitted.contains(id.as_str())
+                        && task["candidate_review_requirement"] == expected
+            }),
+            "gated autopilot has unfinished tasks outside its reviewed candidate admissions",
+        )?;
+    }
+    Ok(())
 }
 
 /// The argv `oms autopilot` prints for this receipt's own continuation.
@@ -1278,13 +1382,15 @@ fn fresh(ctx: &Context<'_>, args: &Args) -> Result<Value> {
     let remote = args.get("remote", "origin")?;
     let review_mode = args.get(
         "review-mode",
-        if args.flag("draft-pr") {
+        if args.flag("draft-pr") || args.flag("unattended") {
             "gate"
         } else {
             "shadow"
         },
     )?;
     let mut row = json!({"schema": 1, "kind": "autopilot-run", "stage": "proposing", "repo": ctx.repo, "spec_sha256": spec.sha256, "providers": {"planner": planner, "worker": worker, "reviewer": reviewer}, "routing": routing, "contract": {"allowed": allowed.join(","), "base": branch, "base_sha": base(ctx, remote, &branch)?, "remote": remote, "max_cycles": args.number("max-cycles", 10, 1, 10)?, "max_writers": args.number("max-writers", 1, 1, 16)?, "initial_tasks": args.number("initial-tasks", 6, 1, 12)?, "replan_tasks": args.number("replan-tasks", 2, 1, 2)?, "auto_repair": args.flag("auto-repair"), "retry_known": args.flag("retry-known"), "review_mode": review_mode, "draft_pr": args.flag("draft-pr"), "allow_verifier_change": args.flag("allow-verifier-change"), "allow_floor_change": args.text("allow-floor-change")?, "collaboration": args.get("collaboration", "off")?}, "proposal": {"path": "", "sha256": ""}, "branch": format!("oms/autopilot-{}", &spec.sha256[..12]), "owner_id": value::random("owner_")?, "updated": value::now()});
+    row["contract"]["candidate_review_version"] =
+        oms_command_plan::candidate_review::VERSION.into();
     if row["contract"]["collaboration"] == "auto" {
         row["contract"]["council"] = value::from_plan(&council.value())?;
     }
@@ -1309,6 +1415,14 @@ fn fresh(ctx: &Context<'_>, args: &Args) -> Result<Value> {
     Ok(row)
 }
 fn options_match(args: &Args, row: &Value) -> Result<()> {
+    if args.flag("unattended") {
+        require(
+            row["contract"]["candidate_review_version"].as_u64()
+                == Some(oms_command_plan::candidate_review::VERSION)
+                && row["contract"]["review_mode"] == args.get("review-mode", "gate")?,
+            "--unattended conflicts with the frozen candidate review policy",
+        )?;
+    }
     if args.has("max-writers") {
         require(
             args.number("max-writers", 1, 1, 16)?
@@ -2821,7 +2935,13 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
     }
     let applied_proposal = pending_apply.is_some();
     if let Some(apply_args) = pending_apply {
-        planning::apply_observed(ctx, &apply_args, issue_observation)?;
+        planning::apply_observed(
+            ctx,
+            &apply_args,
+            issue_observation,
+            candidate_requirement(&row)?,
+        )?;
+        check_candidate_admissions(ctx, &row, true)?;
     }
     if let Some(record) = reenter_record.take() {
         commit_reenter(ctx, &row, record)?;
@@ -3492,6 +3612,122 @@ mod tests {
         assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
         dir.write_receipt(&row);
         (dir, row)
+    }
+
+    #[test]
+    fn candidate_review_policy_is_frozen_and_admission_replays_before_dispatch() {
+        let host = AdaptiveHost::default();
+        let stop = AtomicBool::new(false);
+        let (dir, legacy) = adaptive_fixture(&host, &stop);
+        let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let parse = |extra: &[&str]| {
+            let argv = ["run", "--base", "main"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>();
+            Args::parse("autopilot", &argv).unwrap()
+        };
+        assert!(candidate_requirement(&legacy).unwrap().is_none());
+        let legacy_digest = contract_digest(&legacy);
+        let mut resumed = legacy.clone();
+        let previous = std::fs::read(dir.plan("autopilot-run.json")).unwrap();
+        save(&ctx, &mut resumed, Some(&previous)).unwrap();
+        assert_eq!(contract_digest(&resumed), legacy_digest);
+        assert!(
+            resumed["contract"]
+                .get("candidate_review_version")
+                .is_none()
+        );
+
+        let advisory = fresh(&ctx, &parse(&[])).unwrap();
+        assert_eq!(advisory["contract"]["candidate_review_version"], 1);
+        assert_eq!(advisory["contract"]["review_mode"], "shadow");
+        assert!(candidate_requirement(&advisory).unwrap().is_none());
+        let off = fresh(&ctx, &parse(&["--unattended", "--review-mode", "off"])).unwrap();
+        assert!(candidate_requirement(&off).unwrap().is_none());
+        assert!(
+            candidate_requirement(&fresh(&ctx, &parse(&["--draft-pr"])).unwrap())
+                .unwrap()
+                .is_some()
+        );
+
+        let mut row = fresh(&ctx, &parse(&["--unattended"])).unwrap();
+        assert_eq!(row["contract"]["draft_pr"], false);
+        assert_eq!(row["contract"]["review_mode"], "gate");
+        let mut unknown = row.clone();
+        unknown["contract"]["candidate_review_version"] = 2.into();
+        assert!(
+            validate(&unknown)
+                .unwrap_err()
+                .message
+                .contains("candidate review version")
+        );
+        let spec = planning::contract(&ctx).unwrap();
+        let active = dir.plan("tasks.json");
+        let before = std::fs::read(&active).unwrap();
+        let proposal = json!({
+            "schema": 1, "kind": "agent-plan-proposal",
+            "spec_sha256": spec.sha256, "plan_sha256": value::hash(&before),
+            "base_sha": row["contract"]["base_sha"], "id_prefix": "", "allowed_envelope": ["src"],
+            "acceptance_files": ["tests/check.sh"],
+            "tasks": [{"id":"t1", "title":"Check one", "brief":"Implement one scoped change.",
+                "allowed":["src"], "verify":"true", "depends":[], "allow_verifier_change":true}]
+        });
+        let raw = value::pretty(&proposal).unwrap();
+        let digest = value::hash(&raw);
+        let path = dir.plan(&format!("approved-proposal-{digest}.json"));
+        private(&path, &raw);
+        row["stage"] = "proposal-review".into();
+        row["proposal"] = json!({"path":path,"sha256":digest});
+        dir.write_receipt(&row);
+        let frozen = std::fs::read(dir.plan("autopilot-run.json")).unwrap();
+        let mut apply = Args::default();
+        apply.set("apply", path.as_os_str().to_owned());
+        apply.set("expected-proposal-sha256", &digest);
+        assert!(check_candidate_admissions(&ctx, &row, true).is_err());
+        live(&ctx, &row).unwrap();
+
+        planning::apply_observed(&ctx, &apply, None, candidate_requirement(&row).unwrap()).unwrap();
+        let stored = std::fs::read(&active).unwrap();
+        let mut tasks = value::parse(&stored).unwrap();
+        assert_eq!(
+            tasks["tasks"]["t1"]["candidate_review_requirement"],
+            json!({
+                "version":1,"mode":"gate","admission_contract_sha256":contract_digest(&row)
+            })
+        );
+        assert_eq!(tasks["tasks"]["t1"]["allow_verifier_change"], true);
+        assert_eq!(
+            std::fs::read(dir.plan("autopilot-run.json")).unwrap(),
+            frozen
+        );
+
+        live(&ctx, &row).unwrap();
+        planning::apply_observed(&ctx, &apply, None, candidate_requirement(&row).unwrap()).unwrap();
+        assert_eq!(std::fs::read(&active).unwrap(), stored);
+        assert!(planning::apply_observed(&ctx, &apply, None, None).is_err());
+        check_candidate_admissions(&ctx, &row, true).unwrap();
+        row["stage"] = "approved".into();
+        let approved = save(&ctx, &mut row, Some(&frozen)).unwrap();
+        live(&ctx, &row).unwrap();
+
+        tasks["tasks"]["t1"]
+            .as_object_mut()
+            .unwrap()
+            .remove("candidate_review_requirement");
+        std::fs::write(&active, value::pretty(&tasks).unwrap()).unwrap();
+        assert!(
+            live(&ctx, &row)
+                .unwrap_err()
+                .message
+                .contains("candidate review admission")
+        );
+        assert_eq!(
+            std::fs::read(dir.plan("autopilot-run.json")).unwrap(),
+            approved
+        );
+        assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]
