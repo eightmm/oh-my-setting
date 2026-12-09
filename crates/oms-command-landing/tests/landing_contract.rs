@@ -6923,11 +6923,12 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
     assert_eq!(cancelled("git-130", "--git-common-dir"), (130, 130));
     // The guard pipes this config to `git config --file -`: past the pipe
     // buffer, a child exiting 130 before reading always breaks that write.
+    // 640 KiB exceeds enlarged pipe buffers yet stays under the 1 MiB read cap.
     let config = f.repo.join(".git/config");
     let original = fs::read(&config).unwrap();
     fs::write(
         &config,
-        [&original[..], "# pad\n".repeat(16384).as_bytes()].concat(),
+        [&original[..], "# padding\n".repeat(1 << 16).as_bytes()].concat(),
     )
     .unwrap();
     assert_eq!(cancelled("git-130", "--name-only"), (130, 130));

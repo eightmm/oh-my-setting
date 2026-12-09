@@ -3680,6 +3680,132 @@ fn campaign_manifest_reads_group_writable_pinned_files_through_the_callers_proof
 }
 
 #[test]
+fn campaign_patch_git_child_exiting_130_aborts_without_a_verdict() {
+    // A Git child that exits 130 on the patch, before reading it, is a
+    // cancellation: the campaign stops as an interrupt does, recording no
+    // candidate verdict and dispatching nothing further.
+    const NAME: &str = "campaign_patch_git_child_exiting_130_aborts_without_a_verdict";
+    if std::env::var_os("AUTONOMY_GIT_130_DIR").is_none() {
+        let shim = Repo(std::env::temp_dir().join(value::random("oms-git-130-").unwrap()));
+        let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("git"))
+            .find(|git| {
+                fs::metadata(git).is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                })
+            })
+            .unwrap();
+        write_private(
+            &shim.0.join("git"),
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = apply ] && exit 130; done\nexec '{}' \"$@\"\n",
+                real_git.display()
+            )
+            .as_bytes(),
+        );
+        fs::set_permissions(shim.0.join("git"), fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        for (key, _) in std::env::vars_os().filter(|(k, _)| ambient(k)) {
+            child.env_remove(key);
+        }
+        let path = std::env::join_paths(
+            std::iter::once(shim.0.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let out = child
+            .args(["--exact", NAME, "--test-threads=1", "--nocapture"])
+            .env("PATH", path)
+            .env("AUTONOMY_GIT_130_DIR", &shim.0)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed;"), "child ran no test: {text}");
+        return;
+    }
+    struct Seat(PathBuf, std::sync::Mutex<Vec<String>>);
+    impl oms_command_plan::Services for Seat {}
+    impl Services for Seat {
+        fn state_repository(
+            &self,
+            work: &Path,
+            _: &AtomicBool,
+        ) -> oms_command_autonomy::Result<PathBuf> {
+            Ok(work.to_owned())
+        }
+        fn invoke(
+            &self,
+            call: &Invocation,
+            _: &AtomicBool,
+        ) -> oms_command_autonomy::Result<CommandResult> {
+            self.1.lock().unwrap().push(call.tool.clone());
+            let path = self.0.join(".oms/answers/seat.md");
+            write_private(
+                &path,
+                b"```patch\ndiff --git a/answer.txt b/answer.txt\nnew file mode 100644\n--- /dev/null\n+++ b/answer.txt\n@@ -0,0 +1 @@\n+42\n```\n",
+            );
+            Ok((
+                0,
+                format!("artifact: {}\n", path.display()).into_bytes(),
+                vec![],
+            ))
+        }
+    }
+    let repo = Repo::new();
+    repo.write("problem/statement.md", "prove it\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "init"]);
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&repo.0)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap()
+        .stdout;
+    let manifest = json!({
+        "problem": {"file": "problem/statement.md", "sha256": value::hash("prove it\n")},
+        "base": String::from_utf8(head).unwrap().trim(),
+        "verify": {"command": "true", "timeout_s": 60, "inputs": []},
+        "candidate_formats": ["patch"],
+        "groups": [{"id": "g", "formulation": "solve", "k": 1,
+            "routes": [{"provider": "codex", "model": "fixture"}]}],
+        "budget": {"max_concurrent": 1, "total_calls": 2, "deadline_s": 600,
+            "max_waves": 1, "stall_waves": 1,
+            "verifier": {"concurrency": 1, "timeout_s": 60, "max_artifact_bytes": 65536}},
+    });
+    repo.write(".oms/campaign.json", manifest.to_string());
+    let seat = Seat(repo.0.clone(), Default::default());
+    let (code, _, err) = run_with_services(
+        "goal-drive",
+        &["--campaign", ".oms/campaign.json"].map(OsString::from),
+        &repo.0,
+        &AtomicBool::new(false),
+        &seat,
+    );
+    let campaigns = fs::read_dir(repo.0.join(".oms/plan/campaigns"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(campaigns.len(), 1, "{}", String::from_utf8_lossy(&err));
+    let events = fs::read_to_string(campaigns[0].join("events.jsonl")).unwrap();
+    let kinds = events
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["type"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(code, 130, "{}\n{events}", String::from_utf8_lossy(&err));
+    assert!(kinds.contains(&json!("candidate_recorded")), "{events}");
+    for stopped in ["candidate_verdict", "wave_completed", "campaign_stopped"] {
+        assert!(!kinds.contains(&json!(stopped)), "{events}");
+    }
+    assert_eq!(*seat.1.lock().unwrap(), ["agent-call"]);
+}
+
+#[test]
 fn continuation_selectors_bind_exact_reviewed_bytes() {
     let repo = Repo::new();
     repo.write("tests/run-smoke-shard.sh", "");
