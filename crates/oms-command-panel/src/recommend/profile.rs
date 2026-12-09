@@ -1,7 +1,9 @@
 //! Versioned task advice over the existing recommendation rules and diff evidence.
 use super::{
-    KINDS, MAX_PATCH, MAX_TABLE, RISKS, RangeMetrics, SIZES, category_entry, lint, match_rule,
-    patch_metrics, range_metrics, table_bytes,
+    AGENT_DOC_NAMES, DELETION_PATTERN, DOC_DIR, DOC_SUFFIXES, FRONTIER_PATTERNS, KINDS,
+    LIFECYCLE_PATTERN, MAX_PATCH, MAX_TABLE, ON_OPEN_PATTERNS, RISKS, ROUTINE_DOC_FILES,
+    RangeMetrics, SECRET_PATTERNS, SIZES, category_entry, lint, match_rule, patch_metrics,
+    range_metrics, table_bytes,
 };
 use crate::{Error, Output, Result, Services, cli, cli::Options, json};
 use oms_panel_core::{Value, decode, digest, native::context, routing, services::ExecutionRequest};
@@ -11,6 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const SCHEMA: u8 = 1;
+/// Bump when code-only profile rules change: level precedence, risk combination,
+/// conflict detection or the path classifiers' matching logic.
+const POLICY_REVISION: u8 = 2;
 const INPUT_LIMIT: usize = 4096;
 const PROTECTED: &[&str] = &[
     "Cargo.lock",
@@ -27,6 +32,96 @@ const PROTECTED: &[&str] = &[
     "crates/oms-safe-fs/*",
     "*/src/storage.rs",
 ];
+/// Declared kinds with no sizes resolve before size checks; `*` is the fallback.
+const LEVELS: &[(&str, &[&str], &str, &str)] = &[
+    ("deterministic", &[], "L0", "declared_deterministic"),
+    ("unresolved", &[], "L6", "declared_unresolved"),
+    ("explore", SIZES, "L1", "extraction"),
+    ("summarize", SIZES, "L1", "extraction"),
+    ("design", SIZES, "L5", "architecture"),
+    (
+        "mechanical-edit",
+        &["small", "medium"],
+        "L2",
+        "mechanical_edit",
+    ),
+    (
+        "implement",
+        &["small", "medium"],
+        "L3",
+        "bounded_implementation_or_review",
+    ),
+    (
+        "debug",
+        &["small"],
+        "L3",
+        "bounded_implementation_or_review",
+    ),
+    (
+        "review",
+        &["small"],
+        "L3",
+        "bounded_implementation_or_review",
+    ),
+    ("*", SIZES, "L4", "difficult_implementation_or_review"),
+];
+/// Global, system and ambient Git configuration, global and system attribute
+/// files and repository redirection are excluded; command-line pins override
+/// repository config. Repository `.gitattributes` still applies.
+const DIFF_CONFIG: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.quotePath=true",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "diff.relative=false",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+];
+const DIFF_OPTIONS: &[&str] = &[
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-renames",
+    "--diff-algorithm=myers",
+    "-U3",
+    "--inter-hunk-context=0",
+    "--indent-heuristic",
+    "--full-index",
+    "-O/dev/null",
+    "--ignore-submodules=none",
+    "--submodule=short",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--output-indicator-new=+",
+    "--output-indicator-old=-",
+    "--output-indicator-context= ",
+];
+const DIFF_REMOVED_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIFF_OPTS",
+    "GIT_EXTERNAL_DIFF",
+];
+const DIFF_ENV: &[(&str, &str)] = &[
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ("GIT_ATTR_NOSYSTEM", "1"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_ALLOW_PROTOCOL", ""),
+];
 
 fn hash_json(value: &Value) -> Result<String> {
     Ok(digest(&serde_json::to_vec(value).map_err(Error::new)?))
@@ -39,13 +134,38 @@ pub(crate) fn run(
     services: &dyn Services,
     stop: &AtomicBool,
 ) -> Result<Output> {
-    // Schema 1 binds the profile projection and the exact rule table read for this call.
+    // The policy digest binds the exact rule table read for this call, every
+    // classifier and mapping constant, the diff probe, and POLICY_REVISION for
+    // rules that live only in code.
     let table_bytes = table_bytes(source);
     let table_sha256 = table_bytes.as_ref().ok().map(|bytes| digest(bytes));
     let policy_sha256 = hash_json(&json!({
         "schema": SCHEMA,
+        "revision": POLICY_REVISION,
         "task_rules_sha256": table_sha256,
         "protected_paths": PROTECTED,
+        "frontier_paths": FRONTIER_PATTERNS,
+        "on_open_paths": ON_OPEN_PATTERNS,
+        "secret_paths": SECRET_PATTERNS,
+        "deletion_pattern": DELETION_PATTERN,
+        "lifecycle_pattern": LIFECYCLE_PATTERN,
+        "doc_suffixes": DOC_SUFFIXES,
+        "doc_dir": DOC_DIR,
+        "routine_doc_files": ROUTINE_DOC_FILES,
+        "agent_doc_names": AGENT_DOC_NAMES,
+        "levels": LEVELS,
+        "kinds": KINDS,
+        "risks": RISKS,
+        "sizes": SIZES,
+        "roles": routing::ROLES,
+        "independent_roles": routing::INDEPENDENT,
+        "tiers": routing::TIERS,
+        "reasoning_efforts": cli::REASONING_EFFORTS,
+        "input_limit": INPUT_LIMIT,
+        "max_patch": MAX_PATCH,
+        "diff": [DIFF_CONFIG, DIFF_OPTIONS],
+        "diff_removed_env": DIFF_REMOVED_ENV,
+        "diff_env": DIFF_ENV,
     }))?;
     let table = table_bytes
         .ok()
@@ -116,7 +236,9 @@ pub(crate) fn run(
     let diff = match (bounded("diff"), table.as_ref()) {
         (Some(range), Some(table)) => match measure_diff(execution, range, table, services, stop) {
             Ok((metrics, sha256)) => {
-                reasons.push(if metrics.risk == "high" {
+                reasons.push(if metrics.files == 0 {
+                    "diff_empty"
+                } else if metrics.risk == "high" {
                     "protected_change"
                 } else {
                     "measured_diff"
@@ -137,25 +259,15 @@ pub(crate) fn run(
         });
     }
     let measured = diff.as_ref().map(|(metrics, _)| metrics);
-    let size = measured.map(|m| m.size).or(manual_size).or(category_size);
-    if let (Some(reported), Some(measured)) = (manual_size, measured)
-        && reported != measured.size
+    // An empty patch measures nothing about the task's size.
+    let measured_size = measured.filter(|m| m.files > 0).map(|m| m.size);
+    let size = measured_size.or(manual_size).or(category_size);
+    if let (Some(reported), Some(measured)) = (manual_size, measured_size)
+        && reported != measured
     {
         invalid.push("conflicting_size");
     }
-    let (level, basis) = match (task_kind, size) {
-        ("deterministic", _) => ("L0", "declared_deterministic"),
-        ("unresolved", _) => ("L6", "declared_unresolved"),
-        (kind, _) if !KINDS.contains(&kind) => ("L6", "unknown_kind"),
-        (_, None) => ("L6", "missing_size"),
-        ("explore" | "summarize", _) => ("L1", "extraction"),
-        ("design", _) => ("L5", "architecture"),
-        ("mechanical-edit", Some("small" | "medium")) => ("L2", "mechanical_edit"),
-        ("implement", Some("small" | "medium")) | ("debug" | "review", Some("small")) => {
-            ("L3", "bounded_implementation_or_review")
-        }
-        _ => ("L4", "difficult_implementation_or_review"),
-    };
+    let (level, basis) = level_for(task_kind, size);
     if basis == "unknown_kind" || basis == "missing_size" {
         invalid.push(basis);
     } else {
@@ -188,6 +300,16 @@ pub(crate) fn run(
             .is_some_and(|v| !v.is_empty())
     {
         reasons.push("explicit_pins_preserved");
+    }
+    // L0 promises no model call; any routing pin or non-low risk contradicts it.
+    if task_kind == "deterministic"
+        && (options.has("role")
+            || !explicit.is_empty()
+            || options.has("assignment-json")
+            || manual_risk.is_some_and(|risk| risk != "low")
+            || measured.is_some_and(|m| m.risk != "low"))
+    {
+        invalid.push("conflicting_profile");
     }
 
     // Manual and category risk can raise a measured floor. An unmeasured
@@ -264,6 +386,27 @@ pub(crate) fn run(
     Ok((0, json(&out)?, vec![]))
 }
 
+fn level_for(kind: &str, size: Option<&str>) -> (&'static str, &'static str) {
+    let row = |sized: bool| {
+        LEVELS.iter().find(|(name, sizes, ..)| {
+            (*name == kind || (sized && *name == "*"))
+                && sizes.is_empty() != sized
+                && size.is_none_or(|size| !sized || sizes.contains(&size))
+        })
+    };
+    if let Some((.., level, basis)) = row(false) {
+        return (level, basis);
+    }
+    if !KINDS.contains(&kind) {
+        return ("L6", "unknown_kind");
+    }
+    if size.is_none() {
+        return ("L6", "missing_size");
+    }
+    let (.., level, basis) = row(true).expect("the fallback row matches every size");
+    (level, basis)
+}
+
 fn explicit_pins<'a>(
     bounded: &impl Fn(&str) -> Option<&'a str>,
     invalid: &mut Vec<&'static str>,
@@ -315,32 +458,17 @@ fn measure_diff(
     }
     let base = format!("{base}^{{tree}}");
     let tip = format!("{tip}^{{tree}}");
-    let argv = [
-        "git",
-        "--no-pager",
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--no-renames",
-        "--ignore-submodules=none",
-        "--submodule=short",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--output-indicator-new=+",
-        "--output-indicator-old=-",
-        "--output-indicator-context= ",
-        &base,
-        &tip,
-        "--",
-    ];
+    let mut argv = vec!["git"];
+    argv.extend_from_slice(DIFF_CONFIG);
+    argv.extend(["--no-pager", "diff"]);
+    argv.extend_from_slice(DIFF_OPTIONS);
+    argv.extend([base.as_str(), tip.as_str(), "--"]);
     let mut request = ExecutionRequest::new(argv.into_iter().map(Into::into).collect(), execution);
-    request
-        .environment
-        .push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
-    request
-        .environment
-        .push(("GIT_ALLOW_PROTOCOL".into(), "".into()));
+    request.remove_environment = DIFF_REMOVED_ENV.iter().map(Into::into).collect();
+    request.environment = DIFF_ENV
+        .iter()
+        .map(|(key, value)| ((*key).into(), (*value).into()))
+        .collect();
     request.output_limit = MAX_PATCH;
     request.timeout = Duration::from_secs(30);
     let result = services
@@ -360,8 +488,11 @@ fn measure_diff(
     if !patch.is_empty() && (!patch.starts_with(b"diff --git ") || paths.is_empty()) {
         return Err("diff_opaque");
     }
-    Ok((
-        range_metrics(table, lines, &paths, patch, PROTECTED),
-        digest(patch),
-    ))
+    let mut metrics = range_metrics(table, lines, &paths, patch, PROTECTED);
+    if paths.is_empty() {
+        // Legacy advice reads an empty range as low risk; a profile keeps the
+        // unmeasured floor because nothing was proven about the change.
+        metrics.risk = "medium";
+    }
+    Ok((metrics, digest(patch)))
 }

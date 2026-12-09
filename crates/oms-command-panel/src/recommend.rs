@@ -52,6 +52,17 @@ const FRONTIER_PATTERNS: &[&str] = &[
     "*settings*",
     "*policy*",
 ];
+const SECRET_PATTERNS: &[&str] = &["*secret*", "*scanner*", "*credential*"];
+const DELETION_PATTERN: &str = r"\bos\.(?:remove|unlink)\s*\(|\bshutil\.rmtree\s*\(|\.unlink\s*\(|\brm\s+-[^\s]*[rf][^\s]*(?:\s|$)|\bfind\b[^\n]*\s-delete\b";
+const LIFECYCLE_PATTERN: &str = r#""(?:preinstall|install|postinstall|prepare|prepack|postpack|prepublish|prepublishOnly|simple-git-hooks|husky)"\s*:"#;
+/// Documentation suffixes and directory; deleted or deletion-adding
+/// documentation is exempt from the deletion audit.
+const DOC_SUFFIXES: &[&str] = &[".md", ".rst"];
+const DOC_DIR: &str = "docs/";
+/// Low-risk documentation is these exact files or a suffixed file under
+/// DOC_DIR; agent instruction files are excluded by base name.
+const ROUTINE_DOC_FILES: &[&str] = &["README.md", "CHANGELOG.md"];
+const AGENT_DOC_NAMES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 const ON_OPEN_PATTERNS: &[&str] = &[
     ".vscode/tasks.json",
     ".envrc",
@@ -660,7 +671,7 @@ fn is_safe_patch_path(path: &str) -> bool {
 }
 
 fn is_documentation(path: &str) -> bool {
-    path.ends_with(".md") || path.ends_with(".rst") || path.starts_with("docs/")
+    DOC_SUFFIXES.iter().any(|suffix| path.ends_with(suffix)) || path.starts_with(DOC_DIR)
 }
 
 fn is_routine_doc_workload(paths: &[String]) -> bool {
@@ -675,9 +686,9 @@ fn is_routine_doc_workload(paths: &[String]) -> bool {
     }
     paths.iter().all(|p| {
         let base = p.rsplit('/').next().unwrap_or(p);
-        let doc = matches!(p.as_str(), "README.md" | "CHANGELOG.md")
-            || (p.starts_with("docs/") && (p.ends_with(".md") || p.ends_with(".rst")));
-        doc && !matches!(base, "AGENTS.md" | "CLAUDE.md")
+        let doc = ROUTINE_DOC_FILES.contains(&p.as_str())
+            || (p.starts_with(DOC_DIR) && DOC_SUFFIXES.iter().any(|suffix| p.ends_with(suffix)));
+        doc && !AGENT_DOC_NAMES.contains(&base)
     })
 }
 
@@ -688,14 +699,8 @@ fn security_audit_paths(changed_files: &[String], patch_bytes: &[u8]) -> Vec<Str
         touched.extend(extra);
     }
 
-    let deletion = Regex::new(
-        r"\bos\.(?:remove|unlink)\s*\(|\bshutil\.rmtree\s*\(|\.unlink\s*\(|\brm\s+-[^\s]*[rf][^\s]*(?:\s|$)|\bfind\b[^\n]*\s-delete\b",
-    )
-    .expect("valid regex");
-    let lifecycle = Regex::new(
-        r#""(?:preinstall|install|postinstall|prepare|prepack|postpack|prepublish|prepublishOnly|simple-git-hooks|husky)"\s*:"#,
-    )
-    .expect("valid regex");
+    let deletion = Regex::new(DELETION_PATTERN).expect("valid regex");
+    let lifecycle = Regex::new(LIFECYCLE_PATTERN).expect("valid regex");
     let hunk_re =
         Regex::new(r"^@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@").expect("valid regex");
 
@@ -761,7 +766,7 @@ fn security_audit_paths(changed_files: &[String], patch_bytes: &[u8]) -> Vec<Str
     for path in &touched {
         let matches_base = FRONTIER_PATTERNS
             .iter()
-            .chain(["*secret*", "*scanner*", "*credential*"].iter())
+            .chain(SECRET_PATTERNS)
             .chain(ON_OPEN_PATTERNS.iter())
             .any(|pat| glob_match(pat, path));
         let matches_nested = ON_OPEN_PATTERNS.iter().any(|pat| {

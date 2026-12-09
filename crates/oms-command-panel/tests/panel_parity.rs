@@ -1407,6 +1407,28 @@ fn settle_review_and_recommend_parity() {
     assert_eq!(dcode, 0, "stderr={}", String::from_utf8_lossy(&derr));
     let drec: Value = serde_json::from_slice(&dout).unwrap();
     assert_eq!(drec["diff"]["files"], json!(1));
+    assert_eq!(
+        dout,
+        br#"{
+  "schema": 1,
+  "kind": "oms-route-recommendation",
+  "task_kind": "implement",
+  "risk": "low",
+  "size": "small",
+  "rule": 10,
+  "default": false,
+  "tier": "routine",
+  "effort": "medium",
+  "reason": "small implementation with a verifier",
+  "executes": false,
+  "diff": {
+    "range": "HEAD~1..HEAD",
+    "lines": 2,
+    "files": 1
+  }
+}
+"#
+    );
 
     // Native dispatcher changes receive the same audit routing as legacy entrypoints.
     let native = "crates/oms/src/main.rs";
@@ -1586,12 +1608,242 @@ fn settle_review_and_recommend_parity() {
             "diff_range_requires_two_trees",
         ),
         (&["implement", "--diff", &opaque_range], "diff_opaque"),
+        (
+            &["implement", "--diff", "HEAD~1...HEAD"],
+            "diff_range_requires_two_trees",
+        ),
+        (
+            &["implement", "--diff", "-p..HEAD"],
+            "diff_range_requires_two_trees",
+        ),
+        (
+            &["implement", "--diff", "HEAD..-p"],
+            "diff_range_requires_two_trees",
+        ),
+        (
+            &["implement", "--diff", "HEAD:README.md..HEAD"],
+            "diff_unavailable",
+        ),
+        (&["typo", "--role", &"r".repeat(4097)], "input_too_large"),
+        // An empty range is no size evidence.
+        (&["implement", "--diff", "HEAD..HEAD"], "missing_size"),
+        (
+            &["deterministic", "--role", "builder"],
+            "conflicting_profile",
+        ),
+        (
+            &["deterministic", "--model", "Pinned/Exact"],
+            "conflicting_profile",
+        ),
+        (
+            &["deterministic", "--workload", "light"],
+            "conflicting_profile",
+        ),
+        (
+            &["deterministic", "--assignment-json", &assignment_json],
+            "conflicting_profile",
+        ),
+        (
+            &["deterministic", "--risk", "medium"],
+            "conflicting_profile",
+        ),
+        (&["deterministic", "--diff", &range], "conflicting_profile"),
+        (
+            &["deterministic", "--diff", "HEAD..HEAD"],
+            "conflicting_profile",
+        ),
     ] {
         let uncertain = profile(args).1;
-        assert_eq!(uncertain["level"], "L6");
+        assert_eq!(uncertain["level"], "L6", "{args:?}");
         assert_eq!(uncertain["risk"], "high");
-        assert!(has_reason(&uncertain, reason));
+        assert_eq!(uncertain["model_call"], "hold");
+        assert!(has_reason(&uncertain, reason), "{uncertain}");
     }
+    for args in [
+        &["deterministic", "--risk", "low"][..],
+        &["deterministic", "--diff", "HEAD~1..HEAD"],
+    ] {
+        let l0 = profile(args).1;
+        assert_eq!(
+            (l0["level"].as_str(), l0["model_call"].as_str()),
+            (Some("L0"), Some("none"))
+        );
+    }
+    // An empty patch keeps the unmeasured floor instead of proving low risk.
+    let empty = profile(&[
+        "implement",
+        "--diff",
+        "HEAD..HEAD",
+        "--size",
+        "small",
+        "--risk",
+        "low",
+    ])
+    .1;
+    assert_eq!(
+        (empty["level"].as_str(), empty["risk"].as_str()),
+        (Some("L3"), Some("medium"))
+    );
+    assert_eq!(empty["diff"]["files"], 0);
+    assert!(has_reason(&empty, "diff_empty") && !has_reason(&empty, "measured_diff"));
+    for (args, message) in [
+        (
+            &[
+                "--recommend-profile",
+                "typo",
+                "--risk",
+                "low",
+                "--risk",
+                "high",
+                "--json",
+            ][..],
+            "accepts each value option once",
+        ),
+        (&["--recommend-profile", "typo"], "requires --json"),
+    ] {
+        let (code, out, err) = run_with_services(
+            "panel",
+            &os(args),
+            repo.path(),
+            repo.path(),
+            &STOP,
+            &services,
+        );
+        assert_ne!(code, 0);
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8_lossy(&err).contains(message),
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+    }
+
+    // Trees built in a private index keep each protected path the only change.
+    let index = repo.path().join(".git/oms-profile-index");
+    let staged_git = |args: &[&str], stdin: Option<&str>| {
+        let mut child = Command::new("git")
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .current_dir(repo.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.unwrap_or("").as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let tree_with = |entries: &[(&str, &str)]| {
+        staged_git(&["read-tree", "HEAD"], None);
+        for (path, body) in entries {
+            let blob = staged_git(&["hash-object", "-w", "--stdin"], Some(body));
+            let info = format!("100644,{blob},{path}");
+            staged_git(&["update-index", "--add", "--cacheinfo", &info], None);
+        }
+        staged_git(&["write-tree"], None)
+    };
+    for (path, risk) in [
+        ("Cargo.toml", "high"),
+        ("tests/x", "high"),
+        ("verify", "high"),
+        ("src/lib.rs", "medium"),
+    ] {
+        let one_line = format!("HEAD..{}", tree_with(&[(path, "one line\n")]));
+        let measured = profile(&["implement", "--diff", &one_line]).1;
+        assert_eq!(measured["diff"]["lines"], 1);
+        assert_eq!(measured["risk"], risk, "{path}");
+        assert_eq!(has_reason(&measured, "protected_change"), risk == "high");
+    }
+
+    // Ambient and repository Git configuration cannot change measured patch bytes.
+    let pinned = format!(
+        "{}..{}",
+        tree_with(&[("h.txt", "y\n}\nx\nz\nx\n{\n{\n{\n")]),
+        tree_with(&[("h.txt", "{\ny\nx\n{\nx\n{\n{\n}\n")])
+    );
+    let exe = std::env::current_exe().unwrap();
+    let named = format!(
+        "HEAD..{}",
+        tree_with(&[("a.txt", "a\n"), ("\u{e9}.txt", "e\n")])
+    );
+    let child_profile = |range: &str, env: Option<(&str, &str)>| {
+        let mut command = Command::new(&exe);
+        clean_env_child(&mut command);
+        command
+            .env("OMS_PANEL_PARITY_CLI", "1")
+            .args([
+                "--recommend-profile",
+                "implement",
+                "--diff",
+                range,
+                "--json",
+            ])
+            .current_dir(repo.path());
+        if let Some((key, value)) = env {
+            command.env(key, value);
+        }
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let baseline = child_profile(&pinned, None);
+    assert_eq!(
+        child_profile(
+            &pinned,
+            Some(("GIT_CONFIG_PARAMETERS", "'diff.algorithm'='histogram'"))
+        ),
+        baseline
+    );
+    let missing = repo.path().join(".git/oms-missing-git-dir");
+    let redirected = Some(("GIT_DIR", missing.to_str().unwrap()));
+    assert_eq!(child_profile(&pinned, redirected), baseline);
+    let named_baseline = child_profile(&named, None);
+    let measured: Value = serde_json::from_slice(&named_baseline).unwrap();
+    assert_eq!(measured["diff"]["files"], 2, "{measured}");
+    let order = repo.path().join(".git/oms-profile-order");
+    std::fs::write(&order, "\u{e9}.txt\na.txt\n").unwrap();
+    let order_path = order.to_string_lossy();
+    let local_config = |args: &[&str]| {
+        let mut argv = vec!["config"];
+        argv.extend_from_slice(args);
+        git_ok(repo.path(), &argv);
+    };
+    for (key, value) in [
+        ("diff.algorithm", "histogram"),
+        ("diff.context", "9"),
+        ("diff.noprefix", "true"),
+        ("diff.relative", "true"),
+        ("core.abbrev", "12"),
+        ("core.quotePath", "false"),
+        ("diff.orderFile", &order_path),
+    ] {
+        local_config(&[key, value]);
+    }
+    assert_eq!(child_profile(&pinned, None), baseline);
+    assert_eq!(child_profile(&named, None), named_baseline);
+    for key in [
+        "diff.algorithm",
+        "diff.context",
+        "diff.noprefix",
+        "diff.relative",
+        "core.abbrev",
+        "core.quotePath",
+        "diff.orderFile",
+    ] {
+        local_config(&["--unset", key]);
+    }
+    let _ = std::fs::remove_file(&index);
 
     let config = repo.path().join("config");
     std::fs::create_dir(&config).unwrap();
@@ -1609,7 +1861,10 @@ fn settle_review_and_recommend_parity() {
     assert!(
         services.commands_seen.borrow()[seen..]
             .iter()
-            .all(|(_, argv)| argv.starts_with(&["git".into(), "--no-pager".into(), "diff".into()]))
+            .all(|(_, argv)| argv[0] == "git"
+                && argv[1..13].chunks(2).all(|pair| pair[0] == "-c")
+                && argv[13..15] == ["--no-pager", "diff"]
+                && argv.contains(&"--diff-algorithm=myers".into()))
     );
     assert_eq!(services.native_seen.borrow().len(), native_seen);
 }
