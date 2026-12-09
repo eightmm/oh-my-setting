@@ -1319,6 +1319,30 @@ fn settle_review_and_recommend_parity() {
     let rec: Value = serde_json::from_slice(&rout).unwrap();
     assert_eq!(rec["schema"], json!(1));
     assert!(rec["escalation"].is_object());
+    assert_eq!(
+        rout,
+        br#"{
+  "schema": 1,
+  "kind": "oms-route-recommendation",
+  "task_kind": "debug",
+  "risk": "medium",
+  "size": "small",
+  "rule": 8,
+  "default": false,
+  "tier": "routine",
+  "effort": "medium",
+  "reason": "small bounded bug",
+  "executes": false,
+  "failed": 2,
+  "escalation": {
+    "tier": "routine",
+    "effort": "high",
+    "step": "effort",
+    "suggestion": true
+  }
+}
+"#
+    );
 
     // Configured categories fill defaults only; explicit risk never loses to them.
     let cat = |args: &[&str]| {
@@ -1401,6 +1425,193 @@ fn settle_review_and_recommend_parity() {
     let native_rec: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(native_rec["risk"], "high");
     assert_eq!(native_rec["diff"]["files"], 1);
+
+    let tree = git_ok(repo.path(), &["write-tree"]);
+    let range = format!("HEAD..{}", tree.trim());
+    let profile = |args: &[&str]| {
+        let mut argv = vec!["--recommend-profile"];
+        argv.extend_from_slice(args);
+        argv.push("--json");
+        let (code, bytes, err) = run_with_services(
+            "panel",
+            &os(&argv),
+            repo.path(),
+            repo.path(),
+            &STOP,
+            &services,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["schema"], 1);
+        assert_eq!(value["kind"], "oms-task-profile");
+        assert_eq!(value["executes"], false);
+        (bytes, value)
+    };
+    let seen = services.commands_seen.borrow().len();
+    let native_seen = services.native_seen.borrow().len();
+    let has_reason = |profile: &Value, reason: &str| {
+        profile["reason_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == reason)
+    };
+    let assignment = json!({
+        "provider": "codex",
+        "model": "Pinned/Exact",
+        "fallback_model": "Pinned/Fallback",
+        "reasoning_effort": "max",
+        "workload": "routine"
+    });
+    let assignment_json = assignment.to_string();
+    let args = [
+        "implement",
+        "--diff",
+        &range,
+        "--risk",
+        "low",
+        "--role",
+        "builder",
+        "--model",
+        "Pinned/Exact",
+        "--account",
+        "account-a",
+        "--reasoning-effort",
+        "max",
+        "--workload",
+        "deep",
+        "--assignment-json",
+        &assignment_json,
+    ];
+    let (pbytes, protected) = profile(&args);
+    assert_eq!(pbytes, profile(&args).0);
+    assert_eq!(protected["diff"]["lines"], 1);
+    assert_eq!(protected["size"], "small");
+    assert_eq!(protected["risk"], "high");
+    assert_eq!(protected["level"], "L3");
+    assert_eq!(protected["rule_advice"]["tier"], "deep");
+    assert_eq!(protected["explicit"]["model"], "Pinned/Exact");
+    assert_eq!(protected["explicit"]["account"], "account-a");
+    assert_eq!(protected["explicit"]["reasoning_effort"], "max");
+    assert_eq!(protected["explicit"]["workload"], "deep");
+    assert_eq!(protected["assignment"], assignment);
+    assert_eq!(protected["model_call"], "hold");
+    for field in ["input_sha256", "policy_sha256", "evidence_sha256"] {
+        assert_eq!(protected[field].as_str().unwrap().len(), 64);
+    }
+    assert!(has_reason(&protected, "protected_change"));
+    assert!(has_reason(&protected, "capability_unknown"));
+
+    let doc_args = ["implement", "--diff", "HEAD~1..HEAD"];
+    let doc = profile(&doc_args).1;
+    assert_eq!(doc["risk"], "low");
+    assert_eq!(doc["level"], protected["level"]);
+    assert_eq!(doc["policy_sha256"], protected["policy_sha256"]);
+    assert_ne!(doc["evidence_sha256"], protected["evidence_sha256"]);
+    assert_ne!(doc["input_sha256"], protected["input_sha256"]);
+    let unresolved = profile(&["unresolved", "--diff", "HEAD~1..HEAD"]).1;
+    assert_eq!(unresolved["level"], "L6");
+    assert_eq!(unresolved["risk"], "medium");
+    for risk in ["low", "medium", "high"] {
+        let mut args = doc_args.to_vec();
+        args.extend(["--risk", risk]);
+        assert_eq!(profile(&args).1["risk"], risk);
+    }
+    let with_role = profile(&[
+        "implement",
+        "--diff",
+        "HEAD~1..HEAD",
+        "--role",
+        "security-auditor",
+    ])
+    .1;
+    assert_eq!(with_role["risk"], "high");
+    assert_eq!(with_role["independent_review_role"], true);
+    assert!(has_reason(&with_role, "security_role"));
+    let conflicted = profile(&[
+        "typo",
+        "--model",
+        "Other/Exact",
+        "--assignment-json",
+        &assignment_json,
+    ])
+    .1;
+    assert_eq!(conflicted["explicit"]["model"], "Other/Exact");
+    assert_eq!(conflicted["assignment"], assignment);
+    assert!(has_reason(&conflicted, "conflicting_pins"));
+    assert_eq!(conflicted["level"], "L6");
+
+    std::fs::write(repo.path().join("opaque.bin"), b"binary\0contents").unwrap();
+    git_ok(repo.path(), &["add", "opaque.bin"]);
+    let opaque_tree = git_ok(repo.path(), &["write-tree"]);
+    let opaque_range = format!("HEAD..{}", opaque_tree.trim());
+
+    let l0 = profile(&["deterministic"]).1;
+    assert_eq!(l0["level"], "L0");
+    assert_eq!(l0["model_call"], "none");
+    assert!(l0["rule_advice"].is_null());
+    for (request, level) in [
+        ("summarize", "L1"),
+        ("mechanical-edit", "L2"),
+        ("implement", "L3"),
+        ("debug", "L4"),
+        ("design", "L5"),
+        ("unresolved", "L6"),
+    ] {
+        assert_eq!(
+            profile(&[request, "--risk", "low", "--size", "medium"]).1["level"],
+            level
+        );
+    }
+    for (args, reason) in [
+        (&["nosuchword"][..], "unknown_kind"),
+        (&["typo", "--risk", "invalid"], "invalid_risk"),
+        (&["typo", "--size", "invalid"], "invalid_size"),
+        (&["typo", "--role", "unknown"], "unknown_role"),
+        (&["implement"], "missing_size"),
+        (
+            &[
+                "typo",
+                "--assignment-json",
+                r#"{"provider":"codex","account":"a"}"#,
+            ],
+            "invalid_assignment",
+        ),
+        (
+            &["implement", "--diff", "HEAD..does-not-exist"],
+            "diff_unavailable",
+        ),
+        (
+            &["implement", "--diff", "HEAD"],
+            "diff_range_requires_two_trees",
+        ),
+        (&["implement", "--diff", &opaque_range], "diff_opaque"),
+    ] {
+        let uncertain = profile(args).1;
+        assert_eq!(uncertain["level"], "L6");
+        assert_eq!(uncertain["risk"], "high");
+        assert!(has_reason(&uncertain, reason));
+    }
+
+    let config = repo.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    let rules = config.join("task-routing-rules.json");
+    std::fs::write(&rules, table_val.to_string()).unwrap();
+    let repacked = profile(&doc_args).1;
+    assert_eq!(repacked["input_sha256"], doc["input_sha256"]);
+    assert_eq!(repacked["evidence_sha256"], doc["evidence_sha256"]);
+    assert_ne!(repacked["policy_sha256"], doc["policy_sha256"]);
+    std::fs::write(rules, br#"{"schema":1,"schema":1}"#).unwrap();
+    let invalid_policy = profile(&doc_args).1;
+    assert_eq!(invalid_policy["level"], "L6");
+    assert_eq!(invalid_policy["risk"], "high");
+    assert!(has_reason(&invalid_policy, "invalid_policy"));
+    assert!(
+        services.commands_seen.borrow()[seen..]
+            .iter()
+            .all(|(_, argv)| argv.starts_with(&["git".into(), "--no-pager".into(), "diff".into()]))
+    );
+    assert_eq!(services.native_seen.borrow().len(), native_seen);
 }
 
 fn catalog_full_models_are_used_for_routing() {

@@ -2,6 +2,9 @@ use crate::{Error, Result, require};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 
+pub(crate) const REASONING_EFFORTS: &[&str] =
+    &["auto", "low", "medium", "high", "xhigh", "max", "ultra"];
+
 const FLAGS: &[&str] = &[
     "help",
     "reopen",
@@ -75,6 +78,8 @@ const VALUES: &[&str] = &[
     "owner",
     "view",
     "recommend",
+    "recommend-profile",
+    "assignment-json",
     "risk",
     "size",
     "diff",
@@ -229,6 +234,7 @@ impl Options {
     pub fn parse(args: &[OsString]) -> Result<Self> {
         let mut out = Self::default();
         let mut i = 0;
+        let mut repeated_value = false;
         if let Some(v) = args.first().and_then(|v| v.to_str())
             && matches!(v, "terminal" | "job")
         {
@@ -311,6 +317,7 @@ impl Options {
                         require(values.is_empty(), "choose one provider lead")?;
                     }
                     if !REPEATED.contains(&key) {
+                        repeated_value |= !values.is_empty();
                         values.clear();
                     }
                     values.push(value.into());
@@ -324,11 +331,42 @@ impl Options {
             }
         }
         if !out.has("help") {
+            require(
+                !out.has("recommend-profile") || !repeated_value,
+                "--recommend-profile accepts each value option once",
+            )?;
             out.validate()?;
         }
         Ok(out)
     }
     fn validate(&self) -> Result<()> {
+        if self.has("recommend-profile") {
+            let allowed = [
+                "recommend-profile",
+                "repo",
+                "risk",
+                "size",
+                "diff",
+                "role",
+                "model",
+                "account",
+                "reasoning-effort",
+                "workload",
+                "assignment-json",
+            ];
+            return require(
+                self.command.is_none()
+                    && !self.count_rows
+                    && self.has("json")
+                    && self.flags.iter().all(|key| key == "json")
+                    && self
+                        .values
+                        .keys()
+                        .all(|key| allowed.contains(&key.as_str())),
+                "--recommend-profile requires --json and accepts only task evidence and pins",
+            );
+        }
+        self.needs(&["assignment-json"], &["recommend-profile"])?;
         if let Some(command) = self.command.as_deref() {
             let allowed = [
                 "repo",
@@ -517,10 +555,7 @@ impl Options {
                 )?;
             }
         } else {
-            self.choice(
-                "reasoning-effort",
-                &["auto", "low", "medium", "high", "xhigh", "max", "ultra"],
-            )?;
+            self.choice("reasoning-effort", REASONING_EFFORTS)?;
         }
         require(
             self.get("host") != Some("desktop")
@@ -1199,6 +1234,7 @@ pub fn usage() -> String {
     text.push_str("Fresh Claude account spread: --orchestrator claude --spread-accounts\n\n");
     text.push_str("After a canonical Main swap: --native-adopt ATTEMPT --assignment-sha256 SHA [--result-sha256 SHA]\nResults supplies the exact adoption command. Omit result SHA only when no current result exists.\nAdoption preserves the frozen claim, attempt, account and round; it never resends input or grants acceptance.\nSettled tasks permit retirement-only adoption even after the checkout advances.\n\n");
     text.push_str("Managed native Main: --launch codex|claude [--account ID] [--task TEXT]\n\n");
+    text.push_str("Task profile: --recommend-profile KIND --json [--risk RISK --size SIZE | --diff BASE..TIP] [--role ROLE]\nKIND accepts recommendation kinds, configured categories, deterministic, or unresolved. Diff evidence compares two committed or staged tree objects. Optional pins: --model MODEL --account ID --reasoning-effort EFFORT --workload TIER --assignment-json JSON.\n\n");
     text.push_str("Desktop projects: --register-project [PATH] [--alias NAME] [--area NAME] | --unregister-project ALIAS | --projects [--json]\nProject panels: --install-panel claude|codex|antigravity --project ALIAS [--dry-run] [--json] | --uninstall-panel claude|codex|antigravity --project ALIAS [--dry-run] [--json]\n\n");
     text.push_str("Read: --teams [--json] | --results [--task-id ID] [--page N] [--json] [--export FILE]\nWatch: --watch [--view auto|summary|compact|detail|graph|tree] [--count N]\nWork: --dispatch ROLE --prompt TEXT | --brief-file FILE [--dry-run]\nContinue: --continue TASK --brief-file FILE [--dispatch ROLE]\nCouncil: --council --prompt TEXT [--lenses NAMES | --rounds N] [--dry-run]\nAccept: --accept TASK --repo PATH --message TEXT --verify COMMAND\nFinalize: --finalize --owner OWNER --task-id ID --summary-file FILE --outcome OUTCOME\nRecovery: --salvage TASK [--attempt ID]; --retry-delivery --task-id ID\n\nOptions:\n");
     for key in FLAGS {

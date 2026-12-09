@@ -753,7 +753,8 @@ pub(crate) fn resolve_repositories(
     });
     let optional_git = options.command.is_none()
         && ((options.has("providers") || options.has("routes")) && explicit_raw.is_none()
-            || (options.has("recommend") && !options.has("diff") && explicit_raw.is_none()));
+            || (options.has("recommend") && !options.has("diff") && explicit_raw.is_none())
+            || (options.has("recommend-profile") && explicit_raw.is_none()));
     let requires_room_match = selecting_main
         || options.command.is_some()
         || options.has("dispatch")
@@ -912,6 +913,10 @@ pub(crate) fn run_mode(
     if options.has("recommend") {
         let exec = exec_opt.unwrap_or_else(|| cwd.to_path_buf());
         return crate::recommend::run(&exec, source, options, services, stop);
+    }
+    if options.has("recommend-profile") {
+        let exec = exec_opt.unwrap_or_else(|| cwd.to_path_buf());
+        return crate::recommend::profile::run(&exec, source, options, services, stop);
     }
     if options.managed_plan_task() {
         let repo = repo_opt.ok_or_else(|| Error::new("repository required"))?;
