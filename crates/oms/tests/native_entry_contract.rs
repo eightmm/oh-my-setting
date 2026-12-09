@@ -3305,6 +3305,376 @@ esac
 }
 
 #[test]
+fn native_autopilot_reviews_and_repairs_the_exact_unattended_candidate() {
+    unattended_candidate("pass");
+}
+
+#[test]
+fn native_autopilot_holds_the_second_failed_candidate() {
+    unattended_candidate("second-failure");
+}
+
+#[test]
+fn native_autopilot_holds_an_unanchored_candidate_finding() {
+    unattended_candidate("stale-finding");
+}
+
+fn unattended_candidate(mode: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Landing::new();
+    f.provider_config();
+    std::fs::create_dir(f.repo.join("tests")).unwrap();
+    std::fs::write(
+        f.repo.join("tests/check.sh"),
+        "test \"$(cat a.txt)\" != a\n",
+    )
+    .unwrap();
+    std::fs::write(f.repo.join("PROJECT.md"), "# Project\n## Status\n- State: confirmed\n## Project\n- Goal: deliver a semantically correct result\n## Verification\n- Required checks: `bash tests/check.sh`\n- Required check files: tests/check.sh\n## Scope\n- Scope defaults: a.txt\n## Acceptance\n- The native checks pass and the result is correct\n").unwrap();
+    f.git(&["add", "PROJECT.md", "tests"]);
+    f.git(&["commit", "-qm", "freeze the unattended fixture"]);
+    let base = f.git(&["rev-parse", "HEAD"]);
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("python3"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let script = format!(
+        "#!{}\n{}",
+        python.display(),
+        r#"import json, os, pathlib, sys
+prompt=sys.stdin.read()
+file=pathlib.Path('a.txt')
+prior=file.read_text().strip()
+owner=pathlib.Path(os.environ['CANDIDATE_OWNER'])
+outer=(owner/'a.txt').read_text().strip()
+mode=os.environ['CANDIDATE_CASE']
+log=pathlib.Path(os.environ['CANDIDATE_LOG'])
+if pathlib.Path(sys.argv[0]).name=='codex':
+    role='review'
+    if prior=='bad':
+        log.with_suffix('.driving').write_bytes((owner/'.oms/plan/autopilot-run.json').read_bytes())
+    blocked=prior=='bad' or mode=='second-failure'
+    if blocked:
+        finding={'file':'a.txt','line':1,'severity':'blocking','summary':'replace the incorrect result','quote':'unrelated' if mode=='stale-finding' else prior}
+        fence=chr(96)*3
+        answer=fence+'findings\n'+json.dumps(finding)+'\n'+fence+'\nGATE: fail'
+    else:
+        answer='GATE: pass'
+    print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':answer}}))
+    print(json.dumps({'type':'turn.completed','usage':{'input_tokens':1,'output_tokens':1}}))
+elif 'Decompose remaining work into at most' in prompt:
+    role='planner'
+    answer=json.dumps({'tasks':[{'id':'t1','title':'Fix the output','brief':'Write the correct result to a.txt.','allowed':['a.txt'],'verify':'bash tests/check.sh','depends':[]}]})
+    print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':answer}))
+else:
+    role='worker'
+    if prior=='bad':
+        assert 'candidate-repair-finding' in prompt and 'replace the incorrect result' in prompt, prompt
+        log.with_suffix('.running').write_bytes((owner/'.oms/plan/tasks.json').read_bytes())
+    file.write_text('bad\n' if prior=='a' else 'good\n')
+    print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'wrote the task result'}))
+with log.open('a') as out:
+    out.write(json.dumps({'role':role,'prior':prior,'outer':outer})+'\n')
+"#
+    );
+    for name in ["claude", "codex"] {
+        let file = f.tools.join(name);
+        std::fs::write(&file, &script).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let log = f.f.0.join("candidate-calls.jsonl");
+    let invoke = |args: &[&str]| {
+        f.oms_env(
+            args,
+            &[
+                ("CANDIDATE_OWNER", f.repo.to_str().unwrap()),
+                ("CANDIDATE_CASE", mode),
+                ("CANDIDATE_LOG", log.to_str().unwrap()),
+            ],
+        )
+    };
+    let (code, out, err) = invoke(&[
+        "autopilot",
+        "propose",
+        "--unattended",
+        "--base",
+        "main",
+        "--planner",
+        "claude",
+        "--planner-model",
+        "claude-sonnet-4-6",
+        "--worker",
+        "claude",
+        "--worker-model",
+        "claude-sonnet-4-6",
+        "--reviewer",
+        "codex",
+        "--reviewer-model",
+        "gpt-fixture",
+        "--max-cycles",
+        "4",
+        "--initial-tasks",
+        "1",
+        "--provider-timeout",
+        "30s",
+    ]);
+    assert_eq!(code, 4, "{out}{err}");
+    let read = |path: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(f.repo.join(path)).unwrap()).unwrap()
+    };
+    let receipt = read(".oms/plan/autopilot-run.json");
+    let run = || {
+        invoke(&[
+            "autopilot",
+            "run",
+            "--proposal",
+            receipt["proposal"]["path"].as_str().unwrap(),
+            "--expected-proposal-sha256",
+            receipt["proposal"]["sha256"].as_str().unwrap(),
+        ])
+    };
+    let (code, out, err) = run();
+    assert_eq!(code, if mode == "pass" { 0 } else { 3 }, "{out}{err}");
+    let rows = |path: &std::path::Path| -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let calls = rows(&log);
+    let task = &read(".oms/plan/tasks.json")["tasks"]["t1"];
+    let index = rows(&f.repo.join(".oms/artifacts/index.jsonl"));
+    let reviews: Vec<_> = index
+        .iter()
+        .filter(|r| r["review"]["proof"].is_object())
+        .collect();
+    let workers: Vec<_> = index.iter().filter(|r| r["kind"] == "delegate").collect();
+    assert_eq!(reviews[0]["exit"], 1, "{out}{err}");
+    assert_eq!(reviews[0]["review"]["gate_verify_exit"], 0);
+    assert_eq!(calls[2]["outer"], "a");
+    if mode == "stale-finding" {
+        assert!(err.contains("quote differs"), "{out}{err}");
+        assert_eq!((workers.len(), reviews.len(), calls.len()), (1, 1, 3));
+        assert_eq!(task["repair_count"], 0);
+    } else {
+        assert_eq!(task["repair_count"], 1);
+        assert_eq!((workers.len(), reviews.len()), (2, 2), "{out}{err}");
+        assert_eq!(
+            calls[3]["prior"], "bad",
+            "repair starts on the previous candidate"
+        );
+        assert_eq!(calls[4]["prior"], "good");
+        assert_eq!(
+            calls[4]["outer"], "a",
+            "working tree is untouched before the fresh verdict"
+        );
+        assert_eq!(
+            workers[0]["plan_binding"]["lease_id"],
+            workers[1]["plan_binding"]["lease_id"]
+        );
+        assert_ne!(reviews[0]["operation_id"], reviews[1]["operation_id"]);
+        assert_ne!(
+            reviews[0]["review"]["candidate"]["result_tree"],
+            reviews[1]["review"]["candidate"]["result_tree"]
+        );
+        if mode == "pass" {
+            assert_eq!(reviews[1]["exit"], 0);
+            assert_eq!(task["state"], "done");
+            assert_eq!(
+                task["candidate_review_acceptance"]["outcome_event_id"],
+                reviews[1]["event_id"]
+            );
+            assert_eq!(
+                calls.len(),
+                6,
+                "the final whole-change review follows landing"
+            );
+            assert_eq!(calls[5]["outer"], "good");
+            assert_eq!(
+                f.git(&["rev-list", "--count", &format!("{base}..HEAD")]),
+                "1"
+            );
+        } else {
+            assert_eq!(reviews[1]["exit"], 1);
+            assert!(err.contains("second blocking"), "{out}{err}");
+            assert_eq!(calls.len(), 5);
+        }
+    }
+    if mode != "pass" {
+        assert_eq!(f.git(&["rev-parse", "HEAD"]), base);
+        assert!(!f.repo.join(".oms/landings.jsonl").exists());
+        assert_eq!(task["state"], "review");
+    }
+    let _ = run();
+    assert_eq!(
+        rows(&log),
+        calls,
+        "terminal replay must never issue another provider call"
+    );
+    if mode == "stale-finding" {
+        let progress = f.repo.join(".oms/plan/progress.jsonl");
+        let reserved = || {
+            rows(&progress)
+                .into_iter()
+                .filter(|r| r["kind"] == "autopilot-candidate-review-reserved")
+                .collect::<Vec<_>>()
+        };
+        let intent = reserved();
+        assert_eq!(intent.len(), 1);
+        assert_eq!(intent[0]["budget_units"], 1);
+        let driving = std::fs::read(log.with_extension("driving")).unwrap();
+        let run_receipt = f.repo.join(".oms/plan/autopilot-run.json");
+        std::fs::write(&run_receipt, &driving).unwrap();
+        let (code, out, err) = run();
+        assert_eq!(code, 3, "{out}{err}");
+        assert!(
+            err.contains("quote differs"),
+            "completed exact outcome should be reused: {out}{err}"
+        );
+        assert_eq!(rows(&log), calls);
+        assert_eq!(reserved(), intent);
+
+        // Model a controller exit after the seat started but before its
+        // outcome was published. The physical-call receipts still exist.
+        let artifact_index = f.repo.join(".oms/artifacts/index.jsonl");
+        let without_outcome: Vec<_> = index
+            .iter()
+            .filter(|r| r["event_id"] != reviews[0]["event_id"])
+            .cloned()
+            .collect();
+        write_native_rows(&artifact_index, &without_outcome);
+        for after_dispatch in [true, false] {
+            if !after_dispatch {
+                remove_candidate_test_calls(&f, &[&intent[0]["operation_id"]]);
+                let before_send: Vec<_> = index
+                    .iter()
+                    .filter(|r| r["operation_id"] != intent[0]["operation_id"])
+                    .cloned()
+                    .collect();
+                write_native_rows(&artifact_index, &before_send);
+            }
+            std::fs::write(&run_receipt, &driving).unwrap();
+            let (code, out, err) = run();
+            assert_eq!(code, 3, "{out}{err}");
+            assert!(
+                err.contains("reserved candidate review outcome unknown"),
+                "{out}{err}"
+            );
+            assert_eq!(rows(&log), calls);
+            assert_eq!(reserved(), intent);
+        }
+        assert_eq!(f.git(&["rev-parse", "HEAD"]), base);
+    }
+    if mode == "second-failure" {
+        let progress = f.repo.join(".oms/plan/progress.jsonl");
+        let mut history = rows(&progress);
+        let approval = history
+            .iter()
+            .position(|r| r["kind"] == "autopilot-candidate-repair-reserved")
+            .unwrap();
+        let repair_op = history[approval]["operation_id"].clone();
+        assert_eq!(workers[1]["operation_id"], repair_op);
+        history.truncate(approval + 1);
+        write_native_rows(&progress, &history);
+        let original_sources: Vec<_> = index
+            .iter()
+            .filter(|r| {
+                r["operation_id"] != repair_op && r["operation_id"] != reviews[1]["operation_id"]
+            })
+            .cloned()
+            .collect();
+        write_native_rows(
+            &f.repo.join(".oms/artifacts/index.jsonl"),
+            &original_sources,
+        );
+        remove_candidate_test_calls(&f, &[&repair_op, &reviews[1]["operation_id"]]);
+
+        // Start changes only state and updated. Restore the exact approved
+        // claim that existed just before the worker intent was recorded.
+        let mut plan: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(log.with_extension("running")).unwrap()).unwrap();
+        let approved = &mut plan["tasks"]["t1"];
+        assert_eq!(approved["state"], "running");
+        approved["state"] = "claimed".into();
+        approved["updated"] = approved["claimed_at"].clone();
+        let feedback = f.repo.join(approved["repair_artifact"].as_str().unwrap());
+        let sealed = std::fs::read(&feedback).unwrap();
+        let plan_path = f.repo.join(".oms/plan/tasks.json");
+        let claim = serde_json::to_vec(&plan).unwrap();
+        std::fs::write(&plan_path, &claim).unwrap();
+        let driving = std::fs::read(log.with_extension("driving")).unwrap();
+        let run_receipt = f.repo.join(".oms/plan/autopilot-run.json");
+        std::fs::write(&run_receipt, &driving).unwrap();
+        std::fs::write(&feedback, b"changed feedback\n").unwrap();
+        let (code, out, err) = run();
+        assert_eq!(code, 3, "{out}{err}");
+        assert!(
+            err.contains("sealed candidate repair feedback changed"),
+            "{out}{err}"
+        );
+        assert_eq!(
+            std::fs::read(&plan_path).unwrap(),
+            claim,
+            "dead-owner recovery must preserve the approved claim"
+        );
+        assert_eq!(rows(&log), calls);
+        assert!(!f.repo.join(".oms/landings.jsonl").exists());
+
+        std::fs::write(&run_receipt, &driving).unwrap();
+        std::fs::write(&feedback, &sealed).unwrap();
+        let (code, out, err) = run();
+        assert_eq!(code, 3, "{out}{err}");
+        assert!(err.contains("second blocking"), "{out}{err}");
+        let replayed = rows(&log);
+        assert_eq!(replayed.len(), calls.len() + 2);
+        assert_eq!(replayed[calls.len()]["role"], "worker");
+        assert_eq!(replayed[calls.len()]["prior"], "bad");
+        let progress = rows(&progress);
+        assert_eq!(
+            progress
+                .iter()
+                .filter(|r| r["kind"] == "autopilot-candidate-repair-reserved")
+                .count(),
+            1
+        );
+        assert!(
+            progress
+                .iter()
+                .any(|r| r["kind"] == "autopilot-worker-call" && r["operation_id"] == repair_op)
+        );
+        assert_eq!(f.git(&["rev-parse", "HEAD"]), base);
+    }
+}
+
+fn write_native_rows(path: &std::path::Path, rows: &[serde_json::Value]) {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path).unwrap();
+    for row in rows {
+        writeln!(file, "{row}").unwrap();
+    }
+}
+
+fn remove_candidate_test_calls(f: &Landing, operations: &[&serde_json::Value]) {
+    use oms_command_telemetry::store::{dispatch, usage};
+    let registry = f.repo.join(dispatch::REGISTRY);
+    let mut calls: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    calls["physical"]["calls"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|_, call| !operations.contains(&&call["request"]["identity"]["operation_id"]));
+    std::fs::write(&registry, serde_json::to_vec(&calls).unwrap()).unwrap();
+    let usage_path = f.repo.join(usage::RECEIPTS);
+    let retained: Vec<_> = std::fs::read_to_string(&usage_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| !operations.contains(&&row["operation_id"]))
+        .collect();
+    write_native_rows(&usage_path, &retained);
+}
+
+#[test]
 fn native_autopilot_advances_a_verified_milestone_before_global_acceptance() {
     use std::os::unix::fs::PermissionsExt;
     let f = Landing::new();

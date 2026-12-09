@@ -1866,6 +1866,9 @@ fn preflight_dead_owner_recovery(ctx: &Context<'_>, row: &Value) -> Result<()> {
     Ok(())
 }
 fn recover_dead_owner(ctx: &Context<'_>, row: &Value) -> Result<Value> {
+    if crate::candidate::defers_owner_recovery(ctx, row)? {
+        return Ok(json!({"recovered":[],"reason":"candidate-repair-reservation"}));
+    }
     let recovered = ctx.action(
         &Request::new(Action::RecoverOwner)
             .with("owner-id", value::text(row, "owner_id"))
@@ -3028,7 +3031,27 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             value::text(&row["contract"], "allow_floor_change"),
         );
     }
-    let mut output = crate::goal::execute(ctx, &drive)?;
+    let driven = crate::goal::execute(ctx, &drive);
+    if candidate_requirement(&row)?.is_some()
+        && ctx.interrupted.load(std::sync::atomic::Ordering::Acquire)
+    {
+        // Settle the owner's stop while the receipt lock is still held.
+        // Provider custody and spent reservations survive cancellation.
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let mut settling =
+            Context::new(ctx.repo.clone(), ctx.state.clone(), ctx.services, &stopped)?;
+        settling.owner_id = ctx.owner_id.clone();
+        let mut stopped = park(
+            &settling,
+            &mut row,
+            &raw,
+            "parent-stopped",
+            driven.unwrap_or_default(),
+        )?;
+        stopped.code = 130;
+        return Ok(stopped);
+    }
+    let mut output = driven?;
     let terminal = match drive_result(ctx, &drive_run, &output) {
         Ok(row) => row,
         Err(_) => return park(ctx, &mut row, &raw, "goal-drive-result-invalid", output),
@@ -3735,6 +3758,42 @@ mod tests {
         row["stage"] = "approved".into();
         let approved = save(&ctx, &mut row, Some(&frozen)).unwrap();
         live(&ctx, &row).unwrap();
+
+        // A spent two-seat reservation belongs to the original owner even
+        // when its review start and outcome were never acknowledged.
+        ctx.append(
+            PROGRESS,
+            &json!({
+                "schema":1,"kind":"autopilot-candidate-review-reserved",
+                "owner_id":row["owner_id"],"run_id":"prior-drive","budget_units":2,
+                "binding":{"task_id":"t1","task_sha256":"a".repeat(64)},
+            }),
+        )
+        .unwrap();
+        let mut restarted = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        restarted.owner_id = value::text(&row, "owner_id").into();
+        restarted.run_id = "new-drive".into();
+        assert_eq!(crate::goal::spent_attempts(&restarted).unwrap(), 2);
+        assert_eq!(
+            adaptive::budget(&restarted, &row).unwrap()["cycles_spent"],
+            2
+        );
+        assert_eq!(
+            adaptive::budget(&restarted, &legacy).unwrap()["cycles_spent"],
+            0
+        );
+        assert_eq!(
+            recover_dead_owner(&restarted, &row).unwrap()["reason"],
+            "candidate-repair-reservation"
+        );
+        let mut output = Output::default();
+        assert!(
+            crate::candidate::reconcile(&restarted, "", &mut output)
+                .unwrap_err()
+                .message
+                .contains("outcome unknown")
+        );
+        assert_eq!(std::fs::read(&active).unwrap(), stored);
 
         tasks["tasks"]["t1"]
             .as_object_mut()

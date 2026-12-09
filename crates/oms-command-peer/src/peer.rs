@@ -1322,7 +1322,8 @@ pub(crate) fn call_routed(
         attempt: id.clone(),
     });
     let live_context = context.with_heartbeat(heartbeat.as_ref());
-    let mut usage_env = crate::usage::operation_env(&[])?;
+    let candidate_operation = candidate_checkout.map(|_| ("OMS_OPERATION_ID".into(), run.into()));
+    let mut usage_env = crate::usage::operation_env(candidate_operation.as_slice())?;
     let cargo_guard = private
         .as_ref()
         .map(|tree| tree.cargo_env(&route.provider, &mut usage_env));
@@ -1693,6 +1694,9 @@ pub(crate) fn call_routed(
         index_row.set("state", "timed_out");
     }
     if let Some((_, call)) = candidate {
+        if let Some(attempt) = live_attempt.as_ref() {
+            index_row.set("attempt_id", attempt.clone());
+        }
         index_row.set(
             "family_evidence",
             call.family_evidence.get().map_or(V::Null, V::from),

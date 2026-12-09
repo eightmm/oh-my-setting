@@ -2660,10 +2660,18 @@ fn plan_run_resume_repair_rejects_tampered_or_wrong_base_candidate_before_provid
     ) {
         return;
     }
-    for scenario in ["tamper", "base"] {
+    for scenario in ["tamper", "base", "missing-reservation"] {
         let mock = FeedbackMock::new("seeded-repair");
-        let (repo, sealed) = seeded_repair_fixture(&mock);
-        if scenario == "tamper" {
+        let (repo, mut sealed) = seeded_repair_fixture(&mock);
+        if scenario == "missing-reservation" {
+            let path = ".oms/plan/tasks.json";
+            let mut plan = value::parse(&fs::read(repo.0.join(path)).unwrap()).unwrap();
+            plan["tasks"]["two"]["candidate_review_requirement"] = json!({
+                "version":1,"mode":"gate","admission_contract_sha256":"a".repeat(64)
+            });
+            repo.write(path, value::pretty(&plan).unwrap());
+            sealed = mock.plan(&repo.0, &["show", "--id", "two"]);
+        } else if scenario == "tamper" {
             let path = repo
                 .0
                 .join(sealed["delegate_result"]["patch"]["path"].as_str().unwrap());
@@ -2693,6 +2701,12 @@ fn plan_run_resume_repair_rejects_tampered_or_wrong_base_candidate_before_provid
         }
         let out = resume_repair(&mock, &repo, sealed["task_sha256"].as_str().unwrap(), &[]);
         assert_ne!(out.0, 0, "{scenario}");
+        if scenario == "missing-reservation" {
+            assert!(
+                String::from_utf8_lossy(&out.2).contains("durable owner reservation"),
+                "{out:?}"
+            );
+        }
         assert_eq!(FeedbackMock::count(&mock.sends), 1, "{scenario}");
         assert_eq!(FeedbackMock::count(&mock.lands), 0);
         assert_eq!(
