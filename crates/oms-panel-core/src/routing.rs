@@ -3529,6 +3529,47 @@ mod tests {
             (served.status, served.differs),
             (ShadowStatus::Mismatch, vec!["model"])
         );
+        // Antigravity: the selector suffix and the explicit effort argument
+        // are both compared; a contradiction is a mismatch, never a match.
+        let mut agy = strict.clone();
+        agy.resolved = PhysicalRoute {
+            provider: "antigravity".into(),
+            model: "gemini-4-carbon-high".into(),
+            effort: Some("high".into()),
+            account: "seat".into(),
+            access: "read".into(),
+        };
+        let agy_launch = |effort: Option<&str>, account: Option<&str>| PlannedLaunch {
+            provider: "antigravity".into(),
+            model: Some("gemini-4-carbon-high".into()),
+            effort: effort.map(str::to_owned),
+            account: account.map(str::to_owned),
+            access: "read".into(),
+        };
+        for effort in [None, Some("high")] {
+            let check = agy.shadow_planned(&agy_launch(effort, Some("seat")));
+            assert_eq!(
+                (check.status, check.differs.len()),
+                (ShadowStatus::Match, 0)
+            );
+        }
+        for account in [Some("seat"), None] {
+            let check = agy.shadow_planned(&agy_launch(Some("low"), account));
+            assert_eq!(
+                (check.status, check.differs),
+                (
+                    ShadowStatus::Mismatch,
+                    vec!["effort", "effort_contradiction"]
+                )
+            );
+        }
+        let mut low = agy.clone();
+        low.resolved.effort = Some("low".into());
+        assert_eq!(
+            low.shadow_planned(&agy_launch(Some("low"), Some("seat")))
+                .differs,
+            vec!["effort", "effort_contradiction"]
+        );
         let evidence = strict
             .shadow_evidence(&planned(Some("seat"), "read"), None)
             .unwrap();

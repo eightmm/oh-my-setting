@@ -207,24 +207,48 @@ impl StrictRoute {
         self.resolved == *physical
     }
     /// Compare with the launch the transport is about to make. A field that
-    /// is not yet bound is unknown, never assumed equal.
+    /// is not yet bound is unknown, never assumed equal. An Antigravity
+    /// selector suffix and an explicit effort argument are both read; when
+    /// they disagree the launch is a recorded mismatch, never a match.
     pub fn shadow_planned(&self, launch: &PlannedLaunch) -> ShadowCheck {
+        let selector = (launch.provider == "antigravity")
+            .then(|| {
+                launch
+                    .model
+                    .as_deref()
+                    .and_then(native_model::agy_selector_effort)
+            })
+            .flatten();
+        let contradiction = matches!((selector, &launch.effort),
+            (Some(suffix), Some(argument)) if suffix != argument);
+        let effort = launch
+            .effort
+            .clone()
+            .or_else(|| selector.map(str::to_owned));
         let mut check = self.differences(
             &launch.provider,
             launch.model.as_deref(),
-            &launch.effort,
+            &effort,
             launch.account.as_deref(),
             &launch.access,
         );
         check.observation = "planned_launch";
+        if contradiction {
+            if !check.differs.contains(&"effort") {
+                check.differs.push("effort");
+            }
+            check.differs.push("effort_contradiction");
+            check.status = ShadowStatus::Mismatch;
+        }
         if let (Some(model), Some(account)) = (&launch.model, &launch.account) {
-            check.status = if self.matches_physical(&PhysicalRoute {
-                provider: launch.provider.clone(),
-                model: model.clone(),
-                effort: launch.effort.clone(),
-                account: account.clone(),
-                access: launch.access.clone(),
-            }) {
+            check.status = if check.differs.is_empty()
+                && self.matches_physical(&PhysicalRoute {
+                    provider: launch.provider.clone(),
+                    model: model.clone(),
+                    effort,
+                    account: account.clone(),
+                    access: launch.access.clone(),
+                }) {
                 ShadowStatus::Match
             } else {
                 ShadowStatus::Mismatch

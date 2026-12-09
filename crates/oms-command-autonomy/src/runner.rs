@@ -12,6 +12,9 @@ use std::time::Duration;
 
 const FEEDBACK_REPAIRS: &str = ".oms/feedback/repairs.jsonl";
 const LATE_RESULTS: &str = ".oms/plan/late-results.jsonl";
+/// Strict-route shadow evidence. Kept out of `PROGRESS` so it never consumes
+/// the ledger cap or changes a row that dispatch and recovery read.
+const STRICT_SHADOW: &str = ".oms/plan/strict-route-shadow.jsonl";
 const PATCH_LAND_WALL: Duration = Duration::from_secs(20 * 60);
 
 fn feedback_reference(task: &Value) -> Result<Option<String>> {
@@ -420,9 +423,13 @@ fn strict_route(ctx: &Context<'_>, role: &str, resolved: &ModelRoute) -> Option<
         // No plan-run surface pins an account; the launcher binds one later.
         account: None,
     };
-    ctx.services
-        .resolve_strict_route(&ctx.repo, &request, ctx.interrupted)
-        .unwrap_or_else(|error| Some(StrictRouteShadow::Unresolved(error.message)))
+    // A panicking host seam is evidence too; the payload is never recorded.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctx.services
+            .resolve_strict_route(&ctx.repo, &request, ctx.interrupted)
+    }))
+    .unwrap_or_else(|_| Err(Error::new(2, "strict route seam panicked")))
+    .unwrap_or_else(|error| Some(StrictRouteShadow::Unresolved(error.message)))
 }
 /// Compare the strict shadow route with the exact argv about to be sent.
 /// The result is evidence only; the call, its argv and environment are unchanged.
@@ -446,11 +453,30 @@ fn strict_preflight(
         // Strict routes are read-only; this launch writes, which is recorded.
         access: "write",
     };
-    ctx.services
-        .strict_route_preflight(strict, &launch, ctx.interrupted)
-        .unwrap_or_else(
-            |error| json!({"schema":1,"mode":"shadow","status":"unknown","reason":error.message}),
-        )
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctx.services
+            .strict_route_preflight(strict, &launch, ctx.interrupted)
+    }))
+    .unwrap_or_else(|_| Err(Error::new(2, "strict route preflight panicked")))
+    .unwrap_or_else(
+        |error| json!({"schema":1,"mode":"shadow","status":"unknown","reason":error.message}),
+    )
+}
+/// Best effort: a contended lock is skipped rather than waited on, and every
+/// failure (lock, cap, I/O) is discarded, so shadow evidence never delays,
+/// blocks or alters dispatch, settlement or recovery.
+fn record_strict_shadow(ctx: &Context<'_>, task: &Value, operation: &str, shadow: &Value) {
+    let row = json!({"schema":1,"kind":"strict-route-shadow","run_id":ctx.run_id,
+        "operation_id":operation,"plan_id":task["plan_id"],"task_id":task["id"],
+        "lease_id":task["lease_id"],"lease_epoch":task["lease_epoch"],
+        "strict_route":shadow,"ts":value::now()});
+    let Ok(_lock) = oms_lock::Settings::from_env()
+        .and_then(|settings| oms_lock::Lock::for_file(&ctx.state.join(STRICT_SHADOW), settings))
+        .and_then(|lock| lock.try_acquire())
+    else {
+        return;
+    };
+    let _ = ctx.append(STRICT_SHADOW, &row);
 }
 #[allow(clippy::too_many_arguments)]
 fn delegate(
@@ -533,11 +559,13 @@ fn delegate(
         dispatch = json!({"schema":1,"kind":"autopilot-worker-call","phase":"intent","owner_id":ctx.owner_id,"run_id":ctx.run_id,
             "operation_id":operation,"plan_id":task["plan_id"],"task_id":id,"task_sha256":crate::adaptive::worker_contract(task)?,
             "lease_id":task["lease_id"],"lease_epoch":task["lease_epoch"],"head":head,"route":route,"ts":value::now()});
-        if let Some(shadow) = &shadow {
-            dispatch["strict_route"] = shadow.clone();
-        }
         let _lock = ctx.lock(PROGRESS)?;
         ctx.append(PROGRESS, &dispatch)?;
+    }
+    // After the mandatory intent row; with no owner there is no intent row,
+    // and the evidence is still recorded here only.
+    if let Some(shadow) = &shadow {
+        record_strict_shadow(ctx, task, &operation, shadow);
     }
     let mut environment = vec![
         (
@@ -571,7 +599,7 @@ fn delegate(
             args.values["resume-repair-seed"].clone(),
         ));
     }
-    let mut output = invoke_provider(ctx, "peer-delegate", call, wall, environment)?;
+    let output = invoke_provider(ctx, "peer-delegate", call, wall, environment)?;
     if !dispatch.is_null() {
         dispatch["phase"] = "returned".into();
         dispatch["exit"] = output.code.into();
@@ -587,14 +615,6 @@ fn delegate(
         dispatch["ts"] = value::now().into();
         let _lock = ctx.lock(PROGRESS)?;
         ctx.append(PROGRESS, &dispatch)?;
-    }
-    // Shown only after failure classification read the provider's own text.
-    if let Some(shadow) = &shadow {
-        let line = format!(
-            "plan-run: strict-route shadow status={}\n",
-            value::text(shadow, "status")
-        );
-        output.stdout.splice(0..0, line.into_bytes());
     }
     let review = if output.code == 0 {
         crate::checkpoint(ctx.interrupted)?;
@@ -1796,12 +1816,13 @@ mod tests {
         launches: Mutex<Vec<String>>,
         classified: Mutex<Vec<String>>,
         seam_down: bool,
+        seam_panics: bool,
     }
     impl oms_command_plan::Services for Host {}
     impl Services for Host {
         fn invoke(&self, call: &Invocation, _: &AtomicBool) -> Result<CommandResult> {
             self.calls.lock().unwrap().push(call.clone());
-            Ok((1, b"peer output\n".to_vec(), Vec::new()))
+            Ok((1, b"peer output\n".to_vec(), b"peer error\n".to_vec()))
         }
         fn classify_autonomy_failure(&self, text: &str, exit: i32) -> Result<Value> {
             self.classified
@@ -1810,13 +1831,22 @@ mod tests {
                 .push(format!("{exit}:{text}"));
             Ok(json!({"code":"unknown_failure","retryable":false}))
         }
+        fn resolve_strict_route(
+            &self,
+            _: &Path,
+            _: &StrictRouteRequest<'_>,
+            _: &AtomicBool,
+        ) -> Result<Option<StrictRouteShadow>> {
+            assert!(!self.seam_panics, "resolve seam panicked");
+            Ok(None)
+        }
         fn strict_route_preflight(
             &self,
             strict: &StrictRouteShadow,
             launch: &PlannedLaunch<'_>,
             _: &AtomicBool,
         ) -> Result<Value> {
-            self.launches.lock().unwrap().push(format!(
+            let planned = format!(
                 "{}|{}|{}|{}|{:?}|{}",
                 launch.provider,
                 launch.model,
@@ -1824,7 +1854,10 @@ mod tests {
                 launch.role,
                 launch.account,
                 launch.access
-            ));
+            );
+            self.launches.lock().unwrap().push(planned);
+            // Panic outside any held lock so the fixture stays readable.
+            assert!(!self.seam_panics, "preflight seam panicked");
             if self.seam_down {
                 return Err(Error::new(2, "seam down"));
             }
@@ -1850,8 +1883,10 @@ mod tests {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
 
-    /// One delegation per strict shadow state: the provider launch, its argv
-    /// and environment never change; only evidence is added when opted in.
+    /// One delegation per strict shadow state: the provider launch, its argv,
+    /// environment, output, mandatory progress rows and the goal-drive failure
+    /// classification of the combined output never change; evidence lives
+    /// only in the best-effort shadow ledger.
     #[test]
     fn strict_shadow_records_evidence_without_changing_the_single_launch() {
         let dir = std::env::temp_dir().join(value::random("oms-runner-strict-").unwrap());
@@ -1869,21 +1904,61 @@ mod tests {
         let stop = AtomicBool::new(false);
         let resolved = StrictRouteShadow::Resolved(json!({"schema":2}));
         let unresolved = StrictRouteShadow::Unresolved("account_unbound_before_launch".into());
-        let cases: [(&str, Option<&StrictRouteShadow>, bool); 4] = [
-            ("legacy", None, false),
-            ("resolved", Some(&resolved), false),
-            ("unresolved", Some(&unresolved), false),
-            ("seam-down", Some(&resolved), true),
+        // (case, strict, seam down, seam panics, shadow ledger unwritable)
+        let cases: [(&str, Option<&StrictRouteShadow>, bool, bool, bool); 6] = [
+            ("legacy", None, false, false, false),
+            ("resolved", Some(&resolved), false, false, false),
+            ("unresolved", Some(&unresolved), false, false, false),
+            ("seam-down", Some(&resolved), true, false, false),
+            ("seam-panic", None, false, true, false),
+            ("ledger-blocked", Some(&resolved), false, false, true),
         ];
-        let mut launches = Vec::new();
-        for (case, (run, strict, seam_down)) in cases.into_iter().enumerate() {
+        let normalized = |rows: &[Value]| {
+            rows.iter()
+                .map(|row| {
+                    let mut row = row.clone();
+                    row["ts"] = Value::Null;
+                    value::canonical(&row).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let legacy = ModelRoute {
+            provider: "codex".into(),
+            model_class: "explicit".into(),
+            primary: "gpt-6.1-terra".into(),
+            fallback: String::new(),
+            effort: "medium".into(),
+            fallback_effort: String::new(),
+        };
+        let mut observed = Vec::new();
+        let mut shadow_rows = 0;
+        for (case, (run, strict, seam_down, seam_panics, blocked)) in cases.into_iter().enumerate()
+        {
             let host = Host {
                 seam_down,
+                seam_panics,
                 ..Host::default()
             };
             let mut ctx = Context::new(repo.clone(), repo.clone(), &host, &stop).unwrap();
             ctx.owner_id = "owner".into();
             ctx.run_id = "run".into();
+            let ledger = ctx.state.join(STRICT_SHADOW);
+            if blocked {
+                let _ = std::fs::remove_file(&ledger);
+                std::fs::create_dir(&ledger).unwrap();
+            }
+            // Both seams panic in one run: resolve becomes unresolved evidence,
+            // preflight becomes unknown evidence, and one dispatch follows.
+            let panicked = seam_panics.then(|| strict_route(&ctx, "builder", &legacy));
+            if let Some(panicked) = &panicked {
+                assert_eq!(
+                    panicked,
+                    &Some(StrictRouteShadow::Unresolved(
+                        "strict route seam panicked".into()
+                    ))
+                );
+            }
+            let strict = panicked.as_ref().map_or(strict, Option::as_ref);
             let (output, review) = delegate(
                 &ctx,
                 &args,
@@ -1901,63 +1976,75 @@ mod tests {
             let calls = host.calls.lock().unwrap().clone();
             assert_eq!(calls.len(), 1, "{run}: exactly one physical call");
             assert_eq!(calls[0].tool, "peer-delegate");
-            // Failure classification never sees the shadow evidence.
-            let classified = host.classified.lock().unwrap().clone();
-            assert_eq!(classified, ["1:peer output\n"], "{run}");
-            launches.push((
-                calls[0].args.clone(),
-                calls[0].environment.clone(),
-                classified,
-            ));
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(combined, "peer output\npeer error\n", "{run}");
+            // Serial and parallel goal-drive classify the combined output again.
+            let digest = crate::adaptive::classification(&ctx, &combined, output.code);
+            assert_eq!(
+                host.classified.lock().unwrap().clone(),
+                ["1:peer output\npeer error\n"; 2],
+                "{run}"
+            );
             let rows = ctx.rows(PROGRESS).unwrap();
             assert_eq!(rows.len(), 2 * (case + 1), "{run}");
-            let rows = &rows[2 * case..];
-            assert_eq!(rows[0]["route"], route, "{run}: route is never rewritten");
-            let stdout = String::from_utf8(output.stdout).unwrap();
+            let mandatory = &rows[2 * case..];
+            assert!(
+                mandatory.iter().all(|r| r.get("strict_route").is_none()),
+                "{run}"
+            );
+            observed.push((
+                calls[0].args.clone(),
+                calls[0].environment.clone(),
+                normalized(mandatory),
+                digest,
+            ));
             let checked = host.launches.lock().unwrap().clone();
-            match strict {
-                None => {
-                    assert!(checked.is_empty());
-                    assert!(rows.iter().all(|r| r.get("strict_route").is_none()));
-                    assert_eq!(stdout, "peer output\n");
-                }
-                Some(_) => {
-                    // The comparison reads the argv about to be sent; the
-                    // launcher binds the account later and always writes.
-                    assert_eq!(checked, ["codex|gpt-6.1-terra|medium|worker|None|write"]);
-                    let expected = match (run, seam_down) {
-                        (_, true) => {
-                            json!({"schema":1,"mode":"shadow","status":"unknown","reason":"seam down"})
-                        }
-                        ("unresolved", _) => json!({"schema":1,"mode":"shadow","status":"unknown",
-                            "reason":"account_unbound_before_launch"}),
-                        _ => json!({"schema":1,"mode":"shadow","status":"mismatch"}),
-                    };
-                    assert_eq!(rows[0]["strict_route"], expected, "{run}");
-                    assert_eq!(
-                        stdout,
-                        format!(
-                            "plan-run: strict-route shadow status={}\npeer output\n",
-                            value::text(&expected, "status")
-                        )
-                    );
-                }
+            let shadow = ctx.rows(STRICT_SHADOW).unwrap_or_default();
+            let Some(_) = strict else {
+                assert!(checked.is_empty());
+                assert!(shadow.is_empty());
+                continue;
+            };
+            // The comparison reads the argv about to be sent; the launcher
+            // binds the account later and always writes.
+            assert_eq!(checked, ["codex|gpt-6.1-terra|medium|worker|None|write"]);
+            if blocked {
+                assert!(ctx.rows(STRICT_SHADOW).is_err(), "{run}: append failed");
+                continue;
             }
+            shadow_rows += 1;
+            assert_eq!(shadow.len(), shadow_rows, "{run}");
+            let row = &shadow[shadow_rows - 1];
+            assert_eq!(
+                (&row["kind"], &row["operation_id"], &row["task_id"]),
+                (
+                    &json!("strict-route-shadow"),
+                    &json!("op_fixed"),
+                    &json!("t1")
+                )
+            );
+            let expected = match run {
+                "seam-down" => {
+                    json!({"schema":1,"mode":"shadow","status":"unknown","reason":"seam down"})
+                }
+                "seam-panic" => json!({"schema":1,"mode":"shadow","status":"unknown",
+                    "reason":"strict route preflight panicked"}),
+                "unresolved" => json!({"schema":1,"mode":"shadow","status":"unknown",
+                    "reason":"account_unbound_before_launch"}),
+                _ => json!({"schema":1,"mode":"shadow","status":"mismatch"}),
+            };
+            assert_eq!(row["strict_route"], expected, "{run}");
         }
         assert!(
-            launches.windows(2).all(|pair| pair[0] == pair[1]),
-            "strict shadow changed the physical argv, environment or failure input"
+            observed.windows(2).all(|pair| pair[0] == pair[1]),
+            "strict shadow changed the argv, environment, mandatory rows or failure digest"
         );
         let host = Host::default();
         let ctx = Context::new(repo.clone(), repo.clone(), &host, &stop).unwrap();
-        let legacy = ModelRoute {
-            provider: "codex".into(),
-            model_class: "explicit".into(),
-            primary: "gpt-6.1-terra".into(),
-            fallback: String::new(),
-            effort: "medium".into(),
-            fallback_effort: String::new(),
-        };
         // A host without a strict policy keeps the legacy path.
         assert_eq!(strict_route(&ctx, "", &legacy), None);
         std::fs::remove_dir_all(&repo).unwrap();

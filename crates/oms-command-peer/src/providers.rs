@@ -377,16 +377,12 @@ pub fn physical_model_argument(route: &Route) -> Option<String> {
     (route.model != "provider-default").then(|| cli_model(route, &route.model))
 }
 
-/// Effort the existing transport would request, without a call. Antigravity
-/// serves the effort its exact selector encodes; `None` means omitted.
+/// Explicit effort argument the existing transport would pass, without a
+/// call; `None` means omitted. An Antigravity selector suffix is part of the
+/// model argument and is read from it separately, never merged here.
 pub fn physical_effort_argument(route: &Route) -> Option<String> {
-    if route.provider == "antigravity" {
-        physical_model_argument(route)
-            .and_then(|model| crate::native_model::agy_selector_effort(&model).map(str::to_owned))
-    } else {
-        let effort = crate::native_model::normalized_effort(&route.effort);
-        (!effort.is_empty()).then(|| effort.to_owned())
-    }
+    let effort = crate::native_model::normalized_effort(&route.effort);
+    (!effort.is_empty()).then(|| effort.to_owned())
 }
 
 fn antigravity_catalog() -> Option<BTreeSet<String>> {
@@ -5148,6 +5144,27 @@ mod bridge_route_tests {
             // Strict shadow preflight reads the same physical effort the argv carries.
             assert_eq!(physical_effort_argument(&tier_agy).as_deref(), Some("high"));
             assert_eq!(command.selected_effort.as_deref(), Some("high"));
+            // A suffixed selector with a contradictory effort sends both; the
+            // helpers report each argv value so the comparison sees both.
+            let contradictory =
+                resolve_route(source, "agy", "gemini-4-carbon-high", "low", "worker").unwrap();
+            let command = transport(&contradictory, b"inspect", source, false, 30).unwrap();
+            let option = |flag: &str| {
+                command
+                    .argv
+                    .windows(2)
+                    .find(|w| w[0] == flag)
+                    .and_then(|w| w[1].to_str().map(str::to_owned))
+            };
+            assert_eq!(
+                (option("--model"), option("--effort")),
+                (
+                    physical_model_argument(&contradictory),
+                    physical_effort_argument(&contradictory)
+                )
+            );
+            assert_eq!(option("--effort").as_deref(), Some("low"));
+            assert_eq!(option("--model").as_deref(), Some("gemini-4-carbon-high"));
             assert!(!tier_agy.explicit);
             let tier_agy_override = resolve_route(source, "agy", "", "medium", "reviewer").unwrap();
             assert_eq!(tier_agy_override.model, "gemini-4-carbon");

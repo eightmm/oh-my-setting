@@ -5827,6 +5827,38 @@ mod tests {
                 &serde_json::json!(["model"])
             )
         );
+        // An exact selector with a contradictory explicit effort names the
+        // same entry, and the launch carrying both is recorded as a mismatch.
+        let contradictory = pinned(&model_route("antigravity", "gemini-4-carbon-high", "low"));
+        assert_eq!(contradictory, agy);
+        let contradiction = preflight(
+            &contradictory,
+            ("antigravity", "gemini-4-carbon-high", "low"),
+            Some("seat"),
+            "read",
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                &contradiction["status"],
+                &contradiction["planned"]["differs"]
+            ),
+            (
+                &serde_json::json!("mismatch"),
+                &serde_json::json!(["effort", "effort_contradiction"])
+            ),
+            "{contradiction}"
+        );
+        assert_eq!(
+            preflight(
+                &agy,
+                ("antigravity", "gemini-4-carbon-high", ""),
+                Some("seat"),
+                "read"
+            )
+            .unwrap()["status"],
+            "match"
+        );
         // A Claude family alias has no exact selector: unresolved, no fallback.
         let alias = pinned(&legacy("claude", "opus", "high"));
         assert!(
