@@ -1151,8 +1151,10 @@ pub(crate) fn execute_with(ctx: &Context<'_>, args: &Args, retained: bool) -> Re
             "--synthesis-json".into(),
             "--artifact-dir".into(),
             council_dir.as_os_str().to_owned(),
-            "--prompt".into(),
-            question.clone().into(),
+            // The packet, spec and prior plan can outgrow Linux's per-argument
+            // limit (128 KiB), so the child reads the published private copy.
+            "--prompt-file".into(),
+            ctx.state.join(&question_path).into_os_string(),
         ];
         if composition.rounds > 0 {
             council_args.extend([
@@ -1208,8 +1210,8 @@ pub(crate) fn execute_with(ctx: &Context<'_>, args: &Args, retained: bool) -> Re
         planner.clone().into(),
         "--operation".into(),
         "plan".into(),
-        "--prompt".into(),
-        prompt.clone().into(),
+        "--prompt-file".into(),
+        planner_dir.join("question.md").into_os_string(),
         "--artifact-dir".into(),
         planner_dir.as_os_str().to_owned(),
         "--output-json".into(),
