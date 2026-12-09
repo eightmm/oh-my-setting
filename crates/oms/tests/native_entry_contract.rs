@@ -3315,6 +3315,11 @@ fn native_autopilot_holds_the_second_failed_candidate() {
 }
 
 #[test]
+fn native_autopilot_continues_after_repaired_candidate_closed_before_review() {
+    unattended_candidate("closed-before-review");
+}
+
+#[test]
 fn native_autopilot_holds_an_unanchored_candidate_finding() {
     unattended_candidate("stale-finding");
 }
@@ -3366,6 +3371,12 @@ fn native_autopilot_replays_an_old_pass_only_to_close_its_base_drift_reservation
 
 fn unattended_candidate(mode: &str) {
     use std::os::unix::fs::PermissionsExt;
+    let close_before_review = mode == "closed-before-review";
+    let mode = if close_before_review {
+        "second-failure"
+    } else {
+        mode
+    };
     let f = Landing::new();
     f.provider_config();
     std::fs::create_dir(f.repo.join("tests")).unwrap();
@@ -4136,6 +4147,29 @@ if role=='review' and mode=='cancelled-seat':
                 .any(|r| r["kind"] == "autopilot-worker-call" && r["operation_id"] == repair_op)
         );
         assert_eq!(f.git(&["rev-parse", "HEAD"]), base);
+        if close_before_review {
+            let progress_path = f.repo.join(".oms/plan/progress.jsonl");
+            let current = rows(&progress_path);
+            let second_review = current
+                .iter()
+                .find(|r| {
+                    r["kind"] == "autopilot-candidate-review-reserved"
+                        && r["binding"]["operation_id"] == repair_op
+                })
+                .unwrap()["operation_id"]
+                .clone();
+            let retained: Vec<_> = current
+                .into_iter()
+                .filter(|r| r["operation_id"] != second_review)
+                .collect();
+            write_native_rows(&progress_path, &retained);
+            let index_path = f.repo.join(".oms/artifacts/index.jsonl");
+            let retained: Vec<_> = rows(&index_path)
+                .into_iter()
+                .filter(|r| r["operation_id"] != second_review)
+                .collect();
+            write_native_rows(&index_path, &retained);
+        }
         let lease = plan["tasks"]["t1"]["lease_id"].as_str().unwrap();
         let (code, out, err) = invoke(&[
             "agent-plan",
