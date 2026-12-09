@@ -163,11 +163,15 @@ impl<'a> Git<'a> {
             .map(|s| s.trim_end_matches(['\n', '\r']).into())
             .map_err(|_| Error::new(2, "Git returned non-UTF-8 metadata"))
     }
+    /// Exit 0; a child that exited 130 was cancelled, never a negative answer.
     pub fn succeeds(&self, args: &[&str]) -> Result<bool> {
-        Ok(self
+        match self
             .output(&args.iter().map(OsStr::new).collect::<Vec<_>>(), None, &[])?
             .code
-            == 0)
+        {
+            130 => Err(Error::new(130, "Git interrupted")),
+            code => Ok(code == 0),
+        }
     }
     pub fn commit(&self, name: &str) -> Result<String> {
         require(

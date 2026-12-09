@@ -6175,6 +6175,10 @@ struct ExactHeadCrash {
 
 impl ExactHeadCrash {
     fn new(pinned: bool) -> Self {
+        Self::landed(pinned, "true", None)
+    }
+    /// Land with `gate`; `exit` is its status, or `None` when land dies.
+    fn landed(pinned: bool, gate: &str, exit: Option<i32>) -> Self {
         let iso = Isolated::new();
         let (repo, bare) = iso.with_github_remote("recon");
         let main_before = iso.git_out(&bare, &["rev-parse", "refs/heads/main"]);
@@ -6250,14 +6254,17 @@ case "$1 $2" in
             f.head.as_str(),
             "--merge",
             "--gate",
-            "true",
+            gate,
             "--ignore-siblings",
             "--no-update",
         ]);
-        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let landed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             f.iso.run_with_services("land", &f.repo, &args, &f.env())
         }));
-        assert!(crashed.is_err(), "land was expected to die: {crashed:?}");
+        match exit {
+            None => assert!(landed.is_err(), "land was expected to die: {landed:?}"),
+            Some(code) => assert_eq!(landed.as_ref().map(|r| r.0).ok(), Some(code), "{landed:?}"),
+        }
         let mut exclude = fs::read_to_string(f.repo.join(".git/info/exclude")).unwrap_or_default();
         exclude.push_str(".oms/\n");
         fs::write(f.repo.join(".git/info/exclude"), exclude).unwrap();
@@ -6319,6 +6326,11 @@ case "$1 $2" in
         fs::write(&path, intent.json(false).unwrap()).unwrap();
         strip_group_world_write(&self.repo.join(".oms"));
         oms_command_landing::review::immutable_digest(&intent).unwrap()
+    }
+    /// An intent completed for PR 8 instead (the same immutable digest).
+    fn pr8(intent: &mut V) {
+        intent.set("pr_number", 8usize);
+        intent.set("pr_url", "https://github.com/owner/recon/pull/8");
     }
     fn env(&self) -> [(&str, &str); 2] {
         [
@@ -6542,7 +6554,7 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
     ] {
         assert_eq!(f.observe(branch, pr, Some(&stamp)).1, observed);
     }
-    assert_eq!(f.write_intent(|i| i.set("pr_number", 8usize)), f.intent);
+    assert_eq!(f.write_intent(ExactHeadCrash::pr8), f.intent);
     assert_eq!(
         f.observe("feature", "8", Some(&stamp)).1,
         r#"IdentityChanged { reason: "frozen-identity-mismatch" }"#
@@ -6649,7 +6661,33 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
         );
     }
     assert_eq!(fs::read_to_string(&f.log).unwrap(), calls);
+    // Land accepts `--expected-head` in any case and skips the push; the CLI
+    // accepts that receipt too, while a frozen owner requires the exact head.
+    let mut row = V::parse(&saved).unwrap();
+    row.set("expected_head", f.head.to_ascii_uppercase());
+    fs::write(&path, row.json(false).unwrap()).unwrap();
+    assert_eq!(
+        f.reconcile(),
+        (0, Some("verified".into()), Some("same-tree".into()))
+    );
+    assert_eq!(f.observe("feature", "7", Some(&stamp)).1, changed);
     fs::write(&path, &saved).unwrap();
+    // A merged PR without a workflow run stays unverified.
+    let run = fs::read_to_string(home.join("gh.run")).unwrap();
+    fs::write(home.join("gh.run"), r#"{"workflow_runs":[]}"#).unwrap();
+    assert_eq!(
+        f.reconcile(),
+        (
+            1,
+            Some("unverified".into()),
+            Some("pr-ci-unverified".into())
+        )
+    );
+    assert_eq!(
+        f.observe("feature", "7", Some(&stamp)).1,
+        r#"Unknown { reason: "pr-ci-unverified" }"#
+    );
+    fs::write(home.join("gh.run"), run).unwrap();
     // A re-pointed destination is never the frozen repository.
     assert_eq!(
         f.observe_in("owner/other", "feature", "7", &f.intent, Some(&stamp))
@@ -6737,6 +6775,10 @@ fn land_reconcile_observes_a_pinned_exact_head_merge_crash_read_only() {
     };
     assert_eq!(cancelled("view-130", ""), (130, 130));
     assert_eq!(cancelled("git-130", "cat-file"), (130, 130));
+    // Repository guard and intent reads too; the CLI never reads the intent.
+    assert_eq!(cancelled("git-130", "--git-common-dir"), (130, 130));
+    assert_eq!(cancelled("git-130", "--name-only"), (130, 130));
+    assert_eq!(cancelled("git-130", "check-ignore"), (0, 130));
     assert_eq!(
         f.reconcile(),
         (0, Some("verified".into()), Some("same-tree".into()))
@@ -6799,6 +6841,13 @@ fn land_delivery_observation_classifies_the_open_pr_before_dispatch() {
     )
     .unwrap();
     assert_eq!(observe(), r#"Pending { reason: "pr-ci-pending" }"#);
+    // Actions has not yet created the run for a freshly published PR.
+    fs::write(f.iso.home.path().join("gh.run"), r#"{"workflow_runs":[]}"#).unwrap();
+    assert_eq!(observe(), r#"Pending { reason: "pr-ci-pending" }"#);
+    for malformed in [r#"{}"#, r#"{"workflow_runs":{}}"#] {
+        fs::write(f.iso.home.path().join("gh.run"), malformed).unwrap();
+        assert_eq!(observe(), r#"Unknown { reason: "pr-ci-unverified" }"#);
+    }
     fs::write(
         f.iso.home.path().join("gh.run"),
         run.replace("success", "failure"),
@@ -6872,13 +6921,53 @@ fn land_delivery_observation_classifies_the_open_pr_before_dispatch() {
     }
     fs::remove_file(f.intent_path()).unwrap();
     assert_eq!(observe(), r#"Unknown { reason: "intent-unreadable" }"#);
+    // The PR URL is outside the immutable digest but still bound.
+    let evil = |i: &mut V| i.set("pr_url", "https://evil.example/pull/999");
+    assert_eq!(f.write_intent(evil), f.intent);
+    assert_eq!(observe(), changed("intent-mismatch"));
     assert_eq!(f.write_intent(|_| {}), f.intent);
+    // The remote's fetch and push URLs must be the intent's exact URLs.
+    let url = |args: &[&str]| f.iso.git(&f.repo, args);
+    for (fetch, push) in [
+        (
+            "https://github.com/attacker/other.git",
+            "https://github.com/owner/recon.git",
+        ),
+        (
+            "git@github.com:owner/recon.git",
+            "git@github.com:owner/recon.git",
+        ),
+        (
+            "https://github.com/owner/recon.git",
+            "https://github.com/owner/recon",
+        ),
+    ] {
+        url(&["remote", "set-url", "origin", fetch]);
+        url(&["config", "remote.origin.pushurl", push]);
+        assert_eq!(observe(), changed("destination-changed"), "{fetch} {push}");
+    }
+    url(&["config", "--unset", "remote.origin.pushurl"]);
+    url(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/owner/recon.git",
+    ]);
     fs::write(f.repo.join("feat.txt"), "dirty\n").unwrap();
     assert_eq!(
         observe(),
         r#"IdentityChanged { reason: "local-tree-changed" }"#
     );
     f.iso.git(&f.repo, &["checkout", "-q", "--", "feat.txt"]);
+    // A staged change is dirty even when the worktree matches HEAD.
+    fs::write(f.repo.join("staged.txt"), "staged\n").unwrap();
+    f.iso.git(&f.repo, &["add", "staged.txt"]);
+    fs::remove_file(f.repo.join("staged.txt")).unwrap();
+    assert_eq!(
+        observe(),
+        r#"IdentityChanged { reason: "local-tree-changed" }"#
+    );
+    f.iso.git(&f.repo, &["reset", "-q"]);
     f.iso
         .git(&f.repo, &["checkout", "-q", "--detach", "HEAD~1"]);
     assert_eq!(
@@ -6899,6 +6988,49 @@ fn land_delivery_observation_classifies_the_open_pr_before_dispatch() {
             .count(),
         1
     );
+}
+
+#[test]
+fn land_delivery_observation_parks_a_land_stopped_before_its_pr_binding() {
+    // Before `land_pr`, a real receipt names neither the head branch nor the
+    // PR; only the request stamp binds them, so the frozen fields decide it.
+    for (gate, exit, observed) in [
+        ("kill -KILL $PPID", None, "merge-not-requested"),
+        ("exit 1", Some(1), "receipt-state-unaccepted"),
+    ] {
+        let f = ExactHeadCrash::landed(true, gate, exit);
+        let row = V::parse(&fs::read(f.receipt_path()).unwrap()).unwrap();
+        assert!(
+            !row.has("head_branch") && !row.has("pr_number") && !row.has("merge"),
+            "{gate}: {row:?}"
+        );
+        assert_eq!(row.get("expected_head").text(), Some(f.head.as_str()));
+        let stamp = row.get("request").text().unwrap();
+        let calls = fs::read_to_string(&f.log).unwrap();
+        assert_eq!(
+            f.observe("feature", "7", Some(stamp)),
+            (0, format!("Unknown {{ reason: \"{observed}\" }}")),
+            "{gate}"
+        );
+        // Another frozen PR still differs from the stamp.
+        assert_eq!(f.write_intent(ExactHeadCrash::pr8), f.intent);
+        assert_eq!(
+            f.observe("feature", "8", Some(stamp)).1,
+            r#"IdentityChanged { reason: "request-identity-mismatch" }"#,
+            "{gate}"
+        );
+        // A recorded head branch must still be the frozen one.
+        f.write_intent(|_| {});
+        let mut moved = row.clone();
+        moved.set("head_branch", "other");
+        fs::write(f.receipt_path(), moved.json(false).unwrap()).unwrap();
+        assert_eq!(
+            f.observe("feature", "7", Some(stamp)).1,
+            r#"IdentityChanged { reason: "request-identity-mismatch" }"#,
+            "{gate}"
+        );
+        assert_eq!(fs::read_to_string(&f.log).unwrap(), calls, "{gate}");
+    }
 }
 
 #[test]

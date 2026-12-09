@@ -93,6 +93,7 @@ fn canonical_pr_number(value: &V) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn verified_request_shape(
     row: &V,
+    unrecorded_pr: Option<String>,
     head: &str,
     stamp: &str,
     destination: &str,
@@ -105,7 +106,7 @@ fn verified_request_shape(
     if delivery::request_stamp(head, &unflagged)? == stamp {
         return Ok(Some(RequestShape::Unflagged));
     }
-    if let Some(number) = canonical_pr_number(row.get("pr_number")) {
+    if let Some(number) = canonical_pr_number(row.get("pr_number")).or(unrecorded_pr) {
         let shape = RequestShape::Pinned(number);
         let pinned = shape.parts(destination, remote, target, gate, head_branch);
         if delivery::request_stamp(head, &pinned)? == stamp {
@@ -458,12 +459,14 @@ pub fn observe_delivery(
 }
 
 /// Bind the frozen publication to local state before any GitHub call: the
-/// DL-00 intent digest and its head, tree, base and PR; before a dispatch
-/// also the checkout, which the land dispatch will publish from.
+/// DL-00 intent digest and its head, tree, base, PR and exact remote URLs;
+/// before a dispatch also the checkout, which the land dispatch will publish from.
+#[allow(clippy::too_many_arguments)]
 fn bind_local(
     git: &Git<'_>,
     head: &str,
     remote: &str,
+    destination: &str,
     target: &str,
     repository: &str,
     frozen: &Frozen<'_>,
@@ -496,8 +499,24 @@ fn bind_local(
             reason: "intent-not-published",
         }));
     }
-    if intent.get("pr_number").py() != frozen.pr_number.to_string() {
+    // The PR URL is outside the immutable digest; only its canonical form binds.
+    let number = frozen.pr_number;
+    if intent.get("pr_number").py() != number.to_string()
+        || string(&intent, "pr_url") != format!("https://github.com/{repository}/pull/{number}")
+    {
         return Ok(Some(D::refused("intent-mismatch")));
+    }
+    // Land fetches through the fetch URL and pushes through the push URL.
+    let fetch = match git.text(&["remote", "get-url", "--all", remote]) {
+        Ok(fetch) => fetch,
+        Err(e) if e.code == 130 => return Err(e),
+        Err(_) => {
+            crate::check(git.interrupted)?;
+            return Ok(Some(D::refused("destination-unreadable")));
+        }
+    };
+    if fetch != string(&intent, "fetch_url") || destination != string(&intent, "push_url") {
+        return Ok(Some(D::refused("destination-changed")));
     }
     let object = format!("{head}^{{tree}}");
     let args = [
@@ -536,7 +555,7 @@ fn bind_local(
 }
 
 /// The checkout a land dispatch publishes from: HEAD at the reviewed head
-/// with no tracked change.
+/// with no tracked change in the worktree or the index.
 fn local_checkout(git: &Git<'_>, head: &str) -> Result<Option<DeliveryObservation>> {
     use DeliveryObservation as D;
     let local = match git.commit("HEAD") {
@@ -552,21 +571,23 @@ fn local_checkout(git: &Git<'_>, head: &str) -> Result<Option<DeliveryObservatio
     if local != head {
         return Ok(Some(D::refused("local-head-moved")));
     }
-    let args = [
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--quiet",
-        "HEAD",
-        "--",
-    ];
-    Ok(match probe(git, &args, &[])? {
-        Some(0) => None,
-        Some(1) => Some(D::refused("local-tree-changed")),
-        _ => Some(D::Unknown {
-            reason: "local-tree-unreadable",
-        }),
-    })
+    for cached in [false, true] {
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--quiet"];
+        if cached {
+            args.push("--cached");
+        }
+        args.extend(["HEAD", "--"]);
+        match probe(git, &args, &[])? {
+            Some(0) => {}
+            Some(1) => return Ok(Some(D::refused("local-tree-changed"))),
+            _ => {
+                return Ok(Some(D::Unknown {
+                    reason: "local-tree-unreadable",
+                }));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Classify an open PR at the frozen head. No receipt proves a dispatch here,
@@ -607,7 +628,7 @@ fn open_at_head(
             run_id: evidence.get("run_id").py(),
             attempt: evidence.get("attempt").py(),
         },
-        ci::ReconciledCi::Pending => D::refused("pr-ci-pending"),
+        ci::ReconciledCi::NotStarted | ci::ReconciledCi::Pending => D::refused("pr-ci-pending"),
         ci::ReconciledCi::NotFull => D::Unknown {
             reason: "ci-not-full",
         },
@@ -762,6 +783,7 @@ fn observe(
             git,
             head,
             remote,
+            &destination,
             target,
             repository,
             frozen,
@@ -845,7 +867,10 @@ fn observe(
     // the reviewed head. The base then comes from the successful gate.
     let push_skipped = matches!(row.get("push"), V::Obj(fields) if fields.len() == 1)
         && row.get("push").get("rc").text() == Some("pending")
-        && row.get("expected_head").text() == Some(head)
+        && row
+            .get("expected_head")
+            .text()
+            .is_some_and(|expected| expected.eq_ignore_ascii_case(head))
         && row
             .get("gate")
             .get("base")
@@ -889,6 +914,16 @@ fn observe(
         R,
         "receipt-identity-mismatch"
     );
+    // Before `land_pr` a real receipt records neither the head branch nor the
+    // PR; for a typed owner the request stamp must then bind the frozen ones.
+    let unbound = frozen.filter(|_| !shape_accepted);
+    let head_branch = match unbound {
+        Some(frozen) if !row.has("head_branch") => frozen.head_branch.to_owned(),
+        _ => head_branch,
+    };
+    let unrecorded_pr = unbound
+        .filter(|_| !row.has("pr_number"))
+        .map(|frozen| frozen.pr_number.to_string());
     need!(
         head_branch.len() <= 255
             && !head_branch.is_empty()
@@ -904,6 +939,7 @@ fn observe(
         c,
         verified_request_shape(
             &row,
+            unrecorded_pr,
             head,
             &stamp,
             &destination,
@@ -933,7 +969,7 @@ fn observe(
     );
     if let Some(frozen) = frozen {
         need!(
-            string(&row, "head_branch") == frozen.head_branch
+            head_branch == frozen.head_branch
                 && shape == RequestShape::Pinned(frozen.pr_number.to_string())
                 && row.get("expected_head").text() == Some(head),
             R,
@@ -1123,6 +1159,14 @@ fn observe(
     );
     let evidence = match evidence {
         ci::ReconciledCi::Full(evidence) => evidence,
+        // Without a run, a merged PR is not proven delivered.
+        ci::ReconciledCi::NotStarted => {
+            return Ok(Err(Refusal {
+                verdict: U,
+                reason: "pr-ci-unverified",
+                typed: None,
+            }));
+        }
         ci::ReconciledCi::Pending => {
             return Ok(Err(Refusal {
                 verdict: U,
@@ -1221,6 +1265,7 @@ mod tests {
         assert_eq!(
             verified_request_shape(
                 &no_pr,
+                None,
                 &head,
                 &unflagged_stamp,
                 DEST,
@@ -1236,6 +1281,7 @@ mod tests {
         assert_eq!(
             verified_request_shape(
                 &with_pr,
+                None,
                 &head,
                 &unflagged_stamp,
                 DEST,
@@ -1250,6 +1296,7 @@ mod tests {
         assert_eq!(
             verified_request_shape(
                 &with_pr,
+                None,
                 &head,
                 &pinned_stamp,
                 DEST,
@@ -1275,6 +1322,7 @@ mod tests {
             assert_eq!(
                 verified_request_shape(
                     &bad,
+                    None,
                     &head,
                     &pinned_stamp,
                     DEST,
@@ -1293,6 +1341,7 @@ mod tests {
         assert_eq!(
             verified_request_shape(
                 &with_pr,
+                None,
                 &head,
                 &pinned_stamp,
                 "https://github.com/owner/other.git",
@@ -1307,6 +1356,7 @@ mod tests {
         assert_eq!(
             verified_request_shape(
                 &with_pr,
+                None,
                 &head,
                 &pinned_stamp,
                 DEST,
@@ -1321,6 +1371,7 @@ mod tests {
         assert_eq!(
             verified_request_shape(
                 &with_pr,
+                None,
                 &head,
                 &pinned_stamp,
                 DEST,
@@ -1335,6 +1386,7 @@ mod tests {
         assert_eq!(
             verified_request_shape(
                 &with_pr,
+                None,
                 &head,
                 &pinned_stamp,
                 DEST,
@@ -1349,6 +1401,7 @@ mod tests {
         assert_eq!(
             verified_request_shape(
                 &with_pr,
+                None,
                 &head,
                 &pinned_stamp,
                 DEST,
@@ -1409,6 +1462,7 @@ mod tests {
         let unflagged_ok = make_row(&unflagged_pred, &unflagged_succ, Some(849));
         let shape = verified_request_shape(
             &unflagged_ok,
+            None,
             &head,
             &unflagged_pred,
             DEST,
@@ -1445,6 +1499,7 @@ mod tests {
         let pinned_ok = make_row(&pinned_pred, &pinned_succ, Some(849));
         let pinned_shape = verified_request_shape(
             &pinned_ok,
+            None,
             &head,
             &pinned_pred,
             DEST,
@@ -1505,6 +1560,7 @@ mod tests {
         assert_eq!(
             verified_request_shape(
                 &pinned_no_pr,
+                None,
                 &head,
                 &pinned_pred,
                 DEST,
