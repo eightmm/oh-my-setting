@@ -371,6 +371,12 @@ fn cli_model(route: &Route, model: &str) -> String {
     }
 }
 
+/// Model argument that the existing transport would pass, without a call.
+/// `None` means the transport omits the model argument.
+pub fn physical_model_argument(route: &Route) -> Option<String> {
+    (route.model != "provider-default").then(|| cli_model(route, &route.model))
+}
+
 fn antigravity_catalog() -> Option<BTreeSet<String>> {
     let dir = nonempty_env("OMS_CAPABILITY_DIR")
         .map(PathBuf::from)
@@ -5117,6 +5123,10 @@ mod bridge_route_tests {
             assert_eq!(tier_agy.model, "gemini-4-carbon");
             assert_eq!(tier_agy.effort, "high");
             let command = transport(&tier_agy, b"inspect", source, false, 30).unwrap();
+            assert_eq!(
+                physical_model_argument(&tier_agy).as_deref(),
+                Some("gemini-4-carbon-high")
+            );
             assert!(
                 command
                     .argv

@@ -868,17 +868,18 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
         section: &str,
         interrupted: &AtomicBool,
     ) -> oms_command_autonomy::Result<Value> {
-        if !["acceptance", "ci", "metrics"].contains(&section) {
+        if !["acceptance", "ci", "metrics", "reviews"].contains(&section) {
             return Err(autonomy_error(2, "native discovery section unavailable"));
         }
-        if section == "metrics" && interrupted.load(Ordering::Acquire) {
+        let projected = ["metrics", "reviews"].contains(&section);
+        if projected && interrupted.load(Ordering::Acquire) {
             return Err(autonomy_error(130, "interrupted"));
         }
         let services =
             crate::services_runtime::RuntimeServices::new(self.interrupted, &self.source)
                 .map_err(|e| autonomy_error(2, e))?;
         let roots = oms_runtime::Services::resolve_roots(&services, repo, repo.as_os_str());
-        if section == "metrics" {
+        if projected {
             if interrupted.load(Ordering::Acquire) {
                 return Err(autonomy_error(130, "interrupted"));
             }
@@ -887,7 +888,17 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
                 .iter()
                 .find(|(name, _)| *name == section)
                 .map(|(_, cap)| *cap)
-                .ok_or_else(|| autonomy_error(2, "metrics discovery budget unavailable"))?;
+                .ok_or_else(|| autonomy_error(2, "discovery budget unavailable"))?;
+            if section == "reviews" {
+                return oms_command_peer::review_discovery(
+                    &roots.execution_repo,
+                    &roots.state_repo,
+                    self,
+                    cap,
+                    interrupted,
+                )
+                .map_err(|e| autonomy_error(e.code, e.message));
+            }
             return oms_panel_core::metrics::discovery(
                 &roots.execution_repo,
                 &roots.state_repo,
@@ -8114,10 +8125,11 @@ done
         let control = services(&stop, repo.path(), Vec::new());
         let read = || control.discovery_section(repo.path(), "metrics", &stop);
         assert_eq!(read().unwrap()["status"], "unavailable");
-        assert!(
+        assert_eq!(
             control
                 .discovery_section(repo.path(), "reviews", &stop)
-                .is_err()
+                .unwrap()["reason"],
+            "no recorded review artifacts"
         );
 
         let ledger = oms_command_operations::event_path(&state);
@@ -8401,6 +8413,184 @@ done
     }
 
     #[test]
+    fn autonomy_reviews_discovery_binds_findings_to_current_sources() {
+        use oms_command_peer::storage::hash;
+        if std::env::var_os("OMS_REVIEWS_DISCOVERY_FIXTURE").is_none() {
+            let state = Tmp::repo(&[("state", "fixture")]);
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "services_control::tests::autonomy_reviews_discovery_binds_findings_to_current_sources",
+                    "--nocapture",
+                ])
+                .env("OMS_REVIEWS_DISCOVERY_FIXTURE", "1")
+                .env("OMS_STATE_REPO", state.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stdout}{stderr}");
+            assert!(stdout.contains("1 passed;"), "{stdout}{stderr}");
+            return;
+        }
+        let repo = Tmp::repo(&[("a", "alpha\n"), ("b", "beta\n")]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let control = services(&stop, repo.path(), Vec::new());
+        let read = || control.discovery_section(repo.path(), "reviews", &stop);
+        // The consumer's own packet validator accepts each producer shape.
+        let packet = |reviews: &Value| {
+            let mut packet = serde_json::json!({"schema": 1, "sections": {}, "bytes": 0});
+            for (name, _) in oms_command_autonomy::discovery::BUDGETS {
+                packet["sections"][name] = serde_json::json!({
+                    "status": "unavailable", "reason": "fixture", "coverage": {}, "items": [],
+                });
+            }
+            packet["sections"]["reviews"] = reviews.clone();
+            oms_command_autonomy::discovery::validate_packet(&packet)
+        };
+        let missing = read().unwrap();
+        packet(&missing).unwrap();
+        assert_eq!(missing["status"], "unavailable", "{missing}");
+        assert_eq!(missing["reason"], "no recorded review artifacts");
+
+        let dir = repo.path().join(".oms/artifacts/review");
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = read().unwrap();
+        assert_eq!(empty["status"], "available", "{empty}");
+        assert_eq!(empty["items"], serde_json::json!([]));
+        assert_eq!(empty["coverage"]["complete"], true, "{empty}");
+
+        let diff = "d".repeat(64);
+        std::fs::write(
+            dir.join("_scope-run1.json"),
+            serde_json::json!({"diff_sha256": diff}).to_string(),
+        )
+        .unwrap();
+        let finding = |id: &str, file: &str, source: Option<String>, run: &str, summary: &str| {
+            serde_json::json!({
+                "schema": 1, "kind": "review-finding", "id": id, "run": run, "seat": "codex",
+                "scope": format!("_scope-{run}.json"), "diff_sha256": diff,
+                "ts": "2026-12-01T00:00:00Z", "file": file, "line": 1, "severity": "blocking",
+                "summary": summary, "source_sha256": source,
+            })
+            .to_string()
+        };
+        let sensitive = concat!("gh", "p_abcdefghijklmnopqrstuvwxyz012345");
+        let rows = [
+            finding(
+                "f-aaaaaaaaaaaa",
+                "a",
+                Some(hash(b"alpha\n")),
+                "run1",
+                "current",
+            ),
+            finding("f-bbbbbbbbbbbb", "b", Some(hash(b"old\n")), "run1", "stale"),
+            finding("f-cccccccccccc", "../escape", None, "run1", "invalid ref"),
+            finding("f-dddddddddddd", "a", None, "run1", "no digest"),
+            finding(
+                "f-eeeeeeeeeeee",
+                "a",
+                Some(hash(b"alpha\n")),
+                "run2",
+                "unbound",
+            ),
+            finding("f-ffffffffffff", "a", None, "run1", sensitive),
+        ];
+        std::fs::write(dir.join("_findings-run1.jsonl"), rows.join("\n") + "\n").unwrap();
+        let section = read().unwrap();
+        assert_eq!(section["status"], "available", "{section}");
+        packet(&section).unwrap();
+        let coverage = &section["coverage"];
+        assert_eq!(
+            coverage["complete"], false,
+            "invalid and unsafe rows are gaps"
+        );
+        assert_eq!(coverage["findings"]["scanned"], 6);
+        assert_eq!(coverage["findings"]["invalid"], 1);
+        assert_eq!(coverage["findings"]["unsafe"], 1);
+        assert_eq!(coverage["findings"]["scope_unbound"], 1);
+        let raw = section.to_string();
+        assert!(!raw.contains(sensitive) && !raw.contains("escape"));
+        let item = |id: &str| {
+            section["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["finding_id"] == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} missing from {section}"))
+        };
+        for (id, basis, reason) in [
+            ("f-aaaaaaaaaaaa", "current", "cited_source_unchanged"),
+            ("f-bbbbbbbbbbbb", "stale", "cited_source_changed"),
+            ("f-dddddddddddd", "unknown", "no_bound_source_digest"),
+            ("f-eeeeeeeeeeee", "unknown", "review_scope_unbound"),
+        ] {
+            let row = item(id);
+            assert_eq!(
+                (row["basis"].as_str(), row["basis_reason"].as_str()),
+                (Some(basis), Some(reason)),
+                "{row}"
+            );
+            assert_eq!(row["authority"], "advisory-history");
+            assert!(row["ref"].as_str().unwrap().starts_with("review:"));
+        }
+        assert_eq!(item("f-aaaaaaaaaaaa")["unresolved_blocking"], true);
+        let packet_cap = oms_command_autonomy::discovery::BUDGETS
+            .iter()
+            .find(|(name, _)| *name == "reviews")
+            .unwrap()
+            .1;
+        assert!(
+            oms_command_autonomy::value::canonical(&section)
+                .unwrap()
+                .len()
+                <= packet_cap
+        );
+
+        // Many findings: a truthful prefix within the exact section cap.
+        let many = (0..600)
+            .map(|i| {
+                finding(
+                    &format!("f-{i:012x}"),
+                    "a",
+                    Some(hash(b"alpha\n")),
+                    "run1",
+                    &"x".repeat(200),
+                )
+            })
+            .collect::<Vec<_>>();
+        std::fs::write(dir.join("_findings-run3.jsonl"), many.join("\n") + "\n").unwrap();
+        let capped = read().unwrap();
+        packet(&capped).unwrap();
+        let size = oms_command_autonomy::value::canonical(&capped)
+            .unwrap()
+            .len();
+        assert!(size <= packet_cap && size > packet_cap - 1024, "{size}");
+        assert_eq!(capped["coverage"]["complete"], false);
+        let selected = capped["items"].as_array().unwrap().len();
+        assert_eq!(capped["coverage"]["selected"], selected);
+        assert_eq!(
+            capped["coverage"]["findings"]["dropped_output_cap"]
+                .as_u64()
+                .unwrap() as usize,
+            604 - selected
+        );
+
+        // A torn findings ledger is a partial gap, never an empty answer.
+        std::fs::write(dir.join("_findings-run4.jsonl"), b"{\"kind\":").unwrap();
+        let torn = read().unwrap();
+        assert_eq!(
+            torn["coverage"]["sources"][0]["unreadable_directories"], 1,
+            "{torn}"
+        );
+        assert_eq!(torn["coverage"]["complete"], false);
+
+        stop.store(true, Ordering::Release);
+        assert_eq!(read().unwrap_err().code, 130);
+    }
+
+    #[test]
     fn autonomy_journal_digest_and_state_repository() {
         let repo = Tmp::repo(&[("a", "x")]);
         let stop = Arc::new(AtomicBool::new(false));
@@ -8429,11 +8619,11 @@ done
             verification: "not_verified",
         };
         assert!(control.observe_journal(bad, &stop).is_err());
-        // Unavailable producers keep their fail-closed defaults, while native
+        // Unknown sections keep their fail-closed default, while native
         // context-pack validation validates relative and repo-scoped paths.
         assert!(
             control
-                .discovery_section(repo.path(), "reviews", &stop)
+                .discovery_section(repo.path(), "unknown", &stop)
                 .is_err()
         );
         assert!(
