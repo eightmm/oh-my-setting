@@ -48,6 +48,10 @@ struct Call {
     task_id: String,
     plan_id: String,
     task_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease_id: Option<String>,
     result: Option<Settlement>,
 }
 
@@ -579,6 +583,7 @@ fn automatic(
             return fail("no current originating worker and peer attempt in the active grant");
         }
     }
+    let binding = crate::dispatch_context::DispatchContext::consultation_binding();
     state.update(context.interrupted, |current| {
         if !current.enabled || current.id != grant.id {
             return fail("consultation grant revoked");
@@ -595,6 +600,8 @@ fn automatic(
             task_id: task_id.into(),
             plan_id: plan_id.clone(),
             task_sha256: task_sha.clone(),
+            operation_id: binding.as_ref().map(|(operation, _)| operation.clone()),
+            lease_id: binding.as_ref().map(|(_, lease)| lease.clone()),
             result: None,
         });
         Ok(())
@@ -690,6 +697,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_call_round_trips_without_binding_fields() {
+        let raw = br#"{"request_id":"r","fingerprint":"f","root_attempt_id":null,"target":"claude","task_id":"t","plan_id":"p","task_sha256":"s","result":null}"#;
+        let call: Call = serde_json::from_slice(raw).unwrap();
+        assert!(call.operation_id.is_none() && call.lease_id.is_none());
+        assert_eq!(serde_json::to_vec(&call).unwrap(), raw);
+    }
+
+    #[test]
     fn a_pending_peer_holds_its_workers_return_slot() {
         fn call(attempt: &str, root: Option<&str>) -> Call {
             Call {
@@ -700,6 +715,8 @@ mod tests {
                 task_id: "t".into(),
                 plan_id: "p".into(),
                 task_sha256: "s".into(),
+                operation_id: None,
+                lease_id: None,
                 result: Some(Settlement {
                     attempt_id: attempt.into(),
                     settled_at: unix_seconds(),

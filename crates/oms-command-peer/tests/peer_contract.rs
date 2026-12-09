@@ -492,216 +492,235 @@ fn project_auto_consult_replays_one_read_only_native_call() {
         ));
         return;
     }
-    provider_isolated(NAME, "private", || {
-        let repo = provider_repo();
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        fs::create_dir(home.join(".claude")).unwrap();
-        let probe = ProviderProbe {
-            answer: Some(native_provider_answer(
-                "claude".as_ref(),
-                b"A bounded finding.",
-            )),
-            ..Default::default()
-        };
-        let run = |argv: &[&str]| {
-            oms_command_peer::run_with_executor(
-                "consult",
-                &args(argv),
-                &repo.0,
-                source,
-                &STOP,
-                &probe,
-            )
-        };
-        let status = || {
-            serde_json::from_slice::<serde_json::Value>(&success(run(&["--auto-status"]))).unwrap()
-        };
-        let request = [
-            "--auto",
-            "--request-id",
-            "one",
-            "--prompt",
-            "Compare both parsers.",
-        ];
-        assert_eq!(status()["enabled"], false);
-        repo.write(
-            ".oms/auto-consult.json",
-            r#"{"enabled":true,"max_calls":99}"#,
-        );
-        assert_ne!(run(&request).0, 0);
-        assert_ne!(
-            run(&[
-                "--allow-auto",
-                "--share-project",
-                "--max-calls",
-                "1",
-                "--to",
-                "claude:model=fixture-model"
-            ])
-            .0,
-            0
-        );
-
-        // Grant through the real user-terminal entry point. The child is the
-        // same test binary and returns immediately after provisioning the grant.
-        let provision = || {
-            let terminal = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/ptmx")
-                .unwrap();
-            let granted = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--nocapture"])
-                .stdin(terminal)
-                .env("OMS_TEST_GRANT_CHECKOUT", &repo.0)
-                .output()
-                .unwrap();
-            assert!(
-                granted.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&granted.stdout),
-                String::from_utf8_lossy(&granted.stderr)
-            );
-        };
-        provision();
-        assert_eq!(status()["enabled"], true);
-        repo.write(".oms/task/current.md", "private task marker");
-        let plan_id = format!("plan_{}", "a".repeat(32));
-        let write_plan = |state: &str| {
-            repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":plan_id,"tasks":{"task":{"id":"task","state":state}}})).unwrap())
-        };
-        write_plan("done");
-        assert_ne!(
-            run(&[request.as_slice(), &["--task-id", "task"]].concat()).0,
-            0
-        );
-        assert_eq!(status()["charged"], 0);
-        assert_ne!(run(&[request.as_slice(), &["--memory"]].concat()).0, 0);
-        assert_ne!(run(&[request.as_slice(), &["--to", "codex"]].concat()).0, 0);
-        write_plan("ready");
-        let bound = [request.as_slice(), &["--task-id", "task"]].concat();
-        let results = std::thread::scope(|s| {
-            let other = s.spawn(|| run(&bound));
-            let result = run(&bound);
-            [result, other.join().unwrap()]
-        });
-        for output in results {
-            assert_eq!(
-                String::from_utf8(success(output)).unwrap().trim(),
-                "A bounded finding."
-            );
-        }
-        assert_eq!(status()["charged"], 1);
-        assert_eq!(status()["pending"], 0);
-        let calls = probe.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(
-            option_value(&calls[0].request.argv, "--model").unwrap(),
-            "fixture-model"
-        );
-        assert_ne!(calls[0].request.cwd, repo.0);
-        let body = String::from_utf8_lossy(&calls[0].prompt);
-        assert!(body.contains("Compare both parsers."));
-        assert!(!body.contains("private task marker"));
-        drop(calls);
-        assert_ne!(
-            run(&[
+    provider_isolated_with_env(
+        NAME,
+        "private",
+        &[
+            ("OMS_OPERATION_ID", "op"),
+            ("OMS_PLAN_LEASE_ID", "lease"),
+            ("OMS_TASK_ID", "task"),
+        ],
+        || {
+            let repo = provider_repo();
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            fs::create_dir(home.join(".claude")).unwrap();
+            let probe = ProviderProbe {
+                answer: Some(native_provider_answer(
+                    "claude".as_ref(),
+                    b"A bounded finding.",
+                )),
+                ..Default::default()
+            };
+            let run = |argv: &[&str]| {
+                oms_command_peer::run_with_executor(
+                    "consult",
+                    &args(argv),
+                    &repo.0,
+                    source,
+                    &STOP,
+                    &probe,
+                )
+            };
+            let status = || {
+                serde_json::from_slice::<serde_json::Value>(&success(run(&["--auto-status"])))
+                    .unwrap()
+            };
+            let request = [
                 "--auto",
                 "--request-id",
                 "one",
                 "--prompt",
-                "Changed question."
-            ])
-            .0,
-            0
-        );
-        assert_ne!(
-            run(&[
-                "--auto",
-                "--request-id",
-                "two",
-                "--prompt",
-                "Different question."
-            ])
-            .0,
-            0
-        );
-        assert_eq!(status()["charged"], 1);
-        let replay = success(run(&bound));
-        assert!(String::from_utf8_lossy(&replay).contains("bounded finding"));
-        let other = provider_repo();
-        assert_ne!(
-            oms_command_peer::run_with_executor(
+                "Compare both parsers.",
+            ];
+            assert_eq!(status()["enabled"], false);
+            repo.write(
+                ".oms/auto-consult.json",
+                r#"{"enabled":true,"max_calls":99}"#,
+            );
+            assert_ne!(run(&request).0, 0);
+            assert_ne!(
+                run(&[
+                    "--allow-auto",
+                    "--share-project",
+                    "--max-calls",
+                    "1",
+                    "--to",
+                    "claude:model=fixture-model"
+                ])
+                .0,
+                0
+            );
+
+            // Grant through the real user-terminal entry point. The child is the
+            // same test binary and returns immediately after provisioning the grant.
+            let provision = || {
+                let terminal = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/ptmx")
+                    .unwrap();
+                let granted = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NAME, "--nocapture"])
+                    .stdin(terminal)
+                    .env("OMS_TEST_GRANT_CHECKOUT", &repo.0)
+                    .output()
+                    .unwrap();
+                assert!(
+                    granted.status.success(),
+                    "{}{}",
+                    String::from_utf8_lossy(&granted.stdout),
+                    String::from_utf8_lossy(&granted.stderr)
+                );
+            };
+            provision();
+            assert_eq!(status()["enabled"], true);
+            repo.write(".oms/task/current.md", "private task marker");
+            let plan_id = format!("plan_{}", "a".repeat(32));
+            let write_plan = |state: &str| {
+                repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":plan_id,"tasks":{"task":{"id":"task","state":state}}})).unwrap())
+            };
+            write_plan("done");
+            assert_ne!(
+                run(&[request.as_slice(), &["--task-id", "task"]].concat()).0,
+                0
+            );
+            assert_eq!(status()["charged"], 0);
+            assert_ne!(run(&[request.as_slice(), &["--memory"]].concat()).0, 0);
+            assert_ne!(run(&[request.as_slice(), &["--to", "codex"]].concat()).0, 0);
+            write_plan("ready");
+            let bound = [request.as_slice(), &["--task-id", "task"]].concat();
+            let results = std::thread::scope(|s| {
+                let other = s.spawn(|| run(&bound));
+                let result = run(&bound);
+                [result, other.join().unwrap()]
+            });
+            for output in results {
+                assert_eq!(
+                    String::from_utf8(success(output)).unwrap().trim(),
+                    "A bounded finding."
+                );
+            }
+            assert_eq!(status()["charged"], 1);
+            let grant_path = fs::read_dir(home.join(".local/state/oh-my-setting/auto-consult"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .unwrap();
+            let grant: serde_json::Value =
+                serde_json::from_slice(&fs::read(grant_path).unwrap()).unwrap();
+            assert_eq!(grant["calls"][0]["operation_id"], "op");
+            assert_eq!(grant["calls"][0]["lease_id"], "lease");
+            assert_eq!(status()["pending"], 0);
+            let calls = probe.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                option_value(&calls[0].request.argv, "--model").unwrap(),
+                "fixture-model"
+            );
+            assert_ne!(calls[0].request.cwd, repo.0);
+            let body = String::from_utf8_lossy(&calls[0].prompt);
+            assert!(body.contains("Compare both parsers."));
+            assert!(!body.contains("private task marker"));
+            drop(calls);
+            assert_ne!(
+                run(&[
+                    "--auto",
+                    "--request-id",
+                    "one",
+                    "--prompt",
+                    "Changed question."
+                ])
+                .0,
+                0
+            );
+            assert_ne!(
+                run(&[
+                    "--auto",
+                    "--request-id",
+                    "two",
+                    "--prompt",
+                    "Different question."
+                ])
+                .0,
+                0
+            );
+            assert_eq!(status()["charged"], 1);
+            let replay = success(run(&bound));
+            assert!(String::from_utf8_lossy(&replay).contains("bounded finding"));
+            let other = provider_repo();
+            assert_ne!(
+                oms_command_peer::run_with_executor(
+                    "consult",
+                    &args(&request),
+                    &other.0,
+                    source,
+                    &STOP,
+                    &probe
+                )
+                .0,
+                0
+            );
+            success(run(&["--disable-auto"]));
+            assert_ne!(run(&bound).0, 0);
+            assert_eq!(probe.calls.lock().unwrap().len(), 1);
+
+            // Revocation during an admitted call is visible immediately. The in-flight
+            // call can settle but it cannot renew the grant or launch a follow-up.
+            struct RevokeDuringCall<'a> {
+                repo: &'a Path,
+                source: &'a Path,
+                probe: &'a ProviderProbe,
+            }
+            impl Executor for RevokeDuringCall<'_> {
+                fn execute(
+                    &self,
+                    request: Invocation,
+                    stop: &AtomicBool,
+                ) -> oms_command_peer::Result<Completed> {
+                    if request.argv[0] != "git" {
+                        let view = success(run_with_source(
+                            "consult",
+                            &args(&["--auto-status"]),
+                            self.repo,
+                            self.source,
+                            stop,
+                        ));
+                        assert_eq!(
+                            serde_json::from_slice::<serde_json::Value>(&view).unwrap()["pending"],
+                            1
+                        );
+                        success(run_with_source(
+                            "consult",
+                            &args(&["--disable-auto"]),
+                            self.repo,
+                            self.source,
+                            stop,
+                        ));
+                    }
+                    self.probe.execute(request, stop)
+                }
+            }
+            provision();
+            let revoking = RevokeDuringCall {
+                repo: &repo.0,
+                source,
+                probe: &probe,
+            };
+            success(oms_command_peer::run_with_executor(
                 "consult",
                 &args(&request),
-                &other.0,
+                &repo.0,
                 source,
                 &STOP,
-                &probe
-            )
-            .0,
-            0
-        );
-        success(run(&["--disable-auto"]));
-        assert_ne!(run(&bound).0, 0);
-        assert_eq!(probe.calls.lock().unwrap().len(), 1);
-
-        // Revocation during an admitted call is visible immediately. The in-flight
-        // call can settle but it cannot renew the grant or launch a follow-up.
-        struct RevokeDuringCall<'a> {
-            repo: &'a Path,
-            source: &'a Path,
-            probe: &'a ProviderProbe,
-        }
-        impl Executor for RevokeDuringCall<'_> {
-            fn execute(
-                &self,
-                request: Invocation,
-                stop: &AtomicBool,
-            ) -> oms_command_peer::Result<Completed> {
-                if request.argv[0] != "git" {
-                    let view = success(run_with_source(
-                        "consult",
-                        &args(&["--auto-status"]),
-                        self.repo,
-                        self.source,
-                        stop,
-                    ));
-                    assert_eq!(
-                        serde_json::from_slice::<serde_json::Value>(&view).unwrap()["pending"],
-                        1
-                    );
-                    success(run_with_source(
-                        "consult",
-                        &args(&["--disable-auto"]),
-                        self.repo,
-                        self.source,
-                        stop,
-                    ));
-                }
-                self.probe.execute(request, stop)
-            }
-        }
-        provision();
-        let revoking = RevokeDuringCall {
-            repo: &repo.0,
-            source,
-            probe: &probe,
-        };
-        success(oms_command_peer::run_with_executor(
-            "consult",
-            &args(&request),
-            &repo.0,
-            source,
-            &STOP,
-            &revoking,
-        ));
-        let view = status();
-        assert_eq!(view["pending"], 0);
-        assert_eq!(view["enabled"], false);
-        assert_ne!(run(&request).0, 0);
-        assert_eq!(probe.calls.lock().unwrap().len(), 2);
-    });
+                &revoking,
+            ));
+            let view = status();
+            assert_eq!(view["pending"], 0);
+            assert_eq!(view["enabled"], false);
+            assert_ne!(run(&request).0, 0);
+            assert_eq!(probe.calls.lock().unwrap().len(), 2);
+        },
+    );
 }
 
 #[test]
@@ -2342,6 +2361,80 @@ fn run(repo: &Repo, source: &Path, tool: &str, values: &[&str]) -> Output {
 }
 
 #[test]
+fn malformed_consultation_binding_is_absent() {
+    provider_isolated_with_env(
+        "malformed_consultation_binding_is_absent",
+        "private",
+        &[
+            ("OMS_OPERATION_ID", "bad/id"),
+            ("OMS_PLAN_LEASE_ID", "lease"),
+            ("OMS_TASK_ID", "task"),
+        ],
+        || {
+            let repo = Repo::new();
+            repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":format!("plan_{}", "a".repeat(32)),"tasks":{"task":{"id":"task","state":"ready"}}})).unwrap());
+            let output = success(run(
+                &repo,
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+                "consult",
+                &[
+                    "--observe-auto",
+                    "--request-id",
+                    "bad-binding",
+                    "--to",
+                    "local",
+                    "--reason",
+                    "local-evidence",
+                    "--task-id",
+                    "task",
+                ],
+            ));
+            let record: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert!(record.get("operation_id").is_none());
+            assert!(record.get("lease_id").is_none());
+        },
+    );
+}
+
+#[test]
+fn managed_consultation_observation_records_binding() {
+    provider_isolated_with_env(
+        "managed_consultation_observation_records_binding",
+        "private",
+        &[
+            ("OMS_OPERATION_ID", "op"),
+            ("OMS_PLAN_LEASE_ID", "lease"),
+            ("OMS_TASK_ID", "task"),
+        ],
+        || {
+            let repo = Repo::new();
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+            repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":format!("plan_{}", "a".repeat(32)),"tasks":{"task":{"id":"task","state":"ready"}}})).unwrap());
+            let args = [
+                "--observe-auto",
+                "--request-id",
+                "bound",
+                "--to",
+                "local",
+                "--reason",
+                "local-evidence",
+                "--task-id",
+                "task",
+            ];
+            let first = success(run(&repo, source, "consult", &args));
+            let record: serde_json::Value = serde_json::from_slice(&first).unwrap();
+            assert_eq!(record["operation_id"], "op");
+            assert_eq!(record["lease_id"], "lease");
+            assert_eq!(success(run(&repo, source, "consult", &args)), first);
+            assert_eq!(
+                fs::read(repo.0.join(".oms/consult-observations/bound.json")).unwrap(),
+                first
+            );
+        },
+    );
+}
+
+#[test]
 fn consultation_observation_is_local_and_idempotent() {
     isolated("consultation_observation_is_local_and_idempotent", || {
         let repo = Repo::new();
@@ -2366,6 +2459,8 @@ fn consultation_observation_is_local_and_idempotent() {
         assert_eq!(first.0, 0, "{}", String::from_utf8_lossy(&first.2));
         let record: serde_json::Value = serde_json::from_slice(&first.1).unwrap();
         assert_eq!(record["provider_calls"], 0);
+        assert!(record.get("operation_id").is_none());
+        assert!(record.get("lease_id").is_none());
         let path = repo.0.join(".oms/consult-observations/trial-1.json");
         assert_eq!(fs::read(&path).unwrap(), first.1);
         assert_eq!(command("local", "local-evidence"), first);

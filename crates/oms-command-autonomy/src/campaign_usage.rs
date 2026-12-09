@@ -44,12 +44,14 @@ pub struct GoalOperation {
     pub outcomes: Vec<Value>,
     pub calls: Vec<GoalCall>,
     pub task_revision: Value,
+    pub task_revision_contract: Value,
     pub consultations: Vec<GoalConsultation>,
 }
 
 #[derive(Debug)]
 pub struct GoalConsultation {
     pub request_id: String,
+    pub task_revision: Value,
     pub classification: &'static str,
     pub outcome: Value,
     pub call_ids: Vec<String>,
@@ -103,6 +105,9 @@ pub fn goal_projection_with_consultations(
     let mut seen = BTreeSet::new();
     for row in consultations {
         crate::checkpoint(interrupted)?;
+        if value::text(row, "tool") == "peer-review" {
+            continue;
+        }
         let observation = value::text(row, "kind") == "consult-observation";
         let attempt = value::text(row, "tool") == "agent-call"
             && value::text(&row["refs"], "consultation_kind") == "automatic";
@@ -123,38 +128,36 @@ pub fn goal_projection_with_consultations(
         } else {
             value::text(row, "task_sha256")
         };
-        let attempt_id = value::text(row, "attempt_id");
-        let mut operations = BTreeSet::new();
-        if !value::text(row, "operation_id").is_empty() {
-            operations.insert(value::text(row, "operation_id").to_owned());
-        }
-        if attempt && !attempt_id.is_empty() {
-            for identity in intents
-                .iter()
-                .map(|i| &i.identity)
-                .chain(usage.calls.iter().map(|c| &c.receipt.identity))
-            {
-                if identity.attempt_id.as_deref() == Some(attempt_id) {
-                    operations.insert(identity.operation_id.clone());
-                }
-            }
-        }
-        let op = (operations.len() == 1).then(|| operations.iter().next().unwrap().as_str());
+        let attempt_id = if reservation {
+            value::text(&row["result"], "attempt_id")
+        } else {
+            value::text(row, "attempt_id")
+        };
+        let lease = value::text(row, "lease_id");
+        let op = row["operation_id"].as_str().filter(|id| !id.is_empty());
         let matching = op.and_then(|id| {
             projection
                 .operations
                 .iter()
                 .position(|o| o.operation_id == id)
         });
-        let reason = if operations.len() > 1 {
-            Some("consultation has conflicting operation identities")
-        } else if op.is_none() {
+        let reason = if op.is_none() {
             Some("consultation has no recorded operation identity")
         } else if let Some(index) = matching {
             let operation = &projection.operations[index];
             if operation.task_id != task {
                 Some("consultation task does not match operation")
-            } else if revision.is_empty() || operation.task_revision.as_str() != Some(revision) {
+            } else if operation.lease_id != lease {
+                Some("consultation lease does not match operation")
+            } else if !value::text(row, "task_revision_contract").is_empty()
+                && operation.task_revision_contract.as_str()
+                    == Some(value::text(row, "task_revision_contract"))
+                && !revision.is_empty()
+                && operation
+                    .task_revision
+                    .as_str()
+                    .is_some_and(|r| r != revision)
+            {
                 Some("consultation task revision does not match operation")
             } else if request.is_empty() {
                 Some("consultation has no request identity")
@@ -169,6 +172,7 @@ pub fn goal_projection_with_consultations(
             let g = projection.gaps.last_mut().unwrap();
             g.request_id = (!request.is_empty()).then(|| request.to_owned());
             g.task_id = (!task.is_empty()).then(|| task.to_owned());
+            g.lease_id = (!lease.is_empty()).then(|| lease.to_owned());
             g.task_revision = (!revision.is_empty()).then(|| revision.to_owned());
             g.attempt_id = (!attempt_id.is_empty()).then(|| attempt_id.to_owned());
             g.consultation_outcome = if reservation && !row["result"].is_null() {
@@ -194,17 +198,33 @@ pub fn goal_projection_with_consultations(
             .collect();
         operation.consultations.push(GoalConsultation {
             request_id: request.into(),
+            task_revision: if revision.is_empty() {
+                Value::Null
+            } else {
+                json!(revision)
+            },
             classification: if observation && row["provider_calls"] == 0 && row["target"] == "local"
             {
                 "local zero-call observation"
-            } else if attempt && !call_ids.is_empty() {
+            } else if (attempt || reservation) && !call_ids.is_empty() {
                 "physical peer call"
             } else {
                 "unknown"
             },
-            outcome: if reservation && !row["result"].is_null() {
+            outcome: if reservation
+                && !row["result"].is_null()
+                && operation
+                    .calls
+                    .iter()
+                    .any(|c| call_ids.contains(&c.identity.call_id) && c.receipt.is_some())
+            {
                 selected(&row["result"], &["attempt_id", "settled_at", "code"])
-            } else if attempt {
+            } else if attempt
+                && operation
+                    .calls
+                    .iter()
+                    .any(|c| call_ids.contains(&c.identity.call_id) && c.receipt.is_some())
+            {
                 row["state"].clone()
             } else {
                 Value::Null
@@ -494,6 +514,7 @@ pub fn goal_projection(
             outcomes: Vec::new(),
             calls: Vec::new(),
             task_revision: first["task_sha256"].clone(),
+            task_revision_contract: first["task_revision_contract"].clone(),
             consultations: Vec::new(),
         };
         for artifact in artifacts {
@@ -825,6 +846,24 @@ mod tests {
     }
 
     #[test]
+    fn bound_observation_uses_lease_not_cross_contract_revision() {
+        let observation = json!({"schema":1,"kind":"consult-observation","request_id":"obs",
+            "target":"local","reason":"local-evidence","plan_id":"plan","task_id":"task",
+            "task_revision":"stored-hash","operation_id":"op","lease_id":"lease","provider_calls":0});
+        let projection = goal_projection_with_consultations(
+            "owner",
+            &[worker("owner", "op", "intent", 0)],
+            &[],
+            &[],
+            &usage::Projection::default(),
+            &[observation],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(projection.operations[0].consultations.len(), 1);
+    }
+
+    #[test]
     fn consultation_rows_without_recorded_operation_remain_gaps() {
         let stop = AtomicBool::new(false);
         let observation = json!({"schema":1,"kind":"consult-observation","request_id":"obs",
@@ -872,23 +911,28 @@ mod tests {
         receipt.usage.total_tokens = Some(17);
         usage::record(&dir, &receipt, &stop).unwrap();
         let usage = usage::load(&dir).unwrap();
-        let attempt = json!({"attempt_id":"att", "task_id":"task", "provider":"claude", "tool":"agent-call", "state":"done",
-            "refs":{"consultation_kind":"automatic", "consultation_request_id":"ask", "consultation_plan_id":"plan", "consultation_task_sha256":"hash"}});
+        let attempt = json!({"request_id":"ask", "fingerprint":"f", "root_attempt_id":null, "target":"claude:model", "task_id":"task", "plan_id":"plan", "task_sha256":"stored-hash", "operation_id":"op", "lease_id":"lease", "result":{"attempt_id":"att", "settled_at":1, "code":0, "text":"answer"}});
         let mut wrong = attempt.clone();
         wrong["task_id"] = json!("wrong");
-        wrong["refs"]["consultation_request_id"] = json!("wrong");
+        wrong["request_id"] = json!("wrong");
+        let mut wrong_lease = attempt.clone();
+        wrong_lease["lease_id"] = json!("wrong");
+        wrong_lease["request_id"] = json!("wrong-lease");
         let mut stale = attempt.clone();
-        stale["refs"]["consultation_task_sha256"] = json!("stale");
-        stale["refs"]["consultation_request_id"] = json!("stale");
+        stale["task_sha256"] = json!("stale");
+        stale["task_revision_contract"] = json!("same-contract");
+        stale["request_id"] = json!("stale");
+        let mut worker = worker("owner", "op", "intent", 0);
+        worker["task_revision_contract"] = json!("same-contract");
         let review =
             json!({"attempt_id":"review", "task_id":"task", "tool":"peer-review", "refs":{}});
         let projection = goal_projection_with_consultations(
             "owner",
-            &[worker("owner", "op", "intent", 0)],
+            &[worker],
             &[],
             &[intent(id)],
             &usage,
-            &[attempt.clone(), attempt, wrong, stale, review],
+            &[attempt.clone(), attempt, wrong, wrong_lease, stale, review],
             &stop,
         )
         .unwrap();
@@ -900,6 +944,12 @@ mod tests {
         );
         assert_eq!(operation.consultations[0].call_ids, ["peer-call"]);
         assert_eq!(operation.calls[0].tokens, Some(17));
+        assert!(
+            projection
+                .gaps
+                .iter()
+                .any(|g| g.reason == "consultation lease does not match operation")
+        );
         assert!(
             projection
                 .gaps
@@ -926,15 +976,17 @@ mod tests {
             attempt_id: Some("att".into()),
             ..Default::default()
         };
-        let attempt = json!({"attempt_id":"att", "task_id":"task", "tool":"agent-call",
-            "refs":{"consultation_kind":"automatic", "consultation_request_id":"ask", "consultation_task_sha256":"hash"}});
+        let attempt = json!({"request_id":"ask", "fingerprint":"f", "root_attempt_id":null, "target":"claude:model", "task_id":"task", "plan_id":"plan", "task_sha256":"stored-hash", "operation_id":"op", "lease_id":"lease", "result":{"attempt_id":"att", "settled_at":1, "code":0, "text":"answer"}});
+        let mut unsettled = attempt.clone();
+        unsettled["request_id"] = json!("pending");
+        unsettled["result"] = Value::Null;
         let projection = goal_projection_with_consultations(
             "owner",
             &[worker("owner", "op", "intent", 0)],
             &[],
             &[intent(id)],
             &usage::Projection::default(),
-            &[attempt],
+            &[attempt, unsettled],
             &stop,
         )
         .unwrap();
@@ -943,6 +995,8 @@ mod tests {
         assert!(operation.consultations[0].outcome.is_null());
         assert_eq!(operation.calls[0].tokens, None);
         assert!(operation.calls[0].receipt.is_none());
+        assert_eq!(operation.consultations[1].classification, "unknown");
+        assert!(operation.consultations[1].outcome.is_null());
     }
 
     #[test]
