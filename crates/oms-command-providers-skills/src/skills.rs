@@ -82,6 +82,99 @@ pub(crate) fn frontmatter(text: &str) -> Result<BTreeMap<String, String>> {
     }
     Ok(meta)
 }
+
+// Check the portable subset before using the legacy extractor. Reject constructs
+// we cannot safely interpret rather than silently treating them as strings.
+fn strict_frontmatter(text: &str) -> Result<()> {
+    fn scalar(value: &str) -> bool {
+        let value = value.trim();
+        if value.starts_with('"') {
+            return serde_json::from_str::<String>(value).is_ok();
+        }
+        if value.starts_with('\'') {
+            return value.len() >= 2
+                && value.ends_with('\'')
+                && !value[1..value.len() - 1].replace("''", "").contains('\'');
+        }
+        !value.is_empty()
+            && !value.starts_with(|c: char| "-?:,[]{}#&*!|>@`%".contains(c))
+            && !value.contains(": ")
+            && !value.ends_with(':')
+            && !value.contains(" #")
+            && !matches!(
+                value.to_ascii_lowercase().as_str(),
+                "true" | "false" | "null" | "~"
+            )
+            && value.parse::<f64>().is_err()
+            && !["0x", "0o", "0b"]
+                .iter()
+                .any(|prefix| value.starts_with(prefix))
+    }
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return Err(error("missing frontmatter"));
+    }
+    let mut fields = BTreeSet::new();
+    let mut metadata_keys = BTreeSet::new();
+    let mut current = "";
+    let mut block = false;
+    let mut metadata_pending = false;
+    let mut metadata_inline = false;
+    for line in lines {
+        if line == "---" {
+            if metadata_pending {
+                return Err(error("frontmatter metadata must be a map"));
+            }
+            return Ok(());
+        }
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if line.starts_with(' ') {
+            if block {
+                continue;
+            }
+            if current != "metadata" || metadata_inline || line.starts_with("   ") {
+                return Err(error("invalid frontmatter indentation"));
+            }
+            let Some((key, value)) = line.trim().split_once(':') else {
+                return Err(error("invalid frontmatter metadata"));
+            };
+            if !scalar(key) || !metadata_keys.insert(key) || !scalar(value) {
+                return Err(error("frontmatter metadata must map strings to strings"));
+            }
+            metadata_pending = false;
+            continue;
+        }
+        if metadata_pending {
+            return Err(error("frontmatter metadata must be a map"));
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(error("invalid frontmatter field"));
+        };
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            || !fields.insert(key)
+        {
+            return Err(error("invalid or duplicate frontmatter field"));
+        }
+        current = key;
+        let value = value.trim();
+        block = matches!(value, ">" | ">-" | "|" | "|-");
+        if key == "metadata" {
+            if !value.is_empty() && value != "{}" {
+                return Err(error("frontmatter metadata must be a map"));
+            }
+            metadata_pending = value.is_empty();
+            metadata_inline = value == "{}";
+        } else if !block && !scalar(value) {
+            return Err(error("frontmatter field must be a YAML string"));
+        }
+    }
+    Err(error("unterminated frontmatter"))
+}
 pub(crate) fn validate(
     raw: &[u8],
     directory: &str,
@@ -91,6 +184,9 @@ pub(crate) fn validate(
         return Err(error("SKILL.md exceeds the 256 KiB input budget"));
     }
     let text = std::str::from_utf8(raw).map_err(|_| error("SKILL.md is not UTF-8"))?;
+    if strict {
+        strict_frontmatter(text)?;
+    }
     let meta = frontmatter(text)?;
     name(directory, false)?;
     if meta.get("name").map(String::as_str) != Some(directory) {

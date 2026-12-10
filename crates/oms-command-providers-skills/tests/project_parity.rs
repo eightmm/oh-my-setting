@@ -1,4 +1,6 @@
-use oms_command_providers_skills::{run_with_source, validate_bundled_skill};
+use oms_command_providers_skills::{
+    run_with_source, validate_bundled_skill, validate_portable_skill,
+};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1228,12 +1230,165 @@ fn named_skill(name: &str, body_tail: &str) -> String {
     )
 }
 
+fn schema_valid(
+    root: &serde_json::Value,
+    schema: &serde_json::Value,
+    value: &serde_json::Value,
+) -> bool {
+    use serde_json::Value;
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        return reference
+            .strip_prefix('#')
+            .and_then(|p| root.pointer(p))
+            .is_some_and(|s| schema_valid(root, s, value));
+    }
+    if let Some(t) = schema.get("type").and_then(Value::as_str) {
+        let matches = match t {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            _ => panic!("unsupported schema type {t}"),
+        };
+        if !matches {
+            return false;
+        }
+    }
+    if schema.get("const").is_some_and(|v| v != value)
+        || schema
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|v| !v.contains(value))
+    {
+        return false;
+    }
+    if schema
+        .get("not")
+        .is_some_and(|s| schema_valid(root, s, value))
+    {
+        return false;
+    }
+    if schema
+        .get("oneOf")
+        .and_then(Value::as_array)
+        .is_some_and(|choices| {
+            choices
+                .iter()
+                .filter(|s| schema_valid(root, s, value))
+                .count()
+                != 1
+        })
+    {
+        return false;
+    }
+    if let Some(s) = value.as_str() {
+        let length = s.chars().count() as u64;
+        if schema
+            .get("minLength")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| length < n)
+            || schema
+                .get("maxLength")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| length > n)
+        {
+            return false;
+        }
+        if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
+            let valid = match pattern {
+                r"^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$" => {
+                    !s.contains("--")
+                        && !s.contains("..")
+                        && regex::Regex::new(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+                            .unwrap()
+                            .is_match(s)
+                }
+                r"^(?:\./|\$\{PLUGIN_ROOT\}(?:/|$)|\$\{PLUGIN_DATA\}(?:/|$))" => {
+                    regex::Regex::new(pattern).unwrap().is_match(s)
+                }
+                _ => panic!("unsupported schema pattern {pattern}"),
+            };
+            if !valid {
+                return false;
+            }
+        }
+    }
+    if let Some(items) = value.as_array()
+        && let Some(item_schema) = schema.get("items")
+        && !items.iter().all(|v| schema_valid(root, item_schema, v))
+    {
+        return false;
+    }
+    if let Some(object) = value.as_object() {
+        if schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|r| r.iter().any(|k| !object.contains_key(k.as_str().unwrap())))
+        {
+            return false;
+        }
+        for (key, v) in object {
+            if schema
+                .get("propertyNames")
+                .is_some_and(|s| !schema_valid(root, s, &Value::String(key.clone())))
+            {
+                return false;
+            }
+            if let Some(s) = schema.get("properties").and_then(|p| p.get(key)) {
+                if !schema_valid(root, s, v) {
+                    return false;
+                }
+            } else if let Some(extra) = schema.get("additionalProperties")
+                && (extra == &Value::Bool(false)
+                    || (extra.is_object() && !schema_valid(root, extra, v)))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn package_path(package: &Path, path: &str) -> bool {
+    path.starts_with("./")
+        && package
+            .canonicalize()
+            .ok()
+            .zip(package.join(path).canonicalize().ok())
+            .is_some_and(|(root, target)| target.starts_with(root))
+}
+
 #[test]
 fn desktop_marketplaces_package_the_same_project_workflow() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new("plugin-path");
+    let package_fixture = tmp.path().join("package");
+    fs::create_dir(&package_fixture).unwrap();
+    fs::write(tmp.path().join("outside"), "outside").unwrap();
+    symlink(tmp.path().join("outside"), package_fixture.join("link")).unwrap();
+    assert!(!package_path(&package_fixture, "./link"));
     let root = oms_source();
     let load = |path: PathBuf| -> serde_json::Value {
         serde_json::from_slice(&fs::read(path).expect("read plugin JSON")).expect("plugin JSON")
     };
+    use sha2::{Digest, Sha256};
+    let schema_dir = root.join("tests/fixtures/agent-plugins/1.0.0");
+    let schemas: Vec<serde_json::Value> = [
+        (
+            "plugin.schema.json",
+            "0a4aad95ce337878ad38802ebf0daa3fde76abe3f65400c86bcbb1ec0b3ab883",
+        ),
+        (
+            "mcp.schema.json",
+            "6539175bfcdf43085855183e86da40ea94b166547a72b47ae9a0a390516d3acb",
+        ),
+    ]
+    .iter()
+    .map(|(file, digest)| {
+        let raw = fs::read(schema_dir.join(file)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&raw)), *digest);
+        serde_json::from_slice(&raw).unwrap()
+    })
+    .collect();
     let release = fs::read_to_string(root.join("VERSION")).expect("read release version");
     let version = release.trim();
     let hooks = load(root.join("plugins/oh-my-setting/.codex-plugin/plugin.json"));
@@ -1255,13 +1410,39 @@ fn desktop_marketplaces_package_the_same_project_workflow() {
             .unwrap();
         assert!(package.starts_with(&catalog));
         let manifest = load(package.join("plugin.json"));
+        assert!(schema_valid(&schemas[0], &schemas[0], &manifest));
+        let mut invalid = manifest.clone();
+        invalid["unknown"] = serde_json::json!(true);
+        assert!(!schema_valid(&schemas[0], &schemas[0], &invalid));
+        assert!(!package_path(&package, "./../../VERSION"));
         assert_eq!(manifest["name"], "oms");
         assert_eq!(manifest["version"], version);
         let setup = &manifest["extensions"]["com.openai"]["onboardingSkill"];
+        assert!(package_path(&package, setup.as_str().unwrap()));
         assert!(package.join(setup.as_str().unwrap()).is_file());
+        let setup_parts: Vec<_> = setup.as_str().unwrap().split('/').collect();
+        assert_eq!(setup_parts.len(), 4);
+        assert_eq!(setup_parts[0], ".");
+        assert_eq!(setup_parts[1], "skills");
+        assert_eq!(setup_parts[3], "SKILL.md");
         let servers = load(package.join("mcp.json"));
+        assert!(schema_valid(&schemas[1], &schemas[1], &servers));
+        let mut invalid_server = servers.clone();
+        invalid_server["mcpServers"]["oms-panel"]["env"]["PLUGIN_ROOT"] = serde_json::json!("bad");
+        assert!(!schema_valid(&schemas[1], &schemas[1], &invalid_server));
         assert_eq!(servers["mcpServers"].as_object().unwrap().len(), 1);
         assert_eq!(servers["mcpServers"]["oms-panel"]["command"], command);
+        for server in servers["mcpServers"].as_object().unwrap().values() {
+            if server["type"] == "stdio" {
+                let executable = server["command"].as_str().unwrap();
+                assert!(!executable.chars().any(char::is_whitespace));
+            }
+            for field in ["env", "headers"] {
+                if let Some(values) = server.get(field) {
+                    assert!(oms_scrub::check_outbound(values.to_string().as_bytes()).is_ok());
+                }
+            }
+        }
         workflows.push(fs::read(package.join("skills/oms-project/SKILL.md")).unwrap());
     }
     // Each transport is a self-contained import, including on Windows.
@@ -1308,6 +1489,25 @@ fn bundled_skill_validation_covers_enabled_source_catalog() {
 
 #[test]
 fn bundled_skill_validation_reuses_contract_and_reference_checks() {
+    let root = oms_source();
+    let mut count = 0;
+    for parent in [
+        "templates/project-skills",
+        "plugins/oms/skills",
+        "plugins/oms-ssh/oms/skills",
+    ] {
+        for entry in fs::read_dir(root.join(parent)).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                let name = entry.file_name().into_string().unwrap();
+                let raw = fs::read(entry.path().join("SKILL.md")).unwrap();
+                validate_portable_skill(&raw, &name)
+                    .unwrap_or_else(|e| panic!("{parent}/{name}: {e}"));
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 9);
     let tmp = TempDir::new("bundled-contract");
     let source = tmp.path();
     let directory = source.join("custom-skills/oms-demo");
@@ -1330,6 +1530,25 @@ fn bundled_skill_validation_reuses_contract_and_reference_checks() {
     validate_bundled_skill(source, "oms-demo").expect("valid bundled references");
     for (body, expected) in [
         ("no frontmatter\n".into(), "missing frontmatter"),
+        (
+            valid.replace("description: Demo skill", "description: broken: Demo skill"),
+            "frontmatter",
+        ),
+        (
+            valid.replace("name: oms-demo", "name: oms-demo\nmetadata:\n  count: 42"),
+            "frontmatter",
+        ),
+        (
+            valid.replace("name: oms-demo", "name: oms-demo\nmetadata:"),
+            "frontmatter",
+        ),
+        (
+            valid.replace(
+                "name: oms-demo",
+                "name: oms-demo\nallowed-tools: [Read, Write]",
+            ),
+            "frontmatter",
+        ),
         (named_skill("oms-other", ""), "name must match directory"),
         (
             "---\nname: oms-demo\ndescription: Short.\n---\n".into(),
@@ -1340,7 +1559,7 @@ fn bundled_skill_validation_reuses_contract_and_reference_checks() {
             "500-line body budget",
         ),
         (
-            valid.replace("name: oms-demo", "name: oms-demo\nverify: true"),
+            valid.replace("name: oms-demo", "name: oms-demo\nverify: \"true\""),
             "non-portable frontmatter",
         ),
         (

@@ -31,6 +31,13 @@ pub fn validate_bundled_skill(source: &Path, skill: &str) -> std::result::Result
     skills::validate_bundled(source, skill).map_err(|error| error.message)
 }
 
+/// Validate a portable skill's frontmatter and content budgets.
+pub fn validate_portable_skill(raw: &[u8], name: &str) -> std::result::Result<(), String> {
+    skills::validate(raw, name, true)
+        .map(|_| ())
+        .map_err(|error| error.message)
+}
+
 /// Classification is side-effect free, including malformed command arguments.
 pub fn owns(tool: &str, _args: &[OsString]) -> bool {
     matches!(
