@@ -3797,7 +3797,7 @@ case "$*" in
   'plugin add oh-my-setting@oh-my-setting-local'|'plugin marketplace add '*) echo here > "$state" ;;
   'plugin list --json')
     if [ -e "$OMS_LIFECYCLE_FIXTURE/fail-inventory" ]; then
-      printf 'failed to read %s/private\n' "$HOME" >&2
+      printf 'failed to read %s/private %s%s\n' "$HOME" 'ghp_' 'abcdefghijklmnopqrstuvwxyz1234567890' >&2
       exit 1
     fi
     if [ -e "$OMS_LIFECYCLE_FIXTURE/broken-market" ]; then
@@ -4043,9 +4043,11 @@ esac
     let out = call("install-codex-plugin", &[], &source, &host);
     let error = String::from_utf8(out.2).unwrap();
     assert!(
-        error.contains("hint: codex exit 1: failed to read [home]/private"),
+        error.contains("hint: codex exit 1: [oms-redacted:"),
         "{error}"
     );
+    let sample = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz1234567890");
+    assert!(!error.contains(&sample), "{error}");
     assert!(!error.contains(home.to_str().unwrap()), "{error}");
     fs::remove_file(failed_inventory).unwrap();
     let failed_market_list = root.join("fail-market-list");
