@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) mod bound;
 mod candidate;
 pub(crate) mod discovery;
 
