@@ -1339,11 +1339,19 @@ pub(crate) enum OutputMode<'a> {
     /// Reserved mixed writer: exact physical tuple before spawn and positive
     /// served-family evidence from the provider's own stream afterwards.
     Mixed(&'a MixedCall),
+    /// Bound read-only whole-change reviewer: exact physical argv, account
+    /// and operation before spawn, `requested_pinned` evidence afterwards.
+    /// No production caller binds a durable review intent to it yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    BoundReview(&'a crate::review::bound::BoundReviewCall),
 }
 
 impl OutputMode<'_> {
     fn native(self) -> bool {
-        matches!(self, Self::Native | Self::Candidate(_))
+        matches!(
+            self,
+            Self::Native | Self::Candidate(_) | Self::BoundReview(_)
+        )
     }
 }
 
@@ -1449,8 +1457,9 @@ fn check_mixed_launch(
 
 /// The reserved family only when every row is consistent with it and at
 /// least one served row names it: Claude's assistant `message.model`, never
-/// the init row that echoes the request. Other providers report no served
-/// row this check accepts, so their authorship stays unknown.
+/// the init row that echoes the request, or Pi's completed-turn
+/// backend/model pair. Other providers report no served row this check
+/// accepts, so their authorship stays unknown.
 fn mixed_served_family(
     mixed: &oms_command_plan::json::Value,
     route: &Route,
@@ -1458,6 +1467,9 @@ fn mixed_served_family(
 ) -> Option<&'static str> {
     use oms_command_plan::candidate_review::model_family;
     let family = model_family(mixed.text("provider"), mixed.text("selector"))?;
+    if route.provider == "pi" {
+        return crate::pi_served::served_family(raw, family);
+    }
     let served = route.provider == "claude"
         && std::str::from_utf8(raw).is_ok_and(|raw| {
             raw.lines().any(|line| {
@@ -1667,7 +1679,30 @@ pub(crate) fn native_result_footer(provider: &str, kind: &str, row: &V) -> bool 
     }
 }
 
+/// Plan-bound runs of a provider with a strict terminal contract never fall
+/// through to the lenient legacy decoder.
+fn decode_routed(provider: &str, plan_bound: bool, raw: &[u8]) -> (String, bool) {
+    if plan_bound && matches!(provider, "codex" | "claude" | "antigravity" | "pi") {
+        decode_bound_output(provider, raw)
+    } else {
+        decode_output(provider, raw)
+    }
+}
+
 fn decode_bound_output(provider: &str, raw: &[u8]) -> (String, bool) {
+    if provider == "pi" {
+        // A Plan-bound Pi turn completes only through its strict terminal.
+        return match crate::pi_served::terminal_answer(raw) {
+            Some(answer) => (answer, true),
+            None => (
+                decode_provider_events(provider, &String::from_utf8_lossy(raw), false).map_or_else(
+                    || String::from_utf8_lossy(raw).into_owned(),
+                    |(text, _)| text,
+                ),
+                false,
+            ),
+        };
+    }
     if provider == "antigravity" {
         // AGY print mode emits a single JSON document, which may span lines.
         if let Ok(row) = oms_json::parse_strict(raw)
@@ -2769,6 +2804,16 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         } else if matches!(output_mode, OutputMode::Mixed(_)) {
             return fail("mixed writer output requires its reserved Plan launch binding");
         }
+        if let OutputMode::BoundReview(call) = output_mode {
+            crate::review::bound::check_launch(
+                call,
+                route,
+                account.as_deref(),
+                write,
+                crate::usage::env(&extra_env, "OMS_OPERATION_ID").as_deref(),
+                &transport.argv,
+            )?;
+        }
         let mut remove_environment = remove_environment.clone();
         remove_environment.extend(remove);
         environment.extend([
@@ -3040,6 +3085,11 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
             call.family_evidence.set(evidence);
             family_confirmed = evidence.is_some();
         }
+        if let OutputMode::BoundReview(call) = output_mode {
+            call.call_id.replace(usage_receipt.identity.call_id.clone());
+            // A contradicting served-model row holds; silence stays unknown.
+            family_confirmed = candidate_family_evidence(route, &result.stdout, true).is_some();
+        }
         let (decoded, terminal) = if team_protocol.is_some() {
             (
                 String::from_utf8_lossy(&result.stdout).into_owned(),
@@ -3069,12 +3119,8 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
                     (String::new(), false)
                 }
             }
-        } else if plan_bound
-            && matches!(route.provider.as_str(), "codex" | "claude" | "antigravity")
-        {
-            decode_bound_output(&route.provider, &result.stdout)
         } else {
-            decode_output(&route.provider, &result.stdout)
+            decode_routed(&route.provider, plan_bound, &result.stdout)
         };
         if let OutputMode::Terminal(slot) = output_mode {
             slot.replace(
@@ -3141,6 +3187,17 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
                 .then(|| crate::lead_observation::observe(&route.provider, &result.stdout))
                 .flatten();
             slot.set(observation);
+        }
+        if let OutputMode::BoundReview(call) = output_mode {
+            // Only after usage settled on an unchanged, observed account home.
+            call.family_evidence.set(
+                (terminal
+                    && result.code == 0
+                    && result.complete
+                    && family_confirmed
+                    && account_observed)
+                    .then_some("requested_pinned"),
+            );
         }
         result.stdout = decoded.into_bytes();
         if !output_mode.native()
@@ -3234,6 +3291,9 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
     output_mode: OutputMode<'_>,
     context: &Context<'_>,
 ) -> Result<Completed> {
+    if matches!(output_mode, OutputMode::BoundReview(_)) && !fallback.is_empty() {
+        return fail("bound reviewer refuses a fallback model; no request was sent");
+    }
     let extra_env = crate::usage::operation_env(extra_env)?;
     let plan_bound = crate::plan_delegate::has_launch_binding(&extra_env);
     // A fallback that reaches the CLI as the same selector is not a retry.
@@ -3728,6 +3788,16 @@ mod bridge_route_tests {
             "{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_event\":\"Stop\",\"outcome\":\"success\"}\n",
             "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\"}}\n",
         );
+        // A Plan-bound Pi turn is terminal only through a final `agent_end`.
+        let pi_tool = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Inspecting.\"}],\"stopReason\":\"toolUse\"}}\n";
+        let pi_end = "{\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}],\"stopReason\":\"stop\"}]}\n";
+        assert!(decode_routed("pi", false, pi_tool.as_bytes()).1);
+        assert!(!decode_routed("pi", true, pi_tool.as_bytes()).1);
+        assert_eq!(
+            decode_bound_output("pi", format!("{pi_tool}{pi_end}").as_bytes()),
+            ("Done.".into(), true)
+        );
+        assert!(!decode_bound_output("pi", format!("{pi_tool}{pi_end}{pi_tool}").as_bytes()).1);
         assert!(decode_bound_output("codex", codex_footer.as_bytes()).1);
         assert!(decode_bound_output("claude", claude_footer.as_bytes()).1);
         let claude_partial_truncated = concat!(
@@ -6133,6 +6203,49 @@ mod mixed_writer_tests {
             candidate_family_evidence(&codex, stream.as_bytes(), false),
             None
         );
+        // Pi is a harness: its family is the served backend/model pair of a
+        // completed turn, never the requested selector.
+        let pi_route = Route {
+            provider: "pi".into(),
+            model: "google/gemini-3-pro".into(),
+            ..pinned()
+        };
+        let pi_mixed = oms_command_plan::json::parse(
+            br#"{"version":1,"operation_id":"op_fixture","tuple_id":"w-pi","provider":"pi","model":"google/gemini-3-pro","selector":"google/gemini-3-pro","effort":"high","account":"acct-pi","access":"write"}"#,
+        )
+        .unwrap();
+        let pi = |provider: &str, model: &str, stop: &str| {
+            let message = format!(
+                r#"{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"provider":"{provider}","model":"{model}","stopReason":"{stop}"}}"#
+            );
+            format!(
+                "{{\"type\":\"message_end\",\"message\":{message}}}\n{{\"type\":\"agent_end\",\"messages\":[{message}]}}\n"
+            )
+        };
+        assert_eq!(
+            mixed_served_family(
+                &pi_mixed,
+                &pi_route,
+                pi("google", "gemini-3-pro", "stop").as_bytes()
+            ),
+            Some("google")
+        );
+        for raw in [
+            pi("openai", "gpt-6-sol", "stop"),
+            pi("exaone", "k-exaone_v2.5", "stop"),
+            pi("google", "gemini-3-pro", "toolUse"),
+            pi("google", "gemini-3-pro", "stop")
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned(),
+        ] {
+            assert_eq!(
+                mixed_served_family(&pi_mixed, &pi_route, raw.as_bytes()),
+                None,
+                "{raw}"
+            );
+        }
     }
 
     #[test]

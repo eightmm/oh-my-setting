@@ -26,6 +26,7 @@ mod manifest;
 mod ml_context;
 mod native;
 mod peer;
+mod pi_served;
 mod plan_delegate;
 pub mod process;
 pub mod providers;
