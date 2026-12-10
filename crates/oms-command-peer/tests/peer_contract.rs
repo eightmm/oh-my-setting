@@ -582,8 +582,17 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                 let dir = repo.0.join(".oms/plan/consult-capability");
                 fs::create_dir_all(&dir).unwrap();
                 fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-                let path = dir.join(format!("{id}.json"));
-                let _ = fs::remove_file(&path);
+                // Content-addressed by the nonce; a new mint sweeps unspent ones.
+                for entry in fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_name().to_string_lossy().starts_with("cap-") {
+                        fs::remove_file(entry.path()).unwrap();
+                    }
+                }
+                let path = dir.join(format!(
+                    "cap-{}",
+                    oms_command_peer::storage::hash(nonce.as_bytes())
+                ));
                 let record = serde_json::json!({"owner_id":"owner_fixture","request_id":id,
                     "token_sha256":oms_command_peer::storage::hash(nonce.as_bytes()),
                     "task_revision":revision,"lease_id":"lease","lease_epoch":3,"grant_store":store});
@@ -710,11 +719,18 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
             refused("mwc_m1", "Which lock?", &grant, "codex");
             // A caller without the nonce cannot spend or invalidate the
             // owner's record, nor can one read outside a private directory.
-            let record = repo.0.join(".oms/plan/consult-capability/mwc_m1.json");
+            let record_for = |nonce: &str| {
+                repo.0.join(format!(
+                    ".oms/plan/consult-capability/cap-{}",
+                    oms_command_peer::storage::hash(nonce.as_bytes())
+                ))
+            };
+            let foreign = record_for(&"f".repeat(32));
             capability_for("mwc_m1", &revision(), &"f".repeat(32));
-            let intact = fs::read(&record).unwrap();
+            let intact = fs::read(&foreign).unwrap();
             refused("mwc_m1", "Which lock?", &grant, "codex");
-            assert_eq!(fs::read(&record).unwrap(), intact);
+            assert_eq!(fs::read(&foreign).unwrap(), intact);
+            let record = record_for(NONCE);
             // The matching nonce in the service's environment, with nothing
             // on its stdin, opens nothing either.
             capability("mwc_m1", &revision());
@@ -732,12 +748,7 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
             assert_eq!(fs::read(&record).unwrap(), intact);
             capability("mwc_m1", "stale");
             refused("mwc_m1", "Which lock?", &grant, "codex");
-            assert!(
-                !repo
-                    .0
-                    .join(".oms/plan/consult-capability/mwc_m1.json")
-                    .exists()
-            );
+            assert!(!record.exists());
             capability("mwc_m1", &revision());
             let (code, _, err) = run(&[
                 "--auto",

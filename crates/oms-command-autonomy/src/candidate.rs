@@ -1285,22 +1285,33 @@ fn launch_consult(
     reserved: &Value,
     call: Vec<std::ffi::OsString>,
 ) -> Result<crate::Output> {
-    let capability = consult_capability(ctx, task, reserved)?;
-    crate::planning::invoke_provider_input(
+    let (capability, record) = consult_capability(ctx, task, reserved)?;
+    let outcome = crate::planning::invoke_provider_input(
         ctx,
         "consult",
         call,
         ProviderWall::Pinned(std::time::Duration::from_secs(300)),
         format!("{capability}\n").into_bytes(),
-    )
+    );
+    // Settled either way: an unspent record of this mint is stale now. One
+    // left behind opens nothing without its nonce and the next mint sweeps it.
+    let _ = std::fs::remove_file(record);
+    outcome
 }
 
 /// Mint the single-use capability for one service entry: a fresh nonce that
 /// only this owner's consult child receives, whose digest the owner records
-/// (mode 0600 in a 0700 directory, replacing any unspent earlier record) with
-/// the reservation's lease, epoch and grant store and the task revision current
-/// now. The service consumes the record before it reads the grant.
-fn consult_capability(ctx: &Context<'_>, task: &str, reserved: &Value) -> Result<String> {
+/// with the reservation's lease, epoch and grant store and the task revision
+/// current now. The record is content-addressed: created exclusively, without
+/// following links, as `cap-<sha256(nonce)>` (mode 0600 in a 0700 directory)
+/// and never rewritten, so a later mint is a new name and an earlier nonce can
+/// reach only its own record. The service names, verifies and unlinks exactly
+/// that record before it reads the grant. Returns the nonce and record path.
+fn consult_capability(
+    ctx: &Context<'_>,
+    task: &str,
+    reserved: &Value,
+) -> Result<(String, std::path::PathBuf)> {
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
     let request = value::text(reserved, "request_id");
@@ -1318,7 +1329,7 @@ fn consult_capability(ctx: &Context<'_>, task: &str, reserved: &Value) -> Result
     });
     let encoded = serde_json::to_vec(&record).map_err(|_| Error::new(2, "cannot encode"))?;
     let dir = ctx.state.join(".oms/plan/consult-capability");
-    let path = dir.join(format!("{request}.json"));
+    let path = dir.join(format!("cap-{}", value::hash(nonce.as_bytes())));
     (|| -> std::io::Result<()> {
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1334,20 +1345,35 @@ fn consult_capability(ctx: &Context<'_>, task: &str, reserved: &Value) -> Result
             ));
         }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+        // The one driving owner launches one service at a time, so every
+        // earlier record is a stale, unspent mint.
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("cap-"))
+                .is_some_and(value::digest)
+            {
+                match std::fs::remove_file(entry.path()) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(error);
+                    }
+                    _ => {}
+                }
+            }
         }
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .mode(0o600)
             .open(&path)?;
         file.write_all(&encoded)?;
         file.sync_all()
     })()
     .map_err(|_| Error::new(2, "cannot record the consultation capability"))?;
-    Ok(nonce)
+    Ok((nonce, path))
 }
 
 /// Plan's Review deadline in `candidate_review::current_candidate`: the same
@@ -1808,9 +1834,14 @@ mod tests {
     /// owner records the digest of exactly what the pipe carries.
     #[test]
     fn consult_capability_reaches_the_child_only_on_stdin() {
+        use std::os::unix::fs::DirBuilderExt as _;
         use std::sync::{Mutex, atomic::AtomicBool};
-        #[derive(Default)]
-        struct Recorder(Mutex<Vec<crate::services::Invocation>>);
+        /// Each launch with the capability record its nonce names, as the
+        /// service would find it while running.
+        struct Recorder(
+            Mutex<Vec<(crate::services::Invocation, Vec<u8>)>>,
+            std::path::PathBuf,
+        );
         impl oms_command_plan::Services for Recorder {}
         impl crate::services::Services for Recorder {
             fn invoke(
@@ -1818,7 +1849,10 @@ mod tests {
                 call: &crate::services::Invocation,
                 _: &AtomicBool,
             ) -> Result<crate::CommandResult> {
-                self.0.lock().unwrap().push(call.clone());
+                let nonce = std::str::from_utf8(&call.input).unwrap().trim_end();
+                let name = format!("cap-{}", value::hash(nonce.as_bytes()));
+                let record = std::fs::read(self.1.join(name)).unwrap_or_default();
+                self.0.lock().unwrap().push((call.clone(), record));
                 Ok((0, Vec::new(), Vec::new()))
             }
         }
@@ -1830,23 +1864,36 @@ mod tests {
             br#"{"tasks":{"t1":{"id":"t1","state":"review"}}}"#,
         )
         .unwrap();
-        let (stop, host) = (AtomicBool::new(false), Recorder::default());
+        // An unspent earlier mint is swept; other names are not the owner's.
+        let records = path.join(".oms/plan/consult-capability");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&records)
+            .unwrap();
+        let stale = records.join(format!("cap-{}", "0".repeat(64)));
+        std::fs::write(&stale, b"{}").unwrap();
+        std::fs::write(records.join("other"), b"{}").unwrap();
+        let stop = AtomicBool::new(false);
+        let host = Recorder(Mutex::default(), records.clone());
         let ctx = Context::new(path.clone(), path.clone(), &host, &stop).unwrap();
         let reserved =
             json!({"request_id":"mwc_x","lease_id":"lease","lease_epoch":3,"grant_store":"s"});
         launch_consult(&ctx, "t1", &reserved, vec!["--auto".into()]).unwrap();
         let recorded = host.0.lock().unwrap();
-        let [call] = recorded.as_slice() else {
+        let [(call, record)] = recorded.as_slice() else {
             panic!("one consult launch expected");
         };
         assert_eq!(call.tool, "consult");
         let nonce = std::str::from_utf8(&call.input).unwrap().trim_end();
         assert!(nonce.len() >= 32);
-        let record = value::parse(
-            &std::fs::read(path.join(".oms/plan/consult-capability/mwc_x.json")).unwrap(),
-        )
-        .unwrap();
+        let record = value::parse(record).unwrap();
         assert_eq!(record["token_sha256"], value::hash(nonce.as_bytes()));
+        // The settled owner retires its own unspent record.
+        let left = std::fs::read_dir(&records)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(left, ["other"]);
         assert!(!call.environment.iter().any(|(key, val)| {
             key == "OMS_CONSULT_CAPABILITY" || val.to_string_lossy().contains(nonce)
         }));
