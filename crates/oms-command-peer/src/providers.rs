@@ -1470,10 +1470,14 @@ fn mixed_served_family(
                 })
             })
         });
-    (served && candidate_family_evidence(route, raw, false) == Some("reported")).then_some(family)
+    (served && family_evidence(route, raw, false, true) == Some("reported")).then_some(family)
 }
 
 fn candidate_family_evidence(route: &Route, raw: &[u8], pinned: bool) -> Option<&'static str> {
+    family_evidence(route, raw, pinned, false)
+}
+
+fn family_evidence(route: &Route, raw: &[u8], pinned: bool, mixed: bool) -> Option<&'static str> {
     use oms_command_plan::candidate_review::model_family;
     let expected = model_family(&route.provider, &route.model)?;
     let mut reported = false;
@@ -1485,7 +1489,7 @@ fn candidate_family_evidence(route: &Route, raw: &[u8], pinned: bool) -> Option<
             .flatten();
         // Partial-message rows nest their own model (`message_start`); every
         // model field in the stream must agree on the one family.
-        let event = (claude && kind.as_deref() == Some("stream_event"))
+        let event = (mixed && claude && kind.as_deref() == Some("stream_event"))
             .then(|| row.get("event"))
             .flatten();
         let event_message = event.and_then(|event| event.get("message"));
@@ -5995,7 +5999,7 @@ mod mixed_writer_tests {
         );
         assert_eq!(
             candidate_family_evidence(&route, contradicted.as_bytes(), false),
-            None
+            Some("reported")
         );
         let unreported = concat!(r#"{"type":"result","subtype":"success"}"#, "\n");
         assert_eq!(

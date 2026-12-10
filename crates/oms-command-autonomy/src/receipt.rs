@@ -5506,6 +5506,33 @@ mod tests {
         assert_eq!(veto.code, 3);
         assert!(String::from_utf8_lossy(&veto.stderr).contains("mixed-custody-held"));
         assert_eq!(std::fs::read(&active).unwrap(), armed);
+        let refused = ctx.action(
+            &Request::new(Action::Release)
+                .with("id", "t1")
+                .with("lease-id", value::text(&claimed, "lease_id")),
+        );
+        assert!(
+            refused
+                .err()
+                .unwrap()
+                .message
+                .contains("mixed-custody-held")
+        );
+        assert_eq!(std::fs::read(&active).unwrap(), armed);
+        let mut blocked = ctx.plan_value().unwrap();
+        blocked["tasks"]["t1"]["state"] = "blocked".into();
+        std::fs::write(&active, value::pretty(&blocked).unwrap()).unwrap();
+        let blocked_bytes = std::fs::read(&active).unwrap();
+        let refused = ctx.action(&Request::new(Action::Reopen).with("id", "t1"));
+        assert!(
+            refused
+                .err()
+                .unwrap()
+                .message
+                .contains("mixed-custody-held")
+        );
+        assert_eq!(std::fs::read(&active).unwrap(), blocked_bytes);
+        std::fs::write(&active, &armed).unwrap();
 
         // Every later cut holds the original custody without another start.
         assert_eq!(launch_code(&owned, &row, "t1"), mixed::ATTEMPT_UNKNOWN);

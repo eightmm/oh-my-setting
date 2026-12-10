@@ -1139,6 +1139,7 @@ impl<'a> Plan<'a> {
             let id = expected.text("task_id");
             let mut snapshot = self.load()?;
             let mut task = snapshot.task(id)?.clone();
+            require_unheld_custody(&task)?;
             let candidate = candidate_review::current_candidate(self, id)?;
             let old_base = expected.text("base_sha");
             require(
@@ -2695,6 +2696,7 @@ impl<'a> Plan<'a> {
                     ),
                 )?;
                 self.lease(req, &t)?;
+                require_unheld_custody(&t)?;
                 require(
                     !candidate_review::required(&t)? || t.opt("repair_feedback_sha256").is_none(),
                     "strict repair custody belongs to the owning autonomy recovery",
@@ -3599,14 +3601,15 @@ impl<'a> Plan<'a> {
             {
                 continue;
             }
-            if candidate_review::required(&t)?
-                && (t.opt("repair_feedback_sha256").is_some() || state == "review")
-            {
-                continue;
-            }
             // A reserved mixed operation keeps its custody until its owner
             // settles it; age alone never proves the writer unstarted.
             if t.opt(crate::proposal::MIXED_OPERATION).is_some() {
+                lines.push(format!("plan: held {}: {MIXED_CUSTODY_HELD}; owner, lease and reservation are retained until the mixed reconcile settles them", t.text("id")));
+                continue;
+            }
+            if candidate_review::required(&t)?
+                && (t.opt("repair_feedback_sha256").is_some() || state == "review")
+            {
                 continue;
             }
             let Some(age) = age(&t, &self.context.ts) else {
@@ -4935,7 +4938,18 @@ fn begin_repair(task: &mut Value, timestamp: &str) -> Result<()> {
     Ok(())
 }
 
+fn require_unheld_custody(t: &Value) -> Result<()> {
+    require(
+        t.opt(crate::proposal::MIXED_OPERATION).is_none(),
+        format!(
+            "task {}: {MIXED_CUSTODY_HELD}; owner, lease and reservation are retained until the mixed reconcile settles them",
+            t.text("id")
+        ),
+    )
+}
+
 pub(crate) fn clear_claim(s: &mut Snapshot, t: &mut Value) -> Result<()> {
+    require_unheld_custody(t)?;
     if !t.text("lease_id").is_empty() {
         s.settled.insert(t.text("lease_id").into());
     }
