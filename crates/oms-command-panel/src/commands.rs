@@ -501,62 +501,60 @@ fn account_registry_dir() -> Option<PathBuf> {
         .map(|path| path.join("oh-my-setting"))
 }
 
-/// One snapshot of the account registry for route-affinity evidence: each
-/// file is read once and only those bytes are parsed, by the routing loader on
-/// a private copy, so a registry changing mid-read can never look absent.
-/// `Ok(None)` is no registry; a present file that is blank, unreadable or
-/// invalid is `Err`.
-fn affinity_accounts() -> std::result::Result<Option<routing::Accounts>, ()> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    const NAMES: [&str; 2] = ["provider-accounts.json", "provider-accounts.claude.json"];
-    let root = match oms_safe_fs::Root::open(account_registry_dir().ok_or(())?) {
-        Err(oms_safe_fs::Error::Missing) => return Ok(None),
-        root => root.map_err(drop)?,
-    };
-    let mut files = Vec::new();
-    for name in NAMES {
-        let read = oms_safe_fs::ByteReadOptions {
-            missing_ok: false,
-            max_bytes: 1024 * 1024,
+/// The allocator's own account-registry load, kept for route affinity so the
+/// shadow never reads or parses the registry itself. The loader reads blank,
+/// empty and some invalid files as absent, so each registry file's presence is
+/// observed (metadata only) just before and after that one load; bytes present
+/// on either side of a load that kept no section leave the evidence unresolved.
+struct RegistryEvidence {
+    loaded: std::result::Result<Option<routing::Accounts>, ()>,
+    main_present: bool,
+    claude_present: bool,
+}
+
+impl RegistryEvidence {
+    fn load() -> Self {
+        let present = || {
+            ["provider-accounts.json", "provider-accounts.claude.json"].map(|name| {
+                account_registry_dir().is_some_and(|dir| {
+                    !matches!(std::fs::symlink_metadata(dir.join(name)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                })
+            })
         };
-        match root.read_no_follow(Path::new(name), read) {
-            Err(oms_safe_fs::ByteError::Missing) => {}
-            Ok(bytes) if !bytes.trim_ascii().is_empty() => files.push((name, bytes)),
-            _ => return Err(()),
+        let [main, claude] = present();
+        let loaded = routing::Accounts::configured().map_err(drop);
+        let [main_after, claude_after] = present();
+        Self {
+            loaded,
+            main_present: main || main_after,
+            claude_present: claude || claude_after,
         }
     }
-    if files.is_empty() {
-        return Ok(None);
+
+    /// Whether the allocator configured accounts for `provider`; `None` when
+    /// registry bytes were present but its load failed or kept no section that
+    /// could hold the provider. With no registry file the allocator's reading
+    /// (no accounts, including a missing directory) stands.
+    fn configured(&self, provider: &str) -> Option<bool> {
+        let has = self
+            .loaded
+            .as_ref()
+            .is_ok_and(|a| a.as_ref().is_some_and(|a| a.provider(provider).is_some()));
+        // The main file was dropped only if no loaded section can have come
+        // from it; a Claude section may come from the legacy file instead.
+        let dropped = match &self.loaded {
+            Err(()) => self.main_present || self.claude_present,
+            Ok(loaded) => {
+                (self.main_present
+                    && loaded.as_ref().is_none_or(|a| {
+                        self.claude_present && a.providers.keys().all(|p| p == "claude")
+                    }))
+                    || (provider == "claude" && self.claude_present)
+            }
+        };
+        (has || !dropped).then_some(has)
     }
-    struct Snapshot(PathBuf);
-    impl Drop for Snapshot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("oms-route-affinity-{}-{nanos}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .map_err(drop)?;
-    let snapshot = Snapshot(dir);
-    let copy = std::fs::canonicalize(&snapshot.0).map_err(drop)?;
-    for (name, bytes) in files {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(copy.join(name))
-            .and_then(|mut file| file.write_all(&bytes))
-            .map_err(drop)?;
-    }
-    routing::Accounts::load(&copy.join(NAMES[0])).map_err(drop)
 }
 
 fn codex_registry_stamp() -> String {
@@ -1420,7 +1418,7 @@ pub(crate) fn routes_report(
 ) -> Result<Value> {
     let policy = policy(source)?;
     let owner = owner(options);
-    let (inputs, events_observed) =
+    let (inputs, events_observed, _) =
         routing_inputs(repo, Some(cwd), selected_room, Some(&owner), services, stop)?;
     // The resolver may use a non-Git directory for the existing preview. That
     // fallback does not establish repository-wide count evidence.
@@ -1598,7 +1596,7 @@ fn routing_inputs(
     owner_hint: Option<&str>,
     services: &dyn Services,
     stop: &AtomicBool,
-) -> Result<(routing::RoutingInputs, bool)> {
+) -> Result<(routing::RoutingInputs, bool, RegistryEvidence)> {
     let query_dir = repo.or(cwd).unwrap_or_else(|| Path::new("."));
     let raw = query(
         services,
@@ -1609,10 +1607,11 @@ fn routing_inputs(
     )?;
     let providers = raw.get("providers").unwrap_or(&raw);
     require(providers.is_array(), "provider catalog unavailable")?;
+    let registry = RegistryEvidence::load();
     let mut inputs = routing::RoutingInputs {
         installed: Some(Default::default()),
         owner_model: None,
-        accounts: routing::Accounts::configured().ok().flatten(),
+        accounts: registry.loaded.clone().ok().flatten(),
         ..Default::default()
     };
     for provider in rows(providers) {
@@ -1894,7 +1893,7 @@ fn routing_inputs(
     }
 
     inputs.status = metrics::collect_local(repo, &report_stub, None, now);
-    Ok((inputs, events_observed))
+    Ok((inputs, events_observed, registry))
 }
 
 fn dispatch_command(
@@ -1988,7 +1987,7 @@ fn dispatch_command(
         continued_account = defaults.account;
         continued_provider = defaults.provider;
     }
-    let (mut inputs, _) = routing_inputs(
+    let (mut inputs, _, registry) = routing_inputs(
         Some(repo),
         Some(execution),
         room(options).as_deref(),
@@ -2043,6 +2042,7 @@ fn dispatch_command(
         )?;
     }
     routing::valid_route(&route.candidate)?;
+    let allocated = affinity_inputs.as_ref().map(|_| route.clone());
     let mut request = dispatch::DispatchRequest {
         route,
         task_id: std::mem::take(&mut task),
@@ -2085,31 +2085,26 @@ fn dispatch_command(
         let overridden = ["to", "account", "model", "reasoning-effort"]
             .into_iter()
             .any(|flag| options.has(flag));
-        // Read only when account evidence is consulted; both uses share it.
-        let registry = std::cell::OnceCell::new();
-        let registry = || registry.get_or_init(|| affinity_accounts().ok());
+        // Evidence is only what this allocation loaded: no second read.
         preview["route_affinity"] = dispatch::route_affinity(
             &accepted,
             recorded.as_ref(),
             overridden,
-            |provider| {
-                registry()
-                    .as_ref()
-                    .map(|a| a.as_ref().is_some_and(|a| a.provider(provider).is_some()))
-            },
-            |tuple| {
-                let mut inputs = base;
-                inputs.accounts = registry().clone().flatten();
-                dispatch::affinity_shadow(
+            |provider| registry.configured(provider),
+            |tuple| match allocated {
+                // With a recorded binding and no override, the shadow's inputs
+                // are exactly this allocation's: reuse its route, not reallocate.
+                Some(route) if tuple.account.is_some() => Ok(route),
+                _ => dispatch::affinity_shadow(
                     &policy,
                     &owner,
                     &role,
                     workload.as_deref(),
                     &access,
                     purpose.as_deref(),
-                    &inputs,
+                    &base,
                     tuple,
-                )
+                ),
             },
         );
     }

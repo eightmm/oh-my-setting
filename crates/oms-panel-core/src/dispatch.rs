@@ -1715,12 +1715,13 @@ impl RouteTuple {
 /// final [`dispatch_resolving`] check. `reusable` means only that current
 /// policy, preferring the predecessor's provider and account, resolves the same
 /// tuple; it grants no launch authority and establishes no session resume,
-/// served account or cache hit. The report carries no recorded route string:
-/// a closed `status` and `reason` code, the accepted attempt id when it is a
-/// panel identifier, and the SHA-256 of the recorded tuple's JSON. The shadow
-/// runs only when the tuple and its account evidence are resolved and no
-/// operator override applies. `accounts_configured` is `None` when the account
-/// registry is unresolved.
+/// served account or cache hit. The report carries no recorded route string or
+/// attempt id: a closed `status` and `reason` code and SHA-256 digests of the
+/// accepted attempt id and of the recorded tuple's JSON. The shadow runs only
+/// when the tuple and its account evidence are resolved and no operator
+/// override applies. `accounts_configured` answers from the caller's existing
+/// allocation evidence and is `None` when that evidence is unresolved. A panic
+/// anywhere in the comparison is `unknown`/`shadow_error`, never a failure.
 pub fn route_affinity(
     accepted: &str,
     defaults: Option<&ContinuationDefaults>,
@@ -1728,44 +1729,49 @@ pub fn route_affinity(
     accounts_configured: impl Fn(&str) -> Option<bool>,
     shadow: impl FnOnce(&RouteTuple) -> Result<Route>,
 ) -> Value {
-    let recorded = defaults.filter(|d| d.attempt_id == accepted);
-    let tuple = recorded.and_then(|d| {
-        Some(RouteTuple {
-            provider: d.provider.clone()?,
-            model: d.model.clone()?,
-            effort: d.effort.clone()?,
-            account: d.account.clone(),
+    let report = |status: &str, reason: &str, tuple: Option<&RouteTuple>| {
+        serde_json::json!({
+            "schema": 1,
+            "kind": "oms-panel-route-affinity",
+            "status": status,
+            "reason": reason,
+            "predecessor_attempt_sha256": crate::digest(accepted.as_bytes()),
+            "predecessor_tuple_sha256": tuple
+                .and_then(|t| serde_json::to_vec(t).ok())
+                .map(|bytes| crate::digest(&bytes)),
         })
-    });
-    let (status, reason) = match (recorded, &tuple) {
-        _ if overridden => ("overridden", "operator_route_override"),
-        _ if defaults.is_none() => ("unknown", "predecessor_dispatch_unrecorded"),
-        (None, _) => ("unknown", "predecessor_not_newest_dispatch"),
-        (Some(d), _) if d.account_conflict => ("unknown", "account_binding_conflict"),
-        (_, None) => ("unknown", "predecessor_route_unrecorded"),
-        (_, Some(tuple)) => match accounts_configured(&tuple.provider) {
-            None => ("unknown", "account_registry_unresolved"),
-            Some(true) if tuple.account.is_none() => ("unknown", "account_binding_unrecorded"),
-            Some(_) => match shadow(tuple) {
-                Ok(route) if RouteTuple::of(&route) == *tuple => {
-                    ("reusable", "policy_resolves_predecessor")
-                }
-                Ok(_) => ("ineligible", "policy_re_resolves_predecessor"),
-                Err(_) => ("ineligible", "policy_excludes_predecessor"),
-            },
-        },
     };
-    serde_json::json!({
-        "schema": 1,
-        "kind": "oms-panel-route-affinity",
-        "status": status,
-        "reason": reason,
-        "accepted_attempt": Some(accepted).filter(|id| crate::identifier(id).is_ok()),
-        "predecessor_tuple_sha256": tuple
-            .as_ref()
-            .and_then(|t| serde_json::to_vec(t).ok())
-            .map(|bytes| crate::digest(&bytes)),
-    })
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let recorded = defaults.filter(|d| d.attempt_id == accepted);
+        let tuple = recorded.and_then(|d| {
+            Some(RouteTuple {
+                provider: d.provider.clone()?,
+                model: d.model.clone()?,
+                effort: d.effort.clone()?,
+                account: d.account.clone(),
+            })
+        });
+        let (status, reason) = match (recorded, &tuple) {
+            _ if overridden => ("overridden", "operator_route_override"),
+            _ if defaults.is_none() => ("unknown", "predecessor_dispatch_unrecorded"),
+            (None, _) => ("unknown", "predecessor_not_newest_dispatch"),
+            (Some(d), _) if d.account_conflict => ("unknown", "account_binding_conflict"),
+            (_, None) => ("unknown", "predecessor_route_unrecorded"),
+            (_, Some(tuple)) => match accounts_configured(&tuple.provider) {
+                None => ("unknown", "account_registry_unresolved"),
+                Some(true) if tuple.account.is_none() => ("unknown", "account_binding_unrecorded"),
+                Some(_) => match shadow(tuple) {
+                    Ok(route) if RouteTuple::of(&route) == *tuple => {
+                        ("reusable", "policy_resolves_predecessor")
+                    }
+                    Ok(_) => ("ineligible", "policy_re_resolves_predecessor"),
+                    Err(_) => ("ineligible", "policy_excludes_predecessor"),
+                },
+            },
+        };
+        report(status, reason, tuple.as_ref())
+    }))
+    .unwrap_or_else(|_| report("unknown", "shadow_error", None))
 }
 
 /// Current-policy allocation for an affinity shadow. The full candidate set is
@@ -2889,7 +2895,10 @@ mod tests {
         );
         assert_eq!(report["status"], "reusable", "{report}");
         assert_eq!(report["reason"], "policy_resolves_predecessor");
-        assert_eq!(report["accepted_attempt"], "att-owned-worker");
+        assert_eq!(
+            report["predecessor_attempt_sha256"],
+            crate::digest(b"att-owned-worker")
+        );
         let digest = report["predecessor_tuple_sha256"].as_str().unwrap();
         assert!(crate::hex(digest, 64), "{report}");
         // The report is closed: no recorded route string, whatever the status.
@@ -2901,7 +2910,7 @@ mod tests {
                 "kind",
                 "status",
                 "reason",
-                "accepted_attempt",
+                "predecessor_attempt_sha256",
                 "predecessor_tuple_sha256"
             ]
         );
@@ -3041,11 +3050,36 @@ mod tests {
                 }
             }
         }
-        for id in ["../att", "att\"x", ""] {
+        // The accepted attempt id is reported only as a digest, whatever it holds.
+        for id in ["../att", "att\"x", "", "att-owned-worker"] {
             let mut odd = recorded.clone();
             odd.attempt_id = id.into();
             let report = route_affinity(id, Some(&odd), false, none, |_| Err(Error::new("x")));
-            assert!(report["accepted_attempt"].is_null(), "{report}");
+            assert_eq!(
+                report["predecessor_attempt_sha256"],
+                crate::digest(id.as_bytes())
+            );
+            if !id.is_empty() {
+                assert!(!report.to_string().contains(id), "{report}");
+            }
+        }
+        // A panic in the evidence or the shadow is unknown, never a failure.
+        let accounts_panic = |_: &str| -> Option<bool> { panic!("affinity evidence fault") };
+        for report in [
+            route_affinity("att-owned-worker", Some(&recorded), false, none, |_| {
+                panic!("affinity shadow fault")
+            }),
+            route_affinity(
+                "att-owned-worker",
+                Some(&recorded),
+                false,
+                accounts_panic,
+                shadow_unused,
+            ),
+        ] {
+            assert_eq!(report["status"], "unknown", "{report}");
+            assert_eq!(report["reason"], "shadow_error", "{report}");
+            assert!(report["predecessor_tuple_sha256"].is_null(), "{report}");
         }
 
         host.room["participants"][0]["joined"] = false.into();

@@ -270,6 +270,8 @@ struct Fake {
     /// just before the Nth subsequent `events list` is served.
     events_lists: std::cell::Cell<usize>,
     attempts_before_list: RefCell<Option<(usize, Vec<Value>)>>,
+    /// A file rewritten just before the Nth subsequent `events list` is served.
+    file_before_list: RefCell<Option<(usize, PathBuf, Vec<u8>)>>,
     telemetry: RefCell<Vec<Value>>,
     room: RefCell<Value>,
     plan: RefCell<Value>,
@@ -439,6 +441,14 @@ impl Services for Fake {
                 }
                 if args == ["list", "--json"] {
                     self.events_lists.set(self.events_lists.get() + 1);
+                    let mut write = self.file_before_list.borrow_mut();
+                    if let Some((remaining, _, _)) = write.as_mut() {
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            let (_, path, bytes) = write.take().unwrap();
+                            std::fs::write(path, bytes).unwrap();
+                        }
+                    }
                     let mut swap = self.attempts_before_list.borrow_mut();
                     if let Some((remaining, _)) = swap.as_mut() {
                         *remaining -= 1;
@@ -782,6 +792,9 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         let git_config = home.path().join("gitconfig");
         let empty = home.path().join("git-empty");
         std::fs::create_dir(&empty).unwrap();
+        // A private temporary directory the child can prove it never writes.
+        let tmp = home.path().join("tmp");
+        std::fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
         std::fs::write(
             &git_config,
             format!("[core]\n\thooksPath = {}\n", empty.display()),
@@ -815,6 +828,7 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
             .env(ROUTE_ENV_PROBE.0, ROUTE_ENV_PROBE.1)
             .env(ATTEMPT_ENV_PROBE.0, ATTEMPT_ENV_PROBE.1)
             .env("HOME", home.path())
+            .env("TMPDIR", &tmp)
             .env("XDG_CONFIG_HOME", home.path().join(".config"))
             .env("XDG_CACHE_HOME", home.path().join(".cache"))
             .env("OMS_CONTINUE_CHILD", "1")
@@ -976,7 +990,7 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     // The full preview is compared, route snapshot and its digest included;
     // only the wall-clock catalog read time is pinned, and the digest is
     // re-derived from the pinned snapshot after checking it binds the original.
-    // Every report is closed: codes, the accepted id and a tuple digest only.
+    // Every report is closed: codes and the accepted id and tuple digests only.
     let preview = |extra: &[&str]| {
         let (code, stdout, stderr) = cont(extra);
         assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
@@ -995,7 +1009,7 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
                     "kind",
                     "status",
                     "reason",
-                    "accepted_attempt",
+                    "predecessor_attempt_sha256",
                     "predecessor_tuple_sha256"
                 ],
                 "{affinity}"
@@ -1018,18 +1032,19 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
                         "policy_resolves_predecessor",
                         "policy_re_resolves_predecessor",
                         "policy_excludes_predecessor",
+                        "shadow_error",
                     ]
-                ) && member(
-                    &affinity["accepted_attempt"],
-                    &["att-prev", "att-prev-next"]
                 ),
                 "{affinity}"
             );
+            let hex = |v: &Value| {
+                v.as_str()
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            };
+            assert!(hex(&affinity["predecessor_attempt_sha256"]), "{affinity}");
             assert!(
                 affinity["predecessor_tuple_sha256"].is_null()
-                    || affinity["predecessor_tuple_sha256"]
-                        .as_str()
-                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())),
+                    || hex(&affinity["predecessor_tuple_sha256"]),
                 "{affinity}"
             );
         }
@@ -1054,9 +1069,14 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         };
         json!(sha_hex(&serde_json::to_vec(&tuple).unwrap()))
     };
+    let accepted = |id: &str| json!(sha_hex(id.as_bytes()));
+    // The child's private TMPDIR changes mtime on any entry created or removed.
+    let tmp = std::env::temp_dir();
+    let tmp_state = || std::fs::metadata(&tmp).unwrap().modified().unwrap();
+    let tmp_before = tmp_state();
     let (affinity, _, _) = preview(&[]);
     assert_eq!(affinity["status"], "unknown", "{affinity}");
-    assert_eq!(affinity["accepted_attempt"], "att-prev");
+    assert_eq!(affinity["predecessor_attempt_sha256"], accepted("att-prev"));
     let (affinity, claude, _) = preview(&["--to", "claude"]);
     assert_eq!(affinity["status"], "overridden", "{affinity}");
     assert_eq!(affinity["reason"], "operator_route_override");
@@ -1102,9 +1122,9 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         tuple_digest(&claude["model"], &claude["effort"], None)
     );
     assert_eq!(reused, baseline);
-    // Account evidence comes only from the seeded registry: a valid Claude
-    // registry leaves the unbound predecessor unresolved, and so does an
-    // unreadable one.
+    // Account evidence is only this allocation's own registry load: a valid
+    // Claude registry leaves the unbound predecessor unresolved, and so does
+    // one the loader rejected or read as absent while its bytes were present.
     let cfg = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("oh-my-setting");
     let account_home = PathBuf::from(std::env::var_os("HOME").unwrap()).join("acc/claude-work");
     for dir in [&cfg, &account_home] {
@@ -1131,6 +1151,33 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         affinity["predecessor_tuple_sha256"],
         tuple_digest(&claude["model"], &claude["effort"], Some("work"))
     );
+    // The shadow never reloads: a registry rewritten after normal allocation,
+    // just before the preview's final continuation read, to bytes the loader
+    // cannot read changes neither the preview nor the report, which reflects
+    // only what that allocation used.
+    let (_, unbound, _) = preview(&[]);
+    let lists = services.events_lists.get();
+    let _ = preview(&[]);
+    *services.file_before_list.borrow_mut() = Some((
+        services.events_lists.get() - lists,
+        registry.clone(),
+        br#"{"schema":1,"providers":{"claude":false}}"#.to_vec(),
+    ));
+    account(Some("claude:work"));
+    let (affinity, swapped, _) = preview(&[]);
+    account(None);
+    assert!(services.file_before_list.borrow().is_none());
+    assert_eq!(
+        std::fs::read(&registry).unwrap(),
+        br#"{"schema":1,"providers":{"claude":false}}"#
+    );
+    assert_eq!(affinity["status"], "reusable", "{affinity}");
+    std::fs::write(&registry, &claude_registry).unwrap();
+    account(Some("claude:work"));
+    let (_, bound_again, _) = preview(&[]);
+    account(None);
+    assert_eq!(swapped, bound_again);
+    assert_ne!(unbound, bound_again);
     for (body, reason) in [
         (claude_registry, "account_binding_unrecorded"),
         (b"{".to_vec(), "account_registry_unresolved"),
@@ -1144,27 +1191,35 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         assert_eq!(affinity["status"], "unknown", "{affinity}");
         assert_eq!(affinity["reason"], reason);
     }
+    // A valid registry without a Claude section is the allocator's authoritative
+    // "no Claude accounts": the unbound Claude predecessor stays reusable.
+    let codex_home = PathBuf::from(std::env::var_os("HOME").unwrap()).join("acc/codex-work");
+    std::fs::write(
+        &registry,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "providers": {"codex": {"accounts": [{"id": "work", "home": codex_home}]}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (affinity, _, _) = preview(&[]);
+    assert_eq!(affinity["status"], "reusable", "{affinity}");
     std::fs::remove_file(&registry).unwrap();
+    // A legacy Claude registry the loader drops (blank, or empty accounts with
+    // an unsupported policy) is present bytes, never a missing registry.
     let claude_only = cfg.join("provider-accounts.claude.json");
-    std::fs::write(&claude_only, b"").unwrap();
-    assert_eq!(preview(&[]).0["reason"], "account_registry_unresolved");
+    for body in [
+        &b""[..],
+        br#"{"schema":1,"provider":"claude","accounts":[],"policy":"unsupported"}"#,
+    ] {
+        std::fs::write(&claude_only, body).unwrap();
+        assert_eq!(preview(&[]).0["reason"], "account_registry_unresolved");
+    }
     std::fs::remove_file(&claude_only).unwrap();
     assert_eq!(preview(&[]).0["status"], "reusable");
-    // The registry is parsed from a private snapshot that never outlives the
-    // preview.
-    let tmp = PathBuf::from(std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into()));
-    let snapshots = || {
-        std::fs::read_dir(&tmp)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(&format!("oms-route-affinity-{}-", std::process::id()))
-            })
-            .count()
-    };
-    assert_eq!(snapshots(), 0);
+    // No preview creates or removes a temporary file: no registry copy.
+    assert_eq!(tmp_state(), tmp_before);
     // The top alternate is prohibited: a Fable predecessor is never reusable
     // without an explicit target, and the dispatch stays byte-identical.
     record(&json!("fable"), &json!("high"));
@@ -1241,12 +1296,42 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     let (affinity, _, _) = preview(&[]);
     assert_eq!(affinity["status"], "unknown", "{affinity}");
     assert_eq!(affinity["reason"], "predecessor_not_newest_dispatch");
-    assert_eq!(affinity["accepted_attempt"], "att-prev");
+    assert_eq!(affinity["predecessor_attempt_sha256"], accepted("att-prev"));
     assert!(affinity["predecessor_tuple_sha256"].is_null());
     services.attempts.borrow_mut().last_mut().unwrap()["attempt_id"] = json!(ATTEMPT_ENV_PROBE.1);
     let (affinity, _, stdout) = preview(&[]);
     services.attempts.borrow_mut().pop();
     assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert!(!String::from_utf8_lossy(&stdout).contains(ATTEMPT_ENV_PROBE.1));
+    // The accepted attempt id itself never reaches stdout, even when it equals
+    // an identifier-shaped environment value: only its digest is reported.
+    let index = repo.path().join(".oms/artifacts/index.jsonl");
+    let index_rows = std::fs::read_to_string(&index).unwrap();
+    let probe_row = json!({
+        "schema": 1,
+        "event_id": "ev-probe",
+        "ts": "2026-11-10T01:30:00Z",
+        "kind": "delegate",
+        "task_id": "task-empty-scope",
+        "attempt_id": ATTEMPT_ENV_PROBE.1,
+        "exit": 0,
+        "patch": prev_patch_rel,
+        "patch_sha256": sha_hex(b""),
+    });
+    std::fs::write(&index, format!("{index_rows}{probe_row}\n")).unwrap();
+    services.telemetry.borrow_mut().push(probe_row);
+    let mut probe = services.attempts.borrow().last().unwrap().clone();
+    probe["attempt_id"] = json!(ATTEMPT_ENV_PROBE.1);
+    services.attempts.borrow_mut().push(probe);
+    let (affinity, _, stdout) = preview(&[]);
+    services.attempts.borrow_mut().pop();
+    services.telemetry.borrow_mut().pop();
+    std::fs::write(&index, index_rows).unwrap();
+    assert_eq!(affinity["status"], "reusable", "{affinity}");
+    assert_eq!(
+        affinity["predecessor_attempt_sha256"],
+        accepted(ATTEMPT_ENV_PROBE.1)
+    );
     assert!(!String::from_utf8_lossy(&stdout).contains(ATTEMPT_ENV_PROBE.1));
     // A newer terminal worker carrying a verified patch appears just before
     // the preview's own continuation read: the report names the worker that
@@ -1266,7 +1351,6 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         "patch_sha256": sha_hex(carried),
         "base_sha": git_ok(repo.path(), &["rev-parse", "HEAD"]).trim(),
     });
-    let index = repo.path().join(".oms/artifacts/index.jsonl");
     let mut rows = std::fs::read_to_string(&index).unwrap();
     rows.push_str(&format!("{next_row}\n"));
     std::fs::write(&index, rows).unwrap();
@@ -1289,7 +1373,11 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         raced["carried_patch"]["attempt"], "att-prev-next",
         "{raced}"
     );
-    assert_eq!(affinity["accepted_attempt"], "att-prev-next", "{affinity}");
+    assert_eq!(
+        affinity["predecessor_attempt_sha256"],
+        accepted("att-prev-next"),
+        "{affinity}"
+    );
     assert_eq!(affinity["status"], "unknown", "{affinity}");
     assert_eq!(affinity["reason"], "predecessor_not_newest_dispatch");
     // With a non-empty carried patch, reuse and absent evidence also leave the
