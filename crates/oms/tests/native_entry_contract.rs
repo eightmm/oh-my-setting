@@ -3458,6 +3458,14 @@ fn native_autopilot_parks_a_stale_parallel_candidate_with_insufficient_budget() 
 }
 
 #[test]
+fn native_autopilot_fixed_policy_matched_shadow_evaluates_the_measured_pair() {
+    let mut observations = Vec::new();
+    unattended_candidate_collect("fixed-1", Some(&mut observations));
+    unattended_candidate_collect("fixed-2", Some(&mut observations));
+    assert_eq!(observations.len(), 2);
+}
+
+#[test]
 fn native_autopilot_fixed_policy_runs_the_frozen_pair_with_one_writer() {
     unattended_candidate("fixed-1");
 }
@@ -4491,7 +4499,152 @@ fn managed_consult_outcome(
     assert!(owned.is_empty(), "{owned:?}");
 }
 
+fn evaluate_fixed_pair(f: &Landing, measured: &[serde_json::Value], starts: &std::path::Path) {
+    use oms_runtime::value::{canonical, from_serde, sha};
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(measured[0]["base"], measured[1]["base"]);
+    assert_eq!(measured[0]["peak_writers"], 1);
+    assert_eq!(measured[1]["peak_writers"], 2);
+    let mut contract: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../docs/examples/ae-08-matched-experiment.json"
+    ))
+    .unwrap();
+    contract["seeds"] = serde_json::json!([0]);
+    let controls = &mut contract["matched_fixture"]["controls"];
+    let task_manifest = serde_json::json!([
+        {"id":"t1", "brief":"Write the correct result to a.txt.", "verify":"bash tests/a.sh"},
+        {"id":"t2", "brief":"Write the correct result to b.txt.", "verify":"bash tests/b.sh"}
+    ]);
+    let scope_manifest = serde_json::json!({"t1":["a.txt"], "t2":["b.txt"]});
+    controls["task_digest"] =
+        serde_json::json!(sha(canonical(&from_serde(&task_manifest).unwrap()).unwrap()));
+    controls["scope_digest"] = serde_json::json!(sha(canonical(
+        &from_serde(&scope_manifest).unwrap()
+    )
+    .unwrap()));
+    controls["routes"] = serde_json::json!({"planner":"claude:claude-sonnet-4-6", "worker":"claude:claude-sonnet-4-6", "review":"codex:gpt-fixture"});
+    controls["starting_revision"] = measured[0]["base"].clone();
+    controls["starting_tree"] = serde_json::json!(FIXED_POLICY_BASE_TREE);
+    controls["acceptance_criteria"] =
+        serde_json::json!("Both fixture checks and fresh final acceptance pass");
+    controls["independent_review_floor"] =
+        serde_json::json!("Independent candidate and final reviews");
+    controls["effort"] = serde_json::json!("Identical fake providers and worker behavior");
+    controls["stop"] = serde_json::json!("Settled final acceptance");
+    contract["matched_fixture"]["limitations"] =
+        serde_json::json!("One synthetic fixture pair; no live evaluation or promotion");
+    let normalized = oms_runtime::experiment::validate(&from_serde(&contract).unwrap()).unwrap();
+    let digest = normalized.text("contract_digest");
+    let controls = contract["matched_fixture"]["controls"].clone();
+    let hash = |v: &serde_json::Value| sha(canonical(&from_serde(v).unwrap()).unwrap());
+    let observations: Vec<_> = measured.iter().map(|m| {
+        assert_eq!(m["acceptance"]["status"], "pass");
+        assert_eq!(m["terminal"]["stage"], "done");
+        let mut receipt = serde_json::json!({
+            "contract_digest":digest, "arm":m["arm"], "seed":0,
+            "controls":controls, "max_writers":m["max_writers"],
+            "measurement_valid":true, "outcome":"verified", "stop":controls["stop"],
+            "metrics":{"physical_entries":m["physical_entries"], "elapsed_seconds":m["elapsed_seconds"], "human_intervention":0, "human_relays":0},
+            "usage":null,
+            "checked_outcome":{"acceptance":m["acceptance"], "terminal":m["terminal"], "verifier_invocations":m["verifier_invocations"], "peak_writers":m["peak_writers"]}
+        });
+        let record = receipt.clone();
+        receipt["producer_evidence"] = serde_json::json!({"source":"native AE-08 fixture", "sha256":hash(&record), "record":record});
+        serde_json::json!({"receipt_sha256":hash(&receipt), "receipt":receipt})
+    }).collect();
+    let contract_path = f.repo.join(".oms/matched-contract.json");
+    let results_path = f.repo.join(".oms/matched-results.json");
+    std::fs::write(&contract_path, serde_json::to_vec(&contract).unwrap()).unwrap();
+    std::fs::write(
+        &results_path,
+        serde_json::to_vec(&serde_json::json!({"observations":observations})).unwrap(),
+    )
+    .unwrap();
+
+    fn snapshot(dir: &std::path::Path, files: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        if !dir.exists() {
+            return;
+        }
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+            if kind.is_dir() {
+                snapshot(&path, files);
+            } else if kind.is_file() {
+                files.insert(path.clone(), std::fs::read(path).unwrap());
+            }
+        }
+    }
+    let state = || {
+        let mut files = std::collections::BTreeMap::new();
+        snapshot(&f.repo.join(".oms"), &mut files);
+        files
+    };
+    // All provider entrypoints log before reading stdin and fail on entry.
+    let sentinel = f.f.0.join("shadow-entries");
+    let mut originals = Vec::new();
+    for name in ["claude", "codex", "gemini", "agy"] {
+        let path = f.tools.join(name);
+        originals.push((path.clone(), std::fs::read(&path).ok()));
+        std::fs::write(
+            &path,
+            format!(
+                "#!{}\nprintf '%s\\n' '{}' >> '{}'\nexit 91\n",
+                f.tools.join("sh").display(),
+                name,
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(Command::new(&path).status().unwrap().code(), Some(91));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).unwrap().lines().count(),
+        4
+    );
+    std::fs::write(&sentinel, "").unwrap();
+    let before = state();
+    let entries = std::fs::read(starts).unwrap();
+    let evaluate = || {
+        f.oms_env(
+            &[
+                "runtime",
+                "experiment",
+                "evaluate",
+                contract_path.to_str().unwrap(),
+                results_path.to_str().unwrap(),
+            ],
+            &[],
+        )
+    };
+    let (code, first, err) = evaluate();
+    assert_eq!(code, 0, "{first}{err}");
+    let (code, second, err) = evaluate();
+    assert_eq!(code, 0, "{second}{err}");
+    assert_eq!(first, second, "shadow evaluation replay is deterministic");
+    let report: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(report["live_results"], "unknown");
+    assert!(report.get("promotion").is_none());
+    assert_eq!(report["arms"]["baseline"]["verified"], 1);
+    assert_eq!(report["arms"]["treatment"]["verified"], 1);
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"");
+    assert_eq!(std::fs::read(starts).unwrap(), entries);
+    assert_eq!(state(), before, "shadow leaves Plan and receipts unchanged");
+    for (path, original) in originals {
+        if let Some(bytes) = original {
+            std::fs::write(path, bytes).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
 fn unattended_candidate(mode: &str) {
+    unattended_candidate_collect(mode, None);
+}
+
+fn unattended_candidate_collect(mode: &str, mut pair: Option<&mut Vec<serde_json::Value>>) {
     use std::os::unix::fs::PermissionsExt;
     let refreshed_failure = mode == "repaired-drift-second-failure";
     let mode = if refreshed_failure {
@@ -4550,6 +4703,30 @@ fn unattended_candidate(mode: &str) {
     std::fs::write(f.repo.join("PROJECT.md"), format!("# Project\n## Status\n- State: confirmed\n## Project\n- Goal: deliver a semantically correct result\n## Verification\n- Required checks: `bash tests/check.sh`\n- Required check files: tests/check.sh{}\n## Scope\n- Scope defaults: a.txt, b.txt\n## Acceptance\n- The native checks pass and the result is correct\n", if fixed { ", tests/a.sh, tests/b.sh" } else { "" })).unwrap();
     f.git(&["add", "PROJECT.md", "tests", "b.txt"]);
     f.git(&["commit", "-qm", "freeze the unattended fixture"]);
+    if fixed {
+        // An orphan commit with fixed identity and time pins the commit, not just its tree.
+        let mut commit = Command::new("git");
+        f.env(&mut commit);
+        let output = commit
+            .current_dir(&f.repo)
+            .env("GIT_AUTHOR_DATE", "2001-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+            .args([
+                "commit-tree",
+                "HEAD^{tree}",
+                "-m",
+                "freeze the unattended fixture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let pinned = String::from_utf8(output.stdout).unwrap();
+        f.git(&["update-ref", "HEAD", pinned.trim()]);
+    }
     let base = f.git(&["rev-parse", "HEAD"]);
     if fixed {
         assert_eq!(
@@ -4664,7 +4841,7 @@ elif 'Decompose remaining work into at most' in prompt:
     answer=json.dumps({'tasks':planned})
     print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':answer}))
 elif fixed:
-    if mode=='fixed-2':
+    if os.environ['CANDIDATE_WRITER_LIMIT']=='2':
         deadline=time.monotonic()+float(os.environ['CANDIDATE_WAIT'])
         pathlib.Path(str(log)+'.'+target+'.started').write_text('started\n')
         peer=pathlib.Path(str(log)+'.'+('a.txt' if target=='b.txt' else 'b.txt')+'.started')
@@ -4943,6 +5120,10 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
             &[
                 ("CANDIDATE_OWNER", f.repo.to_str().unwrap()),
                 ("CANDIDATE_CASE", mode),
+                (
+                    "CANDIDATE_WRITER_LIMIT",
+                    if mode == "fixed-2" { "2" } else { "1" },
+                ),
                 ("CANDIDATE_LOG", log.to_str().unwrap()),
                 ("CANDIDATE_STARTS", starts.to_str().unwrap()),
                 ("CANDIDATE_ORDER", order.to_str().unwrap()),
@@ -5030,6 +5211,7 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
     if mode == "fixed-publish" {
         propose.push("--draft-pr");
     }
+    let measured_start = std::time::Instant::now();
     let (code, out, err) = invoke(&propose);
     assert_eq!(code, 4, "{out}{err}");
     let read = |path: &str| -> serde_json::Value {
@@ -5049,6 +5231,7 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
     let owner_refs_before = (mode == "fixed-publish")
         .then(|| f.git(&["for-each-ref", "--format=%(refname) %(objectname)"]));
     let (code, out, err) = run();
+    let measured_elapsed = measured_start.elapsed().as_secs_f64();
     let consults = || -> Vec<serde_json::Value> {
         std::fs::read_to_string(f.repo.join(".oms/plan/progress.jsonl"))
             .unwrap()
@@ -5720,6 +5903,22 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
             );
         } else {
             assert!(published.is_empty() && finished.get("publication").is_none());
+        }
+        if let Some(ref mut observations) = pair {
+            observations.push(serde_json::json!({
+                "base": base,
+                "arm": if writers == 1 { "baseline" } else { "treatment" },
+                "max_writers": writers,
+                "physical_entries": started.iter().filter(|r| r["event"] == "entry").count(),
+                "elapsed_seconds": measured_elapsed,
+                "acceptance": last_acceptance,
+                "terminal": finished,
+                "peak_writers": peak,
+                "verifier_invocations": verifiers(&checked),
+            }));
+            if observations.len() == 2 {
+                evaluate_fixed_pair(&f, observations, &starts);
+            }
         }
         let settled = owner_state();
         let published_remote = (mode == "fixed-publish").then(|| (remote_refs(), remote_calls()));
