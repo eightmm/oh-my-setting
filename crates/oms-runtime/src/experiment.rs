@@ -14,6 +14,12 @@ pub use continuation::{checkpoint, next};
 const RUNS: &str = ".oms/experiments/runs.jsonl";
 const RESERVATIONS: &str = ".oms/experiments/budget-reservations.jsonl";
 pub fn validate(raw: &Value) -> Result<Value> {
+    if raw
+        .object()
+        .is_ok_and(|fields| fields.iter().any(|(key, _)| key == b"matched_fixture"))
+    {
+        validate_matched(raw)?;
+    }
     let native = to_native(raw);
     let report = oms_experiment::validate(&native).map_err(error)?;
     Ok(from_native(&report.normalized))
@@ -110,6 +116,9 @@ pub fn evaluate(raw: &Value, results: &Value) -> Result<Value> {
         results.object().is_ok(),
         "experiment results must be a JSON object",
     )?;
+    if contract.get("matched_fixture") != &Value::Null {
+        return evaluate_matched(&contract, results);
+    }
     let primary = contract.text("primary_metric");
     let baseline = result_values(results, "baseline", primary, primary);
     let treatment = result_values(results, "treatment", primary, primary);
@@ -222,6 +231,327 @@ pub fn evaluate(raw: &Value, results: &Value) -> Result<Value> {
     }
     Ok(out)
 }
+// Matched receipts are data only: this path never invokes a runtime service or provider.
+fn validate_matched(raw: &Value) -> Result<()> {
+    let fixture = raw.get("matched_fixture");
+    let controls = fixture.get("controls");
+    require(
+        fixture.object().is_ok() && controls.object().is_ok(),
+        "matched fixture controls required",
+    )?;
+    for field in [
+        "task_digest",
+        "scope_digest",
+        "starting_revision",
+        "starting_tree",
+        "acceptance_criteria",
+        "independent_review_floor",
+        "effort",
+        "stop",
+    ] {
+        require(
+            !controls.text(field).is_empty(),
+            format!("matched fixture {field} required"),
+        )?;
+    }
+    for field in ["task_digest", "scope_digest"] {
+        require(
+            is_sha256(controls.text(field)),
+            format!("matched fixture {field} must be SHA-256"),
+        )?;
+    }
+    require(
+        controls.text("consultation") == "off",
+        "matched fixture consultation must be off",
+    )?;
+    for field in ["routes", "budgets"] {
+        require(
+            controls.get(field).object().is_ok_and(|v| !v.is_empty()),
+            format!("matched fixture {field} required"),
+        )?;
+    }
+    require(
+        rows(fixture.get("arm_order")) == [string("baseline"), string("treatment")],
+        "matched fixture arm order must be baseline, treatment",
+    )?;
+    let arms = fixture.get("arms");
+    for arm in ["baseline", "treatment"] {
+        let value = arms.get(arm);
+        require(
+            value.object().is_ok_and(|v| v.len() == 1),
+            "matched fixture arms may only specify max_writers",
+        )?;
+        let n = value.get("max_writers");
+        require(
+            matches!(n, Value::Number(v) if !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.bytes().any(|c| c != b'0')),
+            "max_writers must be a positive integer",
+        )?;
+    }
+    require(
+        arms.get("baseline") != arms.get("treatment"),
+        "writer limits must differ",
+    )?;
+    Ok(())
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn matched_seed(value: &Value) -> Result<String> {
+    require(
+        matches!(value, Value::Number(n) if { let digits = n.strip_prefix('-').unwrap_or(n); !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) }),
+        "matched fixture seed must be an integer",
+    )?;
+    let key = String::from_utf8(canonical(value)?).map_err(error)?;
+    Ok(if key == "-0" { "0".into() } else { key })
+}
+
+fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
+    let fixture = contract.get("matched_fixture");
+    let controls = fixture.get("controls");
+    let seeds = rows(contract.get("seeds"));
+    let registered = seeds
+        .iter()
+        .map(matched_seed)
+        .collect::<Result<BTreeSet<_>>>()?;
+    let observations = results
+        .get("observations")
+        .array()
+        .map_err(|_| error("matched observations must be an array"))?;
+    let mut cells: [BTreeMap<String, Value>; 2] = [BTreeMap::new(), BTreeMap::new()];
+    for observation in observations {
+        let receipt = observation.get("receipt");
+        require(receipt.object().is_ok(), "matched receipt required")?;
+        require(
+            observation.text("receipt_sha256") == sha(canonical(receipt)?),
+            "matched receipt digest mismatch",
+        )?;
+        require(
+            receipt.get("contract_digest") == contract.get("contract_digest"),
+            "matched contract digest mismatch",
+        )?;
+        let arm = match receipt.text("arm") {
+            "baseline" => 0,
+            "treatment" => 1,
+            _ => return Err(error("unknown matched arm")),
+        };
+        let seed = matched_seed(receipt.get("seed"))?;
+        require(registered.contains(&seed), "foreign matched seed")?;
+        require(
+            receipt.get("controls") == controls,
+            "matched controls mismatch",
+        )?;
+        require(
+            receipt.get("max_writers")
+                == fixture
+                    .get("arms")
+                    .get(receipt.text("arm"))
+                    .get("max_writers"),
+            "matched writer limit mismatch",
+        )?;
+        let evidence = receipt.get("producer_evidence");
+        require(
+            !evidence.text("source").is_empty()
+                && evidence.get("record").object().is_ok()
+                && is_sha256(evidence.text("sha256")),
+            "matched producer evidence required",
+        )?;
+        require(
+            evidence.text("sha256") == sha(canonical(evidence.get("record"))?),
+            "matched producer evidence digest mismatch",
+        )?;
+        require(
+            canonical(evidence.get("record"))?
+                == canonical(&without(receipt, &["producer_evidence"]))?,
+            "matched producer evidence binding mismatch",
+        )?;
+        require(
+            matches!(receipt.text("outcome"), "verified" | "failed" | "held"),
+            "invalid matched outcome",
+        )?;
+        require(
+            receipt.get("stop") == controls.get("stop"),
+            "matched stop mismatch",
+        )?;
+        require(
+            cells[arm].insert(seed, receipt.clone()).is_none(),
+            "duplicate matched cell",
+        )?;
+    }
+    let metrics = [
+        "verified_completion",
+        "human_intervention",
+        "human_relays",
+        "elapsed_seconds",
+        "logical_operations",
+        "physical_entries",
+        "all_role_tokens",
+        "rework",
+    ];
+    let mut paired_cells: [BTreeMap<String, Value>; 2] = [BTreeMap::new(), BTreeMap::new()];
+    let mut arm_reports = empty();
+    for (arm, name) in ["baseline", "treatment"].iter().enumerate() {
+        let mut counts = [0usize; 4];
+        let mut cell_reports = Vec::new();
+        for seed in seeds {
+            let key = matched_seed(seed)?;
+            let row = cells[arm].get(&key);
+            let state = row
+                .filter(|r| r.get("measurement_valid") == &b(true))
+                .map(|r| r.text("outcome"))
+                .unwrap_or("missing");
+            counts[match state {
+                "verified" => 0,
+                "failed" => 1,
+                "held" => 2,
+                _ => 3,
+            }] += 1;
+            let mut values = empty();
+            if let Some(r) = row.filter(|r| r.get("measurement_valid") == &b(true)) {
+                values.set(
+                    "verified_completion",
+                    number(if state == "verified" { 1 } else { 0 }),
+                )?;
+                for metric in metrics.iter().skip(1).filter(|m| **m != "all_role_tokens") {
+                    let value = r.get("metrics").get(metric);
+                    if finite(value).is_some_and(|n| n >= 0.0) {
+                        values.set(metric, value.clone())?;
+                    }
+                }
+                let usage = r.get("usage");
+                let role_values = usage.get("roles");
+                let routes = controls.get("routes").object()?;
+                let role_rows = role_values.object().unwrap_or(&[]);
+                if !usage.text("basis").is_empty()
+                    && usage.get("coverage_complete") == &b(true)
+                    && integer_zero(usage.get("unattributed_calls")) == Some(true)
+                    && usage
+                        .get("missing_roles")
+                        .array()
+                        .is_ok_and(|r| r.is_empty())
+                    && routes.len() == role_rows.len()
+                    && routes.iter().all(|(k, _)| {
+                        role_rows
+                            .iter()
+                            .any(|(rk, v)| rk == k && finite(v).is_some_and(|n| n >= 0.0))
+                    })
+                {
+                    let total: f64 = role_rows.iter().filter_map(|(_, v)| finite(v)).sum();
+                    if total.is_finite() {
+                        values.set("all_role_tokens", number(total))?;
+                    }
+                }
+                paired_cells[arm].insert(key, object([("exit", number(0)), ("metrics", values)]));
+            }
+            cell_reports.push(object([("seed", seed.clone()), ("outcome", string(state))]));
+        }
+        arm_reports.set(
+            name,
+            object([
+                ("verified", number(counts[0])),
+                ("failed", number(counts[1])),
+                ("held", number(counts[2])),
+                ("missing", number(counts[3])),
+                ("cells", a(cell_reports)),
+            ]),
+        )?;
+    }
+    // Token deltas require the same measurement basis on both receipts.
+    for seed in seeds {
+        let key = matched_seed(seed)?;
+        let bases = cells[0]
+            .get(&key)
+            .zip(cells[1].get(&key))
+            .map(|(l, r)| (l.get("usage").text("basis"), r.get("usage").text("basis")));
+        if !matches!(bases, Some((l, r)) if !l.is_empty() && l == r) {
+            for arm in &mut paired_cells {
+                if let Some(row) = arm.get_mut(&key) {
+                    let m = without(row.get("metrics"), &["all_role_tokens"]);
+                    row.set("metrics", m)?;
+                }
+            }
+        }
+    }
+    let normalized_seeds = seeds
+        .iter()
+        .map(|seed| {
+            if matched_seed(seed).as_deref() == Ok("0") {
+                number(0)
+            } else {
+                seed.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut reports = empty();
+    for metric in metrics {
+        let mut report = paired_summary(&paired_cells, &normalized_seeds, metric)?;
+        let mut reasons = Vec::new();
+        for missing in rows(report.get("missing")) {
+            let seed = missing.get("seed");
+            let key = matched_seed(seed)?;
+            let reason = |arm: usize| {
+                if !cells[arm].contains_key(&key) {
+                    "missing_cell"
+                } else if cells[arm]
+                    .get(&key)
+                    .is_some_and(|r| r.get("measurement_valid") != &b(true))
+                {
+                    "invalid_measurement"
+                } else if metric == "all_role_tokens" {
+                    "incomplete_or_incompatible_usage"
+                } else {
+                    "measurement_unavailable"
+                }
+            };
+            reasons.push(object([
+                ("seed", seed.clone()),
+                (
+                    "baseline",
+                    if missing.get("baseline_missing").truth() {
+                        string(reason(0))
+                    } else {
+                        Value::Null
+                    },
+                ),
+                (
+                    "treatment",
+                    if missing.get("treatment_missing").truth() {
+                        string(reason(1))
+                    } else {
+                        Value::Null
+                    },
+                ),
+            ]));
+        }
+        let deltas = rows(report.get("pairs"))
+            .iter()
+            .map(|pair| pair.get("treatment_minus_baseline").clone())
+            .collect::<Vec<_>>();
+        report.set(
+            "raw_deltas",
+            if deltas.is_empty() {
+                Value::Null
+            } else {
+                a(deltas)
+            },
+        )?;
+        report.set("missing_reasons", a(reasons))?;
+        reports.set(metric, report)?;
+    }
+    Ok(object([
+        ("schema", number(1)),
+        ("contract_digest", contract.get("contract_digest").clone()),
+        ("live_results", string("unknown")),
+        ("planned_pairs", number(seeds.len())),
+        ("arms", arm_reports),
+        ("metrics", reports),
+    ]))
+}
+
 pub fn budget_status(rt: &Runtime<'_>, contract: &Value, experiment_id: &str) -> Result<Value> {
     let budget = contract.get("budget");
     if budget.object().is_err() {
