@@ -6830,6 +6830,11 @@ impl oms_command_plan::Services for MixedHost {
     }
 }
 impl Services for MixedHost {
+    /// Test-only fake: Codex counts as a served-family reporter so the
+    /// codex-first fixture can freeze; the spawn guard still holds it.
+    fn mixed_served_reporter(&self, provider: &str) -> bool {
+        ["claude", "codex"].contains(&provider)
+    }
     fn resolve_route(
         &self,
         _: &Path,
@@ -6937,6 +6942,36 @@ fn mixed_owner_reserves_final_review_and_holds_launch_after_one_claim() {
             .filter(|(tool, _, _)| tool.starts_with("peer-"))
             .count()
     };
+
+    // A writer provider with no served-family reporter is refused at freeze.
+    let (code, out, err) = run_with_services(
+        "autopilot",
+        &[
+            "propose",
+            "--base",
+            "main",
+            "--unattended",
+            "--mixed-policy",
+            policy,
+        ]
+        .map(OsString::from),
+        &repo.0,
+        &AtomicBool::new(false),
+        &host.0,
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    );
+    assert_ne!(code, 0, "{text}");
+    assert!(
+        text.contains(&format!("{}:codex", mixed::SERVED_UNPROVABLE)),
+        "{text}"
+    );
+    assert!(!run_file.exists());
+    assert!(!repo.0.join(".oms/plan/progress.jsonl").exists());
+    assert_eq!(starts(), 0);
 
     // Opt-in input outside the v1 envelope is refused before any owner exists.
     let (code, text) = call(
@@ -7089,6 +7124,15 @@ fn mixed_owner_reserves_final_review_and_holds_launch_after_one_claim() {
     assert_eq!(bound.len(), 1);
     assert_eq!(bound[0]["lease_id"], plan["tasks"]["t1"]["lease_id"]);
     assert_eq!(starts(), 0);
+    // Status names the open operation that holds every later writer.
+    let (code, text) = call("autopilot", &["status"]);
+    assert_eq!(code, 0, "{text}");
+    let status: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let hold = &status["mixed_hold"];
+    assert_eq!(hold["operation_id"], mixed_rows[0]["mixed"]["operation_id"]);
+    assert_eq!(hold["task_id"], "t1");
+    assert_eq!(hold["reason"], mixed::TRANSPORT_UNBOUND);
+    assert_eq!(hold["blocks"], json!(["t2"]));
 
     // A direct Plan-run claim of the second marked task is refused.
     let (code, text) = call("plan-run", &["--to", "claude", "--id", "t2"]);
@@ -7142,6 +7186,9 @@ impl oms_command_plan::Services for BoundMixedHost {
     }
 }
 impl Services for BoundMixedHost {
+    fn mixed_served_reporter(&self, provider: &str) -> bool {
+        self.0.mixed_served_reporter(provider)
+    }
     fn resolve_route(
         &self,
         repo: &Path,
@@ -7289,4 +7336,13 @@ fn mixed_drive_launches_the_reserved_writer_once_and_keeps_failed_custody() {
         assert_eq!(row["mixed"], t1["mixed_route"]);
         assert_eq!(row["route"]["fallback_model"], "");
     }
+    // The launched operation stays open: status names it as the hold.
+    let (code, text) = call("autopilot", &["status"]);
+    assert_eq!(code, 0, "{text}");
+    let status: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let hold = &status["mixed_hold"];
+    assert_eq!(hold["operation_id"], t1["mixed_operation_id"]);
+    assert_eq!(hold["task_id"], "t1");
+    assert_eq!(hold["reason"], mixed::ATTEMPT_UNKNOWN);
+    assert_eq!(hold["blocks"], json!(["t2"]));
 }

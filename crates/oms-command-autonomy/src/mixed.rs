@@ -23,6 +23,10 @@
 //! is accepted only from positive served-family evidence of that physical
 //! call ([`SERVED_UNPROVEN`] otherwise). An unknown cut keeps custody and
 //! budget ([`ATTEMPT_UNKNOWN`]); nothing ever launches a replacement.
+//! A writer provider that cannot report its served family is refused when
+//! the policy is frozen and again before any reservation
+//! ([`SERVED_UNPROVABLE`]), so it never consumes budget or holds later
+//! writers; the spawn guard stays as defense in depth.
 //! Records hold account and endpoint labels only, never credentials.
 use crate::review_allowance::{Author, Claim, Contract, Reservation, Role, Usage};
 use crate::storage::{Context, PROGRESS};
@@ -41,10 +45,14 @@ pub const SERVED_UNPROVEN: &str = "mixed-served-family-unproven";
 pub const ATTEMPT_UNKNOWN: &str = "mixed-attempt-unknown";
 pub const ROUTE_CHANGED: &str = "mixed-writer-route-changed";
 pub const REPAIR_UNBOOKED: &str = "mixed-repair-unbooked";
+/// Reserve-time decline code (a safe terminal id); the freeze error and the
+/// decline detail name the provider as `writer-served-family-unprovable:<provider>`.
+pub const SERVED_UNPROVABLE: &str = "writer-served-family-unprovable";
 /// Providers whose own write stream reports the served model (Claude
-/// `stream-json` system and assistant rows). Codex `exec --json` events carry
-/// no served model, so a Codex mixed writer stays held before spawn.
-const SERVED_REPORTERS: [&str; 1] = ["claude"];
+/// `stream-json` assistant rows). Codex `exec --json` events carry no model
+/// and its rollout files hold only the client-resolved model, so a Codex
+/// writer is refused before freeze and, failing that, held before spawn.
+pub(crate) const SERVED_REPORTERS: [&str; 1] = ["claude"];
 const CYCLE: &str = "autopilot-cycle";
 const CANDIDATE_ROWS: [&str; 2] = [
     "autopilot-candidate-review-reserved",
@@ -275,6 +283,15 @@ fn scan_decoded(value: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The first writer provider without a positive served-family reporter.
+fn unprovable_writer<'a>(ctx: &Context<'_>, envelope: &'a Envelope) -> Option<&'a str> {
+    envelope
+        .writers
+        .iter()
+        .map(|t| t.provider.as_str())
+        .find(|provider| !ctx.services.mixed_served_reporter(provider))
+}
+
 /// Reads and checks one explicit policy file for a fresh owner.
 pub(crate) fn load(ctx: &Context<'_>, path: &std::path::Path) -> Result<Value> {
     let raw = ctx.bytes(path, 64 * 1024)?;
@@ -282,6 +299,14 @@ pub(crate) fn load(ctx: &Context<'_>, path: &std::path::Path) -> Result<Value> {
     let decoded = value::parse(&raw)?;
     scan_decoded(&decoded)?;
     let envelope = Envelope::parse(&decoded)?;
+    if let Some(provider) = unprovable_writer(ctx, &envelope) {
+        return Err(Error::new(
+            2,
+            format!(
+                "{SERVED_UNPROVABLE}:{provider}: its write stream reports no served model family, so its authorship could never be proved; mixed policy refused before freeze"
+            ),
+        ));
+    }
     Ok(json!({"version":VERSION,"policy":envelope.to_value(),"policy_sha256":envelope.sha256()?}))
 }
 
@@ -660,6 +685,17 @@ pub(crate) fn reserve_writer(
 ) -> Result<Admission> {
     let (envelope, policy) =
         frozen(receipt)?.ok_or_else(|| Error::new(2, "owner has no mixed policy"))?;
+    // An owner frozen before this check existed is refused here, before any
+    // reservation could hold later writers. Terminal reasons are safe ids,
+    // so the provider travels in the detail.
+    if let Some(provider) = unprovable_writer(ctx, &envelope) {
+        return declined(
+            SERVED_UNPROVABLE,
+            format!(
+                "{SERVED_UNPROVABLE}:{provider}: its served model family cannot be proved; no reservation made"
+            ),
+        );
+    }
     let owner = value::text(receipt, "owner_id");
     let contract_sha = crate::receipt::contract_digest(receipt);
     let snapshot = ctx.plan()?.load()?;
@@ -721,7 +757,10 @@ pub(crate) fn reserve_writer(
                 } else {
                     "mixed-reservation-open"
                 },
-                format!("mixed operation {operation} is still open; reconcile it first"),
+                format!(
+                    "mixed operation {operation} (task {}) is still open and blocks every later writer; reconcile it first",
+                    value::text(open, "task_id")
+                ),
             );
         }
         if let Some(row) = Reservation::bind_row(&rows, &contract)? {
@@ -841,6 +880,63 @@ pub(crate) fn open_attempt(ctx: &Context<'_>, receipt: &Value) -> Result<Option<
         return Ok(Some((id.to_owned(), claimed)));
     }
     Ok(None)
+}
+
+/// Read-only projection of this owner's first open operation, which holds
+/// every later writer admission: its task, lease, Plan state, why it is open
+/// and the mixed tasks it blocks. `None` when nothing is open.
+pub(crate) fn blocking(ctx: &Context<'_>, receipt: &Value) -> Result<Option<Value>> {
+    if frozen(receipt)?.is_none() {
+        return Ok(None);
+    }
+    let owner = value::text(receipt, "owner_id");
+    let rows = ctx.rows(PROGRESS)?;
+    let plan = ctx.plan_value()?;
+    let Some(open) = mixed_rows(&rows, owner).find(|row| !settled(&rows, owner, &plan, row)) else {
+        return Ok(None);
+    };
+    let operation = value::text(&open["mixed"], "operation_id");
+    let id = value::text(open, "task_id");
+    let task = &plan["tasks"][id];
+    let reason = match bound(&rows, owner, operation) {
+        None => "mixed-reservation-open",
+        Some(bind) => {
+            let claimed = task["state"] == "claimed"
+                && task["mixed_operation_id"] == operation
+                && !value::text(bind, "lease_id").is_empty()
+                && task["lease_id"] == bind["lease_id"];
+            let started = rows
+                .iter()
+                .any(|r| r["kind"] == "autopilot-worker-call" && r["operation_id"] == operation)
+                || crate::runner::operation_calls(ctx, id, operation)?
+                    .is_none_or(|calls| !calls.is_empty());
+            if claimed && !started {
+                TRANSPORT_UNBOUND
+            } else {
+                ATTEMPT_UNKNOWN
+            }
+        }
+    };
+    // Tasks still awaiting their own writer admission.
+    let reserved = mixed_rows(&rows, owner)
+        .map(|row| value::text(row, "task_id"))
+        .collect::<std::collections::BTreeSet<_>>();
+    let blocks = plan["tasks"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(other, t)| {
+            !reserved.contains(other.as_str())
+                && t["mixed_admission"]["owner_id"] == owner
+                && !matches!(value::text(t, "state"), "done" | "cancelled")
+        })
+        .map(|(other, _)| other.clone())
+        .collect::<Vec<_>>();
+    Ok(Some(json!({"operation_id":operation,"task_id":id,
+        "tuple_id":open["mixed"]["tuple"]["tuple_id"],"provider":open["mixed"]["tuple"]["provider"],
+        "task_state":task["state"],"lease_id":task["lease_id"],"reason":reason,
+        "blocks":blocks,
+        "detail":format!("mixed operation {operation} (task {id}) is open: {reason}; custody and budget are retained and every later mixed writer admission is held until it is reconciled")})))
 }
 
 /// Before any launch: the claimed task, its reservation, lease binding and

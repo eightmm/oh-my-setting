@@ -248,6 +248,13 @@ pub trait Services: oms_command_plan::Services + Sync {
     ) -> Result<serde_json::Value> {
         Err(Error::new(2, "native mixed route resolver unavailable"))
     }
+    /// Whether `provider`'s own write stream positively reports the served
+    /// model family of each call. A mixed policy naming any other writer is
+    /// refused before freeze and reservation; the spawn guard and the
+    /// authorship check keep their fixed production evidence regardless.
+    fn mixed_served_reporter(&self, provider: &str) -> bool {
+        crate::mixed::SERVED_REPORTERS.contains(&provider)
+    }
     /// Compare a strict shadow route with the planned physical launch and
     /// return match/mismatch/unknown evidence. Never invokes a provider.
     fn strict_route_preflight(

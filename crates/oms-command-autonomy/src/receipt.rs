@@ -2886,9 +2886,17 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
                 .unwrap_or_else(|e| json!({"status":"unavailable","reason":e.message})),
             _ => Value::Null,
         };
-        return Output::json(
-            &json!({"receipt": receipt, "plan": ctx.plan_value()?, "terminal": rows.iter().rev().find(|r| value::text(r, "kind") == "terminal"),"next_action":next_action}),
-        );
+        let mut status = json!({"receipt": receipt, "plan": ctx.plan_value()?, "terminal": rows.iter().rev().find(|r| value::text(r, "kind") == "terminal"),"next_action":next_action});
+        // A mixed owner names the open operation that holds its later writers.
+        if let Some(row) = receipt
+            .as_ref()
+            .filter(|r| r["contract"].get("mixed_execution").is_some())
+        {
+            status["mixed_hold"] = crate::mixed::blocking(ctx, row)
+                .map(Option::unwrap_or_default)
+                .unwrap_or_else(|e| json!({"status":"unavailable","reason":e.message}));
+        }
+        return Output::json(&status);
     }
     require(
         args.action == "propose" || !args.has("issue") && !args.has("restamp"),
@@ -3948,6 +3956,9 @@ mod tests {
         delegate_calls: std::sync::Mutex<Vec<DelegateCall>>,
         /// Claude native (primary, fallback) replacing the fixture route.
         claude_native: std::sync::Mutex<Option<(String, String)>>,
+        /// Test-only fake: Codex also counts as a served-family reporter at
+        /// freeze and reservation. The spawn guard never consults it.
+        fake_codex_reporter: AtomicBool,
     }
     impl oms_command_plan::Services for AdaptiveHost {
         fn group_membership_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
@@ -4041,6 +4052,13 @@ mod tests {
                         "resolved":{"provider":request.route.provider,"model":request.route.primary,
                             "effort":null,"account":request.account,"access":"read"}}))
                 }))
+        }
+        fn mixed_served_reporter(&self, provider: &str) -> bool {
+            provider == "claude"
+                || provider == "codex"
+                    && self
+                        .fake_codex_reporter
+                        .load(std::sync::atomic::Ordering::SeqCst)
         }
         fn resolve_mixed_route(
             &self,
@@ -4365,6 +4383,8 @@ mod tests {
 
     /// An approved mixed owner whose policy runs Claude first, Codex second.
     fn mixed_owner(host: &AdaptiveHost, stop: &AtomicBool, budget: u64) -> (Dir, Value) {
+        host.fake_codex_reporter
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let (dir, _) = adaptive_fixture(host, stop);
         let ctx = Context::new(dir.0.clone(), dir.0.clone(), host, stop).unwrap();
         let mut policy = mixed_policy(budget);
@@ -4741,6 +4761,22 @@ mod tests {
             Args::parse("autopilot", &argv).unwrap()
         };
         let policy_arg = policy.to_str().unwrap();
+        // Without a served-family reporter for Codex the policy is refused
+        // before any owner, reservation or Plan write exists.
+        let err = fresh(
+            &ctx,
+            &parse(&["--unattended", "--mixed-policy", policy_arg]),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.message
+                .contains(&format!("{}:codex", mixed::SERVED_UNPROVABLE)),
+            "{}",
+            err.message
+        );
+        assert!(ctx.rows(PROGRESS).unwrap().is_empty());
+        host.fake_codex_reporter.store(true, SeqCst);
         // Opt-in only, and only inside the v1 serial, gated, local envelope.
         assert!(mixed::frozen(&legacy).unwrap().is_none());
         for extra in [
@@ -4980,6 +5016,13 @@ mod tests {
         for stale in [&stale_owner, &stale_proposal, &stale_policy] {
             assert_eq!(held(stale, "t1"), "mixed-admission-stale");
         }
+        // An owner frozen before the reporter check is refused before any
+        // reservation: nothing is appended, so nothing holds later writers.
+        host.fake_codex_reporter.store(false, SeqCst);
+        assert_eq!(held(&row, "t1"), mixed::SERVED_UNPROVABLE);
+        assert_eq!(held(&row, "t2"), mixed::SERVED_UNPROVABLE);
+        host.fake_codex_reporter.store(true, SeqCst);
+        assert_eq!(mixed::blocking(&owned, &row).unwrap(), None);
         assert!(ctx.rows(PROGRESS).unwrap().is_empty());
         assert_eq!(std::fs::read(&active).unwrap(), applied);
 
@@ -5059,6 +5102,11 @@ mod tests {
         ctx.append(PROGRESS, &orphan).unwrap();
         assert_eq!(held(&row, "t2"), "mixed-reservation-open");
         assert_eq!(snapshot("t2"), t2);
+        let hold = mixed::blocking(&owned, &row).unwrap().unwrap();
+        assert_eq!(hold["operation_id"], "op_orphan");
+        assert_eq!(hold["task_id"], "t2");
+        assert_eq!(hold["reason"], "mixed-reservation-open");
+        assert_eq!(hold["blocks"], json!([]));
 
         // A definition changed outside Amend is declined before any
         // reservation and refused by the claim itself.
@@ -5109,6 +5157,7 @@ mod tests {
         use crate::mixed::{self, Admission};
         use std::sync::atomic::Ordering::SeqCst;
         let host = AdaptiveHost::default();
+        host.fake_codex_reporter.store(true, SeqCst);
         host.independent_routes.store(true, SeqCst);
         host.strict_reviewer.store(true, SeqCst);
         let stop = AtomicBool::new(false);
@@ -5296,6 +5345,9 @@ mod tests {
             mixed::open_attempt(&owned, &row).unwrap(),
             Some(("t1".into(), true))
         );
+        let hold = mixed::blocking(&owned, &row).unwrap().unwrap();
+        assert_eq!(hold["reason"], mixed::TRANSPORT_UNBOUND);
+        assert_eq!(hold["operation_id"], operation_id.as_str());
         assert_eq!(ctx.rows(PROGRESS).unwrap(), rows);
         // Any entry without the reserved route (plain plan-run, reconcile
         // or landing) neither launches nor releases the reserved claim.
@@ -5381,6 +5433,14 @@ mod tests {
             mixed::open_attempt(&owned, &row).unwrap(),
             Some(("t1".into(), false))
         );
+        // The operator sees which operation blocks and why.
+        let hold = mixed::blocking(&owned, &row).unwrap().unwrap();
+        assert_eq!(hold["operation_id"], operation_id.as_str());
+        assert_eq!(hold["task_id"], "t1");
+        assert_eq!(hold["task_state"], "running");
+        assert_eq!(hold["lease_id"], claimed["lease_id"]);
+        assert_eq!(hold["reason"], mixed::ATTEMPT_UNKNOWN);
+        assert_eq!(hold["blocks"], json!(["t2"]));
         assert_eq!(launch_code(&owned, &row, "t1"), mixed::ATTEMPT_UNKNOWN);
         // An expired lease is never reclaimed out of the reserved operation.
         ctx.action(
@@ -5400,7 +5460,8 @@ mod tests {
     /// A launched mixed writer whose response is lost after its native Review
     /// is reconciled from the retained result, and authorship is accepted only
     /// with positive served-family evidence of its reserved physical call.
-    /// Codex, whose stream reports no served model, stays held before spawn.
+    /// Codex, whose stream reports no served model, passes freeze here only
+    /// through the test's fake reporter and is still held before spawn.
     #[test]
     fn mixed_retained_review_requires_served_authorship_and_holds_codex() {
         use crate::mixed::{self, Admission};
