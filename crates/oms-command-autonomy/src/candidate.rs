@@ -894,6 +894,17 @@ pub(crate) fn gate(
                 });
             }
             Disposition::BlockingFail => {
+                if crate::mixed::frozen(&row)?.is_some() {
+                    // v1 books no repair bound; hold before any repair
+                    // reservation or Plan Repair, keeping writer custody.
+                    return Err(Hold {
+                        reason: crate::mixed::REPAIR_UNBOOKED,
+                        error: Error::new(
+                            3,
+                            "mixed execution v1 books no repair bound; blocking candidate held",
+                        ),
+                    });
+                }
                 if candidate.frozen_task().get("repair_count").is_int(1) {
                     return Err(Hold {
                         reason: "candidate-second-blocking-fail",

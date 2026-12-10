@@ -1621,6 +1621,18 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     if !task_id.is_empty() {
         extra_env.push(("OMS_TASK_ID".into(), task_id.clone().into()));
     }
+    // An unknown reserved family ("") can never match served evidence.
+    let mixed_family = plan.as_ref().and_then(|bound| bound.mixed()).map(|mixed| {
+        oms_command_plan::candidate_review::model_family(
+            mixed.text("provider"),
+            mixed.text("selector"),
+        )
+        .unwrap_or("")
+    });
+    if mixed_family.is_some() && (interactive || repair != 0) {
+        return fail("mixed writer delegation permits one non-interactive round");
+    }
+    let mixed_call = mixed_family.map(|_| providers::MixedCall::default());
     for round in 0..=repair {
         if round > 0 && !route.account_pinned {
             route.account.clear();
@@ -1775,8 +1787,20 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             let result = plan
                 .as_ref()
                 .map_or(Ok(()), |bound| bound.check(context))
-                .and_then(|()| {
-                    providers::execute_with_fallback_env(
+                .and_then(|()| match &mixed_call {
+                    Some(call) => providers::execute_with_fallback_output(
+                        &mut route,
+                        "",
+                        &prompt,
+                        &worktree.path,
+                        !read,
+                        timeouts,
+                        &repo,
+                        &extra_env,
+                        providers::OutputMode::Mixed(call),
+                        &live_context,
+                    ),
+                    None => providers::execute_with_fallback_env(
                         &mut route,
                         args.get("fallback-model"),
                         &prompt,
@@ -1786,7 +1810,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                         &repo,
                         &extra_env,
                         &live_context,
-                    )
+                    ),
                 });
             let result = match result {
                 Ok(r) => r,
@@ -1801,6 +1825,14 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             };
             code = result.code;
             provider_terminal = result.complete && result.cleanup_complete == Some(true);
+            if code == 0 && mixed_authorship_unproven(mixed_family, mixed_call.as_ref()) {
+                // Authorship is held before any Plan Review or integration.
+                code = 3;
+                needs_keep = true;
+                body.extend_from_slice(
+                    b"\nmixed-served-family-unproven: the provider stream did not report the reserved writer family; candidate held\n",
+                );
+            }
             if let Some(dur) = result.stalled {
                 stalled_secs = Some(peer::rounded_secs(dur));
             } else if !result.complete && result.code == 124 {
@@ -2098,6 +2130,13 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     if let Some(compiled) = &compiled {
         compiled.index(&mut index);
     }
+    if let Some(call) = &mixed_call {
+        index.set(
+            "served_family",
+            call.served_family.get().map_or(V::Null, V::from),
+        );
+        index.set("served_call_id", V::from(call.call_id.borrow().as_str()));
+    }
     if let Some(plan) = &plan {
         index.set("plan_binding", plan.issued()?);
         if let Some(seed) = plan.seed() {
@@ -2224,6 +2263,37 @@ fn lint(body: &str) -> Vec<&'static str> {
         issues.push("file pointers");
     }
     issues
+}
+
+/// A successful mixed writer whose served family was not positively
+/// reported as the reserved one has unknown authorship.
+fn mixed_authorship_unproven(
+    expected: Option<&'static str>,
+    call: Option<&providers::MixedCall>,
+) -> bool {
+    expected.is_some_and(|expected| {
+        expected.is_empty() || call.is_none_or(|call| call.served_family.get() != Some(expected))
+    })
+}
+
+#[cfg(test)]
+mod mixed_authorship_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_writer_success_without_its_served_family_is_held() {
+        let call = providers::MixedCall::default();
+        assert!(!mixed_authorship_unproven(None, None));
+        assert!(mixed_authorship_unproven(Some("claude"), None));
+        assert!(mixed_authorship_unproven(Some("claude"), Some(&call)));
+        call.served_family.set(Some("gpt"));
+        assert!(mixed_authorship_unproven(Some("claude"), Some(&call)));
+        call.served_family.set(Some("claude"));
+        assert!(!mixed_authorship_unproven(Some("claude"), Some(&call)));
+        // An unknown reserved family never proves authorship.
+        call.served_family.set(Some(""));
+        assert!(mixed_authorship_unproven(Some(""), Some(&call)));
+    }
 }
 
 #[cfg(test)]

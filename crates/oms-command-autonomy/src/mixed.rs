@@ -13,8 +13,16 @@
 //! the conditional Plan claim and binds the issued lease afterwards. A crash
 //! or refused CAS between those records leaves an open reservation that holds
 //! every later admission. Version 1 permits no repair, second review, replan,
-//! milestone or publication, and launching a writer stays closed
-//! ([`TRANSPORT_UNBOUND`]) until the physical transport binding exists.
+//! milestone or publication.
+//!
+//! Package 2 binds the writer transport. The claim records the exact reserved
+//! route on the Plan task; the launch proves that same operation unstarted,
+//! resolves the frozen entry and account natively ([`TRANSPORT_UNBOUND`] when
+//! the resolver cannot), and carries the route through Start and spawn, where
+//! Plan and peer compare it with what physically reaches the CLI. Authorship
+//! is accepted only from positive served-family evidence of that physical
+//! call ([`SERVED_UNPROVEN`] otherwise). An unknown cut keeps custody and
+//! budget ([`ATTEMPT_UNKNOWN`]); nothing ever launches a replacement.
 //! Records hold account and endpoint labels only, never credentials.
 use crate::review_allowance::{Author, Claim, Contract, Reservation, Role, Usage};
 use crate::storage::{Context, PROGRESS};
@@ -29,6 +37,14 @@ pub const KIND: &str = "oms-mixed-execution-policy";
 pub const WRITER_UNITS: u64 = 3;
 pub const BOUND: &str = "autopilot-mixed-writer-bound";
 pub const TRANSPORT_UNBOUND: &str = "mixed-transport-unbound";
+pub const SERVED_UNPROVEN: &str = "mixed-served-family-unproven";
+pub const ATTEMPT_UNKNOWN: &str = "mixed-attempt-unknown";
+pub const ROUTE_CHANGED: &str = "mixed-writer-route-changed";
+pub const REPAIR_UNBOOKED: &str = "mixed-repair-unbooked";
+/// Providers whose own write stream reports the served model (Claude
+/// `stream-json` system and assistant rows). Codex `exec --json` events carry
+/// no served model, so a Codex mixed writer stays held before spawn.
+const SERVED_REPORTERS: [&str; 1] = ["claude"];
 const CYCLE: &str = "autopilot-cycle";
 const CANDIDATE_ROWS: [&str; 2] = [
     "autopilot-candidate-review-reserved",
@@ -137,6 +153,14 @@ impl Tuple {
 
     fn assignment(&self) -> Value {
         json!({"provider":self.provider,"model":self.model,"reasoning_effort":self.effort})
+    }
+
+    /// The exact route the Plan records on the reserved claim and every
+    /// Start and spawn of that lease must carry.
+    pub fn route(&self, operation: &str) -> Value {
+        json!({"version":1,"operation_id":operation,"tuple_id":self.tuple_id,
+            "provider":self.provider,"model":self.model,"selector":self.selector,
+            "effort":self.effort,"account":self.account,"access":self.access})
     }
 }
 
@@ -737,6 +761,7 @@ pub(crate) fn reserve_writer(
         let _gate = ctx.gates.map(crate::storage::Gates::plan);
         ctx.plan()?
             .with_mixed_claim(Some(value::plan(&authority)?))
+            .with_mixed_route(Some(value::plan(&tuple.route(&operation))?))
             .execute(
                 &Request::new(Action::Claim)
                     .with("id", task_id)
@@ -767,6 +792,214 @@ pub(crate) fn reserve_writer(
         cycle,
         operation_id: operation,
     })
+}
+
+/// A reserved mixed attempt proved unstarted and bound to its exact route.
+pub(crate) struct Attempt {
+    pub cycle: u64,
+    pub task_id: String,
+    pub tuple: Tuple,
+    /// Canonical route recorded on the Plan claim.
+    pub route: Value,
+}
+
+pub(crate) enum Launch {
+    Held { code: String, detail: String },
+    Ready(Box<Attempt>),
+}
+
+fn held(code: &str, detail: impl Into<String>) -> Result<Launch> {
+    Ok(Launch::Held {
+        code: code.into(),
+        detail: detail.into(),
+    })
+}
+
+/// The open bound operation of this owner, if any: its task id and whether
+/// the Plan still shows it claimed under the bound lease.
+pub(crate) fn open_attempt(ctx: &Context<'_>, receipt: &Value) -> Result<Option<(String, bool)>> {
+    if frozen(receipt)?.is_none() {
+        return Ok(None);
+    }
+    let owner = value::text(receipt, "owner_id");
+    let rows = ctx.rows(PROGRESS)?;
+    let plan = ctx.plan_value()?;
+    for row in mixed_rows(&rows, owner) {
+        if settled(&rows, owner, &plan, row) {
+            continue;
+        }
+        let operation = value::text(&row["mixed"], "operation_id");
+        let Some(bind) = bound(&rows, owner, operation) else {
+            continue;
+        };
+        let id = value::text(row, "task_id");
+        let task = &plan["tasks"][id];
+        let claimed = task["state"] == "claimed"
+            && task["mixed_operation_id"] == operation
+            && !value::text(bind, "lease_id").is_empty()
+            && task["lease_id"] == bind["lease_id"];
+        return Ok(Some((id.to_owned(), claimed)));
+    }
+    Ok(None)
+}
+
+/// Before any launch: the claimed task, its reservation, lease binding and
+/// recorded Plan route name one operation and the frozen tuple; no worker
+/// intent or physical call exists for that operation; the native resolver
+/// binds exactly that entry and account now; the final reviewer is still
+/// eligible; and the writer's provider can prove its served family.
+pub(crate) fn prepare_launch(ctx: &Context<'_>, receipt: &Value, task_id: &str) -> Result<Launch> {
+    let (envelope, policy) =
+        frozen(receipt)?.ok_or_else(|| Error::new(2, "owner has no mixed policy"))?;
+    let owner = value::text(receipt, "owner_id");
+    let rows = ctx.rows(PROGRESS)?;
+    let plan = ctx.plan_value()?;
+    let task = &plan["tasks"][task_id];
+    let operation = value::text(task, "mixed_operation_id");
+    let reservation = mixed_rows(&rows, owner)
+        .filter(|row| row["mixed"]["operation_id"] == operation)
+        .collect::<Vec<_>>();
+    let Some(tuple) = envelope.writer(value::text(&task["mixed_admission"], "tuple_id")) else {
+        return held(ATTEMPT_UNKNOWN, "claimed mixed task names no frozen tuple");
+    };
+    let cycle = bound_cycle(&rows, owner, task);
+    let exact = !operation.is_empty()
+        && reservation.len() == 1
+        && reservation[0]["task_id"] == task_id
+        && reservation[0]["mixed"]["policy_sha256"] == policy.as_str()
+        && reservation[0]["mixed"]["tuple"] == tuple.to_value()
+        && task["state"] == "claimed"
+        && task["provider"] == tuple.provider.as_str()
+        && task["mixed_route"] == tuple.route(operation)
+        && cycle.is_some();
+    if !exact {
+        return held(
+            ATTEMPT_UNKNOWN,
+            format!("mixed task {task_id} lacks its exact reserved, bound and claimed operation"),
+        );
+    }
+    let started = rows
+        .iter()
+        .any(|r| r["kind"] == "autopilot-worker-call" && r["operation_id"] == operation)
+        || crate::runner::operation_calls(ctx, task_id, operation)?
+            .is_none_or(|calls| !calls.is_empty());
+    if started {
+        return held(
+            ATTEMPT_UNKNOWN,
+            format!(
+                "mixed operation {operation} may have reached a provider; custody and budget are retained without a replacement launch"
+            ),
+        );
+    }
+    let resolved = ctx.services.resolve_mixed_route(
+        &ctx.repo,
+        &crate::services::MixedRouteRequest {
+            entry_id: &tuple.entry_id,
+            provider: &tuple.provider,
+            selector: &tuple.selector,
+            effort: &tuple.effort,
+            account: &tuple.account,
+            role: &tuple.role,
+            access: &tuple.access,
+            destinations: &tuple.destinations,
+        },
+        ctx.interrupted,
+    );
+    let resolved = match resolved {
+        Ok(v) => v,
+        Err(e) if e.code == 130 => return Err(e),
+        Err(e) => return held(TRANSPORT_UNBOUND, e.message),
+    };
+    if !route_matches(&resolved, tuple) {
+        return held(
+            ROUTE_CHANGED,
+            "native resolver bound a different entry, selector, effort, account or access",
+        );
+    }
+    if !SERVED_REPORTERS.contains(&tuple.provider.as_str()) {
+        return held(
+            SERVED_UNPROVEN,
+            format!(
+                "{} cannot prove its served model family per call; its mixed launch stays held",
+                tuple.provider
+            ),
+        );
+    }
+    if !reviewer_eligible(ctx, &envelope.reviewer)? {
+        return held(
+            "final-reviewer-ineligible",
+            "frozen final reviewer has no live eligible bound route",
+        );
+    }
+    Ok(Launch::Ready(Box::new(Attempt {
+        cycle: cycle.unwrap_or_default(),
+        task_id: task_id.to_owned(),
+        tuple: tuple.clone(),
+        route: tuple.route(operation),
+    })))
+}
+
+/// The resolver's exact physical tuple and entry equal the frozen writer.
+fn route_matches(v: &Value, tuple: &Tuple) -> bool {
+    let resolved = &v["resolved"];
+    v["configured"]["id"] == tuple.entry_id.as_str()
+        && resolved["provider"] == tuple.provider.as_str()
+        && resolved["model"] == tuple.selector.as_str()
+        && resolved["effort"] == tuple.effort.as_str()
+        && resolved["account"] == tuple.account.as_str()
+        && resolved["access"] == tuple.access.as_str()
+        && value::digest(value::text(v, "policy_sha256"))
+        && model_family(
+            value::text(resolved, "provider"),
+            value::text(resolved, "model"),
+        )
+        .is_some_and(|family| tuple.family() == Some(family))
+        && tuple.destinations.contains(&tuple.provider)
+}
+
+/// Producer-checked authorship of a mixed Review before candidate admission
+/// or integration: one successful delegate index row for the reserved
+/// operation, carrying the claimed route, the reserved family as served by
+/// the provider stream, and a physical call whose identity is that tuple.
+pub(crate) fn check_authorship(ctx: &Context<'_>, task: &Value) -> Result<()> {
+    let route = &task["mixed_route"];
+    let operation = value::text(route, "operation_id");
+    let id = value::text(task, "id");
+    let family = model_family(
+        value::text(route, "provider"),
+        value::text(route, "selector"),
+    );
+    let rows = ctx
+        .rows(".oms/artifacts/index.jsonl")?
+        .into_iter()
+        .filter(|row| row["kind"] == "delegate" && row["operation_id"] == operation)
+        .collect::<Vec<_>>();
+    let calls = crate::runner::operation_calls(ctx, id, operation)?.unwrap_or_default();
+    let served = match rows.as_slice() {
+        [row] => {
+            let call = value::text(row, "served_call_id");
+            row["exit"] == 0
+                && row["state"] == "review"
+                && row["task_id"] == id
+                && row["plan_binding"]["mixed"] == *route
+                && row["patch_sha256"] == task["delegate_result"]["patch"]["sha256"]
+                && family.is_some_and(|family| row["served_family"] == family)
+                && calls.iter().any(|identity| {
+                    identity.call_id == call
+                        && identity.provider == value::text(route, "provider")
+                        && identity.account.as_deref() == Some(value::text(route, "account"))
+                        && identity.selected_model.as_deref()
+                            == Some(value::text(route, "selector"))
+                })
+        }
+        _ => false,
+    };
+    require(
+        !operation.is_empty() && served,
+        format!(
+            "{SERVED_UNPROVEN}: task {id} lacks positive served-family evidence for its reserved physical call; candidate held"
+        ),
+    )
 }
 
 #[cfg(test)]

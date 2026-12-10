@@ -213,6 +213,9 @@ impl BoundDelegate {
         {
             return fail("Plan delegation provider differs from the frozen assignment");
         }
+        if let Some(mixed) = bound.binding.mixed() {
+            check_mixed_request(mixed, &target, args, task.text("role"))?;
+        }
         if args.has("role") && args.get("role") != task.text("role") {
             return fail("Plan delegation role differs from the frozen task");
         }
@@ -287,6 +290,11 @@ impl BoundDelegate {
 
     pub(crate) fn seed(&self) -> Option<&Seed> {
         self.seed.as_ref()
+    }
+
+    /// The exact reserved mixed writer route of this lease, if any.
+    pub(crate) fn mixed(&self) -> Option<&plan_json::Value> {
+        self.binding.mixed()
     }
 
     /// Whether the captured result changes the retained candidate, by the Plan
@@ -596,6 +604,91 @@ pub(crate) fn check_launch(
         binding: bound.binding,
         provider: provider.to_owned(),
     }))
+}
+
+/// The reserved route is the only route: an exact pinned account, selector
+/// and effort, no seat override, fallback, repair round or role change.
+fn check_mixed_request(
+    mixed: &plan_json::Value,
+    target: &providers::Target,
+    args: &Args,
+    role: &str,
+) -> Result<()> {
+    let account = if args.has("account") {
+        args.get("account")
+    } else {
+        target.account.as_str()
+    };
+    if target.provider != mixed.text("provider")
+        || account != mixed.text("account")
+        || !target.model.is_empty() && target.model != mixed.text("selector")
+        || args.get("model") != mixed.text("selector")
+        || args.get("reasoning-effort") != mixed.text("effort")
+        || args.has("fallback-model")
+        || args.has("repair")
+        || args.has("terminalize-resumed-repair")
+        || args.has("role")
+        || !role.is_empty() && role != "worker"
+    {
+        return fail(
+            "mixed writer delegation differs from its reserved provider, account, selector or effort",
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mixed_request_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_request_refuses_every_substitution_of_its_reserved_route() {
+        let mixed = plan_json::parse(
+            br#"{"version":1,"operation_id":"op_fixture","tuple_id":"w-claude","provider":"claude","model":"claude-opus-5-5","selector":"claude-opus-5-5","effort":"high","account":"acct-claude","access":"write"}"#,
+        )
+        .unwrap();
+        let seat = || {
+            let mut args = Args::default();
+            args.set_value("model", "claude-opus-5-5");
+            args.set_value("reasoning-effort", "high");
+            args
+        };
+        let exact = || {
+            let mut args = seat();
+            args.set_value("account", "acct-claude");
+            args
+        };
+        let target = |raw: &str| providers::Target::parse(raw).unwrap();
+        check_mixed_request(&mixed, &target("claude"), &exact(), "").unwrap();
+        check_mixed_request(&mixed, &target("claude"), &exact(), "worker").unwrap();
+        check_mixed_request(&mixed, &target("claude:account=acct-claude"), &seat(), "").unwrap();
+        for (key, value) in [
+            ("account", "acct-other"),
+            ("model", "claude-sonnet-5-5"),
+            ("reasoning-effort", "low"),
+            ("fallback-model", "claude-sonnet-5-5"),
+            ("repair", "1"),
+            ("role", "worker"),
+        ] {
+            let mut args = exact();
+            args.set_value(key, value);
+            assert!(
+                check_mixed_request(&mixed, &target("claude"), &args, "").is_err(),
+                "{key}"
+            );
+        }
+        assert!(check_mixed_request(&mixed, &target("claude"), &seat(), "").is_err());
+        let mut flag = exact();
+        flag.set_flag("terminalize-resumed-repair");
+        assert!(check_mixed_request(&mixed, &target("claude"), &flag, "").is_err());
+        for raw in ["codex", "claude:model=claude-sonnet-5-5"] {
+            assert!(
+                check_mixed_request(&mixed, &target(raw), &exact(), "").is_err(),
+                "{raw}"
+            );
+        }
+        assert!(check_mixed_request(&mixed, &target("claude"), &exact(), "reviewer").is_err());
+    }
 }
 
 #[cfg(test)]

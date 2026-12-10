@@ -839,8 +839,16 @@ fn parked_run_id<'a>(rows: &'a [Value], owner_id: &str) -> Option<&'a str> {
 /// A returned native call is still insufficient without every registered
 /// physical process being drained. Unknown usage/cost is separate from custody;
 /// no returned call record, a pending intent or unknown cleanup refuses retry.
-fn worker_retry(ctx: &Context<'_>, row: &Value, raw: &[u8], allow_reserved: bool) -> Result<Value> {
-    if row["contract"]["retry_known"] != true
+pub(crate) fn worker_retry(
+    ctx: &Context<'_>,
+    row: &Value,
+    raw: &[u8],
+    allow_reserved: bool,
+) -> Result<Value> {
+    // A mixed owner's failed writer keeps its reserved custody; a retry would
+    // need positive settlement and a new checked attempt, which v1 lacks.
+    if crate::mixed::frozen(row)?.is_some()
+        || row["contract"]["retry_known"] != true
         || !row["adaptive"]["wait"].is_null()
         || value::text(&row["diagnostic"], "reason_code") == "parent-stopped"
     {

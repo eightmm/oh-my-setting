@@ -3914,6 +3914,8 @@ mod tests {
         (dir, row)
     }
 
+    /// One recorded `peer-delegate` argv and its environment.
+    type DelegateCall = (Vec<OsString>, Vec<(OsString, OsString)>);
     #[derive(Default)]
     struct AdaptiveHost {
         acceptance: std::sync::Mutex<Vec<u8>>,
@@ -3934,6 +3936,18 @@ mod tests {
         independent_routes: AtomicBool,
         /// The read-only Carbon reviewer currently resolves to its bound account.
         strict_reviewer: AtomicBool,
+        /// Account the native mixed writer resolver binds; `None` keeps the
+        /// default unavailable resolver.
+        mixed_account: std::sync::Mutex<Option<String>>,
+        /// Stand in for the native mixed delegate: bound Start, one closed
+        /// physical call of the reserved tuple, served-family index, Review.
+        /// `Some(false)` then loses the response.
+        mixed_worker: std::sync::Mutex<Option<bool>>,
+        /// Served family the mixed stand-in reports; `None` reports none.
+        mixed_served: std::sync::Mutex<Option<String>>,
+        delegate_calls: std::sync::Mutex<Vec<DelegateCall>>,
+        /// Claude native (primary, fallback) replacing the fixture route.
+        claude_native: std::sync::Mutex<Option<(String, String)>>,
     }
     impl oms_command_plan::Services for AdaptiveHost {
         fn group_membership_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
@@ -3997,11 +4011,17 @@ mod tests {
                 }
                 _ => ("codex", "gpt-6-sol"),
             };
+            let (primary, fallback) = match &*self.claude_native.lock().unwrap() {
+                Some((primary, fallback)) if provider == "claude" => {
+                    (primary.clone(), fallback.clone())
+                }
+                _ => (primary.into(), String::new()),
+            };
             Ok(crate::services::ModelRoute {
                 provider: provider.into(),
                 model_class: "standard".into(),
-                primary: primary.into(),
-                fallback: String::new(),
+                primary,
+                fallback,
                 effort: "high".into(),
                 fallback_effort: String::new(),
             })
@@ -4021,6 +4041,23 @@ mod tests {
                         "resolved":{"provider":request.route.provider,"model":request.route.primary,
                             "effort":null,"account":request.account,"access":"read"}}))
                 }))
+        }
+        fn resolve_mixed_route(
+            &self,
+            _: &Path,
+            request: &crate::services::MixedRouteRequest<'_>,
+            _: &AtomicBool,
+        ) -> Result<Value> {
+            let account = self
+                .mixed_account
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| Error::new(2, "native mixed route resolver unavailable"))?;
+            Ok(json!({"configured":{"id":request.entry_id},
+                "resolved":{"provider":request.provider,"model":request.selector,
+                    "effort":request.effort,"account":account,"access":request.access},
+                "policy_sha256":"a".repeat(64)}))
         }
         fn state_repository(&self, work: &Path, _: &AtomicBool) -> Result<PathBuf> {
             Ok(work.into())
@@ -4075,6 +4112,17 @@ mod tests {
                 .push((call.tool.clone(), call.wall, peer_timeout));
             if call.tool == "peer-review" {
                 self.review_calls.lock().unwrap().push(call.args.clone());
+            }
+            if call.tool == "peer-delegate" {
+                self.delegate_calls
+                    .lock()
+                    .unwrap()
+                    .push((call.args.clone(), call.environment.clone()));
+            }
+            if call.tool == "peer-delegate"
+                && let Some(returned) = *self.mixed_worker.lock().unwrap()
+            {
+                return self.mixed_stand_in(call, returned, stop);
             }
             if call.tool == "peer-delegate"
                 && self
@@ -4204,6 +4252,170 @@ mod tests {
             Err(Error::new(2, "provider outcome unknown"))
         }
     }
+    impl AdaptiveHost {
+        fn mixed_stand_in(
+            &self,
+            call: &crate::services::Invocation,
+            returned: bool,
+            stop: &AtomicBool,
+        ) -> Result<crate::CommandResult> {
+            use oms_command_plan::{DelegateBinding, Plan};
+            use oms_command_telemetry::store::{physical, usage};
+            let arg = |name: &str| {
+                call.args.windows(2).find(|p| p[0] == name).unwrap()[1]
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            let id = arg("--plan-task");
+            let binding: Value = serde_json::from_str(&arg("--plan-binding")).unwrap();
+            let issued = DelegateBinding::parse(&serde_json::to_vec(&binding).unwrap()).unwrap();
+            let route = &binding["mixed"];
+            let operation = call
+                .environment
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "OMS_OPERATION_ID")
+                .unwrap()
+                .1
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let quiet = AtomicBool::new(false);
+            let start = Request::new(Action::Start)
+                .with("id", id.as_str())
+                .with("lease-id", issued.lease_id());
+            let running = Plan::open(
+                oms_command_plan::Context::from_environment(&start, &call.cwd).unwrap(),
+                self,
+                &quiet,
+            )
+            .unwrap()
+            .execute_bound_task(&start, &issued, None)?;
+            let identity = usage::Identity {
+                call_id: value::random("call_")?,
+                operation_id: operation.clone(),
+                provider: value::text(route, "provider").into(),
+                selected_model: Some(value::text(route, "selector").into()),
+                account: Some(value::text(route, "account").into()),
+                task_id: Some(id.clone()),
+                attempt_id: Some(value::random("att_")?),
+                ..Default::default()
+            };
+            let physical::Registration::New(mut receipt) = physical::begin(
+                &call.cwd,
+                identity.clone(),
+                None,
+                true,
+                stop,
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap() else {
+                panic!("new physical fixture")
+            };
+            receipt.revision += 1;
+            receipt.phase = usage::Phase::Final;
+            receipt.cleanup_complete = Some(true);
+            receipt.source_sha256 = Some(value::hash(b"mixed writer stream"));
+            usage::record(&call.cwd, &receipt, stop).unwrap();
+            let report = b"verified mixed worker report\n";
+            let patch = b"diff --git a/src/one.rs b/src/one.rs\n--- a/src/one.rs\n+++ b/src/one.rs\n@@ -1 +1 @@\n-pub fn one() {}\n+pub fn one() -> u8 { 1 }\n";
+            let artifacts = call.cwd.join(".oms/artifacts");
+            std::fs::create_dir_all(&artifacts).unwrap();
+            private(&artifacts.join("mixed.md"), report);
+            private(&artifacts.join("mixed.patch"), patch);
+            let mut index = serde_json::to_vec(&json!({
+                "schema": 1, "kind": "delegate", "event_id": "evt_mixed",
+                "attempt_id": identity.attempt_id, "operation_id": operation,
+                "task_id": id, "provider": route["provider"], "model": route["selector"],
+                "base_sha": issued.base_sha(), "exit": 0, "verify_exit": 0,
+                "verification": "passed", "state": "review", "no_change": false,
+                "plan_binding": binding, "served_family": *self.mixed_served.lock().unwrap(),
+                "served_call_id": identity.call_id,
+                "artifact": ".oms/artifacts/mixed.md",
+                "artifact_sha256": value::hash(report),
+                "patch": ".oms/artifacts/mixed.patch",
+                "patch_sha256": value::hash(patch),
+            }))
+            .unwrap();
+            index.push(b'\n');
+            private(&artifacts.join("index.jsonl"), &index);
+            let review = Request::new(Action::Review)
+                .with("id", id.as_str())
+                .with("lease-id", running.lease_id())
+                .with("artifact", artifacts.join("mixed.md").as_os_str())
+                .with("patch", artifacts.join("mixed.patch").as_os_str());
+            Plan::open(
+                oms_command_plan::Context::from_environment(&review, &call.cwd).unwrap(),
+                self,
+                &quiet,
+            )
+            .unwrap()
+            .execute_bound_task(
+                &review,
+                &running,
+                Some(&oms_command_plan::json::parse(&index).unwrap()),
+            )?;
+            if !returned {
+                return Err(Error::new(2, "mixed worker response unavailable"));
+            }
+            Ok((0, b"mixed worker review\n".to_vec(), vec![]))
+        }
+    }
+
+    /// An approved mixed owner whose policy runs Claude first, Codex second.
+    fn mixed_owner(host: &AdaptiveHost, stop: &AtomicBool, budget: u64) -> (Dir, Value) {
+        let (dir, _) = adaptive_fixture(host, stop);
+        let ctx = Context::new(dir.0.clone(), dir.0.clone(), host, stop).unwrap();
+        let mut policy = mixed_policy(budget);
+        policy["writers"].as_array_mut().unwrap().reverse();
+        let path = dir.plan("mixed-policy.json");
+        private(&path, &value::pretty(&policy).unwrap());
+        let argv = ["run", "--base", "main", "--unattended", "--mixed-policy"]
+            .into_iter()
+            .chain([path.to_str().unwrap()])
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        let mut row = fresh(&ctx, &Args::parse("autopilot", &argv).unwrap()).unwrap();
+        let spec = planning::contract(&ctx).unwrap();
+        let active = dir.plan("tasks.json");
+        let task = |id: &str, path: &str| {
+            json!({"id":id,"title":format!("Change {path}"),"brief":"Implement one scoped change.",
+                "allowed":[path],"verify":"true","depends":[]})
+        };
+        let mut proposal = json!({
+            "schema": 1, "kind": "agent-plan-proposal", "spec_sha256": spec.sha256,
+            "plan_sha256": value::hash(std::fs::read(&active).unwrap()),
+            "base_sha": row["contract"]["base_sha"], "id_prefix": "",
+            "allowed_envelope": ["src"], "acceptance_files": ["tests/check.sh"],
+            "tasks": [task("t1", "src/one.rs"), task("t2", "src/two.rs")]
+        });
+        crate::mixed::stamp(&row, &mut proposal).unwrap();
+        let raw = value::pretty(&proposal).unwrap();
+        let digest = value::hash(&raw);
+        let proposal_path = dir.plan(&format!("mixed-proposal-{digest}.json"));
+        private(&proposal_path, &raw);
+        row["stage"] = "proposal-review".into();
+        row["proposal"] = json!({"path":proposal_path,"sha256":digest});
+        dir.write_receipt(&row);
+        let mut apply = Args::default();
+        apply.set("apply", proposal_path.as_os_str().to_owned());
+        apply.set("expected-proposal-sha256", &digest);
+        apply.set("max-tasks", "2");
+        let admission = crate::mixed::admission(&row, &digest, &proposal).unwrap();
+        planning::apply_mixed(
+            &ctx,
+            &apply,
+            None,
+            candidate_requirement(&row).unwrap(),
+            admission,
+        )
+        .unwrap();
+        row["stage"] = "driving".into();
+        dir.write_receipt(&row);
+        (dir, row)
+    }
+
     fn adaptive_fixture(host: &AdaptiveHost, stop: &AtomicBool) -> (Dir, Value) {
         let dir = Dir::new();
         git(&dir.0, &["init", "--quiet", "-b", "main"]);
@@ -4980,6 +5192,263 @@ mod tests {
         assert_eq!(ctx.plan_value().unwrap()["tasks"]["t2"]["state"], "claimed");
     }
 
+    fn launch_code(ctx: &Context<'_>, row: &Value, id: &str) -> String {
+        match crate::mixed::prepare_launch(ctx, row, id).unwrap() {
+            crate::mixed::Launch::Held { code, .. } => code,
+            crate::mixed::Launch::Ready(_) => "ready".into(),
+        }
+    }
+
+    /// B4 package 2 crash cuts. The claim records the exact reserved route;
+    /// an unbound resolver, a drifted account and a Start without that route
+    /// hold with zero provider starts. Proved unstarted, the same operation
+    /// launches with its pinned account and no fallback. When the response is
+    /// lost after launch, custody stays with the claim: no release, no
+    /// replacement launch, and later admissions stay held.
+    #[test]
+    fn mixed_launch_binds_its_reserved_route_and_never_replaces_unknown_cuts() {
+        use crate::mixed::{self, Admission};
+        use std::sync::atomic::Ordering::SeqCst;
+        let host = AdaptiveHost::default();
+        host.independent_routes.store(true, SeqCst);
+        host.strict_reviewer.store(true, SeqCst);
+        let stop = AtomicBool::new(false);
+        let (dir, row) = mixed_owner(&host, &stop, 7);
+        let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let mut owned = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        owned.owner_id = value::text(&row, "owner_id").into();
+        owned.run_id = "mixed-drive".into();
+        owned.cycle = Some(1);
+        let (envelope, _) = mixed::frozen(&row).unwrap().unwrap();
+        let Admission::Claimed { operation_id, .. } =
+            mixed::reserve_writer(&owned, &row, "t1", 10).unwrap()
+        else {
+            panic!("claude writer was not admitted");
+        };
+        let claimed = ctx.plan_value().unwrap()["tasks"]["t1"].clone();
+        assert_eq!(claimed["state"], "claimed");
+        assert_eq!(claimed["provider"], "claude");
+        assert_eq!(
+            claimed["mixed_route"],
+            envelope.writers[0].route(&operation_id)
+        );
+        // Unbound resolver, then an account the resolver bound elsewhere.
+        assert_eq!(launch_code(&owned, &row, "t1"), mixed::TRANSPORT_UNBOUND);
+        *host.mixed_account.lock().unwrap() = Some("acct-other".into());
+        assert_eq!(launch_code(&owned, &row, "t1"), mixed::ROUTE_CHANGED);
+        assert_eq!(host.calls.load(SeqCst), 0);
+
+        // Start and launch bindings must carry the exact recorded route.
+        let active = dir.plan("tasks.json");
+        let before = std::fs::read(&active).unwrap();
+        let start = Request::new(Action::Start)
+            .with("id", "t1")
+            .with("lease-id", value::text(&claimed, "lease_id"));
+        let err = ctx.action(&start).err().unwrap();
+        assert!(
+            err.message.contains(mixed::TRANSPORT_UNBOUND),
+            "{}",
+            err.message
+        );
+        let task = crate::runner::show(&ctx, "t1").unwrap();
+        let binding = |mixed: Option<Value>| {
+            let mut b = json!({"schema":1,"plan_id":ctx.plan_value().unwrap()["plan_id"],
+                "task_id":"t1","task_sha256":task["task_sha256"],"lease_id":task["lease_id"],
+                "lease_epoch":task["lease_epoch"],"base_sha":git(&dir.0, &["rev-parse", "HEAD"])});
+            if let Some(mixed) = mixed {
+                b["mixed"] = mixed;
+            }
+            oms_command_plan::DelegateBinding::parse(&value::canonical(&b).unwrap()).unwrap()
+        };
+        let plan = ctx.plan().unwrap();
+        let err = plan.check_delegate_binding(&binding(None)).unwrap_err();
+        assert!(
+            err.message.contains(mixed::TRANSPORT_UNBOUND),
+            "{}",
+            err.message
+        );
+        for (field, wrong) in [
+            ("account", "acct-other"),
+            ("selector", "claude-sonnet-5-6"),
+            ("effort", "low"),
+            ("operation_id", "op_other"),
+        ] {
+            let mut route = claimed["mixed_route"].clone();
+            route[field] = wrong.into();
+            let err = plan.check_delegate_binding(&binding(Some(route))).err();
+            assert!(err.is_some(), "{field}");
+        }
+        plan.check_delegate_binding(&binding(Some(claimed["mixed_route"].clone())))
+            .unwrap();
+        assert_eq!(std::fs::read(&active).unwrap(), before);
+
+        // Claim before launch: proved unstarted, the same operation is ready.
+        *host.mixed_account.lock().unwrap() = Some("acct-claude".into());
+        let rows = ctx.rows(PROGRESS).unwrap();
+        let crate::mixed::Launch::Ready(attempt) =
+            mixed::prepare_launch(&owned, &row, "t1").unwrap()
+        else {
+            panic!("unstarted reserved operation was not ready");
+        };
+        assert_eq!(attempt.route, claimed["mixed_route"]);
+        assert_eq!(attempt.cycle, 1);
+        assert_eq!(
+            mixed::open_attempt(&owned, &row).unwrap(),
+            Some(("t1".into(), true))
+        );
+        assert_eq!(ctx.rows(PROGRESS).unwrap(), rows);
+
+        // A native route drifted from the tuple refuses before any start;
+        // a configured fallback is cleared rather than offered.
+        let mut args = Args::default();
+        args.set("id", "t1");
+        args.set("to", "claude");
+        *host.claude_native.lock().unwrap() = Some(("claude-sonnet-5-5".into(), String::new()));
+        assert!(crate::runner::execute_mixed(&owned, &args, &attempt.route).is_err());
+        assert!(host.delegate_calls.lock().unwrap().is_empty());
+        assert_eq!(ctx.plan_value().unwrap()["tasks"]["t1"]["state"], "claimed");
+        *host.claude_native.lock().unwrap() =
+            Some(("claude-opus-5-5".into(), "claude-sonnet-5-5".into()));
+
+        // Launch before return: the provider outcome is lost.
+        assert!(crate::runner::execute_mixed(&owned, &args, &attempt.route).is_err());
+        let calls = host.delegate_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        let (argv, env) = &calls[0];
+        let option = |name: &str| {
+            argv.windows(2)
+                .find(|p| p[0] == name)
+                .map(|p| p[1].to_string_lossy().into_owned())
+        };
+        assert_eq!(option("--to").as_deref(), Some("claude"));
+        assert_eq!(option("--account").as_deref(), Some("acct-claude"));
+        assert_eq!(option("--model").as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(option("--reasoning-effort").as_deref(), Some("high"));
+        assert_eq!(option("--fallback-model"), None);
+        let sent: Value = serde_json::from_str(&option("--plan-binding").unwrap()).unwrap();
+        assert_eq!(sent["mixed"], claimed["mixed_route"]);
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "OMS_OPERATION_ID" && *v == *operation_id)
+        );
+        let after = ctx.plan_value().unwrap()["tasks"]["t1"].clone();
+        assert_eq!(after["state"], "claimed");
+        assert_eq!(after["lease_id"], claimed["lease_id"]);
+        let intents = ctx
+            .rows(PROGRESS)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r["kind"] == "autopilot-worker-call")
+            .collect::<Vec<_>>();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0]["phase"], "intent");
+        assert_eq!(intents[0]["operation_id"], operation_id.as_str());
+        assert_eq!(intents[0]["mixed"], claimed["mixed_route"]);
+
+        // Every later cut holds the original custody without another start.
+        assert_eq!(launch_code(&owned, &row, "t1"), mixed::ATTEMPT_UNKNOWN);
+        match mixed::reserve_writer(&owned, &row, "t2", 10).unwrap() {
+            Admission::Declined { code, .. } => assert_eq!(code, mixed::TRANSPORT_UNBOUND),
+            Admission::Claimed { .. } => panic!("replacement writer admitted"),
+        }
+        let mut tasks = ctx.plan_value().unwrap();
+        tasks["tasks"]["t1"]["state"] = "running".into();
+        std::fs::write(&active, value::pretty(&tasks).unwrap()).unwrap();
+        assert_eq!(
+            mixed::open_attempt(&owned, &row).unwrap(),
+            Some(("t1".into(), false))
+        );
+        assert_eq!(launch_code(&owned, &row, "t1"), mixed::ATTEMPT_UNKNOWN);
+        // An expired lease is never reclaimed out of the reserved operation.
+        ctx.action(
+            &Request::new(Action::Reclaim)
+                .with("ttl", "0")
+                .flag("include-running"),
+        )
+        .unwrap();
+        crate::runner::recover_orphaned_running_leases(&owned, true);
+        let kept = ctx.plan_value().unwrap()["tasks"]["t1"].clone();
+        assert_eq!(kept["state"], "running");
+        assert_eq!(kept["lease_id"], claimed["lease_id"]);
+        assert_eq!(host.delegate_calls.lock().unwrap().len(), 1);
+        assert_eq!(ctx.plan_value().unwrap()["tasks"]["t2"]["state"], "ready");
+    }
+
+    /// A launched mixed writer whose response is lost after its native Review
+    /// is reconciled from the retained result, and authorship is accepted only
+    /// with positive served-family evidence of its reserved physical call.
+    /// Codex, whose stream reports no served model, stays held before spawn.
+    #[test]
+    fn mixed_retained_review_requires_served_authorship_and_holds_codex() {
+        use crate::mixed::{self, Admission};
+        use std::sync::atomic::Ordering::SeqCst;
+        let host = AdaptiveHost::default();
+        host.independent_routes.store(true, SeqCst);
+        host.strict_reviewer.store(true, SeqCst);
+        let family =
+            oms_command_plan::candidate_review::model_family("claude", "claude-opus-5-5").unwrap();
+        *host.mixed_served.lock().unwrap() = Some(family.into());
+        *host.mixed_worker.lock().unwrap() = Some(false);
+        *host.mixed_account.lock().unwrap() = Some("acct-claude".into());
+        let stop = AtomicBool::new(false);
+        let (dir, row) = mixed_owner(&host, &stop, 7);
+        let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let mut owned = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        owned.owner_id = value::text(&row, "owner_id").into();
+        owned.run_id = "mixed-drive".into();
+        owned.cycle = Some(1);
+        let Admission::Claimed { .. } = mixed::reserve_writer(&owned, &row, "t1", 10).unwrap()
+        else {
+            panic!("claude writer was not admitted");
+        };
+        let crate::mixed::Launch::Ready(attempt) =
+            mixed::prepare_launch(&owned, &row, "t1").unwrap()
+        else {
+            panic!("reserved writer was not ready");
+        };
+        let mut args = Args::default();
+        args.set("id", "t1");
+        args.set("to", "claude");
+        assert!(crate::runner::execute_mixed(&owned, &args, &attempt.route).is_err());
+        let task = crate::runner::show(&ctx, "t1").unwrap();
+        assert_eq!(task["state"], "review");
+        assert_eq!(task["mixed_route"], attempt.route);
+        assert_eq!(mixed::open_attempt(&owned, &row).unwrap(), None);
+        assert_eq!(launch_code(&owned, &row, "t1"), mixed::ATTEMPT_UNKNOWN);
+        mixed::check_authorship(&owned, &task).unwrap();
+
+        // Unknown, wrong or unjoined served authorship holds the candidate.
+        let index = dir.0.join(".oms/artifacts/index.jsonl");
+        let retained = std::fs::read(&index).unwrap();
+        for (field, wrong) in [
+            ("served_family", Value::Null),
+            ("served_family", json!("openai")),
+            ("served_call_id", json!("call_other")),
+        ] {
+            let mut row = value::parse(&retained).unwrap();
+            row[field] = wrong;
+            let mut raw = serde_json::to_vec(&row).unwrap();
+            raw.push(b'\n');
+            std::fs::write(&index, raw).unwrap();
+            let err = mixed::check_authorship(&owned, &task).unwrap_err();
+            assert!(err.message.contains(mixed::SERVED_UNPROVEN), "{field}");
+        }
+        std::fs::write(&index, &retained).unwrap();
+        mixed::check_authorship(&owned, &task).unwrap();
+        assert_eq!(host.delegate_calls.lock().unwrap().len(), 1);
+
+        // Writer 2 is Codex: bound exactly, yet held before any spawn.
+        let Admission::Claimed { .. } = mixed::reserve_writer(&owned, &row, "t2", 10).unwrap()
+        else {
+            panic!("codex writer was not admitted after writer 1 settled");
+        };
+        assert_eq!(launch_code(&owned, &row, "t2"), mixed::ROUTE_CHANGED);
+        *host.mixed_account.lock().unwrap() = Some("acct-codex".into());
+        assert_eq!(launch_code(&owned, &row, "t2"), mixed::SERVED_UNPROVEN);
+        assert_eq!(host.delegate_calls.lock().unwrap().len(), 1);
+        assert_eq!(ctx.plan_value().unwrap()["tasks"]["t2"]["state"], "claimed");
+    }
+
     #[test]
     fn adaptive_progress_survives_restart_without_receipt_or_git_churn_credit() {
         let host = AdaptiveHost::default();
@@ -5320,6 +5789,66 @@ mod tests {
                 .filter(|r| r["kind"] == "autopilot-planning")
                 .count(),
             1
+        );
+    }
+
+    /// The same known-ended retry that an ordinary owner may resume is
+    /// refused for a mixed owner: its failed writer keeps reserved custody.
+    #[test]
+    fn adaptive_worker_retry_refuses_mixed_owners() {
+        use oms_command_telemetry::store::usage;
+        let host = AdaptiveHost::default();
+        let stop = AtomicBool::new(false);
+        host.worker_return
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (dir, mut row) = adaptive_fixture(&host, &stop);
+        row["contract"]["retry_known"] = true.into();
+        dir.write_receipt(&row);
+        let mut ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        ctx.owner_id = value::text(&row, "owner_id").into();
+        ctx.run_id = "first-worker".into();
+        ctx.cycle = Some(1);
+        private(
+            &dir.plan("fixture-brief"),
+            b"Implement the scoped behavior.",
+        );
+        let added = Request::new(Action::Add)
+            .with("id", "t1")
+            .with("title", "one")
+            .with("brief-file", dir.plan("fixture-brief"))
+            .with("allowed", "src")
+            .with("verify", "bash tests/check.sh");
+        assert_eq!(ctx.action(&added).unwrap().code, 0);
+        ctx.append(PROGRESS,&json!({"schema":1,"kind":"autopilot-cycle","contract_id":ctx.owner_id,"run_id":ctx.run_id,"cycle":1,"task_id":"t1"})).unwrap();
+        let mut args = Args::default();
+        args.set("id", "t1");
+        args.set("to", "codex");
+        args.flags.insert("retry-known".into());
+        assert_eq!(crate::runner::execute(&ctx, &args).unwrap().code, 2);
+        let mut receipt = usage::load(&dir.0).unwrap().calls[0].receipt.clone();
+        receipt.revision += 1;
+        receipt.cleanup_complete = Some(true);
+        usage::record(&dir.0, &receipt, &stop).unwrap();
+        row["stage"] = "parked".into();
+        dir.write_receipt(&row);
+        let raw = std::fs::read(dir.plan("autopilot-run.json")).unwrap();
+        assert!(
+            adaptive::decision(&ctx, &row, &raw)
+                .unwrap()
+                .allows("resume")
+        );
+        assert!(
+            !adaptive::worker_retry(&ctx, &row, &raw, false)
+                .unwrap()
+                .is_null()
+        );
+        let other = AdaptiveHost::default();
+        let (_mixed_dir, mixed_row) = mixed_owner(&other, &stop, 7);
+        row["contract"]["mixed_execution"] = mixed_row["contract"]["mixed_execution"].clone();
+        assert!(
+            adaptive::worker_retry(&ctx, &row, &raw, false)
+                .unwrap()
+                .is_null()
         );
     }
 

@@ -7127,3 +7127,166 @@ fn mixed_owner_reserves_final_review_and_holds_launch_after_one_claim() {
         })
     );
 }
+
+/// A mixed host whose native resolver binds each frozen writer tuple exactly.
+struct BoundMixedHost(MixedHost);
+impl oms_command_plan::Services for BoundMixedHost {
+    fn group_membership_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
+        oms_command_plan::Services::group_membership_resolver(&self.0)
+    }
+    fn supervise(
+        &self,
+        command: &oms_command_plan::services::SupervisedCommand,
+    ) -> oms_command_plan::Result<oms_command_plan::services::Execution> {
+        oms_command_plan::Services::supervise(&self.0, command)
+    }
+}
+impl Services for BoundMixedHost {
+    fn resolve_route(
+        &self,
+        repo: &Path,
+        assignment: &serde_json::Value,
+        role: &str,
+        stop: &AtomicBool,
+    ) -> oms_command_autonomy::Result<oms_command_autonomy::services::ModelRoute> {
+        self.0.resolve_route(repo, assignment, role, stop)
+    }
+    fn resolve_strict_route(
+        &self,
+        repo: &Path,
+        request: &oms_command_autonomy::StrictRouteRequest<'_>,
+        stop: &AtomicBool,
+    ) -> oms_command_autonomy::Result<Option<oms_command_autonomy::StrictRouteShadow>> {
+        self.0.resolve_strict_route(repo, request, stop)
+    }
+    fn resolve_mixed_route(
+        &self,
+        _: &Path,
+        request: &oms_command_autonomy::services::MixedRouteRequest<'_>,
+        _: &AtomicBool,
+    ) -> oms_command_autonomy::Result<serde_json::Value> {
+        Ok(json!({"configured":{"id":request.entry_id},
+            "resolved":{"provider":request.provider,"model":request.selector,
+                "effort":request.effort,"account":request.account,"access":request.access},
+            "policy_sha256":"a".repeat(64)}))
+    }
+    fn state_repository(
+        &self,
+        work: &Path,
+        stop: &AtomicBool,
+    ) -> oms_command_autonomy::Result<PathBuf> {
+        self.0.state_repository(work, stop)
+    }
+    fn invoke(
+        &self,
+        call: &Invocation,
+        stop: &AtomicBool,
+    ) -> oms_command_autonomy::Result<CommandResult> {
+        self.0.invoke(call, stop)
+    }
+}
+
+/// B4 package 2: with a bound native resolver, goal-drive launches the
+/// reserved Claude writer once, under its exact pinned account, selector and
+/// effort with no fallback. The fixture worker fails; the claim stays the
+/// operation's custody (never released for a replacement) and the owner parks.
+#[test]
+fn mixed_drive_launches_the_reserved_writer_once_and_keeps_failed_custody() {
+    use oms_command_autonomy::mixed;
+    if scrubbed_child("mixed_drive_launches_the_reserved_writer_once_and_keeps_failed_custody") {
+        return;
+    }
+    const TWO: &str = r#"{"tasks": [{"id": "t1", "title": "one", "brief": "Implement the first scoped task", "allowed": ["src/one.rs"], "verify": "bash tests/ok.sh", "depends": []}, {"id": "t2", "title": "two", "brief": "Implement the second scoped task", "allowed": ["src/two.rs"], "verify": "bash tests/ok.sh", "depends": []}]}"#;
+    let repo = Repo::github("git@github.com:fork-org/example-repo.git", Some(SPEC));
+    let policy = ".oms/mixed-policy.json";
+    let mut fixture = mixed_policy_fixture(7);
+    fixture["writers"].as_array_mut().unwrap().reverse();
+    repo.write(policy, value::pretty(&fixture).unwrap());
+    let host = BoundMixedHost(MixedHost(repo.planner(TWO)));
+    let run_file = repo.0.join(".oms/plan/autopilot-run.json");
+    let active = repo.0.join(".oms/plan/tasks.json");
+    let call = |tool: &str, args: &[&str]| {
+        let (code, out, err) = run_with_services(
+            tool,
+            &args.iter().map(OsString::from).collect::<Vec<_>>(),
+            &repo.0,
+            &AtomicBool::new(false),
+            &host,
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+        (code, text)
+    };
+    let (code, text) = call(
+        "autopilot",
+        &[
+            "propose",
+            "--base",
+            "main",
+            "--unattended",
+            "--mixed-policy",
+            policy,
+        ],
+    );
+    assert_eq!(code, 4, "{text}");
+    let receipt = json_file(&run_file);
+    assert_eq!(receipt["providers"]["worker"], "claude");
+    let path = receipt["proposal"]["path"].as_str().unwrap().to_owned();
+    let sha = receipt["proposal"]["sha256"].as_str().unwrap().to_owned();
+    let (code, text) = call(
+        "autopilot",
+        &[
+            "run",
+            "--proposal",
+            &path,
+            "--expected-proposal-sha256",
+            &sha,
+        ],
+    );
+    assert_ne!(code, 0, "{text}");
+    assert_eq!(json_file(&run_file)["stage"], "parked");
+    let delegates = host
+        .0
+        .0
+        .invocations
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(tool, _, _)| tool == "peer-delegate")
+        .count();
+    assert_eq!(delegates, 1, "{text}");
+    let plan = json_file(&active);
+    let t1 = &plan["tasks"]["t1"];
+    assert_eq!(t1["state"], "claimed", "{text}");
+    assert_eq!(t1["provider"], "claude");
+    assert_eq!(t1["mixed_route"]["account"], "acct-claude");
+    assert_eq!(t1["mixed_route"]["selector"], "claude-opus-5-5");
+    assert_eq!(plan["tasks"]["t2"]["state"], "ready");
+    let rows = fs::read_to_string(repo.0.join(".oms/plan/progress.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let bound = rows
+        .iter()
+        .filter(|r| r["kind"] == mixed::BOUND)
+        .collect::<Vec<_>>();
+    assert_eq!(bound.len(), 1);
+    assert_eq!(bound[0]["lease_id"], t1["lease_id"]);
+    let calls = rows
+        .iter()
+        .filter(|r| r["kind"] == "autopilot-worker-call")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls.iter().map(|r| r["phase"].clone()).collect::<Vec<_>>(),
+        [json!("intent"), json!("returned")]
+    );
+    for row in &calls {
+        assert_eq!(row["operation_id"], t1["mixed_operation_id"]);
+        assert_eq!(row["mixed"], t1["mixed_route"]);
+        assert_eq!(row["route"]["fallback_model"], "");
+    }
+}

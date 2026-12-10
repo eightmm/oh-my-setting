@@ -359,7 +359,9 @@ fn recover_stale_delegate(
         })?
         .clone();
     let mut released = false;
-    if !resume {
+    // A mixed lease is the reserved operation's custody: never released here.
+    let mixed = show(ctx, id).is_ok_and(|task| task.get("mixed_admission").is_some());
+    if !resume && !mixed {
         let _gate = ctx.gates.map(crate::storage::Gates::plan);
         for state in ["running", "claimed"] {
             if ctx
@@ -573,9 +575,13 @@ fn delegate(
         ctx.git(&["rev-parse", "HEAD"])? == head,
         "Plan delegation base moved before dispatch",
     )?;
-    let binding = json!({"schema":1,"plan_id":task["plan_id"],"task_id":id,
+    let mut binding = json!({"schema":1,"plan_id":task["plan_id"],"task_id":id,
         "task_sha256":task["task_sha256"],"lease_id":task["lease_id"],
         "lease_epoch":task["lease_epoch"],"base_sha":head});
+    let mixed = task.get("mixed_route").filter(|_| args.has("mixed-route"));
+    if let Some(route) = mixed {
+        binding["mixed"] = route.clone();
+    }
     let binding = oms_command_plan::DelegateBinding::parse(&value::canonical(&binding)?)?;
     let mut call = vec![
         "--repo".into(),
@@ -589,6 +595,10 @@ fn delegate(
             .map_err(|_| Error::new(2, "Plan delegation binding is not UTF-8"))?
             .into(),
     ];
+    if let Some(mixed) = mixed {
+        // The reserved account is pinned; peer refuses any other binding.
+        call.extend(["--account".into(), value::text(mixed, "account").into()]);
+    }
     if repair > 0 {
         call.extend(["--repair".into(), repair.to_string().into()]);
     }
@@ -628,6 +638,9 @@ fn delegate(
         dispatch = json!({"schema":1,"kind":"autopilot-worker-call","phase":"intent","owner_id":ctx.owner_id,"run_id":ctx.run_id,
             "operation_id":operation,"plan_id":task["plan_id"],"task_id":id,"task_sha256":crate::adaptive::worker_contract(task)?,
             "lease_id":task["lease_id"],"lease_epoch":task["lease_epoch"],"head":head,"route":route,"ts":value::now()});
+        if let Some(mixed) = mixed {
+            dispatch["mixed"] = mixed.clone();
+        }
         let _lock = ctx.lock(PROGRESS)?;
         ctx.append(PROGRESS, &dispatch)?;
     }
@@ -1025,6 +1038,26 @@ pub(crate) fn execute_bound(
     };
     run_task(ctx, args, intent, task, claimed, &base, wall)
 }
+/// Launch the reserved mixed writer of an already claimed task under its
+/// exact recorded route and operation. The claim stays the operation's
+/// custody: nothing here releases, recovers or relaunches it.
+pub(crate) fn execute_mixed(ctx: &Context<'_>, args: &Args, route: &Value) -> Result<Output> {
+    ctx.parent()?;
+    let wall = preflight(ctx, args)?;
+    let task = show(ctx, args.required("id")?)?;
+    require(
+        task["state"] == "claimed" && task["mixed_route"] == *route,
+        "mixed launch requires its exact reserved claim",
+    )?;
+    let base = ctx.git(&["rev-parse", "HEAD"])?;
+    let mut bound = args.clone();
+    bound.set(
+        "mixed-route",
+        String::from_utf8(value::canonical(route)?)
+            .map_err(|_| Error::new(2, "mixed route is not UTF-8"))?,
+    );
+    run_task(ctx, &bound, None, task, true, &base, wall)
+}
 /// One task whose lease is either already held (`claimed`) or taken here.
 /// The caller owns selection; this owns the lease it was given until return.
 pub(crate) fn run_task(
@@ -1041,10 +1074,26 @@ pub(crate) fn run_task(
     let mut lease = value::text(&task, "lease_id").to_owned();
     let mut issued_sha = value::text(&task, "task_sha256").to_owned();
     let shadow_rows = std::cell::RefCell::new(Vec::new());
+    let mixed = if args.has("mixed-route") {
+        Some(value::parse(args.required("mixed-route")?.as_bytes())?)
+    } else {
+        None
+    };
     let result = (|| {
         require(
             ctx.git(&["rev-parse", "HEAD"])? == base,
             "Plan selection base moved before preflight",
+        )?;
+        require(
+            mixed.as_ref().is_none_or(|route| {
+                task["mixed_route"] == *route
+                    && task["state"] == "claimed"
+                    && repair == 0
+                    && !args.flag("land")
+                    && !args.flag("auto-repair")
+                    && !args.has("resume-repair-seed")
+            }),
+            "mixed writer launch requires its exact reserved claim and one round",
         )?;
         require(
             value::text(&task, "repair_feedback_sha256").is_empty() || !args.flag("auto-repair"),
@@ -1100,6 +1149,17 @@ pub(crate) fn run_task(
         route["fallback_model"] = resolved.fallback.clone().into();
         route["reasoning_effort"] = resolved.effort.clone().into();
         route["fallback_effort"] = resolved.fallback_effort.clone().into();
+        if let Some(mixed) = &mixed {
+            // No fallback or substitution: the native route must be the tuple.
+            require(
+                resolved.provider == value::text(mixed, "provider")
+                    && resolved.primary == value::text(mixed, "model")
+                    && resolved.effort == value::text(mixed, "effort"),
+                "mixed writer route changed after reservation",
+            )?;
+            route["fallback_model"] = "".into();
+            route["fallback_effort"] = "".into();
+        }
         if args.has("reserved-repair-route") {
             require(
                 route == value::parse(args.required("reserved-repair-route")?.as_bytes())?,
@@ -1242,7 +1302,9 @@ pub(crate) fn run_task(
                 None
             };
             let late_before = ctx.rows(LATE_RESULTS).map(|rows| rows.len()).unwrap_or(0);
-            let operation = if args.has("reserved-repair-operation") {
+            let operation = if let Some(mixed) = &mixed {
+                value::text(mixed, "operation_id").to_owned()
+            } else if args.has("reserved-repair-operation") {
                 args.required("reserved-repair-operation")?.to_owned()
             } else {
                 value::random("op_")?
@@ -1277,7 +1339,7 @@ pub(crate) fn run_task(
                             !error.message.contains("late result preserved"),
                         );
                         error.message = format!("{}\n{}", error.message, note.trim_end());
-                    } else if !resume && claimed {
+                    } else if !resume && claimed && mixed.is_none() {
                         recover_running_lease(ctx, &id, &lease, None);
                     }
                     return Err(error);
@@ -1305,7 +1367,7 @@ pub(crate) fn run_task(
                 }
                 if resume {
                     terminalize_repair(ctx, &id, &lease, proof)?;
-                } else if claimed {
+                } else if claimed && mixed.is_none() {
                     recover_running_lease(ctx, &id, &lease, Some(&operation));
                 }
                 let _ = invoke(
@@ -1450,7 +1512,7 @@ pub(crate) fn run_task(
         )));
         Ok(output)
     })();
-    if claimed {
+    if claimed && mixed.is_none() {
         release_unstarted(ctx, &id, &lease, &issued_sha);
     }
     record_strict_shadow(ctx, shadow_rows.into_inner());
@@ -1722,6 +1784,7 @@ pub(crate) fn recover_orphaned_running_leases(ctx: &Context<'_>, include_expired
         for (id, task) in tasks {
             if value::text(task, "state") != "running"
                 || task["repair_count"].as_u64().unwrap_or(0) != 0
+                || task.get("mixed_admission").is_some()
             {
                 continue;
             }

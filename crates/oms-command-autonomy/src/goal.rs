@@ -787,7 +787,14 @@ fn reconcile(ctx: &Context<'_>, args: &Args, wall: ProviderWall) -> Result<()> {
         if ["review", "claimed"].contains(&state) || expired_claim {
             let mut run_args = Args::default();
             run_args.set("id", value::text(intent, "task_id"));
-            run_args.set("to", args.get("to", value::text(intent, "provider"))?);
+            run_args.set(
+                "to",
+                if current.get("mixed_admission").is_some() {
+                    value::text(&current, "provider")
+                } else {
+                    args.get("to", value::text(intent, "provider"))?
+                },
+            );
             run_args.flags.insert("land".into());
             for key in [
                 "model",
@@ -1422,7 +1429,28 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
                     }
                 }
             }
-            let selected = if let Some(task) = refreshed {
+            // An open mixed operation is resumed only while provably claimed
+            // and unstarted; any other open state keeps custody and budget.
+            let resumed = match mixed.as_ref() {
+                Some(receipt) => crate::mixed::open_attempt(ctx, receipt)?,
+                None => None,
+            };
+            if let Some((id, false)) = &resumed {
+                output.stderr.extend_from_slice(
+                    format!("goal-drive: mixed task={id} has an open operation whose outcome is unknown; custody retained\n").as_bytes(),
+                );
+                return terminal(
+                    ctx,
+                    &run,
+                    cycle,
+                    "park",
+                    crate::mixed::ATTEMPT_UNKNOWN,
+                    output,
+                );
+            }
+            let selected = if let Some((id, _)) = &resumed {
+                task(ctx, id)?
+            } else if let Some(task) = refreshed {
                 task
             } else if let Some(id) = tranche["retry_task_id"].as_str() {
                 let task = task(ctx, id)?;
@@ -1454,57 +1482,72 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             };
             let selected_id = value::text(&selected, "id");
             require(value::id(selected_id, 160), "next task has invalid id")?;
-            if let Some(receipt) = mixed.as_ref() {
-                // Mixed admission reserves, claims and binds; launch stays closed.
-                let reason = match crate::mixed::reserve_writer(ctx, receipt, selected_id, max)? {
-                    crate::mixed::Admission::Declined { code, detail } => {
-                        output
-                            .stderr
-                            .extend_from_slice(format!("goal-drive: {detail}\n").as_bytes());
-                        code
+            let result = if let Some(receipt) = mixed.as_ref() {
+                // Reserve, claim and bind; then launch only the same operation.
+                if resumed.is_none() {
+                    match crate::mixed::reserve_writer(ctx, receipt, selected_id, max)? {
+                        crate::mixed::Admission::Declined { code, detail } => {
+                            output
+                                .stderr
+                                .extend_from_slice(format!("goal-drive: {detail}\n").as_bytes());
+                            return terminal(ctx, &run, cycle, "park", &code, output);
+                        }
+                        crate::mixed::Admission::Claimed { operation_id, .. } => {
+                            output.stderr.extend_from_slice(
+                                format!("goal-drive: mixed task={selected_id} operation={operation_id} claimed\n").as_bytes(),
+                            );
+                        }
                     }
-                    crate::mixed::Admission::Claimed { operation_id, .. } => {
+                }
+                let attempt = match crate::mixed::prepare_launch(ctx, receipt, selected_id)? {
+                    crate::mixed::Launch::Held { code, detail } => {
                         output.stderr.extend_from_slice(
-                            format!("goal-drive: mixed task={selected_id} operation={operation_id} claimed; launch held until its transport binding exists\n").as_bytes(),
+                            format!("goal-drive: {code}: {detail}; launch held\n").as_bytes(),
                         );
-                        crate::mixed::TRANSPORT_UNBOUND.into()
+                        return terminal(ctx, &run, cycle, "park", &code, output);
                     }
+                    crate::mixed::Launch::Ready(attempt) => attempt,
                 };
-                return terminal(ctx, &run, cycle, "park", &reason, output);
-            }
-            let reserved =
-                reserve_attempt(ctx, &selected, max, &facts, &tranche)?.ok_or_else(|| {
-                    Error::new(3, "goal lifetime cycle budget exhausted before dispatch")
-                })?;
-            let mut run_args = Args::default();
-            run_args.set("id", selected_id);
-            run_args.set(
-                "expected-task-sha256",
-                value::text(&selected, "task_sha256"),
-            );
-            run_args.set("to", args.get("to", "codex")?);
-            for key in ["model", "fallback-model", "reasoning-effort"] {
-                if args.has(key) {
-                    run_args.set(key, args.values[key].clone());
-                }
-            }
-            if !tranche["retry_route"].is_null() {
-                for (flag, field) in [
-                    ("model", "model"),
-                    ("fallback-model", "fallback_model"),
-                    ("reasoning-effort", "reasoning_effort"),
-                ] {
-                    let text = value::text(&tranche["retry_route"], field);
-                    if !text.is_empty() {
-                        run_args.set(flag, text);
+                let mut run_args = Args::default();
+                run_args.set("id", &attempt.task_id);
+                run_args.set("to", &attempt.tuple.provider);
+                let dispatch = task_context(ctx, attempt.cycle)?;
+                crate::runner::execute_mixed(&dispatch, &run_args, &attempt.route)
+            } else {
+                let reserved =
+                    reserve_attempt(ctx, &selected, max, &facts, &tranche)?.ok_or_else(|| {
+                        Error::new(3, "goal lifetime cycle budget exhausted before dispatch")
+                    })?;
+                let mut run_args = Args::default();
+                run_args.set("id", selected_id);
+                run_args.set(
+                    "expected-task-sha256",
+                    value::text(&selected, "task_sha256"),
+                );
+                run_args.set("to", args.get("to", "codex")?);
+                for key in ["model", "fallback-model", "reasoning-effort"] {
+                    if args.has(key) {
+                        run_args.set(key, args.values[key].clone());
                     }
                 }
-            }
-            if args.flag("retry-known") {
-                run_args.flags.insert("retry-known".into());
-            }
-            let dispatch = task_context(ctx, reserved)?;
-            let result = crate::runner::execute(&dispatch, &run_args);
+                if !tranche["retry_route"].is_null() {
+                    for (flag, field) in [
+                        ("model", "model"),
+                        ("fallback-model", "fallback_model"),
+                        ("reasoning-effort", "reasoning_effort"),
+                    ] {
+                        let text = value::text(&tranche["retry_route"], field);
+                        if !text.is_empty() {
+                            run_args.set(flag, text);
+                        }
+                    }
+                }
+                if args.flag("retry-known") {
+                    run_args.flags.insert("retry-known".into());
+                }
+                let dispatch = task_context(ctx, reserved)?;
+                crate::runner::execute(&dispatch, &run_args)
+            };
             match result {
                 Ok(out) if out.code == 0 => {
                     output.append(out);
@@ -1572,6 +1615,21 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
         {
             return terminal(ctx, &run, cycle, "park", "head-moved", output);
         }
+        if selected.get("mixed_admission").is_some()
+            && let Err(error) = crate::mixed::check_authorship(ctx, &selected)
+        {
+            output
+                .stderr
+                .extend_from_slice(format!("{}\n", error.message).as_bytes());
+            return terminal(
+                ctx,
+                &run,
+                cycle,
+                "park",
+                crate::mixed::SERVED_UNPROVEN,
+                output,
+            );
+        }
         let candidate = if selected.get("candidate_review_requirement").is_some() {
             match crate::candidate::gate(ctx, &id, &current.head, &reference, &mut output) {
                 Ok(binding) => Some(binding),
@@ -1601,7 +1659,15 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
         )?;
         let mut land_args = Args::default();
         land_args.set("id", &id);
-        land_args.set("to", args.get("to", "codex")?);
+        // A mixed task lands under the provider that wrote it, never a default.
+        land_args.set(
+            "to",
+            if selected.get("mixed_admission").is_some() {
+                value::text(&selected, "provider")
+            } else {
+                args.get("to", "codex")?
+            },
+        );
         land_args.flags.insert("land".into());
         for key in [
             "model",

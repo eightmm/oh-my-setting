@@ -442,6 +442,43 @@ pub fn resolve_strict_route(
         request.access == "read",
         "strict preflight requires read-only access",
     )?;
+    resolve_exact_entry(policy, request, inputs, entry_id, account)
+}
+
+impl StrictRoute {
+    /// Resolve one approved mixed writer tuple by its exact entry and pinned
+    /// account for a write launch. The read-only shadow API is unchanged;
+    /// this consumer gates a launch, so every refusal stays an error and
+    /// fresh evidence can only renew eligibility of that same tuple.
+    pub fn resolve_bound_writer(
+        policy: &Policy,
+        request: &EnumerationRequest,
+        inputs: &RoutingInputs,
+        entry_id: &str,
+        account: &str,
+    ) -> Result<StrictRoute> {
+        require(
+            request.access == "write" && request.pins.account.as_deref() == Some(account),
+            "bound writer resolution requires write access and its pinned account",
+        )?;
+        let route = resolve_exact_entry(policy, request, inputs, entry_id, account)?;
+        require(
+            route.resolved.access == "write",
+            "bound writer entry is not a write route",
+        )?;
+        Ok(route)
+    }
+}
+
+/// The exact eligible entry and account lookup shared by the read-only
+/// shadow route and the bound writer; never a reselection.
+fn resolve_exact_entry(
+    policy: &Policy,
+    request: &EnumerationRequest,
+    inputs: &RoutingInputs,
+    entry_id: &str,
+    account: &str,
+) -> Result<StrictRoute> {
     require(!account.is_empty(), "strict preflight requires an account")?;
     let enumeration = enumerate_tuples(policy, request, inputs)?;
     let missing_account = |rows: &[TupleRow]| {
@@ -1164,4 +1201,111 @@ fn evaluate(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod bound_writer_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn writer_fixture(now: u64) -> (Policy, EnumerationRequest, RoutingInputs) {
+        let mut value = serde_json::to_value(Policy::bundled().unwrap()).unwrap();
+        value["schema"] = 3.into();
+        for (tier, routes) in value["tiers"].as_object_mut().unwrap() {
+            for (index, route) in routes.as_array_mut().unwrap().iter_mut().enumerate() {
+                route["id"] = format!("{tier}-{index}").into();
+            }
+        }
+        value["tiers"]["routine"] = json!([
+            {"id":"opus-high","provider":"claude","model":"claude-opus-5-5","effort":"high"},
+        ]);
+        let policy = Policy::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let mut request = EnumerationRequest::new("claude", "worker", "write", now);
+        request.pins.provider = Some("claude".into());
+        request.pins.account = Some("seat".into());
+        request.data_destinations = Some(["claude".to_owned()].into());
+        let mut evidence = ProviderEvidence::from_catalog_row(
+            &json!({"model_effort_scales":{"claude-opus-5-5":["medium","high"]}}),
+        )
+        .unwrap();
+        evidence.read_at = Some(now - 60);
+        evidence.catalog_age_seconds.get_or_insert(600);
+        let inputs = RoutingInputs {
+            installed: Some(["claude".into()].into()),
+            catalogs: BTreeMap::from([("claude".into(), vec!["claude-opus-5-5".into()])]),
+            provider_evidence: BTreeMap::from([("claude".into(), evidence)]),
+            accounts: Some(Accounts {
+                providers: BTreeMap::from([(
+                    "claude".into(),
+                    ProviderAccounts {
+                        policy: "ordered".into(),
+                        accounts: vec![Account {
+                            id: "seat".into(),
+                            home: PathBuf::from("/nonexistent"),
+                        }],
+                    },
+                )]),
+            }),
+            ..Default::default()
+        };
+        (policy, request, inputs)
+    }
+
+    #[test]
+    fn bound_writer_resolves_only_its_exact_write_entry_and_account() {
+        let now = crate::timestamp();
+        let (policy, request, inputs) = writer_fixture(now);
+        let route =
+            StrictRoute::resolve_bound_writer(&policy, &request, &inputs, "opus-high", "seat")
+                .unwrap();
+        assert_eq!(route.configured.id.as_deref(), Some("opus-high"));
+        assert_eq!(
+            route.resolved,
+            PhysicalRoute {
+                provider: "claude".into(),
+                model: "claude-opus-5-5".into(),
+                effort: Some("high".into()),
+                account: "seat".into(),
+                access: "write".into(),
+            }
+        );
+        // No other account, unpinned account or other entry is substituted.
+        assert!(
+            StrictRoute::resolve_bound_writer(&policy, &request, &inputs, "opus-high", "other")
+                .is_err()
+        );
+        let mut unpinned = request.clone();
+        unpinned.pins.account = None;
+        assert!(
+            StrictRoute::resolve_bound_writer(&policy, &unpinned, &inputs, "opus-high", "seat")
+                .is_err()
+        );
+        assert!(
+            StrictRoute::resolve_bound_writer(&policy, &request, &inputs, "routine-0", "seat")
+                .is_err()
+        );
+        // The read-only shadow fence is unchanged in both directions.
+        assert!(resolve_strict_route(&policy, &request, &inputs, "opus-high", "seat").is_err());
+        let mut read = request.clone();
+        read.access = "read".into();
+        assert!(
+            StrictRoute::resolve_bound_writer(&policy, &read, &inputs, "opus-high", "seat")
+                .is_err()
+        );
+        // An account registry that no longer lists the seat holds the launch.
+        let mut moved = inputs.clone();
+        moved
+            .accounts
+            .as_mut()
+            .unwrap()
+            .providers
+            .get_mut("claude")
+            .unwrap()
+            .accounts[0]
+            .id = "seat-2".into();
+        assert!(
+            StrictRoute::resolve_bound_writer(&policy, &request, &moved, "opus-high", "seat")
+                .is_err()
+        );
+    }
 }
