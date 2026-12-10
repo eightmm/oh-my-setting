@@ -30,10 +30,8 @@ struct Inventory {
     shared: bool,
 }
 
-/// Names only the marketplaces Codex reports as broken; its paths and reasons
-/// stay withheld. At most three hints, so they survive the update gate's
-/// four-line bound together with the error line.
-fn inventory_failure(stderr: &[u8]) -> r::Error {
+/// Keep the error and hints within the update gate's four-line bound.
+fn inventory_failure(code: i32, stderr: &[u8], home: &std::path::Path) -> r::Error {
     let mut names: Vec<String> = Vec::new();
     for line in r::plain_lines(&String::from_utf8_lossy(stderr)) {
         if let Some((name, _)) = line
@@ -42,7 +40,7 @@ fn inventory_failure(stderr: &[u8]) -> r::Error {
             .and_then(|rest| rest.split_once("` at "))
             && r::safe_name(name)
             && !name.starts_with('-')
-            && names.len() < 3
+            && names.len() < 2
             && !names.iter().any(|seen| seen == name)
         {
             names.push(name.into());
@@ -55,13 +53,71 @@ fn inventory_failure(stderr: &[u8]) -> r::Error {
             message.push_str(&format!("\nhint: codex plugin marketplace remove {name}"));
         }
     }
+    if code == 124 {
+        message.push_str("\nhint: codex exit 124 (timed out after 120s)");
+    } else {
+        let stderr = String::from_utf8_lossy(stderr);
+        let detail = r::plain_lines(&stderr)
+            .map(str::trim)
+            .rfind(|line| !line.is_empty() && !line.starts_with("- `"))
+            .unwrap_or("");
+        use std::os::unix::ffi::OsStringExt;
+        let env: Vec<_> = std::env::vars_os()
+            .map(|(name, value)| (name.into_vec(), value.into_vec()))
+            .collect();
+        let env: Vec<_> = env
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        let detail = oms_scrub::redact(detail.as_bytes(), &env)
+            .map(|redacted| String::from_utf8_lossy(&redacted.bytes).trim().to_owned())
+            .unwrap_or_default();
+        let mut homes = vec![home.to_path_buf()];
+        if let Some(path) = std::env::var_os("HOME").map(PathBuf::from)
+            && path.is_absolute()
+            && path != std::path::Path::new("/")
+        {
+            homes.push(path);
+        }
+        if let Ok(canonical) = home.canonicalize() {
+            homes.push(canonical);
+        }
+        homes.sort_by_key(|path| std::cmp::Reverse(path.as_os_str().len()));
+        let mut detail = detail;
+        for home in homes {
+            let home = home.to_string_lossy();
+            if home.is_empty() || home == "/" {
+                continue;
+            }
+            let mut result = String::new();
+            let mut rest = detail.as_str();
+            while let Some(index) = rest.find(home.as_ref()) {
+                let end = index + home.len();
+                result.push_str(&rest[..index]);
+                if !rest
+                    .as_bytes()
+                    .get(end)
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(byte))
+                {
+                    result.push_str("[home]");
+                } else {
+                    result.push_str(&rest[index..end]);
+                }
+                rest = &rest[end..];
+            }
+            result.push_str(rest);
+            detail = result;
+        }
+        let detail: String = detail.chars().take(160).collect();
+        message.push_str(&format!("\nhint: codex exit {code}: {detail}"));
+    }
     r::Error(2, message)
 }
 
 fn inventory(paths: &Paths, flag: &AtomicBool) -> Result<Inventory> {
     let out = codex(paths, &["plugin", "list", "--json"], flag)?;
     if out.0 != 0 {
-        return Err(inventory_failure(&out.2));
+        return Err(inventory_failure(out.0, &out.2, &paths.home));
     }
     let value = r::parse(&out.1)?;
     let rows = value["installed"]
@@ -72,7 +128,7 @@ fn inventory(paths: &Paths, flag: &AtomicBool) -> Result<Inventory> {
         .any(|row| row["pluginId"] == PLUGIN_ID && row["installed"] == true);
     let out = codex(paths, &["plugin", "marketplace", "list"], flag)?;
     if out.0 != 0 {
-        return r::fail("Codex marketplace inventory unavailable");
+        return Err(inventory_failure(out.0, &out.2, &paths.home));
     }
     let text = std::str::from_utf8(&out.1)
         .map_err(|_| r::Error(2, "invalid Codex marketplace inventory".into()))?;
@@ -408,7 +464,14 @@ fn apply_codex(
     if unrelated(before) != unrelated(config(paths)?) {
         return r::fail("Codex CLI changed unrelated settings; transaction refused");
     }
-    let after = inventory(paths, flag)?;
+    let after = inventory(paths, flag).map_err(|mut error| {
+        error.1 = error.1.replacen(
+            "Codex plugin inventory unavailable; no configuration changed",
+            "Codex marketplace inventory unavailable after changes",
+            1,
+        );
+        error
+    })?;
     if remove {
         if after.installed || after.root != root.filter(|_| shared) || after.shared != shared {
             return r::fail(
@@ -712,6 +775,58 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use std::fs;
+
+    #[test]
+    fn inventory_timeout_diagnostic() {
+        let error = super::inventory_failure(124, b"", std::path::Path::new("/example"));
+        assert!(
+            error
+                .1
+                .contains("hint: codex exit 124 (timed out after 120s)")
+        );
+    }
+
+    #[test]
+    fn inventory_detail_redacts_secrets_and_home_boundaries() {
+        let sample = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz1234567890");
+        let error = inventory_failure(
+            1,
+            format!("failed: {sample}").as_bytes(),
+            std::path::Path::new("/tmp/al"),
+        );
+        assert!(!error.1.contains(&sample));
+        let error = inventory_failure(
+            1,
+            b"/tmp/al/x /tmp/alice/x /tmp/al",
+            std::path::Path::new("/tmp/al"),
+        );
+        assert!(
+            error.1.contains("[home]/x /tmp/alice/x [home]"),
+            "{}",
+            error.1
+        );
+        let error = inventory_failure(1, b"read /tmp/al: denied", std::path::Path::new("/tmp/al"));
+        assert!(error.1.contains("[home]: denied"), "{}", error.1);
+        let error = inventory_failure(
+            1,
+            b"/tmp/al: /tmp/al, '/tmp/al' \"/tmp/al\" /tmp/al.x /tmp/al_x /tmp/al+x /tmp/al-x /tmp/al9",
+            std::path::Path::new("/tmp/al"),
+        );
+        assert!(
+            error.1.contains("[home]: [home], '[home]' \"[home]\" /tmp/al.x /tmp/al_x /tmp/al+x /tmp/al-x /tmp/al9"),
+            "{}", error.1
+        );
+        let (dir, _, _) = fixture("canonical-home");
+        let alias = dir.0.join("alias");
+        std::os::unix::fs::symlink(dir.0.join("home"), &alias).unwrap();
+        let detail = format!(
+            "{} {}",
+            dir.0.join("home/private").display(),
+            alias.display()
+        );
+        let error = inventory_failure(1, detail.as_bytes(), &alias);
+        assert!(error.1.contains("[home]/private [home]"), "{}", error.1);
+    }
 
     struct Dir(PathBuf);
     impl Drop for Dir {
