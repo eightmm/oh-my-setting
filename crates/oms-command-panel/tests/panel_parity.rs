@@ -230,6 +230,13 @@ fn git_ok(dir: &Path, args: &[&str]) -> String {
 
 fn init_git_repo(dir: &Path) -> String {
     git_ok(dir, &["init", "-b", "main"]);
+    for (key, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git_ok(dir, &["config", key, value]);
+    }
     std::fs::write(dir.join("README.md"), "base line\n").unwrap();
     git_ok(dir, &["add", "README.md"]);
     git_ok(dir, &["commit", "-m", "init"]);
@@ -748,10 +755,24 @@ fn cli_validation_and_repo_conflict_parity() {
         .status();
 }
 
+/// Environment secrets the continue child carries so route evidence equal to
+/// them must be withheld; one holds a quote that JSON escaping would split.
+const ROUTE_ENV_PROBE: (&str, &str) = (
+    "OMS_FIXTURE_ROUTE_TOKEN",
+    concat!("fixture\"route", "-token-0"),
+);
+const ATTEMPT_ENV_PROBE: (&str, &str) = (
+    "OMS_FIXTURE_ATTEMPT_TOKEN",
+    concat!("fixture-attempt", "-token-0"),
+);
+
 fn empty_scope_preserved_on_continue_and_dry_run_launch() {
-    // Account registries are seeded explicitly: never read the host's.
+    // Account registries are seeded explicitly and Git reads no host or
+    // system configuration: never the host's.
     if std::env::var_os("OMS_CONTINUE_CHILD").is_none() {
         let home = TempDir::new("oms-panel-cont-home");
+        let git_config = home.path().join("gitconfig");
+        std::fs::write(&git_config, "").unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap());
         for key in [
             "CODEX_HOME",
@@ -759,11 +780,25 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
             "PI_CODING_AGENT_DIR",
             "OMS_MODEL",
             "OMS_ANTIGRAVITY_SETTINGS",
+            "GIT_CONFIG",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
         ] {
             child.env_remove(key);
         }
         let status = child
             .arg("empty_scope_preserved_on_continue_and_dry_run_launch")
+            .env("GIT_CONFIG_GLOBAL", &git_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(ROUTE_ENV_PROBE.0, ROUTE_ENV_PROBE.1)
+            .env(ATTEMPT_ENV_PROBE.0, ATTEMPT_ENV_PROBE.1)
             .env("HOME", home.path())
             .env("XDG_CONFIG_HOME", home.path().join(".config"))
             .env("XDG_CACHE_HOME", home.path().join(".cache"))
@@ -1027,6 +1062,10 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
             "predecessor account binding unrecorded for a provider with configured accounts",
         ),
         (b"{".to_vec(), "provider account registry unreadable"),
+        // The loader reads a zero-byte file as absent: present but empty is
+        // unreadable evidence, never a missing registry.
+        (Vec::new(), "provider account registry unreadable"),
+        (b" \n\t".to_vec(), "provider account registry unreadable"),
     ] {
         std::fs::write(&registry, body).unwrap();
         let (affinity, _, _) = preview(&[]);
@@ -1034,6 +1073,10 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         assert_eq!(affinity["reason"], reason);
     }
     std::fs::remove_file(&registry).unwrap();
+    let claude_only = cfg.join("provider-accounts.claude.json");
+    std::fs::write(&claude_only, b"").unwrap();
+    assert_eq!(preview(&[]).0["status"], "unknown");
+    std::fs::remove_file(&claude_only).unwrap();
     assert_eq!(preview(&[]).0["status"], "reusable");
     // The top alternate is prohibited: a Fable predecessor is never reusable
     // without an explicit target, and the dispatch stays byte-identical.
@@ -1053,6 +1096,28 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
             !String::from_utf8_lossy(&stdout).contains(refused_model),
             "{affinity}"
         );
+    }
+    // Route strings are screened decoded: an identifier-shaped environment
+    // secret is withheld by the scrubber, and one whose escaped quote would
+    // hide it from a serialized-JSON scan is refused by shape first.
+    for (secret, reason) in [
+        (
+            ATTEMPT_ENV_PROBE.1,
+            "predecessor route evidence withheld by the outbound scrubber",
+        ),
+        (
+            ROUTE_ENV_PROBE.1,
+            "predecessor route evidence is not identifier-shaped; withheld",
+        ),
+    ] {
+        let escaped = serde_json::to_string(secret).unwrap();
+        record(&json!(secret), &claude["effort"]);
+        let (affinity, _, stdout) = preview(&[]);
+        assert_eq!(affinity["status"], "unknown", "{affinity}");
+        assert_eq!(affinity["reason"], reason);
+        assert!(affinity["predecessor"].is_null(), "{affinity}");
+        let text = String::from_utf8_lossy(&stdout);
+        assert!(!text.contains(secret) && !text.contains(&escaped[1..escaped.len() - 1]));
     }
     record(&claude["model"], &claude["effort"]);
     let (affinity, _, _) = preview(&["--reasoning-effort", "medium"]);
@@ -1097,11 +1162,17 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     builder["panel"]["role"] = json!("builder");
     services.attempts.borrow_mut().push(builder);
     let (affinity, _, _) = preview(&[]);
-    services.attempts.borrow_mut().pop();
     assert_eq!(affinity["status"], "unknown", "{affinity}");
     assert_eq!(affinity["accepted_attempt"], "att-prev");
     assert_eq!(affinity["recorded_attempt"], "att-prev-builder");
     assert!(affinity["predecessor"].is_null());
+    // The recorded attempt id passes the same decoded screen.
+    services.attempts.borrow_mut().last_mut().unwrap()["attempt_id"] = json!(ATTEMPT_ENV_PROBE.1);
+    let (affinity, _, stdout) = preview(&[]);
+    services.attempts.borrow_mut().pop();
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert!(affinity["recorded_attempt"].is_null(), "{affinity}");
+    assert!(!String::from_utf8_lossy(&stdout).contains(ATTEMPT_ENV_PROBE.1));
     // A newer terminal worker carrying a verified patch appears just before
     // the preview's own continuation read: the report names the worker that
     // the preview resolved and carries, not the first check's.

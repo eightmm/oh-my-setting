@@ -2028,18 +2028,27 @@ fn dispatch_command(
             .into_iter()
             .filter(|flag| options.has(flag))
             .collect::<Vec<_>>();
-        // An absent registry directory is no registry; any other load failure
-        // leaves account evidence unresolved.
+        // An absent registry directory is no registry. The loader reads a
+        // zero-byte file as absent, so a registry file that exists but is not
+        // a non-empty regular file, like any other load failure, leaves account
+        // evidence unresolved (`None`).
+        let absent = |path: &Path| {
+            path.symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
+        let blank = account_registry_dir().is_none_or(|dir| {
+            ["provider-accounts.json", "provider-accounts.claude.json"]
+                .into_iter()
+                .map(|name| dir.join(name))
+                .any(|path| {
+                    !absent(&path)
+                        && !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0)
+                })
+        });
         let registry = match routing::Accounts::configured() {
-            Err(_)
-                if account_registry_dir().is_some_and(|dir| {
-                    dir.symlink_metadata()
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                }) =>
-            {
-                Ok(None)
-            }
-            loaded => loaded,
+            _ if blank => None,
+            Err(_) if account_registry_dir().is_some_and(|dir| absent(&dir)) => Some(None),
+            loaded => loaded.ok(),
         };
         preview["route_affinity"] = dispatch::route_affinity(
             &accepted,
@@ -2048,13 +2057,12 @@ fn dispatch_command(
             |provider| {
                 registry
                     .as_ref()
-                    .ok()
                     .map(|a| a.as_ref().is_some_and(|a| a.provider(provider).is_some()))
             },
             &request.route,
             |tuple| {
                 let mut inputs = base;
-                inputs.accounts = registry.as_ref().ok().cloned().flatten();
+                inputs.accounts = registry.clone().flatten();
                 dispatch::affinity_shadow(
                     &policy,
                     &owner,

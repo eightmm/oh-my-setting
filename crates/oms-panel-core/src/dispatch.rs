@@ -1716,10 +1716,10 @@ impl RouteTuple {
 /// means only that current policy, preferring the predecessor's provider and
 /// account, resolves the same tuple; it grants no launch authority and
 /// establishes no session resume, served account or cache hit. Recorded route
-/// strings are echoed only after the outbound scrubber clears them, and the
-/// shadow runs only when the tuple and its account evidence are resolved and no
-/// operator override applies. `accounts_configured` is `None` when the account
-/// registry cannot be read.
+/// strings and attempt ids are echoed only when [`evidence_text`] clears each
+/// decoded value, and the shadow runs only when the tuple and its account
+/// evidence are resolved and no operator override applies.
+/// `accounts_configured` is `None` when the account registry cannot be read.
 pub fn route_affinity(
     accepted: &str,
     defaults: Option<&ContinuationDefaults>,
@@ -1738,24 +1738,21 @@ pub fn route_affinity(
             account: d.account.clone(),
         })
     });
-    // Model ids may hold `vendor/model`; filesystem-shaped values may not.
     let withheld = tuple.as_ref().and_then(|t| {
-        let shaped = [&t.provider, &t.model, &t.effort]
+        let fields = [(&t.provider, false), (&t.model, true), (&t.effort, false)]
             .into_iter()
-            .chain(&t.account)
-            .all(|v| {
-                v.len() <= 160
-                    && !v.starts_with(['/', '~'])
-                    && !v.split('/').any(|part| part == "..")
-                    && !v.chars().any(char::is_control)
-            });
-        if !shaped {
-            Some("predecessor route evidence is path-shaped or unbounded; withheld")
-        } else if !serde_json::to_vec(t).is_ok_and(|bytes| crate::outbound(&bytes).is_ok()) {
-            Some("predecessor route evidence withheld by the outbound scrubber")
-        } else {
-            None
+            .chain(t.account.iter().map(|a| (a, false)));
+        let mut scrub = false;
+        for (value, model) in fields {
+            match evidence_text(value, model) {
+                Some(false) => scrub = true,
+                None => {
+                    return Some("predecessor route evidence is not identifier-shaped; withheld");
+                }
+                Some(true) => {}
+            }
         }
+        scrub.then_some("predecessor route evidence withheld by the outbound scrubber")
     });
     let predecessor = tuple.as_ref().filter(|_| withheld.is_none());
     let (status, reason) = if !overrides.is_empty() {
@@ -1809,10 +1806,10 @@ pub fn route_affinity(
         "kind": "oms-panel-route-affinity",
         "status": status,
         "reason": reason,
-        "accepted_attempt": accepted,
+        "accepted_attempt": Some(accepted).filter(|id| evidence_text(id, false) == Some(true)),
         "recorded_attempt": defaults
             .map(|d| d.attempt_id.as_str())
-            .filter(|id| crate::identifier(id).is_ok()),
+            .filter(|id| evidence_text(id, false) == Some(true)),
         "predecessor": predecessor,
         "allocated": allocated,
         "matches_allocation": predecessor.map(|t| *t == allocated),
@@ -1822,6 +1819,28 @@ pub fn route_affinity(
         "session_resume": "not_established",
         "cache_hit": "not_established",
     })
+}
+
+/// Screens one recorded route string as decoded text, never as serialized
+/// JSON whose escaping could split a literal: `None` when it is not
+/// identifier-shaped (model ids may add `/`-separated segments and `:`), else
+/// whether the outbound scrubber, environment secrets included, clears it.
+fn evidence_text(value: &str, model: bool) -> Option<bool> {
+    let segment = |part: &str, extra: &[u8]| {
+        part.as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c) || extra.contains(&c))
+    };
+    let shaped = value.len() <= 160
+        && if model {
+            value.split('/').all(|part| segment(part, b":"))
+        } else {
+            segment(value, b"")
+        };
+    shaped.then(|| crate::outbound(value.as_bytes()).is_ok())
 }
 
 /// Current-policy allocation for an affinity shadow. The full candidate set is
@@ -3001,8 +3020,9 @@ mod tests {
             ),
             "ineligible"
         );
-        // Recorded route strings reach stdout only after the scrubber clears
-        // them, whatever the status; withheld evidence never runs the shadow.
+        // Recorded route strings reach stdout only after the decoded screen
+        // clears them, whatever the status; withheld evidence never runs the
+        // shadow.
         let refused_model = concat!("gh", "p_12345678901234567890abcd");
         let mut pi = recorded.clone();
         pi.provider = Some("pi".into());
@@ -3015,47 +3035,62 @@ mod tests {
             report["predecessor"]["model"],
             "openrouter/thinkingmachines/inkling:free"
         );
-        for model in [refused_model, "/srv/models/private", "models/../private"] {
-            let mut leaked = recorded.clone();
-            leaked.model = Some(model.into());
-            for (overrides, status) in [(&[][..], "unknown"), (&["to"][..], "overridden")] {
-                let report = route_affinity(
-                    "att-owned-worker",
-                    Some(&leaked),
-                    overrides,
-                    none,
-                    &allocated,
-                    shadow_unused,
-                );
-                assert_eq!(report["status"], status, "{report}");
-                assert!(report["predecessor"].is_null());
-                assert!(report["matches_allocation"].is_null());
-                assert!(!report.to_string().contains(model));
-                if overrides.is_empty() {
-                    assert_eq!(
-                        report["reason"],
-                        if model == refused_model {
-                            "predecessor route evidence withheld by the outbound scrubber"
-                        } else {
-                            "predecessor route evidence is path-shaped or unbounded; withheld"
-                        }
+        // Each recorded string is screened decoded: a quote or backslash that
+        // JSON escaping would split is a shape refusal, not scanner input.
+        for field in ["provider", "model", "effort", "account"] {
+            for value in [
+                refused_model,
+                "/srv/models/private",
+                "models/../private",
+                concat!("gh", "p_1234567890\"1234567890abcd"),
+                concat!("gh", "p_1234567890\\1234567890abcd"),
+            ] {
+                let mut leaked = recorded.clone();
+                let slot = match field {
+                    "provider" => &mut leaked.provider,
+                    "model" => &mut leaked.model,
+                    "effort" => &mut leaked.effort,
+                    _ => &mut leaked.account,
+                };
+                *slot = Some(value.into());
+                for (overrides, status) in [(&[][..], "unknown"), (&["to"][..], "overridden")] {
+                    let report = route_affinity(
+                        "att-owned-worker",
+                        Some(&leaked),
+                        overrides,
+                        |_: &str| Some(true),
+                        &allocated,
+                        shadow_unused,
                     );
+                    assert_eq!(report["status"], status, "{field} {report}");
+                    assert!(report["predecessor"].is_null());
+                    assert!(report["matches_allocation"].is_null());
+                    assert!(!report.to_string().contains(value), "{report}");
+                    if overrides.is_empty() {
+                        assert_eq!(
+                            report["reason"],
+                            if value == refused_model {
+                                "predecessor route evidence withheld by the outbound scrubber"
+                            } else {
+                                "predecessor route evidence is not identifier-shaped; withheld"
+                            },
+                            "{field} {value}"
+                        );
+                    }
                 }
             }
         }
-        let mut odd = recorded.clone();
-        odd.attempt_id = "../att".into();
-        assert!(
-            route_affinity(
-                "att-owned-worker",
-                Some(&odd),
-                &[],
-                none,
-                &allocated,
-                shadow_unused
-            )["recorded_attempt"]
-                .is_null()
-        );
+        // Attempt ids pass the same decoded screen.
+        for id in ["../att", refused_model] {
+            let mut odd = recorded.clone();
+            odd.attempt_id = id.into();
+            let report = route_affinity(id, Some(&odd), &[], none, &allocated, |_| {
+                Err(Error::new("no eligible"))
+            });
+            assert!(report["recorded_attempt"].is_null(), "{report}");
+            assert!(report["accepted_attempt"].is_null(), "{report}");
+            assert!(!report.to_string().contains(id), "{report}");
+        }
 
         host.room["participants"][0]["joined"] = false.into();
         assert!(
