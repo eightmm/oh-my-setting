@@ -591,12 +591,12 @@ fn resume_repair(
         UNKNOWN,
     )?;
     let original = check_repair_review(ctx, intent, &rows)?;
-    let advice = if consult_eligibility(ctx, intent, &original, selected, &rows)? {
-        // The eligible decision row was appended after `rows` was read.
-        managed_consult(ctx, intent, &original, &ctx.rows(PROGRESS)?)?
-    } else {
-        None
-    };
+    if consult_eligibility(ctx, intent, &original, selected, &rows)? {
+        // The eligible decision row was appended after `rows` was read. Advice
+        // reaches the repair only through the answered settlement row the
+        // sealed repair loader joins to this reserved operation.
+        managed_consult(ctx, intent, &original, &ctx.rows(PROGRESS)?)?;
+    }
     let feedback = &intent["finding"];
     let digest = value::text(feedback, "sha256");
     if selected["state"] == "review" {
@@ -639,9 +639,6 @@ fn resume_repair(
     args.set("id", id);
     args.set("to", value::text(&intent["route"], "provider"));
     args.set("expected-task-sha256", approved);
-    if let Some(advice) = advice {
-        args.set("consult-advice-sha256", advice);
-    }
     let repaired = runner::resume_repair_with_reservation(&repair_context, &args, Some(intent))?;
     let ok = repaired.code == 0;
     output.append(repaired);
@@ -992,6 +989,10 @@ fn consult_evidence(ctx: &Context<'_>, intent: &Value, original: &CandidateBindi
 /// unit is reserved, the fresh Review fits the budget and has independent
 /// routes, the original writer route resolves unchanged, and the outbound
 /// prompt passes the scrubber. `Some(reason)` is a decline to ordinary repair.
+/// Review capacity is checked, not reserved: the receipt's budget is spent
+/// only by this owner, which holds the controller lock and runs the consult,
+/// the already-reserved repair unit and its fresh Review serially, so nothing
+/// can spend it between this check and that Review. Replay re-runs the check.
 fn consult_preflight(
     ctx: &Context<'_>,
     intent: &Value,
@@ -1037,11 +1038,14 @@ fn consult_preflight(
 }
 
 /// Package 2: an eligible request gets at most one peer call, keyed by the
-/// owner's repair operation. Every decline is decided and settled before the
-/// owner's reservation row, so replay never re-evaluates into a call. Once
-/// reserved, the owner re-enters only that exact request, which replays a
-/// recorded settlement (the bounded reconciliation of an earlier unknown) or
-/// stays unknown; once settled it returns only the advice digest.
+/// owner's repair operation and spent only through a capability this owner
+/// mints for each service entry. A first decline settles before the owner's
+/// reservation row. A replayed reservation re-runs the full preflight before
+/// any call: a failure declines only when the recorded grant store shows the
+/// request uncharged and settles as spent when it is charged. A lost outcome
+/// whose charge the same store proves settles as spent and the repair goes on
+/// unadvised; an unreadable, replaced or other store holds custody. Advice
+/// reaches the repair only through the `answered` settlement row.
 fn managed_consult(
     ctx: &Context<'_>,
     intent: &Value,
@@ -1060,13 +1064,22 @@ fn managed_consult(
     if let Some(settled) = mine(CONSULT_SETTLED) {
         return Ok(settled["advice_sha256"].as_str().map(str::to_owned));
     }
-    let settle = |decision: &str, reason: Option<&str>, advice: Option<&str>, reserved: &Value| {
+    let seed_sha256 = value::hash(original.patch());
+    let settle = |decision: &str,
+                  reason: Option<&str>,
+                  advice: Option<&str>,
+                  reserved: &Value,
+                  peer_operation: &Value| {
+        // The sealed repair loader admits advice only from an `answered` row
+        // bound to this operation, task, lease, epoch and seed patch.
         let row = json!({
             "schema":1,"kind":CONSULT_SETTLED,"owner_id":ctx.owner_id,"run_id":ctx.run_id,
             "cycle":ctx.cycle,"repair_operation_id":repair_op,"decision":decision,"reason":reason,
             "advice_sha256":advice,"request_id":reserved["request_id"],
-            "peer_operation_id":reserved["peer_operation_id"],"grant_id":reserved["grant_id"],
-            "ts":value::now(),
+            "peer_operation_id":peer_operation,"grant_id":reserved["grant_id"],
+            "grant_store":reserved["grant_store"],"task_id":binding["task_id"],
+            "lease_id":binding["lease_id"],"lease_epoch":binding["lease_epoch"],
+            "seed_sha256":seed_sha256,"ts":value::now(),
         });
         let _lock = ctx.lock(PROGRESS)?;
         ctx.append(PROGRESS, &row)
@@ -1094,20 +1107,47 @@ fn managed_consult(
         consult_evidence(ctx, intent, original)
     );
     let prompt_sha256 = value::hash(prompt.as_bytes());
-    let reserved = if let Some(row) = mine(CONSULT_RESERVED) {
-        row.clone()
-    } else {
+    let grant_status = || -> Result<Value> {
         let status = crate::planning::invoke(
             ctx,
             "consult",
             vec!["--auto-status".into()],
             std::time::Duration::from_secs(30),
         )?;
-        let status = if status.code == 0 {
+        Ok(if status.code == 0 {
             value::parse(&status.stdout).unwrap_or(Value::Null)
         } else {
             Value::Null
-        };
+        })
+    };
+    // Whether the recorded grant store shows this request charged; `None`
+    // when the grant cannot be read, was replaced or is another store.
+    let charged = |reserved: &Value| -> Result<Option<bool>> {
+        let status = grant_status()?;
+        if status["grant"] != reserved["grant_id"] || status["store"] != reserved["grant_store"] {
+            return Ok(None);
+        }
+        Ok(status["requests"]
+            .as_array()
+            .map(|ids| ids.iter().any(|id| *id == reserved["request_id"])))
+    };
+    let reserved = if let Some(row) = mine(CONSULT_RESERVED) {
+        // Replay: the call may not have started, so every pre-call check runs
+        // again. A decline settles only when the recorded grant store proves
+        // this request was never charged; a charged call whose advice can no
+        // longer reach the repair settles as spent; otherwise it is unknown.
+        if let Some(reason) = consult_preflight(ctx, intent, original, rows, &prompt)? {
+            let decision = match charged(row)? {
+                Some(false) => "declined",
+                Some(true) => "spent",
+                None => return Err(unknown()),
+            };
+            settle(decision, Some(reason), None, row, &Value::Null)?;
+            return Ok(None);
+        }
+        row.clone()
+    } else {
+        let status = grant_status()?;
         let grant = value::text(&status, "grant");
         let request_id = format!(
             "mwc_{}",
@@ -1116,15 +1156,21 @@ fn managed_consult(
         let row = json!({
             "schema":1,"kind":CONSULT_RESERVED,"owner_id":ctx.owner_id,"run_id":ctx.run_id,
             "cycle":ctx.cycle,"repair_operation_id":repair_op,
-            "request_id":request_id,"peer_operation_id":request_id,
-            "grant_id":grant,"writer_provider":binding["writer_provider"],
+            // The physical operation id is minted by the service at launch
+            // and recorded with the settlement.
+            "request_id":request_id,"peer_operation_id":null,
+            "grant_id":grant,"grant_store":status["store"],"base_sha":binding["base_sha"],
+            "writer_provider":binding["writer_provider"],
             "prompt_sha256":prompt_sha256,"prompt_bytes":prompt.len(),"plan_id":binding["plan_id"],
             "task_id":task,"lease_id":binding["lease_id"],"lease_epoch":binding["lease_epoch"],
             "task_sha256":binding["task_sha256"],"provider_calls":0,"ts":value::now(),
         });
         let reason = if status.is_null() {
             Some("grant-status-unavailable")
-        } else if status["enabled"] != true || grant.is_empty() {
+        } else if status["enabled"] != true
+            || grant.is_empty()
+            || !value::digest(value::text(&status, "store"))
+        {
             Some("grant-disabled")
         } else if status["available"].as_u64().unwrap_or(0) == 0 {
             Some("grant-exhausted")
@@ -1132,7 +1178,7 @@ fn managed_consult(
             consult_preflight(ctx, intent, original, rows, &prompt)?
         };
         if let Some(reason) = reason {
-            settle("declined", Some(reason), None, &row)?;
+            settle("declined", Some(reason), None, &row, &Value::Null)?;
             return Ok(None);
         }
         let _lock = ctx.lock(PROGRESS)?;
@@ -1159,12 +1205,47 @@ fn managed_consult(
         call.push(key.into());
         call.push(val.into());
     }
-    let outcome =
-        crate::planning::invoke(ctx, "consult", call, std::time::Duration::from_secs(300))
-            .map_err(|_| unknown())?;
-    let typed = value::parse(&outcome.stdout).map_err(|_| unknown())?;
-    if outcome.code != 0 || typed["kind"] != "managed-consult-outcome" {
-        return Err(unknown());
+    let capability = consult_capability(ctx, task, &reserved)?;
+    let outcome = crate::planning::invoke_provider(
+        ctx,
+        "consult",
+        call,
+        ProviderWall::Pinned(std::time::Duration::from_secs(300)),
+        vec![(CAPABILITY_ENV.into(), capability.into())],
+    );
+    if let Err(error) = &outcome
+        && error.code == 130
+    {
+        return Err(Error::new(130, error.message.clone()));
+    }
+    // A lost or abnormal service exit is checked against the grant below.
+    let typed = outcome
+        .ok()
+        .filter(|outcome| outcome.code == 0)
+        .and_then(|outcome| value::parse(&outcome.stdout).ok())
+        .filter(|typed| typed["kind"] == "managed-consult-outcome")
+        .unwrap_or(Value::Null);
+    let peer_operation = &typed["operation_id"];
+    if !matches!(
+        value::text(&typed, "status"),
+        "answered" | "failed" | "declined"
+    ) {
+        // The same grant store proves the call charged: its advice is lost, the
+        // spend stays recorded there and the repair continues unadvised. An
+        // unreadable, replaced or other store holds custody instead.
+        return match charged(&reserved)? {
+            Some(true) => {
+                settle(
+                    "spent",
+                    Some("peer-outcome-unknown"),
+                    None,
+                    &reserved,
+                    peer_operation,
+                )?;
+                Ok(None)
+            }
+            _ => Err(unknown()),
+        };
     }
     match value::text(&typed, "status") {
         "answered" => {
@@ -1178,15 +1259,65 @@ fn managed_consult(
                 raw,
                 16 * 1024,
             )?;
-            settle("answered", None, Some(&digest), &reserved)?;
+            settle("answered", None, Some(&digest), &reserved, peer_operation)?;
             Ok(Some(digest))
         }
         status @ ("failed" | "declined") => {
-            settle(status, Some("peer-service"), None, &reserved)?;
+            settle(
+                status,
+                Some("peer-service"),
+                None,
+                &reserved,
+                peer_operation,
+            )?;
             Ok(None)
         }
         _ => Err(unknown()),
     }
+}
+
+const CAPABILITY_ENV: &str = "OMS_CONSULT_CAPABILITY";
+
+/// Mint the single-use capability for one service entry: a fresh nonce that
+/// only this owner's consult child receives, whose digest the owner records
+/// (mode 0600, replacing any unspent earlier record) with the reservation's
+/// lease, epoch and grant store and the task revision current now. The service
+/// consumes the record before it reads the grant.
+fn consult_capability(ctx: &Context<'_>, task: &str, reserved: &Value) -> Result<String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let request = value::text(reserved, "request_id");
+    require(value::id(request, 160), "invalid consultation request id")?;
+    let plan: Value = value::parse(&ctx.store.read(".oms/plan/tasks.json", 4 * 1024 * 1024)?)?;
+    let bytes = serde_json::to_vec(&plan["tasks"][task])
+        .map_err(|_| Error::new(2, "cannot encode Plan task"))?;
+    let revision = oms_command_plan::stored_task_revision(&bytes)?;
+    let nonce = format!("{}{}", value::random("")?, value::random("")?);
+    let record = json!({
+        "schema":1,"owner_id":ctx.owner_id,"request_id":request,
+        "token_sha256":value::hash(nonce.as_bytes()),"task_revision":revision,
+        "lease_id":reserved["lease_id"],"lease_epoch":reserved["lease_epoch"],
+        "grant_store":reserved["grant_store"],
+    });
+    let encoded = serde_json::to_vec(&record).map_err(|_| Error::new(2, "cannot encode"))?;
+    let dir = ctx.state.join(".oms/plan/consult-capability");
+    let path = dir.join(format!("{request}.json"));
+    (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(&encoded)?;
+        file.sync_all()
+    })()
+    .map_err(|_| Error::new(2, "cannot record the consultation capability"))?;
+    Ok(nonce)
 }
 
 /// Plan's Review deadline in `candidate_review::current_candidate`: the same

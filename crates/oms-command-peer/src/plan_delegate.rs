@@ -89,7 +89,74 @@ pub(crate) struct Seed {
     pub(crate) advice: Option<Vec<u8>>,
 }
 
-/// The owner-settled advice named only by its digest; any mismatch refuses.
+/// The advice the autopilot owner settled for exactly this reserved repair:
+/// the owner's `answered` settlement joins the repair writer's own dispatch
+/// intent (same owner, operation, task, lease and epoch) and the sealed seed
+/// digest. No such settlement means ordinary repair; no ambient value can
+/// attach, substitute or block advice.
+fn settled_advice(
+    state: &Path,
+    task_id: &str,
+    issued: &V,
+    seed_sha256: &str,
+) -> Result<Option<Vec<u8>>> {
+    let Some(operation) = std::env::var("OMS_OPERATION_ID")
+        .ok()
+        .filter(|id| storage::identifier(id))
+    else {
+        return Ok(None);
+    };
+    // An absent or unreadable ledger is ordinary repair: only a found
+    // `answered` settlement whose advice artifact fails its digest refuses.
+    let Ok(rows) = storage::read_jsonl(state, Path::new(".oms/plan/progress.jsonl"), true)
+        .and_then(|raw| storage::rows(&raw))
+    else {
+        return Ok(None);
+    };
+    let lease = issued.get("lease_id");
+    let epoch = issued.get("lease_epoch");
+    let bound = |row: &V| {
+        row.get("task_id").text() == Some(task_id)
+            && row.get("lease_id") == lease
+            && row.get("lease_epoch") == epoch
+    };
+    let intents: Vec<&V> = rows
+        .iter()
+        .filter(|row| {
+            row.get("kind").text() == Some("autopilot-worker-call")
+                && row.get("phase").text() == Some("intent")
+                && row.get("operation_id").text() == Some(operation.as_str())
+        })
+        .collect();
+    let [intent] = intents.as_slice() else {
+        return Ok(None);
+    };
+    if !bound(intent) {
+        return Ok(None);
+    }
+    let owner = intent.get("owner_id");
+    let answered: Vec<&V> = rows
+        .iter()
+        .filter(|row| {
+            row.get("kind").text() == Some("autopilot-candidate-consult-settled")
+                && row.get("owner_id") == owner
+                && row.get("repair_operation_id").text() == Some(operation.as_str())
+        })
+        .collect();
+    let [settled] = answered.as_slice() else {
+        return Ok(None);
+    };
+    if settled.get("decision").text() != Some("answered")
+        || !bound(settled)
+        || settled.get("seed_sha256").text() != Some(seed_sha256)
+    {
+        return Ok(None);
+    }
+    let digest = settled.get("advice_sha256").text().unwrap_or_default();
+    read_advice(state, digest).map(Some)
+}
+
+/// The owner-settled advice named by its settlement digest; any mismatch refuses.
 fn read_advice(state: &Path, sha256: &str) -> Result<Vec<u8>> {
     if sha256.len() != 64
         || !sha256
@@ -281,14 +348,16 @@ impl BoundDelegate {
             }
             bound.seed = Some(bound.read_seed(&seed_sha, &task, context)?);
         }
-        match std::env::var("OMS_PLAN_REPAIR_ADVICE_SHA256") {
-            Ok(digest) if !digest.is_empty() => {
-                let Some(seed) = bound.seed.as_mut() else {
-                    return fail("managed consultation advice requires a sealed resumed repair");
-                };
-                seed.advice = Some(read_advice(&bound.state, &digest)?);
+        if let Some(seed) = &bound.seed {
+            let advice = settled_advice(
+                &bound.state,
+                bound.binding.task_id(),
+                &bound.issued()?,
+                &seed.sha256,
+            )?;
+            if let Some(seed) = bound.seed.as_mut() {
+                seed.advice = advice;
             }
-            _ => {}
         }
         let allowed = task.get("allowed_paths").strings().map_err(domain)?;
         let forbidden = task.get("forbidden_paths").strings().map_err(domain)?;

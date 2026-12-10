@@ -743,12 +743,6 @@ fn delegate(
             "OMS_PLAN_SEED_PATCH_SHA256".into(),
             args.values["resume-repair-seed"].clone(),
         ));
-        if args.has("consult-advice-sha256") {
-            environment.push((
-                "OMS_PLAN_REPAIR_ADVICE_SHA256".into(),
-                args.values["consult-advice-sha256"].clone(),
-            ));
-        }
     }
     let output = invoke_provider(ctx, "peer-delegate", call, wall, environment)?;
     if !dispatch.is_null() {

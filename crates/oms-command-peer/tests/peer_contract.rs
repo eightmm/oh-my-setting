@@ -477,6 +477,8 @@ fn native_provider_answer(binary: &std::ffi::OsStr, answer: &[u8]) -> Vec<u8> {
 #[test]
 fn managed_auto_consult_spends_one_call_per_owner_reservation() {
     const NAME: &str = "managed_auto_consult_spends_one_call_per_owner_reservation";
+    // The owner's capability nonce; only its digest is ever recorded.
+    const NONCE: &str = concat!("0123456789abcdef", "0123456789abcdef");
     let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
     if let Some(repo) = std::env::var_os("OMS_TEST_GRANT_CHECKOUT") {
         let grant = args(&[
@@ -499,9 +501,24 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
     provider_isolated_with_env(
         NAME,
         "private",
-        &[("OMS_AUTOPILOT_OWNER_ID", "owner_fixture")],
+        &[
+            ("OMS_AUTOPILOT_OWNER_ID", "owner_fixture"),
+            ("OMS_CONSULT_CAPABILITY", NONCE),
+        ],
         || {
             let repo = provider_repo();
+            let base = String::from_utf8(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&repo.0)
+                    .args(["rev-parse", "HEAD"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_owned();
             let home = PathBuf::from(std::env::var_os("HOME").unwrap());
             fs::create_dir(home.join(".claude")).unwrap();
             let probe = ProviderProbe {
@@ -545,6 +562,35 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
             let plan_id = format!("plan_{}", "a".repeat(32));
             repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":plan_id,"tasks":{"task":{"id":"task","state":"review","lease_id":"lease","lease_epoch":3}}})).unwrap());
             let grant = status()["grant"].as_str().unwrap().to_owned();
+            let store = status()["store"].as_str().unwrap().to_owned();
+            // One single-use capability per service entry, as the owner mints.
+            let revision = || {
+                let plan: serde_json::Value =
+                    serde_json::from_slice(&fs::read(repo.0.join(".oms/plan/tasks.json")).unwrap())
+                        .unwrap();
+                oms_command_plan::stored_task_revision(
+                    &serde_json::to_vec(&plan["tasks"]["task"]).unwrap(),
+                )
+                .unwrap()
+            };
+            let capability = |id: &str, revision: &str| {
+                use std::{io::Write, os::unix::fs::OpenOptionsExt};
+                let dir = repo.0.join(".oms/plan/consult-capability");
+                fs::create_dir_all(&dir).unwrap();
+                let path = dir.join(format!("{id}.json"));
+                let _ = fs::remove_file(&path);
+                let record = serde_json::json!({"owner_id":"owner_fixture","request_id":id,
+                    "token_sha256":oms_command_peer::storage::hash(NONCE.as_bytes()),
+                    "task_revision":revision,"lease_id":"lease","lease_epoch":3,"grant_store":store});
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                    .unwrap()
+                    .write_all(&serde_json::to_vec(&record).unwrap())
+                    .unwrap();
+            };
             let call = |id: &str, prompt: &str, grant: &str, writer: &str| {
                 run(&[
                     "--auto",
@@ -561,6 +607,7 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                 ])
             };
             let managed = |id: &str, prompt: &str, grant: &str, writer: &str| {
+                capability(id, &revision());
                 let typed: serde_json::Value =
                     serde_json::from_slice(&success(call(id, prompt, grant, writer))).unwrap();
                 assert_eq!(typed["kind"], "managed-consult-outcome");
@@ -594,6 +641,7 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
             let reserved = |id: &str, prompt: &str, grant: &str, writer: &str| {
                 serde_json::json!({"kind":"autopilot-candidate-consult-reserved","owner_id":"owner_fixture",
                     "repair_operation_id":"op_repair","request_id":id,"grant_id":grant,"writer_provider":writer,
+                    "grant_store":store,"base_sha":base,"lease_id":"lease","lease_epoch":3,
                     "plan_id":plan_id,"task_id":"task","prompt_sha256":oms_command_peer::storage::hash(prompt.as_bytes())})
             };
             let eligible = serde_json::json!({"kind":"autopilot-candidate-consult-request","owner_id":"owner_fixture","repair_operation_id":"op_repair","decision":"eligible"});
@@ -605,6 +653,16 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                 {
                     let mut other = reserved("m4", "Which lock?", &grant, "codex");
                     other["plan_id"] = format!("plan_{}", "b".repeat(32)).into();
+                    other
+                },
+                {
+                    let mut other = reserved("m5", "Which lock?", &grant, "codex");
+                    other["lease_epoch"] = 4.into();
+                    other
+                },
+                {
+                    let mut other = reserved("m6", "Which lock?", &grant, "codex");
+                    other["grant_store"] = "0".repeat(64).into();
                     other
                 },
             ];
@@ -622,8 +680,47 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
             refused("m1", "Another lock?", &grant, "codex");
             refused("m1", "Which lock?", &grant, "antigravity");
             refused("m3", "Which lock?", &grant, "codex");
-            // A reservation bound to another Plan is not this Plan's authority.
-            refused("m4", "Which lock?", &grant, "codex");
+            // A reservation bound to another Plan, lease epoch or grant store
+            // is not this owner's authority.
+            for id in ["m4", "m5", "m6"] {
+                capability(id, &revision());
+                refused(id, "Which lock?", &grant, "codex");
+            }
+            // Matching arguments without the owner's capability, with a stale
+            // task revision, or replaying a consumed one, are refused; so is
+            // a peer named by the caller rather than the reservation.
+            refused("m1", "Which lock?", &grant, "codex");
+            capability("m1", "stale");
+            refused("m1", "Which lock?", &grant, "codex");
+            assert!(!repo.0.join(".oms/plan/consult-capability/m1.json").exists());
+            capability("m1", &revision());
+            let (code, _, err) = run(&[
+                "--auto",
+                "--request-id",
+                "m1",
+                "--task-id",
+                "task",
+                "--prompt",
+                "Which lock?",
+                "--expect-grant",
+                &grant,
+                "--exclude-provider",
+                "codex",
+                "--to",
+                "claude",
+            ]);
+            assert_ne!(code, 0);
+            assert!(String::from_utf8_lossy(&err).contains("autopilot owner service"));
+            // An unreadable grant can never prove the call unspent.
+            let grant_file = fs::read_dir(home.join(".local/state/oh-my-setting/auto-consult"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .unwrap();
+            fs::set_permissions(&grant_file, fs::Permissions::from_mode(0o000)).unwrap();
+            let blind = managed("m0", "Which lock?", &grant, "claude");
+            fs::set_permissions(&grant_file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(blind["status"], "unknown", "{blind}");
             // Pre-reservation refusals are typed declines and spend nothing.
             assert_eq!(
                 managed("m0", "Which lock?", &grant, "claude")["status"],
@@ -637,6 +734,12 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
             assert_eq!((calls(), status()["charged"].as_u64()), (0, Some(0)));
             let answered = managed("m1", "Which lock?", &grant, "codex");
             assert_eq!(answered["status"], "answered");
+            // The physical launcher's operation id, recorded with the charge.
+            let operation = answered["operation_id"].as_str().unwrap().to_owned();
+            assert!(
+                operation.starts_with("op_") && operation != "m1",
+                "{answered}"
+            );
             assert!(
                 answered["text"]
                     .as_str()
@@ -654,6 +757,7 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                 .unwrap();
             let prior = fs::read(&grant_path).unwrap();
             let mut lost: serde_json::Value = serde_json::from_slice(&prior).unwrap();
+            assert_eq!(lost["calls"][0]["operation_id"], operation.as_str());
             lost["calls"][0]["result"] = serde_json::Value::Null;
             fs::write(&grant_path, serde_json::to_vec(&lost).unwrap()).unwrap();
             assert_eq!(

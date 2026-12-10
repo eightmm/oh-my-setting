@@ -390,8 +390,8 @@ pub fn goal_projection(
                 &["kind", "run_id", "cycle", "task_id", "lease_id"]
             } else if kind.starts_with("autopilot-candidate-consult-") {
                 // Decision, peer reservation and settlement join the repair
-                // writer's operation by these keys; the peer's own physical
-                // usage stays with its consultation request id.
+                // writer's operation by these keys; the settlement names the
+                // peer launcher's physical operation id, minted at launch.
                 &[
                     "kind",
                     "decision",
@@ -1309,10 +1309,10 @@ mod tests {
             json!({"kind":"autopilot-planning","owner_id":"owner"}),
             json!({"kind":"autopilot-hold","owner_id":"owner","reason":"limit"}),
             json!({"kind":"autopilot-candidate-consult-reserved","owner_id":"owner",
-                "repair_operation_id":"op","request_id":"mwc_1","peer_operation_id":"mwc_1",
+                "repair_operation_id":"op","request_id":"mwc_1","peer_operation_id":null,
                 "grant_id":"grant","provider_calls":0,"prompt_sha256":"p"}),
             json!({"kind":"autopilot-candidate-consult-settled","owner_id":"owner",
-                "repair_operation_id":"op","request_id":"mwc_1","peer_operation_id":"mwc_1",
+                "repair_operation_id":"op","request_id":"mwc_1","peer_operation_id":"op_peer",
                 "decision":"answered","advice_sha256":"a"}),
         ];
         let artifacts = vec![
@@ -1360,7 +1360,8 @@ mod tests {
             .filter(|e| e["repair_operation_id"] == "op")
             .collect();
         assert_eq!(consult.len(), 2);
-        assert!(consult.iter().all(|e| e["peer_operation_id"] == "mwc_1"));
+        assert!(consult[0]["peer_operation_id"].is_null());
+        assert_eq!(consult[1]["peer_operation_id"], "op_peer");
         assert_eq!(consult[1]["decision"], "answered");
         assert_eq!(result.owner_events.len(), 5);
     }

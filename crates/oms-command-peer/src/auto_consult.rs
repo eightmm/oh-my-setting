@@ -137,6 +137,12 @@ impl State {
         Ok(Self { home, path, root })
     }
 
+    /// Identity of the grant file this checkout resolves, bound into an owner
+    /// reservation so a second store with the same grant id is not authority.
+    fn store(&self) -> String {
+        storage::hash(self.home.join(&self.path).as_os_str().as_bytes())
+    }
+
     fn read(&self) -> Result<Grant> {
         let raw = self
             .root
@@ -264,14 +270,17 @@ impl Grant {
     }
 }
 
-fn status(grant: &Grant) -> Output {
+fn status(grant: &Grant, store: &str) -> Output {
     let held = grant.held_returns().len();
     let pending = grant.calls.iter().filter(|c| c.result.is_none()).count();
+    // `store` names the grant file this checkout resolves; `requests` lets an
+    // owner prove a request id was never charged before it declines a replay.
+    let requests: Vec<&str> = grant.calls.iter().map(|c| c.request_id.as_str()).collect();
     out(format!(
         "{}\n",
         serde_json::json!({
-            "grant":grant.id, "enabled":grant.enabled, "targets":grant.targets, "maxCalls":grant.max_calls,
-            "charged":grant.calls.len(), "pending":pending, "heldReturns":held,
+            "grant":grant.id, "store":store, "enabled":grant.enabled, "targets":grant.targets, "maxCalls":grant.max_calls,
+            "charged":grant.calls.len(), "pending":pending, "heldReturns":held, "requests":requests,
             "available":grant.max_calls.saturating_sub(grant.calls.len() + held)
         })
     ))
@@ -422,13 +431,14 @@ pub(crate) fn run(
     }
     let repo = storage::checkout(context, &args.path("repo", context.cwd))?;
     let state = State::for_repo(&repo)?;
+    let store = state.store();
     if args.has("auto-status") {
-        return Ok(status(&state.read()?));
+        return Ok(status(&state.read()?, &store));
     }
     if args.has("disable-auto") {
         return state.update(context.interrupted, |grant| {
             grant.enabled = false;
-            Ok(status(grant))
+            Ok(status(grant, &store))
         });
     }
     if args.has("allow-auto") {
@@ -456,7 +466,7 @@ pub(crate) fn run(
             } else if targets != grant.targets || max_calls != grant.max_calls {
                 return fail("disable the active grant before replacing it");
             }
-            Ok(status(grant))
+            Ok(status(grant, &store))
         });
     }
     if args.has("expect-grant") || args.has("exclude-provider") {
@@ -465,11 +475,17 @@ pub(crate) fn run(
     automatic(&args, &state, &repo, context, origin, required_peer, None)
 }
 
+/// Environment carrying the owner's single-use consultation capability. Only
+/// the owner's own consult child receives it; every other launch strips it.
+pub(crate) const CAPABILITY_ENV: &str = "OMS_CONSULT_CAPABILITY";
+
 /// The autopilot owner's one peer call for a settled managed writer. The owner
 /// pins the grant it recorded before dispatch and names the original writer,
-/// which can never be the peer. Every outcome is typed on stdout: `declined`
-/// only when this request id has no reservation in the grant, so no call was
-/// or can be spent; `unknown` for a reserved call without a usable settlement,
+/// which can never be the peer; the peer tuple comes only from that
+/// reservation, so `--to` is refused. Every outcome is typed on stdout:
+/// `declined` only when the last read of the pinned grant held no call for
+/// this request id and none was reserved after it, so none was spent; `unknown` for a
+/// reserved call without a usable settlement, an unreadable or replaced grant,
 /// a changed payload under the same id, or any failure after reservation.
 fn managed(
     args: &Args,
@@ -485,25 +501,38 @@ fn managed(
         || !args.has("expect-grant")
         || !args.has("exclude-provider")
         || !args.has("task-id")
+        || args.has("to")
     {
         return fail("managed consultation is an autopilot owner service");
     }
-    owner_reservation(args, repo)?;
+    let base = owner_reservation(args, repo, &state.store())?;
     let pin = Managed {
+        base,
         grant: args.required("expect-grant")?.to_owned(),
         writer: args.required("exclude-provider")?.to_owned(),
+        unspent: std::cell::Cell::new(false),
         reserved: std::cell::Cell::new(false),
+        operation: std::cell::RefCell::new(None),
     };
+    // Read the grant before any validation, so a deterministic refusal of
+    // this payload is a decline only when this request was never charged.
+    let id = args.required("request-id")?;
+    let result = pin
+        .observe(id, state.read())
+        .and_then(|_| automatic(args, state, repo, context, None, None, Some(&pin)));
     let typed = |status: &str, text: &str| {
         out(format!(
             "{}\n",
-            serde_json::json!({"schema":1,"kind":"managed-consult-outcome","status":status,"grant":pin.grant,"text":text})
+            serde_json::json!({"schema":1,"kind":"managed-consult-outcome","status":status,
+                "grant":pin.grant,"operation_id":*pin.operation.borrow(),"text":text})
         ))
     };
-    match automatic(args, state, repo, context, None, None, Some(&pin)) {
+    match result {
         Ok((0, answer, _)) => Ok(typed("answered", &String::from_utf8_lossy(&answer))),
         Ok(_) => Ok(typed("failed", "")),
-        Err(error) if !pin.reserved.get() => Ok(typed("declined", &error.message)),
+        Err(error) if pin.unspent.get() && !pin.reserved.get() => {
+            Ok(typed("declined", &error.message))
+        }
         Err(error) => Ok(typed("unknown", &error.message)),
     }
 }
@@ -511,9 +540,13 @@ fn managed(
 /// Authority comes from the owner's records in this checkout, never from the
 /// caller's environment: the live driving receipt for this checkout, its held
 /// controller lock, the owner's eligible decision and its unsettled reservation
-/// naming exactly this request, grant, writer, current Plan, task and prompt. A process that
-/// replays those exact arguments can only start or replay the owner's own call.
-fn owner_reservation(args: &Args, repo: &Path) -> Result<()> {
+/// naming exactly this request, grant store, grant, writer, current Plan,
+/// lease, epoch, task and prompt, plus the owner's single-use capability for
+/// this invocation. The capability's nonce reaches only the owner's own
+/// consult child; its record binds the current task revision and is consumed
+/// before the grant is read, so a process replaying the arguments cannot start
+/// the call.
+fn owner_reservation(args: &Args, repo: &Path, store: &str) -> Result<String> {
     let refused = || Error::new(2, "managed consultation has no matching owner reservation");
     let receipt: serde_json::Value = serde_json::from_slice(
         &storage::read(repo, Path::new(".oms/plan/autopilot-run.json"), false)
@@ -535,14 +568,7 @@ fn owner_reservation(args: &Args, repo: &Path) -> Result<()> {
     if controller.probe() != oms_lock::Status::Held {
         return Err(refused());
     }
-    let raw = storage::read_jsonl(repo, Path::new(".oms/plan/progress.jsonl"), false)
-        .map_err(|_| refused())?;
-    let rows = raw
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(serde_json::from_slice::<serde_json::Value>)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| refused())?;
+    let rows = jsonl(repo, ".oms/plan/progress.jsonl").map_err(|_| refused())?;
     let id = args.required("request-id")?;
     let mine = |row: &&serde_json::Value| row["owner_id"] == owner && row["request_id"] == id;
     let reserved = rows
@@ -562,15 +588,86 @@ fn owner_reservation(args: &Args, repo: &Path) -> Result<()> {
         .iter()
         .filter(|row| row["kind"] == "autopilot-candidate-consult-settled")
         .any(|row| mine(&row));
-    let task = args.required("task-id")?;
-    let (plan_id, _) = plan_binding(repo, task).map_err(|_| refused())?;
+    let task_id = args.required("task-id")?;
+    let (plan_id, revision) = plan_binding(repo, task_id).map_err(|_| refused())?;
+    let plan: serde_json::Value = serde_json::from_slice(
+        &storage::read(repo, Path::new(".oms/plan/tasks.json"), false).map_err(|_| refused())?,
+    )
+    .map_err(|_| refused())?;
+    let task = &plan["tasks"][task_id];
+    let lease = reserved["lease_id"].as_str().unwrap_or_default();
+    let base = reserved["base_sha"].as_str().unwrap_or_default();
+    let same_lease = base.len() == 40
+        && base.bytes().all(|b| b.is_ascii_hexdigit())
+        && !lease.is_empty()
+        && (task["lease_id"] == lease || task["review_lease_id"] == lease)
+        && reserved["lease_epoch"].is_u64()
+        && task["lease_epoch"] == reserved["lease_epoch"];
     if settled
         || decision.is_none_or(|row| row["decision"] != "eligible")
+        || !same_lease
+        || reserved["grant_store"] != store
         || reserved["plan_id"] != plan_id.as_str()
         || reserved["grant_id"] != args.required("expect-grant")?
         || reserved["writer_provider"] != args.required("exclude-provider")?
-        || reserved["task_id"] != task
+        || reserved["task_id"] != task_id
         || reserved["prompt_sha256"] != storage::hash(args.required("prompt")?.as_bytes())
+    {
+        return Err(refused());
+    }
+    consume_capability(repo, owner, id, &revision, reserved).map_err(|_| refused())?;
+    Ok(base.to_owned())
+}
+
+fn jsonl(repo: &Path, path: &str) -> Result<Vec<serde_json::Value>> {
+    let raw = storage::read_jsonl(repo, Path::new(path), false)?;
+    raw.split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_slice::<serde_json::Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| Error::new(2, "invalid owner records"))
+}
+
+/// Check and consume the owner's capability for this invocation: the record
+/// the owner wrote (mode 0600) names this owner, request, lease, epoch, grant
+/// store and the task revision current now, and the caller holds its nonce.
+/// Removal precedes any grant access, so one capability opens at most one
+/// service entry.
+fn consume_capability(
+    repo: &Path,
+    owner: &str,
+    id: &str,
+    revision: &str,
+    reserved: &serde_json::Value,
+) -> Result<()> {
+    let refused = || Error::new(2, "managed consultation capability refused");
+    if !storage::identifier(id) {
+        return Err(refused());
+    }
+    let relative = format!(".oms/plan/consult-capability/{id}.json");
+    let path = repo.join(&relative);
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| refused())?;
+    if !meta.is_file()
+        || meta.mode() & 0o077 != 0
+        || meta.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(refused());
+    }
+    let record: serde_json::Value = serde_json::from_slice(
+        &storage::read(repo, Path::new(&relative), false).map_err(|_| refused())?,
+    )
+    .map_err(|_| refused())?;
+    let presented = std::env::var(CAPABILITY_ENV).unwrap_or_default();
+    // Consume first: a refused or replayed nonce still spends the record.
+    std::fs::remove_file(&path).map_err(|_| refused())?;
+    if presented.len() < 32
+        || record["token_sha256"] != storage::hash(presented.as_bytes())
+        || record["owner_id"] != owner
+        || record["request_id"] != id
+        || record["task_revision"] != revision
+        || ["lease_id", "lease_epoch", "grant_store"]
+            .iter()
+            .any(|key| record[key] != reserved[key])
     {
         return Err(refused());
     }
@@ -578,10 +675,36 @@ fn owner_reservation(args: &Args, repo: &Path) -> Result<()> {
 }
 
 struct Managed {
+    /// The candidate's checked base commit the read seat is pinned to.
+    base: String,
     grant: String,
     writer: String,
-    /// Set once the grant holds a reservation for this request id.
+    /// Set when the grant was read and held no call for this request id under
+    /// the pinned grant; any unreadable grant leaves the outcome unknown.
+    unspent: std::cell::Cell<bool>,
+    /// Set once the grant holds, or may hold, a reservation for this id.
     reserved: std::cell::Cell<bool>,
+    /// The physical launcher's operation id for this request's call.
+    operation: std::cell::RefCell<Option<String>>,
+}
+
+impl Managed {
+    fn observe(&self, id: &str, grant: Result<Grant>) -> Result<Grant> {
+        self.unspent.set(false);
+        let grant = grant?;
+        let charged = grant.calls.iter().find(|c| c.request_id == id);
+        if let Some(call) = charged {
+            *self.operation.borrow_mut() = call.operation_id.clone();
+        }
+        // A replaced or revoked grant may hold this owner's spent call, so the
+        // outcome is unknown, never a decline.
+        if self.grant != grant.id || charged.is_some() {
+            self.reserved.set(true);
+        } else {
+            self.unspent.set(true);
+        }
+        Ok(grant)
+    }
 }
 
 pub(crate) fn completed_origin(
@@ -657,14 +780,10 @@ fn automatic(
         (None, Some(m)) => m.writer.clone(),
         (None, None) => peer::detect_caller()?.unwrap_or_default(),
     };
-    let observed = state.read()?;
-    // A replaced or revoked grant may hold this owner's spent call, so the
-    // outcome is unknown, never a decline.
-    if let Some(m) = managed
-        && (m.grant != observed.id || observed.calls.iter().any(|c| c.request_id == id))
-    {
-        m.reserved.set(true);
-    }
+    let observed = match managed {
+        Some(m) => m.observe(id, state.read())?,
+        None => state.read()?,
+    };
     if !observed.enabled {
         return fail("automatic consultation is disabled for this checkout");
     }
@@ -686,14 +805,10 @@ fn automatic(
     {
         return fail("originating consultation no longer matches this Plan revision");
     }
-    let grant = state.read()?;
-    // A replaced grant may hold this owner's spent call under its old id, so
-    // the outcome is unknown, never a decline.
-    if let Some(m) = managed
-        && (m.grant != grant.id || grant.calls.iter().any(|c| c.request_id == id))
-    {
-        m.reserved.set(true);
-    }
+    let grant = match managed {
+        Some(m) => m.observe(id, state.read())?,
+        None => state.read()?,
+    };
     if !grant.enabled
         || origin.is_some_and(|o| o.grant_id != grant.id)
         || managed.is_some_and(|m| m.grant != grant.id)
@@ -765,6 +880,9 @@ fn automatic(
         }
     }
     let binding = crate::dispatch_context::DispatchContext::consultation_binding();
+    // A managed call's physical operation id is minted here, recorded with the
+    // reservation and passed to the launcher, so usage joins the owner rows.
+    let physical = managed.map(|_| crate::id("op_")).transpose()?;
     state.update(context.interrupted, |current| {
         if !current.enabled || current.id != grant.id {
             return fail("consultation grant revoked");
@@ -788,7 +906,9 @@ fn automatic(
             task_id: task_id.into(),
             plan_id: plan_id.clone(),
             task_sha256: task_sha.clone(),
-            operation_id: binding.as_ref().map(|(operation, _)| operation.clone()),
+            operation_id: physical
+                .clone()
+                .or_else(|| binding.as_ref().map(|(operation, _)| operation.clone())),
             lease_id: binding.as_ref().map(|(_, lease)| lease.clone()),
             lease_epoch,
             result: None,
@@ -796,11 +916,18 @@ fn automatic(
         // From here a failed publication may still be durable.
         if let Some(m) = managed {
             m.reserved.set(true);
+            *m.operation.borrow_mut() = physical.clone();
         }
         Ok(())
     })?;
     let mut dispatch = Args::default();
     dispatch.set_value("_consult-request-id", id);
+    if let Some(operation) = &physical {
+        dispatch.set_value("_consult-operation-id", operation);
+    }
+    if let Some(m) = managed {
+        dispatch.set_value("_consult-base", &m.base);
+    }
     if !caller.is_empty() {
         dispatch.set_value("_consult-requester", &caller);
     }

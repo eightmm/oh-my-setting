@@ -3388,6 +3388,16 @@ fn native_autopilot_holds_then_reconciles_an_unknown_consultation() {
 }
 
 #[test]
+fn native_autopilot_repairs_unadvised_after_a_declined_consultation() {
+    unattended_candidate("consult-declined");
+}
+
+#[test]
+fn native_autopilot_reconciles_a_charged_consultation_lost_before_settlement() {
+    unattended_candidate("consult-spent");
+}
+
+#[test]
 fn native_autopilot_declines_a_consultation_after_writer_route_drift() {
     unattended_candidate("consult-drift");
 }
@@ -4339,7 +4349,40 @@ fn managed_consult_outcome(
         .unwrap();
         run()
     };
+    let calls = || {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(grant).unwrap()).unwrap()
+            ["calls"]
+            .clone()
+    };
     let (code, out, err) = match consult {
+        "declined" | "spent" => {
+            // Ordinary repair continues unadvised: a decline spends nothing; a
+            // call charged but lost before settlement stays charged in the
+            // grant and settles as spent under the same owner reservation.
+            assert_eq!(code, 0, "{out}{err}");
+            let settled = ledger("autopilot-candidate-consult-settled");
+            assert_eq!(settled.len(), 1, "{out}{err}");
+            let reserved = ledger("autopilot-candidate-consult-reserved");
+            if consult == "declined" {
+                assert_eq!(settled[0]["decision"], "declined");
+                assert_eq!(settled[0]["reason"], "grant-disabled", "{}", settled[0]);
+                assert!(reserved.is_empty());
+                assert_eq!((started("peer"), charged()), (0, 0));
+            } else {
+                assert_eq!(settled[0]["decision"], "spent", "{}", settled[0]);
+                assert_eq!(settled[0]["reason"], "peer-outcome-unknown");
+                assert_eq!(reserved.len(), 1);
+                assert_eq!(settled[0]["request_id"], reserved[0]["request_id"]);
+                let calls = calls();
+                assert_eq!(calls.as_array().unwrap().len(), 1, "{calls}");
+                assert_eq!(calls[0]["request_id"], reserved[0]["request_id"]);
+                assert!(calls[0]["result"].is_null(), "{calls}");
+                assert_eq!(started("peer"), 1);
+            }
+            assert!(settled[0]["advice_sha256"].is_null());
+            assert_eq!(t1()["state"], "done", "{out}{err}");
+            return;
+        }
         "drift" => {
             assert_ne!(code, 0, "{out}{err}");
             let settled = ledger("autopilot-candidate-consult-settled");
@@ -4397,9 +4440,22 @@ fn managed_consult_outcome(
     let settled = &settled[0];
     assert_eq!(settled["decision"], "answered", "{settled}");
     assert_eq!(settled["request_id"], reserved[0]["request_id"]);
-    assert_eq!(
-        settled["peer_operation_id"],
-        reserved[0]["peer_operation_id"]
+    // The settlement names the physical launcher's operation id: the one
+    // recorded with the grant's charge and on the peer's artifact index row.
+    assert!(reserved[0]["peer_operation_id"].is_null());
+    let operation = settled["peer_operation_id"].as_str().unwrap();
+    assert!(
+        operation.starts_with("op_") && settled["request_id"] != operation,
+        "{settled}"
+    );
+    assert_eq!(calls()[0]["operation_id"], operation);
+    assert!(
+        std::fs::read_to_string(f.repo.join(".oms/artifacts/index.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .any(|row| row["operation_id"] == operation),
+        "no artifact row for {operation}"
     );
     let digest = settled["advice_sha256"].as_str().unwrap();
     let advice = std::fs::read_to_string(
@@ -4539,6 +4595,19 @@ landings=owner/'.oms/landings.jsonl'
 landing_rows=len(landings.read_text().splitlines()) if landings.exists() else 0
 progress=owner/'.oms/plan/progress.jsonl'
 acceptances=sum(r['kind']=='acceptance' for r in map(json.loads, progress.read_text().splitlines())) if progress.exists() else 0
+if peer and os.environ.get('CANDIDATE_CONSULT')=='spent':
+    # The consult service dies after the grant charged this call, before it
+    # can settle: kill the nearest ancestor running the managed consultation.
+    pid=os.getppid()
+    while pid>1:
+        cmd=pathlib.Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+        if b'consult' in cmd and b'--expect-grant' in cmd:
+            os.kill(pid,9)
+            break
+        pid=int(pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[1])
+    else:
+        raise SystemExit('managed consultation service not found')
+    sys.exit(1)
 if peer:
     # Owner-selected evidence from the checked candidate, in a disposable checkout.
     assert 'Sealed reviewer finding:' in prompt and 'replace the incorrect result' in prompt, prompt
@@ -4831,7 +4900,10 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
             .join("home/.local/state/oh-my-setting/auto-consult")
             .join(format!("{digest}.json"))
     };
-    if matches!(consult, "answered" | "settled" | "unknown" | "drift") {
+    if matches!(
+        consult,
+        "answered" | "settled" | "unknown" | "drift" | "declined" | "spent"
+    ) {
         let home = f.f.0.join("home");
         // The default account of the granted peer provider.
         std::fs::create_dir_all(home.join(".codex")).unwrap();
@@ -4847,7 +4919,11 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
         }
         std::fs::write(
             &grant,
-            r#"{"id":"grant_fixture","enabled":true,"targets":["codex:model=gpt-fixture:account=default"],"max_calls":2,"calls":[]}"#,
+            if consult == "declined" {
+                r#"{"id":"grant_fixture","enabled":false,"targets":["codex:model=gpt-fixture:account=default"],"max_calls":2,"calls":[]}"#
+            } else {
+                r#"{"id":"grant_fixture","enabled":true,"targets":["codex:model=gpt-fixture:account=default"],"max_calls":2,"calls":[]}"#
+            },
         )
         .unwrap();
         std::fs::set_permissions(&grant, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -5026,7 +5102,10 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
             assert_eq!(read(".oms/plan/tasks.json")["tasks"]["t1"]["state"], "done");
             return;
         }
-        if matches!(consult, "answered" | "settled" | "unknown" | "drift") {
+        if matches!(
+            consult,
+            "answered" | "settled" | "unknown" | "drift" | "declined" | "spent"
+        ) {
             managed_consult_outcome(
                 &f,
                 consult,
@@ -5312,16 +5391,9 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
                 .all(|(start, _)| start["script"] == "tests/check.sh"),
             "{checked:?}"
         );
-        // No verifier holds owner identity, except the landing worktree's
-        // (its launcher is outside the peer crate).
+        // No verifier holds owner identity, the landing verifier included.
         assert!(
-            paired
-                .iter()
-                .filter(|(start, _)| !start["cwd"]
-                    .as_str()
-                    .unwrap()
-                    .contains("/oh-my-setting-land."))
-                .all(|(start, _)| start["owner"] == false),
+            paired.iter().all(|(start, _)| start["owner"] == false),
             "{checked:?}"
         );
         let seats: Vec<_> = (0..owner.len())

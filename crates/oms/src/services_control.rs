@@ -2049,9 +2049,19 @@ impl oms_command_landing::Services for ControlServices<'_> {
             request.wall,
             VERIFY_OUTPUT_LIMIT,
         );
-        let spawn = spawn
+        let mut spawn = spawn
             .cwd(&request.cwd)
             .environment(request.environment.clone());
+        // A landing verifier never holds the autopilot owner's identity or a
+        // managed consultation capability, so it cannot spend a peer call.
+        spawn.remove_environment = [
+            "OMS_AUTOPILOT_OWNER_ID",
+            "OMS_PLAN_REPAIR_ADVICE_SHA256",
+            "OMS_CONSULT_CAPABILITY",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
         let child = self
             .run_supervised(spawn, interrupted)
             .map_err(|e| oms_command_landing::Error::new(2, e))?;
