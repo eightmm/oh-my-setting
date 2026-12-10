@@ -3325,6 +3325,36 @@ fn native_autopilot_holds_a_managed_write_consultation_under_live_custody() {
 }
 
 #[test]
+fn native_autopilot_ignores_a_parallel_owners_managed_write_consultation() {
+    unattended_candidate("consult-parallel");
+}
+
+#[test]
+fn native_autopilot_holds_a_managed_write_consultation_with_an_altered_finding() {
+    unattended_candidate("consult-finding");
+}
+
+#[test]
+fn native_autopilot_holds_a_managed_write_consultation_with_partial_cleanup() {
+    unattended_candidate("consult-partial");
+}
+
+#[test]
+fn native_autopilot_holds_a_managed_write_consultation_under_a_wrong_lease() {
+    unattended_candidate("consult-lease");
+}
+
+#[test]
+fn native_autopilot_reuses_an_unchanged_eligible_consultation_after_the_repair_claim() {
+    unattended_candidate("consult-resume");
+}
+
+#[test]
+fn native_autopilot_recomputes_a_replayed_managed_write_consultation() {
+    unattended_candidate("consult-replay");
+}
+
+#[test]
 fn native_autopilot_holds_the_second_failed_candidate() {
     unattended_candidate("second-failure");
 }
@@ -4236,8 +4266,13 @@ fn unattended_candidate(mode: &str) {
     };
     // A managed writer's settled request on the serial repair path: recorded
     // eligible with zero provider calls, or held when tampered after review.
+    // A parallel owner is not a fixed serial writer: its request is ignored.
     let consult = mode.strip_prefix("consult-").unwrap_or("");
-    let mode = if consult.is_empty() { mode } else { "pass" };
+    let mode = match consult {
+        "" => mode,
+        "parallel" => "parallel",
+        _ => "pass",
+    };
     // Cut after t2's same-base PASS is durable, before local admission starts.
     let admission_cut = mode == "fixed-admission";
     let mode = if admission_cut { "fixed-1" } else { mode };
@@ -4463,6 +4498,85 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
         .unwrap();
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    // Consultation cuts mutate one authoritative record at the first Git call
+    // once the named row is durable, before the owner joins it: the sealed
+    // finding, the origin writer's usage receipt (partial cleanup), the Plan
+    // lease, or (replay) the request sidecar after an eligible decision. For
+    // replay and resume (no mutation, after Plan claims the repair) Git then
+    // keeps failing until the test releases it, modelling an interruption.
+    let cut = f.f.0.join("candidate-consult-cut");
+    let (cut_file, cut_after) = match consult {
+        "replay" => (
+            ".oms/plan/progress.jsonl",
+            r#""kind":"autopilot-candidate-consult-request""#,
+        ),
+        "resume" => (".oms/plan/tasks.json", r#""repair_count": 1"#),
+        _ => (
+            ".oms/plan/progress.jsonl",
+            r#""kind":"autopilot-candidate-repair-reserved""#,
+        ),
+    };
+    let interrupts = matches!(consult, "replay" | "resume");
+    if matches!(
+        consult,
+        "finding" | "partial" | "lease" | "replay" | "resume"
+    ) {
+        std::fs::write(
+            &cut,
+            format!(
+                "#!{}\n{}",
+                python.display(),
+                r#"import json, os, pathlib
+owner=pathlib.Path(os.environ['CANDIDATE_OWNER'])
+rows=[json.loads(l) for l in (owner/'.oms/plan/progress.jsonl').read_text().splitlines()]
+repair=next(r for r in rows if r['kind']=='autopilot-candidate-repair-reserved')
+case=os.environ['CANDIDATE_CONSULT']
+if case=='finding':
+    (owner/repair['finding']['path']).write_text('changed finding\n')
+elif case=='partial':
+    usage=owner/'.oms/usage/receipts.jsonl'
+    kept=[l for l in usage.read_text().splitlines() if json.loads(l).get('operation_id')!=repair['binding']['operation_id']]
+    usage.write_text(''.join(l+'\n' for l in kept))
+elif case=='lease':
+    plan=owner/'.oms/plan/tasks.json'
+    tasks=json.loads(plan.read_text())
+    tasks['tasks']['t1']['lease_epoch']+=1
+    plan.write_text(json.dumps(tasks))
+elif case=='replay':
+    for request in (owner/'.oms/artifacts').rglob('*.consult.json'):
+        request.write_text(request.read_text().replace('lock','LOCK'))
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let git = f.tools.join("git");
+        std::fs::remove_file(&git).unwrap();
+        std::fs::write(
+            &git,
+            format!(
+                "#!{}\n{}",
+                std::fs::canonicalize(f.tools.join("sh")).unwrap().display(),
+                r#"p="${CANDIDATE_OWNER:?}/${CANDIDATE_CUT_FILE:?}"
+if [ -e "${CANDIDATE_CUT:?}.done" ] && [ -n "$CANDIDATE_CUT_INTERRUPTS" ] && [ ! -e "${CANDIDATE_CUT:?}.release" ]; then exit 97; fi
+if [ ! -e "${CANDIDATE_CUT:?}.done" ] && [ -f "$p" ]; then
+  found=
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in *"${CANDIDATE_CUT_AFTER:?}"*) found=1 ;; esac
+  done <"$p"
+  if [ -n "$found" ]; then
+    printf 'cut\n' >"${CANDIDATE_CUT:?}.done"
+    "${CANDIDATE_CUT:?}" || exit 98
+    [ -z "$CANDIDATE_CUT_INTERRUPTS" ] || exit 97
+  fi
+fi
+exec "${CANDIDATE_REAL_GIT:?}" "$@"
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     // The fixed pair pins one provider wall from the suite call bound; the
     // rendezvous wait stays below it so a missed overlap fails visibly.
     let bound = std::env::var("OMS_TEST_CALL_TIMEOUT")
@@ -4488,6 +4602,13 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
                 ("CANDIDATE_GIT_LOG", git_log.to_str().unwrap()),
                 ("CANDIDATE_REAL_GIT", real_git.to_str().unwrap()),
                 ("CANDIDATE_CONSULT", consult),
+                ("CANDIDATE_CUT", cut.to_str().unwrap()),
+                ("CANDIDATE_CUT_FILE", cut_file),
+                ("CANDIDATE_CUT_AFTER", cut_after),
+                (
+                    "CANDIDATE_CUT_INTERRUPTS",
+                    if interrupts { "1" } else { "" },
+                ),
             ],
         )
     };
@@ -4581,7 +4702,11 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
         assert_eq!(row["provider_calls"], 0);
         assert_eq!(row["writer"]["access"], "write");
         assert_eq!(row["binding"]["task_id"], "t1");
-        assert_eq!(row["cleanup"]["terminal"], true, "{row}");
+        assert_eq!(
+            row["cleanup"]["terminal"],
+            !matches!(consult, "partial" | "parallel"),
+            "{row}"
+        );
         let progress = std::fs::read_to_string(f.repo.join(".oms/plan/progress.jsonl")).unwrap();
         let repair = progress
             .lines()
@@ -4594,20 +4719,69 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
             repair["binding"]["operation_id"]
         );
         let calls = std::fs::read_to_string(&log).unwrap();
+        if consult == "resume" {
+            // Interrupted after Plan claimed the repair: recovery recomputes
+            // the join through Plan's own claim on the sealed finding and
+            // reuses the unchanged eligible decision without another row.
+            assert_eq!(row["decision"], "eligible", "{row}");
+            assert_ne!(code, 0, "{out}{err}");
+            let claimed = &read(".oms/plan/tasks.json")["tasks"]["t1"];
+            assert_eq!(claimed["state"], "claimed", "{out}{err}");
+            assert_eq!(claimed["repair_count"], 1);
+            std::fs::write(cut.with_extension("release"), "").unwrap();
+            std::fs::write(
+                f.repo.join(".oms/plan/autopilot-run.json"),
+                std::fs::read(log.with_extension("driving")).unwrap(),
+            )
+            .unwrap();
+            let (code, out, err) = run();
+            assert_eq!(code, 0, "{out}{err}");
+            assert_eq!(consults(), recorded, "{out}{err}");
+            assert_eq!(read(".oms/plan/tasks.json")["tasks"]["t1"]["state"], "done");
+            return;
+        }
         if consult == "eligible" {
             assert_eq!(row["decision"], "eligible", "{row}");
             assert!(row["reason"].is_null(), "{row}");
+        } else if consult == "parallel" {
+            // Recorded once; the ordinary repair then proceeds unchanged.
+            assert_eq!(row["decision"], "ignored", "{row}");
+            assert_eq!(row["reason"], "not-fixed-serial-writer", "{row}");
         } else {
+            // Replay recomputes the join instead of trusting the interrupted
+            // eligible row: the altered sidecar now holds the same request.
+            let replay = consult == "replay";
+            let (code, out, err, row) = if replay {
+                assert_eq!(row["decision"], "eligible", "{row}");
+                assert_ne!(code, 0, "{out}{err}");
+                let plan = read(".oms/plan/tasks.json");
+                assert_eq!(plan["tasks"]["t1"]["state"], "review", "{out}{err}");
+                std::fs::write(cut.with_extension("release"), "").unwrap();
+                std::fs::write(
+                    f.repo.join(".oms/plan/autopilot-run.json"),
+                    std::fs::read(log.with_extension("driving")).unwrap(),
+                )
+                .unwrap();
+                let (code, out, err) = run();
+                let recorded = consults();
+                assert_eq!(recorded.len(), 2, "{recorded:?}{out}{err}");
+                (code, out, err, recorded[1].clone())
+            } else {
+                (code, out, err, row.clone())
+            };
             // Held before the Plan Repair: the original candidate and the
             // repair reservation stay intact and no writer returns.
             assert_eq!(code, 3, "{out}{err}");
             assert_eq!(row["decision"], "held", "{row}");
-            let reason = if consult == "live" {
-                "writer-custody-live"
-            } else {
-                "request-tampered"
+            let reason = match consult {
+                "live" => "writer-custody-live",
+                "finding" => "finding-unverified",
+                "partial" => "cleanup-unproven",
+                "lease" => "wrong-lease",
+                _ => "request-tampered",
             };
             assert_eq!(row["reason"], reason, "{row}");
+            assert!(err.contains(reason), "{out}{err}");
             let plan = read(".oms/plan/tasks.json");
             assert_eq!(plan["tasks"]["t1"]["state"], "review", "{out}{err}");
             assert_eq!(
@@ -4628,7 +4802,7 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
             let (again, out, err) = run();
             assert_eq!(again, 2, "{out}{err}");
             assert!(err.contains("receipt is parked"), "{out}{err}");
-            assert_eq!(consults().len(), 1);
+            assert_eq!(consults().len(), if replay { 2 } else { 1 });
             assert_eq!(std::fs::read_to_string(&log).unwrap(), calls);
             assert_eq!(
                 read(".oms/plan/tasks.json")["tasks"]["t1"],

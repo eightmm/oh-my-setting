@@ -3022,6 +3022,22 @@ exec "$real_git" "$@"
                             serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","content":request}]}}),
                             result("implemented the frozen task")
                         ),
+                        // Narration before tool use does not hide a terminal request.
+                        "consult-narrated" => format!(
+                            "{}\n{}\n{}",
+                            serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":"Reading the lock first."}]}}),
+                            result(request),
+                            serde_json::json!({"type":"system","subtype":"task_summary"})
+                        ),
+                        // A narrated request is not the empty terminal answer.
+                        "consult-empty-result" => format!(
+                            "{}\n{}",
+                            serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":request}]}}),
+                            result("")
+                        ),
+                        "consult-status" => result(
+                            r#"{"kind":"status","message":"managed-write-consult is disabled"}"#,
+                        ),
                         _ => result("implemented the frozen task"),
                     };
                     Ok(Completed {
@@ -4033,6 +4049,9 @@ exec "$real_git" "$@"
                         "consult-invalid",
                         "consult-transcript",
                         "consult-tool-output",
+                        "consult-narrated",
+                        "consult-empty-result",
+                        "consult-status",
                     ],
                     Err(std::env::VarError::NotPresent) => &regular,
                     other => panic!("unexpected fixture resume state: {other:?}"),
@@ -4602,6 +4621,9 @@ exec "$real_git" "$@"
                         | "consult-invalid"
                         | "consult-transcript"
                         | "consult-tool-output"
+                        | "consult-narrated"
+                        | "consult-empty-result"
+                        | "consult-status"
                         | "candidate"
                         | "candidate-risk"
                         | "candidate-verifier-command"
@@ -4651,7 +4673,8 @@ exec "$real_git" "$@"
                     // The producer binds only an exact terminal request to this
                     // result's index row; lookalikes and invalid forms bind none.
                     let consult = row.get("consult_request");
-                    if mode == "consult-request" {
+                    let asked = matches!(mode, "consult-request" | "consult-narrated");
+                    if asked {
                         let bytes =
                             fs::read(repo.0.join(consult.get("path").text().unwrap())).unwrap();
                         assert_eq!(
@@ -4673,6 +4696,23 @@ exec "$real_git" "$@"
                         mode == "consult-invalid",
                         "{artifact}"
                     );
+                    // An attempted request keeps only its digest in the artifact;
+                    // other JSON stays the ordinary rendered answer.
+                    let attempted = asked || mode == "consult-invalid";
+                    assert_eq!(
+                        artifact.contains("managed-write-consult request withheld"),
+                        attempted,
+                        "{artifact}"
+                    );
+                    if attempted {
+                        assert!(!artifact.contains("Which lock guards"), "{artifact}");
+                    }
+                    if mode == "consult-status" {
+                        assert!(
+                            artifact.contains("managed-write-consult is disabled"),
+                            "{artifact}"
+                        );
+                    }
                     if mode.starts_with("candidate") {
                         candidate_reviews(&host, &plan, row);
                     }

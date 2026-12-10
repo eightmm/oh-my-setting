@@ -1,6 +1,7 @@
-//! A managed Plan writer's one optional consultation request. Only its entire
-//! terminal answer can carry one; narration, transcripts and tool output that
-//! merely contain the object are ordinary answers. The worker supplies only the
+//! A managed Plan writer's one optional consultation request. Only the
+//! provider's own terminal answer field can carry one, and only as a JSON object
+//! whose top-level `kind` is exactly the request kind; narration, transcripts,
+//! tool output and other JSON are ordinary answers. The worker supplies only the
 //! question: the owner selects any route, grant and continuation.
 use crate::{Error, Result, safety};
 
@@ -19,21 +20,19 @@ struct Request {
 
 /// `Ok(None)` for an ordinary answer, the canonical request bytes for a valid
 /// request, and an error for an attempted request that fails the strict form
-/// (derived fields also reject duplicate keys).
+/// (derived fields also reject duplicate keys). Both the decoded question and
+/// its escaped canonical form pass the outbound scan before anything keeps them.
 pub fn request(answer: &[u8]) -> Result<Option<Vec<u8>>> {
     let text = answer.trim_ascii();
     if text.len() > MAX_ANSWER
-        || !text.starts_with(b"{")
-        || !text.ends_with(b"}")
-        || !text.windows(KIND.len()).any(|w| w == KIND.as_bytes())
-        || !serde_json::from_slice::<serde_json::Value>(text).is_ok_and(|v| v.is_object())
+        || !serde_json::from_slice::<serde_json::Value>(text)
+            .is_ok_and(|v| v.get("kind").and_then(|k| k.as_str()) == Some(KIND))
     {
         return Ok(None);
     }
     let invalid = || Error::new(2, "invalid managed write consultation request");
     let parsed: Request = serde_json::from_slice(text).map_err(|_| invalid())?;
     if parsed.schema != 1
-        || parsed.kind != KIND
         || parsed.question.trim().is_empty()
         || parsed.question.len() > MAX_QUESTION
         || parsed
@@ -44,7 +43,21 @@ pub fn request(answer: &[u8]) -> Result<Option<Vec<u8>>> {
         return Err(invalid());
     }
     safety::outbound_prompt(parsed.question.as_bytes())?;
-    Ok(Some(serde_json::to_vec(&parsed).map_err(|_| invalid())?))
+    let canonical = serde_json::to_vec(&parsed).map_err(|_| invalid())?;
+    safety::outbound_prompt(&canonical)?;
+    Ok(Some(canonical))
+}
+
+/// The rendered output keeps only the digest of an attempted request: its
+/// escaped form could otherwise slip past redaction of the decoded value.
+pub fn withhold(rendered: &[u8], answer: &str) -> Vec<u8> {
+    let marker = format!(
+        "[managed-write-consult request withheld; sha256 {}]",
+        crate::storage::hash(answer.as_bytes())
+    );
+    String::from_utf8_lossy(rendered)
+        .replace(answer, &marker)
+        .into_bytes()
 }
 
 #[cfg(test)]
@@ -70,6 +83,9 @@ mod tests {
             br#"Done. {"schema":1,"kind":"managed-write-consult","question":"q"}"#,
             br#"{"schema":1,"kind":"managed-write-consult","question":"q"} trailing"#,
             br#"{"schema":1,"kind":"other","question":"q"}"#,
+            br#"{"kind":"status","message":"managed-write-consult is disabled"}"#,
+            br#"{"kind":"managed-write-consult-status","question":"q"}"#,
+            br#"{"status":{"kind":"managed-write-consult"},"question":"q"}"#,
             br#"[{"schema":1,"kind":"managed-write-consult","question":"q"}]"#,
             br#"{"schema":1,"kind":"managed-write-consult","question":"q"}{"x":1}"#,
         ] {

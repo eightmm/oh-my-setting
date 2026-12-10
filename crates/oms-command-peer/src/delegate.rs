@@ -1846,6 +1846,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                 break;
             }
             let timeouts = peer::route_timeouts(args, "peer-delegate", &route)?;
+            let terminal_answer = std::cell::RefCell::new(None);
             let result = plan
                 .as_ref()
                 .map_or(Ok(()), |bound| bound.check(context))
@@ -1862,7 +1863,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                         providers::OutputMode::Mixed(call),
                         &live_context,
                     ),
-                    None => providers::execute_with_fallback_env(
+                    None => providers::execute_with_fallback_output(
                         &mut route,
                         args.get("fallback-model"),
                         &prompt,
@@ -1871,10 +1872,11 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                         timeouts,
                         &repo,
                         &extra_env,
+                        providers::OutputMode::Terminal(&terminal_answer),
                         &live_context,
                     ),
                 });
-            let result = match result {
+            let mut result = match result {
                 Ok(r) => r,
                 Err(error) => {
                     code = error.code;
@@ -1887,14 +1889,19 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             };
             code = result.code;
             provider_terminal = result.complete && result.cleanup_complete == Some(true);
-            // Only an unseeded, non-mixed managed writer's terminal answer can
-            // ask; a seeded repair has already spent the one question.
+            // Only an unseeded, non-mixed managed writer's terminal answer field
+            // can ask; a seeded repair has already spent the one question. An
+            // empty or absent terminal answer asks nothing, whatever it narrated.
             if !read
                 && provider_terminal
                 && mixed_call.is_none()
                 && plan.as_ref().is_some_and(|bound| bound.seed().is_none())
+                && let Some(answer) = terminal_answer.take()
             {
-                consult_request = crate::managed_consult::request(&result.stdout).transpose();
+                consult_request = crate::managed_consult::request(answer.as_bytes()).transpose();
+                if consult_request.is_some() {
+                    result.stdout = crate::managed_consult::withhold(&result.stdout, &answer);
+                }
             }
             if code == 0 && mixed_authorship_unproven(mixed_family, mixed_call.as_ref()) {
                 // Authorship is held before any Plan Review or integration.
