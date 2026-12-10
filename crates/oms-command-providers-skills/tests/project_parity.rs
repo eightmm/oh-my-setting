@@ -1230,6 +1230,29 @@ fn named_skill(name: &str, body_tail: &str) -> String {
     )
 }
 
+#[test]
+fn skill_forge_accepts_user_frontmatter_outside_shipped_subset() {
+    let tmp = TempDir::new("forge-user-frontmatter");
+    let proj = tmp.path().join("proj");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&proj).expect("project");
+    fs::create_dir_all(&home).expect("home");
+    let body = "---\nname: oms-demo\ndescription: User skill: a sufficiently detailed description for routing.\nmetadata:\n    author: Example\n    version: 2\n---\nUser instructions.\n";
+    let file = tmp.path().join("skill.md");
+    fs::write(&file, body).expect("skill file");
+    let (code, output) = forge(
+        &proj,
+        &home,
+        &["add", "--name", "oms-demo", "--file", utf8(&file)],
+    );
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(
+        fs::read(proj.join(".oms/skills/oms-demo/SKILL.md")).unwrap(),
+        body.as_bytes()
+    );
+    assert!(validate_portable_skill(body.as_bytes(), "oms-demo").is_err());
+}
+
 fn schema_valid(
     root: &serde_json::Value,
     schema: &serde_json::Value,

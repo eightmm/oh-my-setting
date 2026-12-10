@@ -83,9 +83,9 @@ pub(crate) fn frontmatter(text: &str) -> Result<BTreeMap<String, String>> {
     Ok(meta)
 }
 
-// Check the portable subset before using the legacy extractor. Reject constructs
-// we cannot safely interpret rather than silently treating them as strings.
-fn strict_frontmatter(text: &str) -> Result<()> {
+// Reject shipped frontmatter constructs the legacy extractor cannot safely interpret.
+pub(crate) fn strict_frontmatter(raw: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(raw).map_err(|_| error("SKILL.md is not UTF-8"))?;
     fn scalar(value: &str) -> bool {
         let value = value.trim();
         if value.starts_with('"') {
@@ -184,9 +184,6 @@ pub(crate) fn validate(
         return Err(error("SKILL.md exceeds the 256 KiB input budget"));
     }
     let text = std::str::from_utf8(raw).map_err(|_| error("SKILL.md is not UTF-8"))?;
-    if strict {
-        strict_frontmatter(text)?;
-    }
     let meta = frontmatter(text)?;
     name(directory, false)?;
     if meta.get("name").map(String::as_str) != Some(directory) {
@@ -258,6 +255,7 @@ pub(crate) fn validate_bundled(source: &Path, skill: &str) -> Result<()> {
         .ok_or_else(|| error("bundle is missing SKILL.md"))?
         .1;
     validate(raw, skill, true)?;
+    strict_frontmatter(raw)?;
     check_references(&directory, &label, Some(raw))
 }
 pub(crate) fn entries(root: &Path) -> Result<Vec<(String, Vec<u8>, bool)>> {

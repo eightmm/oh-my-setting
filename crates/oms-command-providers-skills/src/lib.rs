@@ -34,7 +34,7 @@ pub fn validate_bundled_skill(source: &Path, skill: &str) -> std::result::Result
 /// Validate a portable skill's frontmatter and content budgets.
 pub fn validate_portable_skill(raw: &[u8], name: &str) -> std::result::Result<(), String> {
     skills::validate(raw, name, true)
-        .map(|_| ())
+        .and_then(|_| skills::strict_frontmatter(raw))
         .map_err(|error| error.message)
 }
 
