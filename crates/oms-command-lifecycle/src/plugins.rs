@@ -30,10 +30,8 @@ struct Inventory {
     shared: bool,
 }
 
-/// Names only the marketplaces Codex reports as broken; its paths and reasons
-/// stay withheld. At most three hints, so they survive the update gate's
-/// four-line bound together with the error line.
-fn inventory_failure(stderr: &[u8]) -> r::Error {
+/// Keep the error and hints within the update gate's four-line bound.
+fn inventory_failure(code: i32, stderr: &[u8], home: &std::path::Path) -> r::Error {
     let mut names: Vec<String> = Vec::new();
     for line in r::plain_lines(&String::from_utf8_lossy(stderr)) {
         if let Some((name, _)) = line
@@ -42,7 +40,7 @@ fn inventory_failure(stderr: &[u8]) -> r::Error {
             .and_then(|rest| rest.split_once("` at "))
             && r::safe_name(name)
             && !name.starts_with('-')
-            && names.len() < 3
+            && names.len() < 2
             && !names.iter().any(|seen| seen == name)
         {
             names.push(name.into());
@@ -55,13 +53,30 @@ fn inventory_failure(stderr: &[u8]) -> r::Error {
             message.push_str(&format!("\nhint: codex plugin marketplace remove {name}"));
         }
     }
+    if code == 124 {
+        message.push_str("\nhint: codex exit 124 (timed out after 120s)");
+    } else {
+        let stderr = String::from_utf8_lossy(stderr);
+        let detail = r::plain_lines(&stderr)
+            .map(str::trim)
+            .rfind(|line| !line.is_empty() && !line.starts_with("- `"))
+            .unwrap_or("");
+        let home = home.to_string_lossy();
+        let detail = if home.is_empty() || home == "/" {
+            detail.to_owned()
+        } else {
+            detail.replace(home.as_ref(), "[home]")
+        };
+        let detail: String = detail.chars().take(160).collect();
+        message.push_str(&format!("\nhint: codex exit {code}: {detail}"));
+    }
     r::Error(2, message)
 }
 
 fn inventory(paths: &Paths, flag: &AtomicBool) -> Result<Inventory> {
     let out = codex(paths, &["plugin", "list", "--json"], flag)?;
     if out.0 != 0 {
-        return Err(inventory_failure(&out.2));
+        return Err(inventory_failure(out.0, &out.2, &paths.home));
     }
     let value = r::parse(&out.1)?;
     let rows = value["installed"]
@@ -72,7 +87,7 @@ fn inventory(paths: &Paths, flag: &AtomicBool) -> Result<Inventory> {
         .any(|row| row["pluginId"] == PLUGIN_ID && row["installed"] == true);
     let out = codex(paths, &["plugin", "marketplace", "list"], flag)?;
     if out.0 != 0 {
-        return r::fail("Codex marketplace inventory unavailable");
+        return Err(inventory_failure(out.0, &out.2, &paths.home));
     }
     let text = std::str::from_utf8(&out.1)
         .map_err(|_| r::Error(2, "invalid Codex marketplace inventory".into()))?;
@@ -712,6 +727,16 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use std::fs;
+
+    #[test]
+    fn inventory_timeout_diagnostic() {
+        let error = super::inventory_failure(124, b"", std::path::Path::new("/example"));
+        assert!(
+            error
+                .1
+                .contains("hint: codex exit 124 (timed out after 120s)")
+        );
+    }
 
     struct Dir(PathBuf);
     impl Drop for Dir {

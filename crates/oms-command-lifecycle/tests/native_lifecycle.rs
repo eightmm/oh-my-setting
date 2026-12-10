@@ -3796,6 +3796,10 @@ case "$*" in
     echo gone > "$state" ;;
   'plugin add oh-my-setting@oh-my-setting-local'|'plugin marketplace add '*) echo here > "$state" ;;
   'plugin list --json')
+    if [ -e "$OMS_LIFECYCLE_FIXTURE/fail-inventory" ]; then
+      printf 'failed to read %s/private\n' "$HOME" >&2
+      exit 1
+    fi
     if [ -e "$OMS_LIFECYCLE_FIXTURE/broken-market" ]; then
       printf '%s\n' 'Error: failed to load configured marketplace snapshot(s):' \
         "- \`oms-desktop\` at $OMS_LIFECYCLE_FIXTURE/desktop-preview: marketplace root does not contain a supported manifest" >&2
@@ -3809,7 +3813,12 @@ case "$*" in
     elif [ "$now" = gone ]; then printf '%s\n' '{"installed":[]}'
     else printf '%s\n' '{"installed":[{"pluginId":"oh-my-setting@oh-my-setting-local","installed":true}]}'; fi ;;
   'plugin remove '*|'plugin add '*) exit 2 ;;
-  'plugin marketplace list') { [ "$now" = gone ] && [ ! -e "$OMS_LIFECYCLE_FIXTURE/market-sibling" ]; } || printf 'oh-my-setting-local %s/source\n' "$OMS_LIFECYCLE_FIXTURE" ;;
+  'plugin marketplace list')
+    if [ -e "$OMS_LIFECYCLE_FIXTURE/fail-market-list" ]; then
+      printf 'market list failed at %s/private\n' "$HOME" >&2
+      exit 1
+    fi
+    { [ "$now" = gone ] && [ ! -e "$OMS_LIFECYCLE_FIXTURE/market-sibling" ]; } || printf 'oh-my-setting-local %s/source\n' "$OMS_LIFECYCLE_FIXTURE" ;;
 esac
 "##).unwrap();
         // agy-hook reads one payload from stdin; the re-exec child inherits this file.
@@ -4029,6 +4038,25 @@ esac
     assert_ne!(call("install-codex-plugin", &[], &source, &host).0, 0);
     assert_eq!(read(&hooks_file)["foreign"], true);
     fs::write(&hooks_file, &payload).unwrap();
+    let failed_inventory = root.join("fail-inventory");
+    fs::write(&failed_inventory, "").unwrap();
+    let out = call("install-codex-plugin", &[], &source, &host);
+    let error = String::from_utf8(out.2).unwrap();
+    assert!(
+        error.contains("hint: codex exit 1: failed to read [home]/private"),
+        "{error}"
+    );
+    assert!(!error.contains(home.to_str().unwrap()), "{error}");
+    fs::remove_file(failed_inventory).unwrap();
+    let failed_market_list = root.join("fail-market-list");
+    fs::write(&failed_market_list, "").unwrap();
+    let out = call("install-codex-plugin", &[], &source, &host);
+    let error = String::from_utf8(out.2).unwrap();
+    assert!(
+        error.contains("hint: codex exit 1: market list failed at [home]/private"),
+        "{error}"
+    );
+    fs::remove_file(failed_market_list).unwrap();
     // A broken foreign marketplace is named, without its path or any removal.
     let broken = root.join("broken-market");
     fs::write(&broken, "").unwrap();
