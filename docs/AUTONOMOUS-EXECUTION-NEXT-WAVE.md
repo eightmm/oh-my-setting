@@ -35,6 +35,23 @@ After A3, implement typed existing-PR observation of running+merge.requested and
 
 After A1 CR-04 verification and A3–A4 local/publish/authorized landing and C's AE-07 metrics/reviews discovery, run exact combined tree, native CLI serial and parallel goal fixture, crash/recovery matrix and paired baseline counters per Phase 1. Install-mode evidence is conditional. Explicitly report unavailable actual-provider coverage. Required: no incorrect success, duplicate effects, unauthorized dispatch, stale proofs or budget violations. This fixed-policy proof is prerequisite for B/C active mixed-provider routing in I-05. Do not defer basic Phase 1 to multi-project UI/resident work.
 
+### A5 status
+
+Level reached: **fixture verified** ([Phase 1 section 8](AUTONOMOUS-PHASE1-IMPLEMENTATION.md#8-phase-exit-criteria-and-phase-2-handoff)) on main `9f6af96a7`. Live verification was not reached: the actual-provider pilot needs separate authorization and was not run; actual-provider coverage is unavailable. Install-mode recovery (fixture J pending install) remains conditional on DL-03/04.
+
+Evidence: #905 covers recovery cuts (autopilot-cycle reserve, real provider start, retained result to one gated review, SIGKILL after the real ref update, bound-draft producer persistence, legacy and stopped-wake replay); #906 covers the native fixed-policy fixture (one vs two writers, conflict, draft publication, fenced fake transport, fresh final acceptance, stale-PASS abandonment); #907 covers discovery reporting (fixture H); #909 covers repair-reservation and durable same-base PASS cuts. #908 fixed a real cancellation misclassification found while proving these fixtures: a git child exiting 130 before reading stdin.
+
+Paired counters from `cargo test --locked -p oms --test native_entry_contract fixed_policy -- --nocapture --test-threads=1`, using the same frozen two-task workload, identical base tree `e64099f4ab95846f6b381e5aa66b650701d65f91` and fake providers:
+
+| run | max writers | peak writers | planner / worker / review starts | replay starts | commits | plan acceptances | goal review | fresh final acceptance | draft PR creates |
+|---|---|---|---|---|---|---|---|---|---|
+| fixed-1 | 1 | 1 | 1 / 2 / 3 | 0 | 2 | 4 | 1 | 1 | 0 |
+| fixed-2 | 2 | 2 | 1 / 3 / 3 | 0 | 2 | 5 | 1 | 1 | 0 |
+| fixed-conflict | 2 | 1 | 1 / 2 / 3 | 0 | 2 | 6 | 1 | 1 | 0 |
+| fixed-publish | 1 | 1 | 1 / 2 / 3 | 0 | 2 | 4 | 1 | 1 | 1 |
+
+Two writers overlapped physically with deterministic admission order `t1`, `t2`. The overlap cost one extra worker call and one extra plan acceptance because `t2`'s candidate was refreshed after `t1` landed. The path-conflicting pair was never co-dispatched. A completed replay started zero providers and zero verifiers in every run. Wall-clock and token usage were not measured by these fixtures; usage is unknown, not zero. Hard acceptance holds in the deterministic fixtures listed above: no incorrect success, duplicate effects, unauthorized writes, limit violations or stale review admissions.
+
 ## Agent delivery
 
 Assign A1 as independent review of #883, not duplicate implementation. The first new code assignment is A3 (DL-00); prepare it in parallel with A1 once shared receipt identity is agreed. A4 follows A3, A5 follows the fixed-policy prerequisites. A2 is conditional optimization only. Return one code PR per bounded slice and exact-head test evidence. If blocked on shared owner changes, continue independent fixture work and notify Main of specific prerequisite. Do not create a new design-only PR instead of A1. No runtime tests were run by this assignment document.
