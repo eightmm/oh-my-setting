@@ -1662,6 +1662,8 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     // Whether the native peer result of the last round was complete with its
     // supervision scope cleaned up: the producer's own terminal witness.
     let mut provider_terminal = false;
+    // The last round's terminal managed-writer consultation request, if any.
+    let mut consult_request: Option<Result<Vec<u8>>> = None;
     let mut outcome_round = 0usize;
     // The separate verifier's own custody witness: `not-started` until it is
     // invoked, `unknown` while running or when supervision is incomplete, and
@@ -1699,6 +1701,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         crate::check(context.interrupted)?;
         verify_exit_code = None;
         provider_terminal = false;
+        consult_request = None;
         verifier_custody = "not-started";
         outcome_round = round;
         stalled_secs = None;
@@ -1843,6 +1846,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                 break;
             }
             let timeouts = peer::route_timeouts(args, "peer-delegate", &route)?;
+            let terminal_answer = std::cell::RefCell::new(None);
             let result = plan
                 .as_ref()
                 .map_or(Ok(()), |bound| bound.check(context))
@@ -1859,7 +1863,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                         providers::OutputMode::Mixed(call),
                         &live_context,
                     ),
-                    None => providers::execute_with_fallback_env(
+                    None => providers::execute_with_fallback_output(
                         &mut route,
                         args.get("fallback-model"),
                         &prompt,
@@ -1868,10 +1872,11 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                         timeouts,
                         &repo,
                         &extra_env,
+                        providers::OutputMode::Terminal(&terminal_answer),
                         &live_context,
                     ),
                 });
-            let result = match result {
+            let mut result = match result {
                 Ok(r) => r,
                 Err(error) => {
                     code = error.code;
@@ -1884,6 +1889,20 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             };
             code = result.code;
             provider_terminal = result.complete && result.cleanup_complete == Some(true);
+            // Only an unseeded, non-mixed managed writer's terminal answer field
+            // can ask; a seeded repair has already spent the one question. An
+            // empty or absent terminal answer asks nothing, whatever it narrated.
+            if !read
+                && provider_terminal
+                && mixed_call.is_none()
+                && plan.as_ref().is_some_and(|bound| bound.seed().is_none())
+                && let Some(answer) = terminal_answer.take()
+            {
+                consult_request = crate::managed_consult::request(answer.as_bytes()).transpose();
+                if consult_request.is_some() {
+                    result.stdout = crate::managed_consult::withhold(&answer);
+                }
+            }
             if code == 0 && mixed_authorship_unproven(mixed_family, mixed_call.as_ref()) {
                 // Authorship is held before any Plan Review or integration.
                 code = 3;
@@ -2144,6 +2163,30 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         refs.set("panel_account", V::from(providers::panel_account(&route)));
     }
     transition(&repo, &attempt, attempt_state, refs, context)?;
+    // The request is bound to this exact result through its index row, whose
+    // digest the candidate binding carries; a malformed one is never bound.
+    let consult_ref = match consult_request.filter(|_| code == 0) {
+        Some(Ok(bytes)) => {
+            let path = artifact.with_extension("consult.json");
+            let sha256 = storage::hash(&bytes);
+            storage::write(&repo, &path, bytes, true, context.interrupted)?;
+            Some(obj([
+                ("path", path.to_string_lossy().into_owned().into()),
+                ("sha256", sha256.into()),
+            ]))
+        }
+        Some(Err(error)) => {
+            body.extend_from_slice(
+                format!(
+                    "\nManaged consultation request rejected: {}\n",
+                    error.message
+                )
+                .as_bytes(),
+            );
+            None
+        }
+        None => None,
+    };
     body.extend_from_slice(format!("\n## Exit\n\n{code}\n\n- outcome: {}\n- verification: {verified}\n- admission: pending\n",if no_change{"no_change"}else if code==0{"review"}else{"failed"}).as_bytes());
     let artifact_sha256 = storage::hash(&body);
     let patch_sha256 = storage::hash(&written_patch);
@@ -2198,6 +2241,9 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     }
     if let Some(plan) = &plan {
         index.set("plan_binding", plan.issued()?);
+        if let Some(reference) = consult_ref {
+            index.set("consult_request", reference);
+        }
         if let Some(seed) = plan.seed() {
             index.set("seed_patch_sha256", seed.sha256.as_str());
             index.set("seed_event_id", seed.event_id.as_str());

@@ -796,6 +796,7 @@ pub(crate) fn apply(args: &[OsString], ctx: &Context<'_>) -> Result<Output> {
             if source.is_file() {
                 let bytes = read(&source, 256 * 1024)?;
                 crate::skills::validate(&bytes, name, true)?;
+                crate::skills::strict_frontmatter(&bytes)?;
             }
         }
         if exists {
