@@ -493,15 +493,76 @@ fn sessions_stamp() -> String {
     )
 }
 
-fn codex_registry_stamp() -> String {
+fn account_registry_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map_or_else(
-            || "-".into(),
-            |path| oms_panel_core::cache::stamp(&path.join("oh-my-setting/provider-accounts.json")),
-        )
+        .map(|path| path.join("oh-my-setting"))
+}
+
+/// The allocator's own account-registry load, kept for route affinity so the
+/// shadow never reads or parses the registry itself. The loader reads blank,
+/// empty and some invalid files as absent, so each registry file's presence is
+/// observed (metadata only) just before and after that one load; bytes present
+/// on either side of a load that kept no section leave the evidence unresolved.
+struct RegistryEvidence {
+    loaded: std::result::Result<Option<routing::Accounts>, ()>,
+    main_present: bool,
+    claude_present: bool,
+}
+
+impl RegistryEvidence {
+    fn load() -> Self {
+        let present = || {
+            ["provider-accounts.json", "provider-accounts.claude.json"].map(|name| {
+                account_registry_dir().is_some_and(|dir| {
+                    !matches!(std::fs::symlink_metadata(dir.join(name)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                })
+            })
+        };
+        let [main, claude] = present();
+        let loaded = routing::Accounts::configured().map_err(drop);
+        let [main_after, claude_after] = present();
+        Self {
+            loaded,
+            main_present: main || main_after,
+            claude_present: claude || claude_after,
+        }
+    }
+
+    /// Whether the allocator configured accounts for `provider`; `None` when
+    /// registry bytes were present but its load failed or kept no section that
+    /// could hold the provider. With no registry file the allocator's reading
+    /// (no accounts, including a missing directory) stands.
+    fn configured(&self, provider: &str) -> Option<bool> {
+        let Ok(loaded) = &self.loaded else {
+            return (!self.main_present && !self.claude_present).then_some(false);
+        };
+        let has = loaded
+            .as_ref()
+            .is_some_and(|a| a.provider(provider).is_some());
+        // Present main bytes count as loaded only if some loaded section must
+        // have come from them; a Claude-only load may come from the legacy
+        // file instead. Unloaded main bytes stay unresolved for every
+        // provider, whatever a legacy binding holds; a main file that itself
+        // holds only Claude beside a legacy file is unresolved too.
+        let main_unloaded = self.main_present
+            && loaded
+                .as_ref()
+                .is_none_or(|a| self.claude_present && a.providers.keys().all(|p| p == "claude"));
+        // A present legacy file is evidence only through a loaded Claude section.
+        let legacy_dropped = provider == "claude" && self.claude_present && !has;
+        (!main_unloaded && !legacy_dropped).then_some(has)
+    }
+}
+
+fn codex_registry_stamp() -> String {
+    account_registry_dir().map_or_else(
+        || "-".into(),
+        |path| oms_panel_core::cache::stamp(&path.join("provider-accounts.json")),
+    )
 }
 
 pub(crate) fn snapshot_with(
@@ -1358,7 +1419,7 @@ pub(crate) fn routes_report(
 ) -> Result<Value> {
     let policy = policy(source)?;
     let owner = owner(options);
-    let (inputs, events_observed) =
+    let (inputs, events_observed, _) =
         routing_inputs(repo, Some(cwd), selected_room, Some(&owner), services, stop)?;
     // The resolver may use a non-Git directory for the existing preview. That
     // fallback does not establish repository-wide count evidence.
@@ -1536,7 +1597,7 @@ fn routing_inputs(
     owner_hint: Option<&str>,
     services: &dyn Services,
     stop: &AtomicBool,
-) -> Result<(routing::RoutingInputs, bool)> {
+) -> Result<(routing::RoutingInputs, bool, RegistryEvidence)> {
     let query_dir = repo.or(cwd).unwrap_or_else(|| Path::new("."));
     let raw = query(
         services,
@@ -1547,10 +1608,11 @@ fn routing_inputs(
     )?;
     let providers = raw.get("providers").unwrap_or(&raw);
     require(providers.is_array(), "provider catalog unavailable")?;
+    let registry = RegistryEvidence::load();
     let mut inputs = routing::RoutingInputs {
         installed: Some(Default::default()),
         owner_model: None,
-        accounts: routing::Accounts::configured().ok().flatten(),
+        accounts: registry.loaded.clone().ok().flatten(),
         ..Default::default()
     };
     for provider in rows(providers) {
@@ -1832,7 +1894,7 @@ fn routing_inputs(
     }
 
     inputs.status = metrics::collect_local(repo, &report_stub, None, now);
-    Ok((inputs, events_observed))
+    Ok((inputs, events_observed, registry))
 }
 
 fn dispatch_command(
@@ -1895,6 +1957,7 @@ fn dispatch_command(
     };
     let mut continued_account = None;
     let mut continued_provider = None;
+    let mut recorded = None;
     if options.has("continue")
         && let Some(defaults) = dispatch::continuation_defaults(
             repo,
@@ -1907,6 +1970,7 @@ fn dispatch_command(
             stop,
         )?
     {
+        recorded = Some(defaults.clone());
         if !options.has("dispatch") {
             role = defaults.role;
         }
@@ -1924,7 +1988,7 @@ fn dispatch_command(
         continued_account = defaults.account;
         continued_provider = defaults.provider;
     }
-    let (mut inputs, _) = routing_inputs(
+    let (mut inputs, _, registry) = routing_inputs(
         Some(repo),
         Some(execution),
         room(options).as_deref(),
@@ -1932,6 +1996,8 @@ fn dispatch_command(
         services,
         stop,
     )?;
+    let affinity_inputs =
+        (options.has("dry-run") && options.has("continue")).then(|| inputs.clone());
     let (target, flag_account) = route_target(options)?;
     // A continuation binding follows its recorded provider; an explicit `--to`
     // for another provider drops it, an explicit account always wins.
@@ -1977,6 +2043,7 @@ fn dispatch_command(
         )?;
     }
     routing::valid_route(&route.candidate)?;
+    let allocated = affinity_inputs.as_ref().map(|_| route.clone());
     let mut request = dispatch::DispatchRequest {
         route,
         task_id: std::mem::take(&mut task),
@@ -2010,7 +2077,39 @@ fn dispatch_command(
     if request.continue_task.is_some() {
         dispatch::continuation(repo, &mut request, &attempts, services, stop)?;
     }
-    output(dispatch::dispatch(repo, &request, services, stop)?)
+    let mut accepted = None;
+    let mut preview = dispatch::dispatch_resolving(repo, &request, services, stop, &mut accepted)?;
+    // Shadow only: computed after the preview is final, so argv, patch, scope
+    // and verifier never depend on it. `accepted` is the predecessor that
+    // preview's own continuation check resolved.
+    if let (Some(base), Some(accepted)) = (affinity_inputs, accepted) {
+        let overridden = ["to", "account", "model", "reasoning-effort"]
+            .into_iter()
+            .any(|flag| options.has(flag));
+        // Evidence is only what this allocation loaded: no second read.
+        preview["route_affinity"] = dispatch::route_affinity(
+            &accepted,
+            recorded.as_ref(),
+            overridden,
+            |provider| registry.configured(provider),
+            |tuple| match allocated {
+                // With a recorded binding and no override, the shadow's inputs
+                // are exactly this allocation's: reuse its route, not reallocate.
+                Some(route) if tuple.account.is_some() => Ok(route),
+                _ => dispatch::affinity_shadow(
+                    &policy,
+                    &owner,
+                    &role,
+                    workload.as_deref(),
+                    &access,
+                    purpose.as_deref(),
+                    &base,
+                    tuple,
+                ),
+            },
+        );
+    }
+    output(preview)
 }
 fn salvage_command(
     repo: &Path,

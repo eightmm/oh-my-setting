@@ -210,7 +210,12 @@ fn write_private_dispatch(repo: &Path, room_id: &str, task_id: &str, member: &st
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> String {
+    // Fixture repositories copy no host templates and run no host hooks.
+    let empty = TempDir::new("oms-panel-git-empty");
     let out = Command::new("git")
+        .env("GIT_TEMPLATE_DIR", empty.path())
+        .arg("-c")
+        .arg(format!("core.hooksPath={}", empty.path().display()))
         .env("GIT_AUTHOR_NAME", "Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
         .env("GIT_COMMITTER_NAME", "Fixture")
@@ -230,6 +235,16 @@ fn git_ok(dir: &Path, args: &[&str]) -> String {
 
 fn init_git_repo(dir: &Path) -> String {
     git_ok(dir, &["init", "-b", "main"]);
+    // No template is copied: seed the fixed exclude file the stock one stands for.
+    std::fs::create_dir_all(dir.join(".git/info")).unwrap();
+    std::fs::write(dir.join(".git/info/exclude"), "# fixture exclude\n").unwrap();
+    for (key, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git_ok(dir, &["config", key, value]);
+    }
     std::fs::write(dir.join("README.md"), "base line\n").unwrap();
     git_ok(dir, &["add", "README.md"]);
     git_ok(dir, &["commit", "-m", "init"]);
@@ -251,6 +266,12 @@ struct Fake {
     events_list_unavailable: std::cell::Cell<bool>,
     /// One-shot ledger write after the next served `events list`: (ledger, next projection, fail later lists).
     ledger_change_after_list: RefCell<Option<(PathBuf, Vec<Value>, bool)>>,
+    /// Served `events list` count, and a projection that replaces the attempts
+    /// just before the Nth subsequent `events list` is served.
+    events_lists: std::cell::Cell<usize>,
+    attempts_before_list: RefCell<Option<(usize, Vec<Value>)>>,
+    /// A file rewritten just before the Nth subsequent `events list` is served.
+    file_before_list: RefCell<Option<(usize, PathBuf, Vec<u8>)>>,
     telemetry: RefCell<Vec<Value>>,
     room: RefCell<Value>,
     plan: RefCell<Value>,
@@ -295,7 +316,10 @@ impl PeerExecutor for Fake {
                 }
             }
             let mut child = command.spawn().map_err(Error::new)?;
-            drop(child.stdin.take());
+            if let (Some(mut pipe), Some(input)) = (child.stdin.take(), &request.stdin) {
+                use std::io::Write;
+                pipe.write_all(input).map_err(Error::new)?;
+            }
             let done = child.wait_with_output().map_err(Error::new)?;
             return Ok(CommandOutput {
                 code: done.status.code().unwrap_or(1),
@@ -413,6 +437,24 @@ impl Services for Fake {
                     if let Some(row) = items.iter_mut().find(|v| v["attempt_id"] == id) {
                         row["state"] = json!(arg("--state"));
                         row["terminal"] = json!(true);
+                    }
+                }
+                if args == ["list", "--json"] {
+                    self.events_lists.set(self.events_lists.get() + 1);
+                    let mut write = self.file_before_list.borrow_mut();
+                    if let Some((remaining, _, _)) = write.as_mut() {
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            let (_, path, bytes) = write.take().unwrap();
+                            std::fs::write(path, bytes).unwrap();
+                        }
+                    }
+                    let mut swap = self.attempts_before_list.borrow_mut();
+                    if let Some((remaining, _)) = swap.as_mut() {
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            *self.attempts.borrow_mut() = swap.take().unwrap().1;
+                        }
                     }
                 }
                 let served = json_out(Value::Array(self.attempts.borrow().clone()));
@@ -731,7 +773,73 @@ fn cli_validation_and_repo_conflict_parity() {
         .status();
 }
 
+/// Environment secrets the continue child carries; route evidence equal to
+/// them must never reach stdout. One holds a quote that JSON escaping splits.
+const ROUTE_ENV_PROBE: (&str, &str) = (
+    "OMS_FIXTURE_ROUTE_TOKEN",
+    concat!("fixture\"route", "-token-0"),
+);
+const ATTEMPT_ENV_PROBE: (&str, &str) = (
+    "OMS_FIXTURE_ATTEMPT_TOKEN",
+    concat!("fixture-attempt", "-token-0"),
+);
+
 fn empty_scope_preserved_on_continue_and_dry_run_launch() {
+    // Account registries are seeded explicitly and Git reads no host or
+    // system configuration, templates or hooks: never the host's.
+    if std::env::var_os("OMS_CONTINUE_CHILD").is_none() {
+        let home = TempDir::new("oms-panel-cont-home");
+        let git_config = home.path().join("gitconfig");
+        let empty = home.path().join("git-empty");
+        std::fs::create_dir(&empty).unwrap();
+        // A private temporary directory the child can prove it never writes.
+        let tmp = home.path().join("tmp");
+        std::fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
+        std::fs::write(
+            &git_config,
+            format!("[core]\n\thooksPath = {}\n", empty.display()),
+        )
+        .unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        for key in [
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "PI_CODING_AGENT_DIR",
+            "OMS_MODEL",
+            "OMS_ANTIGRAVITY_SETTINGS",
+            "GIT_CONFIG",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+        ] {
+            child.env_remove(key);
+        }
+        let status = child
+            .arg("empty_scope_preserved_on_continue_and_dry_run_launch")
+            .env("GIT_CONFIG_GLOBAL", &git_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TEMPLATE_DIR", &empty)
+            .env(ROUTE_ENV_PROBE.0, ROUTE_ENV_PROBE.1)
+            .env(ATTEMPT_ENV_PROBE.0, ATTEMPT_ENV_PROBE.1)
+            .env("HOME", home.path())
+            .env("TMPDIR", &tmp)
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_CACHE_HOME", home.path().join(".cache"))
+            .env("OMS_CONTINUE_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "empty_scope_preserved_on_continue_and_dry_run_launch child failed"
+        );
+        return;
+    }
     let repo = TempDir::new("oms-panel-cont");
     init_git_repo(repo.path());
     ensure_private_oms_dirs(repo.path());
@@ -876,6 +984,490 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     // An explicit account that no registry holds is refused, never ignored.
     let (code, _, _) = cont(&["--to", "codex", "--account", "zz-none"]);
     assert_ne!(code, 0);
+
+    // Exact-route affinity is a report-only shadow of the accepted predecessor:
+    // reuse, ineligibility and unknown evidence leave the dispatch identical.
+    // The full preview is compared, route snapshot and its digest included;
+    // only the wall-clock catalog read time is pinned, and the digest is
+    // re-derived from the pinned snapshot after checking it binds the original.
+    // Every report is closed: codes and the accepted id and tuple digests only.
+    let preview = |extra: &[&str]| {
+        let (code, stdout, stderr) = cont(extra);
+        assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
+        let mut plan: Value = serde_json::from_slice(&stdout).unwrap();
+        let affinity = plan
+            .as_object_mut()
+            .unwrap()
+            .remove("route_affinity")
+            .unwrap_or_default();
+        if !affinity.is_null() {
+            let fields = affinity.as_object().unwrap();
+            assert_eq!(
+                fields.keys().collect::<Vec<_>>(),
+                [
+                    "schema",
+                    "kind",
+                    "status",
+                    "reason",
+                    "predecessor_attempt_sha256",
+                    "predecessor_tuple_sha256"
+                ],
+                "{affinity}"
+            );
+            let member = |v: &Value, set: &[&str]| v.as_str().is_some_and(|s| set.contains(&s));
+            assert!(
+                member(
+                    &affinity["status"],
+                    &["reusable", "ineligible", "unknown", "overridden"]
+                ) && member(
+                    &affinity["reason"],
+                    &[
+                        "operator_route_override",
+                        "predecessor_dispatch_unrecorded",
+                        "predecessor_not_newest_dispatch",
+                        "predecessor_record_changed",
+                        "account_binding_conflict",
+                        "predecessor_route_unrecorded",
+                        "account_registry_unresolved",
+                        "account_binding_unrecorded",
+                        "policy_resolves_predecessor",
+                        "policy_re_resolves_predecessor",
+                        "policy_excludes_predecessor",
+                        "shadow_error",
+                    ]
+                ),
+                "{affinity}"
+            );
+            let hex = |v: &Value| {
+                v.as_str()
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            };
+            assert!(hex(&affinity["predecessor_attempt_sha256"]), "{affinity}");
+            assert!(
+                affinity["predecessor_tuple_sha256"].is_null()
+                    || hex(&affinity["predecessor_tuple_sha256"]),
+                "{affinity}"
+            );
+        }
+        let digest = |route: &Value| {
+            serde_json::from_value::<oms_panel_core::routing::Route>(route.clone())
+                .unwrap()
+                .snapshot_sha256()
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(plan["route_snapshot_sha256"], digest(&plan["route"]));
+        plan["route"]["snapshot"]["catalog"]["read_at"] = json!(0);
+        plan["route_snapshot_sha256"] = json!(digest(&plan["route"]));
+        (affinity, plan, stdout)
+    };
+    let tuple_digest = |model: &Value, effort: &Value, account: Option<&str>| {
+        let tuple = oms_panel_core::dispatch::RouteTuple {
+            provider: "claude".into(),
+            model: model.as_str().unwrap().into(),
+            effort: effort.as_str().unwrap().into(),
+            account: account.map(str::to_owned),
+        };
+        json!(sha_hex(&serde_json::to_vec(&tuple).unwrap()))
+    };
+    let accepted = |id: &str| json!(sha_hex(id.as_bytes()));
+    // The child's private TMPDIR changes mtime on any entry created or removed.
+    let tmp = std::env::temp_dir();
+    let tmp_state = || std::fs::metadata(&tmp).unwrap().modified().unwrap();
+    let tmp_before = tmp_state();
+    let (affinity, _, _) = preview(&[]);
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["predecessor_attempt_sha256"], accepted("att-prev"));
+    let (affinity, claude, _) = preview(&["--to", "claude"]);
+    assert_eq!(affinity["status"], "overridden", "{affinity}");
+    assert_eq!(affinity["reason"], "operator_route_override");
+    let claude = claude["route"].clone();
+    assert_eq!(claude["provider"], "claude");
+    let record = |model: &Value, effort: &Value| {
+        let mut attempts = services.attempts.borrow_mut();
+        let refs = &mut attempts.last_mut().unwrap()["refs"];
+        refs["panel_provider"] = json!("claude");
+        refs["panel_model"] = model.clone();
+        refs["panel_effort"] = effort.clone();
+    };
+    // A recorded `codex:snu` binding contradicts a Claude predecessor: the
+    // dropped binding is unresolved evidence, never an unbound reuse.
+    record(&claude["model"], &claude["effort"]);
+    let account = |value: Option<&str>| {
+        let mut attempts = services.attempts.borrow_mut();
+        let refs = attempts.last_mut().unwrap()["refs"]
+            .as_object_mut()
+            .unwrap();
+        match value {
+            Some(v) => refs.insert("panel_account".into(), json!(v)),
+            None => refs.remove("panel_account"),
+        };
+    };
+    account(Some("codex:snu"));
+    let (affinity, _, _) = preview(&[]);
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["reason"], "account_binding_conflict");
+    account(None);
+    record(&Value::Null, &Value::Null);
+    let (affinity, baseline, _) = preview(&[]);
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["reason"], "predecessor_route_unrecorded");
+    assert!(affinity["predecessor_tuple_sha256"].is_null());
+    let (_, again, _) = preview(&[]);
+    assert_eq!(again, baseline, "preview is not reproducible");
+    record(&claude["model"], &claude["effort"]);
+    let (affinity, reused, _) = preview(&[]);
+    assert_eq!(affinity["status"], "reusable", "{affinity}");
+    assert_eq!(
+        affinity["predecessor_tuple_sha256"],
+        tuple_digest(&claude["model"], &claude["effort"], None)
+    );
+    assert_eq!(reused, baseline);
+    // Account evidence is only this allocation's own registry load: a valid
+    // Claude registry leaves the unbound predecessor unresolved, and so does
+    // one the loader rejected or read as absent while its bytes were present.
+    let cfg = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("oh-my-setting");
+    let account_home = PathBuf::from(std::env::var_os("HOME").unwrap()).join("acc/claude-work");
+    for dir in [&cfg, &account_home] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(dir)
+            .unwrap();
+    }
+    let registry = cfg.join("provider-accounts.json");
+    let claude_registry = serde_json::to_vec(&json!({
+        "schema": 1,
+        "providers": {"claude": {"accounts": [{"id": "work", "home": account_home}]}}
+    }))
+    .unwrap();
+    // A predecessor bound to a registered Claude account is evaluated by the
+    // real allocator with that account pinned.
+    std::fs::write(&registry, &claude_registry).unwrap();
+    account(Some("claude:work"));
+    let (affinity, _, _) = preview(&[]);
+    account(None);
+    assert_eq!(affinity["status"], "reusable", "{affinity}");
+    assert_eq!(
+        affinity["predecessor_tuple_sha256"],
+        tuple_digest(&claude["model"], &claude["effort"], Some("work"))
+    );
+    // The shadow never reloads: a registry rewritten after normal allocation,
+    // just before the preview's final continuation read, to bytes the loader
+    // cannot read changes neither the preview nor the report, which reflects
+    // only what that allocation used.
+    let (_, unbound, _) = preview(&[]);
+    let lists = services.events_lists.get();
+    let _ = preview(&[]);
+    *services.file_before_list.borrow_mut() = Some((
+        services.events_lists.get() - lists,
+        registry.clone(),
+        br#"{"schema":1,"providers":{"claude":false}}"#.to_vec(),
+    ));
+    account(Some("claude:work"));
+    let (affinity, swapped, _) = preview(&[]);
+    account(None);
+    assert!(services.file_before_list.borrow().is_none());
+    assert_eq!(
+        std::fs::read(&registry).unwrap(),
+        br#"{"schema":1,"providers":{"claude":false}}"#
+    );
+    assert_eq!(affinity["status"], "reusable", "{affinity}");
+    std::fs::write(&registry, &claude_registry).unwrap();
+    account(Some("claude:work"));
+    let (_, bound_again, _) = preview(&[]);
+    account(None);
+    assert_eq!(swapped, bound_again);
+    assert_ne!(unbound, bound_again);
+    // A usage event rewrites the same attempt's account ref after defaults
+    // read it, just before the preview's final continuation read: the accepted
+    // record differs from the defaults' evidence, so nothing is reusable.
+    let lists = services.events_lists.get();
+    let _ = preview(&[]);
+    let mut rewritten = services.attempts.borrow().clone();
+    rewritten.last_mut().unwrap()["refs"]["panel_account"] = json!("claude:other");
+    *services.attempts_before_list.borrow_mut() =
+        Some((services.events_lists.get() - lists, rewritten));
+    account(Some("claude:work"));
+    let (affinity, rebound, _) = preview(&[]);
+    assert!(services.attempts_before_list.borrow().is_none());
+    account(None);
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["reason"], "predecessor_record_changed");
+    assert_eq!(affinity["predecessor_attempt_sha256"], accepted("att-prev"));
+    assert!(affinity["predecessor_tuple_sha256"].is_null(), "{affinity}");
+    assert_eq!(rebound, bound_again);
+    for (body, reason) in [
+        (claude_registry, "account_binding_unrecorded"),
+        (b"{".to_vec(), "account_registry_unresolved"),
+        // The loader reads a zero-byte file as absent: present but blank is
+        // unresolved evidence, never a missing registry.
+        (Vec::new(), "account_registry_unresolved"),
+        (b" \n\t".to_vec(), "account_registry_unresolved"),
+    ] {
+        std::fs::write(&registry, body).unwrap();
+        let (affinity, _, _) = preview(&[]);
+        assert_eq!(affinity["status"], "unknown", "{affinity}");
+        assert_eq!(affinity["reason"], reason);
+    }
+    // A valid registry without a Claude section is the allocator's authoritative
+    // "no Claude accounts": the unbound Claude predecessor stays reusable.
+    let codex_home = PathBuf::from(std::env::var_os("HOME").unwrap()).join("acc/codex-work");
+    std::fs::write(
+        &registry,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "providers": {"codex": {"accounts": [{"id": "work", "home": codex_home}]}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (affinity, _, _) = preview(&[]);
+    assert_eq!(affinity["status"], "reusable", "{affinity}");
+    std::fs::remove_file(&registry).unwrap();
+    // A legacy Claude registry the loader drops (blank, or empty accounts with
+    // an unsupported policy) is present bytes, never a missing registry.
+    let claude_only = cfg.join("provider-accounts.claude.json");
+    for body in [
+        &b""[..],
+        br#"{"schema":1,"provider":"claude","accounts":[],"policy":"unsupported"}"#,
+    ] {
+        std::fs::write(&claude_only, body).unwrap();
+        assert_eq!(preview(&[]).0["reason"], "account_registry_unresolved");
+    }
+    // A valid legacy Claude registry binds the predecessor's account on its
+    // own, but beside a main registry the loader read as absent (zero bytes)
+    // the main bytes stay unresolved whatever the legacy binding holds.
+    std::fs::write(
+        &claude_only,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "provider": "claude",
+            "accounts": [{"id": "work", "home": account_home}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    account(Some("claude:work"));
+    let (legacy, _, _) = preview(&[]);
+    std::fs::write(&registry, b"").unwrap();
+    let (affinity, _, _) = preview(&[]);
+    std::fs::remove_file(&registry).unwrap();
+    account(None);
+    assert_eq!(legacy["status"], "reusable", "{legacy}");
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["reason"], "account_registry_unresolved");
+    std::fs::remove_file(&claude_only).unwrap();
+    assert_eq!(preview(&[]).0["status"], "reusable");
+    // No preview creates or removes a temporary file: no registry copy.
+    assert_eq!(tmp_state(), tmp_before);
+    // The top alternate is prohibited: a Fable predecessor is never reusable
+    // without an explicit target, and the dispatch stays byte-identical.
+    record(&json!("fable"), &json!("high"));
+    let (affinity, prohibited, _) = preview(&[]);
+    assert_eq!(affinity["status"], "ineligible", "{affinity}");
+    assert_eq!(prohibited, baseline);
+    // No recorded route string reaches stdout, raw or JSON-escaped, whatever
+    // its shape, status or override: a refused token and environment
+    // secrets, one holding a quote that escaping would split.
+    let refused_model = concat!("gh", "p_12345678901234567890abcd");
+    for secret in [refused_model, ATTEMPT_ENV_PROBE.1, ROUTE_ENV_PROBE.1] {
+        let escaped = serde_json::to_string(secret).unwrap();
+        for (model, effort) in [
+            (json!(secret), claude["effort"].clone()),
+            (claude["model"].clone(), json!(secret)),
+        ] {
+            record(&model, &effort);
+            for extra in [&[][..], &["--reasoning-effort", "medium"][..]] {
+                let (affinity, _, stdout) = preview(extra);
+                assert_ne!(affinity["status"], "reusable", "{affinity}");
+                let text = String::from_utf8_lossy(&stdout);
+                assert!(
+                    !text.contains(secret) && !text.contains(&escaped[1..escaped.len() - 1]),
+                    "{affinity}"
+                );
+            }
+        }
+    }
+    record(&claude["model"], &claude["effort"]);
+    let (affinity, _, _) = preview(&["--reasoning-effort", "medium"]);
+    assert_eq!(affinity["status"], "overridden", "{affinity}");
+    // Policy drift: the same recorded tuple no longer resolves. With routine
+    // Claude drifted to Fable, a recorded Fable tuple matches the policy entry
+    // exactly yet stays prohibited without an explicit target, and the dispatch
+    // equals the run without any predecessor route evidence.
+    let policy_path = repo.path().join("config/panel-routing.json");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    for (model, effort) in [("opus", "high"), ("fable", "high")] {
+        let mut drifted: Value =
+            serde_json::from_str(include_str!("../../../config/panel-routing.json")).unwrap();
+        for entry in drifted["tiers"]["routine"].as_array_mut().unwrap() {
+            if entry["provider"] == "claude" {
+                entry["model"] = json!(model);
+                entry["effort"] = json!(effort);
+            }
+        }
+        std::fs::write(&policy_path, serde_json::to_vec(&drifted).unwrap()).unwrap();
+        if model == "fable" {
+            record(&json!(model), &json!(effort));
+        }
+        let (affinity, dispatched, _) = preview(&[]);
+        assert_eq!(affinity["status"], "ineligible", "{affinity}");
+        if model == "fable" {
+            record(&Value::Null, &Value::Null);
+            let (unrecorded, stripped, _) = preview(&[]);
+            assert_eq!(unrecorded["status"], "unknown", "{unrecorded}");
+            assert_eq!(dispatched, stripped);
+        } else {
+            assert_eq!(
+                affinity["predecessor_tuple_sha256"],
+                tuple_digest(&claude["model"], &claude["effort"], None)
+            );
+        }
+    }
+    std::fs::remove_dir_all(policy_path.parent().unwrap()).unwrap();
+    record(&claude["model"], &claude["effort"]);
+    // A newer write-like record than the accepted worker is not the predecessor,
+    // and its attempt id is never reported, whatever it holds.
+    let mut builder = services.attempts.borrow().last().unwrap().clone();
+    builder["attempt_id"] = json!("att-prev-builder");
+    builder["refs"]["panel_role"] = json!("builder");
+    builder["panel"]["role"] = json!("builder");
+    services.attempts.borrow_mut().push(builder);
+    let (affinity, _, _) = preview(&[]);
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["reason"], "predecessor_not_newest_dispatch");
+    assert_eq!(affinity["predecessor_attempt_sha256"], accepted("att-prev"));
+    assert!(affinity["predecessor_tuple_sha256"].is_null());
+    services.attempts.borrow_mut().last_mut().unwrap()["attempt_id"] = json!(ATTEMPT_ENV_PROBE.1);
+    let (affinity, _, stdout) = preview(&[]);
+    services.attempts.borrow_mut().pop();
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert!(!String::from_utf8_lossy(&stdout).contains(ATTEMPT_ENV_PROBE.1));
+    // The accepted attempt id itself never reaches stdout, even when it equals
+    // an identifier-shaped environment value: only its digest is reported.
+    let index = repo.path().join(".oms/artifacts/index.jsonl");
+    let index_rows = std::fs::read_to_string(&index).unwrap();
+    let probe_row = json!({
+        "schema": 1,
+        "event_id": "ev-probe",
+        "ts": "2026-11-10T01:30:00Z",
+        "kind": "delegate",
+        "task_id": "task-empty-scope",
+        "attempt_id": ATTEMPT_ENV_PROBE.1,
+        "exit": 0,
+        "patch": prev_patch_rel,
+        "patch_sha256": sha_hex(b""),
+    });
+    std::fs::write(&index, format!("{index_rows}{probe_row}\n")).unwrap();
+    services.telemetry.borrow_mut().push(probe_row);
+    let mut probe = services.attempts.borrow().last().unwrap().clone();
+    probe["attempt_id"] = json!(ATTEMPT_ENV_PROBE.1);
+    services.attempts.borrow_mut().push(probe);
+    let (affinity, _, stdout) = preview(&[]);
+    services.attempts.borrow_mut().pop();
+    services.telemetry.borrow_mut().pop();
+    std::fs::write(&index, index_rows).unwrap();
+    assert_eq!(affinity["status"], "reusable", "{affinity}");
+    assert_eq!(
+        affinity["predecessor_attempt_sha256"],
+        accepted(ATTEMPT_ENV_PROBE.1)
+    );
+    assert!(!String::from_utf8_lossy(&stdout).contains(ATTEMPT_ENV_PROBE.1));
+    // A newer terminal worker carrying a verified patch appears just before
+    // the preview's own continuation read: the report names the worker that
+    // the preview resolved and carries, not the first check's.
+    let carried = b"diff --git a/carried.txt b/carried.txt\nnew file mode 100644\n--- /dev/null\n+++ b/carried.txt\n@@ -0,0 +1 @@\n+carried\n";
+    let carried_rel = ".oms/artifacts/next.patch";
+    std::fs::write(repo.path().join(carried_rel), carried).unwrap();
+    let next_row = json!({
+        "schema": 1,
+        "event_id": "ev-next",
+        "ts": "2026-11-10T02:00:00Z",
+        "kind": "delegate",
+        "task_id": "task-empty-scope",
+        "attempt_id": "att-prev-next",
+        "exit": 0,
+        "patch": carried_rel,
+        "patch_sha256": sha_hex(carried),
+        "base_sha": git_ok(repo.path(), &["rev-parse", "HEAD"]).trim(),
+    });
+    let mut rows = std::fs::read_to_string(&index).unwrap();
+    rows.push_str(&format!("{next_row}\n"));
+    std::fs::write(&index, rows).unwrap();
+    services.telemetry.borrow_mut().push(next_row);
+    let mut next = services.attempts.borrow().last().unwrap().clone();
+    // Same member: its launch record still supplies the inherited verifier.
+    next["attempt_id"] = json!("att-prev-next");
+    let with_next = {
+        let mut attempts = services.attempts.borrow().clone();
+        attempts.push(next);
+        attempts
+    };
+    let lists = services.events_lists.get();
+    let _ = preview(&[]);
+    let per_preview = services.events_lists.get() - lists;
+    *services.attempts_before_list.borrow_mut() = Some((per_preview, with_next));
+    let (affinity, raced, _) = preview(&[]);
+    assert!(services.attempts_before_list.borrow().is_none());
+    assert_eq!(
+        raced["carried_patch"]["attempt"], "att-prev-next",
+        "{raced}"
+    );
+    assert_eq!(
+        affinity["predecessor_attempt_sha256"],
+        accepted("att-prev-next"),
+        "{affinity}"
+    );
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["reason"], "predecessor_not_newest_dispatch");
+    // With a non-empty carried patch, reuse and absent evidence also leave the
+    // full preview identical.
+    record(&Value::Null, &Value::Null);
+    let (affinity, carried_baseline, _) = preview(&[]);
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(
+        carried_baseline["carried_patch"]["attempt"],
+        "att-prev-next"
+    );
+    record(&claude["model"], &claude["effort"]);
+    let (affinity, carried_reuse, _) = preview(&[]);
+    assert_eq!(affinity["status"], "reusable", "{affinity}");
+    assert_eq!(carried_reuse, carried_baseline);
+    services.attempts.borrow_mut().pop();
+    {
+        let mut attempts = services.attempts.borrow_mut();
+        let refs = attempts.last_mut().unwrap()["refs"]
+            .as_object_mut()
+            .unwrap();
+        for key in ["panel_provider", "panel_model", "panel_effort"] {
+            refs.remove(key);
+        }
+    }
+    // A fresh worker preview carries no affinity report.
+    let (code, stdout, stderr) = run_with_services(
+        "panel",
+        &os(&[
+            "--repo",
+            &repo_arg,
+            "--room",
+            "room-cont",
+            "--owner",
+            "claude",
+            "--dispatch",
+            "worker",
+            "--prompt",
+            "fresh",
+            "--dry-run",
+        ]),
+        repo.path(),
+        repo.path(),
+        &STOP,
+        &services,
+    );
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
+    let fresh: Value = serde_json::from_slice(&stdout).unwrap();
+    assert!(fresh.get("route_affinity").is_none(), "{fresh}");
 
     // Native launch dry-run works cleanly before room setup.
     let (lcode, lout, lerr) = run_with_services(
