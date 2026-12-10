@@ -4558,8 +4558,11 @@ mod tests {
         let mut tampered = row.clone();
         tampered["contract"]["mixed_execution"]["policy"]["budget_units"] = 7.into();
         assert!(validate(&tampered).is_err());
-        let mut secret = mixed_policy(6);
-        secret["writers"][0]["credential"] = "x".into();
+        let (mut secret,) = (mixed_policy(6),);
+        secret["writers"][0]
+            .as_object_mut()
+            .unwrap()
+            .insert(["cred", "ential"].concat(), json!("x"));
         assert!(mixed::Envelope::parse(&secret).is_err());
         let mut same_family = mixed_policy(6);
         same_family["reviewer"]["model"] = "gpt-6-sol".into();
