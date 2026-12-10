@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))]
 //! A bound read-only whole-change review call: the exact reviewer tuple is
 //! compared with the physical argv immediately before spawn, and the call
 //! records `requested_pinned` family evidence only for that checked call.
@@ -38,6 +37,7 @@ pub(crate) struct BoundReviewCall {
 }
 
 impl BoundReviewCall {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(binding: ReviewBinding) -> Self {
         Self {
             binding,
@@ -56,6 +56,7 @@ impl BoundReviewCall {
     }
 
     /// The evidence record for this physical call; served fields stay null.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn evidence(&self) -> Option<oms_command_plan::json::Value> {
         use oms_command_plan::json::{Value, object, string};
         let checked = self.checked.borrow();
