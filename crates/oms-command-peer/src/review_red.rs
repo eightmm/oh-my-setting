@@ -83,6 +83,7 @@ fn command(
                                 || s.starts_with("OMS_APPROVAL_")
                                 || s.starts_with("OMS_LANDING_")
                                 || s.starts_with("OMS_LEASE_")
+                                || crate::process::OWNER_ONLY_ENV.contains(&s)
                         })
                         .then_some(key)
                 })

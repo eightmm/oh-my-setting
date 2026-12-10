@@ -944,6 +944,7 @@ impl<'a> ControlServices<'a> {
         let mut spawn = Spawn::new(scope, argv, command.wall, command.output_limit)
             .cwd(&command.cwd)
             .environment(command.environment.clone());
+        spawn.stdin = command.input.clone();
         if scope == Scope::ProcessGroup {
             spawn = spawn.terminate_grace(Duration::from_secs(5));
         }
@@ -2049,9 +2050,14 @@ impl oms_command_landing::Services for ControlServices<'_> {
             request.wall,
             VERIFY_OUTPUT_LIMIT,
         );
-        let spawn = spawn
+        let mut spawn = spawn
             .cwd(&request.cwd)
             .environment(request.environment.clone());
+        // A landing verifier never holds the autopilot owner's identity.
+        spawn.remove_environment = ["OMS_AUTOPILOT_OWNER_ID", "OMS_PLAN_REPAIR_ADVICE_SHA256"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
         let child = self
             .run_supervised(spawn, interrupted)
             .map_err(|e| oms_command_landing::Error::new(2, e))?;

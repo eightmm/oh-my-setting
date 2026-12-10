@@ -1470,6 +1470,9 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             "review claims",
             &review_claims(&seed.feedback, std::slice::from_ref(&repo))?,
         )?;
+        if let Some(advice) = &seed.advice {
+            prompt.untrusted("history", "peer", "consultation advice", advice)?;
+        }
     } else if args.has("review-artifact") {
         let review = args.path("review-artifact", context.cwd);
         // The reviewed tree sits under the repository holding .oms/artifacts/review.

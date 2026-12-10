@@ -18,6 +18,8 @@ const UNKNOWN: &str =
     "candidate dispatch outcome unknown; preserve custody and reconcile the reserved operation";
 const CONSULT: &str = "autopilot-candidate-consult-request";
 const CONSULT_KIND: &str = "managed-write-consult";
+const CONSULT_RESERVED: &str = "autopilot-candidate-consult-reserved";
+const CONSULT_SETTLED: &str = "autopilot-candidate-consult-settled";
 
 pub(crate) struct Hold {
     pub reason: &'static str,
@@ -589,7 +591,12 @@ fn resume_repair(
         UNKNOWN,
     )?;
     let original = check_repair_review(ctx, intent, &rows)?;
-    consult_eligibility(ctx, intent, &original, selected, &rows)?;
+    if consult_eligibility(ctx, intent, &original, selected, &rows)? {
+        // The eligible decision row was appended after `rows` was read. Advice
+        // reaches the repair only through the answered settlement row the
+        // sealed repair loader joins to this reserved operation.
+        managed_consult(ctx, intent, &original, &ctx.rows(PROGRESS)?)?;
+    }
     let feedback = &intent["finding"];
     let digest = value::text(feedback, "sha256");
     if selected["state"] == "review" {
@@ -712,7 +719,7 @@ fn consult_eligibility(
     original: &CandidateBinding,
     selected: &Value,
     rows: &[Value],
-) -> Result<()> {
+) -> Result<bool> {
     let binding = &intent["binding"];
     let repair_op = value::text(intent, "operation_id");
     let index = ctx.rows(INDEX)?;
@@ -724,14 +731,14 @@ fn consult_eligibility(
     let Some((row, reference)) =
         row.and_then(|row| Some((row, &row["consult_request"])).filter(|(_, r)| !r.is_null()))
     else {
-        return Ok(());
+        return Ok(false);
     };
     let prior = rows.iter().rfind(|r| {
         r["kind"] == CONSULT
             && r["owner_id"] == ctx.owner_id.as_str()
             && r["repair_operation_id"] == repair_op
     });
-    let held = |row: &Value| -> Result<()> {
+    let held = |row: &Value| -> Result<bool> {
         if row["decision"] == "held" {
             Err(Error::new(
                 3,
@@ -741,7 +748,7 @@ fn consult_eligibility(
                 ),
             ))
         } else {
-            Ok(())
+            Ok(row["decision"] == "eligible")
         }
     };
     if let Some(prior) = prior.filter(|prior| prior["decision"] == "held") {
@@ -916,6 +923,457 @@ fn consult_eligibility(
     let _lock = ctx.lock(PROGRESS)?;
     ctx.append(PROGRESS, &decision)?;
     held(&decision)
+}
+
+/// Evidence the owner selects for the peer from the checked candidate: the
+/// sealed finding's located summaries and the candidate patch's file stat and
+/// leading excerpt, each bounded. The bytes derive only from sealed, digest-
+/// checked records, so a replayed reservation rebuilds the identical prompt.
+const EVIDENCE_BYTES: usize = 8 * 1024;
+
+fn consult_evidence(ctx: &Context<'_>, intent: &Value, original: &CandidateBinding) -> String {
+    let mut evidence = String::from("Sealed reviewer finding:\n");
+    let finding = ctx
+        .store
+        .read(value::text(&intent["finding"], "path"), 64 * 1024)
+        .ok()
+        .and_then(|raw| value::parse(&raw).ok())
+        .unwrap_or(Value::Null);
+    for item in finding["findings"].as_array().into_iter().flatten().take(8) {
+        let summary: String = value::text(item, "summary").chars().take(400).collect();
+        evidence.push_str(&format!(
+            "- {}:{} [{}] {}\n",
+            value::text(item, "file"),
+            item["line"],
+            value::text(item, "severity"),
+            summary
+        ));
+    }
+    let patch = String::from_utf8_lossy(original.patch());
+    evidence.push_str("\nCandidate diff stat:\n");
+    let mut stat: Vec<(String, usize, usize)> = Vec::new();
+    for line in patch.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            stat.push((path.to_owned(), 0, 0));
+        } else if let Some(last) = stat.last_mut() {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                last.1 += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                last.2 += 1;
+            }
+        }
+    }
+    for (path, added, removed) in stat.iter().take(32) {
+        evidence.push_str(&format!("{path} +{added} -{removed}\n"));
+    }
+    evidence.push_str("\nCandidate diff excerpt:\n");
+    let room = EVIDENCE_BYTES.saturating_sub(evidence.len());
+    let mut cut = patch.len().min(room);
+    while !patch.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    evidence.push_str(&patch[..cut]);
+    if cut < patch.len() {
+        evidence.push_str("\n[excerpt truncated]\n");
+    }
+    let mut end = evidence.len().min(EVIDENCE_BYTES + 64);
+    while !evidence.is_char_boundary(end) {
+        end -= 1;
+    }
+    evidence.truncate(end);
+    evidence
+}
+
+/// Checks that decide, before any peer call is spent, whether the advice can
+/// still reach its repair: the owner records live in this checkout, the repair
+/// unit is reserved, the fresh Review fits the budget and has independent
+/// routes, the original writer route resolves unchanged, and the outbound
+/// prompt passes the scrubber. `Some(reason)` is a decline to ordinary repair.
+/// Review capacity is checked, not reserved: the receipt's budget is spent
+/// only by this owner, which holds the controller lock and runs the consult,
+/// the already-reserved repair unit and its fresh Review serially, so nothing
+/// can spend it between this check and that Review. Replay re-runs the check.
+fn consult_preflight(
+    ctx: &Context<'_>,
+    intent: &Value,
+    original: &CandidateBinding,
+    rows: &[Value],
+    prompt: &str,
+) -> Result<Option<&'static str>> {
+    let binding = &intent["binding"];
+    if ctx.state.canonicalize().ok() != ctx.repo.canonicalize().ok() {
+        return Ok(Some("owner-records-outside-checkout"));
+    }
+    let repair_op = value::text(intent, "operation_id");
+    let reserved_repair = rows.iter().any(|r| {
+        r["kind"] == REPAIR
+            && r["owner_id"] == ctx.owner_id.as_str()
+            && r["operation_id"] == repair_op
+            && r["budget_units"] == 1
+    });
+    if !reserved_repair || intent["kind"] != REPAIR {
+        return Ok(Some("repair-unreserved"));
+    }
+    let row = receipt(ctx)?;
+    let minimum = original.minimum_seats();
+    if require_budget(ctx, &row, minimum as u64).is_err() {
+        return Ok(Some("review-budget-exhausted"));
+    }
+    match reviewer_routes(ctx, &row, binding, minimum) {
+        Ok(_) => {}
+        Err(error) if error.code == 130 => return Err(error),
+        Err(_) => return Ok(Some("review-routes-unavailable")),
+    }
+    let task = runner::show(ctx, value::text(binding, "task_id"))?;
+    match runner::reserved_route_current(ctx, &task, &intent["route"]) {
+        Ok(true) => {}
+        Ok(false) => return Ok(Some("writer-route-drift")),
+        Err(error) if error.code == 130 => return Err(error),
+        Err(_) => return Ok(Some("writer-route-unresolved")),
+    }
+    if oms_scrub::check_outbound(prompt.as_bytes()).is_err() {
+        return Ok(Some("evidence-withheld"));
+    }
+    Ok(None)
+}
+
+/// Package 2: an eligible request gets at most one peer call, keyed by the
+/// owner's repair operation and spent only through a capability this owner
+/// mints for each service entry. A first decline settles before the owner's
+/// reservation row. A replayed reservation re-runs the full preflight before
+/// any call: a failure declines only when the recorded grant store shows the
+/// request uncharged and settles as spent when it is charged. A lost outcome
+/// whose charge the same store proves settles as spent and the repair goes on
+/// unadvised; an unreadable, replaced or other store holds custody. Advice
+/// reaches the repair only through the `answered` settlement row.
+fn managed_consult(
+    ctx: &Context<'_>,
+    intent: &Value,
+    original: &CandidateBinding,
+    rows: &[Value],
+) -> Result<Option<String>> {
+    let binding = &intent["binding"];
+    let repair_op = value::text(intent, "operation_id");
+    let mine = |kind: &str| {
+        rows.iter().rfind(|r| {
+            r["kind"] == kind
+                && r["owner_id"] == ctx.owner_id.as_str()
+                && r["repair_operation_id"] == repair_op
+        })
+    };
+    if let Some(settled) = mine(CONSULT_SETTLED) {
+        return Ok(settled["advice_sha256"].as_str().map(str::to_owned));
+    }
+    let seed_sha256 = value::hash(original.patch());
+    let settle = |decision: &str,
+                  reason: Option<&str>,
+                  advice: Option<&str>,
+                  reserved: &Value,
+                  peer_operation: &Value| {
+        // The sealed repair loader admits advice only from an `answered` row
+        // bound to this operation, task, lease, epoch and seed patch.
+        let row = json!({
+            "schema":1,"kind":CONSULT_SETTLED,"owner_id":ctx.owner_id,"run_id":ctx.run_id,
+            "cycle":ctx.cycle,"repair_operation_id":repair_op,"decision":decision,"reason":reason,
+            "advice_sha256":advice,"request_id":reserved["request_id"],
+            "peer_operation_id":peer_operation,"grant_id":reserved["grant_id"],
+            "grant_store":reserved["grant_store"],"task_id":binding["task_id"],
+            "lease_id":binding["lease_id"],"lease_epoch":binding["lease_epoch"],
+            "seed_sha256":seed_sha256,"ts":value::now(),
+        });
+        let _lock = ctx.lock(PROGRESS)?;
+        ctx.append(PROGRESS, &row)
+    };
+    let unknown = || {
+        Error::new(
+            3,
+            "managed write consultation outcome unknown; reconcile the reserved peer operation",
+        )
+    };
+    let task = value::text(binding, "task_id");
+    let request = ctx.store.read(
+        value::text(
+            &rows
+                .iter()
+                .rfind(|r| r["kind"] == CONSULT && r["repair_operation_id"] == repair_op)
+                .map_or(Value::Null, |r| r["request"].clone()),
+            "path",
+        ),
+        4096,
+    )?;
+    let question = consult_question(&request).ok_or_else(unknown)?;
+    let prompt = format!(
+        "A managed writer's candidate failed review and will be repaired once. Answer its question briefly; the reviewer finding and admission stay authoritative. You have read-only access to the checked base.\n\nWriter question:\n{question}\n\n{}",
+        consult_evidence(ctx, intent, original)
+    );
+    let prompt_sha256 = value::hash(prompt.as_bytes());
+    let grant_status = || -> Result<Value> {
+        let status = crate::planning::invoke(
+            ctx,
+            "consult",
+            vec!["--auto-status".into()],
+            std::time::Duration::from_secs(30),
+        )?;
+        Ok(if status.code == 0 {
+            value::parse(&status.stdout).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        })
+    };
+    // Whether the recorded grant store shows this request charged; `None`
+    // when the grant cannot be read, was replaced or is another store.
+    let charged = |reserved: &Value| -> Result<Option<bool>> {
+        let status = grant_status()?;
+        if status["grant"] != reserved["grant_id"] || status["store"] != reserved["grant_store"] {
+            return Ok(None);
+        }
+        Ok(status["requests"]
+            .as_array()
+            .map(|ids| ids.iter().any(|id| *id == reserved["request_id"])))
+    };
+    let reserved = if let Some(row) = mine(CONSULT_RESERVED) {
+        // Replay: the call may not have started, so every pre-call check runs
+        // again. A decline settles only when the recorded grant store proves
+        // this request was never charged; a charged call whose advice can no
+        // longer reach the repair settles as spent; otherwise it is unknown.
+        if let Some(reason) = consult_preflight(ctx, intent, original, rows, &prompt)? {
+            let decision = match charged(row)? {
+                Some(false) => "declined",
+                Some(true) => "spent",
+                None => return Err(unknown()),
+            };
+            settle(decision, Some(reason), None, row, &Value::Null)?;
+            return Ok(None);
+        }
+        row.clone()
+    } else {
+        let status = grant_status()?;
+        let grant = value::text(&status, "grant");
+        let request_id = format!(
+            "mwc_{}",
+            &value::hash(format!("{repair_op}\n{}", binding["event_id"]).as_bytes())[..32]
+        );
+        let row = json!({
+            "schema":1,"kind":CONSULT_RESERVED,"owner_id":ctx.owner_id,"run_id":ctx.run_id,
+            "cycle":ctx.cycle,"repair_operation_id":repair_op,
+            // The physical operation id is minted by the service at launch
+            // and recorded with the settlement.
+            "request_id":request_id,"peer_operation_id":null,
+            "grant_id":grant,"grant_store":status["store"],"base_sha":binding["base_sha"],
+            "writer_provider":binding["writer_provider"],
+            "prompt_sha256":prompt_sha256,"prompt_bytes":prompt.len(),"plan_id":binding["plan_id"],
+            "task_id":task,"lease_id":binding["lease_id"],"lease_epoch":binding["lease_epoch"],
+            "task_sha256":binding["task_sha256"],"provider_calls":0,"ts":value::now(),
+        });
+        let reason = if status.is_null() {
+            Some("grant-status-unavailable")
+        } else if status["enabled"] != true
+            || grant.is_empty()
+            || !value::digest(value::text(&status, "store"))
+        {
+            Some("grant-disabled")
+        } else if status["available"].as_u64().unwrap_or(0) == 0 {
+            Some("grant-exhausted")
+        } else {
+            consult_preflight(ctx, intent, original, rows, &prompt)?
+        };
+        if let Some(reason) = reason {
+            settle("declined", Some(reason), None, &row, &Value::Null)?;
+            return Ok(None);
+        }
+        let _lock = ctx.lock(PROGRESS)?;
+        ctx.append(PROGRESS, &row)?;
+        row
+    };
+    // A changed payload under the same owner reservation never opens a call.
+    if reserved["prompt_sha256"] != prompt_sha256.as_str()
+        || reserved["writer_provider"] != binding["writer_provider"]
+    {
+        return Err(unknown());
+    }
+    let mut call: Vec<std::ffi::OsString> = vec!["--auto".into()];
+    for (key, val) in [
+        ("--request-id", value::text(&reserved, "request_id")),
+        ("--task-id", task),
+        ("--prompt", prompt.as_str()),
+        ("--expect-grant", value::text(&reserved, "grant_id")),
+        (
+            "--exclude-provider",
+            value::text(&reserved, "writer_provider"),
+        ),
+    ] {
+        call.push(key.into());
+        call.push(val.into());
+    }
+    let outcome = launch_consult(ctx, task, &reserved, call);
+    if let Err(error) = &outcome
+        && error.code == 130
+    {
+        return Err(Error::new(130, error.message.clone()));
+    }
+    // A lost or abnormal service exit is checked against the grant below.
+    let typed = outcome
+        .ok()
+        .filter(|outcome| outcome.code == 0)
+        .and_then(|outcome| value::parse(&outcome.stdout).ok())
+        .filter(|typed| typed["kind"] == "managed-consult-outcome")
+        .unwrap_or(Value::Null);
+    let peer_operation = &typed["operation_id"];
+    if typed["status"] == "held" {
+        // The task moved under the service's dispatch lock before any charge;
+        // the reservation stays open for the owner's next pass.
+        return Err(Error::new(
+            3,
+            "managed write consultation held: the task changed before the call; nothing was spent",
+        ));
+    }
+    if !matches!(
+        value::text(&typed, "status"),
+        "answered" | "failed" | "declined"
+    ) {
+        // The same grant store proves the call charged: its advice is lost, the
+        // spend stays recorded there and the repair continues unadvised. An
+        // unreadable, replaced or other store holds custody instead.
+        return match charged(&reserved)? {
+            Some(true) => {
+                settle(
+                    "spent",
+                    Some("peer-outcome-unknown"),
+                    None,
+                    &reserved,
+                    peer_operation,
+                )?;
+                Ok(None)
+            }
+            _ => Err(unknown()),
+        };
+    }
+    match value::text(&typed, "status") {
+        "answered" => {
+            let raw = value::text(&typed, "text").as_bytes();
+            if raw.is_empty() || raw.len() > 16 * 1024 {
+                return Err(unknown());
+            }
+            let digest = value::hash(raw);
+            ctx.store.publish_once(
+                format!(".oms/artifacts/managed-consult/{digest}.txt"),
+                raw,
+                16 * 1024,
+            )?;
+            settle("answered", None, Some(&digest), &reserved, peer_operation)?;
+            Ok(Some(digest))
+        }
+        status @ ("failed" | "declined") => {
+            settle(
+                status,
+                Some("peer-service"),
+                None,
+                &reserved,
+                peer_operation,
+            )?;
+            Ok(None)
+        }
+        _ => Err(unknown()),
+    }
+}
+
+/// Start the consult service with a freshly minted capability whose nonce
+/// reaches the child only on its stdin pipe, never its environment or argv.
+fn launch_consult(
+    ctx: &Context<'_>,
+    task: &str,
+    reserved: &Value,
+    call: Vec<std::ffi::OsString>,
+) -> Result<crate::Output> {
+    let (capability, record) = consult_capability(ctx, task, reserved)?;
+    let outcome = crate::planning::invoke_provider_input(
+        ctx,
+        "consult",
+        call,
+        ProviderWall::Pinned(std::time::Duration::from_secs(300)),
+        format!("{capability}\n").into_bytes(),
+    );
+    // Settled either way: an unspent record of this mint is stale now. One
+    // left behind opens nothing without its nonce and the next mint sweeps it.
+    let _ = std::fs::remove_file(record);
+    outcome
+}
+
+/// Mint the single-use capability for one service entry: a fresh nonce that
+/// only this owner's consult child receives, whose digest the owner records
+/// with the reservation's lease, epoch and grant store and the task revision
+/// current now. The record is content-addressed: created exclusively, without
+/// following links, as `cap-<sha256(nonce)>` (mode 0600 in a 0700 directory)
+/// and never rewritten, so a later mint is a new name and an earlier nonce can
+/// reach only its own record. The service names, verifies and unlinks exactly
+/// that record before it reads the grant. Returns the nonce and record path.
+fn consult_capability(
+    ctx: &Context<'_>,
+    task: &str,
+    reserved: &Value,
+) -> Result<(String, std::path::PathBuf)> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    let request = value::text(reserved, "request_id");
+    require(value::id(request, 160), "invalid consultation request id")?;
+    let plan: Value = value::parse(&ctx.store.read(".oms/plan/tasks.json", 4 * 1024 * 1024)?)?;
+    let bytes = serde_json::to_vec(&plan["tasks"][task])
+        .map_err(|_| Error::new(2, "cannot encode Plan task"))?;
+    let revision = oms_command_plan::stored_task_revision(&bytes)?;
+    let nonce = format!("{}{}", value::random("")?, value::random("")?);
+    let record = json!({
+        "schema":1,"owner_id":ctx.owner_id,"request_id":request,
+        "token_sha256":value::hash(nonce.as_bytes()),"task_revision":revision,
+        "lease_id":reserved["lease_id"],"lease_epoch":reserved["lease_epoch"],
+        "grant_store":reserved["grant_store"],
+    });
+    let encoded = serde_json::to_vec(&record).map_err(|_| Error::new(2, "cannot encode"))?;
+    let dir = ctx.state.join(".oms/plan/consult-capability");
+    let path = dir.join(format!("cap-{}", value::hash(nonce.as_bytes())));
+    (|| -> std::io::Result<()> {
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        // The service refuses a record outside an owner-private directory.
+        if !std::fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(std::io::Error::other(
+                "capability directory is not a directory",
+            ));
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        // The one driving owner launches one service at a time, so every
+        // earlier record is a stale, unspent mint.
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("cap-"))
+                .is_some_and(value::digest)
+            {
+                match std::fs::remove_file(entry.path()) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(error);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(&encoded)?;
+        file.sync_all()
+    })()
+    .map_err(|_| Error::new(2, "cannot record the consultation capability"))?;
+    Ok((nonce, path))
 }
 
 /// Plan's Review deadline in `candidate_review::current_candidate`: the same
@@ -1369,6 +1827,83 @@ mod tests {
             mutate(&mut facts);
             assert_eq!(consult_hold(&facts), Some(reason));
         }
+    }
+
+    /// The owner's consult child receives its capability nonce only on its
+    /// stdin pipe: neither its environment nor its argv carries it, and the
+    /// owner records the digest of exactly what the pipe carries.
+    #[test]
+    fn consult_capability_reaches_the_child_only_on_stdin() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        use std::sync::{Mutex, atomic::AtomicBool};
+        /// Each launch with the capability record its nonce names, as the
+        /// service would find it while running.
+        struct Recorder(
+            Mutex<Vec<(crate::services::Invocation, Vec<u8>)>>,
+            std::path::PathBuf,
+        );
+        impl oms_command_plan::Services for Recorder {}
+        impl crate::services::Services for Recorder {
+            fn invoke(
+                &self,
+                call: &crate::services::Invocation,
+                _: &AtomicBool,
+            ) -> Result<crate::CommandResult> {
+                let nonce = std::str::from_utf8(&call.input).unwrap().trim_end();
+                let name = format!("cap-{}", value::hash(nonce.as_bytes()));
+                let record = std::fs::read(self.1.join(name)).unwrap_or_default();
+                self.0.lock().unwrap().push((call.clone(), record));
+                Ok((0, Vec::new(), Vec::new()))
+            }
+        }
+        let dir = std::env::temp_dir().join(value::random("oms-consult-launch-").unwrap());
+        std::fs::create_dir_all(dir.join(".oms/plan")).unwrap();
+        let path = std::fs::canonicalize(&dir).unwrap();
+        std::fs::write(
+            path.join(".oms/plan/tasks.json"),
+            br#"{"tasks":{"t1":{"id":"t1","state":"review"}}}"#,
+        )
+        .unwrap();
+        // An unspent earlier mint is swept; other names are not the owner's.
+        let records = path.join(".oms/plan/consult-capability");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&records)
+            .unwrap();
+        let stale = records.join(format!("cap-{}", "0".repeat(64)));
+        std::fs::write(&stale, b"{}").unwrap();
+        std::fs::write(records.join("other"), b"{}").unwrap();
+        let stop = AtomicBool::new(false);
+        let host = Recorder(Mutex::default(), records.clone());
+        let ctx = Context::new(path.clone(), path.clone(), &host, &stop).unwrap();
+        let reserved =
+            json!({"request_id":"mwc_x","lease_id":"lease","lease_epoch":3,"grant_store":"s"});
+        launch_consult(&ctx, "t1", &reserved, vec!["--auto".into()]).unwrap();
+        let recorded = host.0.lock().unwrap();
+        let [(call, record)] = recorded.as_slice() else {
+            panic!("one consult launch expected");
+        };
+        assert_eq!(call.tool, "consult");
+        let nonce = std::str::from_utf8(&call.input).unwrap().trim_end();
+        assert!(nonce.len() >= 32);
+        let record = value::parse(record).unwrap();
+        assert_eq!(record["token_sha256"], value::hash(nonce.as_bytes()));
+        // The settled owner retires its own unspent record.
+        let left = std::fs::read_dir(&records)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(left, ["other"]);
+        assert!(!call.environment.iter().any(|(key, val)| {
+            key == "OMS_CONSULT_CAPABILITY" || val.to_string_lossy().contains(nonce)
+        }));
+        assert!(
+            !call
+                .args
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains(nonce))
+        );
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

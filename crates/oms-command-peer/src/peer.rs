@@ -1243,8 +1243,16 @@ pub(crate) fn call_routed(
             ],
         )
     };
+    // A managed consultation reads the owner's checked base commit, never the
+    // live HEAD or tracked edits of the owner checkout.
+    let pinned = args.has("_consult-base").then(|| args.get("_consult-base"));
     let private = if lead_write || candidate_checkout.is_some() {
         None
+    } else if let Some(base) = pinned {
+        if base.len() != 40 || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return fail("managed consultation requires its checked base commit");
+        }
+        Some(crate::delegate::Worktree::create(repo, base, context)?)
     } else if before.is_ok() {
         Some(crate::delegate::Worktree::create(repo, "HEAD", context)?)
     } else if args.has("_consult-request-id") {
@@ -1254,7 +1262,7 @@ pub(crate) fn call_routed(
     } else {
         None
     };
-    if let (Some(tree), Ok(patch)) = (&private, &before)
+    if let (Some(tree), Ok(patch), None) = (&private, &before, pinned)
         && !patch.is_empty()
     {
         process::git_input(
@@ -1322,7 +1330,17 @@ pub(crate) fn call_routed(
         attempt: id.clone(),
     });
     let live_context = context.with_heartbeat(heartbeat.as_ref());
-    let candidate_operation = candidate_checkout.map(|_| ("OMS_OPERATION_ID".into(), run.into()));
+    let candidate_operation = candidate_checkout
+        .map(|_| ("OMS_OPERATION_ID".into(), run.into()))
+        .or_else(|| {
+            // A managed consultation's operation id was reserved in its grant.
+            args.has("_consult-operation-id").then(|| {
+                (
+                    "OMS_OPERATION_ID".into(),
+                    args.get("_consult-operation-id").into(),
+                )
+            })
+        });
     let mut usage_env = crate::usage::operation_env(candidate_operation.as_slice())?;
     let cargo_guard = private
         .as_ref()

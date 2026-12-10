@@ -542,27 +542,26 @@ fn verify(tree: &Worktree, command: &str, context: &Context<'_>) -> Result<proce
             (name.starts_with(b"GIT_") || matches!(name, b"BASH_ENV" | b"ENV")).then_some(key)
         })
         .collect();
-    context.executor.execute(
-        process::Invocation {
-            argv: ["bash", "--noprofile", "--norc", "-c", command]
-                .into_iter()
-                .map(OsString::from)
-                .collect(),
-            cwd: tree.path.clone(),
-            input: None,
-            environment,
-            remove_environment,
-            timeout: Duration::from_secs(1800),
-            stall: None,
-            max_bytes: 64 * 1024,
-            merge: true,
-            physical_call: None,
-            launch_fence: None,
-            heartbeat: None,
-            stream: None,
-        },
-        context.interrupted,
-    )
+    let mut invocation = process::Invocation {
+        argv: ["bash", "--noprofile", "--norc", "-c", command]
+            .into_iter()
+            .map(OsString::from)
+            .collect(),
+        cwd: tree.path.clone(),
+        input: None,
+        environment,
+        remove_environment,
+        timeout: Duration::from_secs(1800),
+        stall: None,
+        max_bytes: 64 * 1024,
+        merge: true,
+        physical_call: None,
+        launch_fence: None,
+        heartbeat: None,
+        stream: None,
+    };
+    invocation.drop_owner_env();
+    context.executor.execute(invocation, context.interrupted)
 }
 
 #[allow(clippy::too_many_arguments)]
