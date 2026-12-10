@@ -3947,6 +3947,8 @@ mod tests {
         /// Account the native mixed writer resolver binds; `None` keeps the
         /// default unavailable resolver.
         mixed_account: std::sync::Mutex<Option<String>>,
+        /// Account pinned on the frozen Claude writer instead of `acct-claude`.
+        claude_writer_account: std::sync::Mutex<Option<String>>,
         /// Stand in for the native mixed delegate: bound Start, one closed
         /// physical call of the reserved tuple, served-family index, Review.
         /// `Some(false)` then loses the response.
@@ -4303,19 +4305,28 @@ mod tests {
             let start = Request::new(Action::Start)
                 .with("id", id.as_str())
                 .with("lease-id", issued.lease_id());
+            let key = call
+                .environment
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "OMS_MIXED_LAUNCH_KEY")
+                .map(|(_, v)| v.to_str().unwrap().to_owned());
             let running = Plan::open(
                 oms_command_plan::Context::from_environment(&start, &call.cwd).unwrap(),
                 self,
                 &quiet,
             )
             .unwrap()
+            .with_mixed_launch_key(key)
             .execute_bound_task(&start, &issued, None)?;
             let identity = usage::Identity {
                 call_id: value::random("call_")?,
                 operation_id: operation.clone(),
                 provider: value::text(route, "provider").into(),
                 selected_model: Some(value::text(route, "selector").into()),
-                account: Some(value::text(route, "account").into()),
+                // As the producer records it: the `default` alias is unnamed.
+                account: Some(value::text(route, "account").to_owned())
+                    .filter(|account| account != "default"),
                 task_id: Some(id.clone()),
                 attempt_id: Some(value::random("att_")?),
                 ..Default::default()
@@ -4389,6 +4400,9 @@ mod tests {
         let ctx = Context::new(dir.0.clone(), dir.0.clone(), host, stop).unwrap();
         let mut policy = mixed_policy(budget);
         policy["writers"].as_array_mut().unwrap().reverse();
+        if let Some(account) = host.claude_writer_account.lock().unwrap().clone() {
+            policy["writers"][0]["account"] = account.into();
+        }
         let path = dir.plan("mixed-policy.json");
         private(&path, &value::pretty(&policy).unwrap());
         let argv = ["run", "--base", "main", "--unattended", "--mixed-policy"]
@@ -5327,8 +5341,35 @@ mod tests {
             let err = plan.check_delegate_binding(&binding(Some(route))).err();
             assert!(err.is_some(), "{field}");
         }
-        plan.check_delegate_binding(&binding(Some(claimed["mixed_route"].clone())))
-            .unwrap();
+        // Exact task fields alone never authorize: the Plan carries launch
+        // authority, so a claim its owner has not armed starts for no one.
+        let exact = binding(Some(claimed["mixed_route"].clone()));
+        let err = plan.check_delegate_binding(&exact).unwrap_err();
+        assert!(
+            err.message.contains("mixed-launch-unauthorized"),
+            "{}",
+            err.message
+        );
+        let bound_start = |key: Option<&str>, issued: &oms_command_plan::DelegateBinding| {
+            let quiet = AtomicBool::new(false);
+            let start = Request::new(Action::Start)
+                .with("id", "t1")
+                .with("lease-id", issued.lease_id());
+            oms_command_plan::Plan::open(
+                oms_command_plan::Context::from_environment(&start, &dir.0).unwrap(),
+                &host,
+                &quiet,
+            )
+            .unwrap()
+            .with_mixed_launch_key(key.map(str::to_owned))
+            .execute_bound_task(&start, issued, None)
+        };
+        let err = bound_start(None, &exact).unwrap_err();
+        assert!(
+            err.message.contains("mixed-launch-unauthorized"),
+            "{}",
+            err.message
+        );
         assert_eq!(std::fs::read(&active).unwrap(), before);
 
         // Claim before launch: proved unstarted, the same operation is ready.
@@ -5419,6 +5460,52 @@ mod tests {
         assert_eq!(intents[0]["phase"], "intent");
         assert_eq!(intents[0]["operation_id"], operation_id.as_str());
         assert_eq!(intents[0]["mixed"], claimed["mixed_route"]);
+        // The worker intent exists and Plan still shows claimed: a direct
+        // replay of the sent binding, with no key or another key, never starts.
+        assert_eq!(after["mixed_launch"]["state"], "armed");
+        assert_eq!(after["mixed_launch"]["operation_id"], operation_id.as_str());
+        let key = env
+            .iter()
+            .find(|(k, _)| k == "OMS_MIXED_LAUNCH_KEY")
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+            .unwrap();
+        assert_eq!(after["mixed_launch"]["key_sha256"], value::hash(&key));
+        let replay =
+            oms_command_plan::DelegateBinding::parse(&value::canonical(&sent).unwrap()).unwrap();
+        plan.check_delegate_binding(&replay).unwrap();
+        let armed = std::fs::read(&active).unwrap();
+        for wrong in [None, Some("mlk_guess")] {
+            let err = bound_start(wrong, &replay).unwrap_err();
+            assert!(
+                err.message.contains("mixed-launch-unauthorized"),
+                "{}",
+                err.message
+            );
+        }
+        assert_eq!(std::fs::read(&active).unwrap(), armed);
+        // Dead-owner and direct lease recovery keep mixed custody visible.
+        let recovery = ctx
+            .action(
+                &Request::new(Action::RecoverOwner)
+                    .with("owner-id", value::text(&row, "owner_id"))
+                    .flag("json"),
+            )
+            .unwrap();
+        let recovery: Value = serde_json::from_slice(&recovery.stdout).unwrap();
+        assert_eq!(recovery["recovered"], json!([]));
+        assert_eq!(recovery["held"], json!(["t1"]));
+        assert_eq!(recovery["held_reason"], "mixed-custody-held");
+        let veto = ctx
+            .action(
+                &Request::new(Action::RecoverLease)
+                    .with("id", "t1")
+                    .with("lease-id", value::text(&claimed, "lease_id"))
+                    .with("expected-state", "claimed"),
+            )
+            .unwrap();
+        assert_eq!(veto.code, 3);
+        assert!(String::from_utf8_lossy(&veto.stderr).contains("mixed-custody-held"));
+        assert_eq!(std::fs::read(&active).unwrap(), armed);
 
         // Every later cut holds the original custody without another start.
         assert_eq!(launch_code(&owned, &row, "t1"), mixed::ATTEMPT_UNKNOWN);
@@ -5561,6 +5648,72 @@ mod tests {
         assert_eq!(launch_code(&owned, &row, "t2"), mixed::SERVED_UNPROVEN);
         assert_eq!(host.delegate_calls.lock().unwrap().len(), 1);
         assert_eq!(ctx.plan_value().unwrap()["tasks"]["t2"]["state"], "claimed");
+    }
+
+    /// A writer pinned to the `default` account, whose physical receipt
+    /// records no named alias, still reconciles its successful result.
+    #[test]
+    fn mixed_default_account_writer_reconciles_its_authorship() {
+        use crate::mixed::{self, Admission};
+        use std::sync::atomic::Ordering::SeqCst;
+        let host = AdaptiveHost::default();
+        host.independent_routes.store(true, SeqCst);
+        host.strict_reviewer.store(true, SeqCst);
+        let family =
+            oms_command_plan::candidate_review::model_family("claude", "claude-opus-5-5").unwrap();
+        *host.mixed_served.lock().unwrap() = Some(family.into());
+        *host.mixed_worker.lock().unwrap() = Some(true);
+        *host.mixed_account.lock().unwrap() = Some("default".into());
+        *host.claude_writer_account.lock().unwrap() = Some("default".into());
+        let stop = AtomicBool::new(false);
+        let (dir, row) = mixed_owner(&host, &stop, 7);
+        let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let mut owned = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        owned.owner_id = value::text(&row, "owner_id").into();
+        owned.run_id = "mixed-drive".into();
+        owned.cycle = Some(1);
+        let Admission::Claimed { .. } = mixed::reserve_writer(&owned, &row, "t1", 10).unwrap()
+        else {
+            panic!("default-account claude writer was not admitted");
+        };
+        let mixed::Launch::Ready(attempt) = mixed::prepare_launch(&owned, &row, "t1").unwrap()
+        else {
+            panic!("reserved writer was not ready");
+        };
+        assert_eq!(attempt.route["account"], "default");
+        let mut args = Args::default();
+        args.set("id", "t1");
+        args.set("to", "claude");
+        crate::runner::execute_mixed(&owned, &args, &attempt.route).unwrap();
+        let task = crate::runner::show(&ctx, "t1").unwrap();
+        assert_eq!(task["state"], "review");
+        assert_eq!(task["mixed_launch"]["state"], "started");
+        let calls = crate::runner::operation_calls(
+            &owned,
+            "t1",
+            value::text(&attempt.route, "operation_id"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].account, None);
+        mixed::check_authorship(&owned, &task).unwrap();
+        // A consumed launch authorization is never re-armed.
+        let err = ctx
+            .plan()
+            .unwrap()
+            .arm_mixed_launch(
+                "t1",
+                value::text(&attempt.route, "operation_id"),
+                value::text(&task, "lease_id"),
+                &"0".repeat(64),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("mixed-launch-unauthorized"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

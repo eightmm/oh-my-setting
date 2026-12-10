@@ -1083,7 +1083,9 @@ pub(crate) fn check_authorship(ctx: &Context<'_>, task: &Value) -> Result<()> {
                 && calls.iter().any(|identity| {
                     identity.call_id == call
                         && identity.provider == value::text(route, "provider")
-                        && identity.account.as_deref() == Some(value::text(route, "account"))
+                        // The producer records the `default` alias as unnamed.
+                        && identity.account.as_deref().unwrap_or("default")
+                            == value::text(route, "account")
                         && identity.selected_model.as_deref()
                             == Some(value::text(route, "selector"))
                 })

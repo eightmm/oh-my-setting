@@ -399,8 +399,16 @@ impl BoundDelegate {
             Ok(witness)
         };
         let deadline = Instant::now() + Duration::from_secs(20);
+        // The owner's in-memory launch key reaches only this Start; a bound
+        // replay without it cannot consume the Plan's mixed authorization.
+        let key = self
+            .binding
+            .mixed()
+            .and_then(|_| std::env::var(MIXED_LAUNCH_KEY).ok())
+            .filter(|key| !key.is_empty());
         self.binding = self
             .plan_before(context, deadline)?
+            .with_mixed_launch_key(key)
             .execute_bound_start_before(
                 &self.binding,
                 deadline,
@@ -548,6 +556,10 @@ impl BoundDelegate {
 
 /// Internal locators are checked before each physical provider attempt,
 /// including fallback. They are removed from the actual child's environment.
+/// Environment carrying the owner's one-shot mixed launch key to its own
+/// peer-delegate child; never forwarded to a provider.
+pub(crate) const MIXED_LAUNCH_KEY: &str = "OMS_MIXED_LAUNCH_KEY";
+
 pub(crate) fn launch_key(key: &OsStr) -> bool {
     [
         "OMS_DELEGATE_PLAN_BINDING",

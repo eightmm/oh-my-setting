@@ -945,6 +945,29 @@ fn brief_label(question: &str) -> String {
     "peer-delegate".into()
 }
 
+/// A write labelled with a mixed-marked Plan task starts only through that
+/// task's reserved Plan launch; any other provider or binding is refused
+/// before a worktree or provider exists. Unreadable Plan state fails closed.
+fn refuse_unbound_mixed_task(repo: &Path, task_id: &str) -> Result<()> {
+    if task_id.is_empty() {
+        return Ok(());
+    }
+    let state = crate::native::state_repo(repo)?;
+    let raw = storage::read(&state, Path::new(".oms/plan/tasks.json"), true)?;
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let plan: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|_| Error::new(2, "task-labelled write cannot read the Plan snapshot"))?;
+    let task = &plan["tasks"][task_id];
+    if !task["mixed_admission"].is_null() || !task["mixed_operation_id"].is_null() {
+        return fail(format!(
+            "mixed-launch-unauthorized: task {task_id} is a mixed writer task; a write for it starts only through its reserved Plan launch"
+        ));
+    }
+    Ok(())
+}
+
 fn bound_task_id(args: &Args) -> Option<String> {
     for key in ["plan-task", "task-id"] {
         let value = args.get(key).trim();
@@ -1264,6 +1287,13 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             .truth();
     }
     let command = verification(args, &repo, read)?;
+    if !read && plan.is_none() {
+        refuse_unbound_mixed_task(
+            &repo,
+            &crate::dispatch_context::DispatchContext::from_environment(args.get("task-id"))
+                .task_id,
+        )?;
+    }
     let repair = if args.has("repair") {
         args.limit("repair", 0, 1, 3)?
     } else {

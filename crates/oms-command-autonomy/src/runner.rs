@@ -575,10 +575,31 @@ fn delegate(
         ctx.git(&["rev-parse", "HEAD"])? == head,
         "Plan delegation base moved before dispatch",
     )?;
+    let mixed = task.get("mixed_route").filter(|_| args.has("mixed-route"));
+    // Arm the Plan's launch authority after the durable lease bind and before
+    // the worker intent; only this process holds the key Start must present.
+    let mut launch_key = None;
+    let armed;
+    let task = if let Some(route) = mixed {
+        let key = value::random("mlk_")?;
+        armed = {
+            crate::checkpoint(ctx.interrupted)?;
+            let _gate = ctx.gates.map(crate::storage::Gates::plan);
+            value::from_plan(&ctx.plan()?.arm_mixed_launch(
+                id,
+                value::text(route, "operation_id"),
+                value::text(task, "lease_id"),
+                &value::hash(&key),
+            )?)?
+        };
+        launch_key = Some(key);
+        &armed
+    } else {
+        task
+    };
     let mut binding = json!({"schema":1,"plan_id":task["plan_id"],"task_id":id,
         "task_sha256":task["task_sha256"],"lease_id":task["lease_id"],
         "lease_epoch":task["lease_epoch"],"base_sha":head});
-    let mixed = task.get("mixed_route").filter(|_| args.has("mixed-route"));
     if let Some(route) = mixed {
         binding["mixed"] = route.clone();
     }
@@ -667,6 +688,9 @@ fn delegate(
         ),
     ];
     environment.push(("OMS_OPERATION_ID".into(), operation.clone().into()));
+    if let Some(key) = launch_key {
+        environment.push(("OMS_MIXED_LAUNCH_KEY".into(), key.into()));
+    }
     if args.has("reserved-repair-operation") {
         environment.push(("OMS_RUN_ID".into(), ctx.run_id.clone().into()));
     }

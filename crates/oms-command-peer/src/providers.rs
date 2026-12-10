@@ -1478,23 +1478,33 @@ fn candidate_family_evidence(route: &Route, raw: &[u8], pinned: bool) -> Option<
     let expected = model_family(&route.provider, &route.model)?;
     let mut reported = false;
     let mut consistent = |row: &oms_json::Value| {
-        let message = (route.provider == "claude"
-            && native_text(row, "type").as_deref() == Some("assistant"))
-        .then(|| row.get("message"))
-        .flatten();
-        [Some(row), message].into_iter().flatten().all(|row| {
-            !matches!(row.get("fallback_used"), Some(oms_json::Value::Bool(true)))
-                && ["model", "modelVersion", "served_model"].iter().all(|key| {
-                    row.get(key).is_none_or(|model| {
-                        reported = true;
-                        model
-                            .as_string()
-                            .and_then(|name| name.to_str_checked())
-                            .and_then(|name| model_family(&route.provider, &name))
-                            == Some(expected)
+        let claude = route.provider == "claude";
+        let kind = native_text(row, "type");
+        let message = (claude && kind.as_deref() == Some("assistant"))
+            .then(|| row.get("message"))
+            .flatten();
+        // Partial-message rows nest their own model (`message_start`); every
+        // model field in the stream must agree on the one family.
+        let event = (claude && kind.as_deref() == Some("stream_event"))
+            .then(|| row.get("event"))
+            .flatten();
+        let event_message = event.and_then(|event| event.get("message"));
+        [Some(row), message, event, event_message]
+            .into_iter()
+            .flatten()
+            .all(|row| {
+                !matches!(row.get("fallback_used"), Some(oms_json::Value::Bool(true)))
+                    && ["model", "modelVersion", "served_model"].iter().all(|key| {
+                        row.get(key).is_none_or(|model| {
+                            reported = true;
+                            model
+                                .as_string()
+                                .and_then(|name| name.to_str_checked())
+                                .and_then(|name| model_family(&route.provider, &name))
+                                == Some(expected)
+                        })
                     })
-                })
-        })
+            })
     };
     let valid = if route.provider == "antigravity" {
         oms_json::parse_strict(raw).is_ok_and(|row| consistent(&row))
@@ -2678,6 +2688,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
                     || s.starts_with("OMS_LEASE_")
                     || s == "OMS_PEER_LEAD_OBSERVATION"
                     || s == "OMS_PEER_LEAD_WRITE"
+                    || s == crate::plan_delegate::MIXED_LAUNCH_KEY
                     || s == "SSH_AUTH_SOCK"
             })
         })
@@ -5964,6 +5975,26 @@ mod mixed_writer_tests {
         );
         assert_eq!(
             mixed_served_family(&mixed, &route, switched.as_bytes()),
+            None
+        );
+        // A nested partial-message model of another family contradicts the
+        // matching assistant row; agreeing nested models stay accepted.
+        let streamed = |model: &str| {
+            format!(
+                "{{\"type\":\"stream_event\",\"event\":{{\"type\":\"message_start\",\"message\":{{\"model\":\"{model}\"}}}}}}\n{claude}"
+            )
+        };
+        assert_eq!(
+            mixed_served_family(&mixed, &route, streamed("claude-opus-5-5").as_bytes()),
+            family
+        );
+        let contradicted = streamed("gpt-6-sol");
+        assert_eq!(
+            mixed_served_family(&mixed, &route, contradicted.as_bytes()),
+            None
+        );
+        assert_eq!(
+            candidate_family_evidence(&route, contradicted.as_bytes(), false),
             None
         );
         let unreported = concat!(r#"{"type":"result","subtype":"success"}"#, "\n");

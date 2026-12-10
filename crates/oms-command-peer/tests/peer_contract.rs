@@ -12024,6 +12024,41 @@ fn delegate_attaches_active_task_packet_only_for_matching_task_or_explicit_flag(
                 "read-only delegation with --task missed task packet:\n{read_explicit}"
             );
 
+            // A write labelled with a mixed-marked Plan task is refused before
+            // any worktree or provider; reads and unmarked tasks are unchanged.
+            repo.write(
+                ".oms/plan/tasks.json",
+                r#"{"plan_id":"plan_fixture","tasks":{"mixed-t1":{"id":"mixed-t1","state":"claimed","mixed_admission":{"tuple_id":"w1"},"mixed_operation_id":"op_fixture"},"plain-t1":{"id":"plain-t1","state":"ready"}}}"#,
+            );
+            for labelled in [
+                &["--task-id", "mixed-t1"][..],
+                &["--task-id", "mixed-t1", "--role", "worker"][..],
+            ] {
+                let mut argv = vec![
+                    "--repo",
+                    repo.0.to_str().unwrap(),
+                    "--to",
+                    "claude",
+                    "--model",
+                    "fixture",
+                    "--dry-run",
+                    "--no-memory",
+                    "--no-ml-context",
+                ];
+                argv.extend_from_slice(labelled);
+                argv.push("Write for a reserved mixed task");
+                let out = run_with_source("peer-delegate", &args(&argv), &repo.0, source, &STOP);
+                assert_ne!(out.0, 0, "{labelled:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.2).contains("mixed-launch-unauthorized"),
+                    "{}",
+                    String::from_utf8_lossy(&out.2)
+                );
+            }
+            delegate_prompt(&["--read-only", "--task-id", "mixed-t1"]);
+            delegate_prompt(&["--task-id", "plain-t1"]);
+            fs::remove_file(repo.0.join(".oms/plan/tasks.json")).unwrap();
+
             let closed_packet = active_packet.replace("- status: active", "- status: closed");
             repo.write(".oms/task/current.md", &closed_packet);
             let closed_matching = delegate_prompt(&["--task-id", "active-task-459"]);
