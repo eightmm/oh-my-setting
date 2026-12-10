@@ -165,6 +165,15 @@ pub(crate) fn execute_goal(
     tranche: &Value,
     strict_contract: Option<&str>,
 ) -> Result<Output> {
+    if !ctx.owner_id.is_empty()
+        && let Some(raw) = ctx.store.optional(crate::storage::RECEIPT, 64 * 1024)?
+    {
+        let row = crate::value::parse(&raw)?;
+        require(
+            row["owner_id"] != ctx.owner_id.as_str() || crate::mixed::frozen(&row)?.is_none(),
+            "mixed execution refuses parallel dispatch before selection",
+        )?;
+    }
     execute_with(
         ctx,
         args,

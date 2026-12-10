@@ -204,9 +204,11 @@ pub fn validate(row: &Value) -> Result<()> {
             "max_writers",
             "candidate_review_version",
             "land",
+            "mixed_execution",
         ],
     )?;
     crate::delivery::validate_contract(contract)?;
+    crate::mixed::check_contract(row)?;
     if let Some(version) = contract.get("candidate_review_version") {
         require(
             version.as_u64() == Some(oms_command_plan::candidate_review::VERSION),
@@ -605,6 +607,7 @@ fn validate_bound_proposal(ctx: &Context<'_>, row: &Value, proposal: &Value) -> 
             "proposal differs from the receipt issue source pin",
         )?;
     }
+    crate::mixed::validate_proposal(row, proposal)?;
     let contract = &row["contract"];
     if contract["collaboration"] != "auto" {
         return planning::validate_discussion(ctx, proposal, None, None);
@@ -736,11 +739,9 @@ fn live_binding(ctx: &Context<'_>, row: &Value, current_base: bool) -> Result<()
         )?;
         validate_bound_proposal(ctx, row, &value::parse(&raw)?)?;
     }
-    check_candidate_admissions(
-        ctx,
-        row,
-        APPROVED_STAGES.contains(&value::text(row, "stage")) || row["stage"] == "done",
-    )?;
+    let approved = APPROVED_STAGES.contains(&value::text(row, "stage")) || row["stage"] == "done";
+    check_candidate_admissions(ctx, row, approved)?;
+    crate::mixed::check_admissions(ctx, row, approved)?;
     Ok(())
 }
 pub const APPROVED_STAGES: &[&str] = &["approved", "driving", "reviewing", "publishing"];
@@ -1545,6 +1546,31 @@ fn fresh(ctx: &Context<'_>, args: &Args) -> Result<Value> {
     if args.flag("land") {
         row["contract"]["land"] = true.into();
     }
+    if args.has("mixed-policy") {
+        require(
+            args.flag("unattended"),
+            "--mixed-policy requires --unattended candidate gates",
+        )?;
+        for (option, expected) in [("initial-tasks", "2"), ("max-writers", "1")] {
+            require(
+                !args.has(option) || args.text(option)? == expected,
+                format!("--mixed-policy fixes --{option} {expected}"),
+            )?;
+        }
+        let frozen = crate::mixed::load(ctx, &args.path("mixed-policy", &ctx.repo))?;
+        for (role, tuple) in [
+            ("worker", &frozen["policy"]["writers"][0]),
+            ("reviewer", &frozen["policy"]["reviewer"]),
+        ] {
+            require(
+                !args.has(role) || args.text(role)? == tuple["provider"],
+                format!("--{role} differs from the mixed policy"),
+            )?;
+            row["providers"][role] = tuple["provider"].clone();
+        }
+        row["contract"]["initial_tasks"] = 2.into();
+        row["contract"]["mixed_execution"] = frozen;
+    }
     if row["contract"]["collaboration"] == "auto" {
         row["contract"]["council"] = value::from_plan(&council.value())?;
     }
@@ -1847,8 +1873,18 @@ fn propose(
                 .and_then(|line| line.split_once(" -> ").map(|(_, path)| path))
         })
         .ok_or_else(|| Error::new(3, "planner returned no durable proposal"))?;
-    let path = path.to_owned();
-    let bytes = ctx.store.read(&path, MAX_FILE)?;
+    let mut path = path.to_owned();
+    let mut bytes = ctx.store.read(&path, MAX_FILE)?;
+    if crate::mixed::frozen(row)?.is_some() {
+        // Stamp owner, policy and each task's tuple before the bytes are reviewed.
+        let mut stamped = value::parse(&bytes)?;
+        crate::mixed::stamp(row, &mut stamped)?;
+        bytes = value::pretty(&stamped)?;
+        planning::scan(&bytes)?;
+        let name = format!(".oms/plan/mixed-proposal-{}.json", value::hash(&bytes));
+        ctx.store.publish_once(&name, &bytes, MAX_FILE)?;
+        path = ctx.state.join(name).display().to_string();
+    }
     let sha = value::hash(&bytes);
     let proposal = value::parse(&bytes)?;
     validate_bound_proposal(ctx, row, &proposal)?;
@@ -1902,6 +1938,10 @@ fn mark_issue(ctx: &Context<'_>, row: &mut Value, proposal: &Value) -> Result<bo
 /// `propose --restamp`: rebinds a proposal-review receipt, with a CAS on the
 /// bound proposal digest, to a newly stamped copy and clears `blocked`.
 fn restamp(ctx: &Context<'_>, args: &Args, row: &mut Value, raw: &[u8]) -> Result<Output> {
+    require(
+        crate::mixed::frozen(row)?.is_none(),
+        "mixed execution v1 defers issue restamps; the stamped task bytes are frozen",
+    )?;
     require(
         row["stage"] == "proposal-review" && row.get("issue").is_none(),
         "restamp requires an issue-less proposal-review receipt",
@@ -2386,6 +2426,9 @@ fn revision(
     raw: &[u8],
     packet: Value,
 ) -> Result<Output> {
+    if crate::mixed::frozen(row)?.is_some() {
+        return park(ctx, row, raw, "mixed-replan-deferred", Output::default());
+    }
     *row = reserve_revision(ctx, args, row, raw, packet)?;
     row.as_object_mut().unwrap().remove("diagnostic");
     row["stage"] = "proposing".into();
@@ -2960,6 +3003,10 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
     )?;
     let mut row = raw.as_ref().map(|r| value::parse(r)).transpose()?;
     let resuming_existing = row.is_some();
+    require(
+        !resuming_existing || !args.has("mixed-policy"),
+        "--mixed-policy is accepted only for a fresh autopilot owner",
+    )?;
     if args.action == "decide" {
         return decide(
             ctx,
@@ -3355,7 +3402,10 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             value::text(&row["contract"], "collaboration"),
         );
         apply_args.set("worker-provider", value::text(&row["providers"], "worker"));
-        Some(apply_args)
+        Some((
+            apply_args,
+            crate::mixed::admission(&row, expected, &reviewed)?,
+        ))
     } else {
         None
     };
@@ -3397,14 +3447,16 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
         preflight_dead_owner_recovery(ctx, &row)?;
     }
     let applied_proposal = pending_apply.is_some();
-    if let Some(apply_args) = pending_apply {
-        planning::apply_observed(
+    if let Some((apply_args, mixed)) = pending_apply {
+        planning::apply_mixed(
             ctx,
             &apply_args,
             issue_observation,
             candidate_requirement(&row)?,
+            mixed,
         )?;
         check_candidate_admissions(ctx, &row, true)?;
+        crate::mixed::check_admissions(ctx, &row, true)?;
     }
     if let Some(record) = reenter_record.take() {
         commit_reenter(ctx, &row, record)?;
@@ -3879,6 +3931,8 @@ mod tests {
         retained_review: AtomicBool,
         /// Each requested provider resolves to its own model family.
         independent_routes: AtomicBool,
+        /// The read-only Carbon reviewer currently resolves to its bound account.
+        strict_reviewer: AtomicBool,
     }
     impl oms_command_plan::Services for AdaptiveHost {
         fn group_membership_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
@@ -3950,6 +4004,22 @@ mod tests {
                 effort: "high".into(),
                 fallback_effort: String::new(),
             })
+        }
+        fn resolve_strict_route(
+            &self,
+            _: &Path,
+            request: &crate::StrictRouteRequest<'_>,
+            _: &AtomicBool,
+        ) -> Result<Option<crate::StrictRouteShadow>> {
+            Ok(self
+                .strict_reviewer
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then(|| {
+                    crate::StrictRouteShadow::Resolved(json!({
+                        "configured":{"id":"carbon"},
+                        "resolved":{"provider":request.route.provider,"model":request.route.primary,
+                            "effort":null,"account":request.account,"access":"read"}}))
+                }))
         }
         fn state_repository(&self, work: &Path, _: &AtomicBool) -> Result<PathBuf> {
             Ok(work.into())
@@ -4422,6 +4492,294 @@ mod tests {
             approved
         );
         assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    fn mixed_policy(budget: u64) -> Value {
+        let tuple = |id: &str, entry: &str, provider: &str, model: &str, role: &str| {
+            json!({"tuple_id":id,"entry_id":entry,"provider":provider,"model":model,
+                "selector":model,"effort":if role == "worker" { "high" } else { "" },
+                "account":format!("acct-{provider}"),"endpoint":format!("{provider}-cli"),
+                "role":role,"access":if role == "worker" { "write" } else { "read" },
+                "destinations":[provider]})
+        };
+        json!({"version":1,"kind":crate::mixed::KIND,"budget_units":budget,"final_review_seats":1,
+            "writers":[tuple("w-codex","codex-sol","codex","gpt-6-sol","worker"),
+                tuple("w-claude","claude-opus","claude","claude-opus-5-5","worker")],
+            "reviewer":tuple("r-carbon","carbon","antigravity","gemini-4-carbon-high","reviewer")})
+    }
+
+    #[test]
+    fn mixed_policy_reserves_final_review_before_any_writer_claim() {
+        use crate::mixed::{self, Admission};
+        use std::sync::atomic::Ordering::SeqCst;
+        let host = AdaptiveHost::default();
+        host.independent_routes.store(true, SeqCst);
+        let stop = AtomicBool::new(false);
+        let (dir, legacy) = adaptive_fixture(&host, &stop);
+        let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let policy = dir.plan("mixed-policy.json");
+        private(&policy, &value::pretty(&mixed_policy(6)).unwrap());
+        let parse = |extra: &[&str]| {
+            let argv = ["run", "--base", "main"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>();
+            Args::parse("autopilot", &argv).unwrap()
+        };
+        let policy_arg = policy.to_str().unwrap();
+        // Opt-in only, and only inside the v1 serial, gated, local envelope.
+        assert!(mixed::frozen(&legacy).unwrap().is_none());
+        for extra in [
+            &[][..],
+            &["--draft-pr", "--unattended"],
+            &["--unattended", "--max-writers", "2"],
+            &["--unattended", "--initial-tasks", "3"],
+            &["--unattended", "--collaboration", "auto"],
+            &["--unattended", "--worker", "claude"],
+            &["--unattended", "--max-cycles", "5"],
+            &["--unattended", "--review-mode", "shadow"],
+        ] {
+            let mut argv = extra.to_vec();
+            argv.extend(["--mixed-policy", policy_arg]);
+            assert!(fresh(&ctx, &parse(&argv)).is_err(), "{extra:?}");
+        }
+        let mut row = fresh(
+            &ctx,
+            &parse(&["--unattended", "--mixed-policy", policy_arg]),
+        )
+        .unwrap();
+        let (envelope, policy_sha) = mixed::frozen(&row).unwrap().unwrap();
+        assert_eq!(policy_sha, envelope.sha256().unwrap());
+        assert_eq!(row["providers"]["worker"], "codex");
+        assert_eq!(row["providers"]["reviewer"], "antigravity");
+        assert_eq!(row["contract"]["initial_tasks"], 2);
+        assert!(candidate_requirement(&row).unwrap().is_some());
+        let mut tampered = row.clone();
+        tampered["contract"]["mixed_execution"]["policy"]["budget_units"] = 7.into();
+        assert!(validate(&tampered).is_err());
+        let mut secret = mixed_policy(6);
+        secret["writers"][0]["credential"] = "x".into();
+        assert!(mixed::Envelope::parse(&secret).is_err());
+        let mut same_family = mixed_policy(6);
+        same_family["reviewer"]["model"] = "gpt-6-sol".into();
+        assert!(mixed::Envelope::parse(&same_family).is_err());
+
+        // The stamp binds owner, policy and each exact task to its tuple.
+        let spec = planning::contract(&ctx).unwrap();
+        let active = dir.plan("tasks.json");
+        let empty = std::fs::read(&active).unwrap();
+        let task = |id: &str, path: &str| {
+            json!({"id":id,"title":format!("Change {path}"),"brief":"Implement one scoped change.",
+                "allowed":[path],"verify":"true","depends":[]})
+        };
+        let mut proposal = json!({
+            "schema": 1, "kind": "agent-plan-proposal", "spec_sha256": spec.sha256,
+            "plan_sha256": value::hash(&empty), "base_sha": row["contract"]["base_sha"],
+            "id_prefix": "", "allowed_envelope": ["src"], "acceptance_files": ["tests/check.sh"],
+            "tasks": [task("t1", "src/one.rs"), task("t2", "src/two.rs")]
+        });
+        assert!(mixed::validate_proposal(&row, &proposal).is_err());
+        mixed::stamp(&row, &mut proposal).unwrap();
+        mixed::validate_proposal(&row, &proposal).unwrap();
+        assert!(mixed::validate_proposal(&legacy, &proposal).is_err());
+        for (field, stale) in [
+            ("owner_id", json!(format!("owner_{}", "9".repeat(32)))),
+            ("policy_sha256", json!("0".repeat(64))),
+        ] {
+            let mut other = proposal.clone();
+            other["mixed_execution"][field] = stale;
+            assert!(mixed::validate_proposal(&row, &other).is_err(), "{field}");
+        }
+        let mut changed_task = proposal.clone();
+        changed_task["tasks"][1]["verify"] = "false".into();
+        assert!(mixed::validate_proposal(&row, &changed_task).is_err());
+        assert_eq!(proposal["tasks"][1]["assignment"]["provider"], "claude");
+        let raw = value::pretty(&proposal).unwrap();
+        let digest = value::hash(&raw);
+        let path = dir.plan(&format!("mixed-proposal-{digest}.json"));
+        private(&path, &raw);
+        row["stage"] = "proposal-review".into();
+        row["proposal"] = json!({"path":path,"sha256":digest});
+        dir.write_receipt(&row);
+        live(&ctx, &row).unwrap();
+
+        // Ordinary and stale applies never write the Plan.
+        let mut apply = Args::default();
+        apply.set("apply", path.as_os_str().to_owned());
+        apply.set("expected-proposal-sha256", &digest);
+        apply.set("max-tasks", "2");
+        let requirement = || candidate_requirement(&row).unwrap();
+        let err = planning::apply_observed(&ctx, &apply, None, requirement())
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains("ordinary apply is refused"),
+            "{}",
+            err.message
+        );
+        let admission = mixed::admission(&row, &digest, &proposal).unwrap();
+        let mut stale = admission.clone().unwrap();
+        stale["proposal_sha256"] = "0".repeat(64).into();
+        assert!(planning::apply_mixed(&ctx, &apply, None, requirement(), Some(stale)).is_err());
+        assert!(planning::apply_mixed(&ctx, &apply, None, None, admission.clone()).is_err());
+        assert_eq!(std::fs::read(&active).unwrap(), empty);
+        planning::apply_mixed(&ctx, &apply, None, requirement(), admission.clone()).unwrap();
+        let applied = std::fs::read(&active).unwrap();
+        planning::apply_mixed(&ctx, &apply, None, requirement(), admission.clone()).unwrap();
+        assert_eq!(std::fs::read(&active).unwrap(), applied);
+        let tasks = value::parse(&applied).unwrap();
+        assert_eq!(
+            tasks["tasks"]["t1"]["mixed_admission"]["tuple_id"],
+            "w-codex"
+        );
+        assert_eq!(
+            tasks["tasks"]["t2"]["mixed_admission"]["provider"],
+            "claude"
+        );
+        assert_eq!(
+            tasks["tasks"]["t2"]["mixed_admission"]["contract_sha256"],
+            contract_digest(&row)
+        );
+        row["stage"] = "approved".into();
+        dir.write_receipt(&row);
+        live(&ctx, &row).unwrap();
+
+        // Direct claims (explicit and next --claim) and Start are refused.
+        let snapshot = |id: &str| {
+            let plan = ctx.plan().unwrap().load().unwrap();
+            oms_command_plan::json::hash(plan.task(id).unwrap()).unwrap()
+        };
+        let t1 = snapshot("t1");
+        for request in [
+            Request::new(Action::Claim)
+                .with("id", "t1")
+                .with("provider", "codex")
+                .with("expected-task-sha256", &t1),
+            Request::new(Action::Next).flag("claim"),
+        ] {
+            let err = ctx.action(&request).err().unwrap();
+            assert!(
+                err.message.contains("ordinary claim is refused"),
+                "{}",
+                err.message
+            );
+        }
+        assert_eq!(std::fs::read(&active).unwrap(), applied);
+
+        let mut owned = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        owned.owner_id = value::text(&row, "owner_id").into();
+        owned.run_id = "mixed-drive".into();
+        let held = |receipt: &Value, id: &str| match mixed::reserve_writer(&owned, receipt, id, 10)
+            .unwrap()
+        {
+            Admission::Declined { code, .. } => code,
+            Admission::Claimed { .. } => panic!("unexpected mixed claim"),
+        };
+        // Live reviewer eligibility is a positive precondition.
+        assert_eq!(held(&row, "t1"), "final-reviewer-ineligible");
+        host.strict_reviewer.store(true, SeqCst);
+        let mut stale_owner = row.clone();
+        stale_owner["owner_id"] = format!("owner_{}", "9".repeat(32)).into();
+        let mut stale_proposal = row.clone();
+        stale_proposal["proposal"]["sha256"] = "0".repeat(64).into();
+        let mut stale_policy = row.clone();
+        let mut changed = mixed_policy(5);
+        changed["budget_units"] = 5.into();
+        let changed = mixed::Envelope::parse(&changed).unwrap();
+        stale_policy["contract"]["mixed_execution"] = json!({"version":1,"policy":changed.to_value(),"policy_sha256":changed.sha256().unwrap()});
+        for stale in [&stale_owner, &stale_proposal, &stale_policy] {
+            assert_eq!(held(stale, "t1"), "mixed-admission-stale");
+        }
+        assert!(ctx.rows(PROGRESS).unwrap().is_empty());
+        assert_eq!(std::fs::read(&active).unwrap(), applied);
+
+        // Reserve before claim, then bind the issued lease to that operation.
+        let Admission::Claimed {
+            cycle,
+            operation_id,
+        } = mixed::reserve_writer(&owned, &row, "t1", 10).unwrap()
+        else {
+            panic!("first writer was not admitted");
+        };
+        assert_eq!(cycle, 1);
+        let plan = ctx.plan_value().unwrap();
+        let claimed = &plan["tasks"]["t1"];
+        assert_eq!(claimed["state"], "claimed");
+        assert_eq!(claimed["provider"], "codex");
+        assert_eq!(claimed["mixed_operation_id"], operation_id.as_str());
+        assert_eq!(claimed["autopilot_owner_id"], row["owner_id"]);
+        let rows = ctx.rows(PROGRESS).unwrap();
+        let kinds = rows
+            .iter()
+            .map(|r| value::text(r, "kind"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                crate::review_allowance::RESERVED,
+                "autopilot-cycle",
+                mixed::BOUND
+            ]
+        );
+        assert_eq!(rows[1]["mixed"]["task_sha256"], t1);
+        assert_eq!(rows[1]["mixed"]["tuple"]["account"], "acct-codex");
+        assert_eq!(rows[2]["lease_id"], claimed["lease_id"]);
+        assert_eq!(
+            mixed::bound_cycle(&rows, value::text(&row, "owner_id"), claimed),
+            Some(1)
+        );
+        let start = Request::new(Action::Start)
+            .with("id", "t1")
+            .with("lease-id", value::text(claimed, "lease_id"));
+        let err = ctx.action(&start).err().unwrap();
+        assert!(
+            err.message.contains("mixed-transport-unbound"),
+            "{}",
+            err.message
+        );
+
+        // An open writer holds every later admission: no second operation.
+        let t2 = snapshot("t2");
+        assert_eq!(held(&row, "t2"), mixed::TRANSPORT_UNBOUND);
+        // Writer 1 leaves its claim. Writer 2 fits the budget alone but would
+        // leave zero units for the reserved final review: declined before claim.
+        let mut tasks = ctx.plan_value().unwrap();
+        tasks["tasks"]["t1"]["state"] = "review".into();
+        std::fs::write(&active, value::pretty(&tasks).unwrap()).unwrap();
+        let before = std::fs::read(&active).unwrap();
+        let usage =
+            mixed::project_usage(&rows, value::text(&row, "owner_id"), &tasks, &envelope).unwrap();
+        assert_eq!(
+            (usage.spent_units, usage.active_units, usage.future_units),
+            (1, 0, 2)
+        );
+        assert_eq!(usage.committed().unwrap() + mixed::WRITER_UNITS, 6);
+        assert_eq!(held(&row, "t2"), "final-review-allowance-insufficient");
+        assert_eq!(ctx.rows(PROGRESS).unwrap(), rows);
+        assert_eq!(std::fs::read(&active).unwrap(), before);
+        assert_eq!(snapshot("t2"), t2);
+        assert_eq!(ctx.plan_value().unwrap()["tasks"]["t2"]["state"], "ready");
+        assert_eq!(host.calls.load(SeqCst), 0);
+        assert!(host.invocations.lock().unwrap().is_empty());
+
+        // A reservation whose claim never bound (crash or refused CAS) holds.
+        let mut orphan = rows[1].clone();
+        orphan["task_id"] = "t2".into();
+        orphan["mixed"]["operation_id"] = "op_orphan".into();
+        ctx.append(PROGRESS, &orphan).unwrap();
+        assert_eq!(held(&row, "t2"), "mixed-reservation-open");
+        assert_eq!(snapshot("t2"), t2);
+
+        // Removing the canonical marker breaks the Plan, not the guard.
+        let mut unmarked = value::parse(&before).unwrap();
+        unmarked["tasks"]["t2"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mixed_admission");
+        std::fs::write(&active, value::pretty(&unmarked).unwrap()).unwrap();
+        assert!(ctx.plan_value().is_err());
+        std::fs::write(&active, &before).unwrap();
     }
 
     #[test]

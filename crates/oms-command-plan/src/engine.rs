@@ -534,6 +534,8 @@ pub struct Plan<'a> {
     pub(crate) candidate_review_requirement:
         Option<crate::candidate_review::CandidateReviewRequirement>,
     pub(crate) observed_issue: Option<crate::proposal::IssueObservation>,
+    pub(crate) mixed_admission: Option<Value>,
+    pub(crate) mixed_claim: Option<Value>,
     pub services: &'a dyn Services,
     pub interrupted: &'a AtomicBool,
     pub(crate) proof_deadline: Option<std::time::Instant>,
@@ -579,11 +581,20 @@ impl<'a> Plan<'a> {
             file_store,
             candidate_review_requirement: None,
             observed_issue: None,
+            mixed_admission: None,
+            mixed_claim: None,
             services,
             interrupted,
             proof_deadline: None,
             group_snapshot: None,
         })
+    }
+    /// The exact durable reservation authorizing one mixed writer claim:
+    /// owner, contract, policy, proposal, tuple, task, pre-claim task SHA and
+    /// operation. Both explicit claim and `next --claim` require it.
+    pub fn with_mixed_claim(mut self, claim: Option<Value>) -> Self {
+        self.mixed_claim = claim;
+        self
     }
     pub(crate) fn plan_storage(&self) -> &Store {
         self.file_store.as_ref().unwrap_or(&self.store)
@@ -747,6 +758,7 @@ impl<'a> Plan<'a> {
                 }
             }
         }
+        crate::proposal::check_mixed_admissions(&d)?;
         let contract = self.contract_verdict(&d)?;
         let mut s = Snapshot {
             plan: d,
@@ -2157,6 +2169,12 @@ impl<'a> Plan<'a> {
             state == "claimed",
             format!("task {id} is {state}; claim it first"),
         )?;
+        require(
+            task.opt(crate::proposal::MIXED).is_none(),
+            format!(
+                "task {id}: mixed-transport-unbound; a mixed writer launch requires its bound physical transport"
+            ),
+        )?;
         self.lease(req, task)?;
         self.require_repair_owner(req, task)?;
         task.set("state", string("running"))
@@ -2641,6 +2659,7 @@ impl<'a> Plan<'a> {
         )
     }
     pub(crate) fn claim(&self, req: &Request, t: &mut Value, clear_repair: bool) -> Result<()> {
+        let mixed = crate::proposal::check_mixed_claim(self, t)?;
         let provider = t
             .get("assignment")
             .opt("provider")
@@ -2672,6 +2691,14 @@ impl<'a> Plan<'a> {
             ("autopilot_owner_id", owner),
         ] {
             t.set(name, string(value))?;
+        }
+        if let Some(operation) = mixed {
+            let marker = t.get(crate::proposal::MIXED);
+            require(
+                owner == marker.text("owner_id") && provider == marker.text("provider"),
+                "mixed claim owner or provider differs from its admission",
+            )?;
+            t.set(crate::proposal::MIXED_OPERATION, string(operation))?;
         }
         if clear_repair {
             t.set("repair_artifact", string(""))?;
@@ -4622,6 +4649,10 @@ pub(crate) fn evidence(req: &Request, t: &mut Value) -> Result<()> {
     Ok(())
 }
 fn begin_repair(task: &mut Value, timestamp: &str) -> Result<()> {
+    require(
+        task.opt(crate::proposal::MIXED).is_none(),
+        "mixed execution envelope v1 permits no same-lease repair claim",
+    )?;
     task.remove("panel_accept");
     task.remove(candidate_review::ACCEPTANCE);
     task.remove("review_evidence");

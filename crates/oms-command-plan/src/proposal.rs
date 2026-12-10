@@ -110,6 +110,13 @@ impl Plan<'_> {
         self
     }
 
+    /// Typed mixed-execution admission from the exact frozen autopilot owner.
+    /// A stamped proposal is refused without it, and the reverse.
+    pub fn with_mixed_admission(mut self, admission: Option<Value>) -> Self {
+        self.mixed_admission = admission;
+        self
+    }
+
     pub fn with_issue_observation(mut self, proof: Option<IssueObservation>) -> Self {
         self.observed_issue = proof;
         self
@@ -180,7 +187,13 @@ impl Plan<'_> {
                 "acceptance_files",
                 "tasks",
             ],
-            &["issue", "discussion", "issue_source", "council"],
+            &[
+                "issue",
+                "discussion",
+                "issue_source",
+                "council",
+                "mixed_execution",
+            ],
         )?;
         require(
             p.get("schema").is_int(if p.opt("issue_source").is_some() {
@@ -205,6 +218,7 @@ impl Plan<'_> {
             self.validate_issue_source(&p, source)?;
         }
         let proposal_sha = req.value("expected-proposal-sha256")?;
+        let mixed = mixed_tasks(self, &p, proposal_sha)?;
         let prefix = p.get("id_prefix").str()?;
         require(
             prefix.is_empty() || valid_id(prefix),
@@ -379,6 +393,19 @@ impl Plan<'_> {
                 )?;
                 t.set(crate::candidate_review::REQUIREMENT, requirement.value())?;
             }
+            if let Some(admission) = self.mixed_admission.as_ref() {
+                let bound = mixed.iter().find(|entry| entry.text("id") == id);
+                require(
+                    bound.is_some_and(|entry| {
+                        ["provider", "model", "reasoning_effort"]
+                            .iter()
+                            .all(|field| t.get("assignment").get(field) == entry.get(field))
+                            && t.get("assignment").object().is_ok_and(|o| o.len() == 3)
+                    }),
+                    "mixed proposal task route differs from its admitted tuple",
+                )?;
+                t.set(MIXED, mixed_record(admission, bound.unwrap())?)?;
+            }
             if let Some(brief) = row.opt("brief") {
                 let brief = brief.str()?;
                 require(
@@ -437,6 +464,22 @@ impl Plan<'_> {
                 "proposal issue must match every task issue",
             )?;
         }
+        require(
+            self.mixed_admission.is_none()
+                || mixed
+                    .iter()
+                    .map(|e| e.text("id"))
+                    .eq(seen.iter().map(String::as_str)),
+            "mixed proposal tasks differ from their admitted tuples",
+        )?;
+        let mixed_admission = self.mixed_admission.as_ref().map(|admission| {
+            object([
+                ("admission", admission.clone()),
+                ("tasks", list(seen.iter().map(String::as_str))),
+            ])
+        });
+        let mut mixed_admissions = s.plan.opt(MIXED_ADMISSIONS).cloned().unwrap_or_else(empty);
+        let recorded_mixed = mixed_admissions.opt(proposal_sha).cloned();
         let mut graph = s.ordered()?;
         for task in &prepared {
             if let Some(existing) = graph.iter_mut().find(|t| t.text("id") == task.text("id")) {
@@ -505,6 +548,10 @@ impl Plan<'_> {
                 recorded_admission == admission.as_ref(),
                 "candidate review proposal admission differs from canonical Plan",
             )?;
+            require(
+                recorded_mixed == mixed_admission,
+                "mixed proposal admission differs from canonical Plan",
+            )?;
             let intake = s.task(prepared[0].text("id"))?.opt("issue_intake");
             if let Some(source) = strict {
                 let record = intake.ok_or_else(|| error("missing accepted issue intake"))?;
@@ -553,10 +600,11 @@ impl Plan<'_> {
                     "brief",
                     "allow_verifier_change",
                     crate::candidate_review::REQUIREMENT,
+                    MIXED,
                 ] {
                     let default = if field == "priority" {
                         number(0)
-                    } else if field == crate::candidate_review::REQUIREMENT {
+                    } else if field == crate::candidate_review::REQUIREMENT || field == MIXED {
                         Value::Null
                     } else if field == "allow_verifier_change" {
                         Value::Bool(false)
@@ -693,6 +741,14 @@ impl Plan<'_> {
             admissions.set(proposal_sha, admission)?;
             s.plan.set("candidate_review_admissions", admissions)?;
         }
+        if let Some(admission) = mixed_admission {
+            require(
+                recorded_mixed.is_none() && s.tasks()?.is_empty(),
+                "mixed execution requires an initially empty execution Plan",
+            )?;
+            mixed_admissions.set(proposal_sha, admission)?;
+            s.plan.set(MIXED_ADMISSIONS, mixed_admissions)?;
+        }
         for task in prepared {
             let id = task.text("id").to_owned();
             s.put(&id, task)?;
@@ -703,4 +759,202 @@ impl Plan<'_> {
             seen.join(",")
         )))
     }
+}
+
+/// Per-task mixed admission marker; absent on every unmarked task.
+pub(crate) const MIXED: &str = "mixed_admission";
+pub(crate) const MIXED_ADMISSIONS: &str = "mixed_admissions";
+/// Reserved operation that issued the current mixed lease.
+pub(crate) const MIXED_OPERATION: &str = "mixed_operation_id";
+const BINDING: [&str; 4] = [
+    "owner_id",
+    "contract_sha256",
+    "policy_sha256",
+    "proposal_sha256",
+];
+
+fn check_admission(admission: &Value) -> Result<()> {
+    json::keys(
+        admission,
+        &[
+            "version",
+            "owner_id",
+            "contract_sha256",
+            "policy_sha256",
+            "proposal_sha256",
+            "tasks",
+        ],
+        &[],
+    )?;
+    let tasks = admission.get("tasks").array()?;
+    require(
+        admission.get("version").is_int(1)
+            && crate::engine::lineage(admission.text("owner_id"), "owner_")
+            && ["contract_sha256", "policy_sha256", "proposal_sha256"]
+                .iter()
+                .all(|field| json::hex(admission.text(field), 64))
+            && !tasks.is_empty()
+            && tasks.len() <= 12,
+        "malformed mixed execution admission",
+    )?;
+    for task in tasks {
+        json::keys(
+            task,
+            &["id", "tuple_id", "provider", "model", "reasoning_effort"],
+            &[],
+        )?;
+        require(
+            valid_id(task.text("id"))
+                && receipt_id(task.text("tuple_id"), 80)
+                && !task.text("provider").is_empty()
+                && !task.text("model").is_empty(),
+            "malformed mixed execution admission task",
+        )?;
+    }
+    Ok(())
+}
+
+/// The admitted tuples in proposal order, or empty for an unmarked apply.
+fn mixed_tasks(plan: &Plan<'_>, p: &Value, proposal_sha: &str) -> Result<Vec<Value>> {
+    let (admission, stamp) = match (plan.mixed_admission.as_ref(), p.opt("mixed_execution")) {
+        (None, None) => return Ok(vec![]),
+        (Some(admission), Some(stamp)) => (admission, stamp),
+        _ => {
+            return Err(error(
+                "mixed execution proposal requires its exact frozen owner apply; ordinary apply is refused",
+            ));
+        }
+    };
+    check_admission(admission)?;
+    json::keys(
+        stamp,
+        &["version", "owner_id", "policy_sha256", "tasks"],
+        &[],
+    )?;
+    let stamped = stamp
+        .get("tasks")
+        .array()?
+        .iter()
+        .map(|task| {
+            json::keys(task, &["id", "tuple_id", "task_sha256"], &[])?;
+            Ok((task.text("id"), task.text("tuple_id")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let admitted = admission.get("tasks").array()?;
+    require(
+        plan.context.canonical()
+            && plan.candidate_review_requirement.is_some()
+            && stamp.get("version").is_int(1)
+            && admission.text("proposal_sha256") == proposal_sha
+            && stamp.text("owner_id") == admission.text("owner_id")
+            && stamp.text("policy_sha256") == admission.text("policy_sha256")
+            && stamped
+                .iter()
+                .copied()
+                .eq(admitted.iter().map(|t| (t.text("id"), t.text("tuple_id")))),
+        "mixed proposal stamp differs from its frozen owner admission",
+    )?;
+    Ok(admitted.to_vec())
+}
+
+fn mixed_record(admission: &Value, task: &Value) -> Result<Value> {
+    let mut record = object([
+        ("version", number(1)),
+        ("tuple_id", string(task.text("tuple_id"))),
+        ("provider", string(task.text("provider"))),
+    ]);
+    for field in BINDING {
+        record.set(field, string(admission.text(field)))?;
+    }
+    Ok(record)
+}
+
+/// Load-time check: every admitted task keeps its exact marker and every
+/// marker belongs to one recorded admission.
+pub(crate) fn check_mixed_admissions(plan: &Value) -> Result<()> {
+    let admissions = plan.opt(MIXED_ADMISSIONS);
+    if let Some(all) = admissions {
+        for (sha, entry) in all.object()? {
+            json::keys(entry, &["admission", "tasks"], &[])?;
+            let admission = entry.get("admission");
+            check_admission(admission)?;
+            let ids = entry.get("tasks").strings()?;
+            require(
+                admission.text("proposal_sha256").as_bytes() == sha.as_slice()
+                    && admission
+                        .get("tasks")
+                        .array()?
+                        .iter()
+                        .map(|t| t.text("id"))
+                        .eq(ids.iter().copied()),
+                "canonical mixed admission is malformed",
+            )?;
+            for task in admission.get("tasks").array()? {
+                require(
+                    plan.get("tasks").get(task.text("id")).opt(MIXED)
+                        == Some(&mixed_record(admission, task)?),
+                    "canonical mixed admission is missing or changed",
+                )?;
+            }
+        }
+    }
+    for (_, task) in plan.get("tasks").object()? {
+        if let Some(marker) = task.opt(MIXED) {
+            require(
+                admissions
+                    .and_then(|all| all.opt(marker.text("proposal_sha256")))
+                    .is_some_and(|entry| {
+                        entry
+                            .get("tasks")
+                            .strings()
+                            .is_ok_and(|ids| ids.contains(&task.text("id")))
+                    }),
+                "mixed task marker lacks its canonical admission",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Every claim of a marked task needs the exact reserved operation; an
+/// operation never authorizes an unmarked task. Returns the operation id.
+pub(crate) fn check_mixed_claim(plan: &Plan<'_>, task: &Value) -> Result<Option<String>> {
+    let (marker, claim) = match (task.opt(MIXED), plan.mixed_claim.as_ref()) {
+        (None, None) => return Ok(None),
+        (None, Some(_)) => return Err(error("mixed claim authority names an unmarked task")),
+        (Some(_), None) => {
+            return Err(error(
+                "mixed task requires its exact reserved owner claim; ordinary claim is refused",
+            ));
+        }
+        (Some(marker), Some(claim)) => (marker, claim),
+    };
+    json::keys(
+        claim,
+        &[
+            "version",
+            "owner_id",
+            "contract_sha256",
+            "policy_sha256",
+            "proposal_sha256",
+            "tuple_id",
+            "task_id",
+            "task_sha256",
+            "operation_id",
+        ],
+        &[],
+    )?;
+    require(
+        claim.get("version").is_int(1)
+            && BINDING
+                .iter()
+                .chain(&["tuple_id"])
+                .all(|field| claim.get(field) == marker.get(field))
+            && claim.text("task_id") == task.text("id")
+            && claim.text("task_sha256") == json::hash(task)?
+            && receipt_id(claim.text("operation_id"), 80)
+            && plan.context.canonical(),
+        "mixed claim differs from its reserved owner, policy, proposal, tuple or task",
+    )?;
+    Ok(Some(claim.text("operation_id").to_owned()))
 }

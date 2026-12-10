@@ -20,6 +20,7 @@ pub mod goal;
 pub mod handoff;
 mod install;
 pub mod intent;
+pub mod mixed;
 mod parallel;
 pub mod planning;
 pub mod receipt;

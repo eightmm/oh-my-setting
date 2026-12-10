@@ -330,7 +330,13 @@ pub(crate) fn validate(
             "acceptance_files",
             "tasks",
         ],
-        &["issue", "discussion", "issue_source", "council"],
+        &[
+            "issue",
+            "discussion",
+            "issue_source",
+            "council",
+            "mixed_execution",
+        ],
     )?;
     require(
         proposal["schema"].as_u64()
@@ -694,6 +700,17 @@ pub(crate) fn apply_observed(
     proof: Option<oms_command_plan::IssueObservation>,
     requirement: Option<oms_command_plan::candidate_review::CandidateReviewRequirement>,
 ) -> Result<Output> {
+    apply_mixed(ctx, args, proof, requirement, None)
+}
+/// `mixed` is the typed admission of the exact frozen mixed owner; a stamped
+/// proposal without it is refused before any Plan write.
+pub(crate) fn apply_mixed(
+    ctx: &Context<'_>,
+    args: &Args,
+    proof: Option<oms_command_plan::IssueObservation>,
+    requirement: Option<oms_command_plan::candidate_review::CandidateReviewRequirement>,
+    mixed: Option<Value>,
+) -> Result<Output> {
     ctx.parent()?;
     require(
         !args.has("issue"),
@@ -717,6 +734,10 @@ pub(crate) fn apply_observed(
     )?;
     scan(&raw)?;
     let proposal = value::parse(&raw)?;
+    require(
+        proposal.get("mixed_execution").is_some() == mixed.is_some(),
+        "mixed execution proposal requires its exact frozen owner apply; ordinary apply is refused",
+    )?;
     let spec = contract(ctx)?;
     spec.confirmed()?;
     let checked = validate(ctx, &proposal, &spec, args.number("max-tasks", 6, 1, 12)?)?;
@@ -784,12 +805,13 @@ pub(crate) fn apply_observed(
         )
         .with("max-tasks", args.number("max-tasks", 6, 1, 12)?.to_string());
     req.repo = Some(ctx.repo.clone());
-    if proof.is_some() || requirement.is_some() {
+    if proof.is_some() || requirement.is_some() || mixed.is_some() {
         crate::checkpoint(ctx.interrupted)?;
         let _gate = ctx.gates.map(crate::storage::Gates::plan);
         ctx.plan()?
             .with_issue_observation(proof)
             .with_candidate_review_requirement(requirement)
+            .with_mixed_admission(mixed.as_ref().map(value::plan).transpose()?)
             .execute(&req)?;
     } else {
         ctx.action(&req)?;
