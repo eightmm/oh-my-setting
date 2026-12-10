@@ -877,6 +877,136 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     let (code, _, _) = cont(&["--to", "codex", "--account", "zz-none"]);
     assert_ne!(code, 0);
 
+    // Exact-route affinity is a report-only shadow of the accepted predecessor:
+    // reuse, ineligibility and unknown evidence leave the dispatch identical.
+    let preview = |extra: &[&str]| {
+        let (code, stdout, stderr) = cont(extra);
+        assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
+        let plan: Value = serde_json::from_slice(&stdout).unwrap();
+        let mut route = plan["route"].clone();
+        route.as_object_mut().unwrap().remove("snapshot");
+        let dispatched = json!([
+            plan["argv"],
+            route,
+            plan["carried_patch"],
+            plan["continuation_note"],
+            plan["overlaps"]
+        ]);
+        (plan["route_affinity"].clone(), dispatched)
+    };
+    let (affinity, baseline) = preview(&[]);
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["accepted_attempt"], "att-prev");
+    assert_eq!(affinity["served_account"], "unknown");
+    assert_eq!(affinity["grants_authority"], false);
+    assert_eq!(affinity["session_resume"], "not_established");
+    assert_eq!(affinity["cache_hit"], "not_established");
+    let (affinity, _) = preview(&["--to", "claude"]);
+    assert_eq!(affinity["status"], "overridden", "{affinity}");
+    assert_eq!(affinity["overrides"], json!(["to"]));
+    let claude = affinity["allocated"].clone();
+    let record = |model: &Value, effort: &Value| {
+        let mut attempts = services.attempts.borrow_mut();
+        let refs = &mut attempts.last_mut().unwrap()["refs"];
+        refs["panel_provider"] = json!("claude");
+        refs["panel_model"] = model.clone();
+        refs["panel_effort"] = effort.clone();
+    };
+    record(&claude["model"], &claude["effort"]);
+    let (affinity, reused) = preview(&[]);
+    assert_eq!(affinity["status"], "reusable", "{affinity}");
+    assert_eq!(affinity["predecessor"], claude);
+    assert_eq!(affinity["recorded_attempt"], "att-prev");
+    assert_eq!(reused, baseline);
+    // The top alternate is prohibited: a Fable predecessor is never reusable
+    // without an explicit target, and the dispatch stays byte-identical.
+    record(&json!("fable"), &json!("high"));
+    let (affinity, prohibited) = preview(&[]);
+    assert_eq!(affinity["status"], "ineligible", "{affinity}");
+    assert_eq!(affinity["matches_allocation"], false);
+    assert_eq!(prohibited, baseline);
+    record(&claude["model"], &claude["effort"]);
+    let (affinity, _) = preview(&["--reasoning-effort", "medium"]);
+    assert_eq!(affinity["status"], "overridden", "{affinity}");
+    assert_eq!(affinity["overrides"], json!(["reasoning-effort"]));
+    // Policy drift: the same recorded tuple no longer resolves. With routine
+    // Claude drifted to Fable, a recorded Fable tuple matches the policy entry
+    // exactly yet stays prohibited without an explicit target, and the dispatch
+    // equals the run without any predecessor route evidence.
+    let policy_path = repo.path().join("config/panel-routing.json");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    for (model, effort) in [("opus", "high"), ("fable", "high")] {
+        let mut drifted: Value =
+            serde_json::from_str(include_str!("../../../config/panel-routing.json")).unwrap();
+        for entry in drifted["tiers"]["routine"].as_array_mut().unwrap() {
+            if entry["provider"] == "claude" {
+                entry["model"] = json!(model);
+                entry["effort"] = json!(effort);
+            }
+        }
+        std::fs::write(&policy_path, serde_json::to_vec(&drifted).unwrap()).unwrap();
+        if model == "fable" {
+            record(&json!(model), &json!(effort));
+        }
+        let (affinity, dispatched) = preview(&[]);
+        assert_eq!(affinity["status"], "ineligible", "{affinity}");
+        if model == "fable" {
+            record(&Value::Null, &Value::Null);
+            let (unrecorded, stripped) = preview(&[]);
+            assert_eq!(unrecorded["status"], "unknown", "{unrecorded}");
+            assert_eq!(dispatched, stripped);
+        } else {
+            assert_eq!(affinity["predecessor"], claude);
+        }
+    }
+    std::fs::remove_dir_all(policy_path.parent().unwrap()).unwrap();
+    record(&claude["model"], &claude["effort"]);
+    // A newer write-like record than the accepted worker is not the predecessor.
+    let mut builder = services.attempts.borrow().last().unwrap().clone();
+    builder["attempt_id"] = json!("att-prev-builder");
+    builder["refs"]["panel_role"] = json!("builder");
+    builder["panel"]["role"] = json!("builder");
+    services.attempts.borrow_mut().push(builder);
+    let (affinity, _) = preview(&[]);
+    services.attempts.borrow_mut().pop();
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["accepted_attempt"], "att-prev");
+    assert_eq!(affinity["recorded_attempt"], "att-prev-builder");
+    assert!(affinity["predecessor"].is_null());
+    {
+        let mut attempts = services.attempts.borrow_mut();
+        let refs = attempts.last_mut().unwrap()["refs"]
+            .as_object_mut()
+            .unwrap();
+        for key in ["panel_provider", "panel_model", "panel_effort"] {
+            refs.remove(key);
+        }
+    }
+    // A fresh worker preview carries no affinity report.
+    let (code, stdout, stderr) = run_with_services(
+        "panel",
+        &os(&[
+            "--repo",
+            &repo_arg,
+            "--room",
+            "room-cont",
+            "--owner",
+            "claude",
+            "--dispatch",
+            "worker",
+            "--prompt",
+            "fresh",
+            "--dry-run",
+        ]),
+        repo.path(),
+        repo.path(),
+        &STOP,
+        &services,
+    );
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
+    let fresh: Value = serde_json::from_slice(&stdout).unwrap();
+    assert!(fresh.get("route_affinity").is_none(), "{fresh}");
+
     // Native launch dry-run works cleanly before room setup.
     let (lcode, lout, lerr) = run_with_services(
         "panel",

@@ -1895,6 +1895,7 @@ fn dispatch_command(
     };
     let mut continued_account = None;
     let mut continued_provider = None;
+    let mut recorded = None;
     if options.has("continue")
         && let Some(defaults) = dispatch::continuation_defaults(
             repo,
@@ -1907,6 +1908,7 @@ fn dispatch_command(
             stop,
         )?
     {
+        recorded = Some(defaults.clone());
         if !options.has("dispatch") {
             role = defaults.role;
         }
@@ -1932,6 +1934,8 @@ fn dispatch_command(
         services,
         stop,
     )?;
+    let affinity_inputs =
+        (options.has("dry-run") && options.has("continue")).then(|| inputs.clone());
     let (target, flag_account) = route_target(options)?;
     // A continuation binding follows its recorded provider; an explicit `--to`
     // for another provider drops it, an explicit account always wins.
@@ -2007,10 +2011,54 @@ fn dispatch_command(
         alias: options.get("alias").map(str::to_owned),
         no_web: options.has("no-web"),
     };
-    if request.continue_task.is_some() {
-        dispatch::continuation(repo, &mut request, &attempts, services, stop)?;
+    let accepted = if request.continue_task.is_some() {
+        Some(dispatch::continuation(repo, &mut request, &attempts, services, stop)?.1)
+    } else {
+        None
+    };
+    let mut preview = dispatch::dispatch(repo, &request, services, stop)?;
+    // Shadow only: computed after the preview is final, so argv, patch, scope
+    // and verifier never depend on it.
+    if let (Some(base), Some(accepted)) = (affinity_inputs, accepted) {
+        let overrides = ["to", "account", "model", "reasoning-effort"]
+            .into_iter()
+            .filter(|flag| options.has(flag))
+            .collect::<Vec<_>>();
+        let accounts = base.accounts.clone();
+        preview["route_affinity"] = dispatch::route_affinity(
+            &accepted,
+            recorded.as_ref(),
+            &overrides,
+            |provider| {
+                accounts
+                    .as_ref()
+                    .is_some_and(|a| a.provider(provider).is_some())
+            },
+            &request.route,
+            |tuple| {
+                let mut inputs = base;
+                inputs
+                    .installed
+                    .get_or_insert_with(|| [tuple.provider.clone()].into())
+                    .retain(|p| *p == tuple.provider);
+                inputs.preferred = Some(tuple.provider.clone());
+                inputs.explicit_target = false;
+                inputs.requested_account = tuple.account.clone();
+                inputs.requested_model = None;
+                inputs.requested_effort = None;
+                routing::allocate(
+                    &policy,
+                    &owner,
+                    &role,
+                    workload.as_deref(),
+                    &access,
+                    purpose.as_deref(),
+                    &inputs,
+                )
+            },
+        );
     }
-    output(dispatch::dispatch(repo, &request, services, stop)?)
+    output(preview)
 }
 fn salvage_command(
     repo: &Path,

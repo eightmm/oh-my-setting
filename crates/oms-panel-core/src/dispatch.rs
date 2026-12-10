@@ -948,7 +948,7 @@ pub fn dispatch(
     require(attempts.is_array(), "lifecycle projection unavailable")?;
     let mut resolved = request.clone();
     let continuation_note = if request.continue_task.is_some() {
-        continuation(repo, &mut resolved, &attempts, service, stop)?
+        continuation(repo, &mut resolved, &attempts, service, stop)?.0
     } else {
         require(
             request.carried_patch.is_none(),
@@ -1496,13 +1496,14 @@ fn continuation_lineage<'a>(
 
 /// Resolve only the newest terminal worker owned by this main. Unpaired salvage
 /// or an unverified outcome refuses rather than silently discarding prior work.
+/// Returns the continuation note and the accepted predecessor attempt.
 pub fn continuation(
     repo: &Path,
     request: &mut DispatchRequest,
     attempts: &Value,
     service: &dyn Services,
     stop: &AtomicBool,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let main = request
         .main_attempt
         .as_deref()
@@ -1655,7 +1656,7 @@ pub fn continuation(
         request.resume_session.is_none(),
         "native resume requires independently verified session/account provenance",
     )?;
-    Ok(note)
+    Ok((note, attempt))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1671,6 +1672,107 @@ pub struct ContinuationDefaults {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub account: Option<String>,
+}
+
+/// Provider, model, effort and bound account of a route; the account is the
+/// recorded binding, never served-account evidence.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct RouteTuple {
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+    pub account: Option<String>,
+}
+impl RouteTuple {
+    pub fn of(route: &Route) -> Self {
+        Self {
+            provider: route.candidate.provider.clone(),
+            model: route.candidate.model.clone(),
+            effort: route.candidate.effort.clone(),
+            account: route.account.clone(),
+        }
+    }
+}
+
+/// Report-only comparison of the allocated route with reusing the exact
+/// predecessor accepted by [`continuation`]. `reusable` means only that the
+/// current policy, narrowed to the predecessor's provider and account, resolves
+/// the same tuple; it grants no launch authority and establishes no session
+/// resume, served account or cache hit. `shadow` runs only when the
+/// predecessor tuple is fully evidenced and no operator override applies.
+pub fn route_affinity(
+    accepted: &str,
+    defaults: Option<&ContinuationDefaults>,
+    overrides: &[&str],
+    accounts_configured: impl Fn(&str) -> bool,
+    allocated: &Route,
+    shadow: impl FnOnce(&RouteTuple) -> Result<Route>,
+) -> Value {
+    let allocated = RouteTuple::of(allocated);
+    let recorded = defaults.filter(|d| d.attempt_id == accepted);
+    let predecessor = recorded.and_then(|d| {
+        Some(RouteTuple {
+            provider: d.provider.clone()?,
+            model: d.model.clone()?,
+            effort: d.effort.clone()?,
+            account: d.account.clone(),
+        })
+    });
+    let (status, reason) = if !overrides.is_empty() {
+        (
+            "overridden",
+            "explicit operator route options take precedence",
+        )
+    } else if defaults.is_none() {
+        ("unknown", "no recorded write dispatch for the predecessor")
+    } else if recorded.is_none() {
+        (
+            "unknown",
+            "newest recorded write dispatch is not the accepted predecessor",
+        )
+    } else if let Some(tuple) = &predecessor {
+        if tuple.account.is_none() && accounts_configured(&tuple.provider) {
+            (
+                "unknown",
+                "predecessor account binding unrecorded for a provider with configured accounts",
+            )
+        } else {
+            match shadow(tuple) {
+                Ok(route) if RouteTuple::of(&route) == *tuple => {
+                    ("reusable", "current policy resolves the predecessor route")
+                }
+                Ok(_) => (
+                    "ineligible",
+                    "current policy resolves a different route for the predecessor provider",
+                ),
+                Err(_) => (
+                    "ineligible",
+                    "predecessor route is not eligible under current policy",
+                ),
+            }
+        }
+    } else {
+        (
+            "unknown",
+            "predecessor provider, model or effort unrecorded",
+        )
+    };
+    serde_json::json!({
+        "schema": 1,
+        "kind": "oms-panel-route-affinity",
+        "status": status,
+        "reason": reason,
+        "accepted_attempt": accepted,
+        "recorded_attempt": defaults.map(|d| d.attempt_id.as_str()),
+        "predecessor": predecessor,
+        "allocated": allocated,
+        "matches_allocation": predecessor.as_ref().map(|t| *t == allocated),
+        "overrides": overrides,
+        "served_account": "unknown",
+        "grants_authority": false,
+        "session_resume": "not_established",
+        "cache_hit": "not_established",
+    })
 }
 
 /// Inherit role, recorded scopes, workload, verifier and purpose from the newest
@@ -2614,6 +2716,120 @@ mod tests {
                     .contains("native continuation main does not match")
             );
         }
+
+        // Route affinity: the recorded write dispatch must be the accepted
+        // predecessor, fully evidenced, and re-resolved by current policy.
+        let mut recorded = defaults.clone();
+        recorded.provider = Some("claude".into());
+        recorded.model = Some("claude-sonnet-5-5".into());
+        recorded.effort = Some("medium".into());
+        let allocated = sample_request("att-native-main").route;
+        let mut reuse = allocated.clone();
+        reuse.candidate.model = "claude-sonnet-5-5".into();
+        let none = |_: &str| false;
+        let shadow_unused = |_: &RouteTuple| -> Result<Route> {
+            panic!("affinity shadow must not run without exact evidence")
+        };
+        let affinity = |accepted,
+                        d: Option<&ContinuationDefaults>,
+                        overrides: &[&str],
+                        accounts: &dyn Fn(&str) -> bool,
+                        shadow: Result<Route>| {
+            route_affinity(accepted, d, overrides, accounts, &allocated, |_| shadow)["status"]
+                .clone()
+        };
+        assert_eq!(
+            affinity(
+                "att-owned-worker",
+                Some(&recorded),
+                &[],
+                &none,
+                Ok(reuse.clone())
+            ),
+            "reusable"
+        );
+        let report = route_affinity(
+            "att-owned-worker",
+            Some(&recorded),
+            &[],
+            none,
+            &allocated,
+            |_| Ok(reuse.clone()),
+        );
+        assert_eq!(report["matches_allocation"], true);
+        assert_eq!(report["grants_authority"], false);
+        assert_eq!(report["served_account"], "unknown");
+        let mut drifted = reuse.clone();
+        drifted.candidate.effort = "high".into();
+        assert_eq!(
+            affinity("att-owned-worker", Some(&recorded), &[], &none, Ok(drifted)),
+            "ineligible"
+        );
+        assert_eq!(
+            affinity(
+                "att-owned-worker",
+                Some(&recorded),
+                &[],
+                &none,
+                Err(Error::new("no eligible"))
+            ),
+            "ineligible"
+        );
+        for (accepted, d, overrides, accounts, status) in [
+            (
+                "att-legacy-worker",
+                Some(&recorded),
+                &[][..],
+                &none as &dyn Fn(&str) -> bool,
+                "unknown",
+            ),
+            ("att-owned-worker", None, &[], &none, "unknown"),
+            ("att-owned-worker", Some(&defaults), &[], &none, "unknown"),
+            (
+                "att-owned-worker",
+                Some(&recorded),
+                &[],
+                &|p: &str| p == "claude",
+                "unknown",
+            ),
+            (
+                "att-owned-worker",
+                Some(&recorded),
+                &["model"],
+                &none,
+                "overridden",
+            ),
+        ] {
+            assert_eq!(
+                route_affinity(accepted, d, overrides, accounts, &allocated, shadow_unused)["status"],
+                status
+            );
+        }
+        let mut bound = recorded.clone();
+        bound.account = Some("work".into());
+        let mut pinned = reuse.clone();
+        pinned.account = Some("work".into());
+        assert_eq!(
+            affinity(
+                "att-owned-worker",
+                Some(&bound),
+                &[],
+                &|_: &str| true,
+                Ok(pinned)
+            ),
+            "reusable"
+        );
+        assert_eq!(
+            affinity(
+                "att-owned-worker",
+                Some(&bound),
+                &[],
+                &|_: &str| true,
+                Ok(reuse)
+            ),
+            "ineligible"
+        );
+
         host.room["participants"][0]["joined"] = false.into();
         assert!(
             read(&host, "codex", exact, None, room)
