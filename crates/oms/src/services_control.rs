@@ -1437,9 +1437,8 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
             fallback_effort: String::new(),
         })
     }
-    /// Strict shadow routes apply only under a schema-3 source policy; the
-    /// bundled schema-2 policy and an unreadable policy return `None`, leaving
-    /// the legacy route and launch byte-identical.
+    /// Strict shadow routes apply under schema 3. Invalid present policies
+    /// produce bounded evidence without affecting the legacy route or launch.
     fn resolve_strict_route(
         &self,
         repo: &Path,
@@ -1449,13 +1448,24 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
         if interrupted.load(Ordering::Acquire) {
             return Err(autonomy_error(130, "interrupted"));
         }
-        let Some(policy) = oms_panel_core::routing::Policy::load(
-            &self.source.join("config").join("panel-routing.json"),
-        )
-        .ok()
-        .filter(|policy| policy.schema == 3) else {
-            return Ok(None);
+        let path = self.source.join("config").join("panel-routing.json");
+        let invalid = || {
+            Some(oms_command_autonomy::StrictRouteShadow::Unresolved(
+                "invalid_routing_policy".into(),
+            ))
         };
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Ok(invalid()),
+            Ok(_) => {}
+        }
+        let policy = match oms_panel_core::routing::Policy::load(&path) {
+            Ok(policy) => policy,
+            Err(_) => return Ok(invalid()),
+        };
+        if policy.schema == 2 {
+            return Ok(None);
+        }
         let route = request.route;
         let enumeration = strict_enumeration_request(request);
         // Live evidence is read only when an account is pinned; without one
@@ -5705,9 +5715,15 @@ mod tests {
         };
         assert_eq!(ok.contract(), "explicit:m-1:m-0:high:");
         assert_eq!(policy_route.contract(), "policy:gpt-policy-1::medium:");
+        let bundled = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/panel-routing.json"),
+        )
+        .unwrap();
+        let valid_source = Tmp::repo(&[("config/panel-routing.json", &bundled)]);
+        let valid_control = services(&stop, valid_source.path(), Vec::new());
         for (svc, dir) in [
             (&control, root.path()),
-            (&policy_control, policy_source.path()),
+            (&valid_control, valid_source.path()),
         ] {
             let request = StrictRouteRequest {
                 role: "worker",
@@ -5719,6 +5735,63 @@ mod tests {
                 None
             );
         }
+        let mut unsupported: Value = serde_json::from_str(&bundled).unwrap();
+        unsupported["schema"] = 99.into();
+        let unsupported = unsupported.to_string();
+        let malformed = Tmp::repo(&[("config/panel-routing.json", "{private-policy-content")]);
+        let unsupported = Tmp::repo(&[("config/panel-routing.json", &unsupported)]);
+        let unreadable = Tmp::repo(&[]);
+        std::fs::create_dir_all(unreadable.path().join("config/panel-routing.json")).unwrap();
+        let launch = PlannedLaunch {
+            provider: "antigravity",
+            model: "m-1",
+            reasoning_effort: "high",
+            role: "worker",
+            account: None,
+            access: "write",
+        };
+        let expected_launch = planned_physical_launch(root.path(), &launch).unwrap();
+        let mut failures = Vec::new();
+        for (name, source) in [
+            ("malformed", &malformed),
+            ("unsupported", &unsupported),
+            ("unreadable", &unreadable),
+        ] {
+            let svc = services(&stop, source.path(), Vec::new());
+            let legacy = svc.resolve_route(source.path(), &serde_json::json!({"provider":"agy", "model":"m-1", "fallback_model":"m-0", "reasoning_effort":"high"}), "worker", &stop).unwrap();
+            assert_eq!(legacy.contract(), ok.contract());
+            let request = StrictRouteRequest {
+                role: "worker",
+                route: &legacy,
+                account: Some("seat"),
+            };
+            let shadow = svc
+                .resolve_strict_route(source.path(), &request, &stop)
+                .unwrap();
+            if shadow
+                != Some(StrictRouteShadow::Unresolved(
+                    "invalid_routing_policy".into(),
+                ))
+            {
+                failures.push(name);
+                continue;
+            }
+            let evidence =
+                strict_preflight_evidence(source.path(), shadow.as_ref().unwrap(), &launch)
+                    .unwrap();
+            assert_eq!(
+                evidence,
+                serde_json::json!({"schema":1,"mode":"shadow","status":"unknown","reason":"invalid_routing_policy"})
+            );
+            assert_eq!(
+                planned_physical_launch(source.path(), &launch).unwrap(),
+                expected_launch
+            );
+        }
+        assert!(
+            failures.is_empty(),
+            "invalid policy guards failed: {failures:?}"
+        );
         let mut strict_policy: Value = serde_json::from_slice(
             &std::fs::read(
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/panel-routing.json"),
@@ -5841,12 +5914,9 @@ mod tests {
                 route,
                 account: Some("seat"),
             };
-            strict_shadow_route(
-                &policy,
-                &strict_enumeration_request(&request),
-                &inputs,
-                route,
-            )
+            let mut enumeration = strict_enumeration_request(&request);
+            enumeration.now = now;
+            strict_shadow_route(&policy, &enumeration, &inputs, route)
         };
         let preflight = |strict: &StrictRouteShadow,
                          (provider, model, effort): (&str, &str, &str),
