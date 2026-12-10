@@ -840,7 +840,7 @@ fn consult_eligibility(
     } else {
         None
     };
-    let decision = json!({
+    let mut decision = json!({
         "schema":1,"kind":CONSULT,"owner_id":ctx.owner_id,"run_id":ctx.run_id,"cycle":ctx.cycle,
         "repair_operation_id":repair_op,
         "decision":if !serial_fixed { "ignored" } else if reason.is_some() { "held" } else { "eligible" },
@@ -880,10 +880,31 @@ fn consult_eligibility(
         ctx.append(PROGRESS, &rebound)?;
         return held(&rebound);
     }
-    if !prior.is_some_and(same) {
-        let _lock = ctx.lock(PROGRESS)?;
-        ctx.append(PROGRESS, &decision)?;
+    if prior.is_some_and(same) {
+        return held(&decision);
     }
+    if decision["decision"] == "eligible" {
+        // The facts above read an earlier task snapshot. A new eligible row is
+        // durable only while Plan's lock proves the reviewed candidate (task,
+        // lease, epoch, Review state and expiry, digests) is still current.
+        let published = proof::with_current_candidate(&ctx.plan()?, original, || {
+            let _lock = ctx.lock(PROGRESS)?;
+            ctx.append(PROGRESS, &decision)
+        });
+        match published {
+            Ok(appended) => return appended.and_then(|()| held(&decision)),
+            // Only Plan's own stale-candidate refusal holds; lock contention
+            // and interruption record nothing.
+            Err(error) if error.code != 2 => return Err(error.into()),
+            Err(_) => {
+                checkpoint(ctx.interrupted)?;
+                decision["decision"] = "held".into();
+                decision["reason"] = "candidate-changed".into();
+            }
+        }
+    }
+    let _lock = ctx.lock(PROGRESS)?;
+    ctx.append(PROGRESS, &decision)?;
     held(&decision)
 }
 

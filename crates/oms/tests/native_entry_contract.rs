@@ -3344,6 +3344,18 @@ fn native_autopilot_holds_a_managed_write_consultation_under_a_wrong_lease() {
     unattended_candidate("consult-lease");
 }
 
+/// The lease moves after the owner's task snapshot, before the decision row.
+#[test]
+fn native_autopilot_holds_a_consultation_whose_lease_changes_before_the_decision() {
+    unattended_candidate("consult-stale-lease");
+}
+
+/// The Review expires after the owner's task snapshot, before the decision row.
+#[test]
+fn native_autopilot_holds_a_consultation_whose_review_expires_before_the_decision() {
+    unattended_candidate("consult-stale-expired");
+}
+
 #[test]
 fn native_autopilot_reuses_an_unchanged_eligible_consultation_after_the_repair_claim() {
     unattended_candidate("consult-resume");
@@ -4501,7 +4513,9 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
     // Consultation cuts mutate one authoritative record at the first Git call
     // once the named row is durable, before the owner joins it: the sealed
     // finding, the origin writer's usage receipt (partial cleanup), the Plan
-    // lease, or (replay) the request sidecar after an eligible decision. For
+    // lease, or (replay) the request sidecar after an eligible decision. Stale
+    // cuts wait for the repair's own clean-tree check, after the owner's task
+    // snapshot, and move the lease or expire the Review before the decision. For
     // replay and resume (no mutation, after Plan claims the repair) Git then
     // keeps failing until the test releases it, modelling an interruption.
     let cut = f.f.0.join("candidate-consult-cut");
@@ -4517,9 +4531,14 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
         ),
     };
     let interrupts = matches!(consult, "replay" | "resume");
+    let cut_args = if consult.starts_with("stale-") {
+        "status --porcelain --untracked-files=normal"
+    } else {
+        ""
+    };
     if matches!(
         consult,
-        "finding" | "partial" | "lease" | "replay" | "resume"
+        "finding" | "partial" | "lease" | "replay" | "resume" | "stale-lease" | "stale-expired"
     ) {
         std::fs::write(
             &cut,
@@ -4537,10 +4556,13 @@ elif case=='partial':
     usage=owner/'.oms/usage/receipts.jsonl'
     kept=[l for l in usage.read_text().splitlines() if json.loads(l).get('operation_id')!=repair['binding']['operation_id']]
     usage.write_text(''.join(l+'\n' for l in kept))
-elif case=='lease':
+elif case in ('lease','stale-lease','stale-expired'):
     plan=owner/'.oms/plan/tasks.json'
     tasks=json.loads(plan.read_text())
-    tasks['tasks']['t1']['lease_epoch']+=1
+    if case=='stale-expired':
+        tasks['tasks']['t1']['updated']='2020-01-01T00:00:00Z'
+    else:
+        tasks['tasks']['t1']['lease_epoch']+=1
     plan.write_text(json.dumps(tasks))
 elif case=='replay':
     for request in (owner/'.oms/artifacts').rglob('*.consult.json'):
@@ -4559,7 +4581,9 @@ elif case=='replay':
                 std::fs::canonicalize(f.tools.join("sh")).unwrap().display(),
                 r#"p="${CANDIDATE_OWNER:?}/${CANDIDATE_CUT_FILE:?}"
 if [ -e "${CANDIDATE_CUT:?}.done" ] && [ -n "$CANDIDATE_CUT_INTERRUPTS" ] && [ ! -e "${CANDIDATE_CUT:?}.release" ]; then exit 97; fi
-if [ ! -e "${CANDIDATE_CUT:?}.done" ] && [ -f "$p" ]; then
+armed=1
+[ -z "$CANDIDATE_CUT_ARGS" ] || case " $* " in *" $CANDIDATE_CUT_ARGS "*) ;; *) armed= ;; esac
+if [ -n "$armed" ] && [ ! -e "${CANDIDATE_CUT:?}.done" ] && [ -f "$p" ]; then
   found=
   while IFS= read -r line || [ -n "$line" ]; do
     case $line in *"${CANDIDATE_CUT_AFTER:?}"*) found=1 ;; esac
@@ -4605,6 +4629,7 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
                 ("CANDIDATE_CUT", cut.to_str().unwrap()),
                 ("CANDIDATE_CUT_FILE", cut_file),
                 ("CANDIDATE_CUT_AFTER", cut_after),
+                ("CANDIDATE_CUT_ARGS", cut_args),
                 (
                     "CANDIDATE_CUT_INTERRUPTS",
                     if interrupts { "1" } else { "" },
@@ -4778,6 +4803,9 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
                 "finding" => "finding-unverified",
                 "partial" => "cleanup-unproven",
                 "lease" => "wrong-lease",
+                // The snapshot still proved the old lease and live Review;
+                // only the locked Plan check before the append refuses.
+                "stale-lease" | "stale-expired" => "candidate-changed",
                 _ => "request-tampered",
             };
             assert_eq!(row["reason"], reason, "{row}");

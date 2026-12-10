@@ -3022,10 +3022,14 @@ exec "$real_git" "$@"
                             serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","content":request}]}}),
                             result("implemented the frozen task")
                         ),
-                        // Narration before tool use does not hide a terminal request.
+                        // Narration before tool use does not hide a terminal request,
+                        // and its pretty-printed copy of the request is not rendered.
                         "consult-narrated" => format!(
                             "{}\n{}\n{}",
-                            serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":"Reading the lock first."}]}}),
+                            serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":format!(
+                                "Reading the lock first.\n{}",
+                                serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(request).unwrap()).unwrap()
+                            )}]}}),
                             result(request),
                             serde_json::json!({"type":"system","subtype":"task_summary"})
                         ),

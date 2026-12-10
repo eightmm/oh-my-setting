@@ -1900,7 +1900,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             {
                 consult_request = crate::managed_consult::request(answer.as_bytes()).transpose();
                 if consult_request.is_some() {
-                    result.stdout = crate::managed_consult::withhold(&result.stdout, &answer);
+                    result.stdout = crate::managed_consult::withhold(&answer);
                 }
             }
             if code == 0 && mixed_authorship_unproven(mixed_family, mixed_call.as_ref()) {

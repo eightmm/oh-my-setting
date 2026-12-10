@@ -1537,12 +1537,13 @@ fn decode_native_output(provider: &str, raw: &[u8]) -> Option<String> {
 
 /// The provider's own successful terminal answer field (Claude `result`, the
 /// final Codex agent message, AGY `response`), never rendered narration. Only
-/// the typed footers a tool-using turn emits may follow the terminal event.
+/// the typed footers a tool-using turn emits may follow the terminal event,
+/// and a Codex message followed by any other turn item was narration.
 pub(crate) fn terminal_answer(provider: &str, raw: &[u8]) -> Option<String> {
     decode_native_answer(provider, raw, true)
 }
 
-fn decode_native_answer(provider: &str, raw: &[u8], footers: bool) -> Option<String> {
+fn decode_native_answer(provider: &str, raw: &[u8], final_field: bool) -> Option<String> {
     if provider == "antigravity" {
         // Unlike JSONL, print mode emits one envelope. Completion and accounting
         // have separate contracts, including for continued conversations.
@@ -1572,7 +1573,7 @@ fn decode_native_answer(provider: &str, raw: &[u8], footers: bool) -> Option<Str
         let kind = native_text(&row, "type")?;
         let claude_stream = provider == "claude" && kind == "stream_event";
         if terminal
-            && footers
+            && final_field
             && V::parse(line.as_bytes())
                 .is_ok_and(|row| native_result_footer(provider, &kind, &row))
         {
@@ -1603,10 +1604,21 @@ fn decode_native_answer(provider: &str, raw: &[u8], footers: bool) -> Option<Str
         match (provider, kind.as_str()) {
             ("codex", "turn.failed" | "error") | ("claude", "error") => return None,
             ("codex", "turn.started") => answer = None,
-            ("codex", "item.completed") => {
-                let item = row.get("item")?;
-                if native_text(item, "type").as_deref() == Some("agent_message") {
-                    answer = Some(native_text(item, "text")?);
+            ("codex", "item.started" | "item.updated" | "item.completed") => {
+                // Only a completed item must carry its body.
+                let item = match row.get("item") {
+                    None if kind == "item.completed" => return None,
+                    item => item,
+                };
+                match item.and_then(|item| native_text(item, "type")).as_deref() {
+                    Some("agent_message") if kind == "item.completed" => {
+                        answer = Some(native_text(item?, "text")?);
+                    }
+                    // Reasoning and the plan list are not tool or command use;
+                    // Codex closes its plan list after the final message.
+                    Some("agent_message" | "reasoning" | "todo_list") => {}
+                    _ if final_field => answer = None,
+                    _ => {}
                 }
             }
             ("codex", "turn.completed") => terminal = true,
@@ -3587,6 +3599,25 @@ mod bridge_route_tests {
             Some("final")
         );
         assert_eq!(answer("codex", &[started, narration, last]), None);
+        let plan = r#"{"type":"item.completed","item":{"type":"todo_list","items":[]}}"#;
+        assert_eq!(
+            answer("codex", &[started, last, plan, completed]).as_deref(),
+            Some("final")
+        );
+        // Narration before a tool or command is never the final answer.
+        for tool in [
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"ls"}}"#,
+            r#"{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"read"}}"#,
+        ] {
+            assert_eq!(
+                answer("codex", &[started, narration, tool, completed]),
+                None
+            );
+            assert_eq!(
+                answer("codex", &[started, narration, tool, last, completed]).as_deref(),
+                Some("final")
+            );
+        }
         let said = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"asked"}]}}"#;
         let result = |text: &str| {
             format!(r#"{{"type":"result","subtype":"success","is_error":false,"result":"{text}"}}"#)

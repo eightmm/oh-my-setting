@@ -48,16 +48,15 @@ pub fn request(answer: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(Some(canonical))
 }
 
-/// The rendered output keeps only the digest of an attempted request: its
-/// escaped form could otherwise slip past redaction of the decoded value.
-pub fn withhold(rendered: &[u8], answer: &str) -> Vec<u8> {
-    let marker = format!(
+/// An attempted request replaces the whole rendered output with its digest:
+/// narration can repeat the request in any formatting or escaping, so no
+/// rendered copy is kept.
+pub fn withhold(answer: &str) -> Vec<u8> {
+    format!(
         "[managed-write-consult request withheld; sha256 {}]",
         crate::storage::hash(answer.as_bytes())
-    );
-    String::from_utf8_lossy(rendered)
-        .replace(answer, &marker)
-        .into_bytes()
+    )
+    .into_bytes()
 }
 
 #[cfg(test)]
