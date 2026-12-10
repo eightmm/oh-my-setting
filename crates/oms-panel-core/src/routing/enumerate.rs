@@ -164,6 +164,156 @@ impl TupleEnumeration {
     }
 }
 
+/// Timestamped fixture evidence for one exact physical route and account.
+#[derive(Clone, Debug)]
+pub struct FixtureHealth {
+    pub route: PhysicalRoute,
+    pub observed_at: u64,
+    pub expires_at: u64,
+    pub healthy: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HealthSkip {
+    pub entry_id: String,
+    pub tuple_sha256: Option<String>,
+    pub reason: &'static str,
+}
+
+/// Evidence only: this cannot authorize, change, or issue a launch.
+#[derive(Clone, Debug, Serialize)]
+pub struct HealthShadow {
+    pub outcome: &'static str,
+    pub reason: Option<&'static str>,
+    pub alternate: Option<TupleRow>,
+    pub skips: Vec<HealthSkip>,
+    pub reasons: BTreeMap<&'static str, usize>,
+    pub pin_filtered: usize,
+    pub truncated: usize,
+}
+
+fn fixture_route(row: &TupleRow) -> Option<PhysicalRoute> {
+    let model = row.selector.clone()?;
+    let effort = if row.provider == "antigravity" {
+        native_model::agy_selector_effort(&model).map(str::to_owned)
+    } else {
+        (!row.effort.is_empty()).then(|| row.effort.clone())
+    };
+    Some(PhysicalRoute {
+        provider: row.provider.clone(),
+        model,
+        effort,
+        account: row.account.clone()?,
+        access: row.access.clone(),
+    })
+}
+
+fn fixture_health<'a>(
+    route: &PhysicalRoute,
+    health: &'a [FixtureHealth],
+    now: u64,
+) -> std::result::Result<&'a FixtureHealth, &'static str> {
+    let mut matches = health.iter().filter(|item| item.route == *route);
+    let item = matches.next().ok_or("health_unknown")?;
+    if matches.next().is_some() {
+        return Err("health_ambiguous");
+    }
+    if item.observed_at > now || item.expires_at <= now || item.observed_at >= item.expires_at {
+        return Err("health_stale");
+    }
+    Ok(item)
+}
+
+/// Evaluate recorded fixture health against the unchanged authorized request.
+/// `review_floor_satisfied` must be established by the fixture's plan evidence;
+/// absent or unsatisfied evidence must be passed as false.
+pub fn shadow_health_fallback(
+    policy: &Policy,
+    request: &EnumerationRequest,
+    inputs: &RoutingInputs,
+    incumbent: &PhysicalRoute,
+    health: &[FixtureHealth],
+    review_floor_satisfied: bool,
+) -> Result<HealthShadow> {
+    let mut enumeration = enumerate_tuples(policy, request, inputs)?;
+    let incumbent_present = enumeration
+        .tuples
+        .iter()
+        .any(|row| fixture_route(row).as_ref() == Some(incumbent));
+    let incumbent_health = fixture_health(incumbent, health, request.now);
+    let mut skips = Vec::new();
+    let mut reasons = BTreeMap::new();
+    for row in &mut enumeration.tuples {
+        let route = fixture_route(row);
+        let reason = if row.status != TupleStatus::Eligible {
+            row.reason.or(Some("tuple_ineligible"))
+        } else if route.as_ref() == Some(incumbent) {
+            Some(match incumbent_health {
+                Ok(item) if item.healthy => "incumbent_healthy",
+                Ok(_) => "incumbent_unhealthy",
+                Err(reason) => reason,
+            })
+        } else if let Some(route) = route {
+            match fixture_health(&route, health, request.now) {
+                Ok(item) if item.healthy => None,
+                Ok(_) => Some("health_unhealthy"),
+                Err(reason) => Some(reason),
+            }
+        } else {
+            Some("route_account_unbound")
+        };
+        if let Some(reason) = reason {
+            *reasons.entry(reason).or_insert(0) += 1;
+            skips.push(HealthSkip {
+                entry_id: row.entry_id.clone(),
+                tuple_sha256: row.tuple_sha256.clone(),
+                reason,
+            });
+            row.rank = None;
+        }
+    }
+    let first_rank = enumeration.tuples.iter().filter_map(|row| row.rank).min();
+    if let Some(rank) = first_rank {
+        for row in &mut enumeration.tuples {
+            if row.rank == Some(rank) {
+                row.rank = Some(1);
+            }
+        }
+    }
+    let reason = if !incumbent_present {
+        Some("incumbent_unavailable")
+    } else if !review_floor_satisfied {
+        Some("review_floor_unmet")
+    } else if enumeration.truncated > 0 {
+        Some("enumeration_truncated")
+    } else {
+        match incumbent_health {
+            Err(reason) => Some(reason),
+            Ok(item) if item.healthy => Some("incumbent_healthy"),
+            Ok(_) if enumeration.recommended().is_none() => Some("no_healthy_alternate"),
+            Ok(_) => None,
+        }
+    };
+    let alternate = if reason.is_none() {
+        enumeration.recommended().cloned()
+    } else {
+        None
+    };
+    Ok(HealthShadow {
+        outcome: if alternate.is_some() {
+            "fallback"
+        } else {
+            "hold"
+        },
+        reason,
+        alternate,
+        skips,
+        reasons,
+        pin_filtered: enumeration.pin_filtered,
+        truncated: enumeration.truncated,
+    })
+}
+
 /// Read-only selection for supervised preflight; it grants no authority.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

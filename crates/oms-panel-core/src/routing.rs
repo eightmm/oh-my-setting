@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 
 mod enumerate;
 pub use enumerate::{
-    DEFAULT_CATALOG_MAX_AGE_SECONDS, EnumerationOutcome, EnumerationRequest, MAX_TUPLE_CANDIDATES,
-    PhysicalRoute, PlannedLaunch, PoolRow, ShadowCheck, ShadowStatus, StrictEffortMode,
-    StrictRoute, TupleEnumeration, TuplePins, TupleRow, TupleStatus, enumerate_tuples,
-    resolve_strict_route, shadow_strict_route, shadow_unresolved, strict_entry_id,
+    DEFAULT_CATALOG_MAX_AGE_SECONDS, EnumerationOutcome, EnumerationRequest, FixtureHealth,
+    HealthShadow, HealthSkip, MAX_TUPLE_CANDIDATES, PhysicalRoute, PlannedLaunch, PoolRow,
+    ShadowCheck, ShadowStatus, StrictEffortMode, StrictRoute, TupleEnumeration, TuplePins,
+    TupleRow, TupleStatus, enumerate_tuples, resolve_strict_route, shadow_health_fallback,
+    shadow_strict_route, shadow_unresolved, strict_entry_id,
 };
 
 pub const TIERS: &[&str] = &["light", "routine", "deep", "frontier"];
@@ -3923,6 +3924,150 @@ mod tests {
     fn tuple_enumeration_holds_unknown_or_stale_evidence_without_family_fallback() {
         use TupleStatus::{Eligible, Excluded, Hold};
         let now = crate::timestamp();
+        // Fixture-only health decisions cannot bypass route authorization or freshness.
+        let shadow_policy = enum_policy("routine", enum_routine());
+        let mut shadow_inputs = enum_inputs(now);
+        shadow_inputs.accounts = Some(Accounts {
+            providers: ["claude", "codex"]
+                .into_iter()
+                .map(|provider| {
+                    (
+                        provider.into(),
+                        ProviderAccounts {
+                            policy: "ordered".into(),
+                            accounts: vec![Account {
+                                id: "seat".into(),
+                                home: PathBuf::from("/nonexistent"),
+                            }],
+                        },
+                    )
+                })
+                .collect(),
+        });
+        let mut shadow_request = enum_request("worker", now);
+        let enumeration =
+            enumerate_tuples(&shadow_policy, &shadow_request, &shadow_inputs).unwrap();
+        let route = |row: &TupleRow| PhysicalRoute {
+            provider: row.provider.clone(),
+            model: row.selector.clone().unwrap(),
+            effort: Some(row.effort.clone()),
+            account: row.account.clone().unwrap(),
+            access: row.access.clone(),
+        };
+        let incumbent = route(&enumeration.tuples[0]);
+        let health = enumeration
+            .tuples
+            .iter()
+            .map(|row| FixtureHealth {
+                route: route(row),
+                observed_at: now - 1,
+                expires_at: now + 10,
+                healthy: row.index != 0,
+            })
+            .collect::<Vec<_>>();
+        let decide = |request: &EnumerationRequest, health: &[FixtureHealth], floor| {
+            shadow_health_fallback(
+                &shadow_policy,
+                request,
+                &shadow_inputs,
+                &incumbent,
+                health,
+                floor,
+            )
+            .unwrap()
+        };
+        let decision = decide(&shadow_request, &health, true);
+        assert_eq!(decision.alternate.as_ref().unwrap().entry_id, "sonnet-high");
+        assert_eq!(decision.reasons.get("incumbent_unhealthy"), Some(&1));
+        assert_eq!(
+            decide(&shadow_request, &health, false).reason,
+            Some("review_floor_unmet")
+        );
+        let mut stale = health.clone();
+        stale[1].expires_at = now;
+        stale[2].expires_at = now;
+        stale[3].expires_at = now;
+        let decision = decide(&shadow_request, &stale, true);
+        assert!(decision.alternate.is_none());
+        assert_eq!(decision.reasons.get("health_stale"), Some(&3));
+        let mut absent = health.clone();
+        absent[1].route.account = "other".into();
+        absent[2].healthy = false;
+        absent[3].healthy = false;
+        let decision = decide(&shadow_request, &absent, true);
+        assert!(decision.alternate.is_none());
+        assert_eq!(decision.reasons.get("health_unknown"), Some(&1));
+        let mut ambiguous = health.clone();
+        ambiguous.push(health[1].clone());
+        ambiguous[2].healthy = false;
+        ambiguous[3].healthy = false;
+        assert_eq!(
+            decide(&shadow_request, &ambiguous, true)
+                .reasons
+                .get("health_ambiguous"),
+            Some(&1)
+        );
+        let mut unknown_incumbent = health.clone();
+        unknown_incumbent[0].route.account = "other".into();
+        assert_eq!(
+            decide(&shadow_request, &unknown_incumbent, true).reason,
+            Some("health_unknown")
+        );
+        let mut future_incumbent = health.clone();
+        future_incumbent[0].observed_at = now + 1;
+        assert_eq!(
+            decide(&shadow_request, &future_incumbent, true).reason,
+            Some("health_stale")
+        );
+        let mut healthy_incumbent = health.clone();
+        healthy_incumbent[0].healthy = true;
+        assert_eq!(
+            decide(&shadow_request, &healthy_incumbent, true).reason,
+            Some("incumbent_healthy")
+        );
+        let before = serde_json::to_vec(
+            &allocate(
+                &shadow_policy,
+                "codex",
+                "worker",
+                None,
+                "read",
+                None,
+                &enum_inputs(now),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        shadow_request.data_destinations = Some(["codex".to_owned()].into());
+        let mut restricted_health = health.clone();
+        restricted_health[3].healthy = false;
+        let decision = decide(&shadow_request, &restricted_health, true);
+        assert!(decision.alternate.is_none());
+        assert_eq!(
+            decision.reasons.get("data_destination_unapproved"),
+            Some(&3)
+        );
+        let after = serde_json::to_vec(
+            &allocate(
+                &shadow_policy,
+                "codex",
+                "worker",
+                None,
+                "read",
+                None,
+                &enum_inputs(now),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            before, after,
+            "shadow must not change legacy allocation or bindings"
+        );
+        shadow_request.pins.account = Some("missing".into());
+        let decision = decide(&shadow_request, &health, true);
+        assert!(decision.alternate.is_none());
+        assert_eq!(decision.reason, Some("incumbent_unavailable"));
         let opus = json!([{"id":"opus-medium","provider":"claude","model":"claude-opus-5-5","effort":"medium"}]);
         let policy = enum_policy("routine", opus.clone());
         let request = enum_request("worker", now);
@@ -4224,6 +4369,27 @@ mod tests {
             ),
             (4, 4, 3, Some("opus-medium"))
         );
+        let incumbent = PhysicalRoute {
+            provider: "claude".into(),
+            model: "claude-sonnet-5-6".into(),
+            effort: Some("medium".into()),
+            account: "one".into(),
+            access: "read".into(),
+        };
+        let health = vec![FixtureHealth {
+            route: incumbent.clone(),
+            observed_at: now - 1,
+            expires_at: now + 1,
+            healthy: false,
+        }];
+        let shadow =
+            shadow_health_fallback(&policy, &request, &accounts, &incumbent, &health, true)
+                .unwrap();
+        assert_eq!(
+            (shadow.pin_filtered, shadow.truncated, shadow.reason),
+            (0, 3, Some("enumeration_truncated"))
+        );
+        assert_eq!(shadow.reasons.get("health_unknown"), Some(&3));
         // Pins apply before the cap, so truncation cannot drop the pinned tuple.
         request.cap = 2;
         request.pins.model = Some("gpt-6.1-terra".into());
@@ -4233,6 +4399,13 @@ mod tests {
             (1, 0, 6)
         );
         assert_eq!(result.recommended().unwrap().entry_id, "terra");
+        let shadow =
+            shadow_health_fallback(&policy, &request, &accounts, &incumbent, &health, true)
+                .unwrap();
+        assert_eq!(
+            (shadow.pin_filtered, shadow.truncated, shadow.reason),
+            (6, 0, Some("incumbent_unavailable"))
+        );
 
         // A base entry and an exact suffixed selector resolving to one tuple:
         // the second is reported as a duplicate of the first.
