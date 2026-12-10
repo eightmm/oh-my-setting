@@ -73,6 +73,12 @@ fn inventory_failure(code: i32, stderr: &[u8], home: &std::path::Path) -> r::Err
             .map(|redacted| String::from_utf8_lossy(&redacted.bytes).trim().to_owned())
             .unwrap_or_default();
         let mut homes = vec![home.to_path_buf()];
+        if let Some(path) = std::env::var_os("HOME").map(PathBuf::from)
+            && path.is_absolute()
+            && path != std::path::Path::new("/")
+        {
+            homes.push(path);
+        }
         if let Ok(canonical) = home.canonicalize() {
             homes.push(canonical);
         }
@@ -88,7 +94,11 @@ fn inventory_failure(code: i32, stderr: &[u8], home: &std::path::Path) -> r::Err
             while let Some(index) = rest.find(home.as_ref()) {
                 let end = index + home.len();
                 result.push_str(&rest[..index]);
-                if rest[end..].is_empty() || rest[end..].starts_with('/') {
+                if !rest
+                    .as_bytes()
+                    .get(end)
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(byte))
+                {
                     result.push_str("[home]");
                 } else {
                     result.push_str(&rest[index..end]);
@@ -794,6 +804,17 @@ mod tests {
             error.1.contains("[home]/x /tmp/alice/x [home]"),
             "{}",
             error.1
+        );
+        let error = inventory_failure(1, b"read /tmp/al: denied", std::path::Path::new("/tmp/al"));
+        assert!(error.1.contains("[home]: denied"), "{}", error.1);
+        let error = inventory_failure(
+            1,
+            b"/tmp/al: /tmp/al, '/tmp/al' \"/tmp/al\" /tmp/al.x /tmp/al_x /tmp/al+x /tmp/al-x /tmp/al9",
+            std::path::Path::new("/tmp/al"),
+        );
+        assert!(
+            error.1.contains("[home]: [home], '[home]' \"[home]\" /tmp/al.x /tmp/al_x /tmp/al+x /tmp/al-x /tmp/al9"),
+            "{}", error.1
         );
         let (dir, _, _) = fixture("canonical-home");
         let alias = dir.0.join("alias");

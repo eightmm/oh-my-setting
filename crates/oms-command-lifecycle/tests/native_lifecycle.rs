@@ -3836,6 +3836,7 @@ esac
                 .create(fixture.0.join(dir))
                 .unwrap();
         }
+        symlink(fixture.0.join("home"), fixture.0.join("home-alias")).unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -3847,7 +3848,7 @@ esac
             ))
             .env_clear()
             .env("PATH", fixture.0.join("bin"))
-            .env("HOME", fixture.0.join("home"))
+            .env("HOME", fixture.0.join("home-alias"))
             .env("XDG_CONFIG_HOME", fixture.0.join("config"))
             .env("XDG_DATA_HOME", fixture.0.join("data"))
             .env("XDG_STATE_HOME", fixture.0.join("state"))
@@ -4049,11 +4050,19 @@ esac
     let sample = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz1234567890");
     assert!(!error.contains(&sample), "{error}");
     assert!(!error.contains(home.to_str().unwrap()), "{error}");
+    assert!(
+        !error.contains(root.join("home-alias").to_str().unwrap()),
+        "{error}"
+    );
     fs::remove_file(failed_inventory).unwrap();
     let failed_market_list = root.join("fail-market-list");
     fs::write(&failed_market_list, "").unwrap();
     let out = call("install-codex-plugin", &[], &source, &host);
     let error = String::from_utf8(out.2).unwrap();
+    assert!(
+        !error.contains(root.join("home-alias").to_str().unwrap()),
+        "{error}"
+    );
     assert!(
         error.contains("hint: codex exit 1: market list failed at [home]/private"),
         "{error}"
