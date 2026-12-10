@@ -493,15 +493,19 @@ fn sessions_stamp() -> String {
     )
 }
 
-fn codex_registry_stamp() -> String {
+fn account_registry_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map_or_else(
-            || "-".into(),
-            |path| oms_panel_core::cache::stamp(&path.join("oh-my-setting/provider-accounts.json")),
-        )
+        .map(|path| path.join("oh-my-setting"))
+}
+
+fn codex_registry_stamp() -> String {
+    account_registry_dir().map_or_else(
+        || "-".into(),
+        |path| oms_panel_core::cache::stamp(&path.join("provider-accounts.json")),
+    )
 }
 
 pub(crate) fn snapshot_with(
@@ -2011,42 +2015,47 @@ fn dispatch_command(
         alias: options.get("alias").map(str::to_owned),
         no_web: options.has("no-web"),
     };
-    let accepted = if request.continue_task.is_some() {
-        Some(dispatch::continuation(repo, &mut request, &attempts, services, stop)?.1)
-    } else {
-        None
-    };
-    let mut preview = dispatch::dispatch(repo, &request, services, stop)?;
+    if request.continue_task.is_some() {
+        dispatch::continuation(repo, &mut request, &attempts, services, stop)?;
+    }
+    let mut accepted = None;
+    let mut preview = dispatch::dispatch_resolving(repo, &request, services, stop, &mut accepted)?;
     // Shadow only: computed after the preview is final, so argv, patch, scope
-    // and verifier never depend on it.
+    // and verifier never depend on it. `accepted` is the predecessor that
+    // preview's own continuation check resolved.
     if let (Some(base), Some(accepted)) = (affinity_inputs, accepted) {
         let overrides = ["to", "account", "model", "reasoning-effort"]
             .into_iter()
             .filter(|flag| options.has(flag))
             .collect::<Vec<_>>();
-        let accounts = base.accounts.clone();
+        // An absent registry directory is no registry; any other load failure
+        // leaves account evidence unresolved.
+        let registry = match routing::Accounts::configured() {
+            Err(_)
+                if account_registry_dir().is_some_and(|dir| {
+                    dir.symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+            {
+                Ok(None)
+            }
+            loaded => loaded,
+        };
         preview["route_affinity"] = dispatch::route_affinity(
             &accepted,
             recorded.as_ref(),
             &overrides,
             |provider| {
-                accounts
+                registry
                     .as_ref()
-                    .is_some_and(|a| a.provider(provider).is_some())
+                    .ok()
+                    .map(|a| a.as_ref().is_some_and(|a| a.provider(provider).is_some()))
             },
             &request.route,
             |tuple| {
                 let mut inputs = base;
-                inputs
-                    .installed
-                    .get_or_insert_with(|| [tuple.provider.clone()].into())
-                    .retain(|p| *p == tuple.provider);
-                inputs.preferred = Some(tuple.provider.clone());
-                inputs.explicit_target = false;
-                inputs.requested_account = tuple.account.clone();
-                inputs.requested_model = None;
-                inputs.requested_effort = None;
-                routing::allocate(
+                inputs.accounts = registry.as_ref().ok().cloned().flatten();
+                dispatch::affinity_shadow(
                     &policy,
                     &owner,
                     &role,
@@ -2054,6 +2063,7 @@ fn dispatch_command(
                     &access,
                     purpose.as_deref(),
                     &inputs,
+                    tuple,
                 )
             },
         );
