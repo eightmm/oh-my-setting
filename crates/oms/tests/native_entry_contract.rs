@@ -4835,12 +4835,15 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
         let home = f.f.0.join("home");
         // The default account of the granted peer provider.
         std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::set_permissions(home.join(".codex"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
         std::fs::create_dir_all(grant.parent().unwrap()).unwrap();
+        // The service refuses a state root others can write, whatever the umask.
         for dir in grant.parent().unwrap().ancestors() {
-            if dir == home {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if dir == f.f.0 {
                 break;
             }
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         std::fs::write(
             &grant,
