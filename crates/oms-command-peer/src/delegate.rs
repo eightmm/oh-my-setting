@@ -949,14 +949,19 @@ fn brief_label(question: &str) -> String {
 /// task's reserved Plan launch; any other provider or binding is refused
 /// before a worktree or provider exists. An unreadable Plan preserves the
 /// pre-guard behavior; Plan Start still requires the mixed launch authorization.
-fn refuse_unbound_mixed_task(repo: &Path, task_id: &str, context: &Context<'_>) -> Result<()> {
+fn refuse_unbound_mixed_task(
+    repo: &Path,
+    requested_repo: &Path,
+    task_id: &str,
+    context: &Context<'_>,
+) -> Result<()> {
     if task_id.is_empty() {
         return Ok(());
     }
     let read = || -> Option<serde_json::Value> {
         let hint = if std::env::var_os("OMS_STATE_REPO").is_none_or(|v| v.is_empty()) {
             match context.executor.plan_delegate_services() {
-                Some(services) => services.state_root(repo).ok()?,
+                Some(services) => services.query_state_root(repo, requested_repo).ok()?,
                 None => None,
             }
         } else {
@@ -1312,6 +1317,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     if !read && plan.is_none() {
         refuse_unbound_mixed_task(
             &repo,
+            &requested_repo,
             &crate::dispatch_context::DispatchContext::from_environment(args.get("task-id"))
                 .task_id,
             context,
