@@ -796,18 +796,21 @@ fn reconcile(ctx: &Context<'_>, args: &Args, wall: ProviderWall) -> Result<()> {
                 },
             );
             run_args.flags.insert("land".into());
+            // A mixed Review lands under its reserved route only: no route
+            // override, repair or retry reaches its custody.
+            let routed = current.get("mixed_admission").is_none();
             for key in [
                 "model",
                 "fallback-model",
                 "reasoning-effort",
                 "allow-floor-change",
             ] {
-                if args.has(key) {
+                if args.has(key) && (routed || key == "allow-floor-change") {
                     run_args.set(key, args.values[key].clone());
                 }
             }
             for key in ["allow-verifier-change", "auto-repair", "retry-known"] {
-                if args.flag(key) {
+                if args.flag(key) && (routed || key == "allow-verifier-change") {
                     run_args.flags.insert(key.into());
                 }
             }
@@ -1669,18 +1672,19 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             },
         );
         land_args.flags.insert("land".into());
+        let routed = selected.get("mixed_admission").is_none();
         for key in [
             "model",
             "fallback-model",
             "reasoning-effort",
             "allow-floor-change",
         ] {
-            if args.has(key) {
+            if args.has(key) && (routed || key == "allow-floor-change") {
                 land_args.set(key, args.values[key].clone());
             }
         }
         for key in ["allow-verifier-change", "auto-repair", "retry-known"] {
-            if args.flag(key) {
+            if args.flag(key) && (routed || key == "allow-verifier-change") {
                 land_args.flags.insert(key.into());
             }
         }

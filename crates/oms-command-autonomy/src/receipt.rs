@@ -5297,6 +5297,29 @@ mod tests {
             Some(("t1".into(), true))
         );
         assert_eq!(ctx.rows(PROGRESS).unwrap(), rows);
+        // Any entry without the reserved route (plain plan-run, reconcile
+        // or landing) neither launches nor releases the reserved claim.
+        for land in [false, true] {
+            let mut plain = Args::default();
+            plain.set("id", "t1");
+            plain.set("to", "claude");
+            if land {
+                plain.flags.insert("land".into());
+            }
+            let err = crate::runner::execute_bound(&owned, &plain, None)
+                .err()
+                .unwrap();
+            assert!(
+                err.message.contains(mixed::ATTEMPT_UNKNOWN),
+                "{}",
+                err.message
+            );
+            let kept = ctx.plan_value().unwrap()["tasks"]["t1"].clone();
+            assert_eq!(kept["state"], "claimed");
+            assert_eq!(kept["lease_id"], claimed["lease_id"]);
+        }
+        assert!(host.delegate_calls.lock().unwrap().is_empty());
+        assert_eq!(ctx.rows(PROGRESS).unwrap(), rows);
 
         // A native route drifted from the tuple refuses before any start;
         // a configured fallback is cleared rather than offered.
@@ -5432,9 +5455,39 @@ mod tests {
             std::fs::write(&index, raw).unwrap();
             let err = mixed::check_authorship(&owned, &task).unwrap_err();
             assert!(err.message.contains(mixed::SERVED_UNPROVEN), "{field}");
+            // Landing re-checks authorship before any landing step.
+            let mut land = Args::default();
+            land.set("id", "t1");
+            land.set("to", "claude");
+            land.flags.insert("land".into());
+            let err = crate::runner::execute_bound(&owned, &land, None)
+                .err()
+                .unwrap();
+            assert!(
+                err.message.contains(mixed::SERVED_UNPROVEN),
+                "{}",
+                err.message
+            );
         }
         std::fs::write(&index, &retained).unwrap();
         mixed::check_authorship(&owned, &task).unwrap();
+        // A reviewed mixed candidate never reaches repair or retry.
+        for flag in ["auto-repair", "retry-known"] {
+            let mut land = Args::default();
+            land.set("id", "t1");
+            land.set("to", "claude");
+            land.flags.insert("land".into());
+            land.flags.insert(flag.into());
+            let err = crate::runner::execute_bound(&owned, &land, None)
+                .err()
+                .unwrap();
+            assert!(
+                err.message.contains(mixed::ATTEMPT_UNKNOWN),
+                "{flag}: {}",
+                err.message
+            );
+        }
+        assert_eq!(crate::runner::show(&ctx, "t1").unwrap()["state"], "review");
         assert_eq!(host.delegate_calls.lock().unwrap().len(), 1);
 
         // Writer 2 is Codex: bound exactly, yet held before any spawn.

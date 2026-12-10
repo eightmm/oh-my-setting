@@ -1079,6 +1079,9 @@ pub(crate) fn run_task(
     } else {
         None
     };
+    // Custody follows the Plan marker, not the caller: a marked lease is the
+    // reserved operation's and is never released, recovered or relaunched here.
+    let marked = task.get("mixed_admission").is_some();
     let result = (|| {
         require(
             ctx.git(&["rev-parse", "HEAD"])? == base,
@@ -1095,6 +1098,23 @@ pub(crate) fn run_task(
             }),
             "mixed writer launch requires its exact reserved claim and one round",
         )?;
+        if marked && mixed.is_none() {
+            // Without its reserved route a mixed task may only land its
+            // reviewed candidate, after producer-checked authorship.
+            require(
+                value::text(&task, "state") == "review"
+                    && args.flag("land")
+                    && repair == 0
+                    && !args.flag("auto-repair")
+                    && !args.flag("retry-known")
+                    && !args.has("resume-repair-seed"),
+                format!(
+                    "{}: mixed task {id} launches only through its reserved operation",
+                    crate::mixed::ATTEMPT_UNKNOWN
+                ),
+            )?;
+            crate::mixed::check_authorship(ctx, &task)?;
+        }
         require(
             value::text(&task, "repair_feedback_sha256").is_empty() || !args.flag("auto-repair"),
             "parent-approved repair feedback cannot use --land --auto-repair",
@@ -1339,7 +1359,7 @@ pub(crate) fn run_task(
                             !error.message.contains("late result preserved"),
                         );
                         error.message = format!("{}\n{}", error.message, note.trim_end());
-                    } else if !resume && claimed && mixed.is_none() {
+                    } else if !resume && claimed && !marked {
                         recover_running_lease(ctx, &id, &lease, None);
                     }
                     return Err(error);
@@ -1367,7 +1387,7 @@ pub(crate) fn run_task(
                 }
                 if resume {
                     terminalize_repair(ctx, &id, &lease, proof)?;
-                } else if claimed && mixed.is_none() {
+                } else if claimed && !marked {
                     recover_running_lease(ctx, &id, &lease, Some(&operation));
                 }
                 let _ = invoke(
@@ -1512,7 +1532,7 @@ pub(crate) fn run_task(
         )));
         Ok(output)
     })();
-    if claimed && mixed.is_none() {
+    if claimed && !marked {
         release_unstarted(ctx, &id, &lease, &issued_sha);
     }
     record_strict_shadow(ctx, shadow_rows.into_inner());

@@ -1416,16 +1416,19 @@ pub(crate) fn mixed_route(
 }
 
 /// Compare what reaches the CLI with the reserved tuple: provider, model and
-/// effort arguments, the bound account id and write access. Route labels,
-/// fallbacks and an unpinned account never match.
+/// effort arguments, the bound account id, write access and the operation the
+/// physical call is recorded under. Route labels, fallbacks and an unpinned
+/// account never match.
 fn check_mixed_launch(
     mixed: &oms_command_plan::json::Value,
     route: &Route,
     account: Option<&str>,
     write: bool,
+    operation: Option<&str>,
     output_mode: OutputMode<'_>,
 ) -> Result<()> {
     if !matches!(output_mode, OutputMode::Mixed(_))
+        || operation != Some(mixed.text("operation_id"))
         || !write
         || mixed.text("access") != "write"
         || !route.account_pinned
@@ -2703,7 +2706,14 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
             route.account.clone_from(id);
         }
         if let Some(mixed) = &mixed {
-            check_mixed_launch(mixed, route, account.as_deref(), write, output_mode)?;
+            check_mixed_launch(
+                mixed,
+                route,
+                account.as_deref(),
+                write,
+                crate::usage::env(&extra_env, "OMS_OPERATION_ID").as_deref(),
+                output_mode,
+            )?;
         } else if matches!(output_mode, OutputMode::Mixed(_)) {
             return fail("mixed writer output requires its reserved Plan launch binding");
         }
@@ -5873,7 +5883,8 @@ mod mixed_writer_tests {
         let call = MixedCall::default();
         let mode = OutputMode::Mixed(&call);
         let mixed = reserved();
-        check_mixed_launch(&mixed, &pinned(), Some("acct-claude"), true, mode).unwrap();
+        let op = Some("op_fixture");
+        check_mixed_launch(&mixed, &pinned(), Some("acct-claude"), true, op, mode).unwrap();
         let mut selector = pinned();
         selector.model = "claude-sonnet-5-6".into();
         let mut effort = pinned();
@@ -5882,16 +5893,18 @@ mod mixed_writer_tests {
         unpinned.account_pinned = false;
         let mut provider = pinned();
         provider.provider = "codex".into();
-        for (route, account, write) in [
-            (selector, Some("acct-claude"), true),
-            (effort, Some("acct-claude"), true),
-            (unpinned, Some("acct-claude"), true),
-            (provider, Some("acct-claude"), true),
-            (pinned(), Some("acct-other"), true),
-            (pinned(), None, true),
-            (pinned(), Some("acct-claude"), false),
+        for (route, account, write, operation) in [
+            (selector, Some("acct-claude"), true, op),
+            (effort, Some("acct-claude"), true, op),
+            (unpinned, Some("acct-claude"), true, op),
+            (provider, Some("acct-claude"), true, op),
+            (pinned(), Some("acct-other"), true, op),
+            (pinned(), None, true, op),
+            (pinned(), Some("acct-claude"), false, op),
+            (pinned(), Some("acct-claude"), true, Some("op_other")),
+            (pinned(), Some("acct-claude"), true, None),
         ] {
-            assert!(check_mixed_launch(&mixed, &route, account, write, mode).is_err());
+            assert!(check_mixed_launch(&mixed, &route, account, write, operation, mode).is_err());
         }
         assert!(
             check_mixed_launch(
@@ -5899,6 +5912,7 @@ mod mixed_writer_tests {
                 &pinned(),
                 Some("acct-claude"),
                 true,
+                op,
                 OutputMode::Legacy
             )
             .is_err()
