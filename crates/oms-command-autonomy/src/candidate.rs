@@ -937,8 +937,14 @@ fn review_live(text: &str) -> bool {
         .flatten()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0);
-    let now = i128::from(now.as_secs()) + i128::from(wait);
-    updated.is_some_and(|updated| (0..REVIEW_TTL).contains(&(now - updated)))
+    review_age_live(updated, i128::from(now.as_secs()), wait, REVIEW_TTL)
+}
+
+fn review_age_live(updated: Option<i128>, now: i128, wait: u32, ttl: i128) -> bool {
+    updated.is_some_and(|updated| {
+        let age = now - updated;
+        age >= 0 && age + i128::from(wait) < ttl
+    })
 }
 
 /// The owner checks custody before generic dead-owner recovery. Live dispatches
@@ -1296,6 +1302,14 @@ pub(crate) fn gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_clock_rollback_cannot_be_masked_by_wait() {
+        assert!(!review_age_live(Some(101), 100, 1, 86_400));
+        assert!(!review_age_live(None, 100, 1, 86_400));
+        assert!(review_age_live(Some(100), 100, 1, 86_400));
+        assert!(!review_age_live(Some(100), 100, 86_400, 86_400));
+    }
 
     /// A mixed blocking verdict holds before the repair branch, whether or
     /// not a repair was already spent; only non-mixed owners get one repair.
