@@ -4510,40 +4510,22 @@ fn evaluate_fixed_pair(f: &Landing, measured: &[serde_json::Value], starts: &std
     ))
     .unwrap();
     contract["seeds"] = serde_json::json!([0]);
-    let controls = &mut contract["matched_fixture"]["controls"];
-    let task_manifest = serde_json::json!([
-        {"id":"t1", "brief":"Write the correct result to a.txt.", "verify":"bash tests/a.sh"},
-        {"id":"t2", "brief":"Write the correct result to b.txt.", "verify":"bash tests/b.sh"}
-    ]);
-    let scope_manifest = serde_json::json!({"t1":["a.txt"], "t2":["b.txt"]});
-    controls["task_digest"] =
-        serde_json::json!(sha(canonical(&from_serde(&task_manifest).unwrap()).unwrap()));
-    controls["scope_digest"] = serde_json::json!(sha(canonical(
-        &from_serde(&scope_manifest).unwrap()
-    )
-    .unwrap()));
-    controls["routes"] = serde_json::json!({"planner":"claude:claude-sonnet-4-6", "worker":"claude:claude-sonnet-4-6", "review":"codex:gpt-fixture"});
-    controls["starting_revision"] = measured[0]["base"].clone();
-    controls["starting_tree"] = serde_json::json!(FIXED_POLICY_BASE_TREE);
-    controls["acceptance_criteria"] =
-        serde_json::json!("Both fixture checks and fresh final acceptance pass");
-    controls["independent_review_floor"] =
-        serde_json::json!("Independent candidate and final reviews");
-    controls["effort"] = serde_json::json!("Identical fake providers and worker behavior");
-    controls["stop"] = serde_json::json!("Settled final acceptance");
+    let controls: Vec<_> = measured.iter().map(|m| m["controls"].clone()).collect();
+    assert_eq!(controls[0], controls[1], "matched arm controls differ");
+    assert_ne!(measured[0]["max_writers"], measured[1]["max_writers"]);
+    contract["matched_fixture"]["controls"] = controls[0].clone();
     contract["matched_fixture"]["limitations"] =
         serde_json::json!("One synthetic fixture pair; no live evaluation or promotion");
     let normalized = oms_runtime::experiment::validate(&from_serde(&contract).unwrap()).unwrap();
     let digest = normalized.text("contract_digest");
-    let controls = contract["matched_fixture"]["controls"].clone();
     let hash = |v: &serde_json::Value| sha(canonical(&from_serde(v).unwrap()).unwrap());
     let observations: Vec<_> = measured.iter().map(|m| {
         assert_eq!(m["acceptance"]["status"], "pass");
         assert_eq!(m["terminal"]["stage"], "done");
         let mut receipt = serde_json::json!({
             "contract_digest":digest, "arm":m["arm"], "seed":0,
-            "controls":controls, "max_writers":m["max_writers"],
-            "measurement_valid":true, "outcome":"verified", "stop":controls["stop"],
+            "controls":m["controls"], "max_writers":m["max_writers"],
+            "measurement_valid":true, "outcome":"verified", "stop":m["controls"]["stop"],
             "metrics":{"physical_entries":m["physical_entries"], "elapsed_seconds":m["elapsed_seconds"], "human_intervention":0, "human_relays":0},
             "usage":null,
             "checked_outcome":{"acceptance":m["acceptance"], "terminal":m["terminal"], "verifier_invocations":m["verifier_invocations"], "peak_writers":m["peak_writers"]}
@@ -4631,6 +4613,32 @@ fn evaluate_fixed_pair(f: &Landing, measured: &[serde_json::Value], starts: &std
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"");
     assert_eq!(std::fs::read(starts).unwrap(), entries);
     assert_eq!(state(), before, "shadow leaves Plan and receipts unchanged");
+    // Rebind the tampered receipt so rejection exercises matched controls,
+    // rather than either of the enclosing evidence digests.
+    let mut tampered = observations.clone();
+    let receipt = &mut tampered[1]["receipt"];
+    receipt["controls"]["scope_digest"] = serde_json::json!("0".repeat(64));
+    let mut record = receipt.clone();
+    record.as_object_mut().unwrap().remove("producer_evidence");
+    receipt["producer_evidence"]["sha256"] = serde_json::json!(hash(&record));
+    receipt["producer_evidence"]["record"] = record;
+    tampered[1]["receipt_sha256"] = serde_json::json!(hash(&tampered[1]["receipt"]));
+    std::fs::write(
+        &results_path,
+        serde_json::to_vec(&serde_json::json!({"observations":tampered})).unwrap(),
+    )
+    .unwrap();
+    let (code, out, err) = evaluate();
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(err.contains("matched controls mismatch"), "{out}{err}");
+    std::fs::write(
+        &results_path,
+        serde_json::to_vec(&serde_json::json!({"observations":observations})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state(), before);
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"");
+    assert_eq!(std::fs::read(starts).unwrap(), entries);
     for (path, original) in originals {
         if let Some(bytes) = original {
             std::fs::write(path, bytes).unwrap();
@@ -5905,10 +5913,40 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
             assert!(published.is_empty() && finished.get("publication").is_none());
         }
         if let Some(ref mut observations) = pair {
+            use oms_runtime::value::{canonical, from_serde, sha};
+            let hash =
+                |value: &serde_json::Value| sha(canonical(&from_serde(value).unwrap()).unwrap());
+            let tasks = plan["tasks"].as_object().unwrap();
+            assert_eq!(tasks.len(), 2);
+            let task_manifest: serde_json::Value = tasks
+                .iter()
+                .map(|(id, task)| {
+                    assert!(task["brief"].is_string() && task["verify"].is_string());
+                    serde_json::json!({"id":id, "brief":task["brief"], "verify":task["verify"]})
+                })
+                .collect();
+            let scope_manifest: serde_json::Value = tasks.iter().map(|(id, task)| {
+                assert!(task["allowed_paths"].is_array() && task["forbidden_paths"].is_array());
+                (id.clone(), serde_json::json!({"allowed_paths":task["allowed_paths"], "forbidden_paths":task["forbidden_paths"]}))
+            }).collect();
+            let routes: serde_json::Value = ["planner", "worker", "reviewer"].into_iter().map(|role| {
+                assert!(finished["providers"][role].is_string() && finished["routing"][role].is_object());
+                (role.to_owned(), serde_json::json!({"provider":finished["providers"][role], "routing":finished["routing"][role]}))
+            }).collect();
+            let controls = serde_json::json!({
+                "task_digest":hash(&task_manifest), "scope_digest":hash(&scope_manifest),
+                "routes":routes, "starting_revision":base, "starting_tree":f.git(&["rev-parse", &format!("{base}^{{tree}}")]),
+                "acceptance_criteria":"Both fixture checks and fresh final acceptance pass",
+                "independent_review_floor":"Independent candidate and final reviews",
+                "effort":"Identical fake providers and worker behavior",
+                "budgets":{"physical_entries":100}, "consultation":finished["contract"]["collaboration"],
+                "stop":"Settled final acceptance"
+            });
             observations.push(serde_json::json!({
                 "base": base,
                 "arm": if writers == 1 { "baseline" } else { "treatment" },
-                "max_writers": writers,
+                "max_writers": finished["contract"]["max_writers"],
+                "controls": controls,
                 "physical_entries": started.iter().filter(|r| r["event"] == "entry").count(),
                 "elapsed_seconds": measured_elapsed,
                 "acceptance": last_acceptance,
