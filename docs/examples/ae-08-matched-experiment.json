@@ -1,0 +1,92 @@
+{
+  "schema": 2,
+  "question": "Illustrative offline AE-08 matched-fixture plan; captured counters lack bindings and are not observations.",
+  "hypothesis": "The agent can resolve some ambiguous tasks by asking a peer without a user relay.",
+  "prediction": "Fewer human relays per task with at least the baseline verified completion rate.",
+  "baseline": {
+    "mode": "OMS with optional automatic consultation disabled"
+  },
+  "treatment": {
+    "independent_change": "Enable project-authorized optional consultation"
+  },
+  "controlled_variables": {
+    "task_manifest": "Use the same frozen mapping from seed to task, acceptance check and starting revision in each arm.",
+    "providers": "Pin the same primary model, peer model, effort, account and physical-call budget in each arm.",
+    "prompt": "Use identical prompts that give the goal without mentioning collaboration, provider names or review.",
+    "review": "Use the same independent review and completion policy in each arm."
+  },
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "metrics": {
+    "primary": {
+      "name": "human_relays",
+      "direction": "minimize"
+    },
+    "secondary": [
+      {
+        "name": "verified_completion",
+        "direction": "maximize"
+      },
+      {
+        "name": "elapsed_seconds",
+        "direction": "minimize"
+      },
+      {
+        "name": "optional_calls",
+        "direction": "observe"
+      },
+      {
+        "name": "required_reviews",
+        "direction": "observe"
+      },
+      {
+        "name": "total_tokens",
+        "direction": "observe"
+      }
+    ]
+  },
+  "success": {
+    "min_improvement": 0.33,
+    "no_regression": {
+      "verified_completion": 0
+    }
+  },
+  "invariant_pack": [],
+  "matched_fixture": {
+    "controls": {
+      "task_digest": "5b6ef1e3a3b99f710e1706455d609e3a34b5fd6dc248b6363aac3f7ccded5385",
+      "scope_digest": "276bf98f4a1605af6307c16750939c24445e8abc0ed126c53cc6288a7c110737",
+      "starting_revision": "d8d3d00bbf569237b2c3b31e796600c5d440634c",
+      "starting_tree": "e64099f4ab95846f6b381e5aa66b650701d65f91",
+      "acceptance_criteria": "Synthetic preregistration: AE-08 checks pass and fresh independent final acceptance",
+      "independent_review_floor": "Synthetic preregistration: one independent fresh final acceptance",
+      "routes": {
+        "planner": "fake",
+        "worker": "fake",
+        "review": "fake"
+      },
+      "effort": "synthetic fake-provider effort, not captured",
+      "budgets": {
+        "physical_entries": 100
+      },
+      "consultation": "off",
+      "stop": "After final acceptance, failure or hold; stop after 100 physical entries"
+    },
+    "arm_order": [
+      "baseline",
+      "treatment"
+    ],
+    "arms": {
+      "baseline": {
+        "max_writers": 1
+      },
+      "treatment": {
+        "max_writers": 2
+      }
+    },
+    "limitations": "Illustrative preregistration only. AE-08 captured counters lack seed, revision and review-floor binding; fixed-2 also uses a scripted barrier. No captured counter is an observation of this contract."
+  }
+}

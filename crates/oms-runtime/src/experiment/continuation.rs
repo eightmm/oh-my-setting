@@ -80,6 +80,7 @@ fn relation(row: &Value) -> Value {
 
 pub fn next(rt: &Runtime<'_>, name: &str) -> Result<Value> {
     let contract = load(rt, name)?;
+    require_legacy_contract(&contract)?;
     let (records, source_sha256) = checked_runs(rt)?;
     let mut runs: BTreeMap<String, Value> = BTreeMap::new();
     let mut cells: BTreeMap<(String, Vec<u8>), Value> = BTreeMap::new();
