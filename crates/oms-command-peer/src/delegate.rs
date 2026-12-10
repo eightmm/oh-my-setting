@@ -945,6 +945,56 @@ fn brief_label(question: &str) -> String {
     "peer-delegate".into()
 }
 
+/// A write labelled with a mixed-marked Plan task starts only through that
+/// task's reserved Plan launch; any other provider or binding is refused
+/// before a worktree or provider exists. An unreadable Plan preserves the
+/// pre-guard behavior; Plan Start still requires the mixed launch authorization.
+fn refuse_unbound_mixed_task(
+    repo: &Path,
+    requested_repo: &Path,
+    task_id: &str,
+    context: &Context<'_>,
+) -> Result<()> {
+    if task_id.is_empty() {
+        return Ok(());
+    }
+    let read = || -> Option<serde_json::Value> {
+        let hint = if std::env::var_os("OMS_STATE_REPO").is_none_or(|v| v.is_empty()) {
+            match context.executor.plan_delegate_services() {
+                Some(services) => services.query_state_root(repo, requested_repo).ok()?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let request = oms_command_plan::Request::new(oms_command_plan::Action::Status);
+        let plan_context = oms_command_plan::Context::from_environment_at(
+            &request,
+            repo,
+            context.cwd,
+            hint.as_deref(),
+        )
+        .ok()?;
+        let raw = storage::read(
+            &plan_context.state_repo,
+            Path::new(".oms/plan/tasks.json"),
+            true,
+        )
+        .ok()?;
+        serde_json::from_slice(&raw).ok()
+    };
+    let Some(plan) = read() else {
+        return Ok(());
+    };
+    let task = &plan["tasks"][task_id];
+    if !task["mixed_admission"].is_null() || !task["mixed_operation_id"].is_null() {
+        return fail(format!(
+            "mixed-launch-unauthorized: task {task_id} is a mixed writer task; a write for it starts only through its reserved Plan launch"
+        ));
+    }
+    Ok(())
+}
+
 fn bound_task_id(args: &Args) -> Option<String> {
     for key in ["plan-task", "task-id"] {
         let value = args.get(key).trim();
@@ -1264,6 +1314,15 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             .truth();
     }
     let command = verification(args, &repo, read)?;
+    if !read && plan.is_none() {
+        refuse_unbound_mixed_task(
+            &repo,
+            &requested_repo,
+            &crate::dispatch_context::DispatchContext::from_environment(args.get("task-id"))
+                .task_id,
+            context,
+        )?;
+    }
     let repair = if args.has("repair") {
         args.limit("repair", 0, 1, 3)?
     } else {
@@ -1621,6 +1680,18 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     if !task_id.is_empty() {
         extra_env.push(("OMS_TASK_ID".into(), task_id.clone().into()));
     }
+    // An unknown reserved family ("") can never match served evidence.
+    let mixed_family = plan.as_ref().and_then(|bound| bound.mixed()).map(|mixed| {
+        oms_command_plan::candidate_review::model_family(
+            mixed.text("provider"),
+            mixed.text("selector"),
+        )
+        .unwrap_or("")
+    });
+    if mixed_family.is_some() && (interactive || repair != 0) {
+        return fail("mixed writer delegation permits one non-interactive round");
+    }
+    let mixed_call = mixed_family.map(|_| providers::MixedCall::default());
     for round in 0..=repair {
         if round > 0 && !route.account_pinned {
             route.account.clear();
@@ -1775,8 +1846,20 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             let result = plan
                 .as_ref()
                 .map_or(Ok(()), |bound| bound.check(context))
-                .and_then(|()| {
-                    providers::execute_with_fallback_env(
+                .and_then(|()| match &mixed_call {
+                    Some(call) => providers::execute_with_fallback_output(
+                        &mut route,
+                        "",
+                        &prompt,
+                        &worktree.path,
+                        !read,
+                        timeouts,
+                        &repo,
+                        &extra_env,
+                        providers::OutputMode::Mixed(call),
+                        &live_context,
+                    ),
+                    None => providers::execute_with_fallback_env(
                         &mut route,
                         args.get("fallback-model"),
                         &prompt,
@@ -1786,7 +1869,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                         &repo,
                         &extra_env,
                         &live_context,
-                    )
+                    ),
                 });
             let result = match result {
                 Ok(r) => r,
@@ -1801,6 +1884,14 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             };
             code = result.code;
             provider_terminal = result.complete && result.cleanup_complete == Some(true);
+            if code == 0 && mixed_authorship_unproven(mixed_family, mixed_call.as_ref()) {
+                // Authorship is held before any Plan Review or integration.
+                code = 3;
+                needs_keep = true;
+                body.extend_from_slice(
+                    b"\nmixed-served-family-unproven: the provider stream did not report the reserved writer family; candidate held\n",
+                );
+            }
             if let Some(dur) = result.stalled {
                 stalled_secs = Some(peer::rounded_secs(dur));
             } else if !result.complete && result.code == 124 {
@@ -2098,6 +2189,13 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     if let Some(compiled) = &compiled {
         compiled.index(&mut index);
     }
+    if let Some(call) = &mixed_call {
+        index.set(
+            "served_family",
+            call.served_family.get().map_or(V::Null, V::from),
+        );
+        index.set("served_call_id", V::from(call.call_id.borrow().as_str()));
+    }
     if let Some(plan) = &plan {
         index.set("plan_binding", plan.issued()?);
         if let Some(seed) = plan.seed() {
@@ -2224,6 +2322,37 @@ fn lint(body: &str) -> Vec<&'static str> {
         issues.push("file pointers");
     }
     issues
+}
+
+/// A successful mixed writer whose served family was not positively
+/// reported as the reserved one has unknown authorship.
+fn mixed_authorship_unproven(
+    expected: Option<&'static str>,
+    call: Option<&providers::MixedCall>,
+) -> bool {
+    expected.is_some_and(|expected| {
+        expected.is_empty() || call.is_none_or(|call| call.served_family.get() != Some(expected))
+    })
+}
+
+#[cfg(test)]
+mod mixed_authorship_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_writer_success_without_its_served_family_is_held() {
+        let call = providers::MixedCall::default();
+        assert!(!mixed_authorship_unproven(None, None));
+        assert!(mixed_authorship_unproven(Some("claude"), None));
+        assert!(mixed_authorship_unproven(Some("claude"), Some(&call)));
+        call.served_family.set(Some("gpt"));
+        assert!(mixed_authorship_unproven(Some("claude"), Some(&call)));
+        call.served_family.set(Some("claude"));
+        assert!(!mixed_authorship_unproven(Some("claude"), Some(&call)));
+        // An unknown reserved family never proves authorship.
+        call.served_family.set(Some(""));
+        assert!(mixed_authorship_unproven(Some(""), Some(&call)));
+    }
 }
 
 #[cfg(test)]

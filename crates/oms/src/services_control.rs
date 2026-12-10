@@ -1471,6 +1471,50 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
             route,
         )))
     }
+    /// The bound mixed writer route under the schema-3 source policy, by its
+    /// approved entry and pinned account only. Separate from the shadow
+    /// route: a missing policy or any refusal is an error, never `None`.
+    fn resolve_mixed_route(
+        &self,
+        repo: &Path,
+        request: &oms_command_autonomy::services::MixedRouteRequest<'_>,
+        interrupted: &AtomicBool,
+    ) -> oms_command_autonomy::Result<Value> {
+        if interrupted.load(Ordering::Acquire) {
+            return Err(autonomy_error(130, "interrupted"));
+        }
+        let policy = oms_panel_core::routing::Policy::load(
+            &self.source.join("config").join("panel-routing.json"),
+        )
+        .ok()
+        .filter(|policy| policy.schema == 3)
+        .ok_or_else(|| {
+            autonomy_error(2, "mixed writer route requires a schema-3 routing policy")
+        })?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut enumeration = oms_panel_core::routing::EnumerationRequest::new(
+            request.provider,
+            request.role,
+            request.access,
+            now,
+        );
+        enumeration.pins.provider = Some(request.provider.into());
+        enumeration.pins.account = Some(request.account.into());
+        enumeration.data_destinations = Some(request.destinations.iter().cloned().collect());
+        let inputs = self.strict_inputs(repo, request.provider, interrupted)?;
+        let route = oms_panel_core::routing::StrictRoute::resolve_bound_writer(
+            &policy,
+            &enumeration,
+            &inputs,
+            request.entry_id,
+            request.account,
+        )
+        .map_err(|e| autonomy_error(2, e.message))?;
+        serde_json::to_value(route).map_err(|_| autonomy_error(2, "invalid mixed writer route"))
+    }
     fn strict_route_preflight(
         &self,
         strict: &oms_command_autonomy::StrictRouteShadow,

@@ -1333,6 +1333,9 @@ pub(crate) enum OutputMode<'a> {
     Native,
     /// Exact read route and terminal native answer for an indexed candidate.
     Candidate(&'a CandidateCall),
+    /// Reserved mixed writer: exact physical tuple before spawn and positive
+    /// served-family evidence from the provider's own stream afterwards.
+    Mixed(&'a MixedCall),
 }
 
 impl OutputMode<'_> {
@@ -1383,28 +1386,129 @@ pub(crate) struct CandidateCall {
     pub family_evidence: std::cell::Cell<Option<&'static str>>,
 }
 
+/// Producer-checked authorship of one mixed writer physical call.
+#[derive(Default)]
+pub(crate) struct MixedCall {
+    /// The served family only when the provider stream itself reported a
+    /// model of the reserved family on every row; a pin alone is unknown.
+    pub served_family: std::cell::Cell<Option<&'static str>>,
+    pub call_id: std::cell::RefCell<String>,
+}
+
+/// The exact reserved writer route a Plan launch binding carries, if any.
+pub(crate) fn mixed_route(
+    extra_env: &[(OsString, OsString)],
+) -> Result<Option<oms_command_plan::json::Value>> {
+    let bindings = extra_env
+        .iter()
+        .filter(|(key, _)| key == "OMS_DELEGATE_PLAN_BINDING")
+        .collect::<Vec<_>>();
+    match bindings.as_slice() {
+        [] => Ok(None),
+        [(_, raw)] => Ok(
+            oms_command_plan::DelegateBinding::parse(raw.as_encoded_bytes())
+                .map_err(crate::plan_delegate::domain)?
+                .mixed()
+                .cloned(),
+        ),
+        _ => fail("incomplete Plan provider launch binding"),
+    }
+}
+
+/// Compare what reaches the CLI with the reserved tuple: provider, model and
+/// effort arguments, the bound account id, write access and the operation the
+/// physical call is recorded under. Route labels, fallbacks and an unpinned
+/// account never match.
+fn check_mixed_launch(
+    mixed: &oms_command_plan::json::Value,
+    route: &Route,
+    account: Option<&str>,
+    write: bool,
+    operation: Option<&str>,
+    output_mode: OutputMode<'_>,
+) -> Result<()> {
+    if !matches!(output_mode, OutputMode::Mixed(_))
+        || operation != Some(mixed.text("operation_id"))
+        || !write
+        || mixed.text("access") != "write"
+        || !route.account_pinned
+        || route.provider != mixed.text("provider")
+        || physical_model_argument(route).as_deref() != Some(mixed.text("selector"))
+        || physical_effort_argument(route).as_deref() != Some(mixed.text("effort"))
+        || account != Some(mixed.text("account"))
+    {
+        return fail(
+            "mixed writer launch differs from its reserved provider, selector, effort, account or access; no request was sent",
+        );
+    }
+    Ok(())
+}
+
+/// The reserved family only when every row is consistent with it and at
+/// least one served row names it: Claude's assistant `message.model`, never
+/// the init row that echoes the request. Other providers report no served
+/// row this check accepts, so their authorship stays unknown.
+fn mixed_served_family(
+    mixed: &oms_command_plan::json::Value,
+    route: &Route,
+    raw: &[u8],
+) -> Option<&'static str> {
+    use oms_command_plan::candidate_review::model_family;
+    let family = model_family(mixed.text("provider"), mixed.text("selector"))?;
+    let served = route.provider == "claude"
+        && std::str::from_utf8(raw).is_ok_and(|raw| {
+            raw.lines().any(|line| {
+                oms_json::parse_strict(line.as_bytes()).is_ok_and(|row| {
+                    native_text(&row, "type").as_deref() == Some("assistant")
+                        && row
+                            .get("message")
+                            .and_then(|message| message.get("model"))
+                            .and_then(|model| model.as_string())
+                            .and_then(|name| name.to_str_checked())
+                            .and_then(|name| model_family("claude", &name))
+                            == Some(family)
+                })
+            })
+        });
+    (served && family_evidence(route, raw, false, true) == Some("reported")).then_some(family)
+}
+
 fn candidate_family_evidence(route: &Route, raw: &[u8], pinned: bool) -> Option<&'static str> {
+    family_evidence(route, raw, pinned, false)
+}
+
+fn family_evidence(route: &Route, raw: &[u8], pinned: bool, mixed: bool) -> Option<&'static str> {
     use oms_command_plan::candidate_review::model_family;
     let expected = model_family(&route.provider, &route.model)?;
     let mut reported = false;
     let mut consistent = |row: &oms_json::Value| {
-        let message = (route.provider == "claude"
-            && native_text(row, "type").as_deref() == Some("assistant"))
-        .then(|| row.get("message"))
-        .flatten();
-        [Some(row), message].into_iter().flatten().all(|row| {
-            !matches!(row.get("fallback_used"), Some(oms_json::Value::Bool(true)))
-                && ["model", "modelVersion", "served_model"].iter().all(|key| {
-                    row.get(key).is_none_or(|model| {
-                        reported = true;
-                        model
-                            .as_string()
-                            .and_then(|name| name.to_str_checked())
-                            .and_then(|name| model_family(&route.provider, &name))
-                            == Some(expected)
+        let claude = route.provider == "claude";
+        let kind = native_text(row, "type");
+        let message = (claude && kind.as_deref() == Some("assistant"))
+            .then(|| row.get("message"))
+            .flatten();
+        // Partial-message rows nest their own model (`message_start`); every
+        // model field in the stream must agree on the one family.
+        let event = (mixed && claude && kind.as_deref() == Some("stream_event"))
+            .then(|| row.get("event"))
+            .flatten();
+        let event_message = event.and_then(|event| event.get("message"));
+        [Some(row), message, event, event_message]
+            .into_iter()
+            .flatten()
+            .all(|row| {
+                !matches!(row.get("fallback_used"), Some(oms_json::Value::Bool(true)))
+                    && ["model", "modelVersion", "served_model"].iter().all(|key| {
+                        row.get(key).is_none_or(|model| {
+                            reported = true;
+                            model
+                                .as_string()
+                                .and_then(|name| name.to_str_checked())
+                                .and_then(|name| model_family(&route.provider, &name))
+                                == Some(expected)
+                        })
                     })
-                })
-        })
+            })
     };
     let valid = if route.provider == "antigravity" {
         oms_json::parse_strict(raw).is_ok_and(|row| consistent(&row))
@@ -2576,6 +2680,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
     )?;
     let extra_env = crate::usage::operation_env(extra_env)?;
     let plan_bound = crate::plan_delegate::has_launch_binding(&extra_env);
+    let mixed = mixed_route(&extra_env)?;
     let usage_repo = crate::usage::state_repository(account_repo, &extra_env)?;
     let remove_environment: Vec<OsString> = std::env::vars_os()
         .map(|(k, _)| k)
@@ -2587,6 +2692,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
                     || s.starts_with("OMS_LEASE_")
                     || s == "OMS_PEER_LEAD_OBSERVATION"
                     || s == "OMS_PEER_LEAD_WRITE"
+                    || s == crate::plan_delegate::MIXED_LAUNCH_KEY
                     || s == "SSH_AUTH_SOCK"
             })
         })
@@ -2613,6 +2719,18 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         }
         if let Some(id) = &account {
             route.account.clone_from(id);
+        }
+        if let Some(mixed) = &mixed {
+            check_mixed_launch(
+                mixed,
+                route,
+                account.as_deref(),
+                write,
+                crate::usage::env(&extra_env, "OMS_OPERATION_ID").as_deref(),
+                output_mode,
+            )?;
+        } else if matches!(output_mode, OutputMode::Mixed(_)) {
+            return fail("mixed writer output requires its reserved Plan launch binding");
         }
         let mut remove_environment = remove_environment.clone();
         remove_environment.extend(remove);
@@ -2872,6 +2990,11 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         let elapsed_ms = elapsed.as_millis() as u64;
         if result.elapsed.is_zero() {
             result.elapsed = elapsed;
+        }
+        if let (OutputMode::Mixed(call), Some(mixed)) = (output_mode, &mixed) {
+            call.served_family
+                .set(mixed_served_family(mixed, route, &result.stdout));
+            call.call_id.replace(usage_receipt.identity.call_id.clone());
         }
         let mut family_confirmed = true;
         if let OutputMode::Candidate(call) = output_mode {
@@ -5742,5 +5865,194 @@ mod quota_tests {
                 "{early} then {late}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod mixed_writer_tests {
+    use super::*;
+
+    fn reserved() -> oms_command_plan::json::Value {
+        oms_command_plan::json::parse(
+            br#"{"version":1,"operation_id":"op_fixture","tuple_id":"w-claude","provider":"claude","model":"claude-opus-5-5","selector":"claude-opus-5-5","effort":"high","account":"acct-claude","access":"write"}"#,
+        )
+        .unwrap()
+    }
+
+    fn pinned() -> Route {
+        Route {
+            provider: "claude".into(),
+            model: "claude-opus-5-5".into(),
+            effort: "high".into(),
+            explicit: true,
+            account: "acct-claude".into(),
+            account_pinned: true,
+            public_research: false,
+        }
+    }
+
+    /// The physical tuple is compared immediately before spawn; any
+    /// difference, an unpinned account or a non-mixed output mode refuses.
+    #[test]
+    fn mixed_launch_compares_the_physical_tuple_before_spawn() {
+        let call = MixedCall::default();
+        let mode = OutputMode::Mixed(&call);
+        let mixed = reserved();
+        let op = Some("op_fixture");
+        check_mixed_launch(&mixed, &pinned(), Some("acct-claude"), true, op, mode).unwrap();
+        let mut selector = pinned();
+        selector.model = "claude-sonnet-5-6".into();
+        let mut effort = pinned();
+        effort.effort = "low".into();
+        let mut unpinned = pinned();
+        unpinned.account_pinned = false;
+        let mut provider = pinned();
+        provider.provider = "codex".into();
+        for (route, account, write, operation) in [
+            (selector, Some("acct-claude"), true, op),
+            (effort, Some("acct-claude"), true, op),
+            (unpinned, Some("acct-claude"), true, op),
+            (provider, Some("acct-claude"), true, op),
+            (pinned(), Some("acct-other"), true, op),
+            (pinned(), None, true, op),
+            (pinned(), Some("acct-claude"), false, op),
+            (pinned(), Some("acct-claude"), true, Some("op_other")),
+            (pinned(), Some("acct-claude"), true, None),
+        ] {
+            assert!(check_mixed_launch(&mixed, &route, account, write, operation, mode).is_err());
+        }
+        assert!(
+            check_mixed_launch(
+                &mixed,
+                &pinned(),
+                Some("acct-claude"),
+                true,
+                op,
+                OutputMode::Legacy
+            )
+            .is_err()
+        );
+    }
+
+    /// Mixed authorship needs the provider stream itself to report a model
+    /// of the reserved family; a pin alone or another family is unknown.
+    #[test]
+    fn mixed_served_family_requires_positive_reported_evidence() {
+        let route = pinned();
+        let claude = concat!(
+            r#"{"type":"system","subtype":"init","model":"claude-opus-5-5"}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"model":"claude-opus-5-5","content":[]}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","result":"done"}"#,
+            "\n"
+        );
+        assert_eq!(
+            candidate_family_evidence(&route, claude.as_bytes(), false),
+            Some("reported")
+        );
+        let mixed = reserved();
+        let family = oms_command_plan::candidate_review::model_family("claude", "claude-opus-5-5");
+        assert!(family.is_some());
+        assert_eq!(
+            mixed_served_family(&mixed, &route, claude.as_bytes()),
+            family
+        );
+        // The init row echoes the request; it is not served evidence.
+        let init_only = concat!(
+            r#"{"type":"system","subtype":"init","model":"claude-opus-5-5"}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","result":"done"}"#,
+            "\n"
+        );
+        assert_eq!(
+            candidate_family_evidence(&route, init_only.as_bytes(), false),
+            Some("reported")
+        );
+        assert_eq!(
+            mixed_served_family(&mixed, &route, init_only.as_bytes()),
+            None
+        );
+        let switched = claude.replace(
+            r#""message":{"model":"claude-opus-5-5""#,
+            r#""message":{"model":"gpt-6-sol""#,
+        );
+        assert_eq!(
+            mixed_served_family(&mixed, &route, switched.as_bytes()),
+            None
+        );
+        // A nested partial-message model of another family contradicts the
+        // matching assistant row; agreeing nested models stay accepted.
+        let streamed = |model: &str| {
+            format!(
+                "{{\"type\":\"stream_event\",\"event\":{{\"type\":\"message_start\",\"message\":{{\"model\":\"{model}\"}}}}}}\n{claude}"
+            )
+        };
+        assert_eq!(
+            mixed_served_family(&mixed, &route, streamed("claude-opus-5-5").as_bytes()),
+            family
+        );
+        let contradicted = streamed("gpt-6-sol");
+        assert_eq!(
+            mixed_served_family(&mixed, &route, contradicted.as_bytes()),
+            None
+        );
+        assert_eq!(
+            candidate_family_evidence(&route, contradicted.as_bytes(), false),
+            Some("reported")
+        );
+        let unreported = concat!(r#"{"type":"result","subtype":"success"}"#, "\n");
+        assert_eq!(
+            candidate_family_evidence(&route, unreported.as_bytes(), false),
+            None
+        );
+        let other = concat!(
+            r#"{"type":"assistant","message":{"model":"gpt-6-sol","content":[]}}"#,
+            "\n"
+        );
+        assert_eq!(
+            candidate_family_evidence(&route, other.as_bytes(), false),
+            None
+        );
+        let mut codex = pinned();
+        codex.provider = "codex".into();
+        codex.model = "gpt-6-sol".into();
+        let stream = concat!(
+            r#"{"type":"thread.started","thread_id":"t"}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{}}"#,
+            "\n"
+        );
+        assert_eq!(
+            candidate_family_evidence(&codex, stream.as_bytes(), false),
+            None
+        );
+    }
+
+    #[test]
+    fn mixed_route_is_read_only_from_the_exact_plan_binding() {
+        assert!(mixed_route(&[]).unwrap().is_none());
+        let binding = format!(
+            r#"{{"schema":1,"plan_id":"plan_{p}","task_id":"t1","task_sha256":"{h}","lease_id":"lease_{p}","lease_epoch":1,"base_sha":"{b}","mixed":{m}}}"#,
+            p = "0".repeat(32),
+            h = "1".repeat(64),
+            b = "2".repeat(40),
+            m = String::from_utf8(oms_command_plan::json::canonical(&reserved()).unwrap()).unwrap()
+        );
+        let env = vec![(
+            OsString::from("OMS_DELEGATE_PLAN_BINDING"),
+            OsString::from(&binding),
+        )];
+        assert_eq!(mixed_route(&env).unwrap(), Some(reserved()));
+        let twice = vec![env[0].clone(), env[0].clone()];
+        assert!(mixed_route(&twice).is_err());
+        let bad = binding.replace(r#""access":"write""#, r#""access":"read""#);
+        assert!(
+            mixed_route(&[(
+                OsString::from("OMS_DELEGATE_PLAN_BINDING"),
+                OsString::from(bad)
+            )])
+            .is_err()
+        );
     }
 }

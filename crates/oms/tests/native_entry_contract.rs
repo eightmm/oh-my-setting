@@ -7659,6 +7659,53 @@ fn canonical_views_show_only_proven_scratch_records_outside_canonical_attempts()
 }
 
 #[test]
+fn mixed_labelled_write_from_registered_scratch_uses_parent_plan() {
+    let host = Landing::new();
+    host.provider_config();
+    host.ok(&["agent-plan", "init", "--goal", "shared goal"]);
+    host.ok(&[
+        "agent-plan",
+        "add",
+        "--id",
+        "mixed",
+        "--title",
+        "mixed task",
+        "--verify",
+        "true",
+        "--allowed",
+        "a.txt",
+    ]);
+    let plan_path = host.repo.join(".oms/plan/tasks.json");
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    plan["tasks"]["mixed"]["mixed_operation_id"] = "op_fixture".into();
+    std::fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let scratch = host.ok(&[
+        "scratch-worktree",
+        "add",
+        "--owner-pid",
+        &std::process::id().to_string(),
+    ]);
+    let result = host.oms(&[
+        "peer-delegate",
+        "--repo",
+        scratch.trim(),
+        "--to",
+        "codex",
+        "--model",
+        "fixture",
+        "--dry-run",
+        "--no-memory",
+        "--no-ml-context",
+        "--task-id",
+        "mixed",
+        "Write",
+    ]);
+    assert_ne!(result.0, 0, "{result:?}");
+    assert!(result.2.contains("mixed-launch-unauthorized"), "{result:?}");
+}
+
+#[test]
 fn plan_queries_from_registered_scratch_use_only_proven_shared_state() {
     use std::{fs, os::unix::fs::symlink, path::Path};
     let host = Landing::new();

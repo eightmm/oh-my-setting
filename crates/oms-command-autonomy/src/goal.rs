@@ -785,25 +785,12 @@ fn reconcile(ctx: &Context<'_>, args: &Args, wall: ProviderWall) -> Result<()> {
             && current["claim_expired"] == true
             && current["stored_state"] == "claimed";
         if ["review", "claimed"].contains(&state) || expired_claim {
-            let mut run_args = Args::default();
-            run_args.set("id", value::text(intent, "task_id"));
-            run_args.set("to", args.get("to", value::text(intent, "provider"))?);
-            run_args.flags.insert("land".into());
-            for key in [
-                "model",
-                "fallback-model",
-                "reasoning-effort",
-                "allow-floor-change",
-            ] {
-                if args.has(key) {
-                    run_args.set(key, args.values[key].clone());
-                }
-            }
-            for key in ["allow-verifier-change", "auto-repair", "retry-known"] {
-                if args.flag(key) {
-                    run_args.flags.insert(key.into());
-                }
-            }
+            let run_args = land_args(
+                args,
+                value::text(intent, "task_id"),
+                &current,
+                value::text(intent, "provider"),
+            )?;
             let mut reconcile_ctx = Context::new(
                 ctx.repo.clone(),
                 ctx.state.clone(),
@@ -860,6 +847,41 @@ pub(crate) fn spent_attempts(ctx: &Context<'_>) -> Result<u64> {
         } else {
             crate::candidate::spent(&rows, &json!(ctx.owner_id))
         })
+}
+
+/// Landing arguments for one task. A mixed task lands under the provider
+/// that wrote it and its reserved route only: no `--to`, route override,
+/// repair or retry reaches its custody; the verifier and floor consents,
+/// which widen no route, still pass.
+fn land_args(args: &Args, id: &str, task: &Value, default_to: &str) -> Result<Args> {
+    let routed = task.get("mixed_admission").is_none();
+    let mut out = Args::default();
+    out.set("id", id);
+    out.set(
+        "to",
+        if routed {
+            args.get("to", default_to)?
+        } else {
+            value::text(task, "provider")
+        },
+    );
+    out.flags.insert("land".into());
+    for key in [
+        "model",
+        "fallback-model",
+        "reasoning-effort",
+        "allow-floor-change",
+    ] {
+        if args.has(key) && (routed || key == "allow-floor-change") {
+            out.set(key, args.values[key].clone());
+        }
+    }
+    for key in ["allow-verifier-change", "auto-repair", "retry-known"] {
+        if args.flag(key) && (routed || key == "allow-verifier-change") {
+            out.flags.insert(key.into());
+        }
+    }
+    Ok(out)
 }
 
 fn reserved_cycle(ctx: &Context<'_>, task: &Value) -> Result<Option<u64>> {
@@ -1422,7 +1444,34 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
                     }
                 }
             }
-            let selected = if let Some(task) = refreshed {
+            // An open mixed operation is resumed only while provably claimed
+            // and unstarted; any other open state keeps custody and budget.
+            let resumed = match mixed.as_ref() {
+                Some(receipt) => crate::mixed::open_attempt(ctx, receipt)?,
+                None => None,
+            };
+            if let Some((id, false)) = &resumed {
+                let detail = match mixed.as_ref().map(|r| crate::mixed::blocking(ctx, r)) {
+                    Some(Ok(Some(hold))) => value::text(&hold, "detail").to_owned(),
+                    _ => format!(
+                        "mixed task={id} has an open operation whose outcome is unknown; custody retained"
+                    ),
+                };
+                output
+                    .stderr
+                    .extend_from_slice(format!("goal-drive: {detail}\n").as_bytes());
+                return terminal(
+                    ctx,
+                    &run,
+                    cycle,
+                    "park",
+                    crate::mixed::ATTEMPT_UNKNOWN,
+                    output,
+                );
+            }
+            let selected = if let Some((id, _)) = &resumed {
+                task(ctx, id)?
+            } else if let Some(task) = refreshed {
                 task
             } else if let Some(id) = tranche["retry_task_id"].as_str() {
                 let task = task(ctx, id)?;
@@ -1454,57 +1503,72 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             };
             let selected_id = value::text(&selected, "id");
             require(value::id(selected_id, 160), "next task has invalid id")?;
-            if let Some(receipt) = mixed.as_ref() {
-                // Mixed admission reserves, claims and binds; launch stays closed.
-                let reason = match crate::mixed::reserve_writer(ctx, receipt, selected_id, max)? {
-                    crate::mixed::Admission::Declined { code, detail } => {
-                        output
-                            .stderr
-                            .extend_from_slice(format!("goal-drive: {detail}\n").as_bytes());
-                        code
+            let result = if let Some(receipt) = mixed.as_ref() {
+                // Reserve, claim and bind; then launch only the same operation.
+                if resumed.is_none() {
+                    match crate::mixed::reserve_writer(ctx, receipt, selected_id, max)? {
+                        crate::mixed::Admission::Declined { code, detail } => {
+                            output
+                                .stderr
+                                .extend_from_slice(format!("goal-drive: {detail}\n").as_bytes());
+                            return terminal(ctx, &run, cycle, "park", &code, output);
+                        }
+                        crate::mixed::Admission::Claimed { operation_id, .. } => {
+                            output.stderr.extend_from_slice(
+                                format!("goal-drive: mixed task={selected_id} operation={operation_id} claimed\n").as_bytes(),
+                            );
+                        }
                     }
-                    crate::mixed::Admission::Claimed { operation_id, .. } => {
+                }
+                let attempt = match crate::mixed::prepare_launch(ctx, receipt, selected_id)? {
+                    crate::mixed::Launch::Held { code, detail } => {
                         output.stderr.extend_from_slice(
-                            format!("goal-drive: mixed task={selected_id} operation={operation_id} claimed; launch held until its transport binding exists\n").as_bytes(),
+                            format!("goal-drive: {code}: {detail}; launch held\n").as_bytes(),
                         );
-                        crate::mixed::TRANSPORT_UNBOUND.into()
+                        return terminal(ctx, &run, cycle, "park", &code, output);
                     }
+                    crate::mixed::Launch::Ready(attempt) => attempt,
                 };
-                return terminal(ctx, &run, cycle, "park", &reason, output);
-            }
-            let reserved =
-                reserve_attempt(ctx, &selected, max, &facts, &tranche)?.ok_or_else(|| {
-                    Error::new(3, "goal lifetime cycle budget exhausted before dispatch")
-                })?;
-            let mut run_args = Args::default();
-            run_args.set("id", selected_id);
-            run_args.set(
-                "expected-task-sha256",
-                value::text(&selected, "task_sha256"),
-            );
-            run_args.set("to", args.get("to", "codex")?);
-            for key in ["model", "fallback-model", "reasoning-effort"] {
-                if args.has(key) {
-                    run_args.set(key, args.values[key].clone());
-                }
-            }
-            if !tranche["retry_route"].is_null() {
-                for (flag, field) in [
-                    ("model", "model"),
-                    ("fallback-model", "fallback_model"),
-                    ("reasoning-effort", "reasoning_effort"),
-                ] {
-                    let text = value::text(&tranche["retry_route"], field);
-                    if !text.is_empty() {
-                        run_args.set(flag, text);
+                let mut run_args = Args::default();
+                run_args.set("id", &attempt.task_id);
+                run_args.set("to", &attempt.tuple.provider);
+                let dispatch = task_context(ctx, attempt.cycle)?;
+                crate::runner::execute_mixed(&dispatch, &run_args, &attempt.route)
+            } else {
+                let reserved =
+                    reserve_attempt(ctx, &selected, max, &facts, &tranche)?.ok_or_else(|| {
+                        Error::new(3, "goal lifetime cycle budget exhausted before dispatch")
+                    })?;
+                let mut run_args = Args::default();
+                run_args.set("id", selected_id);
+                run_args.set(
+                    "expected-task-sha256",
+                    value::text(&selected, "task_sha256"),
+                );
+                run_args.set("to", args.get("to", "codex")?);
+                for key in ["model", "fallback-model", "reasoning-effort"] {
+                    if args.has(key) {
+                        run_args.set(key, args.values[key].clone());
                     }
                 }
-            }
-            if args.flag("retry-known") {
-                run_args.flags.insert("retry-known".into());
-            }
-            let dispatch = task_context(ctx, reserved)?;
-            let result = crate::runner::execute(&dispatch, &run_args);
+                if !tranche["retry_route"].is_null() {
+                    for (flag, field) in [
+                        ("model", "model"),
+                        ("fallback-model", "fallback_model"),
+                        ("reasoning-effort", "reasoning_effort"),
+                    ] {
+                        let text = value::text(&tranche["retry_route"], field);
+                        if !text.is_empty() {
+                            run_args.set(flag, text);
+                        }
+                    }
+                }
+                if args.flag("retry-known") {
+                    run_args.flags.insert("retry-known".into());
+                }
+                let dispatch = task_context(ctx, reserved)?;
+                crate::runner::execute(&dispatch, &run_args)
+            };
             match result {
                 Ok(out) if out.code == 0 => {
                     output.append(out);
@@ -1572,6 +1636,21 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
         {
             return terminal(ctx, &run, cycle, "park", "head-moved", output);
         }
+        if selected.get("mixed_admission").is_some()
+            && let Err(error) = crate::mixed::check_authorship(ctx, &selected)
+        {
+            output
+                .stderr
+                .extend_from_slice(format!("{}\n", error.message).as_bytes());
+            return terminal(
+                ctx,
+                &run,
+                cycle,
+                "park",
+                crate::mixed::SERVED_UNPROVEN,
+                output,
+            );
+        }
         let candidate = if selected.get("candidate_review_requirement").is_some() {
             match crate::candidate::gate(ctx, &id, &current.head, &reference, &mut output) {
                 Ok(binding) => Some(binding),
@@ -1599,25 +1678,7 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             None,
             candidate.as_ref(),
         )?;
-        let mut land_args = Args::default();
-        land_args.set("id", &id);
-        land_args.set("to", args.get("to", "codex")?);
-        land_args.flags.insert("land".into());
-        for key in [
-            "model",
-            "fallback-model",
-            "reasoning-effort",
-            "allow-floor-change",
-        ] {
-            if args.has(key) {
-                land_args.set(key, args.values[key].clone());
-            }
-        }
-        for key in ["allow-verifier-change", "auto-repair", "retry-known"] {
-            if args.flag(key) {
-                land_args.flags.insert(key.into());
-            }
-        }
+        let land_args = land_args(args, &id, &selected, "codex")?;
         match crate::runner::execute_bound(ctx, &land_args, Some(&intent)) {
             Ok(out) if out.code == 0 => output.append(out),
             Ok(out) => {
@@ -1662,4 +1723,47 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
         ctx.append(PROGRESS, &json!({"schema": 1, "kind": "goal-task", "run_id": run, "cycle": cycle, "task_id": id, "ts": value::now()}))?;
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reconcile and landing share one argument path: a mixed task drops
+    /// every route override, `--to`, repair and retry, keeping only consents.
+    #[test]
+    fn mixed_land_args_keep_the_reserved_route_only() {
+        let mut args = Args::default();
+        for (key, text) in [
+            ("to", "codex"),
+            ("model", "gpt-6-sol"),
+            ("fallback-model", "gpt-6-mini"),
+            ("reasoning-effort", "low"),
+            ("allow-floor-change", "1"),
+        ] {
+            args.set(key, text);
+        }
+        for flag in ["allow-verifier-change", "auto-repair", "retry-known"] {
+            args.flags.insert(flag.into());
+        }
+        let mixed = json!({"provider":"claude","mixed_admission":{"tuple_id":"w-claude"}});
+        let out = land_args(&args, "t1", &mixed, "codex").unwrap();
+        assert_eq!(out.text("id").unwrap(), "t1");
+        assert_eq!(out.text("to").unwrap(), "claude");
+        assert!(out.flag("land"));
+        for key in ["model", "fallback-model", "reasoning-effort"] {
+            assert!(!out.has(key), "{key}");
+        }
+        assert_eq!(out.text("allow-floor-change").unwrap(), "1");
+        assert!(out.flag("allow-verifier-change"));
+        assert!(!out.flag("auto-repair") && !out.flag("retry-known"));
+
+        // An ordinary task keeps every operator override.
+        let plain = land_args(&args, "t1", &json!({"provider":"claude"}), "codex").unwrap();
+        assert_eq!(plain.text("to").unwrap(), "codex");
+        assert_eq!(plain.text("model").unwrap(), "gpt-6-sol");
+        assert!(plain.flag("auto-repair") && plain.flag("retry-known"));
+        let unset = land_args(&Args::default(), "t1", &json!({}), "antigravity").unwrap();
+        assert_eq!(unset.text("to").unwrap(), "antigravity");
+    }
 }

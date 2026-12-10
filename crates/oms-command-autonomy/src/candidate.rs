@@ -786,6 +786,29 @@ pub(crate) fn refresh_base(
     Ok(Some(runner::show(ctx, id)?))
 }
 
+/// The hold a blocking verdict takes before any repair reservation, budget
+/// check or Plan Repair, keeping writer custody: mixed v1 books no repair
+/// bound at all; other owners get one repair.
+fn blocking_hold(mixed: bool, repaired: bool) -> Option<Hold> {
+    let (reason, message) = if mixed {
+        (
+            crate::mixed::REPAIR_UNBOOKED,
+            "mixed execution v1 books no repair bound; blocking candidate held",
+        )
+    } else if repaired {
+        (
+            "candidate-second-blocking-fail",
+            "second blocking candidate review exhausted one-shot repair",
+        )
+    } else {
+        return None;
+    };
+    Some(Hold {
+        reason,
+        error: Error::new(3, message),
+    })
+}
+
 /// Return the exact passing binding for the subsequent landing intent.
 pub(crate) fn gate(
     ctx: &Context<'_>,
@@ -894,14 +917,11 @@ pub(crate) fn gate(
                 });
             }
             Disposition::BlockingFail => {
-                if candidate.frozen_task().get("repair_count").is_int(1) {
-                    return Err(Hold {
-                        reason: "candidate-second-blocking-fail",
-                        error: Error::new(
-                            3,
-                            "second blocking candidate review exhausted one-shot repair",
-                        ),
-                    });
+                if let Some(hold) = blocking_hold(
+                    crate::mixed::frozen(&row)?.is_some(),
+                    candidate.frozen_task().get("repair_count").is_int(1),
+                ) {
+                    return Err(hold);
                 }
                 if repairs.is_empty() {
                     require_budget(ctx, &row, 1)?;
@@ -964,5 +984,26 @@ pub(crate) fn gate(
                 resume_repair(ctx, &repair, &runner::show(ctx, id)?, reference, output)?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mixed blocking verdict holds before the repair branch, whether or
+    /// not a repair was already spent; only non-mixed owners get one repair.
+    #[test]
+    fn mixed_blocking_verdict_holds_before_any_repair() {
+        for repaired in [false, true] {
+            let hold = blocking_hold(true, repaired).unwrap();
+            assert_eq!(hold.reason, crate::mixed::REPAIR_UNBOOKED);
+            assert_eq!(hold.error.code, 3);
+        }
+        assert_eq!(
+            blocking_hold(false, true).unwrap().reason,
+            "candidate-second-blocking-fail"
+        );
+        assert!(blocking_hold(false, false).is_none());
     }
 }

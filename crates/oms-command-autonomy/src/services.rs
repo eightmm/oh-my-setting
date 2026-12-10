@@ -57,6 +57,20 @@ pub enum StrictRouteShadow {
     Resolved(serde_json::Value),
     Unresolved(String),
 }
+/// One frozen mixed writer tuple, resolved only by its approved policy entry
+/// and account. Labels only; never a credential.
+#[derive(Clone, Copy, Debug)]
+pub struct MixedRouteRequest<'a> {
+    pub entry_id: &'a str,
+    pub provider: &'a str,
+    pub selector: &'a str,
+    pub effort: &'a str,
+    pub account: &'a str,
+    pub role: &'a str,
+    pub access: &'a str,
+    /// Authorized data destinations for the task content.
+    pub destinations: &'a [String],
+}
 /// Values the runner is about to pass to the physical launcher.
 #[derive(Clone, Copy, Debug)]
 pub struct PlannedLaunch<'a> {
@@ -221,6 +235,25 @@ pub trait Services: oms_command_plan::Services + Sync {
         _interrupted: &AtomicBool,
     ) -> Result<Option<StrictRouteShadow>> {
         Ok(None)
+    }
+    /// Resolve the exact eligible entry and account of a frozen mixed writer
+    /// tuple and return the canonical serialized strict route, without
+    /// reselection, fallback or a provider call. Separate from the shadow
+    /// path: this result gates a launch, so every refusal is an error.
+    fn resolve_mixed_route(
+        &self,
+        _repo: &Path,
+        _request: &MixedRouteRequest<'_>,
+        _interrupted: &AtomicBool,
+    ) -> Result<serde_json::Value> {
+        Err(Error::new(2, "native mixed route resolver unavailable"))
+    }
+    /// Whether `provider`'s own write stream positively reports the served
+    /// model family of each call. A mixed policy naming any other writer is
+    /// refused before freeze and reservation; the spawn guard and the
+    /// authorship check keep their fixed production evidence regardless.
+    fn mixed_served_reporter(&self, provider: &str) -> bool {
+        crate::mixed::SERVED_REPORTERS.contains(&provider)
     }
     /// Compare a strict shadow route with the planned physical launch and
     /// return match/mismatch/unknown evidence. Never invokes a provider.

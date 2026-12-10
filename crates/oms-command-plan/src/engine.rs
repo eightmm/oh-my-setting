@@ -59,8 +59,11 @@ impl DelegateBinding {
                 "lease_epoch",
                 "base_sha",
             ],
-            &[],
+            &["mixed"],
         )?;
+        if let Some(route) = value.opt("mixed") {
+            check_mixed_route(route)?;
+        }
         require(
             value.get("schema").is_int(1)
                 && lineage(value.text("plan_id"), "plan_")
@@ -88,6 +91,55 @@ impl DelegateBinding {
     pub fn base_sha(&self) -> &str {
         self.0.text("base_sha")
     }
+    /// The exact reserved mixed writer route this lease was claimed for;
+    /// absent on every legacy binding.
+    pub fn mixed(&self) -> Option<&Value> {
+        self.0.opt("mixed")
+    }
+}
+
+/// Task field recording the exact reserved writer route of a mixed claim.
+pub(crate) const MIXED_ROUTE: &str = "mixed_route";
+/// Task field carrying the owner's launch authorization of a mixed claim:
+/// operation, lease, epoch and route digest, the SHA-256 of a launch key
+/// held only by the launching process, and `armed` until Start consumes it.
+pub(crate) const MIXED_LAUNCH: &str = "mixed_launch";
+/// Visible reason a lease recovery keeps a reserved mixed operation's custody.
+pub const MIXED_CUSTODY_HELD: &str = "mixed-custody-held";
+
+/// Shape of one exact reserved mixed writer route: labels only, never secrets.
+fn check_mixed_route(route: &Value) -> Result<()> {
+    const FIELDS: [&str; 9] = [
+        "version",
+        "operation_id",
+        "tuple_id",
+        "provider",
+        "model",
+        "selector",
+        "effort",
+        "account",
+        "access",
+    ];
+    json::keys(route, &FIELDS, &[])?;
+    let label = |field: &str| {
+        let text = route.text(field);
+        !text.is_empty()
+            && text.len() <= 160
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+    };
+    require(
+        route.get("version").is_int(1)
+            && receipt_id(route.text("operation_id"), 80)
+            && receipt_id(route.text("tuple_id"), 80)
+            && receipt_id(route.text("account"), 80)
+            && ["provider", "model", "selector", "effort"]
+                .iter()
+                .all(|field| label(field))
+            && route.text("access") == "write",
+        "malformed mixed writer route",
+    )
 }
 const LANDING_REVIEW_SHA256: &str = "landing_review_sha256";
 
@@ -536,6 +588,8 @@ pub struct Plan<'a> {
     pub(crate) observed_issue: Option<crate::proposal::IssueObservation>,
     pub(crate) mixed_admission: Option<Value>,
     pub(crate) mixed_claim: Option<Value>,
+    pub(crate) mixed_route: Option<Value>,
+    pub(crate) mixed_launch_key: Option<String>,
     pub services: &'a dyn Services,
     pub interrupted: &'a AtomicBool,
     pub(crate) proof_deadline: Option<std::time::Instant>,
@@ -583,6 +637,8 @@ impl<'a> Plan<'a> {
             observed_issue: None,
             mixed_admission: None,
             mixed_claim: None,
+            mixed_route: None,
+            mixed_launch_key: None,
             services,
             interrupted,
             proof_deadline: None,
@@ -595,6 +651,81 @@ impl<'a> Plan<'a> {
     pub fn with_mixed_claim(mut self, claim: Option<Value>) -> Self {
         self.mixed_claim = claim;
         self
+    }
+    /// The exact reserved writer route (provider, model, selector, effort,
+    /// account, write access) recorded on the mixed claim. Every Start and
+    /// provider launch of that lease must carry the same route.
+    pub fn with_mixed_route(mut self, route: Option<Value>) -> Self {
+        self.mixed_route = route;
+        self
+    }
+    /// The in-memory launch key whose SHA-256 the owner armed; only a Start
+    /// presenting it may consume a mixed launch authorization.
+    pub fn with_mixed_launch_key(mut self, key: Option<String>) -> Self {
+        self.mixed_launch_key = key;
+        self
+    }
+    /// Arm the launch of an exactly bound mixed claim. The owner calls this
+    /// after durably recording its lease bind and before its worker intent;
+    /// an unconsumed authorization may be re-armed with a fresh key, an
+    /// operation's consumed one never. Returns the issued task view.
+    pub fn arm_mixed_launch(
+        &self,
+        task_id: &str,
+        operation: &str,
+        lease_id: &str,
+        key_sha256: &str,
+    ) -> Result<Value> {
+        self.context.parent()?;
+        require(
+            self.context.canonical(),
+            "mixed launch authorization requires the canonical Plan",
+        )?;
+        require(
+            json::hex(key_sha256, 64),
+            "mixed launch authorization requires a lowercase SHA-256 key digest",
+        )?;
+        self.locked(false, None, || {
+            let mut s = self.load()?;
+            let mut task = s.task(task_id)?.clone();
+            let route = task.opt(MIXED_ROUTE).cloned().unwrap_or(Value::Null);
+            // Only this operation's own consumed authorization is final.
+            let prior = task
+                .opt(MIXED_LAUNCH)
+                .filter(|l| l.text("operation_id") == operation)
+                .map(|l| l.text("state").to_owned());
+            require(
+                task.opt(crate::proposal::MIXED).is_some()
+                    && task.text("state") == "claimed"
+                    && !operation.is_empty()
+                    && task.text(crate::proposal::MIXED_OPERATION) == operation
+                    && route.text("operation_id") == operation
+                    && !lease_id.is_empty()
+                    && task.text("lease_id") == lease_id
+                    && prior.as_deref().is_none_or(|state| state == "armed"),
+                format!(
+                    "task {task_id}: mixed-launch-unauthorized; only an exactly bound, unstarted mixed claim can be armed"
+                ),
+            )?;
+            task.set(
+                MIXED_LAUNCH,
+                object([
+                    ("operation_id", string(operation)),
+                    ("lease_id", string(lease_id)),
+                    ("lease_epoch", task.get("lease_epoch").clone()),
+                    ("route_sha256", string(json::hash(&route)?)),
+                    ("key_sha256", string(key_sha256)),
+                    ("state", string("armed")),
+                ]),
+            )?;
+            task.set("updated", string(&self.context.ts))?;
+            s.put(task_id, task)?;
+            self.save(&mut s)?;
+            let task = s.task(task_id)?.clone();
+            let mut issued = self.view(&mut s, &task, true)?;
+            issued.set("plan_id", s.plan.get("plan_id").clone())?;
+            Ok(issued)
+        })
     }
     pub(crate) fn plan_storage(&self) -> &Store {
         self.file_store.as_ref().unwrap_or(&self.store)
@@ -1008,6 +1139,7 @@ impl<'a> Plan<'a> {
             let id = expected.text("task_id");
             let mut snapshot = self.load()?;
             let mut task = snapshot.task(id)?.clone();
+            require_unheld_custody(&task)?;
             let candidate = candidate_review::current_candidate(self, id)?;
             let old_base = expected.text("base_sha");
             require(
@@ -1263,7 +1395,7 @@ impl<'a> Plan<'a> {
             guard.check().map_err(delegate_lock_error)?;
             Context::before(plan.interrupted, Some(deadline))?;
             let mut running = task.clone();
-            plan.start_task(&req, &mut running)?;
+            plan.start_task(&req, &mut running, Some(binding))?;
             running.set("updated", string(&plan.context.ts))?;
             let mut next = binding.0.clone();
             next.set("task_sha256", string(json::hash(&running)?))?;
@@ -1320,6 +1452,7 @@ impl<'a> Plan<'a> {
                 && self.git().text(&["rev-parse", "HEAD"])? == binding.base_sha(),
             "Plan delegation task, lease, scope or base changed",
         )?;
+        mixed_delegate(s, &task, binding)?;
         require(
             crate::contracts::stale(&s.registry, &task)?.is_empty()
                 && !self.expired_at(s, &task, true, &delegation_time()?)?,
@@ -1386,6 +1519,7 @@ impl<'a> Plan<'a> {
         if head != binding.base_sha() && self.git().ancestor(binding.base_sha(), &head).is_err() {
             return Ok(Err("base drift"));
         }
+        mixed_delegate(s, &task, binding)?;
         Ok(Ok(task))
     }
 
@@ -1891,8 +2025,12 @@ impl<'a> Plan<'a> {
                     None
                 };
                 let selected = captured.as_ref().map_or(req, |(request, _)| request);
-                let response =
-                    self.mutate(selected, &mut s, captured.as_ref().map(|(_, proof)| proof))?;
+                let response = self.mutate(
+                    selected,
+                    &mut s,
+                    captured.as_ref().map(|(_, proof)| proof),
+                    binding,
+                )?;
                 if let Some(binding) = binding {
                     let mut next = binding.0.clone();
                     next.set(
@@ -2158,7 +2296,12 @@ impl<'a> Plan<'a> {
         }
         Ok(t.text("state") == "ready" || self.expired(s, t, false)?)
     }
-    fn start_task(&self, req: &Request, task: &mut Value) -> Result<()> {
+    fn start_task(
+        &self,
+        req: &Request,
+        task: &mut Value,
+        binding: Option<&DelegateBinding>,
+    ) -> Result<()> {
         require(
             !task.get("executor_id").truth() && !task.get("executor_soul_sha256").truth(),
             "Soul executor receipt is retired; preserve old evidence and create a fresh plan task",
@@ -2170,13 +2313,34 @@ impl<'a> Plan<'a> {
             format!("task {id} is {state}; claim it first"),
         )?;
         require(
-            task.opt(crate::proposal::MIXED).is_none(),
+            task.opt(crate::proposal::MIXED).is_none()
+                || binding.is_some_and(|binding| {
+                    binding.mixed().is_some() && binding.mixed() == task.opt(MIXED_ROUTE)
+                }),
             format!(
                 "task {id}: mixed-transport-unbound; a mixed writer launch requires its bound physical transport"
             ),
         )?;
+        if task.opt(crate::proposal::MIXED).is_some() {
+            let launch = task.get(MIXED_LAUNCH);
+            require(
+                launch.text("state") == "armed"
+                    && self
+                        .mixed_launch_key
+                        .as_deref()
+                        .is_some_and(|key| json::sha(key) == launch.text("key_sha256")),
+                format!(
+                    "task {id}: mixed-launch-unauthorized; Start requires the owner's armed launch key for this operation"
+                ),
+            )?;
+        }
         self.lease(req, task)?;
         self.require_repair_owner(req, task)?;
+        if task.opt(crate::proposal::MIXED).is_some() {
+            let mut launch = task.get(MIXED_LAUNCH).clone();
+            launch.set("state", string("started"))?;
+            task.set(MIXED_LAUNCH, launch)?;
+        }
         task.set("state", string("running"))
     }
 
@@ -2197,6 +2361,7 @@ impl<'a> Plan<'a> {
         req: &Request,
         s: &mut Snapshot,
         delegate_result: Option<&Value>,
+        binding: Option<&DelegateBinding>,
     ) -> Result<Response> {
         use Action::*;
         match req.action {
@@ -2343,7 +2508,7 @@ impl<'a> Plan<'a> {
                 )?;
                 self.claim(req, &mut t, true)?;
             }
-            Start => self.start_task(req, &mut t)?,
+            Start => self.start_task(req, &mut t, binding)?,
             Touch => {
                 require(
                     ["claimed", "running"].contains(&state.as_str()),
@@ -2531,6 +2696,7 @@ impl<'a> Plan<'a> {
                     ),
                 )?;
                 self.lease(req, &t)?;
+                require_unheld_custody(&t)?;
                 require(
                     !candidate_review::required(&t)? || t.opt("repair_feedback_sha256").is_none(),
                     "strict repair custody belongs to the owning autonomy recovery",
@@ -2580,6 +2746,9 @@ impl<'a> Plan<'a> {
                     return Err(drift(format!(
                         "plan: task {id} no longer holds that exact claimed/running state+lease"
                     )));
+                }
+                if t.opt(crate::proposal::MIXED_OPERATION).is_some() {
+                    return Ok(Response{code:3,stdout:vec![],stderr:format!("plan-recovery-outcome: veto\nplan: task {id}: {MIXED_CUSTODY_HELD}; owner, lease and reservation are retained until the mixed reconcile settles them\n").into_bytes()});
                 }
                 self.markers_directory(req)?;
                 let matching = self
@@ -2698,7 +2867,24 @@ impl<'a> Plan<'a> {
                 owner == marker.text("owner_id") && provider == marker.text("provider"),
                 "mixed claim owner or provider differs from its admission",
             )?;
+            let route = self
+                .mixed_route
+                .as_ref()
+                .ok_or_else(|| error("mixed claim requires its exact reserved writer route"))?;
+            check_mixed_route(route)?;
+            require(
+                route.text("operation_id") == operation
+                    && route.text("tuple_id") == marker.text("tuple_id")
+                    && route.text("provider") == provider,
+                "mixed claim route differs from its reserved operation or tuple",
+            )?;
             t.set(crate::proposal::MIXED_OPERATION, string(operation))?;
+            t.set(MIXED_ROUTE, route.clone())?;
+        } else {
+            require(
+                self.mixed_route.is_none(),
+                "mixed writer route names an unmarked claim",
+            )?;
         }
         if clear_repair {
             t.set("repair_artifact", string(""))?;
@@ -3311,6 +3497,7 @@ impl<'a> Plan<'a> {
         let markers = self.markers(s)?.to_vec();
         let mut recovered = Vec::new();
         let mut preserved = Vec::new();
+        let mut held = Vec::new();
         for mut t in s.ordered()? {
             if t.text("autopilot_owner_id") != owner {
                 continue;
@@ -3322,6 +3509,12 @@ impl<'a> Plan<'a> {
                 continue;
             }
             if !["claimed", "running"].contains(&state) {
+                continue;
+            }
+            // Mixed custody (owner, lease, reservation) is settled only by
+            // the mixed reconcile path, never by dead-owner recovery.
+            if t.opt(crate::proposal::MIXED_OPERATION).is_some() {
+                held.push(id);
                 continue;
             }
             let lease = t.text("lease_id");
@@ -3354,15 +3547,19 @@ impl<'a> Plan<'a> {
             self.save(s)?;
         }
         if req.has("json") {
-            Response::json_line(
-                &object([
-                    ("owner_id", string(owner)),
-                    ("recovered", list(recovered.iter().map(String::as_str))),
-                    ("preserved", list(preserved.iter().map(String::as_str))),
-                ]),
-                true,
-                true,
-            )
+            let mut row = object([
+                ("owner_id", string(owner)),
+                ("recovered", list(recovered.iter().map(String::as_str))),
+                (
+                    "preserved",
+                    list(preserved.iter().chain(&held).map(String::as_str)),
+                ),
+            ]);
+            if !held.is_empty() {
+                row.set("held", list(held.iter().map(String::as_str)))?;
+                row.set("held_reason", string(MIXED_CUSTODY_HELD))?;
+            }
+            Response::json_line(&row, true, true)
         } else {
             let mut out = format!(
                 "plan: recovered {}",
@@ -3374,6 +3571,12 @@ impl<'a> Plan<'a> {
             );
             if !preserved.is_empty() {
                 out.push_str(&format!("\nplan: preserved {}", preserved.join(",")));
+            }
+            if !held.is_empty() {
+                out.push_str(&format!(
+                    "\nplan: held {}: {MIXED_CUSTODY_HELD}; owner, lease and reservation are retained until the mixed reconcile settles them",
+                    held.join(",")
+                ));
             }
             Ok(Response::text(out))
         }
@@ -3396,6 +3599,12 @@ impl<'a> Plan<'a> {
                 || state == "running" && req.has("include-running")
                 || state == "review" && req.has("include-review"))
             {
+                continue;
+            }
+            // A reserved mixed operation keeps its custody until its owner
+            // settles it; age alone never proves the writer unstarted.
+            if t.opt(crate::proposal::MIXED_OPERATION).is_some() {
+                lines.push(format!("plan: held {}: {MIXED_CUSTODY_HELD}; owner, lease and reservation are retained until the mixed reconcile settles them", t.text("id")));
                 continue;
             }
             if candidate_review::required(&t)?
@@ -4561,6 +4770,66 @@ impl<'a> Plan<'a> {
         Ok(manifest)
     }
 }
+/// A marked task's lease launches only through a binding that carries the
+/// exact route recorded at its reserved claim, consistent with the canonical
+/// admission; an unmarked lease never carries one.
+fn mixed_delegate(s: &Snapshot, task: &Value, binding: &DelegateBinding) -> Result<()> {
+    let Some(marker) = task.opt(crate::proposal::MIXED) else {
+        return require(
+            binding.mixed().is_none(),
+            "mixed writer route names an unmarked delegation",
+        );
+    };
+    let route = binding.mixed().ok_or_else(|| {
+        error(format!(
+            "task {}: mixed-transport-unbound; the delegation lacks its exact reserved writer route",
+            task.text("id")
+        ))
+    })?;
+    let admitted = s
+        .plan
+        .get(crate::proposal::MIXED_ADMISSIONS)
+        .get(marker.text("proposal_sha256"))
+        .get("admission")
+        .get("tasks")
+        .array()?
+        .iter()
+        .find(|entry| entry.text("id") == task.text("id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    require(
+        task.opt(MIXED_ROUTE) == Some(route)
+            && route.text("operation_id") == task.text(crate::proposal::MIXED_OPERATION)
+            && route.text("tuple_id") == marker.text("tuple_id")
+            && route.text("provider") == task.text("provider")
+            && admitted.text("tuple_id") == route.text("tuple_id")
+            && admitted.text("provider") == route.text("provider")
+            && admitted.text("model") == route.text("model")
+            && admitted.text("reasoning_effort") == route.text("effort"),
+        format!(
+            "task {}: mixed writer route differs from its reserved claim or admission",
+            task.text("id")
+        ),
+    )?;
+    // Launch authority lives in the Plan: armed before Start, consumed by it.
+    let launch = task.get(MIXED_LAUNCH);
+    let expected = if task.text("state") == "claimed" {
+        "armed"
+    } else {
+        "started"
+    };
+    require(
+        launch.text("state") == expected
+            && launch.text("operation_id") == route.text("operation_id")
+            && launch.text("lease_id") == task.text("lease_id")
+            && launch.get("lease_epoch") == task.get("lease_epoch")
+            && launch.text("route_sha256") == json::hash(route)?,
+        format!(
+            "task {}: mixed-launch-unauthorized; the delegation lacks its exact Plan launch authorization",
+            task.text("id")
+        ),
+    )
+}
 pub(crate) fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
@@ -4669,7 +4938,18 @@ fn begin_repair(task: &mut Value, timestamp: &str) -> Result<()> {
     Ok(())
 }
 
+fn require_unheld_custody(t: &Value) -> Result<()> {
+    require(
+        t.opt(crate::proposal::MIXED_OPERATION).is_none(),
+        format!(
+            "task {}: {MIXED_CUSTODY_HELD}; owner, lease and reservation are retained until the mixed reconcile settles them",
+            t.text("id")
+        ),
+    )
+}
+
 pub(crate) fn clear_claim(s: &mut Snapshot, t: &mut Value) -> Result<()> {
+    require_unheld_custody(t)?;
     if !t.text("lease_id").is_empty() {
         s.settled.insert(t.text("lease_id").into());
     }

@@ -11927,6 +11927,151 @@ fn retries_reselect_unpinned_accounts() {
 }
 
 #[test]
+fn task_labelled_write_uses_host_plan_state_hint() {
+    provider_isolated(
+        "task_labelled_write_uses_host_plan_state_hint",
+        "override",
+        || {
+            struct Host(PathBuf);
+            impl oms_command_plan::Services for Host {
+                fn state_root(&self, _: &Path) -> oms_command_plan::Result<Option<PathBuf>> {
+                    Ok(Some(self.0.clone()))
+                }
+            }
+            impl Executor for Host {
+                fn plan_delegate_services(&self) -> Option<&dyn oms_command_plan::Services> {
+                    Some(self)
+                }
+                fn execute(
+                    &self,
+                    invocation: Invocation,
+                    interrupted: &AtomicBool,
+                ) -> oms_command_peer::Result<Completed> {
+                    Native.execute(invocation, interrupted)
+                }
+            }
+            let repo = Repo::new();
+            let state = Repo::new();
+            state.write(
+                ".oms/plan/tasks.json",
+                r#"{"tasks":{"mixed":{"mixed_operation_id":"op"}}}"#,
+            );
+            let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+            let out = oms_command_peer::run_with_executor(
+                "peer-delegate",
+                &args(&[
+                    "--repo",
+                    repo.0.to_str().unwrap(),
+                    "--to",
+                    "codex",
+                    "--model",
+                    "fixture",
+                    "--dry-run",
+                    "--no-memory",
+                    "--no-ml-context",
+                    "--task-id",
+                    "mixed",
+                    "Write",
+                ]),
+                &repo.0,
+                source,
+                &STOP,
+                &Host(state.0.clone()),
+            );
+            assert_ne!(out.0, 0);
+            assert!(
+                String::from_utf8_lossy(&out.2).contains("mixed-launch-unauthorized"),
+                "{}",
+                String::from_utf8_lossy(&out.2)
+            );
+        },
+    );
+}
+
+#[test]
+fn task_labelled_write_resolves_shared_plan_from_scratch() {
+    provider_isolated_with_env(
+        "task_labelled_write_resolves_shared_plan_from_scratch",
+        "override",
+        &[("OMS_STATE_REPO", "../..")],
+        || {
+            let state = Repo::new();
+            let scratch = state.0.join("oh-my-setting-scratch.fixture/wt-fixture");
+            fs::create_dir_all(&scratch).unwrap();
+            let run_git = |argv: &[&str]| {
+                let output = clean_env_child(&mut Command::new("git"))
+                    .arg("-C")
+                    .arg(&scratch)
+                    .args(argv)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            run_git(&["init", "-q"]);
+            fs::write(scratch.join("tracked.txt"), "base\n").unwrap();
+            run_git(&["add", "tracked.txt"]);
+            run_git(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "base",
+            ]);
+            state.write(
+                ".oms/plan/tasks.json",
+                r#"{"tasks":{"mixed":{"mixed_admission":{"tuple_id":"w1"}},"ordinary":{}}}"#,
+            );
+            let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+            let run = |task: &str| {
+                run_with_source(
+                    "peer-delegate",
+                    &args(&[
+                        "--repo",
+                        scratch.to_str().unwrap(),
+                        "--to",
+                        "codex",
+                        "--model",
+                        "fixture",
+                        "--dry-run",
+                        "--no-memory",
+                        "--no-ml-context",
+                        "--task-id",
+                        task,
+                        "Write",
+                    ]),
+                    &scratch,
+                    source,
+                    &STOP,
+                )
+            };
+            let mixed = run("mixed");
+            assert_ne!(mixed.0, 0);
+            assert!(
+                String::from_utf8_lossy(&mixed.2).contains("mixed-launch-unauthorized"),
+                "{}",
+                String::from_utf8_lossy(&mixed.2)
+            );
+            let ordinary = run("ordinary");
+            assert_eq!(ordinary.0, 0, "{}", String::from_utf8_lossy(&ordinary.2));
+            state.write(".oms/plan/tasks.json", "invalid json");
+            let unreadable = run("ordinary");
+            assert_eq!(
+                unreadable.0,
+                0,
+                "{}",
+                String::from_utf8_lossy(&unreadable.2)
+            );
+        },
+    );
+}
+
+#[test]
 fn delegate_attaches_active_task_packet_only_for_matching_task_or_explicit_flag() {
     provider_isolated(
         "delegate_attaches_active_task_packet_only_for_matching_task_or_explicit_flag",
@@ -12023,6 +12168,41 @@ fn delegate_attaches_active_task_packet_only_for_matching_task_or_explicit_flag(
                 read_explicit.contains(marker),
                 "read-only delegation with --task missed task packet:\n{read_explicit}"
             );
+
+            // A write labelled with a mixed-marked Plan task is refused before
+            // any worktree or provider; reads and unmarked tasks are unchanged.
+            repo.write(
+                ".oms/plan/tasks.json",
+                r#"{"plan_id":"plan_fixture","tasks":{"mixed-t1":{"id":"mixed-t1","state":"claimed","mixed_admission":{"tuple_id":"w1"},"mixed_operation_id":"op_fixture"},"plain-t1":{"id":"plain-t1","state":"ready"}}}"#,
+            );
+            for labelled in [
+                &["--task-id", "mixed-t1"][..],
+                &["--task-id", "mixed-t1", "--role", "worker"][..],
+            ] {
+                let mut argv = vec![
+                    "--repo",
+                    repo.0.to_str().unwrap(),
+                    "--to",
+                    "claude",
+                    "--model",
+                    "fixture",
+                    "--dry-run",
+                    "--no-memory",
+                    "--no-ml-context",
+                ];
+                argv.extend_from_slice(labelled);
+                argv.push("Write for a reserved mixed task");
+                let out = run_with_source("peer-delegate", &args(&argv), &repo.0, source, &STOP);
+                assert_ne!(out.0, 0, "{labelled:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.2).contains("mixed-launch-unauthorized"),
+                    "{}",
+                    String::from_utf8_lossy(&out.2)
+                );
+            }
+            delegate_prompt(&["--read-only", "--task-id", "mixed-t1"]);
+            delegate_prompt(&["--task-id", "plain-t1"]);
+            fs::remove_file(repo.0.join(".oms/plan/tasks.json")).unwrap();
 
             let closed_packet = active_packet.replace("- status: active", "- status: closed");
             repo.write(".oms/task/current.md", &closed_packet);
