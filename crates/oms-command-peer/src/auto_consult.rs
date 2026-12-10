@@ -19,6 +19,10 @@ const QUESTION_BYTES: usize = 4 * 1024;
 pub(crate) const ANSWER_BYTES: usize = 16 * 1024;
 /// The owner's question plus its bounded, scrubbed candidate evidence.
 const MANAGED_PROMPT_BYTES: usize = 16 * 1024;
+/// Provenance and request-id namespace of the owner's managed calls; ordinary
+/// requests may not use the prefix, so neither domain can replay the other.
+const MANAGED_KIND: &str = "managed-write-consult";
+const MANAGED_PREFIX: &str = "mwc_";
 
 /// Supplied by a native owner after it verifies the originating worker result.
 #[derive(Clone, Copy)]
@@ -56,6 +60,13 @@ struct Call {
     lease_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lease_epoch: Option<u64>,
+    /// `managed-write-consult` for an autopilot owner's call; absent for an
+    /// ordinary consultation, whose answer can never settle a managed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    /// The checked base commit a managed call's read seat was pinned to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
     result: Option<Settlement>,
 }
 
@@ -323,8 +334,17 @@ pub(crate) fn plan_binding_with_epoch(
     repo: &Path,
     task_id: &str,
 ) -> Result<(String, String, Option<u64>)> {
+    plan_snapshot(repo, task_id).map(|(plan, revision, epoch, _)| (plan, revision, epoch))
+}
+
+/// One read of the Plan: its id, the task's revision and dispatch epoch, and
+/// the task record those were derived from.
+fn plan_snapshot(
+    repo: &Path,
+    task_id: &str,
+) -> Result<(String, String, Option<u64>, serde_json::Value)> {
     if task_id.is_empty() {
-        return Ok((String::new(), String::new(), None));
+        return Ok((String::new(), String::new(), None, serde_json::Value::Null));
     }
     if !storage::identifier(task_id) {
         return fail("invalid consultation task id");
@@ -361,7 +381,7 @@ pub(crate) fn plan_binding_with_epoch(
                 .then(|| task["lease_epoch"].as_u64())
                 .flatten()
         });
-    Ok((plan_id.to_owned(), hash, epoch))
+    Ok((plan_id.to_owned(), hash, epoch, task.clone()))
 }
 
 pub(crate) fn requested(argv: &[OsString]) -> bool {
@@ -476,7 +496,12 @@ pub(crate) fn run(
 }
 
 /// Environment carrying the owner's single-use consultation capability. Only
-/// the owner's own consult child receives it; every other launch strips it.
+/// the owner's own consult child receives it; every other launch strips it
+/// (process.rs and the landing verifier). It stays in the environment because
+/// the owner's launch boundary (`Invocation`) carries only arguments and
+/// environment, no inherited descriptor; a same-user reader of the child's
+/// environment could equally read the owner's records, and the nonce is
+/// single-use and bound to one reservation, revision, lease and epoch.
 pub(crate) const CAPABILITY_ENV: &str = "OMS_CONSULT_CAPABILITY";
 
 /// The autopilot owner's one peer call for a settled managed writer. The owner
@@ -484,7 +509,9 @@ pub(crate) const CAPABILITY_ENV: &str = "OMS_CONSULT_CAPABILITY";
 /// which can never be the peer; the peer tuple comes only from that
 /// reservation, so `--to` is refused. Every outcome is typed on stdout:
 /// `declined` only when the last read of the pinned grant held no call for
-/// this request id and none was reserved after it, so none was spent; `unknown` for a
+/// this request id and none was reserved after it, so none was spent; `held`
+/// when, under the dispatch lock and before any charge, the task's revision,
+/// lease or epoch no longer matches what the capability authorized; `unknown` for a
 /// reserved call without a usable settlement, an unreadable or replaced grant,
 /// a changed payload under the same id, or any failure after reservation.
 fn managed(
@@ -502,16 +529,18 @@ fn managed(
         || !args.has("exclude-provider")
         || !args.has("task-id")
         || args.has("to")
+        || !args.required("request-id")?.starts_with(MANAGED_PREFIX)
     {
         return fail("managed consultation is an autopilot owner service");
     }
-    let base = owner_reservation(args, repo, &state.store())?;
+    let authorized = owner_reservation(args, repo, &state.store())?;
     let pin = Managed {
-        base,
+        authorized,
         grant: args.required("expect-grant")?.to_owned(),
         writer: args.required("exclude-provider")?.to_owned(),
         unspent: std::cell::Cell::new(false),
         reserved: std::cell::Cell::new(false),
+        drifted: std::cell::Cell::new(false),
         operation: std::cell::RefCell::new(None),
     };
     // Read the grant before any validation, so a deterministic refusal of
@@ -530,6 +559,9 @@ fn managed(
     match result {
         Ok((0, answer, _)) => Ok(typed("answered", &String::from_utf8_lossy(&answer))),
         Ok(_) => Ok(typed("failed", "")),
+        Err(error) if pin.unspent.get() && !pin.reserved.get() && pin.drifted.get() => {
+            Ok(typed("held", &error.message))
+        }
         Err(error) if pin.unspent.get() && !pin.reserved.get() => {
             Ok(typed("declined", &error.message))
         }
@@ -545,8 +577,9 @@ fn managed(
 /// this invocation. The capability's nonce reaches only the owner's own
 /// consult child; its record binds the current task revision and is consumed
 /// before the grant is read, so a process replaying the arguments cannot start
-/// the call.
-fn owner_reservation(args: &Args, repo: &Path, store: &str) -> Result<String> {
+/// the call. Returns what the capability authorized, rechecked under the
+/// dispatch lock before any charge.
+fn owner_reservation(args: &Args, repo: &Path, store: &str) -> Result<Authorized> {
     let refused = || Error::new(2, "managed consultation has no matching owner reservation");
     let receipt: serde_json::Value = serde_json::from_slice(
         &storage::read(repo, Path::new(".oms/plan/autopilot-run.json"), false)
@@ -616,7 +649,32 @@ fn owner_reservation(args: &Args, repo: &Path, store: &str) -> Result<String> {
         return Err(refused());
     }
     consume_capability(repo, owner, id, &revision, reserved).map_err(|_| refused())?;
-    Ok(base.to_owned())
+    Ok(Authorized {
+        base: base.to_owned(),
+        revision,
+        lease: lease.to_owned(),
+        epoch: reserved["lease_epoch"].as_u64().ok_or_else(refused)?,
+    })
+}
+
+/// The binding one consumed capability authorized.
+struct Authorized {
+    /// The candidate's checked base commit the read seat is pinned to.
+    base: String,
+    revision: String,
+    lease: String,
+    epoch: u64,
+}
+
+impl Authorized {
+    /// The Plan task read under the dispatch lock still carries the revision,
+    /// lease and epoch this capability authorized.
+    fn current(&self, revision: &str, task: &serde_json::Value) -> bool {
+        revision == self.revision
+            && (task["lease_id"] == self.lease.as_str()
+                || task["review_lease_id"] == self.lease.as_str())
+            && task["lease_epoch"].as_u64() == Some(self.epoch)
+    }
 }
 
 fn jsonl(repo: &Path, path: &str) -> Result<Vec<serde_json::Value>> {
@@ -628,11 +686,13 @@ fn jsonl(repo: &Path, path: &str) -> Result<Vec<serde_json::Value>> {
         .map_err(|_| Error::new(2, "invalid owner records"))
 }
 
-/// Check and consume the owner's capability for this invocation: the record
-/// the owner wrote (mode 0600) names this owner, request, lease, epoch, grant
-/// store and the task revision current now, and the caller holds its nonce.
-/// Removal precedes any grant access, so one capability opens at most one
-/// service entry.
+/// Check and consume the owner's capability for this invocation. The record
+/// is opened once, without following links, inside the owner-private
+/// directory; owner, mode and type come from the opened descriptor and the
+/// record is read from it. A caller without the nonce touches nothing. With
+/// it, that same file is renamed away (its identity checked) before the
+/// binding is compared and before any grant access, so one capability opens
+/// at most one service entry.
 fn consume_capability(
     repo: &Path,
     owner: &str,
@@ -640,28 +700,71 @@ fn consume_capability(
     revision: &str,
     reserved: &serde_json::Value,
 ) -> Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
+    use std::io::Read as _;
+    const RECORD_BYTES: u64 = 4096;
     let refused = || Error::new(2, "managed consultation capability refused");
     if !storage::identifier(id) {
         return Err(refused());
     }
-    let relative = format!(".oms/plan/consult-capability/{id}.json");
-    let path = repo.join(&relative);
-    let meta = std::fs::symlink_metadata(&path).map_err(|_| refused())?;
-    if !meta.is_file()
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != rustix::process::geteuid().as_raw()
-    {
-        return Err(refused());
-    }
-    let record: serde_json::Value = serde_json::from_slice(
-        &storage::read(repo, Path::new(&relative), false).map_err(|_| refused())?,
+    let euid = rustix::process::geteuid().as_raw();
+    let private = |stat: &Stat, kind: FileType| {
+        FileType::from_raw_mode(stat.st_mode) == kind
+            && stat.st_uid == euid
+            && stat.st_mode & 0o077 == 0
+    };
+    let mut dir = rustix::fs::open(
+        repo,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
     )
     .map_err(|_| refused())?;
+    for part in [".oms", "plan", "consult-capability"] {
+        dir = rustix::fs::openat(
+            &dir,
+            part,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| refused())?;
+    }
+    if !private(
+        &rustix::fs::fstat(&dir).map_err(|_| refused())?,
+        FileType::Directory,
+    ) {
+        return Err(refused());
+    }
+    let name = format!("{id}.json");
+    let file = rustix::fs::openat(
+        &dir,
+        name.as_str(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| refused())?;
+    let held = rustix::fs::fstat(&file).map_err(|_| refused())?;
+    if !private(&held, FileType::RegularFile) || held.st_size as u64 > RECORD_BYTES {
+        return Err(refused());
+    }
+    let mut raw = Vec::new();
+    std::fs::File::from(file)
+        .take(RECORD_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| refused())?;
+    if raw.len() as u64 > RECORD_BYTES {
+        return Err(refused());
+    }
+    let record: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| refused())?;
     let presented = std::env::var(CAPABILITY_ENV).unwrap_or_default();
-    // Consume first: a refused or replayed nonce still spends the record.
-    std::fs::remove_file(&path).map_err(|_| refused())?;
-    if presented.len() < 32
-        || record["token_sha256"] != storage::hash(presented.as_bytes())
+    if presented.len() < 32 || record["token_sha256"] != storage::hash(presented.as_bytes()) {
+        return Err(refused());
+    }
+    // The nonce holder spends the capability even when its binding is stale.
+    let consumed = format!("{id}.{}.consumed", std::process::id());
+    rustix::fs::renameat(&dir, name.as_str(), &dir, consumed.as_str()).map_err(|_| refused())?;
+    let moved = rustix::fs::statat(&dir, consumed.as_str(), AtFlags::SYMLINK_NOFOLLOW);
+    let _ = rustix::fs::unlinkat(&dir, consumed.as_str(), AtFlags::empty());
+    if !moved.is_ok_and(|m| (m.st_dev, m.st_ino) == (held.st_dev, held.st_ino))
         || record["owner_id"] != owner
         || record["request_id"] != id
         || record["task_revision"] != revision
@@ -675,8 +778,7 @@ fn consume_capability(
 }
 
 struct Managed {
-    /// The candidate's checked base commit the read seat is pinned to.
-    base: String,
+    authorized: Authorized,
     grant: String,
     writer: String,
     /// Set when the grant was read and held no call for this request id under
@@ -684,6 +786,8 @@ struct Managed {
     unspent: std::cell::Cell<bool>,
     /// Set once the grant holds, or may hold, a reservation for this id.
     reserved: std::cell::Cell<bool>,
+    /// Set when the task moved off the authorized binding before any charge.
+    drifted: std::cell::Cell<bool>,
     /// The physical launcher's operation id for this request's call.
     operation: std::cell::RefCell<Option<String>>,
 }
@@ -771,6 +875,9 @@ fn automatic(
             "supply a stable request id and a question of up to {limit} bytes"
         ));
     }
+    if managed.is_none() && id.starts_with(MANAGED_PREFIX) {
+        return fail("request ids prefixed mwc_ belong to the autopilot owner's managed calls");
+    }
     if std::env::var_os("OMS_RESUME_SESSION").is_some_and(|v| !v.is_empty()) {
         return fail("automatic consultation requires a fresh peer session");
     }
@@ -799,16 +906,34 @@ fn automatic(
     };
     // A second request waits for the active dispatch. Revocation/status use a separate lock.
     let _dispatch = state.dispatch_lock(context.interrupted)?;
-    let (plan_id, task_sha, lease_epoch) = plan_binding_with_epoch(repo, task_id)?;
+    // A managed call types a moved task as held only after the grant read
+    // below shows this request uncharged, so its error waits for that read.
+    let snapshot = match (plan_snapshot(repo, task_id), managed) {
+        (Err(error), None) => return Err(error),
+        (snapshot, _) => snapshot,
+    };
+    let grant = match managed {
+        Some(m) => m.observe(id, state.read())?,
+        None => state.read()?,
+    };
+    let (plan_id, task_sha, lease_epoch, _) = match (snapshot, managed) {
+        (Ok(s), Some(m)) if !m.authorized.current(&s.1, &s.3) => None,
+        (snapshot, _) => snapshot.ok(),
+    }
+    .ok_or_else(|| {
+        if let Some(m) = managed {
+            m.drifted.set(true);
+        }
+        Error::new(
+            2,
+            "the task's revision, lease or epoch changed before the call",
+        )
+    })?;
     if let Some(o) = origin
         && (task_id.is_empty() || o.plan_id != plan_id || o.task_sha256 != task_sha)
     {
         return fail("originating consultation no longer matches this Plan revision");
     }
-    let grant = match managed {
-        Some(m) => m.observe(id, state.read())?,
-        None => state.read()?,
-    };
     if !grant.enabled
         || origin.is_some_and(|o| o.grant_id != grant.id)
         || managed.is_some_and(|m| m.grant != grant.id)
@@ -832,20 +957,30 @@ fn automatic(
         })
         .cloned()
         .ok_or_else(|| Error::new(2, "no eligible independent peer in the project grant"))?;
+    // A managed call's fingerprint is its own domain, bound to the pinned base.
+    let provenance = managed.map(|m| (MANAGED_KIND, m.authorized.base.as_str()));
     let fingerprint = storage::hash(
-        &serde_json::to_vec(&(
-            question,
-            &target,
-            &caller,
-            task_id,
-            &plan_id,
-            &task_sha,
-            origin.map(|o| (o.attempt_id, o.root_attempt_id)),
-        ))
+        &match provenance {
+            Some((kind, base)) => serde_json::to_vec(&(
+                kind, base, question, &target, &caller, task_id, &plan_id, &task_sha,
+            )),
+            None => serde_json::to_vec(&(
+                question,
+                &target,
+                &caller,
+                task_id,
+                &plan_id,
+                &task_sha,
+                origin.map(|o| (o.attempt_id, o.root_attempt_id)),
+            )),
+        }
         .map_err(|_| Error::new(2, "cannot identify consultation"))?,
     );
     if let Some(call) = grant.calls.iter().find(|c| c.request_id == id) {
-        if call.fingerprint != fingerprint {
+        // A recorded answer replays only into its own provenance and base.
+        if call.fingerprint != fingerprint
+            || (call.kind.as_deref(), call.base.as_deref()) != provenance.unzip()
+        {
             return fail("request id already names a different consultation");
         }
         return call
@@ -911,6 +1046,8 @@ fn automatic(
                 .or_else(|| binding.as_ref().map(|(operation, _)| operation.clone())),
             lease_id: binding.as_ref().map(|(_, lease)| lease.clone()),
             lease_epoch,
+            kind: provenance.map(|(kind, _)| kind.to_owned()),
+            base: provenance.map(|(_, base)| base.to_owned()),
             result: None,
         });
         // From here a failed publication may still be durable.
@@ -926,7 +1063,7 @@ fn automatic(
         dispatch.set_value("_consult-operation-id", operation);
     }
     if let Some(m) = managed {
-        dispatch.set_value("_consult-base", &m.base);
+        dispatch.set_value("_consult-base", &m.authorized.base);
     }
     if !caller.is_empty() {
         dispatch.set_value("_consult-requester", &caller);
@@ -1038,6 +1175,8 @@ mod tests {
                 operation_id: None,
                 lease_id: None,
                 lease_epoch: None,
+                kind: None,
+                base: None,
                 result: Some(Settlement {
                     attempt_id: attempt.into(),
                     settled_at: unix_seconds(),

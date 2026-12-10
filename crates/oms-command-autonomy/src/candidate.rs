@@ -1226,6 +1226,14 @@ fn managed_consult(
         .filter(|typed| typed["kind"] == "managed-consult-outcome")
         .unwrap_or(Value::Null);
     let peer_operation = &typed["operation_id"];
+    if typed["status"] == "held" {
+        // The task moved under the service's dispatch lock before any charge;
+        // the reservation stays open for the owner's next pass.
+        return Err(Error::new(
+            3,
+            "managed write consultation held: the task changed before the call; nothing was spent",
+        ));
+    }
     if !matches!(
         value::text(&typed, "status"),
         "answered" | "failed" | "declined"
@@ -1280,12 +1288,12 @@ const CAPABILITY_ENV: &str = "OMS_CONSULT_CAPABILITY";
 
 /// Mint the single-use capability for one service entry: a fresh nonce that
 /// only this owner's consult child receives, whose digest the owner records
-/// (mode 0600, replacing any unspent earlier record) with the reservation's
-/// lease, epoch and grant store and the task revision current now. The service
-/// consumes the record before it reads the grant.
+/// (mode 0600 in a 0700 directory, replacing any unspent earlier record) with
+/// the reservation's lease, epoch and grant store and the task revision current
+/// now. The service consumes the record before it reads the grant.
 fn consult_capability(ctx: &Context<'_>, task: &str, reserved: &Value) -> Result<String> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
     let request = value::text(reserved, "request_id");
     require(value::id(request, 160), "invalid consultation request id")?;
     let plan: Value = value::parse(&ctx.store.read(".oms/plan/tasks.json", 4 * 1024 * 1024)?)?;
@@ -1303,7 +1311,20 @@ fn consult_capability(ctx: &Context<'_>, task: &str, reserved: &Value) -> Result
     let dir = ctx.state.join(".oms/plan/consult-capability");
     let path = dir.join(format!("{request}.json"));
     (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(&dir)?;
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        // The service refuses a record outside an owner-private directory.
+        if !std::fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(std::io::Error::other(
+                "capability directory is not a directory",
+            ));
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         match std::fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
             _ => {}
