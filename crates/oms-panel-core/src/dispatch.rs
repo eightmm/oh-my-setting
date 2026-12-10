@@ -875,6 +875,18 @@ pub fn dispatch(
     service: &dyn Services,
     stop: &AtomicBool,
 ) -> Result<Value> {
+    dispatch_resolving(repo, request, service, stop, &mut None)
+}
+
+/// [`dispatch`] that also reports the predecessor its own continuation check
+/// accepted, so a caller describes the same worker record the result reflects.
+pub fn dispatch_resolving(
+    repo: &Path,
+    request: &DispatchRequest,
+    service: &dyn Services,
+    stop: &AtomicBool,
+    predecessor: &mut Option<Predecessor>,
+) -> Result<Value> {
     crate::checkpoint(stop)?;
     if !request.dry_run {
         crate::parent_only()?;
@@ -948,7 +960,9 @@ pub fn dispatch(
     require(attempts.is_array(), "lifecycle projection unavailable")?;
     let mut resolved = request.clone();
     let continuation_note = if request.continue_task.is_some() {
-        continuation(repo, &mut resolved, &attempts, service, stop)?
+        let (note, accepted) = continuation(repo, &mut resolved, &attempts, service, stop)?;
+        *predecessor = Some(accepted);
+        note
     } else {
         require(
             request.carried_patch.is_none(),
@@ -1496,13 +1510,14 @@ fn continuation_lineage<'a>(
 
 /// Resolve only the newest terminal worker owned by this main. Unpaired salvage
 /// or an unverified outcome refuses rather than silently discarding prior work.
+/// Returns the continuation note and the accepted predecessor.
 pub fn continuation(
     repo: &Path,
     request: &mut DispatchRequest,
     attempts: &Value,
     service: &dyn Services,
     stop: &AtomicBool,
-) -> Result<String> {
+) -> Result<(String, Predecessor)> {
     let main = request
         .main_attempt
         .as_deref()
@@ -1539,6 +1554,7 @@ pub fn continuation(
     let last = earlier[earlier.len() - 1];
     let attempt = text(last, "attempt_id");
     crate::identifier(&attempt)?;
+    let record_sha256 = route_record_digest(last);
     let rows = crate::results::index_rows(repo)?;
     let latest = rows.iter().rev().find(|v| {
         v["task_id"] == request.task_id && v["attempt_id"] == attempt && v["kind"] == "delegate"
@@ -1655,7 +1671,35 @@ pub fn continuation(
         request.resume_session.is_none(),
         "native resume requires independently verified session/account provenance",
     )?;
-    Ok(note)
+    Ok((
+        note,
+        Predecessor {
+            attempt_id: attempt,
+            record_sha256,
+        },
+    ))
+}
+
+/// The predecessor a continuation check accepted, with the digest of its
+/// attempt record as that check read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Predecessor {
+    pub attempt_id: String,
+    pub record_sha256: String,
+}
+
+/// Digest of the attempt-record content continuation defaults draw from: the
+/// attempt id, row provider and every recorded ref (account, provider, model,
+/// effort and the rest), key-sorted, so a ref rewritten on the same attempt
+/// is a different record.
+fn route_record_digest(row: &Value) -> String {
+    let refs = row["refs"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let record = serde_json::json!([row["attempt_id"], row["provider"], refs]);
+    crate::digest(record.to_string().as_bytes())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1671,6 +1715,126 @@ pub struct ContinuationDefaults {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub account: Option<String>,
+    /// A recorded account binding named a provider other than the recorded
+    /// one; the binding is dropped from `account` but stays unresolved evidence.
+    pub account_conflict: bool,
+    /// [`Predecessor::record_sha256`] of the record these defaults were read from.
+    pub record_sha256: String,
+}
+
+/// Provider, model, effort and bound account of a route; the account is the
+/// recorded binding, never served-account evidence.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct RouteTuple {
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+    pub account: Option<String>,
+}
+impl RouteTuple {
+    pub fn of(route: &Route) -> Self {
+        Self {
+            provider: route.candidate.provider.clone(),
+            model: route.candidate.model.clone(),
+            effort: route.candidate.effort.clone(),
+            account: route.account.clone(),
+        }
+    }
+}
+
+/// Report-only comparison with reusing the exact predecessor accepted by the
+/// final [`dispatch_resolving`] check; defaults read from another attempt, or
+/// from the same attempt whose record has since changed, are not its evidence. `reusable` means only that current
+/// policy, preferring the predecessor's provider and account, resolves the same
+/// tuple; it grants no launch authority and establishes no session resume,
+/// served account or cache hit. The report carries no recorded route string or
+/// attempt id: a closed `status` and `reason` code and SHA-256 digests of the
+/// accepted attempt id and of the recorded tuple's JSON. The shadow runs only
+/// when the tuple and its account evidence are resolved and no operator
+/// override applies. `accounts_configured` answers from the caller's existing
+/// allocation evidence and is `None` when that evidence is unresolved. A panic
+/// anywhere in the comparison is `unknown`/`shadow_error`, never a failure.
+pub fn route_affinity(
+    accepted: &Predecessor,
+    defaults: Option<&ContinuationDefaults>,
+    overridden: bool,
+    accounts_configured: impl Fn(&str) -> Option<bool>,
+    shadow: impl FnOnce(&RouteTuple) -> Result<Route>,
+) -> Value {
+    let report = |status: &str, reason: &str, tuple: Option<&RouteTuple>| {
+        serde_json::json!({
+            "schema": 1,
+            "kind": "oms-panel-route-affinity",
+            "status": status,
+            "reason": reason,
+            "predecessor_attempt_sha256": crate::digest(accepted.attempt_id.as_bytes()),
+            "predecessor_tuple_sha256": tuple
+                .and_then(|t| serde_json::to_vec(t).ok())
+                .map(|bytes| crate::digest(&bytes)),
+        })
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let same_attempt = defaults.filter(|d| d.attempt_id == accepted.attempt_id);
+        let recorded = same_attempt.filter(|d| d.record_sha256 == accepted.record_sha256);
+        let tuple = recorded.and_then(|d| {
+            Some(RouteTuple {
+                provider: d.provider.clone()?,
+                model: d.model.clone()?,
+                effort: d.effort.clone()?,
+                account: d.account.clone(),
+            })
+        });
+        let (status, reason) = match (recorded, &tuple) {
+            _ if overridden => ("overridden", "operator_route_override"),
+            _ if defaults.is_none() => ("unknown", "predecessor_dispatch_unrecorded"),
+            (None, _) if same_attempt.is_none() => ("unknown", "predecessor_not_newest_dispatch"),
+            (None, _) => ("unknown", "predecessor_record_changed"),
+            (Some(d), _) if d.account_conflict => ("unknown", "account_binding_conflict"),
+            (_, None) => ("unknown", "predecessor_route_unrecorded"),
+            (_, Some(tuple)) => match accounts_configured(&tuple.provider) {
+                None => ("unknown", "account_registry_unresolved"),
+                Some(true) if tuple.account.is_none() => ("unknown", "account_binding_unrecorded"),
+                Some(_) => match shadow(tuple) {
+                    Ok(route) if RouteTuple::of(&route) == *tuple => {
+                        ("reusable", "policy_resolves_predecessor")
+                    }
+                    Ok(_) => ("ineligible", "policy_re_resolves_predecessor"),
+                    Err(_) => ("ineligible", "policy_excludes_predecessor"),
+                },
+            },
+        };
+        report(status, reason, tuple.as_ref())
+    }))
+    .unwrap_or_else(|_| report("unknown", "shadow_error", None))
+}
+
+/// Current-policy allocation for an affinity shadow. The full candidate set is
+/// kept so exclusions that depend on alternatives (the weekly cap) still apply;
+/// the predecessor provider is only preferred, and narrowed solely for a
+/// recorded account binding, as continuation routing does.
+#[allow(clippy::too_many_arguments)]
+pub fn affinity_shadow(
+    policy: &crate::routing::Policy,
+    owner: &str,
+    role: &str,
+    workload: Option<&str>,
+    access: &str,
+    purpose: Option<&str>,
+    base: &crate::routing::RoutingInputs,
+    tuple: &RouteTuple,
+) -> Result<Route> {
+    let mut inputs = base.clone();
+    if tuple.account.is_some()
+        && let Some(installed) = inputs.installed.as_mut()
+    {
+        installed.retain(|p| *p == tuple.provider);
+    }
+    inputs.preferred = Some(tuple.provider.clone());
+    inputs.explicit_target = false;
+    inputs.requested_account = tuple.account.clone();
+    inputs.requested_model = None;
+    inputs.requested_effort = None;
+    crate::routing::allocate(policy, owner, role, workload, access, purpose, &inputs)
 }
 
 /// Inherit role, recorded scopes, workload, verifier and purpose from the newest
@@ -1849,10 +2013,13 @@ pub fn continuation_defaults(
         let recorded = pick("provider", "panel_provider")
             .or_else(|| row["provider"].as_str().map(str::to_owned));
         // A binding to another provider than the recorded one is inconsistent: drop it.
-        let account = account.filter(|_| {
-            account_provider.is_none() || recorded.is_none() || account_provider == recorded
-        });
+        let account_conflict = account.is_some()
+            && account_provider.is_some()
+            && recorded.is_some()
+            && account_provider != recorded;
+        let account = account.filter(|_| !account_conflict);
         return Ok(Some(ContinuationDefaults {
+            record_sha256: route_record_digest(row),
             attempt_id: text(row, "attempt_id"),
             member,
             role,
@@ -1866,6 +2033,7 @@ pub fn continuation_defaults(
             model: pick("model", "panel_model"),
             effort: pick("effort", "panel_effort"),
             account,
+            account_conflict,
         }));
     }
     Ok(None)
@@ -1936,6 +2104,127 @@ mod tests {
             label: None,
             alias: None,
             no_web: false,
+        }
+    }
+
+    #[test]
+    fn affinity_shadow_keeps_current_quota_exclusions() {
+        let policy = crate::routing::Policy::bundled().unwrap();
+        let mut inputs = crate::routing::RoutingInputs {
+            installed: Some(["claude".into(), "codex".into()].into()),
+            catalogs: std::collections::BTreeMap::from([
+                ("claude".into(), vec!["claude-sonnet-5-5".into()]),
+                ("codex".into(), vec!["gpt-6.1-terra".into()]),
+            ]),
+            ..Default::default()
+        };
+        let shadow = |inputs: &crate::routing::RoutingInputs, tuple: &RouteTuple| {
+            affinity_shadow(
+                &policy,
+                "codex",
+                "worker",
+                Some("routine"),
+                "write",
+                Some("implement"),
+                inputs,
+                tuple,
+            )
+            .map(|route| RouteTuple::of(&route))
+        };
+        let probe = RouteTuple {
+            provider: "claude".into(),
+            model: String::new(),
+            effort: String::new(),
+            account: None,
+        };
+        let claude = shadow(&inputs, &probe).unwrap();
+        assert_eq!(claude.provider, "claude");
+        assert_eq!(shadow(&inputs, &claude).unwrap(), claude);
+        // An unbound Claude predecessor at 95% weekly use loses to an available
+        // Codex alternative, exactly as normal allocation excludes it.
+        inputs.status = json!({"claude": {
+            "weekly_used": 95,
+            "observed_at": crate::timestamp(),
+        }});
+        let normal = crate::routing::allocate(
+            &policy,
+            "codex",
+            "worker",
+            Some("routine"),
+            "write",
+            Some("implement"),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(normal.candidate.provider, "codex");
+        assert_ne!(shadow(&inputs, &claude).unwrap(), claude);
+        let prev = Predecessor {
+            attempt_id: "att-prev".into(),
+            ..Default::default()
+        };
+        let report = route_affinity(
+            &prev,
+            Some(&ContinuationDefaults {
+                attempt_id: "att-prev".into(),
+                provider: Some(claude.provider.clone()),
+                model: Some(claude.model.clone()),
+                effort: Some(claude.effort.clone()),
+                ..Default::default()
+            }),
+            false,
+            |_| Some(false),
+            |tuple| {
+                affinity_shadow(
+                    &policy,
+                    "codex",
+                    "worker",
+                    Some("routine"),
+                    "write",
+                    Some("implement"),
+                    &inputs,
+                    tuple,
+                )
+            },
+        );
+        assert_eq!(report["status"], "ineligible", "{report}");
+        // Recorded route strings are not screened: any value reaches the real
+        // allocator, which returns without panicking and never reuses it.
+        let refused = concat!("gh", "p_12345678901234567890abcd");
+        for value in ["", "/srv/models/private", "a\"b\\c", refused] {
+            for field in 0..4 {
+                let mut odd = ContinuationDefaults {
+                    attempt_id: "att-prev".into(),
+                    provider: Some(claude.provider.clone()),
+                    model: Some(claude.model.clone()),
+                    effort: Some(claude.effort.clone()),
+                    ..Default::default()
+                };
+                *[
+                    &mut odd.provider,
+                    &mut odd.model,
+                    &mut odd.effort,
+                    &mut odd.account,
+                ][field] = Some(value.into());
+                let report = route_affinity(
+                    &prev,
+                    Some(&odd),
+                    false,
+                    |_| Some(false),
+                    |tuple| {
+                        affinity_shadow(
+                            &policy,
+                            "codex",
+                            "worker",
+                            Some("routine"),
+                            "write",
+                            Some("implement"),
+                            &inputs,
+                            tuple,
+                        )
+                    },
+                );
+                assert_eq!(report["status"], "ineligible", "{field} {value:?} {report}");
+            }
         }
     }
 
@@ -2614,6 +2903,257 @@ mod tests {
                     .contains("native continuation main does not match")
             );
         }
+
+        // Route affinity: the recorded write dispatch must be the accepted
+        // predecessor, fully evidenced, and re-resolved by current policy.
+        // The final check accepts the attempt with the record digest it read.
+        let pred = |id: &str| Predecessor {
+            attempt_id: id.into(),
+            record_sha256: defaults.record_sha256.clone(),
+        };
+        assert!(crate::hex(&defaults.record_sha256, 64), "{defaults:?}");
+        let mut recorded = defaults.clone();
+        recorded.provider = Some("claude".into());
+        recorded.model = Some("claude-sonnet-5-5".into());
+        recorded.effort = Some("medium".into());
+        let mut reuse = sample_request("att-native-main").route;
+        reuse.candidate.provider = "claude".into();
+        reuse.candidate.model = "claude-sonnet-5-5".into();
+        reuse.candidate.effort = "medium".into();
+        let none = |_: &str| Some(false);
+        let mut conflict = recorded.clone();
+        conflict.account_conflict = true;
+        let shadow_unused = |_: &RouteTuple| -> Result<Route> {
+            panic!("affinity shadow must not run without exact evidence")
+        };
+        let affinity = |accepted,
+                        d: Option<&ContinuationDefaults>,
+                        accounts: &dyn Fn(&str) -> Option<bool>,
+                        shadow: Result<Route>| {
+            route_affinity(&pred(accepted), d, false, accounts, |_| shadow)
+        };
+        let report = affinity(
+            "att-owned-worker",
+            Some(&recorded),
+            &none,
+            Ok(reuse.clone()),
+        );
+        assert_eq!(report["status"], "reusable", "{report}");
+        assert_eq!(report["reason"], "policy_resolves_predecessor");
+        assert_eq!(
+            report["predecessor_attempt_sha256"],
+            crate::digest(b"att-owned-worker")
+        );
+        let digest = report["predecessor_tuple_sha256"].as_str().unwrap();
+        assert!(crate::hex(digest, 64), "{report}");
+        // The report is closed: no recorded route string, whatever the status.
+        let keys = report.as_object().unwrap().keys().collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                "schema",
+                "kind",
+                "status",
+                "reason",
+                "predecessor_attempt_sha256",
+                "predecessor_tuple_sha256"
+            ]
+        );
+        let mut drifted = reuse.clone();
+        drifted.candidate.effort = "high".into();
+        let report = affinity("att-owned-worker", Some(&recorded), &none, Ok(drifted));
+        assert_eq!(report["status"], "ineligible");
+        assert_eq!(report["reason"], "policy_re_resolves_predecessor");
+        // The digest binds the recorded tuple, not the shadow's outcome.
+        assert_eq!(report["predecessor_tuple_sha256"], digest);
+        let report = affinity(
+            "att-owned-worker",
+            Some(&recorded),
+            &none,
+            Err(Error::new("no eligible")),
+        );
+        assert_eq!(report["status"], "ineligible");
+        assert_eq!(report["reason"], "policy_excludes_predecessor");
+        for (accepted, d, overridden, accounts, status, reason) in [
+            (
+                "att-legacy-worker",
+                Some(&recorded),
+                false,
+                &none as &dyn Fn(&str) -> Option<bool>,
+                "unknown",
+                "predecessor_not_newest_dispatch",
+            ),
+            (
+                "att-owned-worker",
+                None,
+                false,
+                &none,
+                "unknown",
+                "predecessor_dispatch_unrecorded",
+            ),
+            (
+                "att-owned-worker",
+                Some(&defaults),
+                false,
+                &none,
+                "unknown",
+                "predecessor_route_unrecorded",
+            ),
+            (
+                "att-owned-worker",
+                Some(&recorded),
+                false,
+                &|p: &str| Some(p == "claude"),
+                "unknown",
+                "account_binding_unrecorded",
+            ),
+            // An unresolved registry or a binding recorded for another
+            // provider is unresolved account evidence, never reuse.
+            (
+                "att-owned-worker",
+                Some(&recorded),
+                false,
+                &|_: &str| None,
+                "unknown",
+                "account_registry_unresolved",
+            ),
+            (
+                "att-owned-worker",
+                Some(&conflict),
+                false,
+                &none,
+                "unknown",
+                "account_binding_conflict",
+            ),
+            (
+                "att-owned-worker",
+                Some(&recorded),
+                true,
+                &none,
+                "overridden",
+                "operator_route_override",
+            ),
+        ] {
+            let report = route_affinity(&pred(accepted), d, overridden, accounts, shadow_unused);
+            assert_eq!(report["status"], status, "{report}");
+            assert_eq!(report["reason"], reason, "{report}");
+        }
+        // The same attempt whose record changed after defaults read it, such as
+        // a rewritten account ref, is not the accepted record's evidence.
+        let mut row = json!({
+            "attempt_id": "att-owned-worker", "parent_attempt_id": "att-native-main",
+            "task_id": "native-continuation", "tool": "peer-delegate",
+            "state": "done", "terminal": true,
+            "refs": {
+                "panel_room_participant": "call-native-continuation",
+                "panel_access": "write", "panel_role": "worker"
+            }
+        });
+        assert_eq!(route_record_digest(&row), defaults.record_sha256);
+        row["refs"]["panel_account"] = json!("claude:other");
+        let changed = Predecessor {
+            attempt_id: "att-owned-worker".into(),
+            record_sha256: route_record_digest(&row),
+        };
+        assert_ne!(changed.record_sha256, defaults.record_sha256);
+        let report = route_affinity(&changed, Some(&recorded), false, none, shadow_unused);
+        assert_eq!(report["status"], "unknown", "{report}");
+        assert_eq!(report["reason"], "predecessor_record_changed", "{report}");
+        assert!(report["predecessor_tuple_sha256"].is_null(), "{report}");
+        let mut bound = recorded.clone();
+        bound.account = Some("work".into());
+        let mut pinned = reuse.clone();
+        pinned.account = Some("work".into());
+        let report = affinity(
+            "att-owned-worker",
+            Some(&bound),
+            &|_: &str| Some(true),
+            Ok(pinned),
+        );
+        assert_eq!(report["status"], "reusable");
+        assert_ne!(report["predecessor_tuple_sha256"], digest);
+        assert_eq!(
+            affinity(
+                "att-owned-worker",
+                Some(&bound),
+                &|_: &str| Some(true),
+                Ok(reuse)
+            )["status"],
+            "ineligible"
+        );
+        // Recorded route strings never reach the report, whatever their shape
+        // or status, and an attempt id appears only when it is an identifier.
+        let refused = concat!("gh", "p_12345678901234567890abcd");
+        for value in [
+            refused,
+            "openrouter/thinkingmachines/inkling:free",
+            "/srv/models/private",
+            concat!("gh", "p_1234567890\"1234567890abcd"),
+            concat!("gh", "p_1234567890\\1234567890abcd"),
+        ] {
+            for field in ["provider", "model", "effort", "account"] {
+                let mut leaked = recorded.clone();
+                let slot = match field {
+                    "provider" => &mut leaked.provider,
+                    "model" => &mut leaked.model,
+                    "effort" => &mut leaked.effort,
+                    _ => &mut leaked.account,
+                };
+                *slot = Some(value.into());
+                for overridden in [false, true] {
+                    let report = route_affinity(
+                        &pred("att-owned-worker"),
+                        Some(&leaked),
+                        overridden,
+                        |_: &str| Some(true),
+                        |_| Err(Error::new("no eligible")),
+                    );
+                    let text = report.to_string();
+                    let escaped = serde_json::to_string(value).unwrap();
+                    assert!(
+                        !text.contains(value) && !text.contains(&escaped[1..escaped.len() - 1]),
+                        "{field} {report}"
+                    );
+                }
+            }
+        }
+        // The accepted attempt id is reported only as a digest, whatever it holds.
+        for id in ["../att", "att\"x", "", "att-owned-worker"] {
+            let mut odd = recorded.clone();
+            odd.attempt_id = id.into();
+            let report =
+                route_affinity(&pred(id), Some(&odd), false, none, |_| Err(Error::new("x")));
+            assert_eq!(
+                report["predecessor_attempt_sha256"],
+                crate::digest(id.as_bytes())
+            );
+            if !id.is_empty() {
+                assert!(!report.to_string().contains(id), "{report}");
+            }
+        }
+        // A panic in the evidence or the shadow is unknown, never a failure.
+        let accounts_panic = |_: &str| -> Option<bool> { panic!("affinity evidence fault") };
+        for report in [
+            route_affinity(
+                &pred("att-owned-worker"),
+                Some(&recorded),
+                false,
+                none,
+                |_| panic!("affinity shadow fault"),
+            ),
+            route_affinity(
+                &pred("att-owned-worker"),
+                Some(&recorded),
+                false,
+                accounts_panic,
+                shadow_unused,
+            ),
+        ] {
+            assert_eq!(report["status"], "unknown", "{report}");
+            assert_eq!(report["reason"], "shadow_error", "{report}");
+            assert!(report["predecessor_tuple_sha256"].is_null(), "{report}");
+        }
+
         host.room["participants"][0]["joined"] = false.into();
         assert!(
             read(&host, "codex", exact, None, room)

@@ -1927,6 +1927,7 @@ fn parse_provider(
     homes: &mut BTreeSet<PathBuf>,
     implicit_default: Option<PathBuf>,
 ) -> Result<ProviderAccounts> {
+    require(settings.is_object(), "invalid provider accounts")?;
     let mut settings = settings.clone();
     if settings.get("policy").is_none() {
         settings["policy"] = "ordered".into();
@@ -2356,6 +2357,21 @@ pub fn account_weekly_used(row: &Value, now: u64) -> Option<u8> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn account_registry_rejects_non_object_provider_entries() {
+        let scratch = crate::git::Scratch::new().unwrap();
+        let path = scratch.0.join("provider-accounts.json");
+        for entry in [json!(false), json!("invalid"), json!(42), json!([])] {
+            std::fs::write(
+                &path,
+                json!({"schema": 1, "providers": {"claude": entry}}).to_string(),
+            )
+            .unwrap();
+            let error = Accounts::load(&path).unwrap_err();
+            assert_eq!(error, Error::new("invalid provider accounts"));
+        }
+    }
 
     #[test]
     fn weekly_ranking_excludes_expired_and_unfresh_observations() {
