@@ -330,7 +330,13 @@ pub(crate) fn validate(
             "acceptance_files",
             "tasks",
         ],
-        &["issue", "discussion", "issue_source", "council"],
+        &[
+            "issue",
+            "discussion",
+            "issue_source",
+            "council",
+            "mixed_execution",
+        ],
     )?;
     require(
         proposal["schema"].as_u64()
@@ -694,6 +700,17 @@ pub(crate) fn apply_observed(
     proof: Option<oms_command_plan::IssueObservation>,
     requirement: Option<oms_command_plan::candidate_review::CandidateReviewRequirement>,
 ) -> Result<Output> {
+    apply_mixed(ctx, args, proof, requirement, None)
+}
+/// `mixed` is the typed admission of the exact frozen mixed owner; a stamped
+/// proposal without it is refused before any Plan write.
+pub(crate) fn apply_mixed(
+    ctx: &Context<'_>,
+    args: &Args,
+    proof: Option<oms_command_plan::IssueObservation>,
+    requirement: Option<oms_command_plan::candidate_review::CandidateReviewRequirement>,
+    mixed: Option<Value>,
+) -> Result<Output> {
     ctx.parent()?;
     require(
         !args.has("issue"),
@@ -717,6 +734,10 @@ pub(crate) fn apply_observed(
     )?;
     scan(&raw)?;
     let proposal = value::parse(&raw)?;
+    require(
+        proposal.get("mixed_execution").is_some() == mixed.is_some(),
+        "mixed execution proposal requires its exact frozen owner apply; ordinary apply is refused",
+    )?;
     let spec = contract(ctx)?;
     spec.confirmed()?;
     let checked = validate(ctx, &proposal, &spec, args.number("max-tasks", 6, 1, 12)?)?;
@@ -784,12 +805,13 @@ pub(crate) fn apply_observed(
         )
         .with("max-tasks", args.number("max-tasks", 6, 1, 12)?.to_string());
     req.repo = Some(ctx.repo.clone());
-    if proof.is_some() || requirement.is_some() {
+    if proof.is_some() || requirement.is_some() || mixed.is_some() {
         crate::checkpoint(ctx.interrupted)?;
         let _gate = ctx.gates.map(crate::storage::Gates::plan);
         ctx.plan()?
             .with_issue_observation(proof)
             .with_candidate_review_requirement(requirement)
+            .with_mixed_admission(mixed.as_ref().map(value::plan).transpose()?)
             .execute(&req)?;
     } else {
         ctx.action(&req)?;
@@ -1011,9 +1033,19 @@ pub(crate) fn preflight_propose(ctx: &Context<'_>, args: &Args) -> Result<()> {
     prepare_propose(ctx, args, true).map(|_| ())
 }
 pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
-    execute_with(ctx, args, false)
+    execute_with(ctx, args, false, None)
 }
-pub(crate) fn execute_with(ctx: &Context<'_>, args: &Args, retained: bool) -> Result<Output> {
+/// Rewrites a generated proposal before it is validated and published.
+pub(crate) type Stamp<'a> = &'a dyn Fn(&mut Value) -> Result<()>;
+/// `stamp` binds an owner-only proposal (mixed execution) before its first
+/// publication: no applyable unstamped draft and no ordinary `--apply`
+/// continuation is ever written or printed for it.
+pub(crate) fn execute_with(
+    ctx: &Context<'_>,
+    args: &Args,
+    retained: bool,
+    stamp: Option<Stamp<'_>>,
+) -> Result<Output> {
     let pin = issue_pin(args)?;
     if args.has("apply") {
         require(
@@ -1310,6 +1342,9 @@ pub(crate) fn execute_with(ctx: &Context<'_>, args: &Args, retained: bool) -> Re
             proposal["issue_source"]["with_requirements"] = true.into();
         }
     }
+    if let Some(stamp) = stamp {
+        stamp(&mut proposal)?;
+    }
     let awaiting = validate(ctx, &proposal, &spec, max)?.awaiting_issue();
     for (name, digest) in &answer.artifacts {
         require(
@@ -1328,14 +1363,22 @@ pub(crate) fn execute_with(ctx: &Context<'_>, args: &Args, retained: bool) -> Re
     let path = format!(".oms/plan/proposal-{}.json", value::random("")?);
     ctx.store.publish_once(&path, &raw, MAX_FILE)?;
     let mut out = Output::text(format!(
-        "plan-from-spec: proposed {} task(s) -> {}\nplan-from-spec: proposal sha256: {}\n  waves: {}\nreview the list, then: oms plan-from-spec --apply {} --expected-proposal-sha256 {}{}",
+        "plan-from-spec: proposed {} task(s) -> {}\nplan-from-spec: proposal sha256: {}\n  waves: {}{}{}",
         tasks.len(),
         ctx.state.join(&path).display(),
         value::hash(&raw),
         waves(tasks).len(),
-        ctx.state.join(&path).display(),
-        value::hash(&raw),
-        if awaiting {
+        if stamp.is_some() {
+            // The owner prints its own digest-bound continuation.
+            String::new()
+        } else {
+            format!(
+                "\nreview the list, then: oms plan-from-spec --apply {} --expected-proposal-sha256 {}",
+                ctx.state.join(&path).display(),
+                value::hash(&raw)
+            )
+        },
+        if awaiting && stamp.is_none() {
             format!(
                 "\nplan-from-spec: pending: {}",
                 pending_plan(

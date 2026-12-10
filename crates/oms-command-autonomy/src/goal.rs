@@ -863,8 +863,12 @@ pub(crate) fn spent_attempts(ctx: &Context<'_>) -> Result<u64> {
 }
 
 fn reserved_cycle(ctx: &Context<'_>, task: &Value) -> Result<Option<u64>> {
-    Ok(ctx
-        .rows(PROGRESS)?
+    let rows = ctx.rows(PROGRESS)?;
+    if task.get("mixed_admission").is_some() {
+        // A mixed attempt joins only by its exact operation and issued lease.
+        return Ok(crate::mixed::bound_cycle(&rows, &ctx.owner_id, task));
+    }
+    Ok(rows
         .iter()
         .rev()
         .find(|row| {
@@ -874,6 +878,7 @@ fn reserved_cycle(ctx: &Context<'_>, task: &Value) -> Result<Option<u64>> {
                 row["kind"] == "autopilot-cycle" && row["contract_id"] == ctx.owner_id
             };
             owner
+                && row.get("mixed").is_none()
                 && row["task_id"] == task["id"]
                 && (value::text(row, "lease_id").is_empty() || row["lease_id"] == task["lease_id"])
         })
@@ -1033,9 +1038,13 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
     require(value::id(&run, 64), "run id must be 1..64 safe characters")?;
     let owner = args.text("contract-id")?;
     let mut strict_contract = None;
+    let mut mixed = None;
     if !owner.is_empty() {
         let row = value::parse(&ctx.store.read(crate::storage::RECEIPT, 64 * 1024)?)?;
         crate::receipt::live(ctx, &row)?;
+        if crate::mixed::frozen(&row)?.is_some() {
+            mixed = Some(row.clone());
+        }
         if row["contract"]["candidate_review_version"]
             == oms_command_plan::candidate_review::VERSION
             && row["contract"]["review_mode"] == "gate"
@@ -1445,6 +1454,24 @@ pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
             };
             let selected_id = value::text(&selected, "id");
             require(value::id(selected_id, 160), "next task has invalid id")?;
+            if let Some(receipt) = mixed.as_ref() {
+                // Mixed admission reserves, claims and binds; launch stays closed.
+                let reason = match crate::mixed::reserve_writer(ctx, receipt, selected_id, max)? {
+                    crate::mixed::Admission::Declined { code, detail } => {
+                        output
+                            .stderr
+                            .extend_from_slice(format!("goal-drive: {detail}\n").as_bytes());
+                        code
+                    }
+                    crate::mixed::Admission::Claimed { operation_id, .. } => {
+                        output.stderr.extend_from_slice(
+                            format!("goal-drive: mixed task={selected_id} operation={operation_id} claimed; launch held until its transport binding exists\n").as_bytes(),
+                        );
+                        crate::mixed::TRANSPORT_UNBOUND.into()
+                    }
+                };
+                return terminal(ctx, &run, cycle, "park", &reason, output);
+            }
             let reserved =
                 reserve_attempt(ctx, &selected, max, &facts, &tranche)?.ok_or_else(|| {
                     Error::new(3, "goal lifetime cycle budget exhausted before dispatch")

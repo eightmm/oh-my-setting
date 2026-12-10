@@ -1,0 +1,784 @@
+//! Opt-in mixed-provider execution envelope (B4/I-05 package 1).
+//!
+//! A fresh autopilot owner freezes one versioned policy in
+//! `contract.mixed_execution`: two writer tuples (task N runs on writer N)
+//! and one read-only whole-goal reviewer tuple. The proposal carries the
+//! owner, policy digest and each exact task definition's tuple before Main
+//! reviews its bytes; the canonical Plan records the typed admission bound to
+//! the owner-contract and applied proposal digests, and refuses any claim of
+//! a marked task without the exact reserved operation.
+//!
+//! Serial admission resolves the writer tuple and the live final reviewer,
+//! folds the C2 allowance under `PROGRESS`, then appends a reservation before
+//! the conditional Plan claim and binds the issued lease afterwards. A crash
+//! or refused CAS between those records leaves an open reservation that holds
+//! every later admission. Version 1 permits no repair, second review, replan,
+//! milestone or publication, and launching a writer stays closed
+//! ([`TRANSPORT_UNBOUND`]) until the physical transport binding exists.
+//! Records hold account and endpoint labels only, never credentials.
+use crate::review_allowance::{Author, Claim, Contract, Reservation, Role, Usage};
+use crate::storage::{Context, PROGRESS};
+use crate::{Error, ModelRoute, Result, StrictRouteRequest, StrictRouteShadow, require, value};
+use oms_command_plan::candidate_review::model_family;
+use oms_command_plan::{Action, Request};
+use serde_json::{Value, json};
+
+pub const VERSION: u64 = 1;
+pub const KIND: &str = "oms-mixed-execution-policy";
+/// Worker plus its two candidate-review seats; v1 books no repair bound.
+pub const WRITER_UNITS: u64 = 3;
+pub const BOUND: &str = "autopilot-mixed-writer-bound";
+pub const TRANSPORT_UNBOUND: &str = "mixed-transport-unbound";
+const CYCLE: &str = "autopilot-cycle";
+const CANDIDATE_ROWS: [&str; 2] = [
+    "autopilot-candidate-review-reserved",
+    "autopilot-candidate-repair-reserved",
+];
+const PROVIDERS: [&str; 3] = ["codex", "claude", "antigravity"];
+const TUPLE_KEYS: [&str; 11] = [
+    "tuple_id",
+    "entry_id",
+    "provider",
+    "model",
+    "selector",
+    "effort",
+    "account",
+    "endpoint",
+    "role",
+    "access",
+    "destinations",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tuple {
+    pub tuple_id: String,
+    pub entry_id: String,
+    pub provider: String,
+    pub model: String,
+    /// Exact native selector the launcher must pass.
+    pub selector: String,
+    pub effort: String,
+    /// Account and endpoint binding labels, never secrets.
+    pub account: String,
+    pub endpoint: String,
+    pub role: String,
+    pub access: String,
+    /// Authorized data destinations for task content.
+    pub destinations: Vec<String>,
+}
+
+impl Tuple {
+    fn parse(v: &Value, role: &str, access: &str) -> Result<Self> {
+        value::keys(v, &TUPLE_KEYS, &[])?;
+        let destinations = v["destinations"]
+            .as_array()
+            .ok_or_else(|| Error::new(2, "tuple destinations must be a list"))?
+            .iter()
+            .map(|d| d.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::new(2, "tuple destinations must be strings"))?;
+        let tuple = Self {
+            tuple_id: value::text(v, "tuple_id").into(),
+            entry_id: value::text(v, "entry_id").into(),
+            provider: value::text(v, "provider").into(),
+            model: value::text(v, "model").into(),
+            selector: value::text(v, "selector").into(),
+            effort: value::text(v, "effort").into(),
+            account: value::text(v, "account").into(),
+            endpoint: value::text(v, "endpoint").into(),
+            role: value::text(v, "role").into(),
+            access: value::text(v, "access").into(),
+            destinations,
+        };
+        for text in [
+            &tuple.tuple_id,
+            &tuple.entry_id,
+            &tuple.account,
+            &tuple.endpoint,
+        ] {
+            require(value::id(text, 80), "tuple ids and labels must be safe ids")?;
+        }
+        for model in [&tuple.model, &tuple.selector] {
+            require(!model.is_empty(), "tuple model and selector are required")?;
+            crate::verify::model(model)?;
+            require(
+                !model.contains('"') && !model.chars().any(char::is_control),
+                "tuple model and selector must not contain quotes or controls",
+            )?;
+        }
+        if role == "worker" || !tuple.effort.is_empty() {
+            crate::verify::effort(&tuple.effort)?;
+        }
+        require(
+            PROVIDERS.contains(&tuple.provider.as_str())
+                && tuple.role == role
+                && tuple.access == access
+                && tuple.family().is_some()
+                && model_family(&tuple.provider, &tuple.selector) == tuple.family()
+                && !tuple.destinations.is_empty()
+                && tuple.destinations.len() <= 8
+                && tuple.destinations.windows(2).all(|w| w[0] < w[1])
+                && tuple.destinations.iter().all(|d| value::id(d, 80)),
+            "tuple provider, role, access, family or destinations are invalid",
+        )?;
+        Ok(tuple)
+    }
+
+    fn to_value(&self) -> Value {
+        json!({"tuple_id":self.tuple_id,"entry_id":self.entry_id,"provider":self.provider,
+            "model":self.model,"selector":self.selector,"effort":self.effort,
+            "account":self.account,"endpoint":self.endpoint,"role":self.role,
+            "access":self.access,"destinations":self.destinations})
+    }
+
+    pub fn family(&self) -> Option<&'static str> {
+        model_family(&self.provider, &self.model)
+    }
+
+    fn assignment(&self) -> Value {
+        json!({"provider":self.provider,"model":self.model,"reasoning_effort":self.effort})
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Envelope {
+    /// Whole-goal C2 allowance, including the final-review seat.
+    pub budget_units: u64,
+    pub final_review_seats: u64,
+    /// Task N of the reviewed proposal runs on writer N.
+    pub writers: Vec<Tuple>,
+    pub reviewer: Tuple,
+}
+
+impl Envelope {
+    pub fn parse(v: &Value) -> Result<Self> {
+        value::keys(
+            v,
+            &[
+                "version",
+                "kind",
+                "budget_units",
+                "final_review_seats",
+                "writers",
+                "reviewer",
+            ],
+            &[],
+        )?;
+        require(
+            v["version"] == VERSION && v["kind"] == KIND,
+            "unsupported mixed execution policy version",
+        )?;
+        let writers = v["writers"]
+            .as_array()
+            .ok_or_else(|| Error::new(2, "mixed writers must be a list"))?
+            .iter()
+            .map(|w| Tuple::parse(w, "worker", "write"))
+            .collect::<Result<Vec<_>>>()?;
+        let envelope = Self {
+            budget_units: value::integer(&v["budget_units"], 1, 10, "mixed budget units")?,
+            final_review_seats: value::integer(&v["final_review_seats"], 1, 1, "review seats")?,
+            writers,
+            reviewer: Tuple::parse(&v["reviewer"], "reviewer", "read")?,
+        };
+        let families = envelope
+            .writers
+            .iter()
+            .filter_map(Tuple::family)
+            .collect::<std::collections::BTreeSet<_>>();
+        let ids = envelope
+            .writers
+            .iter()
+            .chain([&envelope.reviewer])
+            .map(|t| t.tuple_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        require(
+            envelope.writers.len() == 2
+                && families.len() == 2
+                && ids.len() == 3
+                && envelope
+                    .reviewer
+                    .family()
+                    .is_some_and(|f| !families.contains(f)),
+            "mixed policy v1 needs two distinct writer families and one independent reviewer",
+        )?;
+        Ok(envelope)
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({"version":VERSION,"kind":KIND,"budget_units":self.budget_units,
+            "final_review_seats":self.final_review_seats,
+            "writers":self.writers.iter().map(Tuple::to_value).collect::<Vec<_>>(),
+            "reviewer":self.reviewer.to_value()})
+    }
+
+    pub fn sha256(&self) -> Result<String> {
+        Ok(value::hash(value::canonical(&self.to_value())?))
+    }
+
+    pub fn writer(&self, tuple_id: &str) -> Option<&Tuple> {
+        self.writers.iter().find(|t| t.tuple_id == tuple_id)
+    }
+
+    /// The C2 contract this owner reserves for its final review.
+    pub fn allowance(&self, owner: &str, goal_sha256: &str) -> Result<Contract> {
+        Ok(Contract {
+            owner_id: owner.into(),
+            goal_sha256: goal_sha256.into(),
+            policy_sha256: self.sha256()?,
+            budget_units: self.budget_units,
+            final_review_seats: self.final_review_seats,
+            reviewer_families: self.reviewer.family().into_iter().map(Into::into).collect(),
+        })
+    }
+}
+
+fn scan_decoded(value: &Value) -> Result<()> {
+    match value {
+        Value::String(text) => crate::planning::scan(text.as_bytes())?,
+        Value::Array(items) => {
+            for item in items {
+                scan_decoded(item)?;
+            }
+        }
+        Value::Object(items) => {
+            for (key, item) in items {
+                crate::planning::scan(key.as_bytes())?;
+                scan_decoded(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Reads and checks one explicit policy file for a fresh owner.
+pub(crate) fn load(ctx: &Context<'_>, path: &std::path::Path) -> Result<Value> {
+    let raw = ctx.bytes(path, 64 * 1024)?;
+    crate::planning::scan(&raw)?;
+    let decoded = value::parse(&raw)?;
+    scan_decoded(&decoded)?;
+    let envelope = Envelope::parse(&decoded)?;
+    Ok(json!({"version":VERSION,"policy":envelope.to_value(),"policy_sha256":envelope.sha256()?}))
+}
+
+/// The frozen envelope and its digest, if this owner opted in.
+pub fn frozen(row: &Value) -> Result<Option<(Envelope, String)>> {
+    let Some(frozen) = row["contract"].get("mixed_execution") else {
+        return Ok(None);
+    };
+    value::keys(frozen, &["version", "policy", "policy_sha256"], &[])?;
+    let envelope = Envelope::parse(&frozen["policy"])?;
+    let sha = envelope.sha256()?;
+    require(
+        frozen["version"] == VERSION && frozen["policy_sha256"] == sha,
+        "frozen mixed execution policy digest differs",
+    )?;
+    Ok(Some((envelope, sha)))
+}
+
+/// Receipt invariants of envelope v1: serial candidate-gated local
+/// completion with exactly two initial tasks inside the C2 and cycle caps.
+pub(crate) fn check_contract(row: &Value) -> Result<()> {
+    let Some((envelope, _)) = frozen(row)? else {
+        return Ok(());
+    };
+    let contract = &row["contract"];
+    require(
+        contract["candidate_review_version"] == oms_command_plan::candidate_review::VERSION
+            && contract["review_mode"] == "gate"
+            && contract["collaboration"] == "off"
+            && contract["max_writers"] == 1
+            && contract["initial_tasks"] == 2
+            && contract["draft_pr"] == false
+            && contract.get("land").is_none()
+            && contract.get("milestones").is_none()
+            && contract["max_cycles"]
+                .as_u64()
+                .is_some_and(|max| envelope.budget_units <= max),
+        "mixed execution v1 requires unattended gate, serial writers, two tasks, local completion and a budget within max-cycles",
+    )?;
+    require(
+        row["providers"]["worker"] == envelope.writers[0].provider
+            && row["providers"]["reviewer"] == envelope.reviewer.provider,
+        "mixed execution providers differ from the frozen tuples",
+    )
+}
+
+fn task_sha(task: &Value) -> Result<String> {
+    Ok(value::hash(value::canonical(task)?))
+}
+
+/// Binds the planner's tasks, in order, to the frozen writer tuples and
+/// stamps owner and policy before the proposal bytes are reviewed.
+pub(crate) fn stamp(row: &Value, proposal: &mut Value) -> Result<()> {
+    let (envelope, sha) = frozen(row)?.ok_or_else(|| Error::new(2, "owner has no mixed policy"))?;
+    let tasks = proposal["tasks"]
+        .as_array_mut()
+        .filter(|tasks| tasks.len() == envelope.writers.len())
+        .ok_or_else(|| Error::new(3, "mixed proposal needs exactly one task per writer"))?;
+    let mut bound = vec![];
+    for (task, tuple) in tasks.iter_mut().zip(&envelope.writers) {
+        task["assignment"] = tuple.assignment();
+        bound
+            .push(json!({"id":task["id"],"tuple_id":tuple.tuple_id,"task_sha256":task_sha(task)?}));
+    }
+    proposal["mixed_execution"] =
+        json!({"version":VERSION,"owner_id":row["owner_id"],"policy_sha256":sha,"tasks":bound});
+    Ok(())
+}
+
+/// A mixed owner accepts only its own exact stamp; any other owner refuses one.
+pub fn validate_proposal(row: &Value, proposal: &Value) -> Result<()> {
+    let Some((envelope, sha)) = frozen(row)? else {
+        return require(
+            proposal.get("mixed_execution").is_none(),
+            "mixed execution proposal requires its frozen owner",
+        );
+    };
+    let stamp = &proposal["mixed_execution"];
+    value::keys(
+        stamp,
+        &["version", "owner_id", "policy_sha256", "tasks"],
+        &[],
+    )?;
+    let tasks = proposal["tasks"].as_array().cloned().unwrap_or_default();
+    let stamped = stamp["tasks"].as_array().cloned().unwrap_or_default();
+    require(
+        stamp["version"] == VERSION
+            && stamp["owner_id"] == row["owner_id"]
+            && stamp["policy_sha256"] == sha
+            && proposal["spec_sha256"] == row["spec_sha256"]
+            && value::text(proposal, "id_prefix").is_empty()
+            && tasks.len() == envelope.writers.len()
+            && stamped.len() == tasks.len(),
+        "mixed proposal owner, policy, spec or task count differs from the frozen owner",
+    )?;
+    for ((task, bound), tuple) in tasks.iter().zip(&stamped).zip(&envelope.writers) {
+        value::keys(bound, &["id", "tuple_id", "task_sha256"], &[])?;
+        require(
+            bound["id"] == task["id"]
+                && bound["tuple_id"] == tuple.tuple_id
+                && bound["task_sha256"] == task_sha(task)?
+                && task["assignment"] == tuple.assignment(),
+            "mixed proposal task definition differs from its stamped tuple",
+        )?;
+    }
+    Ok(())
+}
+
+/// Typed Plan admission binding the owner-contract and applied proposal digests.
+pub(crate) fn admission(
+    row: &Value,
+    proposal_sha: &str,
+    proposal: &Value,
+) -> Result<Option<Value>> {
+    let Some((envelope, sha)) = frozen(row)? else {
+        return Ok(None);
+    };
+    validate_proposal(row, proposal)?;
+    let tasks = proposal["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .zip(&envelope.writers)
+        .map(|(task, tuple)| {
+            json!({"id":task["id"],"tuple_id":tuple.tuple_id,"provider":tuple.provider,
+                "model":tuple.model,"reasoning_effort":tuple.effort})
+        })
+        .collect::<Vec<_>>();
+    Ok(Some(json!({"version":1,"owner_id":row["owner_id"],
+        "contract_sha256":crate::receipt::contract_digest(row),"policy_sha256":sha,
+        "proposal_sha256":proposal_sha,"tasks":tasks})))
+}
+
+/// After apply the canonical Plan must carry this owner's exact admission.
+pub(crate) fn check_admissions(ctx: &Context<'_>, row: &Value, required: bool) -> Result<()> {
+    if frozen(row)?.is_none() {
+        return Ok(());
+    }
+    let path = value::text(&row["proposal"], "path");
+    let sha = value::text(&row["proposal"], "sha256");
+    if path.is_empty() {
+        return Ok(());
+    }
+    let plan = ctx.plan_value()?;
+    let Some(recorded) = plan["mixed_admissions"].get(sha) else {
+        return require(
+            !required,
+            "approved mixed proposal lacks its canonical Plan admission",
+        );
+    };
+    let proposal = value::parse(&ctx.store.read(path, crate::storage::MAX_FILE)?)?;
+    require(
+        Some(&recorded["admission"]) == admission(row, sha, &proposal)?.as_ref(),
+        "canonical mixed admission differs from the frozen owner or proposal",
+    )
+}
+
+fn mixed_rows<'a>(rows: &'a [Value], owner: &str) -> impl Iterator<Item = &'a Value> {
+    let owner = owner.to_owned();
+    rows.iter().filter(move |row| {
+        row["kind"] == CYCLE && row["contract_id"] == owner.as_str() && row.get("mixed").is_some()
+    })
+}
+
+fn bound<'a>(rows: &'a [Value], owner: &str, operation: &str) -> Option<&'a Value> {
+    rows.iter().find(|row| {
+        row["kind"] == BOUND && row["owner_id"] == owner && row["operation_id"] == operation
+    })
+}
+
+fn candidate_units(row: &Value) -> u64 {
+    row["budget_units"]
+        .as_u64()
+        .filter(|units| (1..=2).contains(units))
+        .unwrap_or(10)
+}
+
+/// Exact join for a mixed attempt: its reservation and the issued lease.
+pub(crate) fn bound_cycle(rows: &[Value], owner: &str, task: &Value) -> Option<u64> {
+    let operation = task["mixed_operation_id"].as_str()?;
+    let lease = value::text(task, "lease_id");
+    let bind = bound(rows, owner, operation)?;
+    (!lease.is_empty() && bind["lease_id"] == lease && bind["task_id"] == task["id"])
+        .then(|| {
+            mixed_rows(rows, owner)
+                .find(|row| row["mixed"]["operation_id"] == operation)
+                .and_then(|row| row["cycle"].as_u64())
+        })
+        .flatten()
+}
+
+/// Projects every unit once: worker units move unknown -> active -> spent
+/// as the reservation binds and the task leaves its claim; each writer's
+/// booked candidate seats are future until a candidate row spends them.
+pub fn project_usage(
+    rows: &[Value],
+    owner: &str,
+    plan: &Value,
+    envelope: &Envelope,
+) -> Result<Usage> {
+    let mut usage = Usage::default();
+    let mut reserved = std::collections::BTreeSet::new();
+    for row in mixed_rows(rows, owner) {
+        let mixed = &row["mixed"];
+        let id = value::text(row, "task_id");
+        let tuple = envelope
+            .writer(value::text(&mixed["tuple"], "tuple_id"))
+            .filter(|t| mixed["tuple"] == t.to_value() && mixed["budget_units"] == WRITER_UNITS)
+            .ok_or_else(|| Error::new(3, "mixed reservation names an unapproved tuple"))?;
+        reserved.insert(id.to_owned());
+        let task = &plan["tasks"][id];
+        let state = value::text(task, "state");
+        let operation = value::text(mixed, "operation_id");
+        let worker = if bound(rows, owner, operation).is_none() {
+            if task["mixed_operation_id"] == operation && matches!(state, "claimed" | "running") {
+                &mut usage.active_units
+            } else {
+                &mut usage.unknown_units
+            }
+        } else if matches!(state, "claimed" | "running") {
+            &mut usage.active_units
+        } else if matches!(state, "review" | "landing" | "done") {
+            &mut usage.spent_units
+        } else {
+            &mut usage.unknown_units
+        };
+        *worker += 1;
+        let seats = WRITER_UNITS - 1;
+        let actual = rows
+            .iter()
+            .filter(|r| {
+                r["owner_id"] == owner
+                    && CANDIDATE_ROWS.contains(&value::text(r, "kind"))
+                    && r["binding"]["task_id"] == id
+            })
+            .map(candidate_units)
+            .sum::<u64>();
+        usage.spent_units += actual;
+        usage.future_units += seats.saturating_sub(actual);
+        usage.writers.push(Author::from_route(
+            if state == "done" {
+                Role::Retained
+            } else {
+                Role::InFlight
+            },
+            &tuple.provider,
+            &tuple.model,
+        ));
+    }
+    usage.spent_units += rows
+        .iter()
+        .filter(|r| r["kind"] == CYCLE && r["contract_id"] == owner && r.get("mixed").is_none())
+        .count() as u64;
+    usage.spent_units += rows
+        .iter()
+        .filter(|r| {
+            r["owner_id"] == owner
+                && CANDIDATE_ROWS.contains(&value::text(r, "kind"))
+                && !reserved.contains(value::text(&r["binding"], "task_id"))
+        })
+        .map(candidate_units)
+        .sum::<u64>();
+    for (id, task) in plan["tasks"].as_object().into_iter().flatten() {
+        if task["state"] == "done" && !reserved.contains(id) {
+            usage.writers.push(Author {
+                role: Role::Retained,
+                family: None,
+            });
+        }
+    }
+    Ok(usage)
+}
+
+/// A reservation stops holding later admissions only once its exact lease
+/// binding is recorded and the Plan task joined to that operation and lease
+/// has left its claim. Plan state alone never settles an unbound operation.
+fn settled(rows: &[Value], owner: &str, plan: &Value, reservation: &Value) -> bool {
+    let operation = value::text(&reservation["mixed"], "operation_id");
+    let id = value::text(reservation, "task_id");
+    let task = &plan["tasks"][id];
+    bound(rows, owner, operation).is_some_and(|bind| {
+        bind["task_id"] == id
+            && !value::text(bind, "lease_id").is_empty()
+            && task["lease_id"] == bind["lease_id"]
+            && task["mixed_operation_id"] == operation
+            && matches!(
+                value::text(task, "state"),
+                "review" | "landing" | "done" | "cancelled"
+            )
+    })
+}
+
+pub enum Admission {
+    /// Refused before any claim; `code` is the hold reason.
+    Declined { code: String, detail: String },
+    /// Reserved, claimed and bound; launch stays closed in this package.
+    Claimed { cycle: u64, operation_id: String },
+}
+
+fn declined(code: &str, detail: impl Into<String>) -> Result<Admission> {
+    Ok(Admission::Declined {
+        code: code.into(),
+        detail: detail.into(),
+    })
+}
+
+/// Positive live proof that the frozen read-only reviewer is eligible now:
+/// the resolved route itself must carry the frozen family and reach a frozen
+/// data destination. The native resolver's own allowlist is not trusted here.
+pub(crate) fn reviewer_eligible(ctx: &Context<'_>, reviewer: &Tuple) -> Result<bool> {
+    let route = ModelRoute {
+        provider: reviewer.provider.clone(),
+        model_class: String::new(),
+        primary: reviewer.selector.clone(),
+        fallback: String::new(),
+        effort: reviewer.effort.clone(),
+        fallback_effort: String::new(),
+    };
+    let strict = ctx.services.resolve_strict_route(
+        &ctx.repo,
+        &StrictRouteRequest {
+            role: "reviewer",
+            route: &route,
+            account: Some(&reviewer.account),
+        },
+        ctx.interrupted,
+    );
+    Ok(match strict {
+        Ok(Some(StrictRouteShadow::Resolved(v))) => {
+            v["configured"]["id"] == reviewer.entry_id.as_str()
+                && v["resolved"]["provider"] == reviewer.provider.as_str()
+                && v["resolved"]["model"] == reviewer.selector.as_str()
+                && v["resolved"]["account"] == reviewer.account.as_str()
+                && v["resolved"]["access"] == "read"
+                && model_family(
+                    value::text(&v["resolved"], "provider"),
+                    value::text(&v["resolved"], "model"),
+                )
+                .is_some_and(|family| reviewer.family() == Some(family))
+                && reviewer
+                    .destinations
+                    .iter()
+                    .any(|d| v["resolved"]["provider"] == d.as_str())
+        }
+        Err(e) if e.code == 130 => return Err(e),
+        _ => false,
+    })
+}
+
+fn writer_route_current(ctx: &Context<'_>, tuple: &Tuple) -> Result<bool> {
+    let mut assignment = tuple.assignment();
+    assignment["workload"] = "standard".into();
+    Ok(
+        match ctx
+            .services
+            .resolve_route(&ctx.repo, &assignment, "worker", ctx.interrupted)
+        {
+            Ok(route) => {
+                route.provider == tuple.provider
+                    && route.primary == tuple.model
+                    && route.effort == tuple.effort
+            }
+            Err(e) if e.code == 130 => return Err(e),
+            Err(_) => false,
+        },
+    )
+}
+
+/// Serial admission of one marked task: decide and reserve under
+/// `PROGRESS`, claim through Plan CAS outside it, then bind the issued lease.
+pub(crate) fn reserve_writer(
+    ctx: &Context<'_>,
+    receipt: &Value,
+    task_id: &str,
+    max: u64,
+) -> Result<Admission> {
+    let (envelope, policy) =
+        frozen(receipt)?.ok_or_else(|| Error::new(2, "owner has no mixed policy"))?;
+    let owner = value::text(receipt, "owner_id");
+    let contract_sha = crate::receipt::contract_digest(receipt);
+    let snapshot = ctx.plan()?.load()?;
+    let raw_task = snapshot.task(task_id)?;
+    let task_sha = oms_command_plan::json::hash(raw_task)?;
+    let task = value::from_plan(raw_task)?;
+    let marker = &task["mixed_admission"];
+    // Checked before any reservation: the claim refuses the same drift,
+    // and a refused claim would leave an open hold behind.
+    if !snapshot.mixed_definition_intact(task_id)?
+        || marker["owner_id"] != owner
+        || marker["contract_sha256"] != contract_sha
+        || marker["policy_sha256"] != policy
+        || marker["proposal_sha256"] != receipt["proposal"]["sha256"]
+    {
+        return declined(
+            "mixed-admission-stale",
+            "task admission or reviewed definition differs from the live owner, contract, policy or proposal",
+        );
+    }
+    let Some(tuple) = envelope.writer(value::text(marker, "tuple_id")) else {
+        return declined("mixed-admission-stale", "admitted tuple is not frozen");
+    };
+    if !writer_route_current(ctx, tuple)? {
+        return declined(
+            "mixed-writer-route-changed",
+            "writer tuple no longer resolves to its frozen route",
+        );
+    }
+    if !reviewer_eligible(ctx, &envelope.reviewer)? {
+        return declined(
+            "final-reviewer-ineligible",
+            "frozen final reviewer has no live eligible bound route",
+        );
+    }
+    let contract = envelope.allowance(owner, value::text(receipt, "spec_sha256"))?;
+    let claim = Claim {
+        budget_units: WRITER_UNITS,
+        writers: vec![Author::from_route(
+            Role::InFlight,
+            &tuple.provider,
+            &tuple.model,
+        )],
+    };
+    let operation = value::random("op_")?;
+    // The Plan is read before, never under, the reservation lock; the claim
+    // below still fences this exact task SHA.
+    let plan = ctx.plan_value()?;
+    let cycle = {
+        let _lock = ctx.lock(PROGRESS)?;
+        let mut rows = ctx.rows(PROGRESS)?;
+        if let Some(open) = mixed_rows(&rows, owner).find(|row| !settled(&rows, owner, &plan, row))
+        {
+            let operation = value::text(&open["mixed"], "operation_id");
+            let claimed = bound(&rows, owner, operation).is_some();
+            return declined(
+                if claimed {
+                    TRANSPORT_UNBOUND
+                } else {
+                    "mixed-reservation-open"
+                },
+                format!("mixed operation {operation} is still open; reconcile it first"),
+            );
+        }
+        if let Some(row) = Reservation::bind_row(&rows, &contract)? {
+            ctx.append(PROGRESS, &row)?;
+            rows.push(row);
+        }
+        let reservation = Reservation::fold(&rows, owner)?
+            .ok_or_else(|| Error::new(3, "final review allowance reservation missing"))?;
+        let usage = project_usage(&rows, owner, &plan, &envelope)?;
+        if let Err(decline) = reservation.admit_writer(&contract, &usage, &claim) {
+            return declined(decline.code(), format!("{decline:?}"));
+        }
+        let spent = crate::goal::spent_attempts(ctx)?;
+        if spent >= max {
+            return declined("cycles-exhausted", "goal lifetime cycle budget exhausted");
+        }
+        let cycle = spent + 1;
+        ctx.append(
+            PROGRESS,
+            &json!({"schema":1,"kind":CYCLE,"ts":value::now(),"contract_id":owner,
+                "run_id":ctx.run_id,"cycle":cycle,"task_id":task_id,"lease_id":"",
+                "mixed":{"version":VERSION,"operation_id":operation,"owner_id":owner,
+                    "contract_sha256":contract_sha,"proposal_sha256":receipt["proposal"]["sha256"],
+                    "policy_sha256":policy,"plan_id":plan["plan_id"],
+                    "work_ref":ctx.git(&["symbolic-ref","--quiet","HEAD"])?,
+                    "base_sha":ctx.git(&["rev-parse","HEAD"])?,"task_sha256":task_sha,
+                    "tuple":tuple.to_value(),"budget_units":WRITER_UNITS}}),
+        )?;
+        cycle
+    };
+    let authority = json!({"version":1,"owner_id":owner,"contract_sha256":contract_sha,
+        "policy_sha256":policy,"proposal_sha256":receipt["proposal"]["sha256"],
+        "tuple_id":tuple.tuple_id,"task_id":task_id,"task_sha256":task_sha,
+        "operation_id":operation});
+    let issued = {
+        crate::checkpoint(ctx.interrupted)?;
+        let _gate = ctx.gates.map(crate::storage::Gates::plan);
+        ctx.plan()?
+            .with_mixed_claim(Some(value::plan(&authority)?))
+            .execute(
+                &Request::new(Action::Claim)
+                    .with("id", task_id)
+                    .with("provider", &tuple.provider)
+                    .with("expected-task-sha256", &task_sha)
+                    .flag("json"),
+            )
+    };
+    let issued = match issued {
+        Ok(out) if out.code == 0 => value::parse(&out.stdout)?,
+        Ok(out) => {
+            return declined(
+                "mixed-claim-refused",
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            );
+        }
+        Err(e) if e.code == 130 => return Err(e.into()),
+        Err(e) => return declined("mixed-claim-refused", e.message),
+    };
+    let _lock = ctx.lock(PROGRESS)?;
+    ctx.append(
+        PROGRESS,
+        &json!({"schema":1,"kind":BOUND,"ts":value::now(),"owner_id":owner,
+            "operation_id":operation,"task_id":task_id,"lease_id":issued["lease_id"],
+            "lease_epoch":issued["lease_epoch"],"task_sha256":issued["task_sha256"]}),
+    )?;
+    Ok(Admission::Claimed {
+        cycle,
+        operation_id: operation,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_scan_covers_nested_values_and_keys() {
+        let sensitive = ["tok", "en", "\"", "=fixture"].concat();
+        assert!(scan_decoded(&json!({"outer": [sensitive]})).is_err());
+        let mut object = serde_json::Map::new();
+        object.insert(sensitive, Value::Null);
+        assert!(scan_decoded(&json!([object])).is_err());
+    }
+}

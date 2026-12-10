@@ -6814,3 +6814,316 @@ fn reviewed_assignment_without_model_takes_same_provider_operator_model() {
         row("cli-model", "cli-fb", "low", "standard")
     );
 }
+
+/// Planner fixture plus the exact writer routes and a live read-only
+/// Carbon reviewer bound to its account label.
+struct MixedHost(Planner);
+impl oms_command_plan::Services for MixedHost {
+    fn group_membership_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
+        oms_command_plan::Services::group_membership_resolver(&self.0)
+    }
+    fn supervise(
+        &self,
+        command: &oms_command_plan::services::SupervisedCommand,
+    ) -> oms_command_plan::Result<oms_command_plan::services::Execution> {
+        oms_command_plan::Services::supervise(&self.0, command)
+    }
+}
+impl Services for MixedHost {
+    fn resolve_route(
+        &self,
+        _: &Path,
+        assignment: &serde_json::Value,
+        _: &str,
+        _: &AtomicBool,
+    ) -> oms_command_autonomy::Result<oms_command_autonomy::services::ModelRoute> {
+        let provider = value::text(assignment, "provider");
+        Ok(oms_command_autonomy::services::ModelRoute {
+            provider: provider.into(),
+            model_class: "fixture".into(),
+            primary: match provider {
+                "codex" => "gpt-6-sol",
+                "claude" => "claude-opus-5-5",
+                _ => "fixture-model",
+            }
+            .into(),
+            fallback: String::new(),
+            effort: "high".into(),
+            fallback_effort: String::new(),
+        })
+    }
+    fn resolve_strict_route(
+        &self,
+        _: &Path,
+        request: &oms_command_autonomy::StrictRouteRequest<'_>,
+        _: &AtomicBool,
+    ) -> oms_command_autonomy::Result<Option<oms_command_autonomy::StrictRouteShadow>> {
+        Ok(Some(oms_command_autonomy::StrictRouteShadow::Resolved(
+            json!({"configured":{"id":"carbon"},"resolved":{"provider":request.route.provider,
+                "model":request.route.primary,"effort":null,"account":request.account,
+                "access":"read"}}),
+        )))
+    }
+    fn state_repository(
+        &self,
+        work: &Path,
+        _: &AtomicBool,
+    ) -> oms_command_autonomy::Result<PathBuf> {
+        Ok(work.to_owned())
+    }
+    fn invoke(
+        &self,
+        call: &Invocation,
+        stop: &AtomicBool,
+    ) -> oms_command_autonomy::Result<CommandResult> {
+        self.0.invoke(call, stop)
+    }
+}
+
+fn mixed_policy_fixture(budget: u64) -> serde_json::Value {
+    let tuple = |id: &str, entry: &str, provider: &str, model: &str, role: &str| {
+        json!({"tuple_id":id,"entry_id":entry,"provider":provider,"model":model,
+            "selector":model,"effort":if role == "worker" { "high" } else { "" },
+            "account":format!("acct-{provider}"),"endpoint":format!("{provider}-cli"),
+            "role":role,"access":if role == "worker" { "write" } else { "read" },
+            "destinations":[provider]})
+    };
+    json!({"version":1,"kind":oms_command_autonomy::mixed::KIND,"budget_units":budget,
+        "final_review_seats":1,
+        "writers":[tuple("w-codex","codex-sol","codex","gpt-6-sol","worker"),
+            tuple("w-claude","claude-opus","claude","claude-opus-5-5","worker")],
+        "reviewer":tuple("r-carbon","carbon","antigravity","gemini-4-carbon-high","reviewer")})
+}
+
+/// B4 package 1: the mixed owner freezes its policy, stamps the reviewed
+/// proposal, admits it only through the owner apply, reserves the exact
+/// tuple and the final review before claiming task 1, and then holds launch.
+/// Writer 2 fits the budget alone but would starve the final review.
+#[test]
+fn mixed_owner_reserves_final_review_and_holds_launch_after_one_claim() {
+    use oms_command_autonomy::mixed;
+    use oms_command_autonomy::review_allowance::{Author, Claim, Decline, Reservation, Role};
+    if scrubbed_child("mixed_owner_reserves_final_review_and_holds_launch_after_one_claim") {
+        return;
+    }
+    const TWO: &str = r#"{"tasks": [{"id": "t1", "title": "one", "brief": "Implement the first scoped task", "allowed": ["src/one.rs"], "verify": "bash tests/ok.sh", "depends": []}, {"id": "t2", "title": "two", "brief": "Implement the second scoped task", "allowed": ["src/two.rs"], "verify": "bash tests/ok.sh", "depends": []}]}"#;
+    let repo = Repo::github("git@github.com:fork-org/example-repo.git", Some(SPEC));
+    let policy = ".oms/mixed-policy.json";
+    repo.write(policy, value::pretty(&mixed_policy_fixture(6)).unwrap());
+    let host = MixedHost(repo.planner(TWO));
+    let run_file = repo.0.join(".oms/plan/autopilot-run.json");
+    let active = repo.0.join(".oms/plan/tasks.json");
+    let call = |tool: &str, args: &[&str]| {
+        let (code, out, err) = run_with_services(
+            tool,
+            &args.iter().map(OsString::from).collect::<Vec<_>>(),
+            &repo.0,
+            &AtomicBool::new(false),
+            &host,
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+        (code, text)
+    };
+    let starts = || {
+        host.0
+            .invocations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(tool, _, _)| tool.starts_with("peer-"))
+            .count()
+    };
+
+    // Opt-in input outside the v1 envelope is refused before any owner exists.
+    let (code, text) = call(
+        "autopilot",
+        &["propose", "--base", "main", "--mixed-policy", policy],
+    );
+    assert_ne!(code, 0, "{text}");
+    assert!(!run_file.exists());
+    let (code, text) = call(
+        "autopilot",
+        &[
+            "propose",
+            "--base",
+            "main",
+            "--unattended",
+            "--mixed-policy",
+            policy,
+        ],
+    );
+    assert_eq!(code, 4, "{text}");
+    let proposed = text;
+    let receipt = json_file(&run_file);
+    let owner = receipt["owner_id"].as_str().unwrap().to_owned();
+    assert_eq!(receipt["stage"], "proposal-review");
+    assert_eq!(receipt["providers"]["reviewer"], "antigravity");
+    let path = receipt["proposal"]["path"].as_str().unwrap().to_owned();
+    let sha = receipt["proposal"]["sha256"].as_str().unwrap().to_owned();
+    assert!(proposed.contains(&format!(
+        "--proposal {path} --expected-proposal-sha256 {sha}"
+    )));
+    let proposal = json_file(&path);
+    assert_eq!(proposal["mixed_execution"]["owner_id"], owner.as_str());
+    assert_eq!(
+        proposal["mixed_execution"]["policy_sha256"],
+        receipt["contract"]["mixed_execution"]["policy_sha256"]
+    );
+    assert_eq!(proposal["tasks"][0]["assignment"]["provider"], "codex");
+    assert_eq!(proposal["tasks"][1]["assignment"]["provider"], "claude");
+
+    // A policy is input only for a fresh owner; ordinary apply is refused.
+    let reviewed = [
+        "run",
+        "--proposal",
+        &path,
+        "--expected-proposal-sha256",
+        &sha,
+    ];
+    let mut replaced = reviewed.to_vec();
+    replaced.extend(["--mixed-policy", policy]);
+    let (code, text) = call("autopilot", &replaced);
+    assert_ne!(code, 0, "{text}");
+    assert!(text.contains("fresh autopilot owner"), "{text}");
+    let (code, text) = call(
+        "plan-from-spec",
+        &["--apply", &path, "--expected-proposal-sha256", &sha],
+    );
+    assert_ne!(code, 0, "{text}");
+    assert!(text.contains("ordinary apply is refused"), "{text}");
+    assert!(!active.exists());
+    // The planner never published an unstamped draft or printed an ordinary
+    // apply continuation for this owner.
+    assert!(!proposed.contains("plan-from-spec --apply"), "{proposed}");
+    let drafts = fs::read_dir(repo.0.join(".oms/plan"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.starts_with("proposal-") || name.starts_with("mixed-proposal-")
+        })
+        .collect::<Vec<_>>();
+    assert!(!drafts.is_empty());
+    for draft in &drafts {
+        assert_eq!(
+            json_file(draft)["mixed_execution"]["owner_id"],
+            owner.as_str()
+        );
+        let raw = fs::read(draft).unwrap();
+        let (code, text) = call(
+            "plan-from-spec",
+            &[
+                "--apply",
+                draft.to_str().unwrap(),
+                "--expected-proposal-sha256",
+                &value::hash(&raw),
+            ],
+        );
+        assert_ne!(code, 0, "{text}");
+        assert!(text.contains("ordinary apply is refused"), "{text}");
+    }
+    assert!(!active.exists());
+    // A stale copy restamped for another owner is not the reviewed binding.
+    let mut foreign = proposal.clone();
+    foreign["mixed_execution"]["owner_id"] = format!("owner_{}", "9".repeat(32)).into();
+    let foreign_path = ".oms/plan/foreign-mixed-proposal.json";
+    let foreign_raw = value::pretty(&foreign).unwrap();
+    repo.write(foreign_path, &foreign_raw);
+    let foreign_sha = value::hash(&foreign_raw);
+    let (code, text) = call(
+        "autopilot",
+        &[
+            "run",
+            "--proposal",
+            foreign_path,
+            "--expected-proposal-sha256",
+            &foreign_sha,
+        ],
+    );
+    assert_ne!(code, 0, "{text}");
+    assert!(!active.exists());
+    assert_eq!(starts(), 0);
+
+    let (code, text) = call("autopilot", &reviewed);
+    assert_eq!(code, 3, "{text}");
+    assert!(text.contains(mixed::TRANSPORT_UNBOUND), "{text}");
+    let parked = json_file(&run_file);
+    assert_eq!(parked["stage"], "parked");
+    assert_eq!(
+        parked["diagnostic"]["reason_code"],
+        mixed::TRANSPORT_UNBOUND
+    );
+    let plan = json_file(&active);
+    assert_eq!(plan["tasks"]["t1"]["state"], "claimed");
+    assert_eq!(plan["tasks"]["t1"]["provider"], "codex");
+    assert_eq!(
+        plan["tasks"]["t1"]["mixed_admission"]["tuple_id"],
+        "w-codex"
+    );
+    assert_eq!(plan["tasks"]["t2"]["state"], "ready");
+    assert_eq!(plan["tasks"]["t2"]["lease_epoch"], 0);
+    let rows = fs::read_to_string(repo.0.join(".oms/plan/progress.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let mixed_rows = rows
+        .iter()
+        .filter(|r| r["kind"] == "autopilot-cycle" && r.get("mixed").is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(mixed_rows.len(), 1);
+    assert_eq!(mixed_rows[0]["task_id"], "t1");
+    assert_eq!(
+        plan["tasks"]["t1"]["mixed_operation_id"],
+        mixed_rows[0]["mixed"]["operation_id"]
+    );
+    let bound = rows
+        .iter()
+        .filter(|r| r["kind"] == mixed::BOUND)
+        .collect::<Vec<_>>();
+    assert_eq!(bound.len(), 1);
+    assert_eq!(bound[0]["lease_id"], plan["tasks"]["t1"]["lease_id"]);
+    assert_eq!(starts(), 0);
+
+    // A direct Plan-run claim of the second marked task is refused.
+    let (code, text) = call("plan-run", &["--to", "claude", "--id", "t2"]);
+    assert_ne!(code, 0, "{text}");
+    assert_eq!(json_file(&active)["tasks"]["t2"], plan["tasks"]["t2"]);
+    assert_eq!(starts(), 0);
+
+    // Writer 1 leaves its claim. Writer 2 fits the budget alone, yet the
+    // reserved final-review seat would be starved: declined before claim.
+    let mut after = plan.clone();
+    after["tasks"]["t1"]["state"] = "review".into();
+    let envelope =
+        mixed::Envelope::parse(&receipt["contract"]["mixed_execution"]["policy"]).unwrap();
+    let usage = mixed::project_usage(&rows, &owner, &after, &envelope).unwrap();
+    let reservation = Reservation::fold(&rows, &owner).unwrap().unwrap();
+    let contract = envelope
+        .allowance(&owner, receipt["spec_sha256"].as_str().unwrap())
+        .unwrap();
+    let second = Claim {
+        budget_units: mixed::WRITER_UNITS,
+        writers: vec![Author::from_route(
+            Role::InFlight,
+            "claude",
+            "claude-opus-5-5",
+        )],
+    };
+    assert_eq!(
+        usage.committed().unwrap() + second.budget_units,
+        contract.budget_units
+    );
+    assert_eq!(
+        reservation.admit_writer(&contract, &usage, &second),
+        Err(Decline::FinalReviewAllowance {
+            needed: 7,
+            budget: 6
+        })
+    );
+}
