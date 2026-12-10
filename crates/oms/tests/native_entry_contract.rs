@@ -3310,6 +3310,21 @@ fn native_autopilot_reviews_and_repairs_the_exact_unattended_candidate() {
 }
 
 #[test]
+fn native_autopilot_records_an_eligible_managed_write_consultation() {
+    unattended_candidate("consult-eligible");
+}
+
+#[test]
+fn native_autopilot_holds_a_tampered_managed_write_consultation() {
+    unattended_candidate("consult-tampered");
+}
+
+#[test]
+fn native_autopilot_holds_a_managed_write_consultation_under_live_custody() {
+    unattended_candidate("consult-live");
+}
+
+#[test]
 fn native_autopilot_holds_the_second_failed_candidate() {
     unattended_candidate("second-failure");
 }
@@ -4219,6 +4234,10 @@ fn unattended_candidate(mode: &str) {
     } else {
         mode
     };
+    // A managed writer's settled request on the serial repair path: recorded
+    // eligible with zero provider calls, or held when tampered after review.
+    let consult = mode.strip_prefix("consult-").unwrap_or("");
+    let mode = if consult.is_empty() { mode } else { "pass" };
     // Cut after t2's same-base PASS is durable, before local admission starts.
     let admission_cut = mode == "fixed-admission";
     let mode = if admission_cut { "fixed-1" } else { mode };
@@ -4279,6 +4298,8 @@ def mark(event):
 # Process entry precedes stdin EOF: a child killed before its prompt ends still counts.
 mark('entry')
 prompt=sys.stdin.read()
+# Package 1 never delivers a managed write consultation question to a provider.
+assert 'Which lock guards' not in prompt
 mode=os.environ['CANDIDATE_CASE']
 role='review' if pathlib.Path(sys.argv[0]).name=='codex' else 'planner' if 'Decompose remaining work into at most' in prompt else 'worker'
 target='b.txt' if 'Write the correct result to b.txt.' in prompt else 'a.txt'
@@ -4300,6 +4321,14 @@ if pathlib.Path(sys.argv[0]).name=='codex':
     if tasks.get('t2',{}).get('state')=='done':
         assert tasks['t1']['state']=='done'
         assert prior.startswith('good') and pathlib.Path('b.txt').read_text().strip()=='good'
+    if prior=='bad' and os.environ.get('CANDIDATE_CONSULT')=='tampered':
+        for request in (owner/'.oms/artifacts').rglob('*.consult.json'):
+            request.write_text(request.read_text().replace('lock','LOCK'))
+    if prior=='bad' and os.environ.get('CANDIDATE_CONSULT')=='live':
+        # A typed marker whose process cannot be proven dead keeps writer custody.
+        markers=owner/'.oms/delegations'
+        markers.mkdir(exist_ok=True)
+        (markers/'live-writer.json').write_text(json.dumps({'schema':1,'id':'live-writer','pid':1,'task_id':'t1','lease_id':tasks['t1']['lease_id'],'access':'write'}))
     if prior=='bad':
         log.with_suffix('.driving').write_bytes((owner/'.oms/plan/autopilot-run.json').read_bytes())
         # The failing review leaves the Plan untouched until the repair claim.
@@ -4362,7 +4391,9 @@ else:
             assert 'candidate-repair-finding' in prompt and 'replace the incorrect result' in prompt, prompt
             log.with_suffix('.running').write_bytes((owner/'.oms/plan/tasks.json').read_bytes())
         file.write_text('bad\n' if prior=='a' or mode=='same-repair' else 'good\n')
-    print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'wrote the task result'}))
+    asks=prior=='a' and os.environ.get('CANDIDATE_CONSULT')
+    answer=json.dumps({'schema':1,'kind':'managed-write-consult','question':'Which lock guards a.txt?'},separators=(',',':')) if asks else 'wrote the task result'
+    print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':answer}))
 with log.open('a') as out:
     out.write(json.dumps({'role':role,'prior':prior,'outer':outer,'landings':landing_rows,'acceptances':acceptances,'states':{i:t['state'] for i,t in tasks.items()}})+'\n')
 mark('exit')
@@ -4456,6 +4487,7 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
                 ("OMS_GH_BIN", gh.to_str().unwrap()),
                 ("CANDIDATE_GIT_LOG", git_log.to_str().unwrap()),
                 ("CANDIDATE_REAL_GIT", real_git.to_str().unwrap()),
+                ("CANDIDATE_CONSULT", consult),
             ],
         )
     };
@@ -4534,6 +4566,80 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
     let owner_refs_before = (mode == "fixed-publish")
         .then(|| f.git(&["for-each-ref", "--format=%(refname) %(objectname)"]));
     let (code, out, err) = run();
+    let consults = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(f.repo.join(".oms/plan/progress.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|row| row["kind"] == "autopilot-candidate-consult-request")
+            .collect()
+    };
+    if !consult.is_empty() {
+        let recorded = consults();
+        assert_eq!(recorded.len(), 1, "{recorded:?}{out}{err}");
+        let row = &recorded[0];
+        assert_eq!(row["provider_calls"], 0);
+        assert_eq!(row["writer"]["access"], "write");
+        assert_eq!(row["binding"]["task_id"], "t1");
+        assert_eq!(row["cleanup"]["terminal"], true, "{row}");
+        let progress = std::fs::read_to_string(f.repo.join(".oms/plan/progress.jsonl")).unwrap();
+        let repair = progress
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|r| r["kind"] == "autopilot-candidate-repair-reserved")
+            .expect("the sealed repair authorization precedes the decision");
+        assert_eq!(row["repair_operation_id"], repair["operation_id"]);
+        assert_eq!(
+            row["binding"]["origin_operation_id"],
+            repair["binding"]["operation_id"]
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        if consult == "eligible" {
+            assert_eq!(row["decision"], "eligible", "{row}");
+            assert!(row["reason"].is_null(), "{row}");
+        } else {
+            // Held before the Plan Repair: the original candidate and the
+            // repair reservation stay intact and no writer returns.
+            assert_eq!(code, 3, "{out}{err}");
+            assert_eq!(row["decision"], "held", "{row}");
+            let reason = if consult == "live" {
+                "writer-custody-live"
+            } else {
+                "request-tampered"
+            };
+            assert_eq!(row["reason"], reason, "{row}");
+            let plan = read(".oms/plan/tasks.json");
+            assert_eq!(plan["tasks"]["t1"]["state"], "review", "{out}{err}");
+            assert_eq!(
+                plan["tasks"]["t1"]["lease_id"],
+                repair["binding"]["lease_id"]
+            );
+            assert!(
+                plan["tasks"]["t1"]
+                    .get("repair_count")
+                    .is_none_or(|n| n == 0)
+            );
+            let workers = calls
+                .lines()
+                .filter(|l| l.contains("\"role\": \"worker\""))
+                .count();
+            assert_eq!(workers, 1, "{calls}");
+            // The held owner parks; a plain rerun neither re-records nor calls.
+            let (again, out, err) = run();
+            assert_eq!(again, 2, "{out}{err}");
+            assert!(err.contains("receipt is parked"), "{out}{err}");
+            assert_eq!(consults().len(), 1);
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), calls);
+            assert_eq!(
+                read(".oms/plan/tasks.json")["tasks"]["t1"],
+                plan["tasks"]["t1"]
+            );
+            return;
+        }
+    } else if mode == "pass" {
+        // Ordinary repair without a request records no consultation decision.
+        assert!(consults().is_empty());
+    }
     assert_eq!(code, if success { 0 } else { 3 }, "{out}{err}");
     let rows = |path: &std::path::Path| -> Vec<serde_json::Value> {
         std::fs::read_to_string(path)

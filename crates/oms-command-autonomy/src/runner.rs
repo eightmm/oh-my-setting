@@ -1704,6 +1704,15 @@ fn inspect_delegation_markers(ctx: &Context<'_>, id: &str, lease: &str) -> Resul
     })
 }
 
+/// No live or untyped delegation marker and no open commit intent for this
+/// exact task lease; any unreadable custody evidence counts as held.
+pub(crate) fn writer_custody_released(ctx: &Context<'_>, id: &str, lease: &str) -> bool {
+    !lease.is_empty()
+        && !has_open_commit_intent(ctx, id, lease).unwrap_or(true)
+        && inspect_delegation_markers(ctx, id, lease).unwrap_or(MarkerCustody::Blocked)
+            != MarkerCustody::Blocked
+}
+
 fn operation_cleanup_complete(ctx: &Context<'_>, id: &str, op: &str) -> Result<bool> {
     if op.is_empty() {
         return Ok(false);
