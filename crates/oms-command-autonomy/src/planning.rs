@@ -93,7 +93,14 @@ pub(crate) fn invoke(
     args: Vec<OsString>,
     wall: std::time::Duration,
 ) -> Result<Output> {
-    invoke_with_wall(ctx, tool, args, ProviderWall::Pinned(wall), Vec::new())
+    invoke_with_wall(
+        ctx,
+        tool,
+        args,
+        ProviderWall::Pinned(wall),
+        Vec::new(),
+        Vec::new(),
+    )
 }
 pub(crate) fn invoke_provider(
     ctx: &Context<'_>,
@@ -102,7 +109,17 @@ pub(crate) fn invoke_provider(
     wall: ProviderWall,
     environment: Vec<(OsString, OsString)>,
 ) -> Result<Output> {
-    invoke_with_wall(ctx, tool, args, wall, environment)
+    invoke_with_wall(ctx, tool, args, wall, environment, Vec::new())
+}
+/// A provider call whose secret reaches the child only on its stdin pipe.
+pub(crate) fn invoke_provider_input(
+    ctx: &Context<'_>,
+    tool: &str,
+    args: Vec<OsString>,
+    wall: ProviderWall,
+    input: Vec<u8>,
+) -> Result<Output> {
+    invoke_with_wall(ctx, tool, args, wall, Vec::new(), input)
 }
 fn invoke_with_wall(
     ctx: &Context<'_>,
@@ -110,10 +127,12 @@ fn invoke_with_wall(
     args: Vec<OsString>,
     wall: ProviderWall,
     environment: Vec<(OsString, OsString)>,
+    input: Vec<u8>,
 ) -> Result<Output> {
     let mut command = Invocation::new(tool, &ctx.repo, args);
     command.wall = wall.outer();
     command.environment = environment;
+    command.input = input;
     if let ProviderWall::Pinned(pinned) = wall
         && PROVIDER_TOOLS.contains(&tool)
     {

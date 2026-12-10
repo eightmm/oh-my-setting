@@ -725,11 +725,8 @@ impl Executor for Native {
     }
 }
 /// Environment that only the autopilot owner process may hold.
-pub(crate) const OWNER_ONLY_ENV: [&str; 3] = [
-    "OMS_AUTOPILOT_OWNER_ID",
-    "OMS_PLAN_REPAIR_ADVICE_SHA256",
-    crate::auto_consult::CAPABILITY_ENV,
-];
+pub(crate) const OWNER_ONLY_ENV: [&str; 2] =
+    ["OMS_AUTOPILOT_OWNER_ID", "OMS_PLAN_REPAIR_ADVICE_SHA256"];
 
 impl Invocation {
     /// Owner identity and owner-settled advice never reach a child process;

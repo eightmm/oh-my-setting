@@ -1205,14 +1205,7 @@ fn managed_consult(
         call.push(key.into());
         call.push(val.into());
     }
-    let capability = consult_capability(ctx, task, &reserved)?;
-    let outcome = crate::planning::invoke_provider(
-        ctx,
-        "consult",
-        call,
-        ProviderWall::Pinned(std::time::Duration::from_secs(300)),
-        vec![(CAPABILITY_ENV.into(), capability.into())],
-    );
+    let outcome = launch_consult(ctx, task, &reserved, call);
     if let Err(error) = &outcome
         && error.code == 130
     {
@@ -1284,7 +1277,23 @@ fn managed_consult(
     }
 }
 
-const CAPABILITY_ENV: &str = "OMS_CONSULT_CAPABILITY";
+/// Start the consult service with a freshly minted capability whose nonce
+/// reaches the child only on its stdin pipe, never its environment or argv.
+fn launch_consult(
+    ctx: &Context<'_>,
+    task: &str,
+    reserved: &Value,
+    call: Vec<std::ffi::OsString>,
+) -> Result<crate::Output> {
+    let capability = consult_capability(ctx, task, reserved)?;
+    crate::planning::invoke_provider_input(
+        ctx,
+        "consult",
+        call,
+        ProviderWall::Pinned(std::time::Duration::from_secs(300)),
+        format!("{capability}\n").into_bytes(),
+    )
+}
 
 /// Mint the single-use capability for one service entry: a fresh nonce that
 /// only this owner's consult child receives, whose digest the owner records
@@ -1792,6 +1801,62 @@ mod tests {
             mutate(&mut facts);
             assert_eq!(consult_hold(&facts), Some(reason));
         }
+    }
+
+    /// The owner's consult child receives its capability nonce only on its
+    /// stdin pipe: neither its environment nor its argv carries it, and the
+    /// owner records the digest of exactly what the pipe carries.
+    #[test]
+    fn consult_capability_reaches_the_child_only_on_stdin() {
+        use std::sync::{Mutex, atomic::AtomicBool};
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<crate::services::Invocation>>);
+        impl oms_command_plan::Services for Recorder {}
+        impl crate::services::Services for Recorder {
+            fn invoke(
+                &self,
+                call: &crate::services::Invocation,
+                _: &AtomicBool,
+            ) -> Result<crate::CommandResult> {
+                self.0.lock().unwrap().push(call.clone());
+                Ok((0, Vec::new(), Vec::new()))
+            }
+        }
+        let dir = std::env::temp_dir().join(value::random("oms-consult-launch-").unwrap());
+        std::fs::create_dir_all(dir.join(".oms/plan")).unwrap();
+        let path = std::fs::canonicalize(&dir).unwrap();
+        std::fs::write(
+            path.join(".oms/plan/tasks.json"),
+            br#"{"tasks":{"t1":{"id":"t1","state":"review"}}}"#,
+        )
+        .unwrap();
+        let (stop, host) = (AtomicBool::new(false), Recorder::default());
+        let ctx = Context::new(path.clone(), path.clone(), &host, &stop).unwrap();
+        let reserved =
+            json!({"request_id":"mwc_x","lease_id":"lease","lease_epoch":3,"grant_store":"s"});
+        launch_consult(&ctx, "t1", &reserved, vec!["--auto".into()]).unwrap();
+        let recorded = host.0.lock().unwrap();
+        let [call] = recorded.as_slice() else {
+            panic!("one consult launch expected");
+        };
+        assert_eq!(call.tool, "consult");
+        let nonce = std::str::from_utf8(&call.input).unwrap().trim_end();
+        assert!(nonce.len() >= 32);
+        let record = value::parse(
+            &std::fs::read(path.join(".oms/plan/consult-capability/mwc_x.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["token_sha256"], value::hash(nonce.as_bytes()));
+        assert!(!call.environment.iter().any(|(key, val)| {
+            key == "OMS_CONSULT_CAPABILITY" || val.to_string_lossy().contains(nonce)
+        }));
+        assert!(
+            !call
+                .args
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains(nonce))
+        );
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

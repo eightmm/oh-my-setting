@@ -126,6 +126,10 @@ impl State {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .ok_or_else(|| Error::new(2, "user state root unavailable"))?;
+        Self::in_home(&home, repo)
+    }
+
+    fn in_home(home: &Path, repo: &Path) -> Result<Self> {
         let home = home.canonicalize()?;
         let meta = home.metadata()?;
         if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
@@ -495,14 +499,68 @@ pub(crate) fn run(
     automatic(&args, &state, &repo, context, origin, required_peer, None)
 }
 
-/// Environment carrying the owner's single-use consultation capability. Only
-/// the owner's own consult child receives it; every other launch strips it
-/// (process.rs and the landing verifier). It stays in the environment because
-/// the owner's launch boundary (`Invocation`) carries only arguments and
-/// environment, no inherited descriptor; a same-user reader of the child's
-/// environment could equally read the owner's records, and the nonce is
-/// single-use and bound to one reservation, revision, lease and epoch.
-pub(crate) const CAPABILITY_ENV: &str = "OMS_CONSULT_CAPABILITY";
+/// Bound on the owner's capability nonce, which reaches the service only on
+/// its stdin pipe (never its environment or argv) and is read once.
+const NONCE_BYTES: usize = 256;
+
+/// Read the owner's single-use capability nonce from stdin, once, before the
+/// service touches any record. A terminal, a closed or empty stdin, or one that
+/// does not reach end of input within ten seconds presents no nonce.
+fn owner_nonce() -> String {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::io::Errno;
+    use std::os::fd::AsFd as _;
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return String::new();
+    }
+    let fd = stdin.as_fd();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (mut raw, mut buf) = (Vec::new(), [0u8; 128]);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return String::new();
+        }
+        let wait = Timespec {
+            tv_sec: left.as_secs() as _,
+            tv_nsec: left.subsec_nanos() as _,
+        };
+        match poll(&mut [PollFd::new(&fd, PollFlags::IN)], Some(&wait)) {
+            Ok(0) => return String::new(),
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(_) => return String::new(),
+        }
+        match rustix::io::read(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) if raw.len() + n <= NONCE_BYTES => raw.extend_from_slice(&buf[..n]),
+            Err(Errno::INTR | Errno::AGAIN) => {}
+            _ => return String::new(),
+        }
+    }
+    String::from_utf8(raw)
+        .map(|nonce| nonce.trim_end_matches('\n').to_owned())
+        .unwrap_or_default()
+}
+
+// Test-only interleaving points; inert outside unit tests.
+#[cfg(test)]
+type Seam = (&'static str, Box<dyn FnOnce()>);
+#[cfg(test)]
+thread_local! {
+    static SEAMS: std::cell::RefCell<Vec<Seam>> = std::cell::RefCell::default();
+}
+
+fn seam(_point: &'static str) {
+    #[cfg(test)]
+    if let Some(hook) = SEAMS.with(|seams| {
+        let mut seams = seams.borrow_mut();
+        let at = seams.iter().position(|(point, _)| *point == _point)?;
+        Some(seams.remove(at).1)
+    }) {
+        hook();
+    }
+}
 
 /// The autopilot owner's one peer call for a settled managed writer. The owner
 /// pins the grant it recorded before dispatch and names the original writer,
@@ -510,9 +568,10 @@ pub(crate) const CAPABILITY_ENV: &str = "OMS_CONSULT_CAPABILITY";
 /// reservation, so `--to` is refused. Every outcome is typed on stdout:
 /// `declined` only when the last read of the pinned grant held no call for
 /// this request id and none was reserved after it, so none was spent; `held`
-/// when, under the dispatch lock and before any charge, the task's revision,
-/// lease or epoch no longer matches what the capability authorized; `unknown` for a
-/// reserved call without a usable settlement, an unreadable or replaced grant,
+/// when, under the dispatch lock or rechecked under the grant lock just before
+/// the charge, the task's revision, lease or epoch no longer matches what the
+/// capability authorized; `unknown` for a reserved call without a usable
+/// settlement, an unreadable or replaced grant,
 /// a changed payload under the same id, or any failure after reservation.
 fn managed(
     args: &Args,
@@ -533,7 +592,8 @@ fn managed(
     {
         return fail("managed consultation is an autopilot owner service");
     }
-    let authorized = owner_reservation(args, repo, &state.store())?;
+    let nonce = owner_nonce();
+    let authorized = owner_reservation(args, repo, &state.store(), &nonce)?;
     let pin = Managed {
         authorized,
         grant: args.required("expect-grant")?.to_owned(),
@@ -575,11 +635,11 @@ fn managed(
 /// naming exactly this request, grant store, grant, writer, current Plan,
 /// lease, epoch, task and prompt, plus the owner's single-use capability for
 /// this invocation. The capability's nonce reaches only the owner's own
-/// consult child; its record binds the current task revision and is consumed
-/// before the grant is read, so a process replaying the arguments cannot start
-/// the call. Returns what the capability authorized, rechecked under the
+/// consult child, on its stdin; its record binds the current task revision
+/// and is consumed before the grant is read, so a process replaying the
+/// arguments cannot start the call. Returns what the capability authorized, rechecked under the
 /// dispatch lock before any charge.
-fn owner_reservation(args: &Args, repo: &Path, store: &str) -> Result<Authorized> {
+fn owner_reservation(args: &Args, repo: &Path, store: &str, nonce: &str) -> Result<Authorized> {
     let refused = || Error::new(2, "managed consultation has no matching owner reservation");
     let receipt: serde_json::Value = serde_json::from_slice(
         &storage::read(repo, Path::new(".oms/plan/autopilot-run.json"), false)
@@ -648,7 +708,7 @@ fn owner_reservation(args: &Args, repo: &Path, store: &str) -> Result<Authorized
     {
         return Err(refused());
     }
-    consume_capability(repo, owner, id, &revision, reserved).map_err(|_| refused())?;
+    consume_capability(repo, owner, id, &revision, reserved, nonce).map_err(|_| refused())?;
     Ok(Authorized {
         base: base.to_owned(),
         revision,
@@ -690,15 +750,18 @@ fn jsonl(repo: &Path, path: &str) -> Result<Vec<serde_json::Value>> {
 /// is opened once, without following links, inside the owner-private
 /// directory; owner, mode and type come from the opened descriptor and the
 /// record is read from it. A caller without the nonce touches nothing. With
-/// it, that same file is renamed away (its identity checked) before the
-/// binding is compared and before any grant access, so one capability opens
-/// at most one service entry.
+/// it, the entry is renamed to a consumed name and removed only when that
+/// name still holds the very file that was read; a record the owner put in
+/// its place meanwhile is linked back under its name and never deleted. This happens before
+/// the binding is compared and before any grant access, so one capability
+/// opens at most one service entry.
 fn consume_capability(
     repo: &Path,
     owner: &str,
     id: &str,
     revision: &str,
     reserved: &serde_json::Value,
+    presented: &str,
 ) -> Result<()> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
     use std::io::Read as _;
@@ -746,8 +809,11 @@ fn consume_capability(
     if !private(&held, FileType::RegularFile) || held.st_size as u64 > RECORD_BYTES {
         return Err(refused());
     }
+    // The descriptor stays open until the identity check below, so the
+    // record's inode cannot be freed and reused by a replacement meanwhile.
+    let mut file = std::fs::File::from(file);
     let mut raw = Vec::new();
-    std::fs::File::from(file)
+    (&mut file)
         .take(RECORD_BYTES + 1)
         .read_to_end(&mut raw)
         .map_err(|_| refused())?;
@@ -755,17 +821,34 @@ fn consume_capability(
         return Err(refused());
     }
     let record: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| refused())?;
-    let presented = std::env::var(CAPABILITY_ENV).unwrap_or_default();
     if presented.len() < 32 || record["token_sha256"] != storage::hash(presented.as_bytes()) {
         return Err(refused());
     }
+    seam("capability-read");
     // The nonce holder spends the capability even when its binding is stale.
     let consumed = format!("{id}.{}.consumed", std::process::id());
     rustix::fs::renameat(&dir, name.as_str(), &dir, consumed.as_str()).map_err(|_| refused())?;
     let moved = rustix::fs::statat(&dir, consumed.as_str(), AtFlags::SYMLINK_NOFOLLOW);
+    if !moved.is_ok_and(|m| (m.st_dev, m.st_ino) == (held.st_dev, held.st_ino)) {
+        // A replacement took the name after the read: restore it unless a
+        // newer record already holds the name (link never replaces), and
+        // spend nothing.
+        if rustix::fs::linkat(
+            &dir,
+            consumed.as_str(),
+            &dir,
+            name.as_str(),
+            AtFlags::empty(),
+        )
+        .is_ok()
+        {
+            let _ = rustix::fs::unlinkat(&dir, consumed.as_str(), AtFlags::empty());
+        }
+        return Err(refused());
+    }
     let _ = rustix::fs::unlinkat(&dir, consumed.as_str(), AtFlags::empty());
-    if !moved.is_ok_and(|m| (m.st_dev, m.st_ino) == (held.st_dev, held.st_ino))
-        || record["owner_id"] != owner
+    drop(file);
+    if record["owner_id"] != owner
         || record["request_id"] != id
         || record["task_revision"] != revision
         || ["lease_id", "lease_epoch", "grant_store"]
@@ -1018,6 +1101,7 @@ fn automatic(
     // A managed call's physical operation id is minted here, recorded with the
     // reservation and passed to the launcher, so usage joins the owner rows.
     let physical = managed.map(|_| crate::id("op_")).transpose()?;
+    seam("before-charge");
     state.update(context.interrupted, |current| {
         if !current.enabled || current.id != grant.id {
             return fail("consultation grant revoked");
@@ -1028,6 +1112,16 @@ fn automatic(
                 m.reserved.set(true);
             }
             return fail("consultation already reserved; the outcome is unknown");
+        }
+        // Under the grant lock, immediately before the charge, the task must
+        // still carry the binding being recorded and the one authorized.
+        if let Some(m) = managed
+            && !plan_snapshot(repo, task_id).is_ok_and(|(plan, revision, _, task)| {
+                plan == plan_id && revision == task_sha && m.authorized.current(&revision, &task)
+            })
+        {
+            m.drifted.set(true);
+            return fail("the task's revision, lease or epoch changed before the call");
         }
         current.admit(origin)?;
         if current.calls.iter().any(|c| c.result.is_none()) {
@@ -1224,5 +1318,154 @@ mod tests {
         assert!(grant.admit(Some(returning)).is_err());
         assert!(grant.admit(None).is_err());
         assert!(grant.held_returns().is_empty());
+    }
+
+    fn scratch() -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let root = std::env::temp_dir().join(crate::id("oms-consult-").unwrap());
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    fn private_record(path: &Path, value: &serde_json::Value) {
+        use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+        let _ = std::fs::remove_file(path);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(&serde_json::to_vec(value).unwrap())
+            .unwrap();
+    }
+
+    fn at_seam(point: &'static str, hook: impl FnOnce() + 'static) {
+        SEAMS.with(|seams| seams.borrow_mut().push((point, Box::new(hook))));
+    }
+
+    /// A record the owner puts in place between the service's read and its
+    /// consume is never deleted by the old nonce: the service refuses and the
+    /// replacement stays under its name; an unreplaced record is spent once.
+    #[test]
+    fn an_old_nonce_never_deletes_a_replacement_record() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = scratch();
+        let dir = root.join(".oms/plan/consult-capability");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("mwc_x.json");
+        let nonce = "n".repeat(32);
+        let reserved =
+            serde_json::json!({"lease_id":"lease","lease_epoch":3,"grant_store":"store"});
+        let record = |presented: &str| {
+            serde_json::json!({"owner_id":"owner_x","request_id":"mwc_x",
+                "token_sha256":storage::hash(presented.as_bytes()),"task_revision":"rev",
+                "lease_id":"lease","lease_epoch":3,"grant_store":"store"})
+        };
+        let consume = || consume_capability(&root, "owner_x", "mwc_x", "rev", &reserved, &nonce);
+        let entries = || std::fs::read_dir(&dir).unwrap().count();
+        private_record(&path, &record(&nonce));
+        let replacement = record(&"r".repeat(32));
+        let (target, fresh) = (path.clone(), replacement.clone());
+        at_seam("capability-read", move || private_record(&target, &fresh));
+        assert!(consume().is_err());
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(kept, replacement);
+        assert_eq!(entries(), 1);
+        private_record(&path, &record(&nonce));
+        assert!(consume().is_ok());
+        assert_eq!(entries(), 0);
+        assert!(consume().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    struct NoLaunch;
+    impl crate::process::Executor for NoLaunch {
+        fn execute(
+            &self,
+            _: crate::process::Invocation,
+            _: &AtomicBool,
+        ) -> Result<crate::process::Completed> {
+            fail("unit tests launch no provider")
+        }
+    }
+
+    /// The task's lease is released after the dispatch-lock snapshot and
+    /// before the grant lock: the managed call holds and no slot is spent.
+    #[test]
+    fn a_lease_released_before_the_charge_spends_no_slot() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = scratch();
+        let (home, repo) = (root.join("home"), root.join("repo"));
+        for dir in [&home, &repo.join(".git"), &repo.join(".oms/plan")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let plan = repo.join(".oms/plan/tasks.json");
+        let tasks = |lease: &str| {
+            serde_json::to_vec(
+                &serde_json::json!({"plan_id":format!("plan_{}", "a".repeat(32)),
+                "tasks":{"task":{"id":"task","state":"review","lease_id":lease,"lease_epoch":3}}}),
+            )
+            .unwrap()
+        };
+        std::fs::write(&plan, tasks("lease")).unwrap();
+        let state = State::in_home(&home, &repo).unwrap();
+        let stop = AtomicBool::new(false);
+        state
+            .update(&stop, |grant| {
+                *grant = Grant {
+                    id: "grant_x".into(),
+                    enabled: true,
+                    targets: vec!["claude:model=fixture".into()],
+                    max_calls: 2,
+                    calls: Vec::new(),
+                };
+                Ok(())
+            })
+            .unwrap();
+        let (_, revision, _, _) = plan_snapshot(&repo, "task").unwrap();
+        let pin = Managed {
+            authorized: Authorized {
+                base: "a".repeat(40),
+                revision,
+                lease: "lease".into(),
+                epoch: 3,
+            },
+            grant: "grant_x".into(),
+            writer: "codex".into(),
+            unspent: std::cell::Cell::new(false),
+            reserved: std::cell::Cell::new(false),
+            drifted: std::cell::Cell::new(false),
+            operation: std::cell::RefCell::new(None),
+        };
+        let mut args = Args::default();
+        for (key, value) in [
+            ("request-id", "mwc_x"),
+            ("task-id", "task"),
+            ("prompt", "Which lock?"),
+        ] {
+            args.set_value(key, value);
+        }
+        let released = tasks("other");
+        at_seam("before-charge", move || {
+            std::fs::write(plan, released).unwrap()
+        });
+        let context = Context {
+            cwd: &repo,
+            source: &repo,
+            interrupted: &stop,
+            executor: &NoLaunch,
+            heartbeat: None,
+        };
+        assert!(automatic(&args, &state, &repo, &context, None, None, Some(&pin)).is_err());
+        assert!(pin.drifted.get() && pin.unspent.get() && !pin.reserved.get());
+        assert!(state.read().unwrap().calls.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

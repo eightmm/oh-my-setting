@@ -23,6 +23,9 @@ pub struct Invocation {
     pub wall: Duration,
     pub output_limit: usize,
     pub environment: Vec<(OsString, OsString)>,
+    /// Bytes written to the child's stdin pipe, then closed; secrets the child
+    /// needs go here, never into its environment or argv.
+    pub input: Vec<u8>,
 }
 #[derive(Clone, Debug)]
 pub struct ModelRoute {
@@ -197,6 +200,7 @@ impl Invocation {
             wall: Duration::from_secs(1800),
             output_limit: 8 * 1024 * 1024,
             environment: vec![],
+            input: vec![],
         }
     }
 }

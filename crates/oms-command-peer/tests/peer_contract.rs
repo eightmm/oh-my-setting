@@ -503,6 +503,7 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
         "private",
         &[
             ("OMS_AUTOPILOT_OWNER_ID", "owner_fixture"),
+            // A leaked copy of the nonce in the environment is not authority.
             ("OMS_CONSULT_CAPABILITY", NONCE),
             // An ordinary consult from the writer's own provider.
             ("OMS_AGENT", "codex"),
@@ -596,7 +597,15 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                     .unwrap();
             };
             let capability = |id: &str, revision: &str| capability_for(id, revision, NONCE);
-            let call = |id: &str, prompt: &str, grant: &str, writer: &str| {
+            // The owner hands the nonce to the service only on its stdin pipe.
+            let call_as = |nonce: &str, id: &str, prompt: &str, grant: &str, writer: &str| {
+                let (read, write) = rustix::pipe::pipe().unwrap();
+                assert_eq!(
+                    rustix::io::write(&write, nonce.as_bytes()).unwrap(),
+                    nonce.len()
+                );
+                drop(write);
+                rustix::stdio::dup2_stdin(&read).unwrap();
                 run(&[
                     "--auto",
                     "--request-id",
@@ -610,6 +619,9 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                     "--exclude-provider",
                     writer,
                 ])
+            };
+            let call = |id: &str, prompt: &str, grant: &str, writer: &str| {
+                call_as(NONCE, id, prompt, grant, writer)
             };
             let managed = |id: &str, prompt: &str, grant: &str, writer: &str| {
                 capability(id, &revision());
@@ -703,8 +715,17 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
             let intact = fs::read(&record).unwrap();
             refused("mwc_m1", "Which lock?", &grant, "codex");
             assert_eq!(fs::read(&record).unwrap(), intact);
+            // The matching nonce in the service's environment, with nothing
+            // on its stdin, opens nothing either.
             capability("mwc_m1", &revision());
             let intact = fs::read(&record).unwrap();
+            assert_eq!(
+                std::env::var("OMS_CONSULT_CAPABILITY").as_deref(),
+                Ok(NONCE)
+            );
+            let (code, _, _) = call_as("", "mwc_m1", "Which lock?", &grant, "codex");
+            assert_ne!(code, 0);
+            assert_eq!(fs::read(&record).unwrap(), intact);
             fs::set_permissions(record.parent().unwrap(), fs::Permissions::from_mode(0o755))
                 .unwrap();
             refused("mwc_m1", "Which lock?", &grant, "codex");
