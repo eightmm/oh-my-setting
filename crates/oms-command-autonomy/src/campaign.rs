@@ -3,6 +3,7 @@ use crate::cli::Args;
 use crate::planning::{ProviderWall, artifact, invoke, invoke_provider, scan, strings};
 use crate::storage::{Context, MAX_FILE};
 use crate::{Error, Output, Result, checkpoint, require, value, verify};
+use oms_command_plan::repository::GitOutput;
 use oms_command_plan::services::SupervisedCommand;
 use oms_command_plan::storage::Store;
 use oms_command_telemetry::store::campaign as shared_campaign;
@@ -644,6 +645,14 @@ fn remaining(deadline: i64) -> Option<Duration> {
     let seconds = deadline.saturating_sub(current_time());
     (seconds > 0).then(|| Duration::from_secs(seconds as u64))
 }
+/// A patch-fed Git child that exited 130 was cancelled, even before it read
+/// the patch: abort as an interrupt does, never recording a candidate verdict.
+fn uncancelled(output: GitOutput) -> Result<GitOutput> {
+    if output.code == 130 {
+        return Err(Error::new(130, "autonomy command interrupted"));
+    }
+    Ok(output)
+}
 fn deadline_verdict() -> Value {
     json!({"verdict": "timeout", "reason": "campaign-deadline"})
 }
@@ -673,7 +682,7 @@ fn evaluate(
         "campaign artifact digest mismatch",
     )?;
     let git = ctx.plan()?;
-    let parsed = git.git().output(
+    let parsed = uncancelled(git.git().output(
         &[
             "apply".as_ref(),
             "--numstat".as_ref(),
@@ -683,7 +692,7 @@ fn evaluate(
         Some(&data),
         &[],
         MAX_FILE,
-    )?;
+    )?)?;
     if parsed.code != 0 {
         return Ok(json!({"verdict": "error", "reason": "patch does not parse"}));
     }
@@ -746,12 +755,12 @@ fn evaluate(
             git.text(&["rev-parse", "HEAD"])? == value::text(manifest, "base"),
             "scratch base differs from campaign",
         )?;
-        let applied = git.output(
+        let applied = uncancelled(git.output(
             &["apply".as_ref(), "--binary".as_ref(), "-".as_ref()],
             Some(&data),
             &[],
             MAX_FILE,
-        )?;
+        )?)?;
         if applied.code != 0 {
             return Ok(json!({"verdict": "error", "reason": "patch does not apply"}));
         }
