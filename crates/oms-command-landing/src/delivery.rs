@@ -74,6 +74,157 @@ pub(crate) fn state_directory(git: &Git<'_>) -> Result<PathBuf> {
         .join("oh-my-setting/land")
         .join(format!("{name}-{crc}-{size}")))
 }
+
+/// The newest merged PR's unfinished installation. Not `.json`, so no
+/// receipt scan reads it.
+const PENDING_INSTALL: &str = "pending-install.record";
+const INSTALL_ATTEMPTS: usize = 3;
+
+/// Best effort: the merge already happened, so a lost record only forgoes the retry.
+fn record_pending_install(r: &Run<'_>, sha: &str) -> Option<String> {
+    let path = r.directory.join(PENDING_INSTALL);
+    let record = obj([
+        ("schema", 1usize.into()),
+        ("sha", sha.into()),
+        ("remote", r.remote.into()),
+        ("target", r.target.into()),
+        ("destination", r.destination.into()),
+        ("attempts", 0usize.into()),
+    ]);
+    let written = storage::read_external(&path, true).and_then(|old| {
+        let present = std::fs::symlink_metadata(&path).is_ok();
+        storage::write_external(
+            &path,
+            present.then_some(old.as_slice()),
+            &record.json(false)?,
+            r.c.interrupted,
+        )
+    });
+    written
+        .err()
+        .map(|e| format!("land: installation will not be retried: {}\n", e.message))
+}
+
+/// Retry the installation a merged `land --pr` deferred or failed, only for a
+/// merge commit that is still the live target tip with full CI. Cancellation
+/// returns 130 and leaves the record byte-identical.
+pub fn retry_pending_install(
+    repo: &Path,
+    source: &Path,
+    interrupted: &AtomicBool,
+    services: &dyn crate::Services,
+) -> Result<()> {
+    let result = retry_install(repo, source, interrupted, services);
+    // Shared helpers report a cancelled subprocess with their own codes.
+    crate::check(interrupted)?;
+    result
+}
+fn retry_install(
+    repo: &Path,
+    source: &Path,
+    interrupted: &AtomicBool,
+    services: &dyn crate::Services,
+) -> Result<()> {
+    parent()?;
+    let _groups = storage::with_group_resolver(
+        services
+            .plan()
+            .and_then(|plan| plan.group_membership_resolver()),
+    );
+    let root = Git::root(repo, interrupted)?;
+    let git = Git::new(&root, interrupted);
+    let directory = state_directory(&git)?;
+    let path = directory.join(PENDING_INSTALL);
+    if std::fs::symlink_metadata(&path).is_err() {
+        return Ok(());
+    }
+    // A running land owns the store; the next sweep retries.
+    let _active = match storage::file_lock(&directory.join("active"))?.try_acquire() {
+        Ok(guard) => guard,
+        Err(oms_lock::Error::Busy) => return Ok(()),
+        Err(e) => return Err(Error::new(e.exit_code(), e.to_string())),
+    };
+    let raw = storage::read_external(&path, false)?;
+    let drop_record = || -> Result<()> {
+        crate::check(interrupted)?;
+        Ok(std::fs::remove_file(&path)?)
+    };
+    let Ok(mut record) = V::parse(&raw) else {
+        return drop_record();
+    };
+    let (sha, remote, target, destination) = (
+        string(&record, "sha"),
+        string(&record, "remote"),
+        string(&record, "target"),
+        string(&record, "destination"),
+    );
+    let attempts = (0..INSTALL_ATTEMPTS).find(|n| record.get("attempts") == &(*n).into());
+    let Some(attempts) = attempts.filter(|_| {
+        record.get("schema") == &1usize.into()
+            && crate::hex(&sha, 40)
+            && !destination.is_empty()
+            && !remote.is_empty()
+            && !remote.starts_with('-')
+            && remote
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && !target.is_empty()
+            && !target.starts_with('-')
+    }) else {
+        return drop_record();
+    };
+    if !git.succeeds(&["check-ref-format", &format!("refs/heads/{target}")])? {
+        return drop_record();
+    }
+    if git.text(&["remote", "get-url", "--push", "--all", &remote])? != destination {
+        return drop_record();
+    }
+    if crate::review::remote_tip(&git, &destination, &target)?.as_deref() != Some(sha.as_str()) {
+        return drop_record();
+    }
+    let c = Context {
+        cwd: &root,
+        source,
+        interrupted,
+        services,
+        relay_receipt: std::cell::RefCell::new(None),
+    };
+    let mut full = false;
+    for event in ["push", "workflow_dispatch"] {
+        if let Some(run) = ci::latest(&c, &destination, &sha, &target, event)?
+            && ci::conclusion(&run, &sha)? == "success"
+        {
+            let details = ci::run_details(&c, &destination, run.get("databaseId"), &sha)?;
+            if ci::full_scope(&details, &sha).is_ok_and(|scope| scope == "full") {
+                full = true;
+                break;
+            }
+        }
+    }
+    if !full || crate::review::remote_tip(&git, &destination, &target)?.as_deref() != Some(&sha) {
+        return Ok(());
+    }
+    crate::check(interrupted)?;
+    let row = obj([
+        ("sha", sha.as_str().into()),
+        ("merge", obj([("commit", sha.as_str().into())])),
+    ]);
+    let installed = services.after_land(&root, &row, interrupted);
+    crate::check(interrupted)?;
+    match installed {
+        Ok(update) if update.get("rc") == &0usize.into() => return drop_record(),
+        Ok(update) if update.get("rc") == &130usize.into() => {
+            return Err(Error::new(130, "installation interrupted"));
+        }
+        Err(e) if e.code == 130 => return Err(e),
+        _ => {}
+    }
+    if attempts + 1 >= INSTALL_ATTEMPTS {
+        return drop_record();
+    }
+    record.set("attempts", attempts + 1);
+    storage::write_external(&path, Some(&raw), &record.json(false)?, interrupted)
+}
 pub(crate) fn pr_request_parts<'a>(
     destination: &'a str,
     remote: &'a str,
@@ -2238,6 +2389,12 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
                 ])
                 .unwrap_or(false);
     }
+    // Every installation this land owes is recorded before it can be lost, so
+    // the hourly tick can retry it; a newer land overwrites the record.
+    let mut unrecorded = None;
+    if !o.has("no-update") && crate::hex(&merge_commit, 40) {
+        unrecorded = record_pending_install(r, &merge_commit);
+    }
     if o.has("no-update") {
         row.set(
             "update",
@@ -2255,14 +2412,21 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         let update = c.services.after_land(r.repo, row, c.interrupted)?;
         row.set("update", update);
         if row.get("update").get("rc") != &0usize.into() {
-            return finish(
+            let mut output = finish(
                 r.receipt,
                 row,
                 "failed",
                 "merged; installation failed or was deferred",
                 c,
-            )
-            .map(Pass::Done);
+            )?;
+            output
+                .stderr
+                .extend(unrecorded.unwrap_or_default().into_bytes());
+            return Ok(Pass::Done(output));
+        }
+        // Installed or not applicable: nothing is owed.
+        if unrecorded.is_none() {
+            let _ = std::fs::remove_file(r.directory.join(PENDING_INSTALL));
         }
     } else {
         row.set(
@@ -2279,6 +2443,11 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         None => format!("merged PR #{number} ({method}) after exact-SHA CI"),
     };
     let mut output = finish(r.receipt, row, "passed", &message, c)?;
+    if row.get("update").get("rc") != &0usize.into() {
+        output
+            .stderr
+            .extend(unrecorded.unwrap_or_default().into_bytes());
+    }
     tail(r, &mut output)?;
     Ok(Pass::Done(output))
 }

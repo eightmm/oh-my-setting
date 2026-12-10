@@ -247,7 +247,13 @@ fn child_entry() {
             let _ = fs::write(marker.with_extension("ack"), "");
         });
     }
-    let (code, out, err) = if tool == "exact-ci-observation" {
+    let (code, out, err) = if tool == "retry-install" {
+        match oms_command_landing::delivery::retry_pending_install(&cwd, &cwd, &flag, &TestServices)
+        {
+            Ok(()) => (0, vec![], vec![]),
+            Err(e) => (e.code, vec![], e.message.into_bytes()),
+        }
+    } else if tool == "exact-ci-observation" {
         let identity = V::parse(args[0].to_str().unwrap().as_bytes()).unwrap();
         match oms_command_landing::ci::observe_attempt(&cwd, &cwd, &identity, &flag)
             .and_then(|v| v.json(false).map_err(oms_command_landing::Error::from))
@@ -616,8 +622,31 @@ impl Services for TestServices {
         }
         Ok(())
     }
-    fn after_land(&self, _: &Path, _: &V, _: &AtomicBool) -> oms_command_landing::Result<V> {
-        Ok(obj([("rc", 0usize.into())]))
+    /// `OMS_CT_INSTALL_LOG` records each installed commit and checkout,
+    /// `OMS_CT_INSTALL_RC` sets the installer's rc, and `OMS_CT_INSTALL_CANCEL`
+    /// cancels it with an error, or with success when set to `ok`.
+    fn after_land(
+        &self,
+        repo: &Path,
+        row: &V,
+        interrupted: &AtomicBool,
+    ) -> oms_command_landing::Result<V> {
+        if let Some(log) = std::env::var_os("OMS_CT_INSTALL_LOG") {
+            let commit = row.get("merge").get("commit").py();
+            RecordingServices(log.into()).log(format!("{commit} {}", repo.display()));
+        }
+        if let Some(cancel) = std::env::var_os("OMS_CT_INSTALL_CANCEL") {
+            interrupted.store(true, Ordering::Release);
+            if cancel == "ok" {
+                return Ok(obj([("rc", 0usize.into())]));
+            }
+            return Err(oms_command_landing::Error::new(
+                2,
+                "fixture installer cancelled",
+            ));
+        }
+        let rc = std::env::var("OMS_CT_INSTALL_RC").map_or(0, |rc| rc.parse::<usize>().unwrap());
+        Ok(obj([("rc", rc.into())]))
     }
 }
 
@@ -7913,7 +7942,12 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
             "bash scripts/check.sh --parallel",
             "--ignore-siblings",
         ];
-        let env = [("OMS_GH_BIN", gh.to_str().unwrap())];
+        let installs = iso.home.path().join("installs.log");
+        // The draft run's installer fails, so its merge owes an installation.
+        let env = [
+            ("OMS_GH_BIN", gh.to_str().unwrap()),
+            ("OMS_CT_INSTALL_RC", if draft { "2" } else { "0" }),
+        ];
         if moved {
             fs::write(iso.home.path().join("gh.pr.moved"), "").expect("moved flag");
         } else {
@@ -7956,7 +7990,7 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
             fs::write(iso.home.path().join("gh.pr.jobs99.next"), &settled).expect("settled jobs");
         }
         let r = iso.run_with_services("land", &repo, &args, &env);
-        assert_eq!(r.0, 0, "{r:?}");
+        assert_eq!(r.0, i32::from(draft), "{r:?}");
         let calls = fs::read_to_string(&log).expect("gh log");
         assert!(calls.contains("--squash --delete-branch"), "{calls}");
         assert_eq!(calls.contains("pr ready"), draft, "{calls}");
@@ -7991,8 +8025,13 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
                 "{status}"
             );
         } else {
-            assert_eq!(row.get("update").get("rc"), &0usize.into(), "{status}");
-            assert_eq!(row.get("state").text(), Some("passed"), "{status}");
+            let (rc, state) = if draft {
+                (2usize, "failed")
+            } else {
+                (0, "passed")
+            };
+            assert_eq!(row.get("update").get("rc"), &rc.into(), "{status}");
+            assert_eq!(row.get("state").text(), Some(state), "{status}");
             assert_eq!(row.get("push").get("moved"), &1usize.into(), "{status}");
             let merged = row.get("merge").get("commit").text().unwrap_or_default();
             assert_eq!(row.get("merge").get("state").text(), Some("MERGED"));
@@ -8001,6 +8040,107 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
                 row.get("push").get("base").text().unwrap_or_default()
             );
         }
+        // The owed installation is one record in the land store, never a receipt.
+        let store = iso.home.path().join(".local/state/oh-my-setting/land");
+        let store = fs::read_dir(store).unwrap().next().unwrap().unwrap().path();
+        let record = store.join("pending-install.record");
+        if !moved && !draft {
+            assert!(!record.exists(), "installed land owes nothing");
+            continue;
+        }
+        let sha = row.get("merge").get("commit").text().unwrap().to_owned();
+        let saved = fs::read(&record).expect("owed installation recorded");
+        let pending = V::parse(&saved).unwrap();
+        assert_eq!(pending.get("sha").text(), Some(sha.as_str()));
+        assert_eq!(pending.get("attempts"), &0usize.into());
+        let retry = |cwd: &Path, extra: &[(&str, &str)]| {
+            let mut env = vec![
+                ("OMS_GH_BIN", gh.to_str().unwrap()),
+                ("OMS_CT_INSTALL_LOG", installs.to_str().unwrap()),
+            ];
+            env.extend_from_slice(extra);
+            iso.run_env("retry-install", cwd, &[], &env)
+        };
+        let installed = || fs::read_to_string(&installs).unwrap_or_default();
+        if draft {
+            // A tip that moved past the merge drops the record without installing.
+            let tree = iso.git_out(&bare, &["rev-parse", &format!("{sha}^{{tree}}")]);
+            let next = iso.git_out(
+                &bare,
+                &[
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &sha,
+                    "-m",
+                    "advance",
+                ],
+            );
+            iso.git(&bare, &["update-ref", "refs/heads/main", &next]);
+            assert_eq!(retry(&repo, &[]).0, 0);
+            assert!(!record.exists() && installed().is_empty());
+            continue;
+        }
+        // Without full CI for the exact merge commit the record waits unchanged.
+        let subdirectory = repo.join("scripts");
+        let r = retry(&subdirectory, &[]);
+        assert_eq!(r.0, 0, "{r:?}");
+        assert_eq!(fs::read(&record).unwrap(), saved);
+        assert!(installed().is_empty());
+        fs::write(iso.home.path().join("gh.pr.pushci"), "").unwrap();
+        let jobs = ["lint", "focused", "gate", "native (ubuntu-latest, copy)"]
+            .map(|name| {
+                format!(r#"{{"name":"{name}","status":"completed","conclusion":"success"}}"#)
+            })
+            .join(",");
+        fs::write(
+            iso.home.path().join("gh.pr.jobs98"),
+            format!(r#"{{"status":"completed","conclusion":"success","headSha":"{sha}","jobs":[{jobs}]}}"#),
+        )
+        .unwrap();
+        // Cancellation during the installer keeps the record byte-identical,
+        // whether the installer then fails or reports success.
+        for cancel in ["error", "ok"] {
+            let r = retry(&repo, &[("OMS_CT_INSTALL_CANCEL", cancel)]);
+            assert_eq!(r.0, 130, "{r:?}");
+            assert_eq!(fs::read(&record).unwrap(), saved);
+        }
+        // A linked worktree reaches the same record; a failure counts an attempt.
+        let linked = iso.home.path().join("linked");
+        iso.git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().unwrap(),
+            ],
+        );
+        std::os::unix::fs::symlink(repo.join("github.com"), linked.join("github.com")).unwrap();
+        let r = retry(&linked, &[("OMS_CT_INSTALL_RC", "2")]);
+        assert_eq!(r.0, 0, "{r:?}");
+        assert_eq!(
+            V::parse(&fs::read(&record).unwrap())
+                .unwrap()
+                .get("attempts"),
+            &1usize.into()
+        );
+        // Full CI at the live tip installs that commit once from a subdirectory.
+        let r = retry(&subdirectory, &[]);
+        assert_eq!(r.0, 0, "{r:?}");
+        assert!(!record.exists());
+        // Every attempt installs that commit into the resolved root, never a subdirectory.
+        let linked = linked.canonicalize().unwrap();
+        let (repo, linked) = (repo.display(), linked.display());
+        assert_eq!(
+            installed(),
+            format!("{sha} {repo}\n{sha} {repo}\n{sha} {linked}\n{sha} {repo}\n")
+        );
     }
 }
 

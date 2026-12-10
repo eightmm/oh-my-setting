@@ -3403,6 +3403,15 @@ impl CollabServices<'_> {
             artifacts("resolve-superseded", "superseded");
         let (artifact_resolve_rc, artifacts_resolved) = artifacts("resolve-recovered", "recovered");
 
+        // A merged PR's owed installation; only cancellation stops the sweep.
+        check()?;
+        if let Err(error) =
+            oms_command_landing::delivery::retry_pending_install(repo, source, stop, &self.control)
+            && error.code == 130
+        {
+            return Err(error.message);
+        }
+
         // Stale one-shot failures.
         check()?;
         let ledger = |args: &[&str]| {
