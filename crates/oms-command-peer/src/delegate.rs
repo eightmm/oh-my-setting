@@ -2236,10 +2236,10 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         compiled.index(&mut index);
     }
     if let Some(call) = &mixed_call {
-        index.set(
-            "served_family",
-            call.served_family.get().map_or(V::Null, V::from),
-        );
+        // Unknown authorship records no served family at all.
+        if let Some(family) = call.served_family.get() {
+            index.set("served_family", family);
+        }
         index.set("served_call_id", V::from(call.call_id.borrow().as_str()));
     }
     if let Some(plan) = &plan {

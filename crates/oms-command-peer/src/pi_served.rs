@@ -10,10 +10,13 @@ fn text(row: &Value, key: &str) -> Option<String> {
     row.get(key)?.as_string()?.to_str_checked()
 }
 
+/// The `(api, provider, model)` a message reports; `api` names Pi's adapter.
+type Served = (String, String, String);
+
 struct Turn {
-    /// The final reply's own backend/model pair, never inherited.
-    reply: Option<(String, String)>,
-    pairs: Vec<(Option<String>, Option<String>)>,
+    /// The final reply's own adapter/backend/model, never inherited.
+    reply: Option<Served>,
+    pairs: Vec<(Option<String>, Option<String>, Option<String>)>,
     /// Pi settled the session, not aborted, after the final `agent_end`.
     settled: bool,
     /// Some message reported another responding model or a fallback.
@@ -83,9 +86,13 @@ fn turn(raw: &[u8]) -> Option<Turn> {
             messages.extend(all.iter());
         }
         for message in messages {
-            let (provider, model) = (text(message, "provider"), text(message, "model"));
-            if provider.is_some() || model.is_some() {
-                pairs.push((provider, model));
+            let (api, provider, model) = (
+                text(message, "api"),
+                text(message, "provider"),
+                text(message, "model"),
+            );
+            if message.get("api").is_some() || provider.is_some() || model.is_some() {
+                pairs.push((api, provider, model));
             }
             fallback |= fell_back(message);
         }
@@ -121,9 +128,18 @@ fn turn(raw: &[u8]) -> Option<Turn> {
         .iter()
         .filter(|part| text(part, "type").as_deref() == Some("text"))
         .try_for_each(|part| text(part, "text").map(drop))?;
-    let reply = text(reply, "provider")
-        .zip(text(reply, "model"))
-        .filter(|(provider, model)| !provider.is_empty() && !model.is_empty());
+    let reply = match (
+        text(reply, "api"),
+        text(reply, "provider"),
+        text(reply, "model"),
+    ) {
+        (Some(api), Some(provider), Some(model))
+            if !api.is_empty() && !provider.is_empty() && !model.is_empty() =>
+        {
+            Some((api, provider, model))
+        }
+        _ => None,
+    };
     Some(Turn {
         reply,
         pairs,
@@ -132,42 +148,74 @@ fn turn(raw: &[u8]) -> Option<Turn> {
     })
 }
 
-/// The served `(provider, model)` pair only for a settled completed turn
+/// The served `(api, provider, model)` only for a settled completed turn
 /// whose final reply names it itself, whose every reporting row, including
-/// any retried run, names the same pair, and with no fallback.
-pub(crate) fn served_pair(raw: &[u8]) -> Option<(String, String)> {
+/// any retried run, names the same triple, and with no fallback.
+pub(crate) fn served_pair(raw: &[u8]) -> Option<Served> {
     let turn = turn(raw)?;
-    let pair = turn.reply.filter(|_| turn.settled && !turn.fallback)?;
+    let served = turn.reply.filter(|_| turn.settled && !turn.fallback)?;
     turn.pairs
         .iter()
-        .all(|(provider, model)| {
-            provider.as_deref() == Some(pair.0.as_str())
-                && model.as_deref() == Some(pair.1.as_str())
+        .all(|(api, provider, model)| {
+            api.as_deref() == Some(served.0.as_str())
+                && provider.as_deref() == Some(served.1.as_str())
+                && model.as_deref() == Some(served.2.as_str())
         })
-        .then_some(pair)
+        .then_some(served)
 }
 
-/// The served family when the backend and the model both name `expected`.
-/// Only first-party backends are accepted; another backend is unknown.
+/// Pi adapters whose assistant message can show a backend substitution, and
+/// the first-party backend each serves. Pi stamps every message with the
+/// routed `model.id`; only these adapters then read the model the server
+/// reported and record a differing one as `responseModel` (`fell_back`).
+/// Anchors, `@earendil-works/pi-ai` 1.5.2 `dist/api/`:
+/// - `anthropic-messages.js:683-685`: `message_start` `event.message.model`.
+/// - `openai-completions.js:346-347`: each chunk's `chunk.model` (the
+///   bundled catalog routes `openai` through Responses, so this row needs a
+///   configured Completions model).
+///
+/// No other 1.5.2 adapter sets `responseModel`: `openai-responses.js:120`
+/// stamps the route and `openai-responses-shared.js:486`
+/// (`finalizeResponse`) never reads `response.model`;
+/// `google-generative-ai.js:23` and `google-vertex.js:26` stamp the route;
+/// `pi-messages.js:113` only relays an upstream claim. They and any unknown
+/// adapter are withheld.
+const REPORTING_ADAPTERS: &[(&str, &str)] = &[
+    ("anthropic-messages", "anthropic"),
+    ("openai-completions", "openai"),
+];
+
+/// The served family when the adapter reports the server's model, its
+/// backend is the adapter's first-party one, and the model names `expected`.
 pub(crate) fn served_family(raw: &[u8], expected: &str) -> Option<&'static str> {
     use oms_command_plan::candidate_review::model_family;
-    let (provider, model) = served_pair(raw)?;
-    let backend = match provider.as_str() {
-        "anthropic" => "anthropic",
-        "openai" => "openai",
-        "google" => "google",
-        _ => return None,
-    };
-    model_family(&provider, &model).filter(|family| *family == backend && *family == expected)
+    let (api, provider, model) = served_pair(raw)?;
+    let (_, backend) = REPORTING_ADAPTERS
+        .iter()
+        .find(|(adapter, backend)| *adapter == api && *backend == provider)?;
+    model_family(&provider, &model).filter(|family| family == backend && *family == expected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A fixture adapter per backend; only the first two report the server model.
+    fn api_for(provider: &str) -> &'static str {
+        match provider {
+            "anthropic" => "anthropic-messages",
+            "google" => "google-generative-ai",
+            _ => "openai-completions",
+        }
+    }
+
     fn assistant(provider: &str, model: &str, stop: &str) -> String {
+        reply(api_for(provider), provider, model, stop)
+    }
+
+    fn reply(api: &str, provider: &str, model: &str, stop: &str) -> String {
         format!(
-            r#"{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"provider":"{provider}","model":"{model}","stopReason":"{stop}"}}"#
+            r#"{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"api":"{api}","provider":"{provider}","model":"{model}","stopReason":"{stop}"}}"#
         )
     }
 
@@ -196,7 +244,7 @@ mod tests {
     /// `agent_settled` its print mode forwards before exit.
     #[test]
     fn pi_real_event_order_settles_the_completed_turn() {
-        let reply = r#"{"role":"assistant","content":[{"type":"text","text":"done"}],"api":"google-generative-ai","provider":"google","model":"gemini-3-pro","usage":{"input":1,"output":1},"stopReason":"stop","timestamp":1}"#;
+        let reply = r#"{"role":"assistant","content":[{"type":"text","text":"done"}],"api":"anthropic-messages","provider":"anthropic","model":"claude-opus-5-5","usage":{"input":1,"output":1},"stopReason":"stop","timestamp":1}"#;
         let raw = [
             r#"{"type":"session","version":3,"id":"s1","timestamp":"2026-12-10T00:00:00.000Z","cwd":"/w"}"#.to_owned(),
             r#"{"type":"agent_start"}"#.to_owned(),
@@ -212,7 +260,10 @@ mod tests {
         ]
         .join("\n");
         assert!(turn(raw.as_bytes()).is_some());
-        assert_eq!(served_family(raw.as_bytes(), "google"), Some("google"));
+        assert_eq!(
+            served_family(raw.as_bytes(), "anthropic"),
+            Some("anthropic")
+        );
         // Cut after agent_end, before settle: complete, but no served pair.
         let cut = raw.rsplit_once('\n').unwrap().0;
         assert!(turn(cut.as_bytes()).is_some());
@@ -252,7 +303,7 @@ mod tests {
     /// consistent with every reporting row; otherwise it is withheld.
     #[test]
     fn pi_summarization_retry_keeps_only_the_final_reply_identity() {
-        let ok = assistant("google", "gemini-3-pro", "stop");
+        let ok = assistant("anthropic", "claude-opus-5-5", "stop");
         let compacted = |final_message: &str, earlier: &str| {
             format!(
                 "{}\n{}\n{SETTLED}",
@@ -270,9 +321,16 @@ mod tests {
         let raw = compacted(&ok, &ok);
         assert_eq!(
             served_pair(raw.as_bytes()),
-            Some(("google".into(), "gemini-3-pro".into()))
+            Some((
+                "anthropic-messages".into(),
+                "anthropic".into(),
+                "claude-opus-5-5".into()
+            ))
         );
-        assert_eq!(served_family(raw.as_bytes(), "google"), Some("google"));
+        assert_eq!(
+            served_family(raw.as_bytes(), "anthropic"),
+            Some("anthropic")
+        );
         let bare =
             r#"{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}"#;
         for (name, raw) in [
@@ -340,29 +398,36 @@ mod tests {
 
     #[test]
     fn pi_served_pair_requires_one_consistent_completed_turn() {
-        let ok = assistant("google", "gemini-3-pro", "stop");
+        let ok = assistant("anthropic", "claude-opus-5-5", "stop");
         let good = stream(&ok, &ok, &ok);
         assert!(turn(good.as_bytes()).is_some());
         assert_eq!(
             served_pair(good.as_bytes()),
-            Some(("google".into(), "gemini-3-pro".into()))
+            Some((
+                "anthropic-messages".into(),
+                "anthropic".into(),
+                "claude-opus-5-5".into()
+            ))
         );
-        assert_eq!(served_family(good.as_bytes(), "google"), Some("google"));
+        assert_eq!(
+            served_family(good.as_bytes(), "anthropic"),
+            Some("anthropic")
+        );
         assert_eq!(served_family(good.as_bytes(), "openai"), None);
 
         // A non-first-party backend serving a known model name is unknown.
-        let proxy = assistant("exaone", "gemini-3-pro", "stop");
+        let proxy = assistant("exaone", "claude-opus-5-5", "stop");
         let proxied = stream(&proxy, &proxy, &proxy);
         assert!(served_pair(proxied.as_bytes()).is_some());
-        assert_eq!(served_family(proxied.as_bytes(), "google"), None);
+        assert_eq!(served_family(proxied.as_bytes(), "anthropic"), None);
         // A first-party backend serving another family's model is unknown.
-        let crossed = assistant("openai", "gemini-3-pro", "stop");
+        let crossed = assistant("openai", "claude-opus-5-5", "stop");
         let crossed = stream(&crossed, &crossed, &crossed);
-        assert_eq!(served_family(crossed.as_bytes(), "google"), None);
+        assert_eq!(served_family(crossed.as_bytes(), "anthropic"), None);
         // An unrecognised model has no family.
         let other = assistant("exaone", "k-exaone_v2.5", "stop");
         let other = stream(&other, &other, &other);
-        assert_eq!(served_family(other.as_bytes(), "google"), None);
+        assert_eq!(served_family(other.as_bytes(), "anthropic"), None);
 
         // Conflicting rows hold.
         let switched = assistant("openai", "gpt-6-sol", "stop");
@@ -386,6 +451,82 @@ mod tests {
         );
         assert!(turn(retried.as_bytes()).is_some());
         assert_eq!(served_pair(retried.as_bytes()), None);
+    }
+
+    /// Only an adapter that keeps the server-reported model can show a
+    /// backend substitution: Pi 1.5.2's Responses adapters stamp the routed
+    /// model and drop `response.model`, so their identity is withheld.
+    #[test]
+    fn pi_served_family_requires_an_adapter_that_reports_the_server_model() {
+        let family = |message: &str, expected: &str| {
+            served_family(stream(message, message, message).as_bytes(), expected)
+        };
+        for (api, provider, model, expected) in [
+            (
+                "anthropic-messages",
+                "anthropic",
+                "claude-opus-5-5",
+                "anthropic",
+            ),
+            ("openai-completions", "openai", "gpt-6-sol", "openai"),
+        ] {
+            let message = reply(api, provider, model, "stop");
+            assert_eq!(family(&message, expected), Some(expected), "{api}");
+        }
+        let bare = r#"{"role":"assistant","content":[{"type":"text","text":"done"}],"provider":"openai","model":"gpt-6-sol","stopReason":"stop"}"#;
+        let numeric = bare.replacen(r#""provider""#, r#""api":1,"provider""#, 1);
+        for (name, message, expected) in [
+            (
+                "openai-responses",
+                reply("openai-responses", "openai", "gpt-6-sol", "stop"),
+                "openai",
+            ),
+            (
+                "openai-codex-responses",
+                reply("openai-codex-responses", "openai", "gpt-6-sol", "stop"),
+                "openai",
+            ),
+            (
+                "azure-openai-responses",
+                reply("azure-openai-responses", "openai", "gpt-6-sol", "stop"),
+                "openai",
+            ),
+            (
+                "google-generative-ai",
+                reply("google-generative-ai", "google", "gemini-3-pro", "stop"),
+                "google",
+            ),
+            (
+                "google-vertex",
+                reply("google-vertex", "google", "gemini-3-pro", "stop"),
+                "google",
+            ),
+            (
+                "pi-messages relay",
+                reply("pi-messages", "anthropic", "claude-opus-5-5", "stop"),
+                "anthropic",
+            ),
+            (
+                "unknown adapter",
+                reply("future-api", "openai", "gpt-6-sol", "stop"),
+                "openai",
+            ),
+            (
+                "adapter of another backend",
+                reply("openai-completions", "anthropic", "claude-opus-5-5", "stop"),
+                "anthropic",
+            ),
+            ("no adapter", bare.to_owned(), "openai"),
+            ("non-string adapter", numeric, "openai"),
+        ] {
+            assert_eq!(family(&message, expected), None, "{name}");
+        }
+        // Every reporting row must name the final reply's adapter.
+        let ok = reply("openai-completions", "openai", "gpt-6-sol", "stop");
+        let earlier = reply("openai-responses", "openai", "gpt-6-sol", "stop");
+        let mixed = stream(&earlier, &earlier, &ok);
+        assert!(turn(mixed.as_bytes()).is_some());
+        assert_eq!(served_family(mixed.as_bytes(), "openai"), None);
     }
 
     #[test]

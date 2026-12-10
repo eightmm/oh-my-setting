@@ -1455,17 +1455,23 @@ fn check_mixed_launch(
     Ok(())
 }
 
-/// The reserved family only when every row is consistent with it and at
-/// least one served row names it: Claude's assistant `message.model`, never
-/// the init row that echoes the request, or Pi's completed-turn
-/// backend/model pair. Other providers report no served row this check
-/// accepts, so their authorship stays unknown.
+/// The reserved family only when the executor completed the capture with a
+/// normal exit, every row is consistent with it and at least one served row
+/// names it: Claude's assistant `message.model`, never the init row that
+/// echoes the request, or Pi's completed-turn backend/model pair. A deadline
+/// can leave a valid prefix of an unfinished capture, so that is unknown.
+/// Other providers report no served row this check accepts, so their
+/// authorship stays unknown.
 fn mixed_served_family(
     mixed: &oms_command_plan::json::Value,
     route: &Route,
-    raw: &[u8],
+    result: &Completed,
 ) -> Option<&'static str> {
     use oms_command_plan::candidate_review::model_family;
+    if !result.complete || result.code != 0 {
+        return None;
+    }
+    let raw = result.stdout.as_slice();
     let family = model_family(mixed.text("provider"), mixed.text("selector"))?;
     if route.provider == "pi" {
         return crate::pi_served::served_family(raw, family);
@@ -3067,7 +3073,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         }
         if let (OutputMode::Mixed(call), Some(mixed)) = (output_mode, &mixed) {
             call.served_family
-                .set(mixed_served_family(mixed, route, &result.stdout));
+                .set(mixed_served_family(mixed, route, &result));
             call.call_id.replace(usage_receipt.identity.call_id.clone());
         }
         let mut family_confirmed = true;
@@ -6089,6 +6095,20 @@ mod mixed_writer_tests {
         }
     }
 
+    /// A capture the executor completed with a normal exit.
+    fn settled(stdout: &[u8]) -> Completed {
+        Completed {
+            code: 0,
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            complete: true,
+            stalled: None,
+            cleanup_complete: Some(true),
+            owned_cleanup: None,
+            elapsed: Duration::ZERO,
+        }
+    }
+
     /// The physical tuple is compared immediately before spawn; any
     /// difference, an unpinned account or a non-mixed output mode refuses.
     #[test]
@@ -6153,7 +6173,7 @@ mod mixed_writer_tests {
         let family = oms_command_plan::candidate_review::model_family("claude", "claude-opus-5-5");
         assert!(family.is_some());
         assert_eq!(
-            mixed_served_family(&mixed, &route, claude.as_bytes()),
+            mixed_served_family(&mixed, &route, &settled(claude.as_bytes())),
             family
         );
         // The init row echoes the request; it is not served evidence.
@@ -6168,7 +6188,7 @@ mod mixed_writer_tests {
             Some("reported")
         );
         assert_eq!(
-            mixed_served_family(&mixed, &route, init_only.as_bytes()),
+            mixed_served_family(&mixed, &route, &settled(init_only.as_bytes())),
             None
         );
         let switched = claude.replace(
@@ -6176,7 +6196,7 @@ mod mixed_writer_tests {
             r#""message":{"model":"gpt-6-sol""#,
         );
         assert_eq!(
-            mixed_served_family(&mixed, &route, switched.as_bytes()),
+            mixed_served_family(&mixed, &route, &settled(switched.as_bytes())),
             None
         );
         // A nested partial-message model of another family contradicts the
@@ -6187,12 +6207,16 @@ mod mixed_writer_tests {
             )
         };
         assert_eq!(
-            mixed_served_family(&mixed, &route, streamed("claude-opus-5-5").as_bytes()),
+            mixed_served_family(
+                &mixed,
+                &route,
+                &settled(streamed("claude-opus-5-5").as_bytes())
+            ),
             family
         );
         let contradicted = streamed("gpt-6-sol");
         assert_eq!(
-            mixed_served_family(&mixed, &route, contradicted.as_bytes()),
+            mixed_served_family(&mixed, &route, &settled(contradicted.as_bytes())),
             None
         );
         assert_eq!(
@@ -6229,50 +6253,66 @@ mod mixed_writer_tests {
         // completed turn, never the requested selector.
         let pi_route = Route {
             provider: "pi".into(),
-            model: "google/gemini-3-pro".into(),
+            model: "anthropic/claude-opus-5-5".into(),
             ..pinned()
         };
         let pi_mixed = oms_command_plan::json::parse(
-            br#"{"version":1,"operation_id":"op_fixture","tuple_id":"w-pi","provider":"pi","model":"google/gemini-3-pro","selector":"google/gemini-3-pro","effort":"high","account":"acct-pi","access":"write"}"#,
+            br#"{"version":1,"operation_id":"op_fixture","tuple_id":"w-pi","provider":"pi","model":"anthropic/claude-opus-5-5","selector":"anthropic/claude-opus-5-5","effort":"high","account":"acct-pi","access":"write"}"#,
         )
         .unwrap();
-        let pi = |provider: &str, model: &str, stop: &str| {
+        let pi = |api: &str, provider: &str, model: &str, stop: &str| {
             let message = format!(
-                r#"{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"provider":"{provider}","model":"{model}","stopReason":"{stop}"}}"#
+                r#"{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"api":"{api}","provider":"{provider}","model":"{model}","stopReason":"{stop}"}}"#
             );
             format!(
                 "{{\"type\":\"message_end\",\"message\":{message}}}\n{{\"type\":\"agent_end\",\"messages\":[{message}]}}\n{{\"type\":\"agent_settled\",\"aborted\":false}}\n"
             )
         };
+        let ok = pi("anthropic-messages", "anthropic", "claude-opus-5-5", "stop");
         assert_eq!(
-            mixed_served_family(
-                &pi_mixed,
-                &pi_route,
-                pi("google", "gemini-3-pro", "stop").as_bytes()
-            ),
-            Some("google")
+            mixed_served_family(&pi_mixed, &pi_route, &settled(ok.as_bytes())),
+            Some("anthropic")
         );
         for raw in [
-            pi("openai", "gpt-6-sol", "stop"),
-            pi("exaone", "k-exaone_v2.5", "stop"),
-            pi("google", "gemini-3-pro", "toolUse"),
-            pi("google", "gemini-3-pro", "stop")
-                .lines()
-                .next()
-                .unwrap()
-                .to_owned(),
+            pi("openai-completions", "openai", "gpt-6-sol", "stop"),
+            pi("openai-completions", "exaone", "k-exaone_v2.5", "stop"),
+            pi(
+                "anthropic-messages",
+                "anthropic",
+                "claude-opus-5-5",
+                "toolUse",
+            ),
+            // The Responses adapter stamps the routed model, not the server's.
+            pi("openai-responses", "anthropic", "claude-opus-5-5", "stop"),
+            ok.lines().next().unwrap().to_owned(),
             // Cut after agent_end, before Pi settled the session.
-            pi("google", "gemini-3-pro", "stop")
-                .lines()
-                .take(2)
-                .collect::<Vec<_>>()
-                .join("\n"),
+            ok.lines().take(2).collect::<Vec<_>>().join("\n"),
         ] {
             assert_eq!(
-                mixed_served_family(&pi_mixed, &pi_route, raw.as_bytes()),
+                mixed_served_family(&pi_mixed, &pi_route, &settled(raw.as_bytes())),
                 None,
                 "{raw}"
             );
+        }
+        // A deadline after `agent_settled` leaves a valid settled prefix that
+        // the capture never completed; only a complete normal exit counts.
+        for (code, complete) in [(124, false), (0, false), (1, true)] {
+            let cut = Completed {
+                code,
+                complete,
+                ..settled(ok.as_bytes())
+            };
+            assert_eq!(
+                mixed_served_family(&pi_mixed, &pi_route, &cut),
+                None,
+                "{code} {complete}"
+            );
+            let claude_cut = Completed {
+                code,
+                complete,
+                ..settled(claude.as_bytes())
+            };
+            assert_eq!(mixed_served_family(&mixed, &route, &claude_cut), None);
         }
     }
 
