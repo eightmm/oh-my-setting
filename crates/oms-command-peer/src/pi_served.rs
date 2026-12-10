@@ -1,6 +1,8 @@
-//! Strict reading of one `pi --mode json` turn: the terminal answer and the
-//! backend/model pair the stream itself reported. Pi is a harness, so its
+//! Strict reading of one `pi --mode json` turn for mixed served evidence:
+//! the backend/model pair the stream itself reported. Pi is a harness, so its
 //! writer family comes from the served backend and model, never the request.
+//! Delivery is the ordinary decoder's; this reading can only withhold
+//! evidence.
 
 use oms_json::Value;
 
@@ -9,7 +11,6 @@ fn text(row: &Value, key: &str) -> Option<String> {
 }
 
 struct Turn {
-    answer: String,
     /// The final reply's own backend/model pair, never inherited.
     reply: Option<(String, String)>,
     pairs: Vec<(Option<String>, Option<String>)>,
@@ -20,12 +21,20 @@ struct Turn {
 }
 
 /// Rows Pi may emit after a run's `agent_end` without starting another run:
-/// threshold compaction that keeps the completed reply, queue notices and
-/// session metadata.
+/// threshold compaction that keeps the completed reply, including the retries
+/// of its summarization call, queue notices and session metadata. None of
+/// them is a reply, so the identity that counts stays the final reply's own;
+/// a compaction that retries the prompt must end in a new `agent_end`.
 fn trailer(kind: &str, row: &Value) -> bool {
     matches!(
         kind,
-        "compaction_start" | "queue_update" | "session_info_changed" | "entry_appended"
+        "compaction_start"
+            | "summarization_retry_scheduled"
+            | "summarization_retry_attempt_start"
+            | "summarization_retry_finished"
+            | "queue_update"
+            | "session_info_changed"
+            | "entry_appended"
     ) || kind == "compaction_end" && matches!(row.get("willRetry"), Some(Value::Bool(false)))
 }
 
@@ -106,30 +115,21 @@ fn turn(raw: &[u8]) -> Option<Turn> {
     {
         return None;
     }
-    let answer = reply
+    reply
         .get("content")?
         .as_array()?
         .iter()
         .filter(|part| text(part, "type").as_deref() == Some("text"))
-        .map(|part| text(part, "text"))
-        .collect::<Option<String>>()?;
+        .try_for_each(|part| text(part, "text").map(drop))?;
     let reply = text(reply, "provider")
         .zip(text(reply, "model"))
         .filter(|(provider, model)| !provider.is_empty() && !model.is_empty());
     Some(Turn {
-        answer,
         reply,
         pairs,
         settled,
         fallback,
     })
-}
-
-/// The completed turn's answer, or `None` when completion is not proved.
-/// Delivery needs the final `agent_end`; a stream cut before Pi settled the
-/// session still delivers, but proves no served pair.
-pub(crate) fn terminal_answer(raw: &[u8]) -> Option<String> {
-    turn(raw).map(|turn| turn.answer)
 }
 
 /// The served `(provider, model)` pair only for a settled completed turn
@@ -211,11 +211,11 @@ mod tests {
             SETTLED.to_owned(),
         ]
         .join("\n");
-        assert_eq!(terminal_answer(raw.as_bytes()).as_deref(), Some("done"));
+        assert!(turn(raw.as_bytes()).is_some());
         assert_eq!(served_family(raw.as_bytes(), "google"), Some("google"));
-        // Cut after agent_end, before settle: delivered, but no served pair.
+        // Cut after agent_end, before settle: complete, but no served pair.
         let cut = raw.rsplit_once('\n').unwrap().0;
-        assert_eq!(terminal_answer(cut.as_bytes()).as_deref(), Some("done"));
+        assert!(turn(cut.as_bytes()).is_some());
         assert_eq!(served_pair(cut.as_bytes()), None);
         // Compaction and session metadata between agent_end and settle, and
         // a cache-warmer entry after it, keep the reply.
@@ -223,10 +223,7 @@ mod tests {
         let compacted = format!(
             "{cut}\n{{\"type\":\"compaction_start\",\"reason\":\"threshold\"}}\n{{\"type\":\"compaction_end\",\"reason\":\"threshold\",\"aborted\":false,\"willRetry\":false}}\n{entry}\n{{\"type\":\"session_info_changed\",\"name\":\"n\"}}\n{SETTLED}\n{entry}"
         );
-        assert_eq!(
-            terminal_answer(compacted.as_bytes()).as_deref(),
-            Some("done")
-        );
+        assert!(turn(compacted.as_bytes()).is_some());
         assert!(served_pair(compacted.as_bytes()).is_some());
         let aborted = raw.replace(r#""aborted":false"#, r#""aborted":true"#);
         let unpaired = format!("{SETTLED}\n{}", cut.replace("agent_end", "turn_end"));
@@ -236,14 +233,63 @@ mod tests {
             "{raw}\n{}",
             raw.lines().skip(1).take(9).collect::<Vec<_>>().join("\n")
         );
-        assert!(terminal_answer(rerun.as_bytes()).is_some());
+        assert!(turn(rerun.as_bytes()).is_some());
         assert_eq!(served_pair(rerun.as_bytes()), None);
         for (name, raw) in [
             ("aborted", aborted),
             ("unpaired", unpaired),
             ("twice", twice),
         ] {
-            assert_eq!(terminal_answer(raw.as_bytes()), None, "{name}");
+            assert!(turn(raw.as_bytes()).is_none(), "{name}");
+            assert_eq!(served_pair(raw.as_bytes()), None, "{name}");
+        }
+    }
+
+    /// Pi 1.5.2 order when threshold compaction retries its summarization
+    /// call after the final `agent_end`. Ordinary delivery is unaffected
+    /// (`providers::bridge_route_tests`). No reply follows the compaction, so
+    /// evidence is positive only when the final reply carries its own pair
+    /// consistent with every reporting row; otherwise it is withheld.
+    #[test]
+    fn pi_summarization_retry_keeps_only_the_final_reply_identity() {
+        let ok = assistant("google", "gemini-3-pro", "stop");
+        let compacted = |final_message: &str, earlier: &str| {
+            format!(
+                "{}\n{}\n{SETTLED}",
+                unsettled(earlier, earlier, final_message),
+                [
+                    r#"{"type":"compaction_start","reason":"threshold"}"#,
+                    r#"{"type":"summarization_retry_scheduled","attempt":1,"maxAttempts":3,"delayMs":2000,"errorMessage":"terminated"}"#,
+                    r#"{"type":"summarization_retry_attempt_start","source":"compaction","reason":"threshold"}"#,
+                    r#"{"type":"summarization_retry_finished"}"#,
+                    r#"{"type":"compaction_end","reason":"threshold","result":{"summary":"s"},"aborted":false,"willRetry":false}"#,
+                ]
+                .join("\n")
+            )
+        };
+        let raw = compacted(&ok, &ok);
+        assert_eq!(
+            served_pair(raw.as_bytes()),
+            Some(("google".into(), "gemini-3-pro".into()))
+        );
+        assert_eq!(served_family(raw.as_bytes(), "google"), Some("google"));
+        let bare =
+            r#"{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}"#;
+        for (name, raw) in [
+            ("inherited", compacted(bare, &ok)),
+            (
+                "inconsistent",
+                compacted(&ok, &assistant("openai", "gpt-6-sol", "stop")),
+            ),
+            (
+                "retrying",
+                compacted(&ok, &ok).replace(r#""willRetry":false}"#, r#""willRetry":true}"#),
+            ),
+            (
+                "unsettled",
+                compacted(&ok, &ok).rsplit_once('\n').unwrap().0.to_owned(),
+            ),
+        ] {
             assert_eq!(served_pair(raw.as_bytes()), None, "{name}");
         }
     }
@@ -256,10 +302,7 @@ mod tests {
         let bare =
             r#"{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}"#;
         let inherited = stream(&ok, &ok, bare);
-        assert_eq!(
-            terminal_answer(inherited.as_bytes()).as_deref(),
-            Some("done")
-        );
+        assert!(turn(inherited.as_bytes()).is_some());
         assert_eq!(served_pair(inherited.as_bytes()), None);
         let with =
             |extra: &str| ok.replacen(r#""stopReason""#, &format!(r#"{extra},"stopReason""#), 1);
@@ -289,11 +332,7 @@ mod tests {
             ),
         ] {
             let raw = stream(&earlier, &earlier, &final_message);
-            assert_eq!(
-                terminal_answer(raw.as_bytes()).as_deref(),
-                Some("done"),
-                "{name}"
-            );
+            assert!(turn(raw.as_bytes()).is_some(), "{name}");
             assert_eq!(served_pair(raw.as_bytes()), None, "{name}");
             assert_eq!(served_family(raw.as_bytes(), "anthropic"), None, "{name}");
         }
@@ -303,7 +342,7 @@ mod tests {
     fn pi_served_pair_requires_one_consistent_completed_turn() {
         let ok = assistant("google", "gemini-3-pro", "stop");
         let good = stream(&ok, &ok, &ok);
-        assert_eq!(terminal_answer(good.as_bytes()).as_deref(), Some("done"));
+        assert!(turn(good.as_bytes()).is_some());
         assert_eq!(
             served_pair(good.as_bytes()),
             Some(("google".into(), "gemini-3-pro".into()))
@@ -328,7 +367,7 @@ mod tests {
         // Conflicting rows hold.
         let switched = assistant("openai", "gpt-6-sol", "stop");
         let conflict = stream(&ok, &switched, &ok);
-        assert!(terminal_answer(conflict.as_bytes()).is_some());
+        assert!(turn(conflict.as_bytes()).is_some());
         assert_eq!(served_pair(conflict.as_bytes()), None);
         // Absent served evidence holds.
         let silent =
@@ -345,7 +384,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        assert!(terminal_answer(retried.as_bytes()).is_some());
+        assert!(turn(retried.as_bytes()).is_some());
         assert_eq!(served_pair(retried.as_bytes()), None);
     }
 
@@ -377,10 +416,7 @@ mod tests {
             "{}\n{{\"type\":\"compaction_start\"}}\n{{\"type\":\"compaction_end\",\"willRetry\":false}}\n{SETTLED}",
             unsettled(&ok, &ok, &ok)
         );
-        assert_eq!(
-            terminal_answer(compacted.as_bytes()).as_deref(),
-            Some("done")
-        );
+        assert!(turn(compacted.as_bytes()).is_some());
         assert!(served_pair(compacted.as_bytes()).is_some());
         let last_tool = good.replace(
             r#"{"role":"user","content":[]},"#,
@@ -407,7 +443,7 @@ mod tests {
             ("will retry", will_retry),
             ("retrying compaction", retrying_compaction),
         ] {
-            assert_eq!(terminal_answer(raw.as_bytes()), None, "{name}");
+            assert!(turn(raw.as_bytes()).is_none(), "{name}");
             assert_eq!(served_pair(raw.as_bytes()), None, "{name}");
         }
     }

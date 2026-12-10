@@ -1680,9 +1680,10 @@ pub(crate) fn native_result_footer(provider: &str, kind: &str, row: &V) -> bool 
 }
 
 /// Plan-bound runs of a provider with a strict terminal contract never fall
-/// through to the lenient legacy decoder.
+/// through to the lenient legacy decoder. Pi delivery stays ordinary; its
+/// strict reading only gates mixed served evidence.
 fn decode_routed(provider: &str, plan_bound: bool, raw: &[u8]) -> (String, bool) {
-    if plan_bound && matches!(provider, "codex" | "claude" | "antigravity" | "pi") {
+    if plan_bound && matches!(provider, "codex" | "claude" | "antigravity") {
         decode_bound_output(provider, raw)
     } else {
         decode_output(provider, raw)
@@ -1690,19 +1691,6 @@ fn decode_routed(provider: &str, plan_bound: bool, raw: &[u8]) -> (String, bool)
 }
 
 fn decode_bound_output(provider: &str, raw: &[u8]) -> (String, bool) {
-    if provider == "pi" {
-        // A Plan-bound Pi turn completes only through its strict terminal.
-        return match crate::pi_served::terminal_answer(raw) {
-            Some(answer) => (answer, true),
-            None => (
-                decode_provider_events(provider, &String::from_utf8_lossy(raw), false).map_or_else(
-                    || String::from_utf8_lossy(raw).into_owned(),
-                    |(text, _)| text,
-                ),
-                false,
-            ),
-        };
-    }
     if provider == "antigravity" {
         // AGY print mode emits a single JSON document, which may span lines.
         if let Ok(row) = oms_json::parse_strict(raw)
@@ -3798,22 +3786,40 @@ mod bridge_route_tests {
             "{\"type\":\"system\",\"subtype\":\"hook_response\",\"hook_event\":\"Stop\",\"outcome\":\"success\"}\n",
             "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\"}}\n",
         );
-        // A Plan-bound Pi turn is terminal only through a final `agent_end`.
+        // Plan-bound Pi delivery is the ordinary decoder; strict completion
+        // and identity only withhold mixed evidence (`pi_served`).
         let pi_tool = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Inspecting.\"}],\"stopReason\":\"toolUse\"}}\n";
-        let pi_end = "{\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}],\"stopReason\":\"stop\"}]}\n";
-        assert!(decode_routed("pi", false, pi_tool.as_bytes()).1);
-        assert!(!decode_routed("pi", true, pi_tool.as_bytes()).1);
-        assert_eq!(
-            decode_bound_output("pi", format!("{pi_tool}{pi_end}").as_bytes()),
-            ("Done.".into(), true)
-        );
-        assert!(!decode_bound_output("pi", format!("{pi_tool}{pi_end}{pi_tool}").as_bytes()).1);
-        // Pi forwards `agent_settled` after the final `agent_end`.
+        let pi_end = "{\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}],\"stopReason\":\"stop\"}],\"willRetry\":false}\n";
         let pi_settled = "{\"type\":\"agent_settled\",\"aborted\":false}\n";
-        assert_eq!(
-            decode_bound_output("pi", format!("{pi_tool}{pi_end}{pi_settled}").as_bytes()),
-            ("Done.".into(), true)
+        // Pi 1.5.2 threshold compaction, with summarization retries, between
+        // the final `agent_end` and `agent_settled`.
+        let pi_compacted = format!(
+            "{pi_tool}{pi_end}{}{pi_settled}",
+            concat!(
+                "{\"type\":\"compaction_start\",\"reason\":\"threshold\"}\n",
+                "{\"type\":\"summarization_retry_scheduled\",\"attempt\":1,\"maxAttempts\":3,\"delayMs\":2000,\"errorMessage\":\"terminated\"}\n",
+                "{\"type\":\"summarization_retry_attempt_start\",\"source\":\"compaction\",\"reason\":\"threshold\"}\n",
+                "{\"type\":\"summarization_retry_finished\"}\n",
+                "{\"type\":\"compaction_end\",\"reason\":\"threshold\",\"result\":{\"summary\":\"s\"},\"aborted\":false,\"willRetry\":false}\n",
+            )
         );
+        assert_eq!(
+            decode_routed("pi", true, pi_compacted.as_bytes()),
+            ("Inspecting.\n\nDone.".into(), true)
+        );
+        for raw in [
+            pi_compacted,
+            pi_tool.into(),
+            format!("{pi_tool}{pi_end}"),
+            format!("{pi_tool}{pi_end}{pi_tool}"),
+            format!("{pi_tool}{pi_end}{}", pi_settled.replace("false", "true")),
+        ] {
+            assert_eq!(
+                decode_routed("pi", true, raw.as_bytes()),
+                decode_output("pi", raw.as_bytes()),
+                "{raw}"
+            );
+        }
         assert!(decode_bound_output("codex", codex_footer.as_bytes()).1);
         assert!(decode_bound_output("claude", claude_footer.as_bytes()).1);
         let claude_partial_truncated = concat!(
