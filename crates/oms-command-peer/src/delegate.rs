@@ -947,18 +947,40 @@ fn brief_label(question: &str) -> String {
 
 /// A write labelled with a mixed-marked Plan task starts only through that
 /// task's reserved Plan launch; any other provider or binding is refused
-/// before a worktree or provider exists. Unreadable Plan state fails closed.
-fn refuse_unbound_mixed_task(repo: &Path, task_id: &str) -> Result<()> {
+/// before a worktree or provider exists. An unreadable Plan preserves the
+/// pre-guard behavior; Plan Start still requires the mixed launch authorization.
+fn refuse_unbound_mixed_task(repo: &Path, task_id: &str, context: &Context<'_>) -> Result<()> {
     if task_id.is_empty() {
         return Ok(());
     }
-    let state = crate::native::state_repo(repo)?;
-    let raw = storage::read(&state, Path::new(".oms/plan/tasks.json"), true)?;
-    if raw.is_empty() {
+    let read = || -> Option<serde_json::Value> {
+        let hint = if std::env::var_os("OMS_STATE_REPO").is_none_or(|v| v.is_empty()) {
+            match context.executor.plan_delegate_services() {
+                Some(services) => services.state_root(repo).ok()?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let request = oms_command_plan::Request::new(oms_command_plan::Action::Status);
+        let plan_context = oms_command_plan::Context::from_environment_at(
+            &request,
+            repo,
+            context.cwd,
+            hint.as_deref(),
+        )
+        .ok()?;
+        let raw = storage::read(
+            &plan_context.state_repo,
+            Path::new(".oms/plan/tasks.json"),
+            true,
+        )
+        .ok()?;
+        serde_json::from_slice(&raw).ok()
+    };
+    let Some(plan) = read() else {
         return Ok(());
-    }
-    let plan: serde_json::Value = serde_json::from_slice(&raw)
-        .map_err(|_| Error::new(2, "task-labelled write cannot read the Plan snapshot"))?;
+    };
     let task = &plan["tasks"][task_id];
     if !task["mixed_admission"].is_null() || !task["mixed_operation_id"].is_null() {
         return fail(format!(
@@ -1292,6 +1314,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             &repo,
             &crate::dispatch_context::DispatchContext::from_environment(args.get("task-id"))
                 .task_id,
+            context,
         )?;
     }
     let repair = if args.has("repair") {
