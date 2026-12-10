@@ -83,6 +83,8 @@ fn command(
                                 || s.starts_with("OMS_APPROVAL_")
                                 || s.starts_with("OMS_LANDING_")
                                 || s.starts_with("OMS_LEASE_")
+                                || s == "OMS_AUTOPILOT_OWNER_ID"
+                                || s == "OMS_PLAN_REPAIR_ADVICE_SHA256"
                         })
                         .then_some(key)
                 })

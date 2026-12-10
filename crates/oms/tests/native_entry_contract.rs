@@ -3373,6 +3373,26 @@ fn native_autopilot_recomputes_a_replayed_managed_write_consultation() {
 }
 
 #[test]
+fn native_autopilot_returns_one_peer_answer_through_the_sealed_repair() {
+    unattended_candidate("consult-answered");
+}
+
+#[test]
+fn native_autopilot_replays_a_settled_consultation_without_another_start() {
+    unattended_candidate("consult-settled");
+}
+
+#[test]
+fn native_autopilot_holds_then_reconciles_an_unknown_consultation() {
+    unattended_candidate("consult-unknown");
+}
+
+#[test]
+fn native_autopilot_declines_a_consultation_after_writer_route_drift() {
+    unattended_candidate("consult-drift");
+}
+
+#[test]
 fn native_autopilot_holds_the_second_failed_candidate() {
     unattended_candidate("second-failure");
 }
@@ -4266,6 +4286,155 @@ const FIXED_POLICY_CHECKS: [(&str, &str); 3] = [
     ),
 ];
 
+/// Package 2 over a seeded grant: one peer start per owner reservation, the
+/// advice reaching only the sealed repair, a settled replay that starts
+/// nothing, an unknown outcome that holds until the same reservation is
+/// reconciled, and route drift declined before any peer call.
+fn managed_consult_outcome(
+    f: &Landing,
+    consult: &str,
+    (code, out, err): (i32, String, String),
+    run: &dyn Fn() -> (i32, String, String),
+    [log, starts, grant, cut]: [&std::path::Path; 4],
+) {
+    let jsonl = |path: &std::path::Path| -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let ledger = |kind: &str| -> Vec<serde_json::Value> {
+        jsonl(&f.repo.join(".oms/plan/progress.jsonl"))
+            .into_iter()
+            .filter(|row| row["kind"] == kind)
+            .collect()
+    };
+    let started = |role: &str| {
+        jsonl(starts)
+            .iter()
+            .filter(|row| row["event"] == "start" && row["role"] == role)
+            .count()
+    };
+    let charged = || {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(grant).unwrap()).unwrap()
+            ["calls"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let t1 = || {
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(f.repo.join(".oms/plan/tasks.json")).unwrap(),
+        )
+        .unwrap()["tasks"]["t1"]
+            .clone()
+    };
+    let resume = || {
+        std::fs::write(cut.with_extension("release"), "").unwrap();
+        std::fs::write(
+            f.repo.join(".oms/plan/autopilot-run.json"),
+            std::fs::read(log.with_extension("driving")).unwrap(),
+        )
+        .unwrap();
+        run()
+    };
+    let (code, out, err) = match consult {
+        "drift" => {
+            assert_ne!(code, 0, "{out}{err}");
+            let settled = ledger("autopilot-candidate-consult-settled");
+            assert_eq!(settled.len(), 1, "{out}{err}");
+            assert_eq!(settled[0]["decision"], "declined");
+            assert_eq!(settled[0]["reason"], "writer-route-drift", "{}", settled[0]);
+            assert!(ledger("autopilot-candidate-consult-reserved").is_empty());
+            assert_eq!((started("peer"), charged()), (0, 0));
+            return;
+        }
+        "unknown" => {
+            // Held with the reservation durable and nothing spent or repaired.
+            assert_eq!(code, 3, "{out}{err}");
+            assert!(err.contains("outcome unknown"), "{out}{err}");
+            assert_eq!(ledger("autopilot-candidate-consult-reserved").len(), 1);
+            assert!(ledger("autopilot-candidate-consult-settled").is_empty());
+            assert_eq!((started("peer"), started("worker"), charged()), (0, 1, 0));
+            assert_eq!(t1()["state"], "review", "{out}{err}");
+            // Reconciliation re-enters the same reservation once the grant is back.
+            let text = std::fs::read_to_string(grant).unwrap();
+            std::fs::write(grant, text.replace("grant_moved", "grant_fixture")).unwrap();
+            resume()
+        }
+        "settled" => {
+            // Interrupted after settlement, before the repair writer starts.
+            assert_ne!(code, 0, "{out}{err}");
+            assert_eq!(ledger("autopilot-candidate-consult-settled").len(), 1);
+            assert_eq!((started("peer"), started("worker")), (1, 1), "{out}{err}");
+            resume()
+        }
+        _ => (code, out, err),
+    };
+    let newest = || {
+        let dir = f.repo.join(".oms/artifacts/delegate");
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        names.retain(|path: &std::path::PathBuf| path.extension().is_some_and(|e| e == "md"));
+        names.sort();
+        names
+            .last()
+            .map(|path| std::fs::read_to_string(path).unwrap_or_default())
+            .unwrap_or_default()
+    };
+    let reserved = ledger("autopilot-candidate-consult-reserved");
+    let settled = ledger("autopilot-candidate-consult-settled");
+    assert_eq!(
+        settled.last().map(|row| row["decision"].clone()),
+        Some("answered".into()),
+        "{settled:?}\n{}",
+        std::fs::read_to_string(grant).unwrap_or_default()
+    );
+    assert_eq!(code, 0, "{out}{err}\n{}", newest());
+    assert_eq!((reserved.len(), settled.len()), (1, 1), "{settled:?}");
+    let settled = &settled[0];
+    assert_eq!(settled["decision"], "answered", "{settled}");
+    assert_eq!(settled["request_id"], reserved[0]["request_id"]);
+    assert_eq!(
+        settled["peer_operation_id"],
+        reserved[0]["peer_operation_id"]
+    );
+    let digest = settled["advice_sha256"].as_str().unwrap();
+    let advice = std::fs::read_to_string(
+        f.repo
+            .join(format!(".oms/artifacts/managed-consult/{digest}.txt")),
+    )
+    .unwrap();
+    assert!(advice.contains("Use the Plan lock for a.txt."), "{advice}");
+    // One peer start and one charged call; the original writer, its advised
+    // repair and t2's writer; the repair gets a fresh passing Review.
+    assert_eq!(
+        (started("peer"), started("worker"), charged()),
+        (1, 3, 1),
+        "{out}{err}"
+    );
+    assert_eq!(t1()["state"], "done");
+    let roles: Vec<String> = jsonl(log)
+        .iter()
+        .map(|call| call["role"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            "planner", "worker", "review", "peer", "worker", "review", "worker", "review", "review"
+        ],
+        "{out}{err}"
+    );
+    // No provider process holds owner identity or owner-settled advice.
+    let owned: Vec<_> = jsonl(starts)
+        .into_iter()
+        .filter(|row| row["owner"] != false)
+        .collect();
+    assert!(owned.is_empty(), "{owned:?}");
+}
+
 fn unattended_candidate(mode: &str) {
     use std::os::unix::fs::PermissionsExt;
     let refreshed_failure = mode == "repaired-drift-second-failure";
@@ -4345,16 +4514,17 @@ role='review' if pathlib.Path(sys.argv[0]).name=='codex' else None
 target=None
 def mark(event):
     # Only a candidate gate seat carries its binding digest, before any prompt is read.
-    row={'event':event,'pid':os.getpid(),'role':role,'target':target if role=='worker' else None,'gate':'OMS_CANDIDATE_BINDING_SHA256' in os.environ}
+    row={'event':event,'pid':os.getpid(),'role':role,'target':target if role=='worker' else None,'gate':'OMS_CANDIDATE_BINDING_SHA256' in os.environ,'owner':any(k in os.environ for k in ('OMS_AUTOPILOT_OWNER_ID','OMS_PLAN_REPAIR_ADVICE_SHA256'))}
     for path in (os.environ['CANDIDATE_STARTS'],os.environ['CANDIDATE_ORDER']):
         with open(path,'a') as out: out.write(json.dumps(row)+'\n')
 # Process entry precedes stdin EOF: a child killed before its prompt ends still counts.
 mark('entry')
 prompt=sys.stdin.read()
-# Package 1 never delivers a managed write consultation question to a provider.
-assert 'Which lock guards' not in prompt
+# Only the owner's one managed consultation delivers the writer's question, to its peer.
+peer='Writer question:' in prompt
+assert peer or 'Which lock guards' not in prompt
 mode=os.environ['CANDIDATE_CASE']
-role='review' if pathlib.Path(sys.argv[0]).name=='codex' else 'planner' if 'Decompose remaining work into at most' in prompt else 'worker'
+role='peer' if peer else 'review' if pathlib.Path(sys.argv[0]).name=='codex' else 'planner' if 'Decompose remaining work into at most' in prompt else 'worker'
 target='b.txt' if 'Write the correct result to b.txt.' in prompt else 'a.txt'
 mark('start')
 file=pathlib.Path('a.txt')
@@ -4369,7 +4539,14 @@ landings=owner/'.oms/landings.jsonl'
 landing_rows=len(landings.read_text().splitlines()) if landings.exists() else 0
 progress=owner/'.oms/plan/progress.jsonl'
 acceptances=sum(r['kind']=='acceptance' for r in map(json.loads, progress.read_text().splitlines())) if progress.exists() else 0
-if pathlib.Path(sys.argv[0]).name=='codex':
+if peer:
+    # Owner-selected evidence from the checked candidate, in a disposable checkout.
+    assert 'Sealed reviewer finding:' in prompt and 'replace the incorrect result' in prompt, prompt
+    assert 'Candidate diff stat:' in prompt and 'a.txt +1 -1' in prompt, prompt
+    assert pathlib.Path.cwd().resolve()!=owner.resolve() and prior=='a', prior
+    print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'Use the Plan lock for a.txt.'}}))
+    print(json.dumps({'type':'turn.completed','usage':{'input_tokens':1,'output_tokens':1}}))
+elif pathlib.Path(sys.argv[0]).name=='codex':
     role='review'
     if tasks.get('t2',{}).get('state')=='done':
         assert tasks['t1']['state']=='done'
@@ -4442,9 +4619,12 @@ else:
     else:
         if prior=='bad':
             assert 'candidate-repair-finding' in prompt and 'replace the incorrect result' in prompt, prompt
+            advised=os.environ.get('CANDIDATE_CONSULT') in ('answered','settled','unknown')
+            assert advised==('Use the Plan lock for a.txt.' in prompt), prompt
             log.with_suffix('.running').write_bytes((owner/'.oms/plan/tasks.json').read_bytes())
         file.write_text('bad\n' if prior=='a' or mode=='same-repair' else 'good\n')
-    asks=prior=='a' and os.environ.get('CANDIDATE_CONSULT')
+    # The advised repair writer asks again; its spent question binds nothing.
+    asks=(prior=='a' or prior=='bad' and os.environ.get('CANDIDATE_CONSULT')=='answered') and os.environ.get('CANDIDATE_CONSULT')
     answer=json.dumps({'schema':1,'kind':'managed-write-consult','question':'Which lock guards a.txt?'},separators=(',',':')) if asks else 'wrote the task result'
     print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':answer}))
 with log.open('a') as out:
@@ -4470,7 +4650,7 @@ def read(name):
     except OSError: return None
 progress=pathlib.Path(os.environ['CANDIDATE_OWNER'])/'.oms/plan/progress.jsonl'
 acceptances=sum(r['kind']=='acceptance' for r in map(json.loads, progress.read_text().splitlines())) if progress.exists() else 0
-row={'event':sys.argv[1],'pid':os.getppid(),'acceptances':acceptances,'script':sys.argv[2],'cwd':os.environ.get('PWD') or os.getcwd(),'a':read('a.txt'),'b':read('b.txt'),'exit':int(sys.argv[3]),'seat':'OMS_AUTOPILOT_OWNER_ID' in os.environ}
+row={'event':sys.argv[1],'pid':os.getppid(),'acceptances':acceptances,'script':sys.argv[2],'cwd':os.environ.get('PWD') or os.getcwd(),'a':read('a.txt'),'b':read('b.txt'),'exit':int(sys.argv[3]),'seat':'OMS_STATE_REPO' in os.environ,'owner':'OMS_AUTOPILOT_OWNER_ID' in os.environ}
 for path in (os.environ['CANDIDATE_VERIFIER_LOG'],os.environ['CANDIDATE_ORDER']):
     with open(path,'a') as out: out.write(json.dumps(row)+'\n')
 "#
@@ -4526,9 +4706,17 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
     // keeps failing until the test releases it, modelling an interruption.
     let cut = f.f.0.join("candidate-consult-cut");
     let (cut_file, cut_after) = match consult {
-        "replay" => (
+        "replay" | "drift" => (
             ".oms/plan/progress.jsonl",
             r#""kind":"autopilot-candidate-consult-request""#,
+        ),
+        "settled" => (
+            ".oms/plan/progress.jsonl",
+            r#""kind":"autopilot-candidate-consult-settled""#,
+        ),
+        "unknown" => (
+            ".oms/plan/progress.jsonl",
+            r#""kind":"autopilot-candidate-consult-reserved""#,
         ),
         "resume" => (".oms/plan/tasks.json", r#""repair_count": 1"#),
         _ => (
@@ -4536,7 +4724,7 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
             r#""kind":"autopilot-candidate-repair-reserved""#,
         ),
     };
-    let interrupts = matches!(consult, "replay" | "resume");
+    let interrupts = matches!(consult, "replay" | "resume" | "settled");
     let cut_args = if consult.starts_with("stale-") {
         "status --porcelain --untracked-files=normal"
     } else {
@@ -4544,7 +4732,16 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
     };
     if matches!(
         consult,
-        "finding" | "partial" | "lease" | "replay" | "resume" | "stale-lease" | "stale-expired"
+        "finding"
+            | "partial"
+            | "lease"
+            | "replay"
+            | "resume"
+            | "stale-lease"
+            | "stale-expired"
+            | "settled"
+            | "unknown"
+            | "drift"
     ) {
         std::fs::write(
             &cut,
@@ -4573,6 +4770,16 @@ elif case in ('lease','stale-lease','stale-expired'):
 elif case=='replay':
     for request in (owner/'.oms/artifacts').rglob('*.consult.json'):
         request.write_text(request.read_text().replace('lock','LOCK'))
+elif case=='unknown':
+    # The grant is replaced after the owner's reservation, before the service reads it.
+    grant=pathlib.Path(os.environ['CANDIDATE_GRANT'])
+    grant.write_text(grant.read_text().replace('grant_fixture','grant_moved'))
+elif case=='drift':
+    # The original writer's route no longer resolves as reserved.
+    plan=owner/'.oms/plan/tasks.json'
+    tasks=json.loads(plan.read_text())
+    tasks['tasks']['t1']['assignment']={'provider':'claude','model':'claude-opus-4-6'}
+    plan.write_text(json.dumps(tasks))
 "#
             ),
         )
@@ -4607,6 +4814,41 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
         .unwrap();
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    // A user-provisioned project grant for one independent peer (the writer
+    // is Claude), at the same private path the consultation service derives.
+    let grant = {
+        use std::os::unix::fs::MetadataExt;
+        let repo = std::fs::canonicalize(&f.repo).unwrap();
+        let git = std::fs::symlink_metadata(repo.join(".git")).unwrap();
+        let mut identity = repo.as_os_str().as_encoded_bytes().to_vec();
+        identity.extend_from_slice(&git.dev().to_be_bytes());
+        identity.extend_from_slice(&git.ino().to_be_bytes());
+        let digest = {
+            use sha2::Digest;
+            format!("{:x}", sha2::Sha256::digest(&identity))
+        };
+        f.f.0
+            .join("home/.local/state/oh-my-setting/auto-consult")
+            .join(format!("{digest}.json"))
+    };
+    if matches!(consult, "answered" | "settled" | "unknown" | "drift") {
+        let home = f.f.0.join("home");
+        // The default account of the granted peer provider.
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(grant.parent().unwrap()).unwrap();
+        for dir in grant.parent().unwrap().ancestors() {
+            if dir == home {
+                break;
+            }
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(
+            &grant,
+            r#"{"id":"grant_fixture","enabled":true,"targets":["codex:model=gpt-fixture:account=default"],"max_calls":2,"calls":[]}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&grant, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     // The fixed pair pins one provider wall from the suite call bound; the
     // rendezvous wait stays below it so a missed overlap fails visibly.
     let bound = std::env::var("OMS_TEST_CALL_TIMEOUT")
@@ -4632,6 +4874,7 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
                 ("CANDIDATE_GIT_LOG", git_log.to_str().unwrap()),
                 ("CANDIDATE_REAL_GIT", real_git.to_str().unwrap()),
                 ("CANDIDATE_CONSULT", consult),
+                ("CANDIDATE_GRANT", grant.to_str().unwrap()),
                 ("CANDIDATE_CUT", cut.to_str().unwrap()),
                 ("CANDIDATE_CUT_FILE", cut_file),
                 ("CANDIDATE_CUT_AFTER", cut_after),
@@ -4778,6 +5021,29 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
             assert_eq!(code, 0, "{out}{err}");
             assert_eq!(consults(), recorded, "{out}{err}");
             assert_eq!(read(".oms/plan/tasks.json")["tasks"]["t1"]["state"], "done");
+            return;
+        }
+        if matches!(consult, "answered" | "settled" | "unknown" | "drift") {
+            managed_consult_outcome(
+                &f,
+                consult,
+                (code, out, err),
+                &run,
+                [&log, &starts, &grant, &cut],
+            );
+            // Only the original writer's result binds a request; the advised
+            // repair writer's repeated question binds nothing.
+            let bound: Vec<_> = std::fs::read_to_string(f.repo.join(".oms/artifacts/index.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["kind"] == "delegate" && row["task_id"] == "t1")
+                .map(|row| !row["consult_request"].is_null())
+                .collect();
+            if consult != "drift" {
+                assert_eq!(bound, [true, false], "{bound:?}");
+            }
+            assert_eq!(consults(), recorded);
             return;
         }
         if consult == "eligible" {
@@ -5030,7 +5296,8 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
         );
         // Owner-tree runs by purpose: Plan acceptances, then exactly one
         // goal-review mechanical check (the only one launched from the
-        // autopilot owner's review seat), then one fresh Plan acceptance, and
+        // autopilot owner's review seat, which carries the owner's state root
+        // but never its identity), then one fresh Plan acceptance, and
         // for a draft only the publication's own two verifier runs after it.
         let owner: Vec<_> = paired
             .iter()
@@ -5040,6 +5307,18 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
             owner
                 .iter()
                 .all(|(start, _)| start["script"] == "tests/check.sh"),
+            "{checked:?}"
+        );
+        // No verifier holds owner identity, except the landing worktree's
+        // (its launcher is outside the peer crate).
+        assert!(
+            paired
+                .iter()
+                .filter(|(start, _)| !start["cwd"]
+                    .as_str()
+                    .unwrap()
+                    .contains("/oh-my-setting-land."))
+                .all(|(start, _)| start["owner"] == false),
             "{checked:?}"
         );
         let seats: Vec<_> = (0..owner.len())

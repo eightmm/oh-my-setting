@@ -388,6 +388,21 @@ pub fn goal_projection(
         } else {
             let fields: &[&str] = if kind == "autopilot-cycle" {
                 &["kind", "run_id", "cycle", "task_id", "lease_id"]
+            } else if kind.starts_with("autopilot-candidate-consult-") {
+                // Decision, peer reservation and settlement join the repair
+                // writer's operation by these keys; the peer's own physical
+                // usage stays with its consultation request id.
+                &[
+                    "kind",
+                    "decision",
+                    "reason",
+                    "repair_operation_id",
+                    "request_id",
+                    "peer_operation_id",
+                    "grant_id",
+                    "advice_sha256",
+                    "provider_calls",
+                ]
             } else {
                 &[
                     "kind",
@@ -1293,6 +1308,12 @@ mod tests {
             json!({"kind":"autopilot-planning","owner_id":"owner"}),
             json!({"kind":"autopilot-planning","owner_id":"owner"}),
             json!({"kind":"autopilot-hold","owner_id":"owner","reason":"limit"}),
+            json!({"kind":"autopilot-candidate-consult-reserved","owner_id":"owner",
+                "repair_operation_id":"op","request_id":"mwc_1","peer_operation_id":"mwc_1",
+                "grant_id":"grant","provider_calls":0,"prompt_sha256":"p"}),
+            json!({"kind":"autopilot-candidate-consult-settled","owner_id":"owner",
+                "repair_operation_id":"op","request_id":"mwc_1","peer_operation_id":"mwc_1",
+                "decision":"answered","advice_sha256":"a"}),
         ];
         let artifacts = vec![
             json!({"kind":"delegate","operation_id":"op","task_id":"task"}),
@@ -1331,7 +1352,17 @@ mod tests {
                 .iter()
                 .any(|e| e["kind"] == "autopilot-hold" && e["reason"] == "limit")
         );
-        assert_eq!(result.owner_events.len(), 3);
+        // The peer reservation and its settlement carry their join keys to
+        // the repair writer's operation.
+        let consult: Vec<_> = result
+            .owner_events
+            .iter()
+            .filter(|e| e["repair_operation_id"] == "op")
+            .collect();
+        assert_eq!(consult.len(), 2);
+        assert!(consult.iter().all(|e| e["peer_operation_id"] == "mwc_1"));
+        assert_eq!(consult[1]["decision"], "answered");
+        assert_eq!(result.owner_events.len(), 5);
     }
 
     #[test]

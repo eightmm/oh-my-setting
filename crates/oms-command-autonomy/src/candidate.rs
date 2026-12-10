@@ -593,7 +593,7 @@ fn resume_repair(
     let original = check_repair_review(ctx, intent, &rows)?;
     let advice = if consult_eligibility(ctx, intent, &original, selected, &rows)? {
         // The eligible decision row was appended after `rows` was read.
-        managed_consult(ctx, intent, &ctx.rows(PROGRESS)?)?
+        managed_consult(ctx, intent, &original, &ctx.rows(PROGRESS)?)?
     } else {
         None
     };
@@ -928,12 +928,126 @@ fn consult_eligibility(
     held(&decision)
 }
 
+/// Evidence the owner selects for the peer from the checked candidate: the
+/// sealed finding's located summaries and the candidate patch's file stat and
+/// leading excerpt, each bounded. The bytes derive only from sealed, digest-
+/// checked records, so a replayed reservation rebuilds the identical prompt.
+const EVIDENCE_BYTES: usize = 8 * 1024;
+
+fn consult_evidence(ctx: &Context<'_>, intent: &Value, original: &CandidateBinding) -> String {
+    let mut evidence = String::from("Sealed reviewer finding:\n");
+    let finding = ctx
+        .store
+        .read(value::text(&intent["finding"], "path"), 64 * 1024)
+        .ok()
+        .and_then(|raw| value::parse(&raw).ok())
+        .unwrap_or(Value::Null);
+    for item in finding["findings"].as_array().into_iter().flatten().take(8) {
+        let summary: String = value::text(item, "summary").chars().take(400).collect();
+        evidence.push_str(&format!(
+            "- {}:{} [{}] {}\n",
+            value::text(item, "file"),
+            item["line"],
+            value::text(item, "severity"),
+            summary
+        ));
+    }
+    let patch = String::from_utf8_lossy(original.patch());
+    evidence.push_str("\nCandidate diff stat:\n");
+    let mut stat: Vec<(String, usize, usize)> = Vec::new();
+    for line in patch.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            stat.push((path.to_owned(), 0, 0));
+        } else if let Some(last) = stat.last_mut() {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                last.1 += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                last.2 += 1;
+            }
+        }
+    }
+    for (path, added, removed) in stat.iter().take(32) {
+        evidence.push_str(&format!("{path} +{added} -{removed}\n"));
+    }
+    evidence.push_str("\nCandidate diff excerpt:\n");
+    let room = EVIDENCE_BYTES.saturating_sub(evidence.len());
+    let mut cut = patch.len().min(room);
+    while !patch.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    evidence.push_str(&patch[..cut]);
+    if cut < patch.len() {
+        evidence.push_str("\n[excerpt truncated]\n");
+    }
+    let mut end = evidence.len().min(EVIDENCE_BYTES + 64);
+    while !evidence.is_char_boundary(end) {
+        end -= 1;
+    }
+    evidence.truncate(end);
+    evidence
+}
+
+/// Checks that decide, before any peer call is spent, whether the advice can
+/// still reach its repair: the owner records live in this checkout, the repair
+/// unit is reserved, the fresh Review fits the budget and has independent
+/// routes, the original writer route resolves unchanged, and the outbound
+/// prompt passes the scrubber. `Some(reason)` is a decline to ordinary repair.
+fn consult_preflight(
+    ctx: &Context<'_>,
+    intent: &Value,
+    original: &CandidateBinding,
+    rows: &[Value],
+    prompt: &str,
+) -> Result<Option<&'static str>> {
+    let binding = &intent["binding"];
+    if ctx.state.canonicalize().ok() != ctx.repo.canonicalize().ok() {
+        return Ok(Some("owner-records-outside-checkout"));
+    }
+    let repair_op = value::text(intent, "operation_id");
+    let reserved_repair = rows.iter().any(|r| {
+        r["kind"] == REPAIR
+            && r["owner_id"] == ctx.owner_id.as_str()
+            && r["operation_id"] == repair_op
+            && r["budget_units"] == 1
+    });
+    if !reserved_repair || intent["kind"] != REPAIR {
+        return Ok(Some("repair-unreserved"));
+    }
+    let row = receipt(ctx)?;
+    let minimum = original.minimum_seats();
+    if require_budget(ctx, &row, minimum as u64).is_err() {
+        return Ok(Some("review-budget-exhausted"));
+    }
+    match reviewer_routes(ctx, &row, binding, minimum) {
+        Ok(_) => {}
+        Err(error) if error.code == 130 => return Err(error),
+        Err(_) => return Ok(Some("review-routes-unavailable")),
+    }
+    let task = runner::show(ctx, value::text(binding, "task_id"))?;
+    match runner::reserved_route_current(ctx, &task, &intent["route"]) {
+        Ok(true) => {}
+        Ok(false) => return Ok(Some("writer-route-drift")),
+        Err(error) if error.code == 130 => return Err(error),
+        Err(_) => return Ok(Some("writer-route-unresolved")),
+    }
+    if oms_scrub::check_outbound(prompt.as_bytes()).is_err() {
+        return Ok(Some("evidence-withheld"));
+    }
+    Ok(None)
+}
+
 /// Package 2: an eligible request gets at most one peer call, keyed by the
-/// owner's repair operation. The owner reserves before dispatch with the grant
-/// it observed; once settled it never re-enters the peer service and returns
-/// only the advice digest. A typed pre-reservation decline leaves the ordinary
-/// repair; any unknown outcome holds the candidate for reconciliation.
-fn managed_consult(ctx: &Context<'_>, intent: &Value, rows: &[Value]) -> Result<Option<String>> {
+/// owner's repair operation. Every decline is decided and settled before the
+/// owner's reservation row, so replay never re-evaluates into a call. Once
+/// reserved, the owner re-enters only that exact request, which replays a
+/// recorded settlement (the bounded reconciliation of an earlier unknown) or
+/// stays unknown; once settled it returns only the advice digest.
+fn managed_consult(
+    ctx: &Context<'_>,
+    intent: &Value,
+    original: &CandidateBinding,
+    rows: &[Value],
+) -> Result<Option<String>> {
     let binding = &intent["binding"];
     let repair_op = value::text(intent, "operation_id");
     let mine = |kind: &str| {
@@ -946,10 +1060,10 @@ fn managed_consult(ctx: &Context<'_>, intent: &Value, rows: &[Value]) -> Result<
     if let Some(settled) = mine(CONSULT_SETTLED) {
         return Ok(settled["advice_sha256"].as_str().map(str::to_owned));
     }
-    let settle = |decision: &str, advice: Option<&str>, reserved: &Value| -> Result<()> {
+    let settle = |decision: &str, reason: Option<&str>, advice: Option<&str>, reserved: &Value| {
         let row = json!({
             "schema":1,"kind":CONSULT_SETTLED,"owner_id":ctx.owner_id,"run_id":ctx.run_id,
-            "cycle":ctx.cycle,"repair_operation_id":repair_op,"decision":decision,
+            "cycle":ctx.cycle,"repair_operation_id":repair_op,"decision":decision,"reason":reason,
             "advice_sha256":advice,"request_id":reserved["request_id"],
             "peer_operation_id":reserved["peer_operation_id"],"grant_id":reserved["grant_id"],
             "ts":value::now(),
@@ -976,7 +1090,8 @@ fn managed_consult(ctx: &Context<'_>, intent: &Value, rows: &[Value]) -> Result<
     )?;
     let question = consult_question(&request).ok_or_else(unknown)?;
     let prompt = format!(
-        "A managed writer's candidate failed review and will be repaired once. Answer its question briefly; the reviewer finding and admission stay authoritative.\n\nWriter question:\n{question}\n"
+        "A managed writer's candidate failed review and will be repaired once. Answer its question briefly; the reviewer finding and admission stay authoritative. You have read-only access to the checked base.\n\nWriter question:\n{question}\n\n{}",
+        consult_evidence(ctx, intent, original)
     );
     let prompt_sha256 = value::hash(prompt.as_bytes());
     let reserved = if let Some(row) = mine(CONSULT_RESERVED) {
@@ -988,21 +1103,36 @@ fn managed_consult(ctx: &Context<'_>, intent: &Value, rows: &[Value]) -> Result<
             vec!["--auto-status".into()],
             std::time::Duration::from_secs(30),
         )?;
-        let status = value::parse(&status.stdout).unwrap_or(Value::Null);
+        let status = if status.code == 0 {
+            value::parse(&status.stdout).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
         let grant = value::text(&status, "grant");
+        let request_id = format!(
+            "mwc_{}",
+            &value::hash(format!("{repair_op}\n{}", binding["event_id"]).as_bytes())[..32]
+        );
         let row = json!({
             "schema":1,"kind":CONSULT_RESERVED,"owner_id":ctx.owner_id,"run_id":ctx.run_id,
             "cycle":ctx.cycle,"repair_operation_id":repair_op,
-            "request_id":format!("mwc_{}", &value::hash(format!("{repair_op}\n{}", binding["event_id"]).as_bytes())[..32]),
+            "request_id":request_id,"peer_operation_id":request_id,
             "grant_id":grant,"writer_provider":binding["writer_provider"],
-            "prompt_sha256":prompt_sha256,"plan_id":binding["plan_id"],"task_id":task,
-            "lease_id":binding["lease_id"],"lease_epoch":binding["lease_epoch"],
+            "prompt_sha256":prompt_sha256,"prompt_bytes":prompt.len(),"plan_id":binding["plan_id"],
+            "task_id":task,"lease_id":binding["lease_id"],"lease_epoch":binding["lease_epoch"],
             "task_sha256":binding["task_sha256"],"provider_calls":0,"ts":value::now(),
         });
-        let mut row = row;
-        row["peer_operation_id"] = row["request_id"].clone();
-        if status["enabled"] != true || status["available"].as_u64().unwrap_or(0) == 0 {
-            settle("declined", None, &row)?;
+        let reason = if status.is_null() {
+            Some("grant-status-unavailable")
+        } else if status["enabled"] != true || grant.is_empty() {
+            Some("grant-disabled")
+        } else if status["available"].as_u64().unwrap_or(0) == 0 {
+            Some("grant-exhausted")
+        } else {
+            consult_preflight(ctx, intent, original, rows, &prompt)?
+        };
+        if let Some(reason) = reason {
+            settle("declined", Some(reason), None, &row)?;
             return Ok(None);
         }
         let _lock = ctx.lock(PROGRESS)?;
@@ -1048,11 +1178,11 @@ fn managed_consult(ctx: &Context<'_>, intent: &Value, rows: &[Value]) -> Result<
                 raw,
                 16 * 1024,
             )?;
-            settle("answered", Some(&digest), &reserved)?;
+            settle("answered", None, Some(&digest), &reserved)?;
             Ok(Some(digest))
         }
         status @ ("failed" | "declined") => {
-            settle(status, None, &reserved)?;
+            settle(status, Some("peer-service"), None, &reserved)?;
             Ok(None)
         }
         _ => Err(unknown()),

@@ -419,6 +419,50 @@ fn route(ctx: &Context<'_>, task: &Value, args: &Args) -> Result<Value> {
     let raw = oms_command_task::json::encode(&resolved);
     value::parse(&raw)
 }
+/// Resolve an assignment route natively and record the resolved transport.
+fn resolve_into(ctx: &Context<'_>, task: &Value, route: &mut Value) -> Result<ModelRoute> {
+    let resolved =
+        ctx.services
+            .resolve_route(&ctx.repo, route, value::text(task, "role"), ctx.interrupted)?;
+    require(
+        resolved.provider == value::text(route, "provider")
+            && !resolved.primary.is_empty()
+            && value::id(&resolved.model_class, 160),
+        "native model route changed reviewed transport or lacks identity",
+    )?;
+    verify::model(&resolved.primary)?;
+    verify::model(&resolved.fallback)?;
+    verify::effort(&resolved.effort)?;
+    if !resolved.fallback_effort.is_empty() {
+        verify::effort(&resolved.fallback_effort)?;
+    }
+    route["model"] = resolved.primary.clone().into();
+    route["fallback_model"] = resolved.fallback.clone().into();
+    route["reasoning_effort"] = resolved.effort.clone().into();
+    route["fallback_effort"] = resolved.fallback_effort.clone().into();
+    Ok(resolved)
+}
+/// Whether the seeded repair would still launch on the original writer's
+/// reserved route: the same assignment and native resolution as its launch.
+/// Accounts are not pinned for a fixed serial writer, so none is compared.
+pub(crate) fn reserved_route_current(
+    ctx: &Context<'_>,
+    task: &Value,
+    reserved: &Value,
+) -> Result<bool> {
+    let mut args = Args::default();
+    args.set("to", value::text(reserved, "provider"));
+    for (option, field) in [
+        ("model", "model"),
+        ("fallback-model", "fallback_model"),
+        ("reasoning-effort", "reasoning_effort"),
+    ] {
+        args.set(option, value::text(reserved, field));
+    }
+    let mut route = route(ctx, task, &args)?;
+    resolve_into(ctx, task, &mut route)?;
+    Ok(route == *reserved)
+}
 /// Shadow only: a host error becomes unresolved evidence, never a refusal.
 fn strict_route(ctx: &Context<'_>, role: &str, resolved: &ModelRoute) -> Option<StrictRouteShadow> {
     let request = StrictRouteRequest {
@@ -1177,28 +1221,7 @@ pub(crate) fn run_task(
             .then(|| review_fence(ctx, &task, base))
             .transpose()?;
         let mut route = route(ctx, &task, args)?;
-        let resolved = ctx.services.resolve_route(
-            &ctx.repo,
-            &route,
-            value::text(&task, "role"),
-            ctx.interrupted,
-        )?;
-        require(
-            resolved.provider == value::text(&route, "provider")
-                && !resolved.primary.is_empty()
-                && value::id(&resolved.model_class, 160),
-            "native model route changed reviewed transport or lacks identity",
-        )?;
-        verify::model(&resolved.primary)?;
-        verify::model(&resolved.fallback)?;
-        verify::effort(&resolved.effort)?;
-        if !resolved.fallback_effort.is_empty() {
-            verify::effort(&resolved.fallback_effort)?;
-        }
-        route["model"] = resolved.primary.clone().into();
-        route["fallback_model"] = resolved.fallback.clone().into();
-        route["reasoning_effort"] = resolved.effort.clone().into();
-        route["fallback_effort"] = resolved.fallback_effort.clone().into();
+        let resolved = resolve_into(ctx, &task, &mut route)?;
         if let Some(mixed) = &mixed {
             // No fallback or substitution: the native route must be the tuple.
             require(

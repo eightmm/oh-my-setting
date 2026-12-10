@@ -724,15 +724,33 @@ impl Executor for Native {
         self.execute_with_plan_services(input, None, interrupted)
     }
 }
+/// Environment that only the autopilot owner process may hold.
+const OWNER_ONLY_ENV: [&str; 2] = ["OMS_AUTOPILOT_OWNER_ID", "OMS_PLAN_REPAIR_ADVICE_SHA256"];
+
+impl Invocation {
+    /// Owner identity and owner-settled advice never reach a child process;
+    /// the managed consultation service authorizes from owner records instead.
+    pub(crate) fn drop_owner_env(&mut self) {
+        self.environment
+            .retain(|(key, _)| !OWNER_ONLY_ENV.iter().any(|name| key == *name));
+        for name in OWNER_ONLY_ENV {
+            if !self.remove_environment.iter().any(|key| key == name) {
+                self.remove_environment.push(name.into());
+            }
+        }
+    }
+}
+
 impl Native {
     /// Start an invocation using the host's existing Plan adapter when bound.
     pub fn execute_with_plan_services(
         &self,
-        input: Invocation,
+        mut input: Invocation,
         plan_services: Option<&dyn oms_command_plan::Services>,
         interrupted: &AtomicBool,
     ) -> Result<Completed> {
         crate::check(interrupted)?;
+        input.drop_owner_env();
         if let Some(fence) = &input.launch_fence {
             fence.check(interrupted)?;
         }
@@ -864,8 +882,11 @@ pub(crate) fn invoke_env(
             argv,
             cwd: cwd.to_owned(),
             input,
-            environment,
-            remove_environment: Vec::new(),
+            environment: environment
+                .into_iter()
+                .filter(|(key, _)| !OWNER_ONLY_ENV.iter().any(|name| key == *name))
+                .collect(),
+            remove_environment: OWNER_ONLY_ENV.iter().map(OsString::from).collect(),
             timeout: Duration::from_secs(timeout),
             stall: None,
             max_bytes: 64 * 1024 * 1024,
@@ -909,7 +930,7 @@ pub(crate) fn git_input(
     let remove_environment = std::env::vars_os()
         .filter_map(|(key, _)| {
             key.to_str()
-                .is_some_and(|s| s.starts_with("GIT_"))
+                .is_some_and(|s| s.starts_with("GIT_") || OWNER_ONLY_ENV.contains(&s))
                 .then_some(key)
         })
         .collect();

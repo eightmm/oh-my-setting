@@ -2976,6 +2976,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
             heartbeat: context.heartbeat.cloned(),
             stream: stream.clone(),
         };
+        invocation.drop_owner_env();
         let result = crate::plan_delegate::check_launch(&extra_env, &route.provider, cwd, context)
             .and_then(|plan| {
                 if let Some(plan) = plan {

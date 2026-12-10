@@ -17,6 +17,8 @@ use std::{
 const ACTIONS: &[&str] = &["auto", "auto-status", "allow-auto", "disable-auto"];
 const QUESTION_BYTES: usize = 4 * 1024;
 pub(crate) const ANSWER_BYTES: usize = 16 * 1024;
+/// The owner's question plus its bounded, scrubbed candidate evidence.
+const MANAGED_PROMPT_BYTES: usize = 16 * 1024;
 
 /// Supplied by a native owner after it verifies the originating worker result.
 #[derive(Clone, Copy)]
@@ -483,10 +485,10 @@ fn managed(
         || !args.has("expect-grant")
         || !args.has("exclude-provider")
         || !args.has("task-id")
-        || std::env::var_os("OMS_AUTOPILOT_OWNER_ID").is_none_or(|v| v.is_empty())
     {
         return fail("managed consultation is an autopilot owner service");
     }
+    owner_reservation(args, repo)?;
     let pin = Managed {
         grant: args.required("expect-grant")?.to_owned(),
         writer: args.required("exclude-provider")?.to_owned(),
@@ -504,6 +506,75 @@ fn managed(
         Err(error) if !pin.reserved.get() => Ok(typed("declined", &error.message)),
         Err(error) => Ok(typed("unknown", &error.message)),
     }
+}
+
+/// Authority comes from the owner's records in this checkout, never from the
+/// caller's environment: the live driving receipt for this checkout, its held
+/// controller lock, the owner's eligible decision and its unsettled reservation
+/// naming exactly this request, grant, writer, current Plan, task and prompt. A process that
+/// replays those exact arguments can only start or replay the owner's own call.
+fn owner_reservation(args: &Args, repo: &Path) -> Result<()> {
+    let refused = || Error::new(2, "managed consultation has no matching owner reservation");
+    let receipt: serde_json::Value = serde_json::from_slice(
+        &storage::read(repo, Path::new(".oms/plan/autopilot-run.json"), false)
+            .map_err(|_| refused())?,
+    )
+    .map_err(|_| refused())?;
+    let owner = receipt["owner_id"].as_str().unwrap_or_default();
+    let same_repo = receipt["repo"]
+        .as_str()
+        .and_then(|path| Path::new(path).canonicalize().ok())
+        .is_some_and(|path| path == repo);
+    if receipt["stage"] != "driving" || !owner.starts_with("owner_") || !same_repo {
+        return Err(refused());
+    }
+    let settings = oms_lock::Settings::from_env().map_err(|_| refused())?;
+    let controller =
+        oms_lock::Lock::for_file(&repo.join(".oms/plan/autopilot-controller"), settings)
+            .map_err(|_| refused())?;
+    if controller.probe() != oms_lock::Status::Held {
+        return Err(refused());
+    }
+    let raw = storage::read_jsonl(repo, Path::new(".oms/plan/progress.jsonl"), false)
+        .map_err(|_| refused())?;
+    let rows = raw
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_slice::<serde_json::Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| refused())?;
+    let id = args.required("request-id")?;
+    let mine = |row: &&serde_json::Value| row["owner_id"] == owner && row["request_id"] == id;
+    let reserved = rows
+        .iter()
+        .filter(|row| row["kind"] == "autopilot-candidate-consult-reserved")
+        .filter(mine)
+        .collect::<Vec<_>>();
+    let [reserved] = reserved.as_slice() else {
+        return Err(refused());
+    };
+    let decision = rows.iter().rfind(|row| {
+        row["kind"] == "autopilot-candidate-consult-request"
+            && row["owner_id"] == owner
+            && row["repair_operation_id"] == reserved["repair_operation_id"]
+    });
+    let settled = rows
+        .iter()
+        .filter(|row| row["kind"] == "autopilot-candidate-consult-settled")
+        .any(|row| mine(&row));
+    let task = args.required("task-id")?;
+    let (plan_id, _) = plan_binding(repo, task).map_err(|_| refused())?;
+    if settled
+        || decision.is_none_or(|row| row["decision"] != "eligible")
+        || reserved["plan_id"] != plan_id.as_str()
+        || reserved["grant_id"] != args.required("expect-grant")?
+        || reserved["writer_provider"] != args.required("exclude-provider")?
+        || reserved["task_id"] != task
+        || reserved["prompt_sha256"] != storage::hash(args.required("prompt")?.as_bytes())
+    {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 struct Managed {
@@ -567,6 +638,8 @@ fn automatic(
     let question = args.required("prompt")?;
     let limit = if origin.is_some() {
         64 * 1024
+    } else if managed.is_some() {
+        MANAGED_PROMPT_BYTES
     } else {
         QUESTION_BYTES
     };

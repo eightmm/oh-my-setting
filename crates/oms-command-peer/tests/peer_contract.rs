@@ -545,8 +545,8 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
             let plan_id = format!("plan_{}", "a".repeat(32));
             repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":plan_id,"tasks":{"task":{"id":"task","state":"review","lease_id":"lease","lease_epoch":3}}})).unwrap());
             let grant = status()["grant"].as_str().unwrap().to_owned();
-            let managed = |id: &str, prompt: &str, grant: &str, writer: &str| {
-                let out = success(run(&[
+            let call = |id: &str, prompt: &str, grant: &str, writer: &str| {
+                run(&[
                     "--auto",
                     "--request-id",
                     id,
@@ -558,20 +558,80 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                     grant,
                     "--exclude-provider",
                     writer,
-                ]));
-                let typed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+                ])
+            };
+            let managed = |id: &str, prompt: &str, grant: &str, writer: &str| {
+                let typed: serde_json::Value =
+                    serde_json::from_slice(&success(call(id, prompt, grant, writer))).unwrap();
                 assert_eq!(typed["kind"], "managed-consult-outcome");
                 typed
             };
+            let refused = |id: &str, prompt: &str, grant: &str, writer: &str| {
+                let (code, out, err) = call(id, prompt, grant, writer);
+                assert_ne!(code, 0, "{}", String::from_utf8_lossy(&out));
+                assert!(
+                    String::from_utf8_lossy(&err).contains("no matching owner reservation"),
+                    "{}",
+                    String::from_utf8_lossy(&err)
+                );
+            };
             let calls = || probe.calls.lock().unwrap().len();
+            // A child that inherited the owner id but holds no owner records
+            // is refused before the grant is read: nothing is reserved or spent.
+            assert_eq!(
+                std::env::var("OMS_AUTOPILOT_OWNER_ID").as_deref(),
+                Ok("owner_fixture")
+            );
+            refused("m1", "Which lock?", &grant, "codex");
+            repo.write(
+                ".oms/plan/autopilot-run.json",
+                serde_json::to_vec(&serde_json::json!({"stage":"driving","owner_id":"owner_fixture","repo":repo.0})).unwrap(),
+            );
+            let progress = |rows: &[serde_json::Value]| {
+                let lines: String = rows.iter().map(|row| format!("{row}\n")).collect();
+                repo.write(".oms/plan/progress.jsonl", lines);
+            };
+            let reserved = |id: &str, prompt: &str, grant: &str, writer: &str| {
+                serde_json::json!({"kind":"autopilot-candidate-consult-reserved","owner_id":"owner_fixture",
+                    "repair_operation_id":"op_repair","request_id":id,"grant_id":grant,"writer_provider":writer,
+                    "plan_id":plan_id,"task_id":"task","prompt_sha256":oms_command_peer::storage::hash(prompt.as_bytes())})
+            };
+            let eligible = serde_json::json!({"kind":"autopilot-candidate-consult-request","owner_id":"owner_fixture","repair_operation_id":"op_repair","decision":"eligible"});
+            let mut rows = vec![
+                eligible.clone(),
+                reserved("m0", "Which lock?", &grant, "claude"),
+                reserved("m1", "Which lock?", &grant, "codex"),
+                reserved("m2", "Which lock?", "grant_other", "codex"),
+                {
+                    let mut other = reserved("m4", "Which lock?", &grant, "codex");
+                    other["plan_id"] = format!("plan_{}", "b".repeat(32)).into();
+                    other
+                },
+            ];
+            progress(&rows);
+            // Without the live owner's controller lock the records are not authority.
+            refused("m1", "Which lock?", &grant, "codex");
+            let controller = oms_lock::Lock::for_file(
+                &repo.0.join(".oms/plan/autopilot-controller"),
+                oms_lock::Settings::from_env().unwrap(),
+            )
+            .unwrap()
+            .acquire(None)
+            .unwrap();
+            // Arguments the owner did not reserve are refused, not typed.
+            refused("m1", "Another lock?", &grant, "codex");
+            refused("m1", "Which lock?", &grant, "antigravity");
+            refused("m3", "Which lock?", &grant, "codex");
+            // A reservation bound to another Plan is not this Plan's authority.
+            refused("m4", "Which lock?", &grant, "codex");
             // Pre-reservation refusals are typed declines and spend nothing.
             assert_eq!(
-                managed("m1", "Which lock?", &grant, "claude")["status"],
+                managed("m0", "Which lock?", &grant, "claude")["status"],
                 "declined"
             );
             // A grant other than the owner-recorded one is never a decline.
             assert_eq!(
-                managed("m1", "Which lock?", "grant_other", "codex")["status"],
+                managed("m2", "Which lock?", "grant_other", "codex")["status"],
                 "unknown"
             );
             assert_eq!((calls(), status()["charged"].as_u64()), (0, Some(0)));
@@ -583,12 +643,8 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                     .unwrap()
                     .contains("Use the Plan lock.")
             );
-            // Replay reuses the settled receipt; a changed payload cannot open a call.
+            // Replay reuses the settled receipt without a second call.
             assert_eq!(managed("m1", "Which lock?", &grant, "codex"), answered);
-            assert_eq!(
-                managed("m1", "Another lock?", &grant, "codex")["status"],
-                "unknown"
-            );
             assert_eq!((calls(), status()["charged"].as_u64()), (1, Some(1)));
             // A lost response stays reserved and unknown; it never relaunches.
             let grant_path = fs::read_dir(home.join(".local/state/oh-my-setting/auto-consult"))
@@ -604,7 +660,8 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                 managed("m1", "Which lock?", &grant, "codex")["status"],
                 "unknown"
             );
-            // The prior settled result is preserved and replays again.
+            // Re-entering the same reservation reconciles once the grant holds
+            // the settlement again.
             fs::write(&grant_path, &prior).unwrap();
             assert_eq!(managed("m1", "Which lock?", &grant, "codex"), answered);
             // Revocation after reservation is unknown, not a fresh decline.
@@ -613,6 +670,15 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                 managed("m1", "Which lock?", &grant, "codex")["status"],
                 "unknown"
             );
+            // Once the owner settles, nobody re-enters the reservation; a
+            // superseded decision withdraws it as well.
+            rows.push(serde_json::json!({"kind":"autopilot-candidate-consult-settled","owner_id":"owner_fixture","request_id":"m1"}));
+            progress(&rows);
+            refused("m1", "Which lock?", &grant, "codex");
+            rows.push(serde_json::json!({"kind":"autopilot-candidate-consult-request","owner_id":"owner_fixture","repair_operation_id":"op_repair","decision":"held"}));
+            progress(&rows);
+            refused("m2", "Which lock?", "grant_other", "codex");
+            drop(controller);
             assert_eq!(calls(), 1);
         },
     );
@@ -3157,6 +3223,8 @@ exec "$real_git" "$@"
                     };
                     let stdout = match self.mode {
                         "consult-request" => result(request),
+                        // The seeded repair already spent the one question.
+                        "seeded-consult" if seeded => result(request),
                         "consult-invalid" => {
                             result(&request.replace("\"schema\"", "\"to\":\"codex\",\"schema\""))
                         }
@@ -4183,6 +4251,7 @@ exec "$real_git" "$@"
                     "seeded-wrong-base",
                     "seeded-unknown",
                     "seeded-verify-fail",
+                    "seeded-consult",
                 ]
             } else if std::env::var_os("OMS_TEST_LEAD_CONTEXT").is_some() {
                 &[
@@ -4499,6 +4568,19 @@ exec "$real_git" "$@"
                             assert_eq!(host.calls.load(Ordering::SeqCst), 2);
                             let rows = rows();
                             assert_eq!(rows.len(), 2);
+                            // A seeded repair writer cannot ask a second question:
+                            // its exact request binds nothing and is not withheld.
+                            assert!(matches!(rows[1].get("consult_request"), V::Null), "{mode}");
+                            if mode == "seeded-consult" {
+                                let named = String::from_utf8_lossy(&second.1).into_owned();
+                                let body = named
+                                    .split_whitespace()
+                                    .find(|word| word.ends_with(".md"))
+                                    .and_then(|path| fs::read_to_string(path).ok())
+                                    .unwrap_or_else(|| panic!("{message}"));
+                                assert!(body.contains("Which lock guards tracked.txt?"), "{body}");
+                                assert!(!body.contains("request withheld"), "{body}");
+                            }
                             let row = &rows[1];
                             assert_eq!(row.get("seed_patch_sha256").text(), Some(seed.as_str()));
                             assert_eq!(
