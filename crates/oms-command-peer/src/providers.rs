@@ -6262,7 +6262,7 @@ mod mixed_writer_tests {
         .unwrap();
         let pi = |api: &str, provider: &str, model: &str, stop: &str| {
             let message = format!(
-                r#"{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"api":"{api}","provider":"{provider}","model":"{model}","stopReason":"{stop}"}}"#
+                r#"{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"api":"{api}","provider":"{provider}","model":"{model}","responseModel":"{model}","stopReason":"{stop}"}}"#
             );
             format!(
                 "{{\"type\":\"message_end\",\"message\":{message}}}\n{{\"type\":\"agent_end\",\"messages\":[{message}]}}\n{{\"type\":\"agent_settled\",\"aborted\":false}}\n"

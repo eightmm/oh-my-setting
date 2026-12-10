@@ -21,6 +21,7 @@ struct Turn {
     settled: bool,
     /// Some message reported another responding model or a fallback.
     fallback: bool,
+    reported_reply_model: bool,
 }
 
 /// Rows Pi may emit after a run's `agent_end` without starting another run:
@@ -128,6 +129,9 @@ fn turn(raw: &[u8]) -> Option<Turn> {
         .iter()
         .filter(|part| text(part, "type").as_deref() == Some("text"))
         .try_for_each(|part| text(part, "text").map(drop))?;
+    let reported_reply_model = text(reply, "responseModel")
+        .filter(|model| !model.is_empty())
+        .is_some_and(|model| Some(model) == text(reply, "model"));
     let reply = match (
         text(reply, "api"),
         text(reply, "provider"),
@@ -145,15 +149,19 @@ fn turn(raw: &[u8]) -> Option<Turn> {
         pairs,
         settled,
         fallback,
+        reported_reply_model,
     })
 }
 
 /// The served `(api, provider, model)` only for a settled completed turn
 /// whose final reply names it itself, whose every reporting row, including
-/// any retried run, names the same triple, and with no fallback.
+/// any retried run, names the same triple, with a matching non-empty server
+/// model on the final reply and no fallback.
 pub(crate) fn served_pair(raw: &[u8]) -> Option<Served> {
     let turn = turn(raw)?;
-    let served = turn.reply.filter(|_| turn.settled && !turn.fallback)?;
+    let served = turn
+        .reply
+        .filter(|_| turn.settled && !turn.fallback && turn.reported_reply_model)?;
     turn.pairs
         .iter()
         .all(|(api, provider, model)| {
@@ -167,7 +175,8 @@ pub(crate) fn served_pair(raw: &[u8]) -> Option<Served> {
 /// Pi adapters whose assistant message can show a backend substitution, and
 /// the first-party backend each serves. Pi stamps every message with the
 /// routed `model.id`; only these adapters then read the model the server
-/// reported and record a differing one as `responseModel` (`fell_back`).
+/// reported as `responseModel` when available. The final reply must carry a
+/// non-empty `responseModel` exactly matching `model`; absence withholds evidence.
 /// Anchors, `@earendil-works/pi-ai` 1.5.2 `dist/api/`:
 /// - `anthropic-messages.js:683-685`: `message_start` `event.message.model`.
 /// - `openai-completions.js:346-347`: each chunk's `chunk.model` (the
@@ -215,7 +224,7 @@ mod tests {
 
     fn reply(api: &str, provider: &str, model: &str, stop: &str) -> String {
         format!(
-            r#"{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"api":"{api}","provider":"{provider}","model":"{model}","stopReason":"{stop}"}}"#
+            r#"{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"api":"{api}","provider":"{provider}","model":"{model}","responseModel":"{model}","stopReason":"{stop}"}}"#
         )
     }
 
@@ -244,7 +253,7 @@ mod tests {
     /// `agent_settled` its print mode forwards before exit.
     #[test]
     fn pi_real_event_order_settles_the_completed_turn() {
-        let reply = r#"{"role":"assistant","content":[{"type":"text","text":"done"}],"api":"anthropic-messages","provider":"anthropic","model":"claude-opus-5-5","usage":{"input":1,"output":1},"stopReason":"stop","timestamp":1}"#;
+        let reply = r#"{"role":"assistant","content":[{"type":"text","text":"done"}],"api":"anthropic-messages","provider":"anthropic","model":"claude-opus-5-5","responseModel":"claude-opus-5-5","usage":{"input":1,"output":1},"stopReason":"stop","timestamp":1}"#;
         let raw = [
             r#"{"type":"session","version":3,"id":"s1","timestamp":"2026-12-10T00:00:00.000Z","cwd":"/w"}"#.to_owned(),
             r#"{"type":"agent_start"}"#.to_owned(),
@@ -362,8 +371,10 @@ mod tests {
         let inherited = stream(&ok, &ok, bare);
         assert!(turn(inherited.as_bytes()).is_some());
         assert_eq!(served_pair(inherited.as_bytes()), None);
-        let with =
-            |extra: &str| ok.replacen(r#""stopReason""#, &format!(r#"{extra},"stopReason""#), 1);
+        let with = |extra: &str| {
+            let bare = ok.replace(r#""responseModel":"claude-opus-5-5","#, "");
+            bare.replacen(r#""stopReason""#, &format!(r#"{extra},"stopReason""#), 1)
+        };
         let same = with(r#""responseModel":"claude-opus-5-5""#);
         assert!(served_pair(stream(&same, &same, &same).as_bytes()).is_some());
         for (name, final_message, earlier) in [
@@ -527,6 +538,42 @@ mod tests {
         let mixed = stream(&earlier, &earlier, &ok);
         assert!(turn(mixed.as_bytes()).is_some());
         assert_eq!(served_family(mixed.as_bytes(), "openai"), None);
+    }
+
+    #[test]
+    fn pi_served_family_requires_final_server_model() {
+        for (api, provider, model, expected) in [
+            (
+                "anthropic-messages",
+                "anthropic",
+                "claude-opus-5-5",
+                "anthropic",
+            ),
+            ("openai-completions", "openai", "gpt-6-sol", "openai"),
+        ] {
+            let absent = reply(api, provider, model, "stop")
+                .replace(&format!(r#""responseModel":"{model}","#), "");
+            let reported = absent.replacen(
+                r#""stopReason""#,
+                &format!(r#""responseModel":"{model}","stopReason""#),
+                1,
+            );
+            let empty = absent.replacen(r#""stopReason""#, r#""responseModel":"","stopReason""#, 1);
+            assert_eq!(
+                served_family(stream(&reported, &reported, &reported).as_bytes(), expected),
+                Some(expected)
+            );
+            for (name, final_message) in [("absent", &absent), ("empty", &empty)] {
+                assert_eq!(
+                    served_family(
+                        stream(&reported, &reported, final_message).as_bytes(),
+                        expected
+                    ),
+                    None,
+                    "{api}: {name}"
+                );
+            }
+        }
     }
 
     #[test]
