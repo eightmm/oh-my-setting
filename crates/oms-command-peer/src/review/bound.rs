@@ -47,6 +47,14 @@ impl BoundReviewCall {
         }
     }
 
+    /// Forget the previous launch, so a reused binding never lends one
+    /// call's evidence to the next.
+    pub(crate) fn reset(&self) {
+        self.checked.replace(None);
+        self.call_id.replace(String::new());
+        self.family_evidence.set(None);
+    }
+
     /// The evidence record for this physical call; served fields stay null.
     pub(crate) fn evidence(&self) -> Option<oms_command_plan::json::Value> {
         use oms_command_plan::json::{Value, object, string};
@@ -70,6 +78,25 @@ impl BoundReviewCall {
             ("served_model", Value::Null),
         ]))
     }
+}
+
+/// Every model field a stream row reports names the pinned selector
+/// exactly; a same-family alias is still a contradiction.
+pub(crate) fn reports_only_selector(selector: &str, raw: &[u8]) -> bool {
+    std::str::from_utf8(raw).is_ok_and(|raw| {
+        raw.lines()
+            .filter(|line| !line.trim().is_empty())
+            .all(|line| {
+                oms_json::parse_strict(line.as_bytes()).is_ok_and(|row| {
+                    ["model", "modelVersion", "served_model"].iter().all(|key| {
+                        row.get(key).is_none_or(|model| {
+                            model.as_string().and_then(|name| name.to_str_checked())
+                                == Some(selector.to_owned())
+                        })
+                    })
+                })
+            })
+    })
 }
 
 fn option<'a>(argv: &'a [OsString], name: &str) -> Vec<&'a OsString> {
@@ -485,8 +512,10 @@ mod tests {
         let good = fs::read_to_string(root.join("stream")).unwrap();
         let contradicted =
             format!("{{\"type\":\"thread.started\",\"model\":\"claude-opus-5-5\"}}\n{good}");
+        let same_family =
+            format!("{{\"type\":\"thread.started\",\"served_model\":\"gpt-6-mini\"}}\n{good}");
         let unfinished = good.replace("turn.completed", "turn.started");
-        for (count, stream) in [(2, contradicted), (3, unfinished)] {
+        for (count, stream) in [(2, contradicted), (3, same_family), (4, unfinished)] {
             fs::write(root.join("stream"), &stream).unwrap();
             let call = BoundReviewCall::new(binding());
             let done = launch(&root, &mut route(), &call, false, "", op).unwrap();
@@ -495,13 +524,30 @@ mod tests {
             assert!(call.checked.borrow().is_some() && !call.call_id.borrow().is_empty());
             assert!(call.evidence().is_none(), "{stream}");
         }
-        // An account home that changes during the call proves no reviewer.
+        // An account home that changes during the call proves no reviewer,
+        // even on a binding whose previous call succeeded.
         fs::write(root.join("stream"), &good).unwrap();
-        fs::write(root.join("drift"), "").unwrap();
         let call = BoundReviewCall::new(binding());
+        launch(&root, &mut route(), &call, false, "", op).unwrap();
+        assert_eq!(starts(&root), 5);
+        let first = call.evidence().unwrap().text("physical_call_id").to_owned();
+        fs::write(root.join("drift"), "").unwrap();
         let error = launch(&root, &mut route(), &call, false, "", op).unwrap_err();
-        assert_eq!(starts(&root), 4);
+        assert_eq!(starts(&root), 6);
         assert_eq!(error.code, 75, "{}", error.message);
         assert!(call.checked.borrow().is_some() && call.evidence().is_none());
+        assert_ne!(*call.call_id.borrow(), first);
+        // A refused relaunch also drops the previous call's evidence.
+        fs::remove_file(root.join("drift")).unwrap();
+        fs::set_permissions(
+            root.join("acc/codex-work"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        launch(&root, &mut route(), &call, false, "", op).unwrap();
+        assert!(call.evidence().is_some());
+        let _ = launch(&root, &mut route(), &call, false, "gpt-6-mini", op).unwrap_err();
+        assert_eq!(starts(&root), 7);
+        assert!(call.evidence().is_none());
     }
 }

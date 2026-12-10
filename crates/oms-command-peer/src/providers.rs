@@ -2640,6 +2640,9 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
     output_mode: OutputMode<'_>,
     context: &Context<'_>,
 ) -> Result<Completed> {
+    if let OutputMode::BoundReview(call) = output_mode {
+        call.reset();
+    }
     prompt.validate()?;
     crate::safety::outbound_prompt(prompt.bytes())?;
     if output_mode.native() {
@@ -3088,7 +3091,11 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         if let OutputMode::BoundReview(call) = output_mode {
             call.call_id.replace(usage_receipt.identity.call_id.clone());
             // A contradicting served-model row holds; silence stays unknown.
-            family_confirmed = candidate_family_evidence(route, &result.stdout, true).is_some();
+            family_confirmed = candidate_family_evidence(route, &result.stdout, true).is_some()
+                && crate::review::bound::reports_only_selector(
+                    &call.binding.selector,
+                    &result.stdout,
+                );
         }
         let (decoded, terminal) = if team_protocol.is_some() {
             (
@@ -3291,8 +3298,11 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
     output_mode: OutputMode<'_>,
     context: &Context<'_>,
 ) -> Result<Completed> {
-    if matches!(output_mode, OutputMode::BoundReview(_)) && !fallback.is_empty() {
-        return fail("bound reviewer refuses a fallback model; no request was sent");
+    if let OutputMode::BoundReview(call) = output_mode {
+        call.reset();
+        if !fallback.is_empty() {
+            return fail("bound reviewer refuses a fallback model; no request was sent");
+        }
     }
     let extra_env = crate::usage::operation_env(extra_env)?;
     let plan_bound = crate::plan_delegate::has_launch_binding(&extra_env);
@@ -3798,6 +3808,12 @@ mod bridge_route_tests {
             ("Done.".into(), true)
         );
         assert!(!decode_bound_output("pi", format!("{pi_tool}{pi_end}{pi_tool}").as_bytes()).1);
+        // Pi forwards `agent_settled` after the final `agent_end`.
+        let pi_settled = "{\"type\":\"agent_settled\",\"aborted\":false}\n";
+        assert_eq!(
+            decode_bound_output("pi", format!("{pi_tool}{pi_end}{pi_settled}").as_bytes()),
+            ("Done.".into(), true)
+        );
         assert!(decode_bound_output("codex", codex_footer.as_bytes()).1);
         assert!(decode_bound_output("claude", claude_footer.as_bytes()).1);
         let claude_partial_truncated = concat!(
@@ -6219,7 +6235,7 @@ mod mixed_writer_tests {
                 r#"{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"provider":"{provider}","model":"{model}","stopReason":"{stop}"}}"#
             );
             format!(
-                "{{\"type\":\"message_end\",\"message\":{message}}}\n{{\"type\":\"agent_end\",\"messages\":[{message}]}}\n"
+                "{{\"type\":\"message_end\",\"message\":{message}}}\n{{\"type\":\"agent_end\",\"messages\":[{message}]}}\n{{\"type\":\"agent_settled\",\"aborted\":false}}\n"
             )
         };
         assert_eq!(
@@ -6239,6 +6255,12 @@ mod mixed_writer_tests {
                 .next()
                 .unwrap()
                 .to_owned(),
+            // Cut after agent_end, before Pi settled the session.
+            pi("google", "gemini-3-pro", "stop")
+                .lines()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join("\n"),
         ] {
             assert_eq!(
                 mixed_served_family(&pi_mixed, &pi_route, raw.as_bytes()),
