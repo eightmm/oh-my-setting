@@ -2931,6 +2931,12 @@ impl<'a> Plan<'a> {
     fn amend(&self, req: &Request, s: &mut Snapshot) -> Result<Response> {
         let id = req.value("id")?;
         let mut t = s.task(id)?.clone();
+        require(
+            t.opt(crate::proposal::MIXED).is_none(),
+            format!(
+                "task {id}: mixed task definitions are frozen at Main's review; amend is refused"
+            ),
+        )?;
         self.exact_cas(req, s, &t, "amendment")?;
         require(
             matches!(s.plan.get("project_contract"), Value::Null)

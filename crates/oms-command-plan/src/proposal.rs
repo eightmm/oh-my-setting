@@ -393,6 +393,7 @@ impl Plan<'_> {
                 )?;
                 t.set(crate::candidate_review::REQUIREMENT, requirement.value())?;
             }
+            let mut mixed_bound = None;
             if let Some(admission) = self.mixed_admission.as_ref() {
                 let bound = mixed.iter().find(|entry| entry.text("id") == id);
                 require(
@@ -404,7 +405,7 @@ impl Plan<'_> {
                     }),
                     "mixed proposal task route differs from its admitted tuple",
                 )?;
-                t.set(MIXED, mixed_record(admission, bound.unwrap())?)?;
+                mixed_bound = bound.map(|entry| (admission, entry));
             }
             if let Some(brief) = row.opt("brief") {
                 let brief = brief.str()?;
@@ -453,6 +454,11 @@ impl Plan<'_> {
             match row.opt("issue") {
                 Some(issue) => t.set("issue", string(issues.canonical(self, issue.str()?)?))?,
                 None => bare = true,
+            }
+            if let Some((admission, entry)) = mixed_bound {
+                // Last: the marker digests the complete reviewed definition.
+                let definition = definition_sha256(&t)?;
+                t.set(MIXED, mixed_record(admission, entry, &definition)?)?;
             }
             seen.push(id.to_owned());
             prepared.push(t);
@@ -583,41 +589,9 @@ impl Plan<'_> {
                     current.get("discussion") == row.get("discussion"),
                     "existing task discussion differs from reviewed proposal",
                 )?;
-                for field in [
-                    "id",
-                    "title",
-                    "depends",
-                    "allowed_paths",
-                    "forbidden_paths",
-                    "verify",
-                    "role",
-                    "assignment",
-                    "covers",
-                    "resources",
-                    "contracts",
-                    "priority",
-                    "issue",
-                    "brief",
-                    "allow_verifier_change",
-                    crate::candidate_review::REQUIREMENT,
-                    MIXED,
-                ] {
-                    let default = if field == "priority" {
-                        number(0)
-                    } else if field == crate::candidate_review::REQUIREMENT || field == MIXED {
-                        Value::Null
-                    } else if field == "allow_verifier_change" {
-                        Value::Bool(false)
-                    } else if field == "assignment" {
-                        empty()
-                    } else if ["verify", "role", "issue", "brief"].contains(&field) {
-                        string("")
-                    } else {
-                        Value::Array(vec![])
-                    };
+                for field in DEFINITION.iter().chain(&[MIXED]) {
                     require(
-                        current.opt(field).unwrap_or(&default)
-                            == row.opt(field).unwrap_or(&default),
+                        definition_field(current, field) == definition_field(row, field),
                         "existing task does not match reviewed proposal",
                     )?;
                 }
@@ -857,16 +831,79 @@ fn mixed_tasks(plan: &Plan<'_>, p: &Value, proposal_sha: &str) -> Result<Vec<Val
     Ok(admitted.to_vec())
 }
 
-fn mixed_record(admission: &Value, task: &Value) -> Result<Value> {
+/// Reviewed task definition: proposal replay compares these fields, and a
+/// mixed claim requires their digest recorded at apply.
+const DEFINITION: [&str; 16] = [
+    "id",
+    "title",
+    "depends",
+    "allowed_paths",
+    "forbidden_paths",
+    "verify",
+    "role",
+    "assignment",
+    "covers",
+    "resources",
+    "contracts",
+    "priority",
+    "issue",
+    "brief",
+    "allow_verifier_change",
+    crate::candidate_review::REQUIREMENT,
+];
+
+fn definition_field(task: &Value, field: &str) -> Value {
+    let default = if field == "priority" {
+        number(0)
+    } else if field == crate::candidate_review::REQUIREMENT || field == MIXED {
+        Value::Null
+    } else if field == "allow_verifier_change" {
+        Value::Bool(false)
+    } else if field == "assignment" {
+        empty()
+    } else if ["verify", "role", "issue", "brief"].contains(&field) {
+        string("")
+    } else {
+        Value::Array(vec![])
+    };
+    task.opt(field).cloned().unwrap_or(default)
+}
+
+fn definition_sha256(task: &Value) -> Result<String> {
+    let mut definition = empty();
+    for field in DEFINITION {
+        definition.set(field, definition_field(task, field))?;
+    }
+    json::hash(&definition)
+}
+
+fn mixed_record(admission: &Value, task: &Value, definition: &str) -> Result<Value> {
     let mut record = object([
         ("version", number(1)),
         ("tuple_id", string(task.text("tuple_id"))),
         ("provider", string(task.text("provider"))),
+        ("definition_sha256", string(definition)),
     ]);
     for field in BINDING {
         record.set(field, string(admission.text(field)))?;
     }
     Ok(record)
+}
+
+/// A marked task's definition still equals the one recorded at apply.
+fn definition_intact(task: &Value) -> Result<bool> {
+    Ok(task
+        .opt(MIXED)
+        .is_some_and(|marker| json::hex(marker.text("definition_sha256"), 64))
+        && definition_sha256(task)? == task.get(MIXED).text("definition_sha256"))
+}
+
+impl Snapshot {
+    /// True when task `id` carries a mixed marker whose recorded reviewed
+    /// definition digest still matches; the claim enforces the same check.
+    pub fn mixed_definition_intact(&self, id: &str) -> Result<bool> {
+        definition_intact(self.task(id)?)
+    }
 }
 
 /// Load-time check: every admitted task keeps its exact marker and every
@@ -890,9 +927,11 @@ pub(crate) fn check_mixed_admissions(plan: &Value) -> Result<()> {
                 "canonical mixed admission is malformed",
             )?;
             for task in admission.get("tasks").array()? {
+                let marker = plan.get("tasks").get(task.text("id")).opt(MIXED);
+                let definition = marker.map_or("", |m| m.text("definition_sha256"));
                 require(
-                    plan.get("tasks").get(task.text("id")).opt(MIXED)
-                        == Some(&mixed_record(admission, task)?),
+                    json::hex(definition, 64)
+                        && marker == Some(&mixed_record(admission, task, definition)?),
                     "canonical mixed admission is missing or changed",
                 )?;
             }
@@ -955,6 +994,10 @@ pub(crate) fn check_mixed_claim(plan: &Plan<'_>, task: &Value) -> Result<Option<
             && receipt_id(claim.text("operation_id"), 80)
             && plan.context.canonical(),
         "mixed claim differs from its reserved owner, policy, proposal, tuple or task",
+    )?;
+    require(
+        definition_intact(task)?,
+        "mixed task definition differs from its reviewed proposal",
     )?;
     Ok(Some(claim.text("operation_id").to_owned()))
 }

@@ -6957,13 +6957,14 @@ fn mixed_owner_reserves_final_review_and_holds_launch_after_one_claim() {
         ],
     );
     assert_eq!(code, 4, "{text}");
+    let proposed = text;
     let receipt = json_file(&run_file);
     let owner = receipt["owner_id"].as_str().unwrap().to_owned();
     assert_eq!(receipt["stage"], "proposal-review");
     assert_eq!(receipt["providers"]["reviewer"], "antigravity");
     let path = receipt["proposal"]["path"].as_str().unwrap().to_owned();
     let sha = receipt["proposal"]["sha256"].as_str().unwrap().to_owned();
-    assert!(text.contains(&format!(
+    assert!(proposed.contains(&format!(
         "--proposal {path} --expected-proposal-sha256 {sha}"
     )));
     let proposal = json_file(&path);
@@ -6994,6 +6995,38 @@ fn mixed_owner_reserves_final_review_and_holds_launch_after_one_claim() {
     );
     assert_ne!(code, 0, "{text}");
     assert!(text.contains("ordinary apply is refused"), "{text}");
+    assert!(!active.exists());
+    // The planner never published an unstamped draft or printed an ordinary
+    // apply continuation for this owner.
+    assert!(!proposed.contains("plan-from-spec --apply"), "{proposed}");
+    let drafts = fs::read_dir(repo.0.join(".oms/plan"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.starts_with("proposal-") || name.starts_with("mixed-proposal-")
+        })
+        .collect::<Vec<_>>();
+    assert!(!drafts.is_empty());
+    for draft in &drafts {
+        assert_eq!(
+            json_file(draft)["mixed_execution"]["owner_id"],
+            owner.as_str()
+        );
+        let raw = fs::read(draft).unwrap();
+        let (code, text) = call(
+            "plan-from-spec",
+            &[
+                "--apply",
+                draft.to_str().unwrap(),
+                "--expected-proposal-sha256",
+                &value::hash(&raw),
+            ],
+        );
+        assert_ne!(code, 0, "{text}");
+        assert!(text.contains("ordinary apply is refused"), "{text}");
+    }
     assert!(!active.exists());
     // A stale copy restamped for another owner is not the reviewed binding.
     let mut foreign = proposal.clone();

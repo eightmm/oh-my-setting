@@ -110,6 +110,7 @@ impl Tuple {
                 && tuple.role == role
                 && tuple.access == access
                 && tuple.family().is_some()
+                && model_family(&tuple.provider, &tuple.selector) == tuple.family()
                 && !tuple.destinations.is_empty()
                 && tuple.destinations.len() <= 8
                 && tuple.destinations.windows(2).all(|w| w[0] < w[1])
@@ -232,6 +233,9 @@ pub(crate) fn load(ctx: &Context<'_>, path: &std::path::Path) -> Result<Value> {
     let raw = ctx.bytes(path, 64 * 1024)?;
     crate::planning::scan(&raw)?;
     let envelope = Envelope::parse(&value::parse(&raw)?)?;
+    // JSON escapes can hide a credential from the raw scan; the receipt
+    // persists the decoded values, so screen exactly those too.
+    crate::planning::scan(&value::pretty(&envelope.to_value())?)?;
     Ok(json!({"version":VERSION,"policy":envelope.to_value(),"policy_sha256":envelope.sha256()?}))
 }
 
@@ -505,6 +509,25 @@ pub fn project_usage(
     Ok(usage)
 }
 
+/// A reservation stops holding later admissions only once its exact lease
+/// binding is recorded and the Plan task joined to that operation and lease
+/// has left its claim. Plan state alone never settles an unbound operation.
+fn settled(rows: &[Value], owner: &str, plan: &Value, reservation: &Value) -> bool {
+    let operation = value::text(&reservation["mixed"], "operation_id");
+    let id = value::text(reservation, "task_id");
+    let task = &plan["tasks"][id];
+    bound(rows, owner, operation).is_some_and(|bind| {
+        bind["task_id"] == id
+            && !value::text(bind, "lease_id").is_empty()
+            && task["lease_id"] == bind["lease_id"]
+            && task["mixed_operation_id"] == operation
+            && matches!(
+                value::text(task, "state"),
+                "review" | "landing" | "done" | "cancelled"
+            )
+    })
+}
+
 pub enum Admission {
     /// Refused before any claim; `code` is the hold reason.
     Declined { code: String, detail: String },
@@ -519,8 +542,10 @@ fn declined(code: &str, detail: impl Into<String>) -> Result<Admission> {
     })
 }
 
-/// Positive live proof that the frozen read-only reviewer is eligible now.
-fn reviewer_eligible(ctx: &Context<'_>, reviewer: &Tuple) -> Result<bool> {
+/// Positive live proof that the frozen read-only reviewer is eligible now:
+/// the resolved route itself must carry the frozen family and reach a frozen
+/// data destination. The native resolver's own allowlist is not trusted here.
+pub(crate) fn reviewer_eligible(ctx: &Context<'_>, reviewer: &Tuple) -> Result<bool> {
     let route = ModelRoute {
         provider: reviewer.provider.clone(),
         model_class: String::new(),
@@ -545,6 +570,15 @@ fn reviewer_eligible(ctx: &Context<'_>, reviewer: &Tuple) -> Result<bool> {
                 && v["resolved"]["model"] == reviewer.selector.as_str()
                 && v["resolved"]["account"] == reviewer.account.as_str()
                 && v["resolved"]["access"] == "read"
+                && model_family(
+                    value::text(&v["resolved"], "provider"),
+                    value::text(&v["resolved"], "model"),
+                )
+                .is_some_and(|family| reviewer.family() == Some(family))
+                && reviewer
+                    .destinations
+                    .iter()
+                    .any(|d| v["resolved"]["provider"] == d.as_str())
         }
         Err(e) if e.code == 130 => return Err(e),
         _ => false,
@@ -587,14 +621,17 @@ pub(crate) fn reserve_writer(
     let task_sha = oms_command_plan::json::hash(raw_task)?;
     let task = value::from_plan(raw_task)?;
     let marker = &task["mixed_admission"];
-    if marker["owner_id"] != owner
+    // Checked before any reservation: the claim refuses the same drift,
+    // and a refused claim would leave an open hold behind.
+    if !snapshot.mixed_definition_intact(task_id)?
+        || marker["owner_id"] != owner
         || marker["contract_sha256"] != contract_sha
         || marker["policy_sha256"] != policy
         || marker["proposal_sha256"] != receipt["proposal"]["sha256"]
     {
         return declined(
             "mixed-admission-stale",
-            "task admission differs from the live owner, contract, policy or proposal",
+            "task admission or reviewed definition differs from the live owner, contract, policy or proposal",
         );
     }
     let Some(tuple) = envelope.writer(value::text(marker, "tuple_id")) else {
@@ -628,12 +665,8 @@ pub(crate) fn reserve_writer(
     let cycle = {
         let _lock = ctx.lock(PROGRESS)?;
         let mut rows = ctx.rows(PROGRESS)?;
-        if let Some(open) = mixed_rows(&rows, owner).find(|row| {
-            !matches!(
-                value::text(&plan["tasks"][value::text(row, "task_id")], "state"),
-                "review" | "landing" | "done" | "cancelled"
-            )
-        }) {
+        if let Some(open) = mixed_rows(&rows, owner).find(|row| !settled(&rows, owner, &plan, row))
+        {
             let operation = value::text(&open["mixed"], "operation_id");
             let claimed = bound(&rows, owner, operation).is_some();
             return declined(

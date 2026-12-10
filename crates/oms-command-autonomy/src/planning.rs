@@ -1033,9 +1033,19 @@ pub(crate) fn preflight_propose(ctx: &Context<'_>, args: &Args) -> Result<()> {
     prepare_propose(ctx, args, true).map(|_| ())
 }
 pub(crate) fn execute(ctx: &Context<'_>, args: &Args) -> Result<Output> {
-    execute_with(ctx, args, false)
+    execute_with(ctx, args, false, None)
 }
-pub(crate) fn execute_with(ctx: &Context<'_>, args: &Args, retained: bool) -> Result<Output> {
+/// Rewrites a generated proposal before it is validated and published.
+pub(crate) type Stamp<'a> = &'a dyn Fn(&mut Value) -> Result<()>;
+/// `stamp` binds an owner-only proposal (mixed execution) before its first
+/// publication: no applyable unstamped draft and no ordinary `--apply`
+/// continuation is ever written or printed for it.
+pub(crate) fn execute_with(
+    ctx: &Context<'_>,
+    args: &Args,
+    retained: bool,
+    stamp: Option<Stamp<'_>>,
+) -> Result<Output> {
     let pin = issue_pin(args)?;
     if args.has("apply") {
         require(
@@ -1332,6 +1342,9 @@ pub(crate) fn execute_with(ctx: &Context<'_>, args: &Args, retained: bool) -> Re
             proposal["issue_source"]["with_requirements"] = true.into();
         }
     }
+    if let Some(stamp) = stamp {
+        stamp(&mut proposal)?;
+    }
     let awaiting = validate(ctx, &proposal, &spec, max)?.awaiting_issue();
     for (name, digest) in &answer.artifacts {
         require(
@@ -1350,14 +1363,22 @@ pub(crate) fn execute_with(ctx: &Context<'_>, args: &Args, retained: bool) -> Re
     let path = format!(".oms/plan/proposal-{}.json", value::random("")?);
     ctx.store.publish_once(&path, &raw, MAX_FILE)?;
     let mut out = Output::text(format!(
-        "plan-from-spec: proposed {} task(s) -> {}\nplan-from-spec: proposal sha256: {}\n  waves: {}\nreview the list, then: oms plan-from-spec --apply {} --expected-proposal-sha256 {}{}",
+        "plan-from-spec: proposed {} task(s) -> {}\nplan-from-spec: proposal sha256: {}\n  waves: {}{}{}",
         tasks.len(),
         ctx.state.join(&path).display(),
         value::hash(&raw),
         waves(tasks).len(),
-        ctx.state.join(&path).display(),
-        value::hash(&raw),
-        if awaiting {
+        if stamp.is_some() {
+            // The owner prints its own digest-bound continuation.
+            String::new()
+        } else {
+            format!(
+                "\nreview the list, then: oms plan-from-spec --apply {} --expected-proposal-sha256 {}",
+                ctx.state.join(&path).display(),
+                value::hash(&raw)
+            )
+        },
+        if awaiting && stamp.is_none() {
             format!(
                 "\nplan-from-spec: pending: {}",
                 pending_plan(
