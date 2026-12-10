@@ -13,6 +13,12 @@ pub(crate) use continuation::valid_measurement;
 pub use continuation::{checkpoint, next};
 const RUNS: &str = ".oms/experiments/runs.jsonl";
 const RESERVATIONS: &str = ".oms/experiments/budget-reservations.jsonl";
+fn require_legacy_contract(contract: &Value) -> Result<()> {
+    require(
+        contract.get("matched_fixture") == &Value::Null,
+        "matched fixture contracts require experiment evaluate",
+    )
+}
 pub fn validate(raw: &Value) -> Result<Value> {
     if raw
         .object()
@@ -740,6 +746,7 @@ fn settle(
 }
 pub fn record_run(rt: &Runtime<'_>, r: &Request) -> Result<(Value, i32)> {
     if r.text("profile", "trusted-local")? == "remote" {
+        require_legacy_contract(&load(rt, r.text("id", "")?)?)?;
         return remote::run(rt, r);
     }
     require(
@@ -748,6 +755,7 @@ pub fn record_run(rt: &Runtime<'_>, r: &Request) -> Result<(Value, i32)> {
     )?;
     let name = r.text("id", "")?;
     let contract = load(rt, name)?;
+    require_legacy_contract(&contract)?;
     let arm = r.text("arm", "")?;
     let seed_value = r.integer_value("seed", 0)?;
     let seed = String::from_utf8(canonical(&seed_value)?).map_err(error)?;
@@ -1027,6 +1035,7 @@ fn arm_summary(
 }
 pub fn summarize(rt: &Runtime<'_>, name: &str) -> Result<Value> {
     let c = load(rt, name)?;
+    require_legacy_contract(&c)?;
     let digest = c.text("contract_digest");
     let mut latest = [BTreeMap::new(), BTreeMap::new()];
     for row in rt
@@ -1471,6 +1480,7 @@ pub fn launch(rt: &Runtime<'_>, r: &Request) -> Result<crate::router::Response> 
     let contract = if let Some(raw) = r.os("contract") {
         let raw = parse(&rt.read_user(raw, crate::storage::MAX_STATE)?)?;
         let c = validate(&raw)?;
+        require_legacy_contract(&c)?;
         let success = c.get("success");
         let mut threshold = format!(
             "min_improvement={}",

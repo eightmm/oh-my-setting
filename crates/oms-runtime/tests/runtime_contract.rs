@@ -2442,6 +2442,101 @@ fn remote_experiment_reconciles_exact_results_without_relaunch() {
 }
 
 #[test]
+fn experiment_matched_contract_refuses_legacy_entry_points() {
+    if child_test("experiment_matched_contract_refuses_legacy_entry_points") {
+        return;
+    }
+    use serde_json::json;
+    let f = Fixture::new();
+    std::fs::write(
+        f.0.join("experiment.json"),
+        include_bytes!("../../../docs/examples/ae-08-matched-experiment.json"),
+    )
+    .unwrap();
+    let registered = f.run(
+        &["experiment", "register", "experiment.json", "--id", "exp"],
+        false,
+    );
+    assert_eq!(
+        registered.code,
+        0,
+        "{}",
+        String::from_utf8_lossy(&registered.stderr)
+    );
+    let registration: serde_json::Value = serde_json::from_slice(&registered.stdout).unwrap();
+    let mut rows = Vec::new();
+    for seed in [json!(false), json!(true), json!(2)] {
+        for (arm, relays) in [("baseline", 3), ("treatment", 0)] {
+            rows.push(json!({"experiment_id":"exp","contract_digest":registration["contract_digest"],"arm":arm,"seed":seed,"exit":0,"metrics":{"human_relays":relays,"verified_completion":1}}).to_string());
+        }
+    }
+    let ledger = f.0.join(".oms/experiments/runs.jsonl");
+    let original = format!("{}\n", rows.join("\n"));
+    std::fs::write(&ledger, &original).unwrap();
+    for args in [
+        vec!["experiment", "summarize", "--id", "exp"],
+        vec![
+            "experiment",
+            "run",
+            "--id",
+            "exp",
+            "--arm",
+            "baseline",
+            "--seed",
+            "0",
+            "--metrics",
+            "metrics.json",
+            "--",
+            "true",
+        ],
+        vec![
+            "experiment",
+            "run",
+            "--id",
+            "exp",
+            "--profile",
+            "remote",
+            "--arm",
+            "baseline",
+            "--seed",
+            "0",
+            "--target",
+            "node",
+            "--snapshot",
+            "snapshot",
+            "--run-id",
+            "experiment-run-test",
+            "--",
+            "true",
+        ],
+        vec![
+            "experiment",
+            "launch",
+            "--contract",
+            "experiment.json",
+            "--",
+            "true",
+        ],
+        vec!["experiment", "next", "--id", "exp"],
+    ] {
+        let response = f.run(&args, false);
+        assert_ne!(
+            response.code,
+            0,
+            "{args:?} unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&response.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&response.stderr).contains("experiment evaluate"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&response.stdout).contains("supported"));
+    }
+    assert_eq!(std::fs::read_to_string(ledger).unwrap(), original);
+}
+
+#[test]
 fn matched_fixture_rejects_foreign_boolean_and_duplicate_cells() {
     use oms_runtime::value::{from_serde, parse};
     use serde_json::json;
