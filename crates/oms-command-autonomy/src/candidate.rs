@@ -18,6 +18,8 @@ const UNKNOWN: &str =
     "candidate dispatch outcome unknown; preserve custody and reconcile the reserved operation";
 const CONSULT: &str = "autopilot-candidate-consult-request";
 const CONSULT_KIND: &str = "managed-write-consult";
+const CONSULT_RESERVED: &str = "autopilot-candidate-consult-reserved";
+const CONSULT_SETTLED: &str = "autopilot-candidate-consult-settled";
 
 pub(crate) struct Hold {
     pub reason: &'static str,
@@ -589,7 +591,12 @@ fn resume_repair(
         UNKNOWN,
     )?;
     let original = check_repair_review(ctx, intent, &rows)?;
-    consult_eligibility(ctx, intent, &original, selected, &rows)?;
+    let advice = if consult_eligibility(ctx, intent, &original, selected, &rows)? {
+        // The eligible decision row was appended after `rows` was read.
+        managed_consult(ctx, intent, &ctx.rows(PROGRESS)?)?
+    } else {
+        None
+    };
     let feedback = &intent["finding"];
     let digest = value::text(feedback, "sha256");
     if selected["state"] == "review" {
@@ -632,6 +639,9 @@ fn resume_repair(
     args.set("id", id);
     args.set("to", value::text(&intent["route"], "provider"));
     args.set("expected-task-sha256", approved);
+    if let Some(advice) = advice {
+        args.set("consult-advice-sha256", advice);
+    }
     let repaired = runner::resume_repair_with_reservation(&repair_context, &args, Some(intent))?;
     let ok = repaired.code == 0;
     output.append(repaired);
@@ -712,7 +722,7 @@ fn consult_eligibility(
     original: &CandidateBinding,
     selected: &Value,
     rows: &[Value],
-) -> Result<()> {
+) -> Result<bool> {
     let binding = &intent["binding"];
     let repair_op = value::text(intent, "operation_id");
     let index = ctx.rows(INDEX)?;
@@ -724,14 +734,14 @@ fn consult_eligibility(
     let Some((row, reference)) =
         row.and_then(|row| Some((row, &row["consult_request"])).filter(|(_, r)| !r.is_null()))
     else {
-        return Ok(());
+        return Ok(false);
     };
     let prior = rows.iter().rfind(|r| {
         r["kind"] == CONSULT
             && r["owner_id"] == ctx.owner_id.as_str()
             && r["repair_operation_id"] == repair_op
     });
-    let held = |row: &Value| -> Result<()> {
+    let held = |row: &Value| -> Result<bool> {
         if row["decision"] == "held" {
             Err(Error::new(
                 3,
@@ -741,7 +751,7 @@ fn consult_eligibility(
                 ),
             ))
         } else {
-            Ok(())
+            Ok(row["decision"] == "eligible")
         }
     };
     if let Some(prior) = prior.filter(|prior| prior["decision"] == "held") {
@@ -916,6 +926,137 @@ fn consult_eligibility(
     let _lock = ctx.lock(PROGRESS)?;
     ctx.append(PROGRESS, &decision)?;
     held(&decision)
+}
+
+/// Package 2: an eligible request gets at most one peer call, keyed by the
+/// owner's repair operation. The owner reserves before dispatch with the grant
+/// it observed; once settled it never re-enters the peer service and returns
+/// only the advice digest. A typed pre-reservation decline leaves the ordinary
+/// repair; any unknown outcome holds the candidate for reconciliation.
+fn managed_consult(ctx: &Context<'_>, intent: &Value, rows: &[Value]) -> Result<Option<String>> {
+    let binding = &intent["binding"];
+    let repair_op = value::text(intent, "operation_id");
+    let mine = |kind: &str| {
+        rows.iter().rfind(|r| {
+            r["kind"] == kind
+                && r["owner_id"] == ctx.owner_id.as_str()
+                && r["repair_operation_id"] == repair_op
+        })
+    };
+    if let Some(settled) = mine(CONSULT_SETTLED) {
+        return Ok(settled["advice_sha256"].as_str().map(str::to_owned));
+    }
+    let settle = |decision: &str, advice: Option<&str>, reserved: &Value| -> Result<()> {
+        let row = json!({
+            "schema":1,"kind":CONSULT_SETTLED,"owner_id":ctx.owner_id,"run_id":ctx.run_id,
+            "cycle":ctx.cycle,"repair_operation_id":repair_op,"decision":decision,
+            "advice_sha256":advice,"request_id":reserved["request_id"],
+            "peer_operation_id":reserved["peer_operation_id"],"grant_id":reserved["grant_id"],
+            "ts":value::now(),
+        });
+        let _lock = ctx.lock(PROGRESS)?;
+        ctx.append(PROGRESS, &row)
+    };
+    let unknown = || {
+        Error::new(
+            3,
+            "managed write consultation outcome unknown; reconcile the reserved peer operation",
+        )
+    };
+    let task = value::text(binding, "task_id");
+    let request = ctx.store.read(
+        value::text(
+            &rows
+                .iter()
+                .rfind(|r| r["kind"] == CONSULT && r["repair_operation_id"] == repair_op)
+                .map_or(Value::Null, |r| r["request"].clone()),
+            "path",
+        ),
+        4096,
+    )?;
+    let question = consult_question(&request).ok_or_else(unknown)?;
+    let prompt = format!(
+        "A managed writer's candidate failed review and will be repaired once. Answer its question briefly; the reviewer finding and admission stay authoritative.\n\nWriter question:\n{question}\n"
+    );
+    let prompt_sha256 = value::hash(prompt.as_bytes());
+    let reserved = if let Some(row) = mine(CONSULT_RESERVED) {
+        row.clone()
+    } else {
+        let status = crate::planning::invoke(
+            ctx,
+            "consult",
+            vec!["--auto-status".into()],
+            std::time::Duration::from_secs(30),
+        )?;
+        let status = value::parse(&status.stdout).unwrap_or(Value::Null);
+        let grant = value::text(&status, "grant");
+        let row = json!({
+            "schema":1,"kind":CONSULT_RESERVED,"owner_id":ctx.owner_id,"run_id":ctx.run_id,
+            "cycle":ctx.cycle,"repair_operation_id":repair_op,
+            "request_id":format!("mwc_{}", &value::hash(format!("{repair_op}\n{}", binding["event_id"]).as_bytes())[..32]),
+            "grant_id":grant,"writer_provider":binding["writer_provider"],
+            "prompt_sha256":prompt_sha256,"plan_id":binding["plan_id"],"task_id":task,
+            "lease_id":binding["lease_id"],"lease_epoch":binding["lease_epoch"],
+            "task_sha256":binding["task_sha256"],"provider_calls":0,"ts":value::now(),
+        });
+        let mut row = row;
+        row["peer_operation_id"] = row["request_id"].clone();
+        if status["enabled"] != true || status["available"].as_u64().unwrap_or(0) == 0 {
+            settle("declined", None, &row)?;
+            return Ok(None);
+        }
+        let _lock = ctx.lock(PROGRESS)?;
+        ctx.append(PROGRESS, &row)?;
+        row
+    };
+    // A changed payload under the same owner reservation never opens a call.
+    if reserved["prompt_sha256"] != prompt_sha256.as_str()
+        || reserved["writer_provider"] != binding["writer_provider"]
+    {
+        return Err(unknown());
+    }
+    let mut call: Vec<std::ffi::OsString> = vec!["--auto".into()];
+    for (key, val) in [
+        ("--request-id", value::text(&reserved, "request_id")),
+        ("--task-id", task),
+        ("--prompt", prompt.as_str()),
+        ("--expect-grant", value::text(&reserved, "grant_id")),
+        (
+            "--exclude-provider",
+            value::text(&reserved, "writer_provider"),
+        ),
+    ] {
+        call.push(key.into());
+        call.push(val.into());
+    }
+    let outcome =
+        crate::planning::invoke(ctx, "consult", call, std::time::Duration::from_secs(300))
+            .map_err(|_| unknown())?;
+    let typed = value::parse(&outcome.stdout).map_err(|_| unknown())?;
+    if outcome.code != 0 || typed["kind"] != "managed-consult-outcome" {
+        return Err(unknown());
+    }
+    match value::text(&typed, "status") {
+        "answered" => {
+            let raw = value::text(&typed, "text").as_bytes();
+            if raw.is_empty() || raw.len() > 16 * 1024 {
+                return Err(unknown());
+            }
+            let digest = value::hash(raw);
+            ctx.store.publish_once(
+                format!(".oms/artifacts/managed-consult/{digest}.txt"),
+                raw,
+                16 * 1024,
+            )?;
+            settle("answered", Some(&digest), &reserved)?;
+            Ok(Some(digest))
+        }
+        status @ ("failed" | "declined") => {
+            settle(status, None, &reserved)?;
+            Ok(None)
+        }
+        _ => Err(unknown()),
+    }
 }
 
 /// Plan's Review deadline in `candidate_review::current_candidate`: the same

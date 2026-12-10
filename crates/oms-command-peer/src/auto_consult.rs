@@ -268,7 +268,7 @@ fn status(grant: &Grant) -> Output {
     out(format!(
         "{}\n",
         serde_json::json!({
-            "enabled":grant.enabled, "targets":grant.targets, "maxCalls":grant.max_calls,
+            "grant":grant.id, "enabled":grant.enabled, "targets":grant.targets, "maxCalls":grant.max_calls,
             "charged":grant.calls.len(), "pending":pending, "heldReturns":held,
             "available":grant.max_calls.saturating_sub(grant.calls.len() + held)
         })
@@ -369,7 +369,16 @@ pub(crate) fn run(
     safety::parent()?;
     let args = Args::parse(
         argv,
-        &["repo", "to", "request-id", "task-id", "prompt", "max-calls"],
+        &[
+            "repo",
+            "to",
+            "request-id",
+            "task-id",
+            "prompt",
+            "max-calls",
+            "expect-grant",
+            "exclude-provider",
+        ],
         &[ACTIONS, &["share-project"]].concat(),
     )?;
     args.exact_operands(0)?;
@@ -389,9 +398,19 @@ pub(crate) fn run(
         "prompt",
         "max-calls",
         "share-project",
+        "expect-grant",
+        "exclude-provider",
     ] {
         let allowed = key == "repo"
-            || args.has("auto") && matches!(key, "to" | "request-id" | "task-id" | "prompt")
+            || args.has("auto")
+                && matches!(
+                    key,
+                    "to" | "request-id"
+                        | "task-id"
+                        | "prompt"
+                        | "expect-grant"
+                        | "exclude-provider"
+                )
             || args.has("allow-auto") && matches!(key, "to" | "max-calls" | "share-project");
         if args.has(key) && !allowed
             || args.all(key).len() > 1 && !(key == "to" && args.has("allow-auto"))
@@ -438,7 +457,60 @@ pub(crate) fn run(
             Ok(status(grant))
         });
     }
-    automatic(&args, &state, &repo, context, origin, required_peer)
+    if args.has("expect-grant") || args.has("exclude-provider") {
+        return managed(&args, &state, &repo, context, origin, required_peer);
+    }
+    automatic(&args, &state, &repo, context, origin, required_peer, None)
+}
+
+/// The autopilot owner's one peer call for a settled managed writer. The owner
+/// pins the grant it recorded before dispatch and names the original writer,
+/// which can never be the peer. Every outcome is typed on stdout: `declined`
+/// only when this request id has no reservation in the grant, so no call was
+/// or can be spent; `unknown` for a reserved call without a usable settlement,
+/// a changed payload under the same id, or any failure after reservation.
+fn managed(
+    args: &Args,
+    state: &State,
+    repo: &Path,
+    context: &Context<'_>,
+    origin: Option<WorkerConsultOrigin<'_>>,
+    required_peer: Option<&str>,
+) -> Result<Output> {
+    if origin.is_some()
+        || required_peer.is_some()
+        || !args.has("auto")
+        || !args.has("expect-grant")
+        || !args.has("exclude-provider")
+        || !args.has("task-id")
+        || std::env::var_os("OMS_AUTOPILOT_OWNER_ID").is_none_or(|v| v.is_empty())
+    {
+        return fail("managed consultation is an autopilot owner service");
+    }
+    let pin = Managed {
+        grant: args.required("expect-grant")?.to_owned(),
+        writer: args.required("exclude-provider")?.to_owned(),
+        reserved: std::cell::Cell::new(false),
+    };
+    let typed = |status: &str, text: &str| {
+        out(format!(
+            "{}\n",
+            serde_json::json!({"schema":1,"kind":"managed-consult-outcome","status":status,"grant":pin.grant,"text":text})
+        ))
+    };
+    match automatic(args, state, repo, context, None, None, Some(&pin)) {
+        Ok((0, answer, _)) => Ok(typed("answered", &String::from_utf8_lossy(&answer))),
+        Ok(_) => Ok(typed("failed", "")),
+        Err(error) if !pin.reserved.get() => Ok(typed("declined", &error.message)),
+        Err(error) => Ok(typed("unknown", &error.message)),
+    }
+}
+
+struct Managed {
+    grant: String,
+    writer: String,
+    /// Set once the grant holds a reservation for this request id.
+    reserved: std::cell::Cell<bool>,
 }
 
 pub(crate) fn completed_origin(
@@ -489,6 +561,7 @@ fn automatic(
     context: &Context<'_>,
     origin: Option<WorkerConsultOrigin<'_>>,
     required_peer: Option<&str>,
+    managed: Option<&Managed>,
 ) -> Result<Output> {
     let id = args.required("request-id")?;
     let question = args.required("prompt")?;
@@ -506,11 +579,20 @@ fn automatic(
         return fail("automatic consultation requires a fresh peer session");
     }
     safety::outbound_prompt(question.as_bytes())?;
-    let caller = match origin {
-        Some(o) => o.provider.to_owned(),
-        None => peer::detect_caller()?.unwrap_or_default(),
+    let caller = match (origin, managed) {
+        (Some(o), _) => o.provider.to_owned(),
+        (None, Some(m)) => m.writer.clone(),
+        (None, None) => peer::detect_caller()?.unwrap_or_default(),
     };
-    if !state.read()?.enabled {
+    let observed = state.read()?;
+    // A replaced or revoked grant may hold this owner's spent call, so the
+    // outcome is unknown, never a decline.
+    if let Some(m) = managed
+        && (m.grant != observed.id || observed.calls.iter().any(|c| c.request_id == id))
+    {
+        m.reserved.set(true);
+    }
+    if !observed.enabled {
         return fail("automatic consultation is disabled for this checkout");
     }
     let task_id = if args.has("task-id") {
@@ -532,7 +614,17 @@ fn automatic(
         return fail("originating consultation no longer matches this Plan revision");
     }
     let grant = state.read()?;
-    if !grant.enabled || origin.is_some_and(|o| o.grant_id != grant.id) {
+    // A replaced grant may hold this owner's spent call under its old id, so
+    // the outcome is unknown, never a decline.
+    if let Some(m) = managed
+        && (m.grant != grant.id || grant.calls.iter().any(|c| c.request_id == id))
+    {
+        m.reserved.set(true);
+    }
+    if !grant.enabled
+        || origin.is_some_and(|o| o.grant_id != grant.id)
+        || managed.is_some_and(|m| m.grant != grant.id)
+    {
         return fail("automatic consultation is disabled or its grant has changed");
     }
     if required_peer.is_some_and(|peer| {
@@ -604,6 +696,13 @@ fn automatic(
         if !current.enabled || current.id != grant.id {
             return fail("consultation grant revoked");
         }
+        if current.calls.iter().any(|c| c.request_id == id) {
+            // A concurrent reservation won; its outcome is not this call's.
+            if let Some(m) = managed {
+                m.reserved.set(true);
+            }
+            return fail("consultation already reserved; the outcome is unknown");
+        }
         current.admit(origin)?;
         if current.calls.iter().any(|c| c.result.is_none()) {
             return fail("an earlier consultation requires reconciliation");
@@ -621,6 +720,10 @@ fn automatic(
             lease_epoch,
             result: None,
         });
+        // From here a failed publication may still be durable.
+        if let Some(m) = managed {
+            m.reserved.set(true);
+        }
         Ok(())
     })?;
     let mut dispatch = Args::default();

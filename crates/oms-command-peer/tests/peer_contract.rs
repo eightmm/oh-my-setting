@@ -470,6 +470,154 @@ fn native_provider_answer(binary: &std::ffi::OsStr, answer: &[u8]) -> Vec<u8> {
     }
 }
 
+/// The autopilot owner's managed consultation: one physical peer call per
+/// owner request id across replay, typed declines that spend nothing, and an
+/// unknown outcome for a replaced grant, changed payload, lost response or
+/// revocation after reservation.
+#[test]
+fn managed_auto_consult_spends_one_call_per_owner_reservation() {
+    const NAME: &str = "managed_auto_consult_spends_one_call_per_owner_reservation";
+    let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+    if let Some(repo) = std::env::var_os("OMS_TEST_GRANT_CHECKOUT") {
+        let grant = args(&[
+            "--allow-auto",
+            "--share-project",
+            "--max-calls",
+            "2",
+            "--to",
+            "claude:model=fixture-model",
+        ]);
+        success(run_with_source(
+            "consult",
+            &grant,
+            Path::new(&repo),
+            source,
+            &STOP,
+        ));
+        return;
+    }
+    provider_isolated_with_env(
+        NAME,
+        "private",
+        &[("OMS_AUTOPILOT_OWNER_ID", "owner_fixture")],
+        || {
+            let repo = provider_repo();
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            fs::create_dir(home.join(".claude")).unwrap();
+            let probe = ProviderProbe {
+                answer: Some(native_provider_answer(
+                    "claude".as_ref(),
+                    b"Use the Plan lock.",
+                )),
+                ..Default::default()
+            };
+            let run = |argv: &[&str]| {
+                oms_command_peer::run_with_executor(
+                    "consult",
+                    &args(argv),
+                    &repo.0,
+                    source,
+                    &STOP,
+                    &probe,
+                )
+            };
+            let status = || {
+                serde_json::from_slice::<serde_json::Value>(&success(run(&["--auto-status"])))
+                    .unwrap()
+            };
+            let terminal = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/ptmx")
+                .unwrap();
+            let granted = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .stdin(terminal)
+                .env("OMS_TEST_GRANT_CHECKOUT", &repo.0)
+                .output()
+                .unwrap();
+            assert!(
+                granted.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&granted.stdout),
+                String::from_utf8_lossy(&granted.stderr)
+            );
+            let plan_id = format!("plan_{}", "a".repeat(32));
+            repo.write(".oms/plan/tasks.json", serde_json::to_vec(&serde_json::json!({"plan_id":plan_id,"tasks":{"task":{"id":"task","state":"review","lease_id":"lease","lease_epoch":3}}})).unwrap());
+            let grant = status()["grant"].as_str().unwrap().to_owned();
+            let managed = |id: &str, prompt: &str, grant: &str, writer: &str| {
+                let out = success(run(&[
+                    "--auto",
+                    "--request-id",
+                    id,
+                    "--task-id",
+                    "task",
+                    "--prompt",
+                    prompt,
+                    "--expect-grant",
+                    grant,
+                    "--exclude-provider",
+                    writer,
+                ]));
+                let typed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(typed["kind"], "managed-consult-outcome");
+                typed
+            };
+            let calls = || probe.calls.lock().unwrap().len();
+            // Pre-reservation refusals are typed declines and spend nothing.
+            assert_eq!(
+                managed("m1", "Which lock?", &grant, "claude")["status"],
+                "declined"
+            );
+            // A grant other than the owner-recorded one is never a decline.
+            assert_eq!(
+                managed("m1", "Which lock?", "grant_other", "codex")["status"],
+                "unknown"
+            );
+            assert_eq!((calls(), status()["charged"].as_u64()), (0, Some(0)));
+            let answered = managed("m1", "Which lock?", &grant, "codex");
+            assert_eq!(answered["status"], "answered");
+            assert!(
+                answered["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Use the Plan lock.")
+            );
+            // Replay reuses the settled receipt; a changed payload cannot open a call.
+            assert_eq!(managed("m1", "Which lock?", &grant, "codex"), answered);
+            assert_eq!(
+                managed("m1", "Another lock?", &grant, "codex")["status"],
+                "unknown"
+            );
+            assert_eq!((calls(), status()["charged"].as_u64()), (1, Some(1)));
+            // A lost response stays reserved and unknown; it never relaunches.
+            let grant_path = fs::read_dir(home.join(".local/state/oh-my-setting/auto-consult"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .unwrap();
+            let prior = fs::read(&grant_path).unwrap();
+            let mut lost: serde_json::Value = serde_json::from_slice(&prior).unwrap();
+            lost["calls"][0]["result"] = serde_json::Value::Null;
+            fs::write(&grant_path, serde_json::to_vec(&lost).unwrap()).unwrap();
+            assert_eq!(
+                managed("m1", "Which lock?", &grant, "codex")["status"],
+                "unknown"
+            );
+            // The prior settled result is preserved and replays again.
+            fs::write(&grant_path, &prior).unwrap();
+            assert_eq!(managed("m1", "Which lock?", &grant, "codex"), answered);
+            // Revocation after reservation is unknown, not a fresh decline.
+            success(run(&["--disable-auto"]));
+            assert_eq!(
+                managed("m1", "Which lock?", &grant, "codex")["status"],
+                "unknown"
+            );
+            assert_eq!(calls(), 1);
+        },
+    );
+}
+
 #[test]
 fn project_auto_consult_replays_one_read_only_native_call() {
     const NAME: &str = "project_auto_consult_replays_one_read_only_native_call";

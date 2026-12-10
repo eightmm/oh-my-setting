@@ -85,6 +85,29 @@ pub(crate) struct Seed {
     pub(crate) sha256: String,
     pub(crate) event_id: String,
     pub(crate) feedback: Vec<u8>,
+    /// One peer's advice the owner settled for this sealed repair; untrusted.
+    pub(crate) advice: Option<Vec<u8>>,
+}
+
+/// The owner-settled advice named only by its digest; any mismatch refuses.
+fn read_advice(state: &Path, sha256: &str) -> Result<Vec<u8>> {
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return fail("managed consultation advice digest is invalid");
+    }
+    let path = format!(".oms/artifacts/managed-consult/{sha256}.txt");
+    let raw = storage::read(state, Path::new(&path), false)?;
+    if raw.is_empty()
+        || raw.len() > crate::auto_consult::ANSWER_BYTES
+        || storage::hash(&raw) != sha256
+        || std::str::from_utf8(&raw).is_err()
+    {
+        return fail("managed consultation advice changed after settlement");
+    }
+    Ok(raw)
 }
 
 pub(crate) struct BoundDelegate {
@@ -258,6 +281,15 @@ impl BoundDelegate {
             }
             bound.seed = Some(bound.read_seed(&seed_sha, &task, context)?);
         }
+        match std::env::var("OMS_PLAN_REPAIR_ADVICE_SHA256") {
+            Ok(digest) if !digest.is_empty() => {
+                let Some(seed) = bound.seed.as_mut() else {
+                    return fail("managed consultation advice requires a sealed resumed repair");
+                };
+                seed.advice = Some(read_advice(&bound.state, &digest)?);
+            }
+            _ => {}
+        }
         let allowed = task.get("allowed_paths").strings().map_err(domain)?;
         let forbidden = task.get("forbidden_paths").strings().map_err(domain)?;
         if allowed.is_empty() || task.text("verify").trim().is_empty() {
@@ -359,6 +391,7 @@ impl BoundDelegate {
                 .ok_or_else(|| Error::new(2, "retained candidate lacks its event id"))?
                 .to_owned(),
             feedback: owned.feedback,
+            advice: None,
         })
     }
 
