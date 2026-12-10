@@ -1,6 +1,6 @@
 ---
 name: oms-chem-validity
-description: Check molecular data before training or reporting on it: parse failures, duplicates after standardization, salt and stereo policy, label units and censoring, replicate handling, how split keys were computed, pose validity next to RMSD, and dataset licenses.
+description: "Check molecular data before training or reporting on it: parse failures, duplicates after standardization, salt and stereo policy, label units and censoring, replicate handling, how split keys were computed, pose validity next to RMSD, and dataset licenses."
 ---
 
 # Molecular Data Validity

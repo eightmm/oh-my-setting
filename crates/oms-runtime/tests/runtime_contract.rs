@@ -2440,3 +2440,239 @@ fn remote_experiment_reconciles_exact_results_without_relaunch() {
     assert_eq!(summary["budget"]["runs"]["used"], 4);
     assert_eq!(summary["verdict"], "inconclusive");
 }
+
+#[test]
+fn experiment_matched_contract_refuses_legacy_entry_points() {
+    if child_test("experiment_matched_contract_refuses_legacy_entry_points") {
+        return;
+    }
+    use serde_json::json;
+    let f = Fixture::new();
+    std::fs::write(
+        f.0.join("experiment.json"),
+        include_bytes!("../../../docs/examples/ae-08-matched-experiment.json"),
+    )
+    .unwrap();
+    let registered = f.run(
+        &["experiment", "register", "experiment.json", "--id", "exp"],
+        false,
+    );
+    assert_eq!(
+        registered.code,
+        0,
+        "{}",
+        String::from_utf8_lossy(&registered.stderr)
+    );
+    let registration: serde_json::Value = serde_json::from_slice(&registered.stdout).unwrap();
+    let mut rows = Vec::new();
+    for seed in [json!(false), json!(true), json!(2)] {
+        for (arm, relays) in [("baseline", 3), ("treatment", 0)] {
+            rows.push(json!({"experiment_id":"exp","contract_digest":registration["contract_digest"],"arm":arm,"seed":seed,"exit":0,"metrics":{"human_relays":relays,"verified_completion":1}}).to_string());
+        }
+    }
+    let ledger = f.0.join(".oms/experiments/runs.jsonl");
+    let original = format!("{}\n", rows.join("\n"));
+    std::fs::write(&ledger, &original).unwrap();
+    for args in [
+        vec!["experiment", "summarize", "--id", "exp"],
+        vec![
+            "experiment",
+            "run",
+            "--id",
+            "exp",
+            "--arm",
+            "baseline",
+            "--seed",
+            "0",
+            "--metrics",
+            "metrics.json",
+            "--",
+            "true",
+        ],
+        vec![
+            "experiment",
+            "run",
+            "--id",
+            "exp",
+            "--profile",
+            "remote",
+            "--arm",
+            "baseline",
+            "--seed",
+            "0",
+            "--target",
+            "node",
+            "--snapshot",
+            "snapshot",
+            "--run-id",
+            "experiment-run-test",
+            "--",
+            "true",
+        ],
+        vec![
+            "experiment",
+            "launch",
+            "--contract",
+            "experiment.json",
+            "--",
+            "true",
+        ],
+        vec!["experiment", "next", "--id", "exp"],
+    ] {
+        let response = f.run(&args, false);
+        assert_ne!(
+            response.code,
+            0,
+            "{args:?} unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&response.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&response.stderr).contains("experiment evaluate"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&response.stdout).contains("supported"));
+    }
+    assert_eq!(std::fs::read_to_string(ledger).unwrap(), original);
+}
+
+#[test]
+fn matched_fixture_rejects_foreign_boolean_and_duplicate_cells() {
+    use oms_runtime::value::{from_serde, parse};
+    use serde_json::json;
+    let contract = parse(include_bytes!(
+        "../../../docs/examples/ae-08-matched-experiment.json"
+    ))
+    .unwrap();
+    let digest = oms_runtime::experiment::validate(&contract)
+        .unwrap()
+        .text("contract_digest")
+        .to_owned();
+    let controls = serde_json::from_slice::<serde_json::Value>(
+        &oms_runtime::value::canonical(contract.get("matched_fixture").get("controls")).unwrap(),
+    )
+    .unwrap();
+    let receipt = json!({"contract_digest":digest,"arm":"baseline","seed":0,"controls":controls,"max_writers":1,"measurement_valid":true,"outcome":"failed","stop":"After final acceptance, failure or hold; stop after 100 physical entries","metrics":{}});
+    let row = |mut receipt: serde_json::Value| {
+        let record = receipt.clone();
+        let sha = oms_runtime::value::sha(
+            oms_runtime::value::canonical(&from_serde(&record).unwrap()).unwrap(),
+        );
+        receipt["producer_evidence"] = json!({"source":"synthetic", "sha256":sha, "record":record});
+        let value = from_serde(&receipt).unwrap();
+        json!({"receipt_sha256":oms_runtime::value::sha(oms_runtime::value::canonical(&value).unwrap()),"receipt":receipt})
+    };
+    let good = row(receipt.clone());
+    let evaluate = |v| {
+        oms_runtime::experiment::evaluate(
+            &contract,
+            &from_serde(&json!({"observations":v})).unwrap(),
+        )
+    };
+    assert!(evaluate(json!([good.clone()])).is_ok());
+    assert!(evaluate(json!([good.clone(), good])).is_err());
+    let mut foreign = receipt.clone();
+    foreign["seed"] = json!(999);
+    assert!(evaluate(json!([row(foreign)])).is_err());
+    let mut boolean = receipt;
+    boolean["seed"] = json!(false);
+    assert!(evaluate(json!([row(boolean)])).is_err());
+}
+
+#[test]
+fn matched_fixture_reports_failures_holds_and_unavailable_usage() {
+    use oms_runtime::value::{finite, from_serde, parse};
+    use serde_json::json;
+    let contract = parse(include_bytes!(
+        "../../../docs/examples/ae-08-matched-experiment.json"
+    ))
+    .unwrap();
+    let digest = oms_runtime::experiment::validate(&contract)
+        .unwrap()
+        .text("contract_digest")
+        .to_owned();
+    let controls: serde_json::Value = serde_json::from_slice(
+        &oms_runtime::value::canonical(contract.get("matched_fixture").get("controls")).unwrap(),
+    )
+    .unwrap();
+    // AE-08 counts are illustrative here: the original counters have no seed or contract binding.
+    let row = |arm: &str, seed, outcome, starts, acceptances| {
+        let mut receipt = json!({"contract_digest":digest,"arm":arm,"seed":seed,"controls":controls,"max_writers":if arm == "baseline" {1} else {2},"measurement_valid":true,"outcome":outcome,"stop":"After final acceptance, failure or hold; stop after 100 physical entries","metrics":{"physical_entries":starts,"logical_operations":acceptances},"usage":null});
+        let record = receipt.clone();
+        let sha = oms_runtime::value::sha(
+            oms_runtime::value::canonical(&from_serde(&record).unwrap()).unwrap(),
+        );
+        receipt["producer_evidence"] =
+            json!({"source":"synthetic test receipt", "sha256":sha, "record":record});
+        let digest = oms_runtime::value::sha(
+            oms_runtime::value::canonical(&from_serde(&receipt).unwrap()).unwrap(),
+        );
+        json!({"receipt":receipt,"receipt_sha256":digest})
+    };
+    let observations = json!([
+        row("baseline", 0, "verified", 6, 4),
+        row("treatment", 0, "verified", 7, 5),
+        row("baseline", 1, "failed", 1, 1),
+        row("treatment", 1, "held", 1, 1),
+        row("baseline", 2, "held", 1, 1)
+    ]);
+    let report = oms_runtime::experiment::evaluate(
+        &contract,
+        &from_serde(&json!({"observations":observations})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report.text("live_results"), "unknown");
+    assert_eq!(finite(report.get("planned_pairs")), Some(3.0));
+    assert_eq!(
+        finite(report.get("arms").get("baseline").get("failed")),
+        Some(1.0)
+    );
+    assert_eq!(
+        finite(report.get("arms").get("treatment").get("held")),
+        Some(1.0)
+    );
+    assert_eq!(
+        finite(report.get("arms").get("treatment").get("missing")),
+        Some(1.0)
+    );
+    let completion = report.get("metrics").get("verified_completion");
+    assert_eq!(finite(completion.get("n")), Some(2.0));
+    assert_eq!(
+        finite(completion.get("mean_treatment_minus_baseline")),
+        Some(0.0)
+    );
+    let usage = report.get("metrics").get("all_role_tokens");
+    assert_eq!(finite(usage.get("n")), Some(0.0));
+    assert_eq!(
+        usage.get("mean_treatment_minus_baseline"),
+        &oms_runtime::value::Value::Null
+    );
+    let mut wrong = observations[0].clone();
+    wrong["receipt"]["controls"]["effort"] = json!("different");
+    wrong["receipt_sha256"] = json!(oms_runtime::value::sha(
+        oms_runtime::value::canonical(&from_serde(&wrong["receipt"]).unwrap()).unwrap()
+    ));
+    assert!(
+        oms_runtime::experiment::evaluate(
+            &contract,
+            &from_serde(&json!({"observations":[wrong]})).unwrap()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn legacy_evaluate_output_is_pinned() {
+    use oms_runtime::value::{canonical, from_serde, parse};
+    use serde_json::json;
+    let contract = parse(include_bytes!(
+        "../../../docs/examples/peer-consult-experiment.json"
+    ))
+    .unwrap();
+    let result = oms_runtime::experiment::evaluate(&contract, &from_serde(&json!({"baseline":{"human_relays":[2,2,2],"verified_completion":[1,1,1]},"treatment":{"human_relays":[1,1,1],"verified_completion":[1,1,1]}})).unwrap()).unwrap();
+    let actual = String::from_utf8(canonical(&result).unwrap()).unwrap();
+    assert_eq!(
+        actual,
+        r#"{"baseline_mean":2,"baseline_n":3,"delta":-1,"expected_n":3,"improvement":1,"invariants":{"complete":true,"passed":true,"required":[],"status":{}},"metric":"human_relays","no_regression":{"verified_completion":{"direction":"maximize","max_regression":0.0,"passed":true,"regression":0}},"schema":1,"treatment_mean":1,"treatment_n":3,"verdict":"supported"}"#
+    );
+}
