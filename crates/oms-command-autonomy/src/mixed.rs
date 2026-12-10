@@ -101,6 +101,10 @@ impl Tuple {
         for model in [&tuple.model, &tuple.selector] {
             require(!model.is_empty(), "tuple model and selector are required")?;
             crate::verify::model(model)?;
+            require(
+                !model.contains('"') && !model.chars().any(char::is_control),
+                "tuple model and selector must not contain quotes or controls",
+            )?;
         }
         if role == "worker" || !tuple.effort.is_empty() {
             crate::verify::effort(&tuple.effort)?;
@@ -228,14 +232,32 @@ impl Envelope {
     }
 }
 
+fn scan_decoded(value: &Value) -> Result<()> {
+    match value {
+        Value::String(text) => crate::planning::scan(text.as_bytes())?,
+        Value::Array(items) => {
+            for item in items {
+                scan_decoded(item)?;
+            }
+        }
+        Value::Object(items) => {
+            for (key, item) in items {
+                crate::planning::scan(key.as_bytes())?;
+                scan_decoded(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Reads and checks one explicit policy file for a fresh owner.
 pub(crate) fn load(ctx: &Context<'_>, path: &std::path::Path) -> Result<Value> {
     let raw = ctx.bytes(path, 64 * 1024)?;
     crate::planning::scan(&raw)?;
-    let envelope = Envelope::parse(&value::parse(&raw)?)?;
-    // JSON escapes can hide a credential from the raw scan; the receipt
-    // persists the decoded values, so screen exactly those too.
-    crate::planning::scan(&value::pretty(&envelope.to_value())?)?;
+    let decoded = value::parse(&raw)?;
+    scan_decoded(&decoded)?;
+    let envelope = Envelope::parse(&decoded)?;
     Ok(json!({"version":VERSION,"policy":envelope.to_value(),"policy_sha256":envelope.sha256()?}))
 }
 
@@ -745,4 +767,18 @@ pub(crate) fn reserve_writer(
         cycle,
         operation_id: operation,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_scan_covers_nested_values_and_keys() {
+        let sensitive = ["tok", "en", "\"", "=fixture"].concat();
+        assert!(scan_decoded(&json!({"outer": [sensitive]})).is_err());
+        let mut object = serde_json::Map::new();
+        object.insert(sensitive, Value::Null);
+        assert!(scan_decoded(&json!([object])).is_err());
+    }
 }

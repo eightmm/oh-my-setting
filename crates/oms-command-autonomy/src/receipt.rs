@@ -4593,6 +4593,22 @@ mod tests {
         .unwrap();
         assert!(err.message.contains("sensitive-looking"), "{}", err.message);
 
+        for field in ["model", "selector"] {
+            for suffix in ['"', '\u{7f}'] {
+                let mut invalid = mixed_policy(6);
+                invalid["writers"][0][field] = format!("gpt-6-{suffix}").into();
+                assert!(mixed::Envelope::parse(&invalid).is_err());
+            }
+            let mut quoted = mixed_policy(6);
+            quoted["writers"][0][field] = ["gpt-6-", "tok", "en", "\"", "=fixture"].concat().into();
+            let raw = value::pretty(&quoted).unwrap();
+            planning::scan(&raw).unwrap();
+            let quoted_path = dir.plan(&format!("quoted-{field}.json"));
+            private(&quoted_path, &raw);
+            let err = mixed::load(&ctx, &quoted_path).unwrap_err();
+            assert!(err.message.contains("sensitive-looking"), "{}", err.message);
+        }
+
         // The stamp binds owner, policy and each exact task to its tuple.
         let spec = planning::contract(&ctx).unwrap();
         let active = dir.plan("tasks.json");
