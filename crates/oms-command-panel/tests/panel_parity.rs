@@ -210,7 +210,12 @@ fn write_private_dispatch(repo: &Path, room_id: &str, task_id: &str, member: &st
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> String {
+    // Fixture repositories copy no host templates and run no host hooks.
+    let empty = TempDir::new("oms-panel-git-empty");
     let out = Command::new("git")
+        .env("GIT_TEMPLATE_DIR", empty.path())
+        .arg("-c")
+        .arg(format!("core.hooksPath={}", empty.path().display()))
         .env("GIT_AUTHOR_NAME", "Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
         .env("GIT_COMMITTER_NAME", "Fixture")
@@ -230,6 +235,9 @@ fn git_ok(dir: &Path, args: &[&str]) -> String {
 
 fn init_git_repo(dir: &Path) -> String {
     git_ok(dir, &["init", "-b", "main"]);
+    // No template is copied: seed the fixed exclude file the stock one stands for.
+    std::fs::create_dir_all(dir.join(".git/info")).unwrap();
+    std::fs::write(dir.join(".git/info/exclude"), "# fixture exclude\n").unwrap();
     for (key, value) in [
         ("user.name", "Fixture"),
         ("user.email", "fixture@example.invalid"),
@@ -755,8 +763,8 @@ fn cli_validation_and_repo_conflict_parity() {
         .status();
 }
 
-/// Environment secrets the continue child carries so route evidence equal to
-/// them must be withheld; one holds a quote that JSON escaping would split.
+/// Environment secrets the continue child carries; route evidence equal to
+/// them must never reach stdout. One holds a quote that JSON escaping splits.
 const ROUTE_ENV_PROBE: (&str, &str) = (
     "OMS_FIXTURE_ROUTE_TOKEN",
     concat!("fixture\"route", "-token-0"),
@@ -768,11 +776,17 @@ const ATTEMPT_ENV_PROBE: (&str, &str) = (
 
 fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     // Account registries are seeded explicitly and Git reads no host or
-    // system configuration: never the host's.
+    // system configuration, templates or hooks: never the host's.
     if std::env::var_os("OMS_CONTINUE_CHILD").is_none() {
         let home = TempDir::new("oms-panel-cont-home");
         let git_config = home.path().join("gitconfig");
-        std::fs::write(&git_config, "").unwrap();
+        let empty = home.path().join("git-empty");
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::write(
+            &git_config,
+            format!("[core]\n\thooksPath = {}\n", empty.display()),
+        )
+        .unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap());
         for key in [
             "CODEX_HOME",
@@ -797,6 +811,7 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
             .arg("empty_scope_preserved_on_continue_and_dry_run_launch")
             .env("GIT_CONFIG_GLOBAL", &git_config)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TEMPLATE_DIR", &empty)
             .env(ROUTE_ENV_PROBE.0, ROUTE_ENV_PROBE.1)
             .env(ATTEMPT_ENV_PROBE.0, ATTEMPT_ENV_PROBE.1)
             .env("HOME", home.path())
@@ -961,11 +976,63 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     // The full preview is compared, route snapshot and its digest included;
     // only the wall-clock catalog read time is pinned, and the digest is
     // re-derived from the pinned snapshot after checking it binds the original.
+    // Every report is closed: codes, the accepted id and a tuple digest only.
     let preview = |extra: &[&str]| {
         let (code, stdout, stderr) = cont(extra);
         assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
         let mut plan: Value = serde_json::from_slice(&stdout).unwrap();
-        let affinity = plan.as_object_mut().unwrap().remove("route_affinity");
+        let affinity = plan
+            .as_object_mut()
+            .unwrap()
+            .remove("route_affinity")
+            .unwrap_or_default();
+        if !affinity.is_null() {
+            let fields = affinity.as_object().unwrap();
+            assert_eq!(
+                fields.keys().collect::<Vec<_>>(),
+                [
+                    "schema",
+                    "kind",
+                    "status",
+                    "reason",
+                    "accepted_attempt",
+                    "predecessor_tuple_sha256"
+                ],
+                "{affinity}"
+            );
+            let member = |v: &Value, set: &[&str]| v.as_str().is_some_and(|s| set.contains(&s));
+            assert!(
+                member(
+                    &affinity["status"],
+                    &["reusable", "ineligible", "unknown", "overridden"]
+                ) && member(
+                    &affinity["reason"],
+                    &[
+                        "operator_route_override",
+                        "predecessor_dispatch_unrecorded",
+                        "predecessor_not_newest_dispatch",
+                        "account_binding_conflict",
+                        "predecessor_route_unrecorded",
+                        "account_registry_unresolved",
+                        "account_binding_unrecorded",
+                        "policy_resolves_predecessor",
+                        "policy_re_resolves_predecessor",
+                        "policy_excludes_predecessor",
+                    ]
+                ) && member(
+                    &affinity["accepted_attempt"],
+                    &["att-prev", "att-prev-next"]
+                ),
+                "{affinity}"
+            );
+            assert!(
+                affinity["predecessor_tuple_sha256"].is_null()
+                    || affinity["predecessor_tuple_sha256"]
+                        .as_str()
+                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())),
+                "{affinity}"
+            );
+        }
         let digest = |route: &Value| {
             serde_json::from_value::<oms_panel_core::routing::Route>(route.clone())
                 .unwrap()
@@ -976,19 +1043,25 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         assert_eq!(plan["route_snapshot_sha256"], digest(&plan["route"]));
         plan["route"]["snapshot"]["catalog"]["read_at"] = json!(0);
         plan["route_snapshot_sha256"] = json!(digest(&plan["route"]));
-        (affinity.unwrap_or_default(), plan, stdout)
+        (affinity, plan, stdout)
+    };
+    let tuple_digest = |model: &Value, effort: &Value, account: Option<&str>| {
+        let tuple = oms_panel_core::dispatch::RouteTuple {
+            provider: "claude".into(),
+            model: model.as_str().unwrap().into(),
+            effort: effort.as_str().unwrap().into(),
+            account: account.map(str::to_owned),
+        };
+        json!(sha_hex(&serde_json::to_vec(&tuple).unwrap()))
     };
     let (affinity, _, _) = preview(&[]);
     assert_eq!(affinity["status"], "unknown", "{affinity}");
     assert_eq!(affinity["accepted_attempt"], "att-prev");
-    assert_eq!(affinity["served_account"], "unknown");
-    assert_eq!(affinity["grants_authority"], false);
-    assert_eq!(affinity["session_resume"], "not_established");
-    assert_eq!(affinity["cache_hit"], "not_established");
-    let (affinity, _, _) = preview(&["--to", "claude"]);
+    let (affinity, claude, _) = preview(&["--to", "claude"]);
     assert_eq!(affinity["status"], "overridden", "{affinity}");
-    assert_eq!(affinity["overrides"], json!(["to"]));
-    let claude = affinity["allocated"].clone();
+    assert_eq!(affinity["reason"], "operator_route_override");
+    let claude = claude["route"].clone();
+    assert_eq!(claude["provider"], "claude");
     let record = |model: &Value, effort: &Value| {
         let mut attempts = services.attempts.borrow_mut();
         let refs = &mut attempts.last_mut().unwrap()["refs"];
@@ -1012,21 +1085,22 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     account(Some("codex:snu"));
     let (affinity, _, _) = preview(&[]);
     assert_eq!(affinity["status"], "unknown", "{affinity}");
-    assert_eq!(
-        affinity["reason"],
-        "predecessor account binding names another provider"
-    );
+    assert_eq!(affinity["reason"], "account_binding_conflict");
     account(None);
     record(&Value::Null, &Value::Null);
     let (affinity, baseline, _) = preview(&[]);
     assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["reason"], "predecessor_route_unrecorded");
+    assert!(affinity["predecessor_tuple_sha256"].is_null());
     let (_, again, _) = preview(&[]);
     assert_eq!(again, baseline, "preview is not reproducible");
     record(&claude["model"], &claude["effort"]);
     let (affinity, reused, _) = preview(&[]);
     assert_eq!(affinity["status"], "reusable", "{affinity}");
-    assert_eq!(affinity["predecessor"], claude);
-    assert_eq!(affinity["recorded_attempt"], "att-prev");
+    assert_eq!(
+        affinity["predecessor_tuple_sha256"],
+        tuple_digest(&claude["model"], &claude["effort"], None)
+    );
     assert_eq!(reused, baseline);
     // Account evidence comes only from the seeded registry: a valid Claude
     // registry leaves the unbound predecessor unresolved, and so does an
@@ -1053,19 +1127,17 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     let (affinity, _, _) = preview(&[]);
     account(None);
     assert_eq!(affinity["status"], "reusable", "{affinity}");
-    assert_eq!(affinity["predecessor"]["account"], "work");
-    assert_eq!(affinity["allocated"]["account"], "work");
-    assert_eq!(affinity["matches_allocation"], true);
+    assert_eq!(
+        affinity["predecessor_tuple_sha256"],
+        tuple_digest(&claude["model"], &claude["effort"], Some("work"))
+    );
     for (body, reason) in [
-        (
-            claude_registry,
-            "predecessor account binding unrecorded for a provider with configured accounts",
-        ),
-        (b"{".to_vec(), "provider account registry unreadable"),
-        // The loader reads a zero-byte file as absent: present but empty is
-        // unreadable evidence, never a missing registry.
-        (Vec::new(), "provider account registry unreadable"),
-        (b" \n\t".to_vec(), "provider account registry unreadable"),
+        (claude_registry, "account_binding_unrecorded"),
+        (b"{".to_vec(), "account_registry_unresolved"),
+        // The loader reads a zero-byte file as absent: present but blank is
+        // unresolved evidence, never a missing registry.
+        (Vec::new(), "account_registry_unresolved"),
+        (b" \n\t".to_vec(), "account_registry_unresolved"),
     ] {
         std::fs::write(&registry, body).unwrap();
         let (affinity, _, _) = preview(&[]);
@@ -1075,54 +1147,55 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     std::fs::remove_file(&registry).unwrap();
     let claude_only = cfg.join("provider-accounts.claude.json");
     std::fs::write(&claude_only, b"").unwrap();
-    assert_eq!(preview(&[]).0["status"], "unknown");
+    assert_eq!(preview(&[]).0["reason"], "account_registry_unresolved");
     std::fs::remove_file(&claude_only).unwrap();
     assert_eq!(preview(&[]).0["status"], "reusable");
+    // The registry is parsed from a private snapshot that never outlives the
+    // preview.
+    let tmp = PathBuf::from(std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into()));
+    let snapshots = || {
+        std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("oms-route-affinity-{}-", std::process::id()))
+            })
+            .count()
+    };
+    assert_eq!(snapshots(), 0);
     // The top alternate is prohibited: a Fable predecessor is never reusable
     // without an explicit target, and the dispatch stays byte-identical.
     record(&json!("fable"), &json!("high"));
     let (affinity, prohibited, _) = preview(&[]);
     assert_eq!(affinity["status"], "ineligible", "{affinity}");
-    assert_eq!(affinity["matches_allocation"], false);
     assert_eq!(prohibited, baseline);
-    // A recorded model string the scrubber refuses never reaches stdout, even
-    // under an operator override.
+    // No recorded route string reaches stdout, raw or JSON-escaped, whatever
+    // its shape, status or override: a refused token and environment
+    // secrets, one holding a quote that escaping would split.
     let refused_model = concat!("gh", "p_12345678901234567890abcd");
-    record(&json!(refused_model), &claude["effort"]);
-    for extra in [&[][..], &["--reasoning-effort", "medium"][..]] {
-        let (affinity, _, stdout) = preview(extra);
-        assert!(affinity["predecessor"].is_null(), "{affinity}");
-        assert!(
-            !String::from_utf8_lossy(&stdout).contains(refused_model),
-            "{affinity}"
-        );
-    }
-    // Route strings are screened decoded: an identifier-shaped environment
-    // secret is withheld by the scrubber, and one whose escaped quote would
-    // hide it from a serialized-JSON scan is refused by shape first.
-    for (secret, reason) in [
-        (
-            ATTEMPT_ENV_PROBE.1,
-            "predecessor route evidence withheld by the outbound scrubber",
-        ),
-        (
-            ROUTE_ENV_PROBE.1,
-            "predecessor route evidence is not identifier-shaped; withheld",
-        ),
-    ] {
+    for secret in [refused_model, ATTEMPT_ENV_PROBE.1, ROUTE_ENV_PROBE.1] {
         let escaped = serde_json::to_string(secret).unwrap();
-        record(&json!(secret), &claude["effort"]);
-        let (affinity, _, stdout) = preview(&[]);
-        assert_eq!(affinity["status"], "unknown", "{affinity}");
-        assert_eq!(affinity["reason"], reason);
-        assert!(affinity["predecessor"].is_null(), "{affinity}");
-        let text = String::from_utf8_lossy(&stdout);
-        assert!(!text.contains(secret) && !text.contains(&escaped[1..escaped.len() - 1]));
+        for (model, effort) in [
+            (json!(secret), claude["effort"].clone()),
+            (claude["model"].clone(), json!(secret)),
+        ] {
+            record(&model, &effort);
+            for extra in [&[][..], &["--reasoning-effort", "medium"][..]] {
+                let (affinity, _, stdout) = preview(extra);
+                assert_ne!(affinity["status"], "reusable", "{affinity}");
+                let text = String::from_utf8_lossy(&stdout);
+                assert!(
+                    !text.contains(secret) && !text.contains(&escaped[1..escaped.len() - 1]),
+                    "{affinity}"
+                );
+            }
+        }
     }
     record(&claude["model"], &claude["effort"]);
     let (affinity, _, _) = preview(&["--reasoning-effort", "medium"]);
     assert_eq!(affinity["status"], "overridden", "{affinity}");
-    assert_eq!(affinity["overrides"], json!(["reasoning-effort"]));
     // Policy drift: the same recorded tuple no longer resolves. With routine
     // Claude drifted to Fable, a recorded Fable tuple matches the policy entry
     // exactly yet stays prohibited without an explicit target, and the dispatch
@@ -1150,12 +1223,16 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
             assert_eq!(unrecorded["status"], "unknown", "{unrecorded}");
             assert_eq!(dispatched, stripped);
         } else {
-            assert_eq!(affinity["predecessor"], claude);
+            assert_eq!(
+                affinity["predecessor_tuple_sha256"],
+                tuple_digest(&claude["model"], &claude["effort"], None)
+            );
         }
     }
     std::fs::remove_dir_all(policy_path.parent().unwrap()).unwrap();
     record(&claude["model"], &claude["effort"]);
-    // A newer write-like record than the accepted worker is not the predecessor.
+    // A newer write-like record than the accepted worker is not the predecessor,
+    // and its attempt id is never reported, whatever it holds.
     let mut builder = services.attempts.borrow().last().unwrap().clone();
     builder["attempt_id"] = json!("att-prev-builder");
     builder["refs"]["panel_role"] = json!("builder");
@@ -1163,15 +1240,13 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     services.attempts.borrow_mut().push(builder);
     let (affinity, _, _) = preview(&[]);
     assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["reason"], "predecessor_not_newest_dispatch");
     assert_eq!(affinity["accepted_attempt"], "att-prev");
-    assert_eq!(affinity["recorded_attempt"], "att-prev-builder");
-    assert!(affinity["predecessor"].is_null());
-    // The recorded attempt id passes the same decoded screen.
+    assert!(affinity["predecessor_tuple_sha256"].is_null());
     services.attempts.borrow_mut().last_mut().unwrap()["attempt_id"] = json!(ATTEMPT_ENV_PROBE.1);
     let (affinity, _, stdout) = preview(&[]);
     services.attempts.borrow_mut().pop();
     assert_eq!(affinity["status"], "unknown", "{affinity}");
-    assert!(affinity["recorded_attempt"].is_null(), "{affinity}");
     assert!(!String::from_utf8_lossy(&stdout).contains(ATTEMPT_ENV_PROBE.1));
     // A newer terminal worker carrying a verified patch appears just before
     // the preview's own continuation read: the report names the worker that
@@ -1215,8 +1290,8 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         "{raced}"
     );
     assert_eq!(affinity["accepted_attempt"], "att-prev-next", "{affinity}");
-    assert_eq!(affinity["recorded_attempt"], "att-prev");
     assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["reason"], "predecessor_not_newest_dispatch");
     // With a non-empty carried patch, reuse and absent evidence also leave the
     // full preview identical.
     record(&Value::Null, &Value::Null);

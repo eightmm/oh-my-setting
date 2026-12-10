@@ -501,6 +501,64 @@ fn account_registry_dir() -> Option<PathBuf> {
         .map(|path| path.join("oh-my-setting"))
 }
 
+/// One snapshot of the account registry for route-affinity evidence: each
+/// file is read once and only those bytes are parsed, by the routing loader on
+/// a private copy, so a registry changing mid-read can never look absent.
+/// `Ok(None)` is no registry; a present file that is blank, unreadable or
+/// invalid is `Err`.
+fn affinity_accounts() -> std::result::Result<Option<routing::Accounts>, ()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    const NAMES: [&str; 2] = ["provider-accounts.json", "provider-accounts.claude.json"];
+    let root = match oms_safe_fs::Root::open(account_registry_dir().ok_or(())?) {
+        Err(oms_safe_fs::Error::Missing) => return Ok(None),
+        root => root.map_err(drop)?,
+    };
+    let mut files = Vec::new();
+    for name in NAMES {
+        let read = oms_safe_fs::ByteReadOptions {
+            missing_ok: false,
+            max_bytes: 1024 * 1024,
+        };
+        match root.read_no_follow(Path::new(name), read) {
+            Err(oms_safe_fs::ByteError::Missing) => {}
+            Ok(bytes) if !bytes.trim_ascii().is_empty() => files.push((name, bytes)),
+            _ => return Err(()),
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    struct Snapshot(PathBuf);
+    impl Drop for Snapshot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("oms-route-affinity-{}-{nanos}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(drop)?;
+    let snapshot = Snapshot(dir);
+    let copy = std::fs::canonicalize(&snapshot.0).map_err(drop)?;
+    for (name, bytes) in files {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(copy.join(name))
+            .and_then(|mut file| file.write_all(&bytes))
+            .map_err(drop)?;
+    }
+    routing::Accounts::load(&copy.join(NAMES[0])).map_err(drop)
+}
+
 fn codex_registry_stamp() -> String {
     account_registry_dir().map_or_else(
         || "-".into(),
@@ -2024,45 +2082,24 @@ fn dispatch_command(
     // and verifier never depend on it. `accepted` is the predecessor that
     // preview's own continuation check resolved.
     if let (Some(base), Some(accepted)) = (affinity_inputs, accepted) {
-        let overrides = ["to", "account", "model", "reasoning-effort"]
+        let overridden = ["to", "account", "model", "reasoning-effort"]
             .into_iter()
-            .filter(|flag| options.has(flag))
-            .collect::<Vec<_>>();
-        // An absent registry directory is no registry. The loader reads a
-        // zero-byte file as absent, so a registry file that exists but is not
-        // a non-empty regular file, like any other load failure, leaves account
-        // evidence unresolved (`None`).
-        let absent = |path: &Path| {
-            path.symlink_metadata()
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        };
-        let blank = account_registry_dir().is_none_or(|dir| {
-            ["provider-accounts.json", "provider-accounts.claude.json"]
-                .into_iter()
-                .map(|name| dir.join(name))
-                .any(|path| {
-                    !absent(&path)
-                        && !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0)
-                })
-        });
-        let registry = match routing::Accounts::configured() {
-            _ if blank => None,
-            Err(_) if account_registry_dir().is_some_and(|dir| absent(&dir)) => Some(None),
-            loaded => loaded.ok(),
-        };
+            .any(|flag| options.has(flag));
+        // Read only when account evidence is consulted; both uses share it.
+        let registry = std::cell::OnceCell::new();
+        let registry = || registry.get_or_init(|| affinity_accounts().ok());
         preview["route_affinity"] = dispatch::route_affinity(
             &accepted,
             recorded.as_ref(),
-            &overrides,
+            overridden,
             |provider| {
-                registry
+                registry()
                     .as_ref()
                     .map(|a| a.as_ref().is_some_and(|a| a.provider(provider).is_some()))
             },
-            &request.route,
             |tuple| {
                 let mut inputs = base;
-                inputs.accounts = registry.clone().flatten();
+                inputs.accounts = registry().clone().flatten();
                 dispatch::affinity_shadow(
                     &policy,
                     &owner,
