@@ -537,23 +537,24 @@ impl RegistryEvidence {
     /// could hold the provider. With no registry file the allocator's reading
     /// (no accounts, including a missing directory) stands.
     fn configured(&self, provider: &str) -> Option<bool> {
-        let has = self
-            .loaded
-            .as_ref()
-            .is_ok_and(|a| a.as_ref().is_some_and(|a| a.provider(provider).is_some()));
-        // The main file was dropped only if no loaded section can have come
-        // from it; a Claude section may come from the legacy file instead.
-        let dropped = match &self.loaded {
-            Err(()) => self.main_present || self.claude_present,
-            Ok(loaded) => {
-                (self.main_present
-                    && loaded.as_ref().is_none_or(|a| {
-                        self.claude_present && a.providers.keys().all(|p| p == "claude")
-                    }))
-                    || (provider == "claude" && self.claude_present)
-            }
+        let Ok(loaded) = &self.loaded else {
+            return (!self.main_present && !self.claude_present).then_some(false);
         };
-        (has || !dropped).then_some(has)
+        let has = loaded
+            .as_ref()
+            .is_some_and(|a| a.provider(provider).is_some());
+        // Present main bytes count as loaded only if some loaded section must
+        // have come from them; a Claude-only load may come from the legacy
+        // file instead. Unloaded main bytes stay unresolved for every
+        // provider, whatever a legacy binding holds; a main file that itself
+        // holds only Claude beside a legacy file is unresolved too.
+        let main_unloaded = self.main_present
+            && loaded
+                .as_ref()
+                .is_none_or(|a| self.claude_present && a.providers.keys().all(|p| p == "claude"));
+        // A present legacy file is evidence only through a loaded Claude section.
+        let legacy_dropped = provider == "claude" && self.claude_present && !has;
+        (!main_unloaded && !legacy_dropped).then_some(has)
     }
 }
 

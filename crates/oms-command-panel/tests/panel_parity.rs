@@ -1025,6 +1025,7 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
                         "operator_route_override",
                         "predecessor_dispatch_unrecorded",
                         "predecessor_not_newest_dispatch",
+                        "predecessor_record_changed",
                         "account_binding_conflict",
                         "predecessor_route_unrecorded",
                         "account_registry_unresolved",
@@ -1178,6 +1179,24 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     account(None);
     assert_eq!(swapped, bound_again);
     assert_ne!(unbound, bound_again);
+    // A usage event rewrites the same attempt's account ref after defaults
+    // read it, just before the preview's final continuation read: the accepted
+    // record differs from the defaults' evidence, so nothing is reusable.
+    let lists = services.events_lists.get();
+    let _ = preview(&[]);
+    let mut rewritten = services.attempts.borrow().clone();
+    rewritten.last_mut().unwrap()["refs"]["panel_account"] = json!("claude:other");
+    *services.attempts_before_list.borrow_mut() =
+        Some((services.events_lists.get() - lists, rewritten));
+    account(Some("claude:work"));
+    let (affinity, rebound, _) = preview(&[]);
+    assert!(services.attempts_before_list.borrow().is_none());
+    account(None);
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["reason"], "predecessor_record_changed");
+    assert_eq!(affinity["predecessor_attempt_sha256"], accepted("att-prev"));
+    assert!(affinity["predecessor_tuple_sha256"].is_null(), "{affinity}");
+    assert_eq!(rebound, bound_again);
     for (body, reason) in [
         (claude_registry, "account_binding_unrecorded"),
         (b"{".to_vec(), "account_registry_unresolved"),
@@ -1216,6 +1235,28 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         std::fs::write(&claude_only, body).unwrap();
         assert_eq!(preview(&[]).0["reason"], "account_registry_unresolved");
     }
+    // A valid legacy Claude registry binds the predecessor's account on its
+    // own, but beside a main registry the loader read as absent (zero bytes)
+    // the main bytes stay unresolved whatever the legacy binding holds.
+    std::fs::write(
+        &claude_only,
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "provider": "claude",
+            "accounts": [{"id": "work", "home": account_home}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    account(Some("claude:work"));
+    let (legacy, _, _) = preview(&[]);
+    std::fs::write(&registry, b"").unwrap();
+    let (affinity, _, _) = preview(&[]);
+    std::fs::remove_file(&registry).unwrap();
+    account(None);
+    assert_eq!(legacy["status"], "reusable", "{legacy}");
+    assert_eq!(affinity["status"], "unknown", "{affinity}");
+    assert_eq!(affinity["reason"], "account_registry_unresolved");
     std::fs::remove_file(&claude_only).unwrap();
     assert_eq!(preview(&[]).0["status"], "reusable");
     // No preview creates or removes a temporary file: no registry copy.

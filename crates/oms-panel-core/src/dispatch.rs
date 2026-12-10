@@ -878,14 +878,14 @@ pub fn dispatch(
     dispatch_resolving(repo, request, service, stop, &mut None)
 }
 
-/// [`dispatch`] that also reports the predecessor attempt its own continuation
-/// check accepted, so a caller describes the same worker the result reflects.
+/// [`dispatch`] that also reports the predecessor its own continuation check
+/// accepted, so a caller describes the same worker record the result reflects.
 pub fn dispatch_resolving(
     repo: &Path,
     request: &DispatchRequest,
     service: &dyn Services,
     stop: &AtomicBool,
-    predecessor: &mut Option<String>,
+    predecessor: &mut Option<Predecessor>,
 ) -> Result<Value> {
     crate::checkpoint(stop)?;
     if !request.dry_run {
@@ -960,8 +960,8 @@ pub fn dispatch_resolving(
     require(attempts.is_array(), "lifecycle projection unavailable")?;
     let mut resolved = request.clone();
     let continuation_note = if request.continue_task.is_some() {
-        let (note, attempt) = continuation(repo, &mut resolved, &attempts, service, stop)?;
-        *predecessor = Some(attempt);
+        let (note, accepted) = continuation(repo, &mut resolved, &attempts, service, stop)?;
+        *predecessor = Some(accepted);
         note
     } else {
         require(
@@ -1510,14 +1510,14 @@ fn continuation_lineage<'a>(
 
 /// Resolve only the newest terminal worker owned by this main. Unpaired salvage
 /// or an unverified outcome refuses rather than silently discarding prior work.
-/// Returns the continuation note and the accepted predecessor attempt.
+/// Returns the continuation note and the accepted predecessor.
 pub fn continuation(
     repo: &Path,
     request: &mut DispatchRequest,
     attempts: &Value,
     service: &dyn Services,
     stop: &AtomicBool,
-) -> Result<(String, String)> {
+) -> Result<(String, Predecessor)> {
     let main = request
         .main_attempt
         .as_deref()
@@ -1554,6 +1554,7 @@ pub fn continuation(
     let last = earlier[earlier.len() - 1];
     let attempt = text(last, "attempt_id");
     crate::identifier(&attempt)?;
+    let record_sha256 = route_record_digest(last);
     let rows = crate::results::index_rows(repo)?;
     let latest = rows.iter().rev().find(|v| {
         v["task_id"] == request.task_id && v["attempt_id"] == attempt && v["kind"] == "delegate"
@@ -1670,7 +1671,35 @@ pub fn continuation(
         request.resume_session.is_none(),
         "native resume requires independently verified session/account provenance",
     )?;
-    Ok((note, attempt))
+    Ok((
+        note,
+        Predecessor {
+            attempt_id: attempt,
+            record_sha256,
+        },
+    ))
+}
+
+/// The predecessor a continuation check accepted, with the digest of its
+/// attempt record as that check read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Predecessor {
+    pub attempt_id: String,
+    pub record_sha256: String,
+}
+
+/// Digest of the attempt-record content continuation defaults draw from: the
+/// attempt id, row provider and every recorded ref (account, provider, model,
+/// effort and the rest), key-sorted, so a ref rewritten on the same attempt
+/// is a different record.
+fn route_record_digest(row: &Value) -> String {
+    let refs = row["refs"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let record = serde_json::json!([row["attempt_id"], row["provider"], refs]);
+    crate::digest(record.to_string().as_bytes())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1689,6 +1718,8 @@ pub struct ContinuationDefaults {
     /// A recorded account binding named a provider other than the recorded
     /// one; the binding is dropped from `account` but stays unresolved evidence.
     pub account_conflict: bool,
+    /// [`Predecessor::record_sha256`] of the record these defaults were read from.
+    pub record_sha256: String,
 }
 
 /// Provider, model, effort and bound account of a route; the account is the
@@ -1712,7 +1743,8 @@ impl RouteTuple {
 }
 
 /// Report-only comparison with reusing the exact predecessor accepted by the
-/// final [`dispatch_resolving`] check. `reusable` means only that current
+/// final [`dispatch_resolving`] check; defaults read from another attempt, or
+/// from the same attempt whose record has since changed, are not its evidence. `reusable` means only that current
 /// policy, preferring the predecessor's provider and account, resolves the same
 /// tuple; it grants no launch authority and establishes no session resume,
 /// served account or cache hit. The report carries no recorded route string or
@@ -1723,7 +1755,7 @@ impl RouteTuple {
 /// allocation evidence and is `None` when that evidence is unresolved. A panic
 /// anywhere in the comparison is `unknown`/`shadow_error`, never a failure.
 pub fn route_affinity(
-    accepted: &str,
+    accepted: &Predecessor,
     defaults: Option<&ContinuationDefaults>,
     overridden: bool,
     accounts_configured: impl Fn(&str) -> Option<bool>,
@@ -1735,14 +1767,15 @@ pub fn route_affinity(
             "kind": "oms-panel-route-affinity",
             "status": status,
             "reason": reason,
-            "predecessor_attempt_sha256": crate::digest(accepted.as_bytes()),
+            "predecessor_attempt_sha256": crate::digest(accepted.attempt_id.as_bytes()),
             "predecessor_tuple_sha256": tuple
                 .and_then(|t| serde_json::to_vec(t).ok())
                 .map(|bytes| crate::digest(&bytes)),
         })
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let recorded = defaults.filter(|d| d.attempt_id == accepted);
+        let same_attempt = defaults.filter(|d| d.attempt_id == accepted.attempt_id);
+        let recorded = same_attempt.filter(|d| d.record_sha256 == accepted.record_sha256);
         let tuple = recorded.and_then(|d| {
             Some(RouteTuple {
                 provider: d.provider.clone()?,
@@ -1754,7 +1787,8 @@ pub fn route_affinity(
         let (status, reason) = match (recorded, &tuple) {
             _ if overridden => ("overridden", "operator_route_override"),
             _ if defaults.is_none() => ("unknown", "predecessor_dispatch_unrecorded"),
-            (None, _) => ("unknown", "predecessor_not_newest_dispatch"),
+            (None, _) if same_attempt.is_none() => ("unknown", "predecessor_not_newest_dispatch"),
+            (None, _) => ("unknown", "predecessor_record_changed"),
             (Some(d), _) if d.account_conflict => ("unknown", "account_binding_conflict"),
             (_, None) => ("unknown", "predecessor_route_unrecorded"),
             (_, Some(tuple)) => match accounts_configured(&tuple.provider) {
@@ -1985,6 +2019,7 @@ pub fn continuation_defaults(
             && account_provider != recorded;
         let account = account.filter(|_| !account_conflict);
         return Ok(Some(ContinuationDefaults {
+            record_sha256: route_record_digest(row),
             attempt_id: text(row, "attempt_id"),
             member,
             role,
@@ -2123,8 +2158,12 @@ mod tests {
         .unwrap();
         assert_eq!(normal.candidate.provider, "codex");
         assert_ne!(shadow(&inputs, &claude).unwrap(), claude);
+        let prev = Predecessor {
+            attempt_id: "att-prev".into(),
+            ..Default::default()
+        };
         let report = route_affinity(
-            "att-prev",
+            &prev,
             Some(&ContinuationDefaults {
                 attempt_id: "att-prev".into(),
                 provider: Some(claude.provider.clone()),
@@ -2167,7 +2206,7 @@ mod tests {
                     &mut odd.account,
                 ][field] = Some(value.into());
                 let report = route_affinity(
-                    "att-prev",
+                    &prev,
                     Some(&odd),
                     false,
                     |_| Some(false),
@@ -2867,6 +2906,12 @@ mod tests {
 
         // Route affinity: the recorded write dispatch must be the accepted
         // predecessor, fully evidenced, and re-resolved by current policy.
+        // The final check accepts the attempt with the record digest it read.
+        let pred = |id: &str| Predecessor {
+            attempt_id: id.into(),
+            record_sha256: defaults.record_sha256.clone(),
+        };
+        assert!(crate::hex(&defaults.record_sha256, 64), "{defaults:?}");
         let mut recorded = defaults.clone();
         recorded.provider = Some("claude".into());
         recorded.model = Some("claude-sonnet-5-5".into());
@@ -2885,7 +2930,7 @@ mod tests {
                         d: Option<&ContinuationDefaults>,
                         accounts: &dyn Fn(&str) -> Option<bool>,
                         shadow: Result<Route>| {
-            route_affinity(accepted, d, false, accounts, |_| shadow)
+            route_affinity(&pred(accepted), d, false, accounts, |_| shadow)
         };
         let report = affinity(
             "att-owned-worker",
@@ -2989,10 +3034,32 @@ mod tests {
                 "operator_route_override",
             ),
         ] {
-            let report = route_affinity(accepted, d, overridden, accounts, shadow_unused);
+            let report = route_affinity(&pred(accepted), d, overridden, accounts, shadow_unused);
             assert_eq!(report["status"], status, "{report}");
             assert_eq!(report["reason"], reason, "{report}");
         }
+        // The same attempt whose record changed after defaults read it, such as
+        // a rewritten account ref, is not the accepted record's evidence.
+        let mut row = json!({
+            "attempt_id": "att-owned-worker", "parent_attempt_id": "att-native-main",
+            "task_id": "native-continuation", "tool": "peer-delegate",
+            "state": "done", "terminal": true,
+            "refs": {
+                "panel_room_participant": "call-native-continuation",
+                "panel_access": "write", "panel_role": "worker"
+            }
+        });
+        assert_eq!(route_record_digest(&row), defaults.record_sha256);
+        row["refs"]["panel_account"] = json!("claude:other");
+        let changed = Predecessor {
+            attempt_id: "att-owned-worker".into(),
+            record_sha256: route_record_digest(&row),
+        };
+        assert_ne!(changed.record_sha256, defaults.record_sha256);
+        let report = route_affinity(&changed, Some(&recorded), false, none, shadow_unused);
+        assert_eq!(report["status"], "unknown", "{report}");
+        assert_eq!(report["reason"], "predecessor_record_changed", "{report}");
+        assert!(report["predecessor_tuple_sha256"].is_null(), "{report}");
         let mut bound = recorded.clone();
         bound.account = Some("work".into());
         let mut pinned = reuse.clone();
@@ -3035,7 +3102,7 @@ mod tests {
                 *slot = Some(value.into());
                 for overridden in [false, true] {
                     let report = route_affinity(
-                        "att-owned-worker",
+                        &pred("att-owned-worker"),
                         Some(&leaked),
                         overridden,
                         |_: &str| Some(true),
@@ -3054,7 +3121,8 @@ mod tests {
         for id in ["../att", "att\"x", "", "att-owned-worker"] {
             let mut odd = recorded.clone();
             odd.attempt_id = id.into();
-            let report = route_affinity(id, Some(&odd), false, none, |_| Err(Error::new("x")));
+            let report =
+                route_affinity(&pred(id), Some(&odd), false, none, |_| Err(Error::new("x")));
             assert_eq!(
                 report["predecessor_attempt_sha256"],
                 crate::digest(id.as_bytes())
@@ -3066,11 +3134,15 @@ mod tests {
         // A panic in the evidence or the shadow is unknown, never a failure.
         let accounts_panic = |_: &str| -> Option<bool> { panic!("affinity evidence fault") };
         for report in [
-            route_affinity("att-owned-worker", Some(&recorded), false, none, |_| {
-                panic!("affinity shadow fault")
-            }),
             route_affinity(
-                "att-owned-worker",
+                &pred("att-owned-worker"),
+                Some(&recorded),
+                false,
+                none,
+                |_| panic!("affinity shadow fault"),
+            ),
+            route_affinity(
+                &pred("att-owned-worker"),
                 Some(&recorded),
                 false,
                 accounts_panic,
