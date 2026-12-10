@@ -1333,6 +1333,9 @@ pub(crate) enum OutputMode<'a> {
     Native,
     /// Exact read route and terminal native answer for an indexed candidate.
     Candidate(&'a CandidateCall),
+    /// Legacy rendering plus the provider's own terminal answer field, kept
+    /// apart from the rendered transcript for typed managed-writer requests.
+    Terminal(&'a std::cell::RefCell<Option<String>>),
     /// Reserved mixed writer: exact physical tuple before spawn and positive
     /// served-family evidence from the provider's own stream afterwards.
     Mixed(&'a MixedCall),
@@ -1529,6 +1532,18 @@ fn family_evidence(route: &Route, raw: &[u8], pinned: bool, mixed: bool) -> Opti
 }
 
 fn decode_native_output(provider: &str, raw: &[u8]) -> Option<String> {
+    decode_native_answer(provider, raw, false)
+}
+
+/// The provider's own successful terminal answer field (Claude `result`, the
+/// final Codex agent message, AGY `response`), never rendered narration. Only
+/// the typed footers a tool-using turn emits may follow the terminal event,
+/// and a Codex message followed by any other turn item was narration.
+pub(crate) fn terminal_answer(provider: &str, raw: &[u8]) -> Option<String> {
+    decode_native_answer(provider, raw, true)
+}
+
+fn decode_native_answer(provider: &str, raw: &[u8], final_field: bool) -> Option<String> {
     if provider == "antigravity" {
         // Unlike JSONL, print mode emits one envelope. Completion and accounting
         // have separate contracts, including for continued conversations.
@@ -1557,6 +1572,13 @@ fn decode_native_output(provider: &str, raw: &[u8]) -> Option<String> {
         let row = oms_json::parse_strict(line.as_bytes()).ok()?;
         let kind = native_text(&row, "type")?;
         let claude_stream = provider == "claude" && kind == "stream_event";
+        if terminal
+            && final_field
+            && V::parse(line.as_bytes())
+                .is_ok_and(|row| native_result_footer(provider, &kind, &row))
+        {
+            continue;
+        }
         // The terminal event closes the stream. Trailing partial events and
         // explicit errors invalidate the proof even after an answer was seen.
         if terminal
@@ -1582,10 +1604,25 @@ fn decode_native_output(provider: &str, raw: &[u8]) -> Option<String> {
         match (provider, kind.as_str()) {
             ("codex", "turn.failed" | "error") | ("claude", "error") => return None,
             ("codex", "turn.started") => answer = None,
-            ("codex", "item.completed") => {
-                let item = row.get("item")?;
-                if native_text(item, "type").as_deref() == Some("agent_message") {
-                    answer = Some(native_text(item, "text")?);
+            ("codex", "item.started" | "item.updated" | "item.completed") => {
+                // Only a completed item must carry its body.
+                let item = match row.get("item") {
+                    None if kind == "item.completed" => return None,
+                    item => item,
+                };
+                match item.and_then(|item| native_text(item, "type")).as_deref() {
+                    Some("agent_message") if kind == "item.completed" => {
+                        answer = Some(native_text(item?, "text")?);
+                    }
+                    // An active plan update after a message means the turn went on.
+                    Some("todo_list") if final_field && kind != "item.completed" => {
+                        answer = None;
+                    }
+                    // Reasoning and the plan list are not tool or command use;
+                    // Codex closes its plan list after the final message.
+                    Some("agent_message" | "reasoning" | "todo_list") => {}
+                    _ if final_field => answer = None,
+                    _ => {}
                 }
             }
             ("codex", "turn.completed") => terminal = true,
@@ -3038,6 +3075,13 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         } else {
             decode_output(&route.provider, &result.stdout)
         };
+        if let OutputMode::Terminal(slot) = output_mode {
+            slot.replace(
+                (team_protocol.is_none() && terminal)
+                    .then(|| terminal_answer(&route.provider, &result.stdout))
+                    .flatten(),
+            );
+        }
         let home_changed = account_home.as_ref().is_some_and(|home| !home.current());
         let account_observed = named_account.is_none()
             || account_home
@@ -3545,6 +3589,67 @@ mod bridge_route_tests {
         let mut route = route.clone();
         execute_env(&mut route, prompt, cwd, write, 12, repo, &[], &context)
     }
+    #[test]
+    fn terminal_answer_is_only_the_providers_final_answer_field() {
+        let answer =
+            |provider: &str, rows: &[&str]| terminal_answer(provider, rows.join("\n").as_bytes());
+        let started = r#"{"type":"turn.started"}"#;
+        let narration =
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"narration"}}"#;
+        let last = r#"{"type":"item.completed","item":{"type":"agent_message","text":"final"}}"#;
+        let completed = r#"{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        assert_eq!(
+            answer("codex", &[started, narration, last, completed]).as_deref(),
+            Some("final")
+        );
+        assert_eq!(answer("codex", &[started, narration, last]), None);
+        let plan = r#"{"type":"item.completed","item":{"type":"todo_list","items":[]}}"#;
+        assert_eq!(
+            answer("codex", &[started, last, plan, completed]).as_deref(),
+            Some("final")
+        );
+        // Narration before a tool or command is never the final answer.
+        for tool in [
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"ls"}}"#,
+            r#"{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"read"}}"#,
+            r#"{"type":"item.started","item":{"type":"todo_list","items":[]}}"#,
+            r#"{"type":"item.updated","item":{"type":"todo_list","items":[]}}"#,
+        ] {
+            assert_eq!(
+                answer("codex", &[started, narration, tool, completed]),
+                None
+            );
+            assert_eq!(
+                answer("codex", &[started, narration, tool, last, completed]).as_deref(),
+                Some("final")
+            );
+        }
+        // Only a closing plan footer with nothing active after it is exempt.
+        let updated = r#"{"type":"item.updated","item":{"type":"todo_list","items":[]}}"#;
+        let opened = r#"{"type":"item.started","item":{"type":"todo_list","items":[]}}"#;
+        assert_eq!(answer("codex", &[started, last, updated, completed]), None);
+        assert_eq!(
+            answer("codex", &[started, last, opened, plan, completed]),
+            None
+        );
+        assert_eq!(
+            answer("codex", &[started, last, plan, updated, completed]),
+            None
+        );
+        let said = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"asked"}]}}"#;
+        let result = |text: &str| {
+            format!(r#"{{"type":"result","subtype":"success","is_error":false,"result":"{text}"}}"#)
+        };
+        let footer = r#"{"type":"system","subtype":"task_summary"}"#;
+        assert_eq!(answer("claude", &[said, &result("")]).as_deref(), Some(""));
+        assert_eq!(
+            answer("claude", &[said, &result("done"), footer]).as_deref(),
+            Some("done")
+        );
+        assert_eq!(answer("claude", &[&result("done"), said]), None);
+        assert_eq!(answer("claude", &[said]), None);
+    }
+
     #[test]
     fn plan_bound_native_output_requires_a_terminal_envelope() {
         let cases: &[(&str, &[u8], bool)] = &[

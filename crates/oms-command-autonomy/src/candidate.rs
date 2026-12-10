@@ -16,6 +16,8 @@ const REVIEW: &str = "autopilot-candidate-review-reserved";
 const REPAIR: &str = "autopilot-candidate-repair-reserved";
 const UNKNOWN: &str =
     "candidate dispatch outcome unknown; preserve custody and reconcile the reserved operation";
+const CONSULT: &str = "autopilot-candidate-consult-request";
+const CONSULT_KIND: &str = "managed-write-consult";
 
 pub(crate) struct Hold {
     pub reason: &'static str,
@@ -586,7 +588,8 @@ fn resume_repair(
             && runner::operation_calls(ctx, id, operation)?.is_some_and(|calls| calls.is_empty()),
         UNKNOWN,
     )?;
-    check_repair_review(ctx, intent, &rows)?;
+    let original = check_repair_review(ctx, intent, &rows)?;
+    consult_eligibility(ctx, intent, &original, selected, &rows)?;
     let feedback = &intent["finding"];
     let digest = value::text(feedback, "sha256");
     if selected["state"] == "review" {
@@ -633,6 +636,315 @@ fn resume_repair(
     let ok = repaired.code == 0;
     output.append(repaired);
     require(ok, "seeded candidate repair did not produce a fresh Review")
+}
+
+/// Facts the owner joins for a settled writer's one consultation request.
+/// Each is proven from owner records, never from the request itself.
+#[derive(Default)]
+struct ConsultFacts {
+    request_bound: bool,
+    request_intact: bool,
+    owner: bool,
+    task: bool,
+    lease: bool,
+    revision: bool,
+    operation: bool,
+    writer: bool,
+    calls: Option<usize>,
+    attempt: bool,
+    released: bool,
+    authorized: bool,
+    finding: bool,
+}
+
+/// The first unproven fact holds the request; `None` means eligible.
+fn consult_hold(f: &ConsultFacts) -> Option<&'static str> {
+    [
+        (!f.request_bound, "request-unbound"),
+        (!f.request_intact, "request-tampered"),
+        (!f.owner, "wrong-owner"),
+        (!f.task, "wrong-task"),
+        (!f.lease, "wrong-lease"),
+        (!f.revision, "stale-revision"),
+        (!f.operation, "wrong-operation"),
+        (!f.writer, "writer-route-unproven"),
+        (f.calls.is_none(), "cleanup-unproven"),
+        (f.calls == Some(0), "cleanup-missing"),
+        (!f.attempt, "wrong-attempt"),
+        (!f.released, "writer-custody-live"),
+        (!f.authorized, "repair-unauthorized"),
+        (!f.finding, "finding-unverified"),
+    ]
+    .into_iter()
+    .find_map(|(held, reason)| held.then_some(reason))
+}
+
+/// The exact canonical request bytes the producer binds, or `None`.
+fn consult_question(raw: &[u8]) -> Option<String> {
+    let parsed: Value = serde_json::from_slice(raw).ok()?;
+    let object = parsed.as_object()?;
+    let question = object.get("question")?.as_str()?;
+    let canonical = format!(
+        "{{\"schema\":1,\"kind\":\"{CONSULT_KIND}\",\"question\":{}}}",
+        serde_json::to_string(question).ok()?
+    );
+    (object.len() == 3
+        && canonical.as_bytes() == raw
+        && !question.trim().is_empty()
+        && question.len() <= 2048
+        && !question
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t'))
+    .then(|| question.to_owned())
+}
+
+/// Package 1 of a managed write consultation: before the writer's return, the
+/// owner records one typed decision for the settled original writer's request,
+/// with zero provider calls. No request, or an `ignored` one from an owner that
+/// is not a fixed serial writer, leaves the ordinary repair untouched; a held
+/// request keeps the candidate and repair reservation. Replay recomputes every
+/// join: a prior `eligible` row is reused only when the fresh decision is
+/// eligible over the same bound request, binding, writer and repair, and a
+/// prior `held` row stays held.
+fn consult_eligibility(
+    ctx: &Context<'_>,
+    intent: &Value,
+    original: &CandidateBinding,
+    selected: &Value,
+    rows: &[Value],
+) -> Result<()> {
+    let binding = &intent["binding"];
+    let repair_op = value::text(intent, "operation_id");
+    let index = ctx.rows(INDEX)?;
+    let mut matching = index
+        .iter()
+        .filter(|row| row["kind"] == "delegate" && row["event_id"] == binding["event_id"]);
+    let row = matching.next();
+    let ambiguous = matching.next().is_some();
+    let Some((row, reference)) =
+        row.and_then(|row| Some((row, &row["consult_request"])).filter(|(_, r)| !r.is_null()))
+    else {
+        return Ok(());
+    };
+    let prior = rows.iter().rfind(|r| {
+        r["kind"] == CONSULT
+            && r["owner_id"] == ctx.owner_id.as_str()
+            && r["repair_operation_id"] == repair_op
+    });
+    let held = |row: &Value| -> Result<()> {
+        if row["decision"] == "held" {
+            Err(Error::new(
+                3,
+                format!(
+                    "managed write consultation held: {}",
+                    value::text(row, "reason")
+                ),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    if let Some(prior) = prior.filter(|prior| prior["decision"] == "held") {
+        return held(prior);
+    }
+    let id = value::text(binding, "task_id");
+    let lease = value::text(binding, "lease_id");
+    let origin_op = value::text(binding, "operation_id");
+    let origin_attempt = value::text(binding, "attempt_id");
+    let path = value::text(reference, "path");
+    let sha256 = value::text(reference, "sha256");
+    let finding = &intent["finding"];
+    let finding_sha256 = value::text(finding, "sha256");
+    let receipt = receipt(ctx)?;
+    // Mixed owners, parallel writers and automatic collaboration are not fixed
+    // serial writers; Plan also books no same-lease repair for a mixed task.
+    let serial_fixed = crate::mixed::frozen(&receipt)?.is_none()
+        && receipt["contract"]["max_writers"].as_u64().unwrap_or(1) == 1
+        && receipt["contract"]["collaboration"] != "auto";
+    let mut facts = ConsultFacts::default();
+    let reason = if serial_fixed {
+        facts.request_bound = !ambiguous
+            && value::plan(row)
+                .and_then(|plan| Ok(oms_command_plan::json::hash(&plan)?))
+                .is_ok_and(|digest| binding["index_sha256"] == digest.as_str())
+            && row["attempt_id"] == binding["attempt_id"]
+            && row["operation_id"] == binding["operation_id"];
+        facts.request_intact = path.starts_with(".oms/artifacts/")
+            && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            && value::digest(sha256)
+            && ctx
+                .store
+                .read(path, 4096)
+                .is_ok_and(|raw| value::hash(&raw) == sha256 && consult_question(&raw).is_some());
+        facts.owner = binding["owner_id"] == ctx.owner_id.as_str()
+            && intent["owner_id"] == ctx.owner_id.as_str();
+        facts.task = selected["id"] == binding["task_id"] && row["task_id"] == binding["task_id"];
+        facts.lease = selected["lease_id"] == binding["lease_id"]
+            && selected["lease_epoch"] == binding["lease_epoch"]
+            && row["plan_binding"]["lease_id"] == binding["lease_id"]
+            && row["plan_binding"]["lease_epoch"] == binding["lease_epoch"];
+        // Before Plan Repair the reviewed revision is current; after it, only
+        // Plan's own claim on this exact sealed finding follows an earlier
+        // eligible decision.
+        facts.revision = value::from_plan(original.evidence()).is_ok_and(|c| c == *binding)
+            && match value::text(selected, "state") {
+                "review" => selected["task_sha256"] == binding["task_sha256"],
+                "claimed" => {
+                    prior.is_some_and(|prior| prior["decision"] == "eligible")
+                        && selected["repair_count"] == 1
+                        && selected["repair_feedback_sha256"] == finding_sha256
+                }
+                _ => false,
+            };
+        let writers: Vec<_> = rows
+            .iter()
+            .filter(|r| {
+                r["kind"] == "autopilot-worker-call"
+                    && r["phase"] == "intent"
+                    && r["owner_id"] == ctx.owner_id.as_str()
+                    && r["operation_id"] == binding["operation_id"]
+            })
+            .collect();
+        facts.operation = value::id(origin_op, 160) && writers.len() == 1;
+        facts.writer = writers.len() == 1
+            && writers[0]["task_id"] == binding["task_id"]
+            && writers[0]["lease_id"] == binding["lease_id"]
+            && writers[0]["lease_epoch"] == binding["lease_epoch"]
+            && writers[0]["route"]["provider"] == binding["writer_provider"]
+            && writers[0]["route"]["model"] == binding["writer_model"]
+            && intent["route"] == writers[0]["route"]
+            && !original.patch().is_empty();
+        let calls = runner::operation_calls(ctx, id, origin_op).ok().flatten();
+        facts.calls = calls.as_ref().map(Vec::len);
+        facts.attempt = calls.as_ref().is_some_and(|calls| {
+            calls
+                .iter()
+                .all(|call| call.attempt_id.as_deref() == Some(origin_attempt))
+        });
+        facts.released = runner::writer_custody_released(ctx, id, lease);
+        facts.authorized = value::digest(finding_sha256)
+            && value::id(value::text(intent, "review_operation_id"), 160)
+            && !original.frozen_task().get("repair_count").is_int(1);
+        // The same sealed bytes Plan Repair will verify, checked first.
+        facts.finding = value::digest(finding_sha256)
+            && ctx
+                .store
+                .read(value::text(finding, "path"), 64 * 1024)
+                .is_ok_and(|raw| {
+                    value::hash(&raw) == finding_sha256
+                        && ctx.plan().is_ok_and(|plan| {
+                            proof::check_frozen_repair_finding(&plan, original, &raw).is_ok()
+                        })
+                });
+        consult_hold(&facts)
+    } else {
+        None
+    };
+    let mut decision = json!({
+        "schema":1,"kind":CONSULT,"owner_id":ctx.owner_id,"run_id":ctx.run_id,"cycle":ctx.cycle,
+        "repair_operation_id":repair_op,
+        "decision":if !serial_fixed { "ignored" } else if reason.is_some() { "held" } else { "eligible" },
+        "reason":if serial_fixed { reason } else { Some("not-fixed-serial-writer") },
+        "provider_calls":0,
+        "request":{"path":path,"sha256":sha256},
+        "binding":{
+            "repository_sha256":binding["repository_sha256"],"owner_id":binding["owner_id"],
+            "plan_id":binding["plan_id"],"task_id":binding["task_id"],
+            "task_sha256":binding["task_sha256"],"lease_id":binding["lease_id"],
+            "lease_epoch":binding["lease_epoch"],"origin_operation_id":origin_op,
+            "origin_attempt_id":origin_attempt,"event_id":binding["event_id"],
+            "index_sha256":binding["index_sha256"],"patch_sha256":binding["patch"]["sha256"],
+            "result_tree":binding["result_tree"],
+        },
+        "writer":{"access":"write","provider":binding["writer_provider"],"model":binding["writer_model"]},
+        "cleanup":{"calls":facts.calls,"terminal":facts.calls.is_some_and(|n| n > 0)},
+        "repair":{
+            "review_operation_id":intent["review_operation_id"],
+            "finding_sha256":finding["sha256"],
+        },
+        "ts":value::now(),
+    });
+    let same = |prior: &Value| {
+        [
+            "decision", "reason", "request", "binding", "writer", "repair",
+        ]
+        .iter()
+        .all(|key| prior[*key] == decision[*key])
+    };
+    if prior.is_some_and(|prior| prior["decision"] == "eligible" && !same(prior)) {
+        // A changed join after an eligible decision never inherits it.
+        let mut rebound = decision.clone();
+        rebound["decision"] = "held".into();
+        rebound["reason"] = reason.unwrap_or("decision-rebound").into();
+        let _lock = ctx.lock(PROGRESS)?;
+        ctx.append(PROGRESS, &rebound)?;
+        return held(&rebound);
+    }
+    if prior.is_some_and(same) {
+        return held(&decision);
+    }
+    if decision["decision"] == "eligible" {
+        // The facts above read an earlier task snapshot. A new eligible row is
+        // durable only while Plan's lock proves the reviewed candidate (task,
+        // lease, epoch, Review state and expiry, digests) is still current.
+        // Plan checks the deadline before the progress lock wait, so the
+        // append checks it again on the task Plan just proved current.
+        let published = proof::with_current_candidate(&ctx.plan()?, original, || {
+            let _lock = ctx.lock(PROGRESS)?;
+            if !review_live(original.frozen_task().text("updated")) {
+                return Ok(false);
+            }
+            ctx.append(PROGRESS, &decision).map(|()| true)
+        });
+        match published {
+            Ok(Ok(true)) => return held(&decision),
+            Ok(Ok(false)) => {
+                decision["decision"] = "held".into();
+                decision["reason"] = "review-expired".into();
+            }
+            Ok(Err(error)) => return Err(error),
+            // Only Plan's own stale-candidate refusal holds; lock contention
+            // and interruption record nothing.
+            Err(error) if error.code != 2 => return Err(error.into()),
+            Err(_) => {
+                checkpoint(ctx.interrupted)?;
+                decision["decision"] = "held".into();
+                decision["reason"] = "candidate-changed".into();
+            }
+        }
+    }
+    let _lock = ctx.lock(PROGRESS)?;
+    ctx.append(PROGRESS, &decision)?;
+    held(&decision)
+}
+
+/// Plan's Review deadline in `candidate_review::current_candidate`: the same
+/// wall clock, strict UTC stamp and `REVIEW_TTL` (engine.rs); keep in step.
+fn review_live(text: &str) -> bool {
+    const REVIEW_TTL: i128 = 86_400;
+    let updated = (text.len() == 20)
+        .then(|| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%SZ").ok())
+        .flatten()
+        .filter(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string() == text)
+        .map(|t| i128::from(t.and_utc().timestamp()));
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    // Debug builds let native tests model a progress lock wait that outlasts
+    // the Review; it can only move the clock forward.
+    let wait = cfg!(debug_assertions)
+        .then(|| std::env::var("OMS_TEST_CANDIDATE_PUBLISH_WAIT").ok())
+        .flatten()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    review_age_live(updated, i128::from(now.as_secs()), wait, REVIEW_TTL)
+}
+
+fn review_age_live(updated: Option<i128>, now: i128, wait: u32, ttl: i128) -> bool {
+    updated.is_some_and(|updated| {
+        let age = now - updated;
+        age >= 0 && age + i128::from(wait) < ttl
+    })
 }
 
 /// The owner checks custody before generic dead-owner recovery. Live dispatches
@@ -991,6 +1303,14 @@ pub(crate) fn gate(
 mod tests {
     use super::*;
 
+    #[test]
+    fn review_clock_rollback_cannot_be_masked_by_wait() {
+        assert!(!review_age_live(Some(101), 100, 1, 86_400));
+        assert!(!review_age_live(None, 100, 1, 86_400));
+        assert!(review_age_live(Some(100), 100, 1, 86_400));
+        assert!(!review_age_live(Some(100), 100, 86_400, 86_400));
+    }
+
     /// A mixed blocking verdict holds before the repair branch, whether or
     /// not a repair was already spent; only non-mixed owners get one repair.
     #[test]
@@ -1005,5 +1325,65 @@ mod tests {
             "candidate-second-blocking-fail"
         );
         assert!(blocking_hold(false, false).is_none());
+    }
+
+    /// Every unproven join holds the request before any peer call or writer
+    /// return; only the complete settled-writer join is eligible.
+    #[test]
+    fn managed_consult_holds_every_unproven_join() {
+        let proven = || ConsultFacts {
+            request_bound: true,
+            request_intact: true,
+            owner: true,
+            task: true,
+            lease: true,
+            revision: true,
+            operation: true,
+            writer: true,
+            calls: Some(1),
+            attempt: true,
+            released: true,
+            authorized: true,
+            finding: true,
+        };
+        assert_eq!(consult_hold(&proven()), None);
+        type Mutation = fn(&mut ConsultFacts);
+        let cases: [(Mutation, &str); 14] = [
+            (|f| f.request_bound = false, "request-unbound"),
+            (|f| f.request_intact = false, "request-tampered"),
+            (|f| f.owner = false, "wrong-owner"),
+            (|f| f.task = false, "wrong-task"),
+            (|f| f.lease = false, "wrong-lease"),
+            (|f| f.revision = false, "stale-revision"),
+            (|f| f.operation = false, "wrong-operation"),
+            (|f| f.writer = false, "writer-route-unproven"),
+            (|f| f.calls = None, "cleanup-unproven"),
+            (|f| f.calls = Some(0), "cleanup-missing"),
+            (|f| f.attempt = false, "wrong-attempt"),
+            (|f| f.released = false, "writer-custody-live"),
+            (|f| f.authorized = false, "repair-unauthorized"),
+            (|f| f.finding = false, "finding-unverified"),
+        ];
+        for (mutate, reason) in cases {
+            let mut facts = proven();
+            mutate(&mut facts);
+            assert_eq!(consult_hold(&facts), Some(reason));
+        }
+    }
+
+    #[test]
+    fn managed_consult_record_must_be_the_exact_canonical_request() {
+        let exact = br#"{"schema":1,"kind":"managed-write-consult","question":"Which lock?"}"#;
+        assert_eq!(consult_question(exact).as_deref(), Some("Which lock?"));
+        for tampered in [
+            &br#"{"kind":"managed-write-consult","question":"Which lock?","schema":1}"#[..],
+            br#"{"schema":1,"kind":"managed-write-consult","question":"Which lock?","to":"x"}"#,
+            br#"{"schema":1,"kind":"managed-write-consult","question":"a","question":"Which lock?"}"#,
+            br#"{"schema":1,"kind":"managed-write-consult","question":"Which lock?"} "#,
+            br#"{"schema":2,"kind":"managed-write-consult","question":"Which lock?"}"#,
+            br#"{"schema":1,"kind":"managed-write-consult","question":" "}"#,
+        ] {
+            assert!(consult_question(tampered).is_none());
+        }
     }
 }

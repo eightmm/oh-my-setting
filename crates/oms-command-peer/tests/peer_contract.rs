@@ -3002,11 +3002,63 @@ exec "$real_git" "$@"
                                 .with("reason", "late review rejection fixture"),
                         );
                     }
+                    // Managed write consultation: only the entire terminal answer asks.
+                    let request = r#"{"schema":1,"kind":"managed-write-consult","question":"Which lock guards tracked.txt?"}"#;
+                    let result = |text: &str| {
+                        serde_json::json!({"type":"result","subtype":"success","is_error":false,"result":text}).to_string()
+                    };
+                    let stdout = match self.mode {
+                        "consult-request" => result(request),
+                        "consult-invalid" => {
+                            result(&request.replace("\"schema\"", "\"to\":\"codex\",\"schema\""))
+                        }
+                        "consult-transcript" => format!(
+                            "{}\n{}",
+                            serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":request}]}}),
+                            result("implemented the frozen task")
+                        ),
+                        "consult-tool-output" => format!(
+                            "{}\n{}",
+                            serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","content":request}]}}),
+                            result("implemented the frozen task")
+                        ),
+                        // Narration before tool use does not hide a terminal request,
+                        // and its pretty-printed copy of the request is not rendered.
+                        "consult-narrated" => format!(
+                            "{}\n{}\n{}",
+                            serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":format!(
+                                "Reading the lock first.\n{}",
+                                serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(request).unwrap()).unwrap()
+                            )}]}}),
+                            result(request),
+                            serde_json::json!({"type":"system","subtype":"task_summary"})
+                        ),
+                        // A narrated request is not the empty terminal answer.
+                        "consult-empty-result" => format!(
+                            "{}\n{}",
+                            serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":request}]}}),
+                            result("")
+                        ),
+                        "consult-status" => result(
+                            r#"{"kind":"status","message":"managed-write-consult is disabled"}"#,
+                        ),
+                        _ => result("implemented the frozen task"),
+                    };
                     Ok(Completed {
-                        code: if self.mode == "failure" || seeded && self.mode == "seeded-failure" { 7 } else if self.mode == "cancel" { 130 } else { 0 },
-                        stdout: b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"implemented the frozen task\"}\n".to_vec(),
-                        stderr: vec![], complete: self.mode != "cancel", stalled: None, cleanup_complete: Some(true),
-                        owned_cleanup: None, elapsed: Duration::ZERO,
+                        code: if self.mode == "failure" || seeded && self.mode == "seeded-failure" {
+                            7
+                        } else if self.mode == "cancel" {
+                            130
+                        } else {
+                            0
+                        },
+                        stdout: format!("{stdout}\n").into_bytes(),
+                        stderr: vec![],
+                        complete: self.mode != "cancel",
+                        stalled: None,
+                        cleanup_complete: Some(true),
+                        owned_cleanup: None,
+                        elapsed: Duration::ZERO,
                     })
                 }
             }
@@ -3995,7 +4047,16 @@ exec "$real_git" "$@"
             } else {
                 match std::env::var("OMS_RESUME_SESSION").as_deref() {
                     Ok("fixture-ambient-resume") => &["ambient-resume"],
-                    Ok("") => &["ok"],
+                    Ok("") => &[
+                        "ok",
+                        "consult-request",
+                        "consult-invalid",
+                        "consult-transcript",
+                        "consult-tool-output",
+                        "consult-narrated",
+                        "consult-empty-result",
+                        "consult-status",
+                    ],
                     Err(std::env::VarError::NotPresent) => &regular,
                     other => panic!("unexpected fixture resume state: {other:?}"),
                 }
@@ -4560,7 +4621,14 @@ exec "$real_git" "$@"
                 }
                 if matches!(
                     mode,
-                    "ok" | "candidate"
+                    "ok" | "consult-request"
+                        | "consult-invalid"
+                        | "consult-transcript"
+                        | "consult-tool-output"
+                        | "consult-narrated"
+                        | "consult-empty-result"
+                        | "consult-status"
+                        | "candidate"
                         | "candidate-risk"
                         | "candidate-verifier-command"
                         | "candidate-verifier-surface"
@@ -4605,6 +4673,49 @@ exec "$real_git" "$@"
                     }
                     if mode == "repair" {
                         assert!(task.get("repair_count").is_int(1));
+                    }
+                    // The producer binds only an exact terminal request to this
+                    // result's index row; lookalikes and invalid forms bind none.
+                    let consult = row.get("consult_request");
+                    let asked = matches!(mode, "consult-request" | "consult-narrated");
+                    if asked {
+                        let bytes =
+                            fs::read(repo.0.join(consult.get("path").text().unwrap())).unwrap();
+                        assert_eq!(
+                            consult.get("sha256").text(),
+                            Some(json::sha(&bytes).as_str())
+                        );
+                        assert_eq!(
+                            bytes,
+                            br#"{"schema":1,"kind":"managed-write-consult","question":"Which lock guards tracked.txt?"}"#
+                        );
+                    } else {
+                        assert!(matches!(consult, V::Null), "{mode}");
+                    }
+                    let artifact =
+                        fs::read_to_string(repo.0.join(row.get("artifact").text().unwrap()))
+                            .unwrap();
+                    assert_eq!(
+                        artifact.contains("Managed consultation request rejected"),
+                        mode == "consult-invalid",
+                        "{artifact}"
+                    );
+                    // An attempted request keeps only its digest in the artifact;
+                    // other JSON stays the ordinary rendered answer.
+                    let attempted = asked || mode == "consult-invalid";
+                    assert_eq!(
+                        artifact.contains("managed-write-consult request withheld"),
+                        attempted,
+                        "{artifact}"
+                    );
+                    if attempted {
+                        assert!(!artifact.contains("Which lock guards"), "{artifact}");
+                    }
+                    if mode == "consult-status" {
+                        assert!(
+                            artifact.contains("managed-write-consult is disabled"),
+                            "{artifact}"
+                        );
                     }
                     if mode.starts_with("candidate") {
                         candidate_reviews(&host, &plan, row);
@@ -13287,5 +13398,72 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             .any(|entry| entry.path().join("tree").exists());
         assert!(!leftover, "the refused call left its read worktree");
         assert!(fixture.answers.lock().unwrap().is_empty());
+    });
+}
+
+/// A managed writer leaf only returns its typed request; it cannot launch the
+/// peer itself, through either consultation front door, nor widen its grant.
+#[test]
+fn managed_write_leaf_cannot_launch_its_own_consultation() {
+    const TEST: &str = "managed_write_leaf_cannot_launch_its_own_consultation";
+    let leaf = [
+        ("OMS_HARNESS_DELEGATE_DEPTH", "1"),
+        ("OMS_DELEGATE_PLAN_BINDING", "{}"),
+    ];
+    provider_isolated_with_env(TEST, "private", &leaf, || {
+        let repo = provider_repo();
+        let probe = ProviderProbe::default();
+        let request =
+            r#"{"schema":1,"kind":"managed-write-consult","question":"Which lock guards it?"}"#;
+        for call in [
+            &[
+                "--auto",
+                "--to",
+                "claude",
+                "--peer-if-needed",
+                "codex",
+                "--task-id",
+                "t1",
+                "--request-id",
+                "leaf-ask",
+                "--prompt",
+                request,
+            ][..],
+            &[
+                "--auto",
+                "--to",
+                "codex",
+                "--task-id",
+                "t1",
+                "--request-id",
+                "leaf-direct",
+                "--prompt",
+                request,
+            ],
+            &["--allow-auto", "--to", "codex:model=gpt-fixture"],
+        ] {
+            let output = oms_command_peer::run_with_executor(
+                "consult",
+                &args(call),
+                &repo.0,
+                Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                &STOP,
+                &probe,
+            );
+            assert_eq!(output.0, 2, "{call:?}");
+            assert!(
+                String::from_utf8_lossy(&output.2)
+                    .contains("harness child cannot start peer calls"),
+                "{}",
+                String::from_utf8_lossy(&output.2)
+            );
+        }
+        assert!(probe.calls.lock().unwrap().is_empty());
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(
+            !home
+                .join(".local/state/oh-my-setting/auto-consult")
+                .exists()
+        );
     });
 }
