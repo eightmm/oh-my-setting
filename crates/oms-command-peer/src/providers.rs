@@ -1614,6 +1614,10 @@ fn decode_native_answer(provider: &str, raw: &[u8], final_field: bool) -> Option
                     Some("agent_message") if kind == "item.completed" => {
                         answer = Some(native_text(item?, "text")?);
                     }
+                    // An active plan update after a message means the turn went on.
+                    Some("todo_list") if final_field && kind != "item.completed" => {
+                        answer = None;
+                    }
                     // Reasoning and the plan list are not tool or command use;
                     // Codex closes its plan list after the final message.
                     Some("agent_message" | "reasoning" | "todo_list") => {}
@@ -3608,6 +3612,8 @@ mod bridge_route_tests {
         for tool in [
             r#"{"type":"item.started","item":{"type":"command_execution","command":"ls"}}"#,
             r#"{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"read"}}"#,
+            r#"{"type":"item.started","item":{"type":"todo_list","items":[]}}"#,
+            r#"{"type":"item.updated","item":{"type":"todo_list","items":[]}}"#,
         ] {
             assert_eq!(
                 answer("codex", &[started, narration, tool, completed]),
@@ -3618,6 +3624,18 @@ mod bridge_route_tests {
                 Some("final")
             );
         }
+        // Only a closing plan footer with nothing active after it is exempt.
+        let updated = r#"{"type":"item.updated","item":{"type":"todo_list","items":[]}}"#;
+        let opened = r#"{"type":"item.started","item":{"type":"todo_list","items":[]}}"#;
+        assert_eq!(answer("codex", &[started, last, updated, completed]), None);
+        assert_eq!(
+            answer("codex", &[started, last, opened, plan, completed]),
+            None
+        );
+        assert_eq!(
+            answer("codex", &[started, last, plan, updated, completed]),
+            None
+        );
         let said = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"asked"}]}}"#;
         let result = |text: &str| {
             format!(r#"{{"type":"result","subtype":"success","is_error":false,"result":"{text}"}}"#)

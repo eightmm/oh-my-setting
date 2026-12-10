@@ -3356,6 +3356,12 @@ fn native_autopilot_holds_a_consultation_whose_review_expires_before_the_decisio
     unattended_candidate("consult-stale-expired");
 }
 
+/// The Review expires after Plan's locked check, during the progress lock wait.
+#[test]
+fn native_autopilot_holds_a_consultation_whose_review_expires_before_the_append() {
+    unattended_candidate("consult-publish-expired");
+}
+
 #[test]
 fn native_autopilot_reuses_an_unchanged_eligible_consultation_after_the_repair_claim() {
     unattended_candidate("consult-resume");
@@ -4630,6 +4636,15 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
                 ("CANDIDATE_CUT_FILE", cut_file),
                 ("CANDIDATE_CUT_AFTER", cut_after),
                 ("CANDIDATE_CUT_ARGS", cut_args),
+                // Debug-only: the append sees the clock one Review TTL later.
+                (
+                    "OMS_TEST_CANDIDATE_PUBLISH_WAIT",
+                    if consult == "publish-expired" {
+                        "86400"
+                    } else {
+                        ""
+                    },
+                ),
                 (
                     "CANDIDATE_CUT_INTERRUPTS",
                     if interrupts { "1" } else { "" },
@@ -4806,6 +4821,8 @@ exec "${CANDIDATE_REAL_GIT:?}" "$@"
                 // The snapshot still proved the old lease and live Review;
                 // only the locked Plan check before the append refuses.
                 "stale-lease" | "stale-expired" => "candidate-changed",
+                // Plan's check passed; the append's own deadline check refuses.
+                "publish-expired" => "review-expired",
                 _ => "request-tampered",
             };
             assert_eq!(row["reason"], reason, "{row}");

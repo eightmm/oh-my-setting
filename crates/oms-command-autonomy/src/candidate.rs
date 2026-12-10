@@ -887,12 +887,22 @@ fn consult_eligibility(
         // The facts above read an earlier task snapshot. A new eligible row is
         // durable only while Plan's lock proves the reviewed candidate (task,
         // lease, epoch, Review state and expiry, digests) is still current.
+        // Plan checks the deadline before the progress lock wait, so the
+        // append checks it again on the task Plan just proved current.
         let published = proof::with_current_candidate(&ctx.plan()?, original, || {
             let _lock = ctx.lock(PROGRESS)?;
-            ctx.append(PROGRESS, &decision)
+            if !review_live(original.frozen_task().text("updated")) {
+                return Ok(false);
+            }
+            ctx.append(PROGRESS, &decision).map(|()| true)
         });
         match published {
-            Ok(appended) => return appended.and_then(|()| held(&decision)),
+            Ok(Ok(true)) => return held(&decision),
+            Ok(Ok(false)) => {
+                decision["decision"] = "held".into();
+                decision["reason"] = "review-expired".into();
+            }
+            Ok(Err(error)) => return Err(error),
             // Only Plan's own stale-candidate refusal holds; lock contention
             // and interruption record nothing.
             Err(error) if error.code != 2 => return Err(error.into()),
@@ -906,6 +916,29 @@ fn consult_eligibility(
     let _lock = ctx.lock(PROGRESS)?;
     ctx.append(PROGRESS, &decision)?;
     held(&decision)
+}
+
+/// Plan's Review deadline in `candidate_review::current_candidate`: the same
+/// wall clock, strict UTC stamp and `REVIEW_TTL` (engine.rs); keep in step.
+fn review_live(text: &str) -> bool {
+    const REVIEW_TTL: i128 = 86_400;
+    let updated = (text.len() == 20)
+        .then(|| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%SZ").ok())
+        .flatten()
+        .filter(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string() == text)
+        .map(|t| i128::from(t.and_utc().timestamp()));
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    // Debug builds let native tests model a progress lock wait that outlasts
+    // the Review; it can only move the clock forward.
+    let wait = cfg!(debug_assertions)
+        .then(|| std::env::var("OMS_TEST_CANDIDATE_PUBLISH_WAIT").ok())
+        .flatten()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let now = i128::from(now.as_secs()) + i128::from(wait);
+    updated.is_some_and(|updated| (0..REVIEW_TTL).contains(&(now - updated)))
 }
 
 /// The owner checks custody before generic dead-owner recovery. Live dispatches
