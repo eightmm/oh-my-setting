@@ -68,6 +68,7 @@ pub(super) fn bound_main_from_events(
                     .as_str()
                     .or_else(|| r["attempt_id"].as_str())
                     .unwrap_or_default(),
+                attempt: r["attempt_id"].as_str().unwrap_or_default(),
                 terminal: r["terminal"].as_bool().unwrap_or(true),
             }
         });

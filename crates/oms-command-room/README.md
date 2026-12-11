@@ -40,9 +40,11 @@ digest. The operations guard remains pinned through publication. Joined
 descendants refuse the resume. Unread mail then reaches the resumed attempt once,
 acknowledged mail stays consumed, and the previous attempt delivers nothing even
 though it shares the participant and native session. Replay is idempotent and a
-rollover carries the binding. Desktop assignment ownership then follows the bound
-attempt alone: its terminal predecessors do not veto, while its own end or absence
-does. Plan accepts the resume `bind` as the participant's canonical lineage. This
+rollover carries the binding. Desktop ownership then follows the bound attempt
+alone: its terminal predecessors do not veto, while its own end or absence does,
+and a newer attempt started before the rebind proves nothing. Plan accepts the
+resume `bind` as the participant's canonical lineage, and a terminal predecessor
+attempt recorded in a Room sealed to the current one. This
 release proof grants no usage settlement, whole-tree cleanup, team admission or
 publication authority. Stored `main-resume` events, which moved the Main to a new
 participant, stay readable; new ones are refused.

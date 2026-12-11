@@ -12,6 +12,8 @@ pub(crate) const PARTICIPANT: &str = "oms-desktop";
 pub struct ConversationPanelAttempt<'a> {
     pub room: &'a str,
     pub participant: &'a str,
+    /// The lifecycle attempt ID; after a resume only the bound one counts.
+    pub attempt: &'a str,
     pub terminal: bool,
 }
 
@@ -120,19 +122,21 @@ impl Room<'_> {
         }
         // A terminal panel attempt supersedes its Room's still-joined display
         // membership. Read the full producer projection, outside the dashboard's recent window.
-        // A resumed owner keeps its terminal predecessors while its one bound
-        // attempt is live; Room admits only one live attempt per participant.
-        let resumed = member(room, room.text("owner")).is_ok_and(|p| !p["attempt"].is_null());
+        // After an explicit resume only the bound attempt counts and it must be
+        // live: a newer attempt started before the Room rebinds proves nothing.
+        let owner = room.text("owner");
+        let bound = member(room, owner).map_or("", |p| p.text("attempt"));
         let (mut ended, mut live) = (false, false);
         for attempt in panel_mains {
-            if attempt.participant == room.text("owner")
+            if attempt.participant == owner
+                && (bound.is_empty() || attempt.attempt == bound)
                 && self.same_room(attempt.room, room.text("id"))?
             {
                 ended |= attempt.terminal;
                 live |= !attempt.terminal;
             }
         }
-        if ended && (!resumed || !live) {
+        if ended || !bound.is_empty() && !live {
             return Ok(result);
         }
         result.set("conversationBinding", "matched");
@@ -489,8 +493,21 @@ impl Room<'_> {
             found.text("conversationBinding") == "matched"
                 && found["conversationMain"].text("room") == id
         };
-        // Panel lifecycle is applied below to the exact Room by attempt ID.
-        let mut found = self.conversation_main(consumer, [])?;
+        let attempts = || {
+            operations
+                .attempts()
+                .iter()
+                .filter(|a| a.tool == "panel-main")
+                .map(|a| ConversationPanelAttempt {
+                    room: a.refs.text("panel_room_id"),
+                    participant: a.refs["panel_room_participant"]
+                        .as_str()
+                        .unwrap_or(&a.attempt_id),
+                    attempt: &a.attempt_id,
+                    terminal: a.terminal,
+                })
+        };
+        let mut found = self.conversation_main(consumer, attempts())?;
         if same_owner(&found) && found["conversationMain"].flag("incomplete") {
             // Spend the larger budget only to recheck this positively observed Room.
             // A pointer or an incomplete second census cannot establish uniqueness.
@@ -498,7 +515,7 @@ impl Room<'_> {
             if incomplete {
                 return Err(Error::new("room_inventory_incomplete"));
             }
-            found = self.match_conversation_main(consumer, [], &rooms, false)?;
+            found = self.match_conversation_main(consumer, attempts(), &rooms, false)?;
         }
         if !same_owner(&found) {
             return Err(Error::new("conversation is not the owner of this Room"));

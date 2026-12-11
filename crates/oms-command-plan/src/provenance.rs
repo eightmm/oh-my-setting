@@ -410,11 +410,13 @@ pub(crate) fn released_panel_parent(
     let (anchors, current) = swaps(&[room_rows], who)?;
     Ok(current == provider && participant(attempt)? == who && released(attempt, &anchors))
 }
+/// `rooms` is the current Room first, then any sealed predecessors it
+/// continues; only a terminal attempt may name a predecessor.
 pub(crate) fn bindings(
     events: &[Value],
     who: &str,
     provider: &str,
-    room: &str,
+    rooms: &[String],
     swaps: &BTreeMap<String, (String, String)>,
 ) -> Result<Vec<Value>> {
     let mut related = BTreeSet::new();
@@ -471,7 +473,9 @@ pub(crate) fn bindings(
                 participant(&current)? == who
                     && current.text("tool") == "panel-main"
                     && current.get("refs").text("panel_role") == "main"
-                    && current.get("refs").text("panel_room_id") == room
+                    && rooms
+                        .iter()
+                        .any(|r| current.get("refs").text("panel_room_id") == r)
                     && current
                         .get("refs")
                         .opt("panel_owner")
@@ -491,6 +495,10 @@ pub(crate) fn bindings(
             "done" | "failed" | "cancelled" | "timed_out" | "abandoned"
         );
         current.set("terminal", Value::Bool(terminal))?;
+        require(
+            terminal || current.get("refs").text("panel_room_id") == rooms[0],
+            "contradictory native participant history",
+        )?;
         require(
             current.text("provider") == provider || released(&current, swaps),
             "contradictory native participant provider history",
@@ -614,10 +622,37 @@ pub(crate) fn swapped_root(plan: &Plan<'_>, room: &str, who: &str, provider: &st
         &history.events,
         who,
         provider,
-        room,
+        &sealed_lineage(plan, &history.room)?,
         &plan.context.panel_main_attempt,
     )?;
     membership(plan, &history, who, provider, None, false)
+}
+/// `room` and the predecessors it continues, newest first. Each predecessor
+/// must be sealed to exactly the Room that names it.
+fn sealed_lineage(plan: &Plan<'_>, room: &Value) -> Result<Vec<String>> {
+    let mut ids = vec![room.text("id").to_owned()];
+    let mut state = room.clone();
+    while !state.text("predecessor").is_empty() {
+        let earlier = state.text("predecessor").to_owned();
+        require(
+            ids.len() < 64
+                && earlier.starts_with("room-")
+                && json::hex(&earlier[5..], 12)
+                && !ids.contains(&earlier),
+            "invalid room predecessor lineage",
+        )?;
+        let raw = plan
+            .store
+            .read(format!(".oms/threads/{earlier}.jsonl"), MAX_STREAM)?;
+        let sealed = room_projection(plan, &earlier, &raw)?;
+        require(
+            sealed.text("successor") == state.text("id"),
+            "room predecessor is not sealed to its successor",
+        )?;
+        ids.push(earlier);
+        state = sealed;
+    }
+    Ok(ids)
 }
 /// A Main whose participant differs from its attempt holds that participant
 /// through its newest Room lineage event: a `main-swap` to this provider whose
@@ -628,7 +663,7 @@ fn root_lineage(
     events: &[Value],
     who: &str,
     provider: &str,
-    room: &str,
+    rooms: &[String],
     attempt: &str,
 ) -> Result<()> {
     let (swap, _) = swaps(&[rows], who)?;
@@ -642,7 +677,7 @@ fn root_lineage(
                     || event.text("kind") == "bind" && !event.text("attempt").is_empty())
         })
         .ok_or_else(|| error("swapped Main lacks canonical Room lineage"))?;
-    let related = bindings(events, who, provider, room, &swap)?;
+    let related = bindings(events, who, provider, rooms, &swap)?;
     if head.text("kind") == "bind" {
         let ended = |id: &str| {
             related
@@ -697,7 +732,13 @@ pub(crate) fn owner(
     let mut logs = vec![history.room_rows.as_slice()];
     logs.extend(later.iter().map(|(r, _)| r.as_slice()));
     let (swap, _) = swaps(&logs, who)?;
-    let related = bindings(&history.events, who, provider, &history.room_id, &swap)?;
+    let related = bindings(
+        &history.events,
+        who,
+        provider,
+        std::slice::from_ref(&history.room_id),
+        &swap,
+    )?;
     let active = related
         .iter()
         .filter(|a| a.get("terminal") == &Value::Bool(false))
@@ -790,7 +831,13 @@ pub(crate) fn read_parent(
     } else {
         provider
     };
-    let related = bindings(&history.events[..boundary], who, provider, room, &swap)?;
+    let related = bindings(
+        &history.events[..boundary],
+        who,
+        provider,
+        &[room.to_owned()],
+        &swap,
+    )?;
     let active = related
         .iter()
         .filter(|a| a.get("terminal") == &Value::Bool(false))
@@ -838,10 +885,15 @@ mod tests {
             .collect()
     }
     const ROOM: &str = "room-aaaaaaaaaaaa";
+    const SEALED: &str = "room-bbbbbbbbbbbb";
     fn events(previous_ended: bool) -> Vec<Value> {
-        let created = |id: &str, participant: &str| {
+        events_in(ROOM, previous_ended)
+    }
+    /// `main-a` starts in `first`; the resumed `main-b` starts in `ROOM`.
+    fn events_in(first: &str, previous_ended: bool) -> Vec<Value> {
+        let created = |id: &str, participant: &str, room: &str| {
             format!(
-                r#"{{"attempt_id":"{id}","event_type":"attempt.created","provider":"codex","tool":"panel-main","refs":{{"panel_role":"main","panel_room_id":"{ROOM}","panel_owner":"codex","panel_room_participant":"{participant}"}}}}"#
+                r#"{{"attempt_id":"{id}","event_type":"attempt.created","provider":"codex","tool":"panel-main","refs":{{"panel_role":"main","panel_room_id":"{room}","panel_owner":"codex","panel_room_participant":"{participant}"}}}}"#
             )
         };
         let moved = |id: &str, to: &str| {
@@ -849,11 +901,17 @@ mod tests {
                 r#"{{"attempt_id":"{id}","event_type":"attempt.state_changed","to_state":"{to}"}}"#
             )
         };
-        let mut out = vec![created("main-a", "main-a"), moved("main-a", "working")];
+        let mut out = vec![
+            created("main-a", "main-a", first),
+            moved("main-a", "working"),
+        ];
         if previous_ended {
             out.push(moved("main-a", "done"));
         }
-        out.extend([created("main-b", "main-a"), moved("main-b", "working")]);
+        out.extend([
+            created("main-b", "main-a", ROOM),
+            moved("main-b", "working"),
+        ]);
         lines(&out.join("\n"))
     }
     fn rooms(resume: Option<&str>) -> Vec<Value> {
@@ -872,7 +930,8 @@ mod tests {
     #[test]
     fn resumed_root_is_proven_by_its_resume_bind() {
         let check = |rows: &[Value], events: &[Value]| {
-            root_lineage(rows, events, "main-a", "codex", ROOM, "main-b").map_err(|e| e.message)
+            root_lineage(rows, events, "main-a", "codex", &[ROOM.into()], "main-b")
+                .map_err(|e| e.message)
         };
         assert_eq!(check(&rooms(Some("main-b")), &events(true)), Ok(()));
         assert_eq!(
@@ -888,5 +947,28 @@ mod tests {
                 Err("resumed Main lacks verified predecessor release".into())
             );
         }
+    }
+
+    #[test]
+    fn resumed_root_accepts_terminal_attempts_from_its_sealed_predecessor() {
+        let lineage = [ROOM.to_owned(), SEALED.to_owned()];
+        let resumed = rooms(Some("main-b"));
+        let check = |events: &[Value], lineage: &[String]| {
+            root_lineage(&resumed, events, "main-a", "codex", lineage, "main-b")
+                .map_err(|e| e.message)
+        };
+        assert_eq!(check(&events_in(SEALED, true), &lineage), Ok(()));
+        let contradictory = Err("contradictory native participant history".into());
+        // Without the verified lineage, or from an unrelated Room, the
+        // predecessor attempt still contradicts; a live one must be current.
+        assert_eq!(
+            check(&events_in(SEALED, true), &lineage[..1]),
+            contradictory
+        );
+        assert_eq!(
+            check(&events_in("room-cccccccccccc", true), &lineage),
+            contradictory
+        );
+        assert_eq!(check(&events_in(SEALED, false), &lineage), contradictory);
     }
 }

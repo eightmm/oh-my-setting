@@ -507,6 +507,24 @@ fn resume_scenario(repo: &Repo, id: &str) {
         attempt("attempt-2", true, "resume-session-2"),
         attempt("attempt-3", false, "resume-session-3"),
     ];
+    let shown = |native: &str, lifecycle: &[oms_command_room::Attempt]| {
+        let mains = lifecycle
+            .iter()
+            .map(|a| oms_command_room::ConversationPanelAttempt {
+                room: a.refs.text("panel_room_id"),
+                participant: "main",
+                attempt: &a.attempt_id,
+                terminal: a.terminal,
+            })
+            .collect::<Vec<_>>();
+        room.conversation_main(&session_digest(native), mains)
+            .unwrap()
+            .text("conversationBinding")
+            .to_owned()
+    };
+    // Panel starts attempt-3 before the Room rebinds: the bound attempt-2 has
+    // ended, so a live sibling under the same participant proves nothing.
+    assert_eq!(shown("resume-session-2", &second), "unconfirmed");
     let rebound = success(run_with_services(
         &args(&[
             "bind",
@@ -572,22 +590,9 @@ fn resume_scenario(repo: &Repo, id: &str) {
         attempt("attempt-2", true, "resume-session-2"),
         attempt("attempt-3", true, "resume-session-3"),
     ];
-    let shown = |lifecycle: &[oms_command_room::Attempt]| {
-        let mains = lifecycle
-            .iter()
-            .map(|a| oms_command_room::ConversationPanelAttempt {
-                room: a.refs.text("panel_room_id"),
-                participant: "main",
-                terminal: a.terminal,
-            })
-            .collect::<Vec<_>>();
-        room.conversation_main(&session_digest("resume-session-3"), mains)
-            .unwrap()
-            .text("conversationBinding")
-            .to_owned()
-    };
-    assert_eq!(shown(&second), "matched");
-    assert_eq!(shown(&ended), "unconfirmed");
+    assert_eq!(shown("resume-session-3", &second), "matched");
+    assert_eq!(shown("resume-session-3", &ended), "unconfirmed");
+    assert_eq!(shown("resume-session-3", &second[..2]), "unconfirmed");
     assert_eq!(assign(&ended).0, 2, "an ended bound attempt kept ownership");
     assert_eq!(assign(&second[..2]).0, 2, "a missing bound attempt kept it");
     let assigned = success(assign(&second));
@@ -804,6 +809,7 @@ fn room_lifecycle_and_cursor() {
                     .map(|a| oms_command_room::ConversationPanelAttempt {
                         room: a.refs.text("panel_room_id"),
                         participant: a.refs.text("panel_room_participant"),
+                        attempt: &a.attempt_id,
                         terminal: a.terminal,
                     }),
             )
