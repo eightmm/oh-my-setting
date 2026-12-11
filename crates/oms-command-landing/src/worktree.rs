@@ -697,6 +697,32 @@ fn idle_seconds(dir: &Path, worktree: &Path, meta: &Path) -> Proof<u64> {
     }
     Ok(idle.unwrap_or(0))
 }
+/// The first `.git` under `worktree` other than its own pointer, relative to
+/// it. Symlinks are not followed; any read error leaves the proof unprovable.
+fn nested_git(interrupted: &AtomicBool, worktree: &Path) -> Proof<Option<PathBuf>> {
+    let own = worktree.join(".git");
+    let fail = |path: &Path, e: std::io::Error| unprovable(format!("{}: {e}", path.display()));
+    let mut dirs = vec![worktree.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        crate::check(interrupted).map_err(|e| unprovable(e.message))?;
+        for entry in std::fs::read_dir(&dir).map_err(|e| fail(&dir, e))? {
+            let entry = entry.map_err(|e| fail(&dir, e))?;
+            let path = entry.path();
+            if path == own {
+                continue;
+            }
+            if entry.file_name() == ".git" {
+                return Ok(Some(
+                    path.strip_prefix(worktree).unwrap_or(&path).to_owned(),
+                ));
+            }
+            if entry.file_type().map_err(|e| fail(&path, e))?.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    Ok(None)
+}
 /// Whether a scratch directory belongs to this repository, by evidence that
 /// survives a damaged marker: a registration in this repository's listing, a
 /// `.git` pointer into its registry, or a marker `repo` naming one of its checkouts.
@@ -819,6 +845,8 @@ fn process_holds(process: &Path, dir: &Path) -> std::io::Result<Option<String>> 
 /// while `dir` is owned by this account with no group or other access, since
 /// they cannot enter it (root is the exception this scan cannot see); an
 /// unreadable process of this account, or a missing process table, keeps the tree.
+/// A table whose `self` does not name this process, or whose scan never saw
+/// it, is not this namespace's procfs and keeps the tree too.
 fn prune_holders(proc_root: &Path, dir: &Path) -> Proof<()> {
     let uid = rustix::process::getuid().as_raw();
     let owner_only = std::fs::symlink_metadata(dir)
@@ -826,6 +854,8 @@ fn prune_holders(proc_root: &Path, dir: &Path) -> Proof<()> {
         .map(|m| m.uid() == uid && m.mode() & 0o077 == 0)?;
     let uid = uid.to_string();
     let scan = |e: std::io::Error| unprovable(format!("cannot scan processes: {e}"));
+    let me = std::process::id();
+    let mut seen = false;
     let mut blind = None;
     for entry in std::fs::read_dir(proc_root).map_err(scan)? {
         let entry = entry.map_err(scan)?;
@@ -854,6 +884,7 @@ fn prune_holders(proc_root: &Path, dir: &Path) -> Proof<()> {
             .lines()
             .find_map(|l| l.strip_prefix("Uid:"))
             .map(|ids| ids.split_whitespace().any(|id| id == uid));
+        seen |= pid == me && same == Some(true);
         match (process_holds(&entry.path(), dir), same) {
             (Ok(Some(what)), _) => return Err(format!("process {pid} uses the tree ({what})")),
             (Ok(None), Some(_)) => {}
@@ -866,7 +897,14 @@ fn prune_holders(proc_root: &Path, dir: &Path) -> Proof<()> {
             }
         }
     }
-    blind.map_or(Ok(()), |reason| Err(unprovable(reason)))
+    if let Some(reason) = blind {
+        return Err(unprovable(reason));
+    }
+    let named = std::fs::read_link(proc_root.join("self")).ok();
+    if !seen || named.as_deref() != Some(Path::new(&me.to_string())) {
+        return Err(unprovable("the process table does not show prune itself"));
+    }
+    Ok(())
 }
 /// Prove one scratch directory safe to delete now: Git facts first, then the
 /// Git-free conditions and the process scan, so the last check precedes removal.
@@ -929,21 +967,27 @@ fn prune_proof(
         return Err(keep("has uncommitted or untracked changes".into()));
     }
     let head = tree.commit("HEAD").map_err(fail)?;
-    // `--contains` lists exactly the refs `head` is an ancestor of, as
-    // `merge-base --is-ancestor` would, in one call.
-    let reached = tree
-        .text(&[
-            "for-each-ref",
-            "--count=1",
-            "--contains",
-            &head,
-            "--format=%(refname)",
-            "refs/remotes",
-        ])
+    // Physical ancestry: a local replace ref or graft must not publish `head`.
+    let remotes = tree
+        .text(&["for-each-ref", "--format=%(refname)", "refs/remotes"])
         .map_err(fail)?;
-    if reached.is_empty() {
-        return Err(keep("HEAD is not on any remote-tracking ref".into()));
+    let mut unread = None;
+    let mut reached = None;
+    for remote in remotes.lines() {
+        match crate::reconcile::ancestor(&tree, &head, remote).map_err(fail)? {
+            Some(true) => {
+                reached = Some(remote);
+                break;
+            }
+            Some(false) => {}
+            None => unread = unread.or(Some(remote)),
+        }
     }
+    let reached = match (reached, unread) {
+        (Some(reached), _) => reached,
+        (None, Some(remote)) => return Err(keep(unprovable(format!("ancestry of {remote}")))),
+        (None, None) => return Err(keep("HEAD is not on any remote-tracking ref".into())),
+    };
     scope.listing = git
         .text(&["worktree", "list", "--porcelain"])
         .map_err(fail)?;
@@ -982,6 +1026,13 @@ fn prune_proof(
         {
             return Err(keep(format!("holds .oms/{record}")));
         }
+    }
+    // Ignored paths hide an unregistered repository or another repository's worktree.
+    if let Some(found) = nested_git(c.interrupted, &worktree).map_err(keep)? {
+        return Err(keep(format!(
+            "contains a nested .git at {}",
+            found.display()
+        )));
     }
     prune_holders(&c.services.proc_root(), dir).map_err(keep)?;
     Ok((candidate, format!("HEAD is on {reached}")))

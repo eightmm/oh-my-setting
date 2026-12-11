@@ -473,8 +473,28 @@ impl Services for TestServices {
     fn plan(&self) -> Option<&dyn oms_command_plan::Services> {
         Some(&TestPlanServices)
     }
+    /// A fake table names this child, which only it knows, under
+    /// `OMS_CT_PROC_SELF`, as procfs would.
     fn proc_root(&self) -> PathBuf {
-        std::env::var_os("OMS_CT_PROC_ROOT").map_or_else(|| "/proc".into(), PathBuf::from)
+        let Some(table) = std::env::var_os("OMS_CT_PROC_ROOT").map(PathBuf::from) else {
+            return "/proc".into();
+        };
+        if std::env::var_os("OMS_CT_PROC_SELF").is_some()
+            && table.is_dir()
+            && table != Path::new("/proc")
+        {
+            let pid = std::process::id().to_string();
+            let uid = rustix::process::getuid().as_raw();
+            fs::create_dir_all(table.join(&pid)).unwrap();
+            fs::write(
+                table.join(&pid).join("status"),
+                format!("Name:\toms\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+            )
+            .unwrap();
+            let _ = fs::remove_file(table.join("self"));
+            std::os::unix::fs::symlink(&pid, table.join("self")).unwrap();
+        }
+        table
     }
     #[cfg(target_os = "linux")]
     fn controller(&self) -> oms_command_landing::Result<oms_reference::controller::Controller> {
@@ -1650,6 +1670,14 @@ fn scratch_worktree_prune_removes_only_provably_safe_trees() {
     }
     fs::write(dirty.join("new.txt"), "untracked\n").unwrap();
     commit(unique, "b.txt", "unpublished");
+    // A replace ref makes `unique` look like an ancestor of origin/main; only
+    // physical ancestry proves publication.
+    let sha = |dir: &Path, rev: &str| {
+        let out = iso.command(dir).args(["rev-parse", rev]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let (tip, head) = (sha(&repo, "refs/remotes/origin/main"), sha(unique, "HEAD"));
+    iso.git(&repo, &["replace", "--graft", &tip, &head]);
     let inner = nested.join(".oms/tmp/peer-x/tree");
     fs::create_dir_all(inner.parent().unwrap()).unwrap();
     iso.git(
@@ -1701,7 +1729,7 @@ fn scratch_worktree_prune_removes_only_provably_safe_trees() {
     fs::write(
         shim.join("git"),
         format!(
-            "#!/bin/sh\ncase \"$*\" in\n*' --contains '*) if [ \"$(pwd -P)\" = '{late}' ]; then '{mkdir}' -p '{late}/.oms/tmp' && : > '{late}/.oms/tmp/late'; fi ;;\n*'worktree remove'*) OMS_CT_TOOL=lock-probe OMS_CT_ARGS='{common}' '{exe}' --exact child_entry --nocapture --test-threads=1 >> '{log}' 2>&1 ;;\nesac\nexec '{git}' \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in\n*' --is-ancestor '*) if [ \"$(pwd -P)\" = '{late}' ]; then '{mkdir}' -p '{late}/.oms/tmp' && : > '{late}/.oms/tmp/late'; fi ;;\n*'worktree remove'*) OMS_CT_TOOL=lock-probe OMS_CT_ARGS='{common}' '{exe}' --exact child_entry --nocapture --test-threads=1 >> '{log}' 2>&1 ;;\nesac\nexec '{git}' \"$@\"\n",
             late = late.display(),
             mkdir = which("mkdir").display(),
             common = common.display(),
@@ -1725,6 +1753,7 @@ fn scratch_worktree_prune_removes_only_provably_safe_trees() {
             &[
                 ("OMS_CT_SERVICES", "1"),
                 ("OMS_CT_PROC_ROOT", table.to_str().unwrap()),
+                ("OMS_CT_PROC_SELF", "1"),
                 ("PATH", &path),
             ],
         );
@@ -1831,6 +1860,27 @@ fn scratch_worktree_prune_removes_only_provably_safe_trees() {
     );
     expect(&out, spare, "keep", "unprovable: cannot scan processes");
     summary(&out, "\"removable\":0");
+    // A readable table that never shows prune itself is not this namespace's procfs.
+    let unseen = iso.home.path().join("proc-unseen");
+    process(&unseen, 103, uid);
+    let (code, out, err) = iso.run_env(
+        "scratch-worktree",
+        &repo,
+        &["prune", "--older-than", "0"],
+        &[
+            ("OMS_CT_SERVICES", "1"),
+            ("OMS_CT_PROC_ROOT", unseen.to_str().unwrap()),
+            ("PATH", &path),
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    expect(
+        &out,
+        spare,
+        "keep",
+        "unprovable: the process table does not show prune",
+    );
+    summary(&out, "\"removable\":0");
     assert!(trees.iter().all(|wt| wt.is_dir()) && survivors());
     assert!(!log.exists());
 
@@ -1848,6 +1898,17 @@ fn scratch_worktree_prune_removes_only_provably_safe_trees() {
     for pid in ["100", "101"] {
         fs::remove_dir_all(table.join(pid)).unwrap();
     }
+    // An ignored nested `.git`, unregistered here, would be deleted with the tree.
+    let embedded = held_fd.join("target/dep/.git");
+    fs::create_dir_all(&embedded).unwrap();
+    let out = prune(&["--older-than", "0"]);
+    expect(
+        &out,
+        held_fd,
+        "keep",
+        "contains a nested .git at target/dep/.git",
+    );
+    fs::remove_dir(&embedded).unwrap();
     let out = prune(&["--older-than", "0", "--apply", "--max", "1"]);
     assert_eq!(out.matches("\"action\":\"removed\"").count(), 1, "{out}");
     assert!(out.contains("\"action\":\"defer\""), "{out}");
