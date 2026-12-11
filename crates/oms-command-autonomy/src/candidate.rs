@@ -70,6 +70,13 @@ fn receipt(ctx: &Context<'_>) -> Result<Value> {
     Ok(row)
 }
 
+/// Reservations belong to one candidate identity: its lease plus the Plan
+/// re-admission generation (absent for the original candidate).
+fn same_candidate(intent: &Value, binding: &Value) -> bool {
+    intent["binding"]["lease_id"] == binding["lease_id"]
+        && intent["binding"]["candidate_generation"] == binding["candidate_generation"]
+}
+
 fn reservation<'a>(
     rows: &'a [Value],
     ctx: &Context<'_>,
@@ -1515,7 +1522,7 @@ pub(crate) fn refresh_base(
     }
     let row = receipt(ctx)?;
     let rows = ctx.rows(PROGRESS)?;
-    let current_lease = |intent: &&Value| intent["binding"]["lease_id"] == binding["lease_id"];
+    let current_lease = |intent: &&Value| same_candidate(intent, &binding);
     let mut repairs = reservation(&rows, ctx, REPAIR, id).filter(current_lease);
     let repair = repairs.next();
     require(
@@ -1550,17 +1557,58 @@ pub(crate) fn refresh_base(
         }),
         "base refresh requires terminal writer custody",
     )?;
-    require_budget(ctx, &row, 1 + candidate.minimum_seats() as u64)?;
     guard(ctx, base, reference)?;
-    plan.requeue_candidate_on_base(candidate.evidence(), base, reference)?;
-    Ok(Some(runner::show(ctx, id)?))
+    let requeued = refresh_branch(
+        row["contract"]["reapply_on_drift"] == true,
+        candidate.minimum_seats() as u64,
+        &mut |units| require_budget(ctx, &row, units),
+        &mut || Ok(plan.readmit_candidate_on_base(candidate.evidence(), base, reference)?),
+        &mut |refusal| {
+            Ok(plan.requeue_candidate_on_base(candidate.evidence(), base, reference, refusal)?)
+        },
+    )?;
+    Ok(if requeued {
+        Some(runner::show(ctx, id)?)
+    } else {
+        None
+    })
+}
+
+/// Base-refresh branch order. PX-01 opt-in first: a provable exact reapply
+/// stays in Review under a fresh candidate identity and needs only the fresh
+/// review seats gate reserves next. A refused or non-opted refresh requeues
+/// for a fresh writer, which also needs the writer unit. `true` = requeued.
+fn refresh_branch(
+    reapply: bool,
+    seats: u64,
+    budget: &mut dyn FnMut(u64) -> std::result::Result<(), Hold>,
+    readmit: &mut dyn FnMut() -> Result<std::result::Result<(), &'static str>>,
+    requeue: &mut dyn FnMut(Option<&str>) -> Result<()>,
+) -> std::result::Result<bool, Hold> {
+    let refusal = if reapply {
+        budget(seats)?;
+        match readmit()? {
+            Ok(()) => return Ok(false),
+            Err(reason) => Some(reason),
+        }
+    } else {
+        None
+    };
+    budget(1 + seats)?;
+    requeue(refusal)?;
+    Ok(true)
 }
 
 /// The hold a blocking verdict takes before any repair reservation, budget
 /// check or Plan Repair, keeping writer custody: mixed v1 books no repair
 /// bound at all; other owners get one repair.
-fn blocking_hold(mixed: bool, repaired: bool) -> Option<Hold> {
-    let (reason, message) = if mixed {
+fn blocking_hold(mixed: bool, repaired: bool, reapplied: bool) -> Option<Hold> {
+    let (reason, message) = if reapplied {
+        (
+            "candidate-reapplied-blocking-fail",
+            "re-admitted candidate review blocked; it books no repair",
+        )
+    } else if mixed {
         (
             crate::mixed::REPAIR_UNBOOKED,
             "mixed execution v1 books no repair bound; blocking candidate held",
@@ -1598,7 +1646,7 @@ pub(crate) fn gate(
             "candidate review requires a fresh candidate on the current base",
         )?;
         let rows = ctx.rows(PROGRESS)?;
-        let current_lease = |intent: &&Value| intent["binding"]["lease_id"] == binding["lease_id"];
+        let current_lease = |intent: &&Value| same_candidate(intent, &binding);
         let history: Vec<_> = reservation(&rows, ctx, REVIEW, id)
             .filter(current_lease)
             .collect();
@@ -1690,6 +1738,7 @@ pub(crate) fn gate(
                 if let Some(hold) = blocking_hold(
                     crate::mixed::frozen(&row)?.is_some(),
                     candidate.frozen_task().get("repair_count").is_int(1),
+                    binding.get("candidate_generation").is_some(),
                 ) {
                     return Err(hold);
                 }
@@ -1774,15 +1823,100 @@ mod tests {
     #[test]
     fn mixed_blocking_verdict_holds_before_any_repair() {
         for repaired in [false, true] {
-            let hold = blocking_hold(true, repaired).unwrap();
+            let hold = blocking_hold(true, repaired, false).unwrap();
             assert_eq!(hold.reason, crate::mixed::REPAIR_UNBOOKED);
+            assert_eq!(hold.error.code, 3);
+            // A re-admitted candidate never books a repair seeded on its old base.
+            let hold = blocking_hold(false, repaired, true).unwrap();
+            assert_eq!(hold.reason, "candidate-reapplied-blocking-fail");
             assert_eq!(hold.error.code, 3);
         }
         assert_eq!(
-            blocking_hold(false, true).unwrap().reason,
+            blocking_hold(false, true, false).unwrap().reason,
             "candidate-second-blocking-fail"
         );
-        assert!(blocking_hold(false, false).is_none());
+        assert!(blocking_hold(false, false, false).is_none());
+    }
+
+    /// PX-01: the opt-in is checked before the writer unit, so a one-seat
+    /// reapply with one lifetime unit left proceeds, while a requeue (refused
+    /// reapply or no opt-in) still needs the writer unit plus the seats.
+    #[test]
+    fn base_refresh_reapply_needs_only_review_seats() {
+        type Readmit = std::result::Result<(), &'static str>;
+        let run = |reapply: bool, remaining: u64, readmitted: Readmit| {
+            let calls = std::cell::RefCell::new(Vec::<String>::new());
+            let held = refresh_branch(
+                reapply,
+                1,
+                &mut |units| {
+                    if units > remaining {
+                        return Err(Hold {
+                            reason: "candidate-budget-exhausted",
+                            error: Error::new(3, "exhausted"),
+                        });
+                    }
+                    Ok(())
+                },
+                &mut || {
+                    calls.borrow_mut().push("readmit".into());
+                    Ok(readmitted)
+                },
+                &mut |refusal| {
+                    let call = format!("requeue:{}", refusal.unwrap_or("-"));
+                    calls.borrow_mut().push(call);
+                    Ok(())
+                },
+            );
+            (held.map_err(|hold| hold.reason), calls.into_inner())
+        };
+        assert_eq!(run(true, 1, Ok(())), (Ok(false), vec!["readmit".into()]));
+        let exhausted = Err("candidate-budget-exhausted");
+        assert_eq!(run(false, 1, Ok(())), (exhausted, vec![]));
+        assert_eq!(run(true, 0, Ok(())), (exhausted, vec![]));
+        assert_eq!(
+            run(true, 1, Err("verifier-drift")),
+            (exhausted, vec!["readmit".into()])
+        );
+        assert_eq!(
+            run(true, 2, Err("verifier-drift")),
+            (
+                Ok(true),
+                vec!["readmit".into(), "requeue:verifier-drift".into()]
+            )
+        );
+        assert_eq!(run(false, 2, Ok(())), (Ok(true), vec!["requeue:-".into()]));
+        // A re-admission proof cut by cancellation propagates the stop: no
+        // requeue and no further budget check after it.
+        let calls = std::cell::RefCell::new(Vec::<u64>::new());
+        let held = refresh_branch(
+            true,
+            1,
+            &mut |units| {
+                calls.borrow_mut().push(units);
+                Ok(())
+            },
+            &mut || Err(Error::new(130, "candidate reapply proof interrupted")),
+            &mut |_| panic!("cancelled reapply must not requeue"),
+        );
+        let held = held.err().unwrap();
+        assert_eq!((held.reason, held.error.code), ("parent-stopped", 130));
+        assert_eq!(calls.into_inner(), vec![1]);
+    }
+
+    /// PX-01: a re-admitted candidate on the original lease needs its own
+    /// review reservation; the original candidate's reservation never serves it.
+    #[test]
+    fn review_reservations_are_keyed_by_candidate_generation() {
+        let original = serde_json::json!({"lease_id": "lease-1"});
+        let fresh = serde_json::json!({"lease_id": "lease-1", "candidate_generation": 1});
+        let intent = |binding: &Value| serde_json::json!({"binding": binding});
+        assert!(same_candidate(&intent(&original), &original));
+        assert!(same_candidate(&intent(&fresh), &fresh));
+        assert!(!same_candidate(&intent(&original), &fresh));
+        assert!(!same_candidate(&intent(&fresh), &original));
+        let other = serde_json::json!({"lease_id": "lease-2"});
+        assert!(!same_candidate(&intent(&other), &original));
     }
 
     /// Every unproven join holds the request before any peer call or writer
