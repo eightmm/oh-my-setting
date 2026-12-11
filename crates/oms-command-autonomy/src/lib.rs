@@ -42,8 +42,8 @@ pub use oms_command_task::{
 };
 pub use oms_work_inspect as work_inspect;
 pub use services::{
-    Invocation, JournalEvent, LocalServices, ModelRoute, PlannedLaunch, Services,
-    StrictRouteRequest, StrictRouteShadow,
+    BoundReviewRequest, Invocation, JournalEvent, LocalServices, ModelRoute, PlannedLaunch,
+    Services, StrictRouteRequest, StrictRouteShadow,
 };
 use std::ffi::OsString;
 use std::path::Path;

@@ -76,6 +76,24 @@ pub struct MixedRouteRequest<'a> {
     /// Authorized data destinations for the task content.
     pub destinations: &'a [String],
 }
+/// One bound whole-goal final review of a mixed owner: the reserved reviewer
+/// tuple, the consumed settlement id used as the call's operation, and the
+/// gate operands of the existing review producer. Labels only.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundReviewRequest<'a> {
+    pub repo: &'a Path,
+    pub operation_id: &'a str,
+    pub entry_id: &'a str,
+    pub provider: &'a str,
+    pub selector: &'a str,
+    pub effort: &'a str,
+    pub account: &'a str,
+    pub base: &'a str,
+    pub verify: &'a str,
+    pub artifact_dir: &'a str,
+    pub covers: &'a [String],
+    pub wall: std::time::Duration,
+}
 /// Values the runner is about to pass to the physical launcher.
 #[derive(Clone, Copy, Debug)]
 pub struct PlannedLaunch<'a> {
@@ -260,6 +278,23 @@ pub trait Services: oms_command_plan::Services + Sync {
     /// authorship check keep their fixed production evidence regardless.
     fn mixed_served_reporter(&self, provider: &str) -> bool {
         crate::mixed::SERVED_REPORTERS.contains(&provider)
+    }
+    /// Whether [`Services::bound_review`] can bind `provider`'s reviewer
+    /// tuple at spawn. Checked before the allowance is consumed, so a host
+    /// without the bound producer holds the review without spending it.
+    fn bound_review_producer(&self, _provider: &str) -> bool {
+        false
+    }
+    /// Run one bound read-only final review through the native review
+    /// producer, which compares the exact tuple with the physical call before
+    /// spawn. Exit 0 is a pass and 1 a blocking verdict; anything else is an
+    /// unknown outcome that the caller holds and never resends.
+    fn bound_review(
+        &self,
+        _request: &BoundReviewRequest<'_>,
+        _interrupted: &AtomicBool,
+    ) -> Result<CommandResult> {
+        Err(Error::new(3, "bound final review producer unavailable"))
     }
     /// Compare a strict shadow route with the planned physical launch and
     /// return match/mismatch/unknown evidence. Never invokes a provider.

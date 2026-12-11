@@ -653,6 +653,22 @@ mod tests {
             Some(r.clone())
         );
         assert!(r.settle_row("final_1", Outcome::Blocked).is_err());
+        // A reviewer family shared with any actual writer is refused.
+        let (_, google) = bound(&contract(4, 1, &["google"]));
+        let shared = Usage {
+            writers: vec![
+                author(Role::Retained, "openai"),
+                author(Role::Fallback, "google"),
+            ],
+            ..Usage::default()
+        };
+        assert_eq!(
+            google.admit_final_review(&shared),
+            Err(Decline::NoIndependentReviewer {
+                required: 1,
+                eligible: 0
+            })
+        );
         let mut extra = rows.clone();
         extra.last_mut().unwrap()["extra"] = 1.into();
         assert!(Reservation::fold(&extra, "ap_fixture").is_err());

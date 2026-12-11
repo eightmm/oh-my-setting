@@ -247,6 +247,14 @@ impl Envelope {
         Ok(value::hash(value::canonical(&self.to_value())?))
     }
 
+    /// The frozen writer routes judged before any write exists.
+    pub fn frozen_writers(&self) -> Vec<(String, String)> {
+        self.writers
+            .iter()
+            .map(|t| (t.provider.clone(), t.model.clone()))
+            .collect()
+    }
+
     pub fn writer(&self, tuple_id: &str) -> Option<&Tuple> {
         self.writers.iter().find(|t| t.tuple_id == tuple_id)
     }
@@ -616,10 +624,12 @@ fn declined(code: &str, detail: impl Into<String>) -> Result<Admission> {
 /// Positive live proof that the frozen read-only reviewer is eligible now:
 /// the resolved route itself must carry the frozen family and reach a frozen
 /// data destination. The native resolver's own allowlist is not trusted here.
+/// `writers` are the judged (provider, model) routes: frozen tuples before
+/// any write, verified served calls before the final review.
 pub(crate) fn reviewer_eligible(
     ctx: &Context<'_>,
     reviewer: &Tuple,
-    writers: &[Tuple],
+    writers: &[(String, String)],
 ) -> Result<bool> {
     let route = ModelRoute {
         provider: reviewer.provider.clone(),
@@ -632,8 +642,9 @@ pub(crate) fn reviewer_eligible(
     if writers.is_empty() {
         return Ok(false);
     }
-    for writer in writers {
-        if writer.family().is_none() || writer.family() == reviewer.family() {
+    for (provider, model) in writers {
+        let family = model_family(provider, model);
+        if family.is_none() || family == reviewer.family() {
             return Ok(false);
         }
         let strict = ctx.services.resolve_strict_route(
@@ -642,7 +653,7 @@ pub(crate) fn reviewer_eligible(
                 role: "reviewer",
                 route: &route,
                 account: Some(&reviewer.account),
-                judged_writer: Some((&writer.provider, &writer.model)),
+                judged_writer: Some((provider, model)),
             },
             ctx.interrupted,
         );
@@ -742,7 +753,7 @@ pub(crate) fn reserve_writer(
             "writer tuple no longer resolves to its frozen route",
         );
     }
-    if !reviewer_eligible(ctx, &envelope.reviewer, &envelope.writers)? {
+    if !reviewer_eligible(ctx, &envelope.reviewer, &envelope.frozen_writers())? {
         return declined(
             "final-reviewer-ineligible",
             "frozen final reviewer has no live eligible bound route",
@@ -1038,7 +1049,7 @@ pub(crate) fn prepare_launch(ctx: &Context<'_>, receipt: &Value, task_id: &str) 
             ),
         );
     }
-    if !reviewer_eligible(ctx, &envelope.reviewer, &envelope.writers)? {
+    if !reviewer_eligible(ctx, &envelope.reviewer, &envelope.frozen_writers())? {
         return held(
             "final-reviewer-ineligible",
             "frozen final reviewer has no live eligible bound route",
@@ -1115,6 +1126,238 @@ pub(crate) fn check_authorship(ctx: &Context<'_>, task: &Value) -> Result<()> {
             "{SERVED_UNPROVEN}: task {id} lacks positive served-family evidence for its reserved physical call; candidate held"
         ),
     )
+}
+
+/// Final-review hold codes; each is a safe terminal id.
+pub const REVIEW_UNPROVEN: &str = "mixed-final-review-authors-unproven";
+pub const REVIEW_UNBOUND: &str = "mixed-final-review-unbound";
+pub const REVIEW_UNKNOWN: &str = "mixed-final-review-unknown";
+
+/// Every writer route that physically authored this owner's tree, from
+/// verified evidence only: each reserved task that reached the tree passes
+/// [`check_authorship`] and contributes every closed physical call of its
+/// operation, fallbacks included. Any unproven or unreserved contributor,
+/// or a reserved task without a retained candidate, yields `Err(detail)`.
+fn verified_writers(
+    ctx: &Context<'_>,
+    owner: &str,
+    rows: &[Value],
+    plan: &Value,
+) -> Result<std::result::Result<Vec<(String, String)>, String>> {
+    let mut writers = vec![];
+    let mut reserved = std::collections::BTreeSet::new();
+    for row in mixed_rows(rows, owner) {
+        let id = value::text(row, "task_id");
+        let operation = value::text(&row["mixed"], "operation_id");
+        reserved.insert(id.to_owned());
+        let mut task = plan["tasks"][id].clone();
+        match value::text(&task, "state") {
+            "cancelled" => continue,
+            "review" | "landing" | "done" => {}
+            state => return Ok(Err(format!("mixed task {id} is still {state}"))),
+        }
+        if task["mixed_operation_id"] != operation {
+            return Ok(Err(format!("mixed task {id} is not joined to {operation}")));
+        }
+        task["id"] = id.into();
+        if let Err(e) = check_authorship(ctx, &task) {
+            return Ok(Err(e.message));
+        }
+        let calls = crate::runner::operation_calls(ctx, id, operation)?.unwrap_or_default();
+        if calls.is_empty() {
+            return Ok(Err(format!("mixed task {id} has no closed physical call")));
+        }
+        for call in calls {
+            let model = call.selected_model.unwrap_or_default();
+            if model_family(&call.provider, &model).is_none() {
+                return Ok(Err(format!(
+                    "mixed task {id} has a physical call of unknown family"
+                )));
+            }
+            writers.push((call.provider, model));
+        }
+    }
+    for (id, task) in plan["tasks"].as_object().into_iter().flatten() {
+        if task["state"] == "done" && !reserved.contains(id) {
+            return Ok(Err(format!(
+                "task {id} reached the tree without a reservation"
+            )));
+        }
+    }
+    if writers.is_empty() {
+        return Ok(Err("no verified writer authored the goal".into()));
+    }
+    writers.sort();
+    writers.dedup();
+    Ok(Ok(writers))
+}
+
+pub(crate) enum FinalReview {
+    Held {
+        code: String,
+        detail: String,
+    },
+    /// The allowance is consumed as unknown under `settlement_id`, which is
+    /// also the review call's operation.
+    Ready {
+        settlement_id: String,
+        reviewer: Box<Tuple>,
+    },
+    /// Replay of this owner's consumed final review.
+    Settled(crate::review_allowance::Outcome),
+}
+
+fn review_held(code: &str, detail: impl Into<String>) -> Result<FinalReview> {
+    Ok(FinalReview::Held {
+        code: code.into(),
+        detail: detail.into(),
+    })
+}
+
+fn final_contract(receipt: &Value) -> Result<(Envelope, Contract, String)> {
+    let (envelope, _) =
+        frozen(receipt)?.ok_or_else(|| Error::new(2, "owner has no mixed policy"))?;
+    let contract = envelope.allowance(
+        value::text(receipt, "owner_id"),
+        value::text(receipt, "spec_sha256"),
+    )?;
+    let id = format!("final_{}", &contract.sha256()?[..32]);
+    Ok((envelope, contract, id))
+}
+
+fn replayed(reservation: &Reservation, id: &str) -> Option<Result<FinalReview>> {
+    let settlement = reservation.settlement.as_ref()?;
+    Some(if settlement.settlement_id == id {
+        Ok(FinalReview::Settled(settlement.outcome))
+    } else {
+        review_held(
+            "final-review-already-settled",
+            "the allowance was consumed by another settlement",
+        )
+    })
+}
+
+/// Before the one bound final review: replay a consumed allowance; prove the
+/// actual author set; judge the reserved reviewer against it; bind the exact
+/// reviewer tuple natively; require a bound producer; admit the allowance;
+/// then consume it once as unknown before any spawn.
+pub(crate) fn prepare_final_review(ctx: &Context<'_>, receipt: &Value) -> Result<FinalReview> {
+    let (envelope, contract, id) = final_contract(receipt)?;
+    let owner = value::text(receipt, "owner_id");
+    let rows = ctx.rows(PROGRESS)?;
+    if let Some(replay) = Reservation::fold(&rows, owner)?
+        .as_ref()
+        .and_then(|r| replayed(r, &id))
+    {
+        return replay;
+    }
+    let plan = ctx.plan_value()?;
+    let writers = match verified_writers(ctx, owner, &rows, &plan)? {
+        Ok(writers) => writers,
+        Err(detail) => return review_held(REVIEW_UNPROVEN, detail),
+    };
+    let reviewer = &envelope.reviewer;
+    if !reviewer_eligible(ctx, reviewer, &writers)? {
+        return review_held(
+            "final-reviewer-ineligible",
+            "reserved reviewer shares a verified writer family or has no live bound route",
+        );
+    }
+    let resolved = ctx.services.resolve_mixed_route(
+        &ctx.repo,
+        &crate::services::MixedRouteRequest {
+            entry_id: &reviewer.entry_id,
+            provider: &reviewer.provider,
+            selector: &reviewer.selector,
+            effort: &reviewer.effort,
+            account: &reviewer.account,
+            role: &reviewer.role,
+            access: &reviewer.access,
+            destinations: &reviewer.destinations,
+        },
+        ctx.interrupted,
+    );
+    match resolved {
+        Ok(v) if route_matches(&v, reviewer) => {}
+        Ok(_) => {
+            return review_held(
+                ROUTE_CHANGED,
+                "native resolver bound a different reviewer entry, selector, effort, account or access",
+            );
+        }
+        Err(e) if e.code == 130 => return Err(e),
+        Err(e) => return review_held(TRANSPORT_UNBOUND, e.message),
+    }
+    if !ctx.services.bound_review_producer(&reviewer.provider) {
+        return review_held(
+            REVIEW_UNBOUND,
+            format!(
+                "no bound review producer can pin the {} reviewer tuple at spawn",
+                reviewer.provider
+            ),
+        );
+    }
+    let _lock = ctx.lock(PROGRESS)?;
+    let rows = ctx.rows(PROGRESS)?;
+    let Some(reservation) = Reservation::fold(&rows, owner)? else {
+        return review_held(
+            "final-review-allowance-missing",
+            "no final review allowance was reserved",
+        );
+    };
+    if let Some(replay) = replayed(&reservation, &id) {
+        return replay;
+    }
+    if reservation.contract != contract {
+        return review_held(
+            "final-review-contract-changed",
+            "the reserved allowance differs from the frozen owner",
+        );
+    }
+    let mut usage = project_usage(&rows, owner, &plan, &envelope)?;
+    usage.writers = writers
+        .iter()
+        .map(|(provider, model)| Author::from_route(Role::Retained, provider, model))
+        .collect();
+    match reservation.admit_final_review(&usage) {
+        Err(decline) => return review_held(decline.code(), format!("{decline:?}")),
+        Ok(families)
+            if !reviewer
+                .family()
+                .is_some_and(|f| families.iter().any(|e| e == f)) =>
+        {
+            return review_held(
+                "independent-reviewer-unavailable",
+                "the reserved reviewer family is not eligible for the verified authors",
+            );
+        }
+        Ok(_) => {}
+    }
+    if let Some(row) = reservation.settle_row(&id, crate::review_allowance::Outcome::Unknown)? {
+        ctx.append(PROGRESS, &row)?;
+    }
+    Ok(FinalReview::Ready {
+        settlement_id: id,
+        reviewer: Box::new(reviewer.clone()),
+    })
+}
+
+/// Reconciles the consumed allowance once; unknown is a replay no-op.
+pub(crate) fn settle_final_review(
+    ctx: &Context<'_>,
+    receipt: &Value,
+    settlement_id: &str,
+    outcome: crate::review_allowance::Outcome,
+) -> Result<()> {
+    let owner = value::text(receipt, "owner_id");
+    let _lock = ctx.lock(PROGRESS)?;
+    let rows = ctx.rows(PROGRESS)?;
+    let reservation = Reservation::fold(&rows, owner)?
+        .ok_or_else(|| Error::new(3, "final review allowance reservation missing"))?;
+    if let Some(row) = reservation.settle_row(settlement_id, outcome)? {
+        ctx.append(PROGRESS, &row)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
