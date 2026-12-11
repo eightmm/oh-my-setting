@@ -170,6 +170,8 @@ impl Cancellation {
 pub struct Lock {
     path: PathBuf,
     anchor: Option<PathBuf>,
+    /// Caller spelling of a store directory, revalidated against the walk.
+    alias: Option<PathBuf>,
     mode: Mode,
     settings: Settings,
 }
@@ -193,6 +195,7 @@ impl Lock {
         Ok(Self {
             path,
             anchor: None,
+            alias: None,
             mode: settings.selected_mode(),
             settings,
         })
@@ -220,6 +223,7 @@ impl Lock {
         Ok(Self {
             path,
             anchor: Some(anchor),
+            alias: None,
             mode: settings.selected_mode(),
             settings,
         })
@@ -240,11 +244,14 @@ impl Lock {
     /// uses for its data. Symlink and `..` aliases of an existing directory
     /// resolve to one lock. When `store_dir` does not exist yet, its nearest
     /// existing ancestor is canonicalized and the missing components are appended
-    /// lexically (`..` there is refused); acquisition then creates them and
-    /// `.oms-locks` with mode 0700 without following symlinks, so construction
-    /// and `probe` never create anything. The store directory itself may be
-    /// group-writable; `.oms-locks` must stay private (the protocol refuses a
-    /// lock parent with group or other write bits).
+    /// lexically (`..` there is refused, and so is a dangling symlink at or above
+    /// the store, whose spelling would not converge); acquisition creates them and
+    /// `.oms-locks` with mode 0700 without following symlinks. Construction and
+    /// `probe` never create anything. Acquisition (on every wait iteration),
+    /// `probe` and `Guard::check` re-resolve the caller's `store_dir`; once it no
+    /// longer names the locked directory they fail with `Changed` (`probe`
+    /// reports `Unknown`), so a retargeted alias cannot yield two holders. The store directory may be group-writable; `.oms-locks` must stay
+    /// private.
     ///
     /// `key` is one path component: non-empty, no `/` or NUL, not `.` or `..`.
     /// `mode` must be `Flock` or `Mkdir` and identical for every writer of the
@@ -261,15 +268,30 @@ impl Lock {
         }
         let mut existing = store_dir;
         let mut missing = Vec::new();
+        let mut retries = 0;
         let anchor = loop {
             match std::fs::canonicalize(existing) {
                 Ok(physical) => break physical,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    match existing.components().next_back() {
-                        Some(Component::Normal(name)) => missing.push(name),
-                        _ => return Err(Error::InvalidTarget),
+                    let (Some(Component::Normal(name)), Some(parent)) =
+                        (existing.components().next_back(), existing.parent())
+                    else {
+                        return Err(Error::InvalidTarget);
+                    };
+                    // lstat the bare name: a trailing `/` or `/.` would follow a dangling link.
+                    match std::fs::symlink_metadata(parent.join(name)) {
+                        Ok(m) if m.file_type().is_symlink() => return Err(Error::Unsafe),
+                        // Created concurrently by another writer: resolve again.
+                        Ok(_) if retries < 3 => {
+                            retries += 1;
+                            continue;
+                        }
+                        Ok(_) => return Err(Error::Changed),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return Err(Error::Io),
                     }
-                    existing = existing.parent().ok_or(Error::InvalidTarget)?;
+                    missing.push(name);
+                    existing = parent;
                 }
                 Err(_) => return Err(Error::Io),
             }
@@ -292,11 +314,16 @@ impl Lock {
             search_path: OsString::new(),
             force_mkdir: false,
         };
-        Self::in_root(anchor, &relative, settings)
+        let mut lock = Self::in_root(anchor, &relative, settings)?;
+        lock.alias = Some(store_dir.to_owned());
+        Ok(lock)
     }
 
     pub(crate) fn anchor(&self) -> Option<&Path> {
         self.anchor.as_deref()
+    }
+    pub(crate) fn alias(&self) -> Option<&Path> {
+        self.alias.as_deref()
     }
 
     pub fn path(&self) -> &Path {

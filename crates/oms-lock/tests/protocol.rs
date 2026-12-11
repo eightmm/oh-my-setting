@@ -726,13 +726,14 @@ fn backend_name(mode: Mode) -> &'static str {
     }
 }
 
-/// Child with its own OMS_LOCK_DIR: holds or probes a store lock and records its path.
+/// Child that holds, tries or waits on a store lock and records its path; `env`
+/// varies the launch environment.
 fn store_process(
     root: &Path,
     store: &Path,
     mode: Mode,
     scenario: &str,
-    lock_dir: &Path,
+    env: impl FnOnce(&mut Command),
 ) -> Process {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
@@ -741,10 +742,10 @@ fn store_process(
         .env("OMS_STORE_PATH", store)
         .env("OMS_NATIVE_SCENARIO", scenario)
         .env("OMS_NATIVE_BACKEND", backend_name(mode))
-        .env("OMS_LOCK_DIR", lock_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .process_group(0);
+    env(&mut command);
     Process(command.spawn().unwrap())
 }
 
@@ -752,7 +753,13 @@ fn store_process(
 #[ignore = "compiled child fixture, invoked by store lock tests"]
 fn store_child() {
     let root = PathBuf::from(std::env::var_os("OMS_NATIVE_FIXTURE").unwrap());
-    assert!(root.starts_with(std::env::temp_dir()));
+    // TMPDIR may be varied by the caller; the fixture name still guards writes.
+    assert!(
+        root.file_name()
+            .unwrap()
+            .as_bytes()
+            .starts_with(b"oms-native-lock-")
+    );
     let store = PathBuf::from(std::env::var_os("OMS_STORE_PATH").unwrap());
     let mode = if std::env::var("OMS_NATIVE_BACKEND").unwrap() == "flock" {
         Mode::Flock
@@ -766,13 +773,21 @@ fn store_child() {
         lock.path().as_os_str().as_bytes(),
     )
     .unwrap();
-    if scenario == "hold" {
-        let guard = lock.acquire(None).unwrap();
-        write_private(root.join("ready"), b"ready").unwrap();
-        wait_for(|| root.join("release").exists());
-        guard.release().unwrap();
-    } else {
-        assert_eq!(lock.try_acquire().unwrap_err(), Error::Busy);
+    match scenario.as_str() {
+        "hold" => {
+            let guard = lock.acquire(None).unwrap();
+            write_private(root.join("ready"), b"ready").unwrap();
+            wait_for(|| root.join("release").exists());
+            guard.release().unwrap();
+        }
+        "wait" => {
+            let started = Instant::now();
+            assert_eq!(lock.acquire(None).unwrap_err(), Error::Busy);
+            // Lower bound from the knob; upper bound well below the 300 s default.
+            let waited = started.elapsed();
+            assert!(waited >= Duration::from_secs(1) && waited < Duration::from_secs(60));
+        }
+        _ => assert_eq!(lock.try_acquire().unwrap_err(), Error::Busy),
     }
 }
 
@@ -803,18 +818,40 @@ fn store_lock_follows_the_physical_store_not_the_environment() {
         guard.release().unwrap();
         dotted.try_acquire().unwrap().release().unwrap();
 
-        // Two launch environments with different OMS_LOCK_DIR values share one lock.
-        let mut holder = store_process(&f.0, &via_link, mode, "hold", &f.0.join("env-a"));
+        // Launch environments that differ in every ambient lock input share one
+        // lock: OMS_LOCK_DIR, HOME (unset), TMPDIR, PATH, cwd and force-mkdir
+        // (which would pick the other backend under Flock).
+        let mut holder = store_process(&f.0, &via_link, mode, "hold", |c| {
+            c.env("OMS_LOCK_DIR", f.0.join("env-a"))
+                .env("HOME", f.0.join("home-a"));
+        });
         wait_for(|| f.0.join("ready").exists());
-        store_process(&f.0, &via_parent, mode, "try", &f.0.join("env-b")).finish();
+        let elsewhere = f.0.join("side");
+        store_process(&f.0, &via_parent, mode, "try", |c| {
+            c.env("OMS_LOCK_DIR", f.0.join("env-b"))
+                .env_remove("HOME")
+                .env("TMPDIR", &elsewhere)
+                .env("PATH", "")
+                .env("OMS_LOCK_FORCE_MKDIR", "1")
+                .current_dir(&elsewhere);
+        })
+        .finish();
+        // OMS_LOCK_TIMEOUT bounds a blocking wait; the 300 s default would
+        // outlive the fixture call timeout.
+        store_process(&f.0, &store, mode, "wait", |c| {
+            c.env("OMS_LOCK_TIMEOUT", "1")
+                .env("OMS_POLL_MAX_SECONDS", "1");
+        })
+        .finish();
         assert_eq!(linked.try_acquire().unwrap_err(), Error::Busy);
         write_private(f.0.join("release"), b"release").unwrap();
         holder.finish();
-        for scenario in ["hold", "try"] {
+        for scenario in ["hold", "try", "wait"] {
             let recorded = fs::read(f.0.join(format!("{scenario}-path"))).unwrap();
             assert_eq!(recorded, expected.as_os_str().as_bytes());
         }
         assert!(!f.0.join("env-a").exists() && !f.0.join("env-b").exists());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
         linked.try_acquire().unwrap().release().unwrap();
     }
 }
@@ -860,4 +897,88 @@ fn store_lock_creates_a_missing_store_and_refuses_bad_names() {
         Lock::for_store(&store, "writer", Mode::LegacyAuto).unwrap_err(),
         Error::InvalidSettings
     );
+}
+
+#[test]
+fn store_lock_refuses_dangling_aliases_and_retargeted_stores() {
+    for mode in [Mode::Flock, Mode::Mkdir] {
+        let f = Fixture::new();
+        // A dangling alias at or above a missing store would split identity
+        // from its real spelling: refuse and create nothing.
+        let real = f.0.join("real");
+        symlink(real.join("store"), f.0.join("leaf")).unwrap();
+        symlink(&real, f.0.join("parent")).unwrap();
+        for alias in [
+            f.0.join("leaf"),
+            f.0.join("leaf/"),
+            f.0.join("leaf/."),
+            f.0.join("parent/store"),
+            f.0.join("parent/store/"),
+        ] {
+            assert_eq!(
+                Lock::for_store(&alias, "writer", mode).unwrap_err(),
+                Error::Unsafe,
+                "{alias:?}"
+            );
+        }
+        assert!(!real.exists());
+        let lock = Lock::for_store(&real.join("store"), "writer", mode).unwrap();
+        assert_eq!(lock.probe(), Status::Free);
+        lock.try_acquire().unwrap().release().unwrap();
+        let resolved = Lock::for_store(&f.0.join("leaf"), "writer", mode).unwrap();
+        assert_eq!(resolved.path(), lock.path());
+
+        // Retargeting a leaf or ancestor alias between construction and
+        // acquisition, or while held, invalidates the stale lock and leaves the
+        // new target untouched.
+        for (index, alias_is_leaf) in [true, false].into_iter().enumerate() {
+            let a = f.0.join(format!("a{index}"));
+            let b = f.0.join(format!("b{index}"));
+            for dir in [&a, &b] {
+                fs::create_dir_all(dir.join("store")).unwrap();
+            }
+            let link = f.0.join(format!("link{index}"));
+            let (target_a, target_b, store) = if alias_is_leaf {
+                (a.join("store"), b.join("store"), link.clone())
+            } else {
+                (a.clone(), b.clone(), link.join("store"))
+            };
+            let retarget = |to: &Path| {
+                let _ = fs::remove_file(&link);
+                symlink(to, &link).unwrap();
+            };
+            retarget(&target_a);
+            let stale = Lock::for_store(&store, "writer", mode).unwrap();
+            retarget(&target_b);
+            assert_eq!(stale.try_acquire().unwrap_err(), Error::Changed);
+            assert_eq!(fs::read_dir(b.join("store")).unwrap().count(), 0);
+            let fresh = Lock::for_store(&store, "writer", mode).unwrap();
+            let held = fresh.try_acquire().unwrap();
+            assert_eq!(stale.probe(), Status::Unknown);
+            retarget(&target_a);
+            assert_eq!(held.check(), Err(Error::Changed));
+            drop(held);
+            let guard = stale.try_acquire().unwrap();
+            guard.check().unwrap();
+            guard.release().unwrap();
+        }
+
+        // A store spelled through an alias and missing at construction revalidates
+        // on probe and acquisition too, before and after creation.
+        fs::create_dir(f.0.join("c")).unwrap();
+        fs::create_dir_all(f.0.join("d/new/store")).unwrap();
+        symlink(f.0.join("c"), f.0.join("link-c")).unwrap();
+        let created = Lock::for_store(&f.0.join("link-c/new/store"), "writer", mode).unwrap();
+        assert_eq!(created.probe(), Status::Free);
+        fs::remove_file(f.0.join("link-c")).unwrap();
+        symlink(f.0.join("d"), f.0.join("link-c")).unwrap();
+        assert_eq!(created.probe(), Status::Unknown);
+        assert_eq!(created.try_acquire().unwrap_err(), Error::Changed);
+        assert_eq!(fs::read_dir(f.0.join("d/new/store")).unwrap().count(), 0);
+        fs::remove_file(f.0.join("link-c")).unwrap();
+        symlink(f.0.join("c"), f.0.join("link-c")).unwrap();
+        let guard = created.try_acquire().unwrap();
+        guard.check().unwrap();
+        guard.release().unwrap();
+    }
 }
