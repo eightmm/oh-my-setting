@@ -1936,13 +1936,6 @@ fn dispatch_command(
                 )[..12]
             )
         });
-    let attempts = query(
-        services,
-        NativeCommand::Events,
-        repo,
-        &["list", "--json"],
-        stop,
-    )?;
     let main_participant = options
         .get("main")
         .map(str::to_owned)
@@ -1955,11 +1948,12 @@ fn dispatch_command(
     } else {
         Some(main_attempt(repo, options, services, stop)?)
     };
-    let mut continued_account = None;
-    let mut continued_provider = None;
+    // A continuation launches the exact tuple, scope and verifier of the one
+    // predecessor selected here; dispatch rechecks that it selects the same
+    // attempt record. A conflicting flag refuses rather than drifting.
     let mut recorded = None;
-    if options.has("continue")
-        && let Some(defaults) = dispatch::continuation_defaults(
+    if options.has("continue") {
+        let defaults = dispatch::continuation_defaults(
             repo,
             &owner,
             main_participant.as_deref(),
@@ -1969,24 +1963,43 @@ fn dispatch_command(
             services,
             stop,
         )?
-    {
-        recorded = Some(defaults.clone());
-        if !options.has("dispatch") {
-            role = defaults.role;
-        }
-        if !options.has("access") {
-            access = "write".into();
-        }
+        .ok_or_else(|| {
+            Error::new("continuation predecessor dispatch is unrecorded; continuation refused")
+        })?;
+        let bind = |flag: &str, recorded: Option<&String>| -> Result<Option<String>> {
+            match (options.get(flag), recorded) {
+                (Some(given), Some(bound)) if given != bound => Err(Error::new(format!(
+                    "--{flag} conflicts with the continued predecessor's recorded value"
+                ))),
+                (given, bound) => Ok(bound.cloned().or(given.map(str::to_owned))),
+            }
+        };
+        bind("dispatch", Some(&defaults.role))?;
+        bind("model", defaults.model.as_ref())?;
+        bind("reasoning-effort", defaults.effort.as_ref())?;
+        verifier = bind("verify", defaults.verify.as_ref())?;
+        require(
+            !options.has("scope") || {
+                let mut given = options.all("scope");
+                let mut bound = defaults.scopes.clone();
+                given.sort();
+                bound.sort();
+                given == bound
+            },
+            "--scope conflicts with the continued predecessor's recorded scope",
+        )?;
+        require(
+            options.get("access").is_none_or(|v| v == "write"),
+            "continue takes write access",
+        )?;
+        role.clone_from(&defaults.role);
+        access = "write".into();
         if role == "worker" {
-            purpose = purpose.or(defaults.purpose);
+            purpose = bind("purpose", defaults.purpose.as_ref())?;
         }
-        workload = workload.or(defaults.workload);
-        verifier = verifier.or(defaults.verify);
-        if !options.has("scope") {
-            scopes = defaults.scopes;
-        }
-        continued_account = defaults.account;
-        continued_provider = defaults.provider;
+        workload = bind("workload", defaults.workload.as_ref())?;
+        scopes.clone_from(&defaults.scopes);
+        recorded = Some(defaults);
     }
     let (mut inputs, _, registry) = routing_inputs(
         Some(repo),
@@ -1999,27 +2012,56 @@ fn dispatch_command(
     let affinity_inputs =
         (options.has("dry-run") && options.has("continue")).then(|| inputs.clone());
     let (target, flag_account) = route_target(options)?;
-    // A continuation binding follows its recorded provider; an explicit `--to`
-    // for another provider drops it, an explicit account always wins.
-    let continued = continued_account.filter(|_| {
-        flag_account.is_none()
-            && target
-                .as_deref()
-                .is_none_or(|t| Some(t) == continued_provider.as_deref())
+    let bound = recorded.as_ref().map(|d| {
+        (
+            d.provider.clone().or(target.clone()),
+            d.model.clone().or(options.get("model").map(str::to_owned)),
+            d.effort
+                .clone()
+                .or(options.get("reasoning-effort").map(str::to_owned)),
+            d.account.clone().or(flag_account.clone()),
+        )
     });
-    inputs.preferred = target
-        .clone()
-        .or_else(|| continued.as_ref().and(continued_provider.clone()));
-    inputs.explicit_target = target.is_some();
-    if (flag_account.is_some() || continued.is_some())
-        && let Some(scope) = target.clone().or(continued_provider.clone())
-        && let Some(installed) = inputs.installed.as_mut()
-    {
-        installed.retain(|p| *p == scope);
+    if let Some((provider, model, effort, account)) = &bound {
+        // A legacy record without model or effort binds what it recorded;
+        // policy fills only the unrecorded fields.
+        require(
+            provider.is_some(),
+            "continued predecessor's provider is unrecorded; give it with --to",
+        )?;
+        require(
+            target
+                .as_deref()
+                .is_none_or(|t| Some(t) == provider.as_deref())
+                && flag_account
+                    .as_deref()
+                    .is_none_or(|a| Some(a) == account.as_deref()),
+            "--to or --account conflicts with the continued predecessor's recorded route",
+        )?;
+        inputs.preferred.clone_from(provider);
+        // A record never unlocks a target-gated route; only the operator's `--to`.
+        inputs.explicit_target = target.is_some();
+        if account.is_some()
+            && let Some(installed) = inputs.installed.as_mut()
+        {
+            installed.retain(|p| Some(p) == provider.as_ref());
+        }
+        inputs.requested_account.clone_from(account);
+        inputs.requested_model.clone_from(model);
+        inputs.requested_effort.clone_from(effort);
+    } else {
+        inputs.preferred.clone_from(&target);
+        inputs.explicit_target = target.is_some();
+        if flag_account.is_some()
+            && let Some(scope) = target.clone()
+            && let Some(installed) = inputs.installed.as_mut()
+        {
+            installed.retain(|p| *p == scope);
+        }
+        inputs.requested_account = flag_account;
+        inputs.requested_model = options.get("model").map(str::to_owned);
+        inputs.requested_effort = options.get("reasoning-effort").map(str::to_owned);
     }
-    inputs.requested_account = flag_account.or(continued);
-    inputs.requested_model = options.get("model").map(str::to_owned);
-    inputs.requested_effort = options.get("reasoning-effort").map(str::to_owned);
     let mut strict_binding = None;
     let route = if policy.profile.is_some() {
         let (route, evidence) = strict_dispatch_route(
@@ -2060,8 +2102,18 @@ fn dispatch_command(
         )?;
     }
     routing::valid_route(&route.candidate)?;
+    if let Some((provider, model, effort, account)) = &bound {
+        let launched = dispatch::RouteTuple::of(&route);
+        require(
+            Some(&launched.provider) == provider.as_ref()
+                && model.as_ref().is_none_or(|m| *m == launched.model)
+                && effort.as_ref().is_none_or(|e| *e == launched.effort)
+                && (account.is_none() || launched.account == *account),
+            "current routing cannot launch the continued predecessor's exact route; continuation refused",
+        )?;
+    }
     let allocated = affinity_inputs.as_ref().map(|_| route.clone());
-    let mut request = dispatch::DispatchRequest {
+    let request = dispatch::DispatchRequest {
         route,
         task_id: std::mem::take(&mut task),
         prompt: options.get("prompt").map(str::to_owned),
@@ -2079,6 +2131,10 @@ fn dispatch_command(
         main: main_participant,
         main_attempt: main_attempt_id,
         continue_task: options.get("continue").map(str::to_owned),
+        predecessor: recorded.as_ref().map(|d| dispatch::Predecessor {
+            attempt_id: d.attempt_id.clone(),
+            record_sha256: d.record_sha256.clone(),
+        }),
         base: None,
         carried_patch: None,
         allow_stale_base: options.has("allow-stale-base"),
@@ -2091,9 +2147,6 @@ fn dispatch_command(
         alias: options.get("alias").map(str::to_owned),
         no_web: options.has("no-web"),
     };
-    if request.continue_task.is_some() {
-        dispatch::continuation(repo, &mut request, &attempts, services, stop)?;
-    }
     let mut accepted = None;
     let mut preview = dispatch::dispatch_resolving(repo, &request, services, stop, &mut accepted)?;
     if let Some(evidence) = strict_binding

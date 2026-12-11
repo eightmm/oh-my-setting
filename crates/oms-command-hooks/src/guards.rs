@@ -1221,9 +1221,41 @@ fn git_checkout(path: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((top, main_write_physical(&shared)))
 }
 
-/// A panel Overall Main manages only. Its file-edit tools are refused inside
-/// the repository it manages, linked worktrees and submodules included; other
-/// paths pass.
+/// Paths a Codex `apply_patch` body names, with each line trimmed the way
+/// Codex trims hunk headers, so an indented header still counts. A trimmed
+/// line that starts with `***` and is not a known marker returns `None`: a
+/// grammar this guard does not know is refused, not allowed unchecked.
+fn codex_patch_targets(patch: &str) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for line in patch.lines().map(str::trim) {
+        if !line.starts_with("***")
+            || line.trim_start_matches('*').trim_start().is_empty()
+            || matches!(
+                line,
+                "*** Begin Patch" | "*** End Patch" | "*** End of File"
+            )
+        {
+            continue;
+        }
+        let markers = [
+            "*** Add File: ",
+            "*** Update File: ",
+            "*** Delete File: ",
+            "*** Move to: ",
+        ];
+        names.push(
+            markers
+                .iter()
+                .find_map(|m| line.strip_prefix(m))?
+                .to_owned(),
+        );
+    }
+    Some(names)
+}
+
+/// A panel Overall Main manages only. Its file-edit tools (Claude file tools,
+/// Codex `apply_patch`) are refused inside the repository it manages, linked
+/// worktrees and submodules included; other paths pass.
 pub fn main_write(raw: &[u8], ctx: &Context<'_>) -> Output {
     // Managed workers inherit OMS_PANEL_MAIN_ATTEMPT and the oms-* session but
     // carry OMS_PANEL_DISPATCH=1 (set by dispatch and review; Main removes it).
@@ -1238,31 +1270,56 @@ pub fn main_write(raw: &[u8], ctx: &Context<'_>) -> Output {
     let Some(v) = document(raw) else {
         return (0,vec![],b"main write guard: cannot evaluate this edit (hook payload is not valid JSON); allowing it unchecked.\n".to_vec());
     };
-    let target = first(&v["tool_input"], &["file_path", "notebook_path"]);
-    if target.is_empty() {
+    let input = &v["tool_input"];
+    let target = first(input, &["file_path", "notebook_path"]);
+    let codex = target.is_empty() && text(&v, "tool_name") == "apply_patch";
+    // `None`: a patch header this guard cannot classify, refused below.
+    let targets = if !target.is_empty() {
+        Some(vec![target.to_owned()])
+    } else if codex {
+        codex_patch_targets(input.as_str().unwrap_or_else(|| text(input, "command")))
+    } else {
+        Some(vec![])
+    };
+    if targets
+        .as_ref()
+        .is_some_and(|t| t.iter().all(String::is_empty))
+    {
         return empty();
     }
     let payload_dir = expand(payload_cwd(&v, ctx.cwd));
-    let cwd = main_write_physical(&if payload_dir.is_absolute() {
+    let cwd_raw = if payload_dir.is_absolute() {
         payload_dir
     } else {
         ctx.cwd.join(payload_dir)
-    });
+    };
+    let cwd = main_write_physical(&cwd_raw);
     let managed =
         env_path("OMS_ROOM_REPO").map_or_else(|| cwd.clone(), |repo| absolute(ctx.cwd, &repo));
     let Some((managed_root, managed_common)) = git_checkout(&managed) else {
         return empty();
     };
-    let expanded = expand(Path::new(target));
-    let edited_raw = if expanded.is_absolute() {
-        expanded
-    } else {
-        cwd.join(expanded)
+    let protected = |edited: &Path| {
+        let edited_phys = main_write_physical(edited);
+        edited_phys.starts_with(&managed_root)
+            || git_checkout(&edited_phys).is_some_and(|(_, common)| common == managed_common)
     };
-    let edited_phys = main_write_physical(&edited_raw);
-    let inside = edited_phys.starts_with(&managed_root)
-        || git_checkout(&edited_phys).is_some_and(|(_, common)| common == managed_common);
-    if !inside {
+    let inside = |target: &str| {
+        let expanded = expand(Path::new(target));
+        protected(&if expanded.is_absolute() {
+            expanded
+        } else {
+            cwd.join(expanded)
+        })
+        // Codex keeps `~` literal and resolves `..` lexically from its cwd
+        // before the filesystem sees the path; either reading may be the
+        // one it writes, so both are judged.
+        || codex && protected(&normalize(&cwd_raw.join(target)))
+    };
+    let Some(targets) = targets else {
+        return (2,vec![],b"main write guard: this apply_patch has a `***` header line the guard cannot classify, so its targets are unknown and it is refused rather than allowed unchecked. Use the standard Add File, Update File, Delete File and Move to headers, or assign the change with oms panel --dispatch ROLE --access write.\n".to_vec());
+    };
+    if !targets.iter().any(|t| !t.is_empty() && inside(t)) {
         return empty();
     }
     (2,vec![],b"main write guard: a panel Overall Main manages only, and this file is inside the repository it manages. Instead: assign the change with oms panel --dispatch ROLE --access write, return a fix to its writer with --continue TASK_ID, or send a conflict to --dispatch integrator. Write a brief or other scratch file outside the repository (session scratch or TMPDIR). If the user told this Main to make this change itself, record that in the Room and ask them to make the edit in their own shell (or start the panel with OMS_MAIN_WRITE_GUARD=0).\n".to_vec())

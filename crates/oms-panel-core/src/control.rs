@@ -116,8 +116,10 @@ pub(crate) fn lineage<S: Services + ?Sized>(
     let history = attempts
         .iter()
         .filter(|v| {
+            // Participant IDs are unique only within one Room.
             (v["tool"] == "panel-main" || v["refs"]["panel_role"] == "main")
                 && v["refs"]["panel_room_participant"] == member
+                && v["refs"]["panel_room_id"] == refs["panel_room_id"]
         })
         .collect::<Vec<_>>();
     let mut ids = BTreeSet::new();
