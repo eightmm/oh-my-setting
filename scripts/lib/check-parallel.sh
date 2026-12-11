@@ -22,7 +22,7 @@ oms_check_parallel_run() {
   set -euo pipefail
   local check="$1" logs="$2" skip_lint="${3:-0}"
   local root="${check%/*/*}"
-  local lane rc=0 next=0 total=0 running=0 budget="${OMS_CHECK_JOBS:-6}"
+  local lane rc=0 next=0 total=0 running=0 budget="${OMS_CHECK_JOBS:-${OMS_CARGO_JOBS_BUDGET:-6}}"
   local pids=() names=() planned=()
   local focused_total=4
 
