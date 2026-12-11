@@ -250,7 +250,7 @@ pub fn command(request: &DispatchRequest, store: &Store) -> Result<(NativeComman
         .brief
         .as_ref()
         .map(|p| {
-            let body = crate::storage::input(store.repo(), p, MAX_PROMPT)?;
+            let body = crate::storage::input_named(store.repo(), p, MAX_PROMPT, "brief")?;
             String::from_utf8(body).map_err(Error::new)
         })
         .transpose()?;
@@ -259,7 +259,7 @@ pub fn command(request: &DispatchRequest, store: &Store) -> Result<(NativeComman
             prompt.len() <= MAX_PROMPT && !prompt.contains('\0'),
             "prompt exceeds panel input contract",
         )?;
-        crate::outbound(prompt.as_bytes())?;
+        crate::value::outbound_named(prompt.as_bytes(), "prompt")?;
     }
     let verify = request.verify.as_deref().filter(|v| !v.trim().is_empty());
     require(
@@ -980,7 +980,7 @@ pub fn dispatch_resolving(
         Some(crate::git::Scratch::new()?)
     };
     if let Some(brief) = &request.brief {
-        let mut body = crate::storage::input(execution.repo(), brief, MAX_PROMPT)?;
+        let mut body = crate::storage::input_named(execution.repo(), brief, MAX_PROMPT, "brief")?;
         if !request.from_task.is_empty() {
             let brief_text = std::str::from_utf8(&body).map_err(Error::new)?;
             let findings = crate::results::prior_findings(
@@ -2105,6 +2105,41 @@ mod tests {
             alias: None,
             no_web: false,
         }
+    }
+
+    #[test]
+    fn dispatch_refusal_identifies_brief_line_without_content() {
+        let root =
+            std::env::temp_dir().join(format!("panel-scrub-{}", crate::value::unique().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let line = concat!("private marker ", "/ho", "me/example-user/private-file");
+        let brief = format!("first line\nsecond line\n{line}\n");
+        std::fs::write(root.join("brief"), &brief).unwrap();
+        let mut request = sample_request("attempt");
+        request.prompt = None;
+        request.brief = Some("brief".into());
+        let error = command(&request, &Store::open(&root).unwrap()).unwrap_err();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(error.code, 2);
+        assert!(
+            error.message.contains("brief line 3: home-path"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains(line));
+        assert!(!error.message.contains("example-user"));
+        assert!(error.message.contains(
+            "remove or rephrase the named lines; the scrubber text itself is never echoed"
+        ));
+
+        let root = std::env::temp_dir();
+        request.brief = None;
+        request.prompt = Some((0..6).map(|_| format!("{line}\n")).collect());
+        let error = command(&request, &Store::open(&root).unwrap()).unwrap_err();
+        assert!(error.message.contains("prompt line 1: home-path"));
+        assert!(error.message.contains("prompt line 5: home-path"));
+        assert!(!error.message.contains("line 6:"));
+        assert!(!error.message.contains("example-user"));
     }
 
     #[test]
