@@ -110,6 +110,11 @@ pub fn council_plan(
     service: &dyn crate::Services,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Value> {
+    // Council seats are not phase2-bound; refuse rather than seat legacy routes.
+    require(
+        policy.profile.is_none(),
+        "council does not support a routing profile",
+    )?;
     crate::identifier(&request.task_id)?;
     require(
         !request.label.trim().is_empty() && !request.label.chars().any(char::is_control),

@@ -214,6 +214,20 @@ impl<'a> Room<'a> {
     pub fn records(&self, id: &str) -> Result<Vec<Value>> {
         Ok(self.snapshot(id)?.rows.clone())
     }
+    pub(crate) fn snapshot_for_write(&self, id: &str) -> Result<Arc<Snapshot>> {
+        match self.snapshot(id) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(_) => {
+                let store = self.storage()?;
+                let guard = match self.deadline {
+                    Some(deadline) => store.lock_before(id, self.stop, deadline)?,
+                    None => store.lock(id, self.stop)?,
+                };
+                store.recover_torn_tail(id, &guard)?;
+                self.snapshot(id)
+            }
+        }
+    }
     /// Return a request-scoped pinned snapshot when the log and its ancestry are
     /// still identity-, ownership-, permission-, and stat-identical, with zero
     /// additional file opens or byte reads.
@@ -462,7 +476,13 @@ impl<'a> Room<'a> {
             None => store.lock(id, self.stop)?,
         };
         guard.check().map_err(|e| Error::new(e.to_string()))?;
-        let snapshot = self.snapshot(id)?;
+        let snapshot = match self.snapshot(id) {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                store.recover_torn_tail(id, &guard)?;
+                self.snapshot(id)?
+            }
+        };
         let mut rows = snapshot.rows.clone();
         let mut ranges = snapshot.ranges.clone();
         let mut bytes = Vec::new();
@@ -800,6 +820,7 @@ impl<'a> Room<'a> {
     /// its enrollment, ownership and acknowledgments; its delivery lock is held
     /// across the append so no delivery interleaves.
     pub fn bind(&self, id: &str, who: &str, native: &str, attempt: Option<&str>) -> Result<Value> {
+        self.snapshot_for_write(&self.resolve(id)?)?;
         let native = if native == "current" {
             if member(&self.status(id, false)?, who)?.text("provider") != "claude" {
                 return Err(Error::new(
@@ -989,7 +1010,7 @@ impl<'a> Room<'a> {
         let target = self.resolve(id)?;
         if send.kind == "answer" && reply.is_none() && send.linked {
             let pending = open_questions(
-                &project(&self.snapshot(&target)?.rows)?,
+                &project(&self.snapshot_for_write(&target)?.rows)?,
                 Some(send.sender),
                 None,
             )
@@ -1018,7 +1039,7 @@ impl<'a> Room<'a> {
             }
         }
         if let Some(mid) = &reply {
-            let state = project(&self.snapshot(&target)?.rows)?;
+            let state = project(&self.snapshot_for_write(&target)?.rows)?;
             if !state["predecessor"].is_null()
                 && !state.list("messages").iter().any(|m| m.text("id") == mid)
             {
@@ -1072,7 +1093,7 @@ impl<'a> Room<'a> {
             identifier(mid, "message")?;
         }
         let id = self.resolve(id)?;
-        let state = project(&self.snapshot(&id)?.rows)?;
+        let state = project(&self.snapshot_for_write(&id)?.rows)?;
         let known: BTreeSet<_> = state
             .list("messages")
             .iter()

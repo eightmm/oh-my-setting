@@ -2650,6 +2650,35 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
     output_mode: OutputMode<'_>,
     context: &Context<'_>,
 ) -> Result<Completed> {
+    launch_with_output(
+        route,
+        prompt,
+        cwd,
+        write,
+        timeouts,
+        account_repo,
+        extra_env,
+        output_mode,
+        context,
+        None,
+    )
+}
+
+/// `prebound` is an account environment already validated by the caller; the
+/// first attempt uses it instead of resolving the route's account again.
+#[allow(clippy::too_many_arguments)]
+fn launch_with_output<P: crate::request_context::Input + ?Sized>(
+    route: &mut Route,
+    prompt: &P,
+    cwd: &Path,
+    write: bool,
+    timeouts: crate::peer::Timeouts,
+    account_repo: &Path,
+    extra_env: &[(OsString, OsString)],
+    output_mode: OutputMode<'_>,
+    context: &Context<'_>,
+    prebound: Option<Bound>,
+) -> Result<Completed> {
     if let OutputMode::BoundReview(call) = output_mode {
         call.reset();
     }
@@ -2777,13 +2806,15 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
                     || s.starts_with("OMS_LEASE_")
                     || s == "OMS_PEER_LEAD_OBSERVATION"
                     || s == "OMS_PEER_LEAD_WRITE"
+                    || s == BOUND_TUPLE_ENV
+                    || s == BOUND_ACCOUNT_ENV
                     || s == crate::plan_delegate::MIXED_LAUNCH_KEY
                     || s == "SSH_AUTH_SOCK"
             })
         })
         .collect();
     let mut excluded = BTreeSet::new();
-    let mut rebound = None;
+    let mut rebound = prebound;
     for overflow in 0..2 {
         let write_snapshot = (!plan_bound && overflow == 0 && write && !route.account_pinned)
             .then(|| repo_state(context, cwd));
@@ -3319,6 +3350,20 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
             return fail("bound reviewer refuses a fallback model; no request was sent");
         }
     }
+    if let Some(bound) = panel_bound_tuple() {
+        return execute_bound_tuple(
+            route,
+            &bound,
+            prompt,
+            cwd,
+            write,
+            timeouts,
+            account_repo,
+            extra_env,
+            output_mode,
+            context,
+        );
+    }
     let extra_env = crate::usage::operation_env(extra_env)?;
     let plan_bound = crate::plan_delegate::has_launch_binding(&extra_env);
     // A fallback that reaches the CLI as the same selector is not a retry.
@@ -3358,6 +3403,151 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
     } else {
         Ok(result)
     }
+}
+
+/// Environment naming the digest of the exact tuple a panel routing profile
+/// bound before launch. Only a strict panel binding sets it; without it every
+/// call keeps its existing routing and fallback behaviour.
+pub const BOUND_TUPLE_ENV: &str = "OMS_PANEL_BOUND_TUPLE";
+/// Environment naming `account_home_sha256` of the registered account home a
+/// strict binding recorded; set exactly when the bound tuple pins an account.
+pub const BOUND_ACCOUNT_ENV: &str = "OMS_PANEL_BOUND_ACCOUNT";
+
+fn panel_bound_tuple() -> Option<String> {
+    // Accepted residual: a same-uid caller can set both markers itself (same-uid trust model).
+    (std::env::var_os("OMS_PANEL_DISPATCH").as_deref() == Some(OsStr::new("1")))
+        .then(|| std::env::var(BOUND_TUPLE_ENV).ok())
+        .flatten()
+}
+
+/// Digest of an exact launch tuple, byte-identical to the panel's
+/// `Route::tuple_sha256`: sorted keys, compact JSON and a trailing newline.
+pub fn bound_tuple_sha256(
+    provider: &str,
+    model: &str,
+    effort: &str,
+    access: &str,
+    account: Option<&str>,
+) -> String {
+    let model = crate::native_model::fixed_effort_model(provider, model).unwrap_or(model);
+    let effort = crate::native_model::normalized_effort(effort);
+    let value = serde_json::json!({"access":access,"account":account,"effort":effort,"model":model,"provider":provider});
+    let mut bytes = serde_json::to_vec(&value).unwrap_or_default();
+    bytes.push(b'\n');
+    format!("{:x}", Sha256::digest(&bytes))
+}
+
+/// Identity of a registered account home: the digest of its canonical path,
+/// so a binding and its launch compare the same resolved directory.
+pub fn account_home_sha256(home: &Path) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(canonical(home).as_os_str().as_bytes())
+    )
+}
+
+/// Bound diagnostic when a panel-bound tuple's call hit capacity; the caller
+/// persists it with the launch's durable record.
+pub fn bound_capacity(result: &Completed) -> Option<String> {
+    panel_bound_tuple().and_then(|bound| capacity_note(&bound, result))
+}
+
+fn capacity_note(bound: &str, result: &Completed) -> Option<String> {
+    capacity(result)
+        .then(|| format!("bound tuple {bound} hit capacity; no fallback under a strict binding"))
+}
+
+/// A pinned bound account must still be the registered account recorded at
+/// binding: an alias that is no longer registered (including `default`, which
+/// would otherwise fall back to the standard home) or now names another home
+/// is refused before any request. A pinned binding returns the environment
+/// built from that validated entry, so the launch never resolves the alias again.
+fn check_bound_account(route: &Route, bound: &str) -> Result<Option<Bound>> {
+    let recorded = std::env::var(BOUND_ACCOUNT_ENV).ok();
+    let (true, Some(recorded)) = (route.account_pinned, &recorded) else {
+        return if route.account_pinned || recorded.is_some() {
+            fail(format!(
+                "bound tuple {bound} account identity does not match the binding; no request was sent"
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    let home = home_dir()?;
+    let registry = load_registry(&home)?;
+    let entry = registry
+        .get(&route.provider)
+        .and_then(|listed| listed.entries.iter().find(|e| e.id == route.account));
+    match entry {
+        None => fail(format!(
+            "bound tuple {bound} account '{}' is no longer a registered {} account; no request was sent",
+            route.account, route.provider
+        )),
+        Some(entry) if account_home_sha256(&entry.home) != *recorded => fail(format!(
+            "bound tuple {bound} account '{}' no longer resolves to the home recorded at binding; no request was sent",
+            route.account
+        )),
+        Some(entry) => {
+            let Some(spec) = isolated(&route.provider) else {
+                return fail(UNPROVED);
+            };
+            if !owned_private(&entry.home) || !account_serves_model(spec, &entry.home, &route.model)
+            {
+                return fail("requested provider account is unavailable");
+            }
+            bind(spec, &home, &entry.id, entry.home.clone()).map(Some)
+        }
+    }
+}
+
+/// Run a panel-bound tuple verbatim: the route must digest to the bound tuple
+/// or nothing is sent, and capacity fails the call instead of swapping model,
+/// selector or account. Choosing another tuple is a new panel binding.
+#[allow(clippy::too_many_arguments)]
+fn execute_bound_tuple<P: crate::request_context::Input + ?Sized>(
+    route: &mut Route,
+    bound: &str,
+    prompt: &P,
+    cwd: &Path,
+    write: bool,
+    timeouts: crate::peer::Timeouts,
+    account_repo: &Path,
+    extra_env: &[(OsString, OsString)],
+    output_mode: OutputMode<'_>,
+    context: &Context<'_>,
+) -> Result<Completed> {
+    let actual = bound_tuple_sha256(
+        &route.provider,
+        &route.model,
+        &route.effort,
+        if write { "write" } else { "read" },
+        route.account_pinned.then_some(route.account.as_str()),
+    );
+    if actual != bound {
+        return fail(format!(
+            "bound tuple {bound} does not match launch tuple {actual}; no request was sent"
+        ));
+    }
+    let prebound = check_bound_account(route, bound)?;
+    let extra_env = crate::usage::operation_env(extra_env)?;
+    let mut result = launch_with_output(
+        route,
+        prompt,
+        cwd,
+        write,
+        timeouts,
+        account_repo,
+        &extra_env,
+        output_mode,
+        context,
+        prebound,
+    )?;
+    if let Some(note) = capacity_note(bound, &result) {
+        result
+            .stderr
+            .extend_from_slice(format!("\n{note}\n").as_bytes());
+    }
+    Ok(result)
 }
 
 pub(crate) fn capacity(result: &Completed) -> bool {
@@ -4596,6 +4786,62 @@ mod bridge_route_tests {
                     30
                 );
                 assert!(calls.iter().all(|c| c.receipt.phase == Phase::Final));
+                // A panel-bound tuple runs verbatim: a capacity failure is
+                // returned with provenance, never retried on another model,
+                // and a route that does not digest to the bound tuple is
+                // refused before any request.
+                let bound_state = repo.join("bound-state");
+                std::fs::create_dir(&bound_state).unwrap();
+                let bound_reports =
+                    Reports(std::sync::atomic::AtomicUsize::new(0), bound_state.clone());
+                let bound_context = Context {
+                    executor: &bound_reports,
+                    ..context
+                };
+                let bound_extra = [("OMS_STATE_REPO".into(), bound_state.as_os_str().to_owned())];
+                let mut bound_route = route.clone();
+                bound_route.model = "first".into();
+                let sha = bound_tuple_sha256("claude", "first", "", "write", None);
+                let mut run_bound = |sha: &str| {
+                    execute_bound_tuple(
+                        &mut bound_route,
+                        sha,
+                        b"fixture",
+                        cwd,
+                        true,
+                        12.into(),
+                        repo,
+                        &bound_extra,
+                        OutputMode::Legacy,
+                        &bound_context,
+                    )
+                };
+                let wrong = bound_tuple_sha256("claude", "first", "high", "write", None);
+                assert!(
+                    run_bound(&wrong)
+                        .unwrap_err()
+                        .message
+                        .ends_with("no request was sent")
+                );
+                let capped = run_bound(&sha).unwrap();
+                assert_eq!(capped.code, 1);
+                assert!(capacity(&capped));
+                assert!(String::from_utf8_lossy(&capped.stderr).contains(&format!(
+                    "bound tuple {sha} hit capacity; no fallback under a strict binding"
+                )));
+                assert_eq!(
+                    bound_reports.0.load(std::sync::atomic::Ordering::Relaxed),
+                    1
+                );
+                // The fixture's next call succeeds: the bound tuple runs once,
+                // verbatim.
+                let ran = run_bound(&sha).unwrap();
+                assert_eq!(ran.code, 0);
+                assert_eq!(
+                    bound_reports.0.load(std::sync::atomic::Ordering::Relaxed),
+                    2
+                );
+                assert_eq!(bound_route.model, "first");
                 let timed = execute_env(
                     &mut route, b"fixture", cwd, true, 12, repo, &extra, &context,
                 )
@@ -5602,6 +5848,22 @@ mod bridge_route_tests {
             assert!(resolve_route(source, "claude", "claude-opus-5-5", "ultra", "worker").is_err());
             assert!(resolve_route(source, "", "", "", "worker").is_err());
             assert!(resolve_route(source, "codex", "", "bad", "worker").is_err());
+
+            // Peer never reads a routing profile: an explicit Antigravity call
+            // resolves as before under a partial schema-3 `phase2` object.
+            let partial = home.join("partial-profile");
+            fs::create_dir_all(partial.join("config")).unwrap();
+            fs::write(
+                partial.join("config/panel-routing.json"),
+                br#"{"schema":3,"profile":"phase2"}"#,
+            )
+            .unwrap();
+            let explicit =
+                resolve_route(&partial, "agy", "gemini-4-neon-high", "high", "worker").unwrap();
+            assert_eq!(
+                (explicit.model.as_str(), explicit.effort.as_str()),
+                ("gemini-4-neon-high", "high")
+            );
 
             // With a cached Antigravity catalog present, the derived selector must be listed.
             let cache_dir = home.join(".cache/oh-my-setting/capabilities");

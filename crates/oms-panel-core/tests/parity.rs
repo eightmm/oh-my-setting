@@ -582,6 +582,16 @@ fn council_catalog_shapes() {
     assert_eq!(plan["primary_calls"], 6);
     assert_eq!(plan["max_calls"], 12);
     assert_eq!(plan["executes"], false);
+    // Council is not phase2-enabled: a profile policy is refused, never seated.
+    let mut profiled = policy.clone();
+    profiled.schema = 3;
+    profiled.profile = Some("phase2".into());
+    assert_eq!(
+        review::council_plan(Path::new("."), &request, &profiled, &fake, &STOP)
+            .unwrap_err()
+            .message,
+        "council does not support a routing profile"
+    );
     assert_eq!(plan["skipped"][0]["provider"], "pi");
     assert_eq!(
         plan["skipped"][0]["reason"],

@@ -589,7 +589,7 @@ impl ProductIndex {
             &self.environment,
             MAX_PATCH,
         )?;
-        require(r.code == 0, "cannot prove actual successor product")?;
+        completed(&r, "cannot prove actual successor product")?;
         Ok(r.stdout)
     }
 }

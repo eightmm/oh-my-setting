@@ -205,8 +205,17 @@ pub fn validate(row: &Value) -> Result<()> {
             "candidate_review_version",
             "land",
             "mixed_execution",
+            "reapply_on_drift",
         ],
     )?;
+    if let Some(reapply) = contract.get("reapply_on_drift") {
+        require(
+            reapply == true
+                && contract["review_mode"] == "gate"
+                && contract.get("candidate_review_version").is_some(),
+            "reapply-on-drift requires a candidate review gate",
+        )?;
+    }
     crate::delivery::validate_contract(contract)?;
     crate::mixed::check_contract(row)?;
     if let Some(version) = contract.get("candidate_review_version") {
@@ -1008,6 +1017,7 @@ pub fn continuation_argv(row: &Value) -> Vec<String> {
         ("draft-pr", "draft_pr"),
         ("land", "land"),
         ("allow-verifier-change", "allow_verifier_change"),
+        ("reapply-on-drift", "reapply_on_drift"),
     ] {
         if contract[key] == true {
             argv.push(format!("--{flag}"));
@@ -1546,6 +1556,13 @@ fn fresh(ctx: &Context<'_>, args: &Args) -> Result<Value> {
     if args.flag("land") {
         row["contract"]["land"] = true.into();
     }
+    if args.flag("reapply-on-drift") {
+        require(
+            args.flag("unattended") && row["contract"]["review_mode"] == "gate",
+            "--reapply-on-drift requires --unattended candidate gates",
+        )?;
+        row["contract"]["reapply_on_drift"] = true.into();
+    }
     if args.has("mixed-policy") {
         require(
             args.flag("unattended"),
@@ -1691,6 +1708,7 @@ fn options_match(args: &Args, row: &Value) -> Result<()> {
         ("allow-verifier-change", "allow_verifier_change"),
         ("draft-pr", "draft_pr"),
         ("land", "land"),
+        ("reapply-on-drift", "reapply_on_drift"),
     ] {
         if args.flag(option) {
             require(
@@ -3940,6 +3958,8 @@ mod tests {
         cut_before_claim: AtomicBool,
         /// The worker persists its native Review, then its response is lost.
         retained_review: AtomicBool,
+        /// That retained worker's call also closes with confirmed cleanup.
+        retained_custody: AtomicBool,
         /// Each requested provider resolves to its own model family.
         independent_routes: AtomicBool,
         /// The read-only Carbon reviewer currently resolves to its bound account.
@@ -4219,6 +4239,37 @@ mod tests {
                     Some(&oms_command_plan::json::parse(&index).unwrap()),
                 )
                 .unwrap();
+                if self
+                    .retained_custody
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    use oms_command_telemetry::store::{physical, usage};
+                    let identity = usage::Identity {
+                        call_id: value::random("call_")?,
+                        operation_id: operation.into(),
+                        provider: "codex".into(),
+                        selected_model: Some("gpt-6-sol".into()),
+                        task_id: Some(id.clone()),
+                        attempt_id: Some("att_retained".into()),
+                        ..Default::default()
+                    };
+                    let physical::Registration::New(mut receipt) = physical::begin(
+                        &call.cwd,
+                        identity,
+                        None,
+                        true,
+                        stop,
+                        std::time::Instant::now() + Duration::from_secs(10),
+                    )
+                    .unwrap() else {
+                        panic!("new physical fixture")
+                    };
+                    receipt.revision += 1;
+                    receipt.phase = usage::Phase::Unknown;
+                    receipt.cleanup_complete = Some(true);
+                    receipt.source_sha256 = Some(value::hash(b"retained worker ended"));
+                    usage::record(&call.cwd, &receipt, stop).unwrap();
+                }
                 return Err(Error::new(2, "worker response unavailable"));
             }
             if call.tool == "peer-delegate"
@@ -4562,6 +4613,39 @@ mod tests {
         ] {
             assert!(fresh(&ctx, &parse(flags)).is_err(), "{flags:?}");
         }
+        // PX-01 exact reapply on base drift: an optional frozen gate opt-in that
+        // leaves every existing contract digest unchanged when off.
+        assert!(advisory["contract"].get("reapply_on_drift").is_none());
+        let reapply = fresh(&ctx, &parse(&["--unattended", "--reapply-on-drift"])).unwrap();
+        assert_eq!(reapply["contract"]["reapply_on_drift"], true);
+        validate(&reapply).unwrap();
+        let mut unset = reapply.clone();
+        unset["contract"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reapply_on_drift");
+        assert_ne!(contract_digest(&reapply), contract_digest(&unset));
+        validate(&unset).unwrap();
+        for flags in [
+            &["--reapply-on-drift"][..],
+            &["--review-mode", "gate", "--reapply-on-drift"],
+            &[
+                "--unattended",
+                "--review-mode",
+                "shadow",
+                "--reapply-on-drift",
+            ],
+        ] {
+            assert!(fresh(&ctx, &parse(flags)).is_err(), "{flags:?}");
+        }
+        for bad in [json!(false), json!("yes")] {
+            let mut forged = reapply.clone();
+            forged["contract"]["reapply_on_drift"] = bad;
+            assert!(validate(&forged).is_err());
+        }
+        let mut shadow = reapply.clone();
+        shadow["contract"]["review_mode"] = "shadow".into();
+        assert!(validate(&shadow).is_err());
 
         let mut row = fresh(&ctx, &parse(&["--unattended"])).unwrap();
         assert_eq!(row["contract"]["draft_pr"], false);
@@ -5915,6 +5999,117 @@ mod tests {
         );
     }
 
+    /// PX-01 through the controller: with the opt-in, base drift under a
+    /// retained candidate re-admits it through `candidate::refresh_base` with no
+    /// second writer, and `candidate::gate` then requires (reserves and
+    /// dispatches) a fresh review bound to generation 1 on the new base.
+    #[test]
+    fn candidate_reapply_on_drift_requires_a_fresh_generation_review() {
+        let host = AdaptiveHost::default();
+        host.retained_review
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        host.independent_routes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let stop = AtomicBool::new(false);
+        let (dir, _) = adaptive_fixture(&host, &stop);
+        let mut ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        host.retained_custody
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let argv = [
+            "run",
+            "--base",
+            "main",
+            "--unattended",
+            "--reapply-on-drift",
+        ]
+        .map(std::ffi::OsString::from);
+        let mut row = fresh(&ctx, &Args::parse("autopilot", &argv).unwrap()).unwrap();
+        assert_eq!(row["contract"]["reapply_on_drift"], true);
+        let spec = planning::contract(&ctx).unwrap();
+        let proposal = json!({
+            "schema": 1, "kind": "agent-plan-proposal",
+            "spec_sha256": spec.sha256,
+            "plan_sha256": value::hash(std::fs::read(dir.plan("tasks.json")).unwrap()),
+            "base_sha": row["contract"]["base_sha"], "id_prefix": "", "allowed_envelope": ["src"],
+            "acceptance_files": ["tests/check.sh"],
+            "tasks": [{"id":"t1", "title":"Check two", "brief":"Implement two scoped changes.",
+                "allowed":["src"], "verify":"true", "depends":[], "allow_verifier_change":true}]
+        });
+        let raw = value::pretty(&proposal).unwrap();
+        let digest = value::hash(&raw);
+        let path = dir.plan(&format!("approved-proposal-{digest}.json"));
+        private(&path, &raw);
+        row["proposal"] = json!({"path":path,"sha256":digest});
+        row["stage"] = "driving".into();
+        dir.write_receipt(&row);
+        let mut apply = Args::default();
+        apply.set("apply", path.as_os_str().to_owned());
+        apply.set("expected-proposal-sha256", &digest);
+        planning::apply_observed(&ctx, &apply, None, candidate_requirement(&row).unwrap()).unwrap();
+        live(&ctx, &row).unwrap();
+        ctx.owner_id = value::text(&row, "owner_id").into();
+        let mut drive = Args::default();
+        drive.set("to", "codex");
+        drive.set("max-cycles", row["contract"]["max_cycles"].to_string());
+        drive.set("contract-id", &ctx.owner_id);
+        drive.set(
+            "expected-ref",
+            format!("refs/heads/{}", value::text(&row, "branch")),
+        );
+        let tools = |tool: &str| {
+            host.invocations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _, _)| name == tool)
+                .count()
+        };
+        let shown = |out: &Output| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        };
+        drive.set("run-id", "worker-lost");
+        let lost = crate::goal::execute(&ctx, &drive).unwrap();
+        assert_eq!(lost.code, 3, "{}", shown(&lost));
+        let retained = ctx.plan_value().unwrap()["tasks"]["t1"].clone();
+        assert_eq!(retained["state"], "review");
+        let old_base = ctx.git(&["rev-parse", "HEAD"]).unwrap();
+        // Integration advances the work ref outside the candidate's paths.
+        private(&dir.0.join("drift.md"), b"drift\n");
+        git(&dir.0, &["add", "drift.md"]);
+        git(&dir.0, &["commit", "-qm", "base drift"]);
+        let base = ctx.git(&["rev-parse", "HEAD"]).unwrap();
+        assert_ne!(base, old_base);
+
+        drive.set("run-id", "drift-reapply");
+        let gated = crate::goal::execute(&ctx, &drive).unwrap();
+        assert_eq!(gated.code, 3, "{}", shown(&gated));
+        assert_eq!(tools("peer-delegate"), 1, "{}", shown(&gated));
+        let task = ctx.plan_value().unwrap()["tasks"]["t1"].clone();
+        assert_eq!(task["state"], "review", "{}", shown(&gated));
+        assert_eq!(
+            task["candidate_reapply"]["base_sha"],
+            base,
+            "{}",
+            shown(&gated)
+        );
+        let reviews = ctx
+            .rows(PROGRESS)
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                r["kind"] == "autopilot-candidate-review-reserved" && r["owner_id"] == ctx.owner_id
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reviews.len(), 1, "{reviews:?}");
+        assert_eq!(reviews[0]["binding"]["candidate_generation"], 1);
+        assert_eq!(reviews[0]["binding"]["base_sha"], base);
+        assert_eq!(tools("peer-review"), 1);
+    }
+
     #[test]
     fn candidate_gate_reviews_a_retained_result_once_without_another_worker() {
         let host = AdaptiveHost::default();
@@ -6892,6 +7087,13 @@ mod tests {
         assert_eq!(args.action, "run");
         options_match(&args, &row).unwrap();
         assert!(args.flag("auto-repair"));
+        assert!(!args.flag("reapply-on-drift"));
+        let mut parsed = Args::parse("autopilot", &raw).unwrap();
+        parsed.flags.insert("reapply-on-drift".into());
+        assert!(
+            options_match(&parsed, &row).is_err(),
+            "reapply-on-drift cannot be added to a frozen contract"
+        );
         assert_eq!(args.text("worker-fallback-model").unwrap(), "gpt-6-luna");
         assert_eq!(
             args.required("expected-proposal-sha256").unwrap(),
@@ -6919,6 +7121,16 @@ mod tests {
         let raw: Vec<_> = argv[2..].iter().map(std::ffi::OsString::from).collect();
         let selected = Args::parse("autopilot", &raw).unwrap();
         options_match(&selected, &row).unwrap();
+        let mut reapply = row.clone();
+        reapply["contract"]["candidate_review_version"] =
+            oms_command_plan::candidate_review::VERSION.into();
+        reapply["contract"]["reapply_on_drift"] = true.into();
+        validate(&reapply).unwrap();
+        let argv = approved_continuation(&reapply).unwrap();
+        let raw: Vec<_> = argv[2..].iter().map(std::ffi::OsString::from).collect();
+        let resumed = Args::parse("autopilot", &raw).unwrap();
+        assert!(resumed.flag("reapply-on-drift"));
+        options_match(&resumed, &reapply).unwrap();
         row["contract"]["council"]["rounds"] = 1.into();
         assert_ne!(contract_digest(&row), selected_digest);
         assert!(options_match(&selected, &row).is_err());

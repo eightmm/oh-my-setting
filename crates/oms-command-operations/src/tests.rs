@@ -5,6 +5,89 @@ use std::sync::atomic::AtomicBool;
 use value::{V, obj};
 
 struct Fixture(PathBuf);
+
+#[test]
+fn torn_lifecycle_tail_is_preserved_and_recovered() {
+    use std::io::Write;
+    let f = Fixture::new();
+    let id = f.ok(App::Events, &["start", "--tool", "fixture"]);
+    let path = event_path(&f.0);
+    let prefix = std::fs::read(&path).unwrap();
+    let torn = b"{\"event_type\":\"attempt.";
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(torn)
+        .unwrap();
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            append_lifecycle(
+                &f.0,
+                new_event(&id, 0usize.into(), "attempt.heartbeat", obj([])).unwrap(),
+                &AtomicBool::new(false),
+            )
+        });
+        let b = scope.spawn(|| {
+            append_lifecycle(
+                &f.0,
+                new_event(&id, 0usize.into(), "attempt.heartbeat", obj([])).unwrap(),
+                &AtomicBool::new(false),
+            )
+        });
+        a.join().unwrap().unwrap();
+        b.join().unwrap().unwrap();
+    });
+    assert_eq!(read_rows(&path).unwrap().len(), 3);
+    let evidence: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("events.jsonl.torn-")
+        })
+        .collect();
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(std::fs::read(&evidence[0]).unwrap(), torn);
+    assert!(std::fs::read(&path).unwrap().starts_with(&prefix));
+    let row = new_event(&id, 0usize.into(), "attempt.heartbeat", obj([])).unwrap();
+    append_lifecycle(&f.0, row, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("events.jsonl.torn-"))
+            .count(),
+        1
+    );
+    let healthy = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &healthy[..healthy.len() - 1]).unwrap();
+    let row = new_event(&id, 0usize.into(), "attempt.heartbeat", obj([])).unwrap();
+    append_lifecycle(&f.0, row, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("events.jsonl.torn-"))
+            .count(),
+        1
+    );
+    let mut corrupt = std::fs::read(&path).unwrap();
+    corrupt.extend_from_slice(b"{bad\n{}\n{partial");
+    std::fs::write(&path, &corrupt).unwrap();
+    let row = new_event(&id, 0usize.into(), "attempt.heartbeat", obj([])).unwrap();
+    assert!(append_lifecycle(&f.0, row, &AtomicBool::new(false)).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+    assert_eq!(std::fs::read(&evidence[0]).unwrap(), torn);
+}
 impl Fixture {
     fn new() -> Self {
         let path = std::env::temp_dir().join(uuid("oms-operations-").unwrap());

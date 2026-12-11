@@ -119,6 +119,201 @@ fn success(output: (i32, Vec<u8>, Vec<u8>)) -> Value {
     parse(&output.1, 1024 * 1024).unwrap()
 }
 #[test]
+fn torn_room_tail_is_preserved_and_recovered() {
+    isolated("torn_room_tail_is_preserved_and_recovered", || {
+        use std::io::Write;
+        let repo = Repo::new();
+        success(run(
+            &repo,
+            &[
+                "new",
+                "--id",
+                "torn-room",
+                "--participant",
+                "owner",
+                "--json",
+            ],
+        ));
+        success(run(
+            &repo,
+            &[
+                "join",
+                "--id",
+                "torn-room",
+                "--participant",
+                "owner",
+                "--role",
+                "main",
+                "--provider",
+                "codex",
+                "--json",
+            ],
+        ));
+        let before_updates = success(run(
+            &repo,
+            &[
+                "updates",
+                "--id",
+                "torn-room",
+                "--participant",
+                "owner",
+                "--json",
+            ],
+        ));
+        let cursor = before_updates["cursor"].as_str().unwrap();
+        let path = repo.0.join(".oms/threads/torn-room.jsonl");
+        let prefix = fs::read(&path).unwrap();
+        let torn = b"{\"thread\":\"torn";
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(torn)
+            .unwrap();
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                run(
+                    &repo,
+                    &[
+                        "send",
+                        "--id",
+                        "torn-room",
+                        "--participant",
+                        "owner",
+                        "--to",
+                        "all",
+                        "--text",
+                        "first",
+                        "--kind",
+                        "answer",
+                        "--json",
+                    ],
+                )
+            });
+            let b = scope.spawn(|| {
+                run(
+                    &repo,
+                    &[
+                        "send",
+                        "--id",
+                        "torn-room",
+                        "--participant",
+                        "owner",
+                        "--to",
+                        "all",
+                        "--text",
+                        "second",
+                        "--kind",
+                        "answer",
+                        "--json",
+                    ],
+                )
+            });
+            success(a.join().unwrap());
+            success(b.join().unwrap());
+        });
+        let evidence: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("torn-room.jsonl.torn-")
+            })
+            .collect();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(fs::read(&evidence[0]).unwrap(), torn);
+        assert!(fs::read(&path).unwrap().starts_with(&prefix));
+        let updates = success(run(
+            &repo,
+            &[
+                "updates",
+                "--id",
+                "torn-room",
+                "--participant",
+                "owner",
+                "--after",
+                cursor,
+                "--json",
+            ],
+        ));
+        assert!(updates["turns"].as_array().is_some());
+        success(run(
+            &repo,
+            &[
+                "send",
+                "--id",
+                "torn-room",
+                "--participant",
+                "owner",
+                "--to",
+                "all",
+                "--text",
+                "third",
+                "--json",
+            ],
+        ));
+        assert_eq!(
+            fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("torn-room.jsonl.torn-"))
+                .count(),
+            1
+        );
+        let healthy = fs::read(&path).unwrap();
+        fs::write(&path, &healthy[..healthy.len() - 1]).unwrap();
+        assert_ne!(
+            run(
+                &repo,
+                &[
+                    "send",
+                    "--id",
+                    "torn-room",
+                    "--participant",
+                    "owner",
+                    "--to",
+                    "all",
+                    "--text",
+                    "refused",
+                    "--json"
+                ]
+            )
+            .0,
+            0
+        );
+        assert_eq!(fs::read(&path).unwrap(), healthy[..healthy.len() - 1]);
+        let mut corrupt = healthy.clone();
+        corrupt.extend_from_slice(b"{bad\n{}\n{partial");
+        fs::write(&path, &corrupt).unwrap();
+        assert_ne!(
+            run(
+                &repo,
+                &[
+                    "send",
+                    "--id",
+                    "torn-room",
+                    "--participant",
+                    "owner",
+                    "--to",
+                    "all",
+                    "--text",
+                    "refused",
+                    "--json"
+                ]
+            )
+            .0,
+            0
+        );
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+        assert_eq!(fs::read(&evidence[0]).unwrap(), torn);
+    });
+}
+#[test]
 fn ownership_help_and_resolution() {
     isolated("ownership_help_and_resolution", || {
         let repo = Repo::new();
