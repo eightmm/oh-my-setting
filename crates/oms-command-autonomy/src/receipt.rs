@@ -3958,6 +3958,8 @@ mod tests {
         cut_before_claim: AtomicBool,
         /// The worker persists its native Review, then its response is lost.
         retained_review: AtomicBool,
+        /// That retained worker's call also closes with confirmed cleanup.
+        retained_custody: AtomicBool,
         /// Each requested provider resolves to its own model family.
         independent_routes: AtomicBool,
         /// The read-only Carbon reviewer currently resolves to its bound account.
@@ -4237,6 +4239,37 @@ mod tests {
                     Some(&oms_command_plan::json::parse(&index).unwrap()),
                 )
                 .unwrap();
+                if self
+                    .retained_custody
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    use oms_command_telemetry::store::{physical, usage};
+                    let identity = usage::Identity {
+                        call_id: value::random("call_")?,
+                        operation_id: operation.into(),
+                        provider: "codex".into(),
+                        selected_model: Some("gpt-6-sol".into()),
+                        task_id: Some(id.clone()),
+                        attempt_id: Some("att_retained".into()),
+                        ..Default::default()
+                    };
+                    let physical::Registration::New(mut receipt) = physical::begin(
+                        &call.cwd,
+                        identity,
+                        None,
+                        true,
+                        stop,
+                        std::time::Instant::now() + Duration::from_secs(10),
+                    )
+                    .unwrap() else {
+                        panic!("new physical fixture")
+                    };
+                    receipt.revision += 1;
+                    receipt.phase = usage::Phase::Unknown;
+                    receipt.cleanup_complete = Some(true);
+                    receipt.source_sha256 = Some(value::hash(b"retained worker ended"));
+                    usage::record(&call.cwd, &receipt, stop).unwrap();
+                }
                 return Err(Error::new(2, "worker response unavailable"));
             }
             if call.tool == "peer-delegate"
@@ -5964,6 +5997,117 @@ mod tests {
             adaptive::budget(&restarted, &next).unwrap()["replans_remaining"],
             0
         );
+    }
+
+    /// PX-01 through the controller: with the opt-in, base drift under a
+    /// retained candidate re-admits it through `candidate::refresh_base` with no
+    /// second writer, and `candidate::gate` then requires (reserves and
+    /// dispatches) a fresh review bound to generation 1 on the new base.
+    #[test]
+    fn candidate_reapply_on_drift_requires_a_fresh_generation_review() {
+        let host = AdaptiveHost::default();
+        host.retained_review
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        host.independent_routes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let stop = AtomicBool::new(false);
+        let (dir, _) = adaptive_fixture(&host, &stop);
+        let mut ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        host.retained_custody
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let argv = [
+            "run",
+            "--base",
+            "main",
+            "--unattended",
+            "--reapply-on-drift",
+        ]
+        .map(std::ffi::OsString::from);
+        let mut row = fresh(&ctx, &Args::parse("autopilot", &argv).unwrap()).unwrap();
+        assert_eq!(row["contract"]["reapply_on_drift"], true);
+        let spec = planning::contract(&ctx).unwrap();
+        let proposal = json!({
+            "schema": 1, "kind": "agent-plan-proposal",
+            "spec_sha256": spec.sha256,
+            "plan_sha256": value::hash(std::fs::read(dir.plan("tasks.json")).unwrap()),
+            "base_sha": row["contract"]["base_sha"], "id_prefix": "", "allowed_envelope": ["src"],
+            "acceptance_files": ["tests/check.sh"],
+            "tasks": [{"id":"t1", "title":"Check two", "brief":"Implement two scoped changes.",
+                "allowed":["src"], "verify":"true", "depends":[], "allow_verifier_change":true}]
+        });
+        let raw = value::pretty(&proposal).unwrap();
+        let digest = value::hash(&raw);
+        let path = dir.plan(&format!("approved-proposal-{digest}.json"));
+        private(&path, &raw);
+        row["proposal"] = json!({"path":path,"sha256":digest});
+        row["stage"] = "driving".into();
+        dir.write_receipt(&row);
+        let mut apply = Args::default();
+        apply.set("apply", path.as_os_str().to_owned());
+        apply.set("expected-proposal-sha256", &digest);
+        planning::apply_observed(&ctx, &apply, None, candidate_requirement(&row).unwrap()).unwrap();
+        live(&ctx, &row).unwrap();
+        ctx.owner_id = value::text(&row, "owner_id").into();
+        let mut drive = Args::default();
+        drive.set("to", "codex");
+        drive.set("max-cycles", row["contract"]["max_cycles"].to_string());
+        drive.set("contract-id", &ctx.owner_id);
+        drive.set(
+            "expected-ref",
+            format!("refs/heads/{}", value::text(&row, "branch")),
+        );
+        let tools = |tool: &str| {
+            host.invocations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _, _)| name == tool)
+                .count()
+        };
+        let shown = |out: &Output| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        };
+        drive.set("run-id", "worker-lost");
+        let lost = crate::goal::execute(&ctx, &drive).unwrap();
+        assert_eq!(lost.code, 3, "{}", shown(&lost));
+        let retained = ctx.plan_value().unwrap()["tasks"]["t1"].clone();
+        assert_eq!(retained["state"], "review");
+        let old_base = ctx.git(&["rev-parse", "HEAD"]).unwrap();
+        // Integration advances the work ref outside the candidate's paths.
+        private(&dir.0.join("drift.md"), b"drift\n");
+        git(&dir.0, &["add", "drift.md"]);
+        git(&dir.0, &["commit", "-qm", "base drift"]);
+        let base = ctx.git(&["rev-parse", "HEAD"]).unwrap();
+        assert_ne!(base, old_base);
+
+        drive.set("run-id", "drift-reapply");
+        let gated = crate::goal::execute(&ctx, &drive).unwrap();
+        assert_eq!(gated.code, 3, "{}", shown(&gated));
+        assert_eq!(tools("peer-delegate"), 1, "{}", shown(&gated));
+        let task = ctx.plan_value().unwrap()["tasks"]["t1"].clone();
+        assert_eq!(task["state"], "review", "{}", shown(&gated));
+        assert_eq!(
+            task["candidate_reapply"]["base_sha"],
+            base,
+            "{}",
+            shown(&gated)
+        );
+        let reviews = ctx
+            .rows(PROGRESS)
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                r["kind"] == "autopilot-candidate-review-reserved" && r["owner_id"] == ctx.owner_id
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reviews.len(), 1, "{reviews:?}");
+        assert_eq!(reviews[0]["binding"]["candidate_generation"], 1);
+        assert_eq!(reviews[0]["binding"]["base_sha"], base);
+        assert_eq!(tools("peer-review"), 1);
     }
 
     #[test]

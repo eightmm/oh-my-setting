@@ -639,8 +639,11 @@ pub(crate) fn reapply_record(
             ])?;
             Ok((named, drift))
         });
-    let Ok((named, drift)) = inventory else {
-        return Ok(Err("verifier-drift-unproven"));
+    let (named, drift) = match inventory {
+        Ok(inventory) => inventory,
+        Err(failure) => {
+            return proof_interrupted(source, failure).map(|()| Err("verifier-drift-unproven"));
+        }
     };
     if drift.split(|byte| *byte == 0).any(|raw| {
         let path = Path::new(std::ffi::OsStr::from_bytes(raw));
@@ -654,8 +657,11 @@ pub(crate) fn reapply_record(
     }) {
         return Ok(Err("verifier-drift"));
     }
-    let Ok((_, tree)) = checked_tree(source, &expected.task, base, &expected.patch) else {
-        return Ok(Err("reapply-unproven"));
+    let tree = match checked_tree(source, &expected.task, base, &expected.patch) {
+        Ok((_, tree)) => tree,
+        Err(failure) => {
+            return proof_interrupted(source, failure).map(|()| Err("reapply-unproven"));
+        }
     };
     let old = &expected.value;
     let from = object([
@@ -677,6 +683,24 @@ pub(crate) fn reapply_record(
         ("patch_sha256", old.get("patch").get("sha256").clone()),
         ("reapplied_from", from),
     ])))
+}
+
+/// A reapply proof cut by cancellation (a child exit 130 or the interrupt
+/// flag, which an undeadlined Git proof reports as an ordinary failure) is not
+/// domain unprovability: it propagates as 130 so the caller neither requeues
+/// nor spends budget. `Ok` means `failure` was a genuine proof failure.
+fn proof_interrupted(source: &Plan<'_>, failure: crate::Error) -> Result<()> {
+    if failure.code == 130
+        || source
+            .interrupted
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(crate::Error {
+            code: 130,
+            message: format!("candidate reapply proof interrupted: {}", failure.message),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn current_candidate(source: &Plan<'_>, task_id: &str) -> Result<CandidateBinding> {

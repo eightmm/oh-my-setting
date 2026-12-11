@@ -1886,6 +1886,22 @@ mod tests {
             )
         );
         assert_eq!(run(false, 2, Ok(())), (Ok(true), vec!["requeue:-".into()]));
+        // A re-admission proof cut by cancellation propagates the stop: no
+        // requeue and no further budget check after it.
+        let calls = std::cell::RefCell::new(Vec::<u64>::new());
+        let held = refresh_branch(
+            true,
+            1,
+            &mut |units| {
+                calls.borrow_mut().push(units);
+                Ok(())
+            },
+            &mut || Err(Error::new(130, "candidate reapply proof interrupted")),
+            &mut |_| panic!("cancelled reapply must not requeue"),
+        );
+        let held = held.err().unwrap();
+        assert_eq!((held.reason, held.error.code), ("parent-stopped", 130));
+        assert_eq!(calls.into_inner(), vec![1]);
     }
 
     /// PX-01: a re-admitted candidate on the original lease needs its own

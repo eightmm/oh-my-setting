@@ -781,6 +781,171 @@ fn brief_file_round_trip_and_bounds() {
     assert!(changed.2.contains("does not match batch"), "{changed:?}");
 }
 
+/// Directory of the `git` shim the reapply fixture runs under; a `cancel`
+/// file there makes the Git call whose arguments contain its text exit 130.
+const REAPPLY_GIT_SHIM: &str = "PLAN_REAPPLY_GIT_SHIM";
+
+/// A complete independent PASS proof for `candidate`, shaped like the Peer
+/// producer's: verifier report, seat artifacts and their index rows. Returns
+/// the outcome row and the index bytes that publish it.
+fn pass_proof(
+    r: &Path,
+    candidate: &oms_command_plan::candidate_review::CandidateBinding,
+    run: &str,
+) -> (oms_command_plan::json::Value, Vec<u8>) {
+    use oms_command_plan::candidate_review::{PROOF_DIRECTORY, compatibility_seats, disposition};
+    use oms_command_plan::json::{self, Value, number, object, string};
+    let binding = candidate.evidence();
+    let minimum = candidate.minimum_seats();
+    let snapshot = "e".repeat(64);
+    let yes = || Value::Bool(true);
+    let write = |path: String, bytes: &[u8]| {
+        fs::create_dir_all(r.join(&path).parent().unwrap()).unwrap();
+        fs::write(r.join(&path), bytes).unwrap();
+        object([
+            ("path", string(&path)),
+            ("sha256", string(json::sha(bytes))),
+        ])
+    };
+    let answer = b"No blocking findings.\nGATE: pass\n";
+    let mut rows = Vec::new();
+    let mut seats = Vec::new();
+    let routes = [
+        ("codex", "gpt-5", "openai"),
+        ("agy", "gemini-3-pro", "google"),
+    ];
+    for (n, (provider, model, family)) in routes.into_iter().take(minimum).enumerate() {
+        let artifact = write(format!(".oms/artifacts/{run}-seat-{n}.md"), answer);
+        let seat = |extra: [(&str, Value); 2]| {
+            let mut row = object([
+                ("provider", string(provider)),
+                ("model", string(model)),
+                ("account", string("fixture")),
+                ("launch_failed", Value::Bool(false)),
+                ("family_evidence", string("pinned")),
+            ]);
+            for (key, value) in extra {
+                row.set(key, value).unwrap();
+            }
+            row
+        };
+        let mut indexed = seat([
+            ("artifact", artifact.get("path").clone()),
+            ("artifact_sha256", artifact.get("sha256").clone()),
+        ]);
+        for (key, value) in [
+            ("schema", number(1)),
+            ("event_id", string(format!("{run}-seat-{n}"))),
+            ("kind", string("review")),
+            ("run", string(run)),
+            ("exit", number(0)),
+            ("complete", yes()),
+            ("quality", string("ok")),
+            ("output_start", number(0)),
+            ("output_bytes", number(answer.len())),
+        ] {
+            indexed.set(key, value).unwrap();
+        }
+        rows.push(indexed);
+        let execution = object([
+            ("exit", number(0)),
+            ("complete", yes()),
+            ("cleanup_complete", yes()),
+            ("pre_snapshot_sha256", string(&snapshot)),
+            ("post_snapshot_sha256", string(&snapshot)),
+            ("verdict", string("pass")),
+            ("quality", string("ok")),
+            ("artifact", artifact),
+            ("output_start", number(0)),
+            ("output_bytes", number(answer.len())),
+        ]);
+        seats.push(seat([("family", string(family)), ("execution", execution)]));
+    }
+    let mut verifier = object([
+        ("command_sha256", binding.get("command_sha256").clone()),
+        ("exit", number(0)),
+        ("complete", yes()),
+        ("pre_snapshot_sha256", string(&snapshot)),
+        ("post_snapshot_sha256", string(&snapshot)),
+        ("cleanup_complete", yes()),
+        ("status", string("started")),
+        ("interrupted", Value::Bool(false)),
+    ]);
+    let checked = disposition(candidate, &verifier, minimum, &seats);
+    let compatibility = compatibility_seats(&seats);
+    let seats = Value::Array(seats);
+    let manifest = object([
+        ("minimum_seats", number(minimum)),
+        ("required_seats", seats.clone()),
+    ]);
+    let mut report = verifier.clone();
+    report
+        .set(
+            "seat_manifest_sha256",
+            string(json::hash(&manifest).unwrap()),
+        )
+        .unwrap();
+    report.set("run", string(run)).unwrap();
+    report
+        .set("event_id", binding.get("event_id").clone())
+        .unwrap();
+    let raw = json::encoded(&report).unwrap();
+    let artifact = write(format!(".oms/artifacts/{run}.verify.json"), &raw);
+    verifier.set("artifact", artifact.clone()).unwrap();
+    rows.push(object([
+        ("schema", number(1)),
+        ("event_id", string(format!("{run}-verify"))),
+        ("kind", string("review-verify")),
+        ("run", string(run)),
+        ("operation_id", string(run)),
+        ("provider", string("local")),
+        ("artifact", artifact.get("path").clone()),
+        ("artifact_sha256", artifact.get("sha256").clone()),
+        ("exit", number(0)),
+        ("status", string("started")),
+    ]));
+    let event = format!("{run}-outcome");
+    let document = object([
+        ("schema", number(1)),
+        ("kind", string("candidate-review-proof")),
+        ("outcome_event_id", string(&event)),
+        ("run", string(run)),
+        ("binding", binding.clone()),
+        ("verifier", verifier),
+        ("minimum_seats", number(minimum)),
+        ("required_seats", seats),
+        ("disposition", checked.evidence()),
+    ]);
+    let raw = json::encoded(&document).unwrap();
+    let proof = write(format!("{PROOF_DIRECTORY}/{}.json", json::sha(&raw)), &raw);
+    let code = number(checked.disposition.exit());
+    let outcome = object([
+        ("schema", number(1)),
+        ("event_id", string(&event)),
+        ("kind", string("review-outcome")),
+        ("task_id", binding.get("task_id").clone()),
+        ("operation_id", string(run)),
+        ("provider", string("local")),
+        ("exit", code.clone()),
+        (
+            "review",
+            object([
+                ("candidate", candidate.candidate()),
+                ("gate_verify_exit", number(0)),
+                ("seats", compatibility),
+                ("overall", code),
+                ("proof", proof),
+            ]),
+        ),
+    ]);
+    rows.push(outcome.clone());
+    let bytes = rows
+        .iter()
+        .flat_map(|row| json::encoded(row).unwrap())
+        .collect();
+    (outcome, bytes)
+}
+
 /// PX-01: Plan re-admits an exact retained patch on a drifted descendant base
 /// under a fresh candidate identity, or changes nothing when it cannot prove it.
 fn reapply_on_drift(
@@ -935,14 +1100,33 @@ fn reapply_on_drift(
     fs::write(plan_path, &owned).unwrap();
     git(r, &["reset", "-q", "--hard", &old_base]);
 
+    // A real independent PASS proof bound to generation 0, accepted on the
+    // original base (positive control for the non-reuse checks below).
+    use oms_command_plan::candidate_review::{
+        Disposition, Phase, review_gate, validate_candidate_review,
+    };
+    let index = r.join(".oms/artifacts/index.jsonl");
+    let rows = fs::read(&index).unwrap();
+    let delegate = oms_command_plan::storage::rows(&rows)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.get("event_id") == old.evidence().get("event_id"))
+        .unwrap();
+    let (pass, proof_rows) = pass_proof(r, &old, "op-review-gen0");
+    let mut with_pass = rows.clone();
+    with_pass.extend(&proof_rows);
+    fs::write(&index, &with_pass).unwrap();
+    let accepted = validate_candidate_review(&plan, &old, &pass, Phase::BeforeAcceptance).unwrap();
+    assert_eq!(accepted.disposition, Disposition::Pass);
+    review_gate(&plan, "t1", &delegate).unwrap();
+    fs::write(&index, &rows).unwrap();
+
     // Clean drift: a fresh candidate identity linked to the original. An
     // outcome for the original bytes without its proof fails closed first.
     fs::write(r.join("b.txt"), "drift").unwrap();
     git(r, &["add", "b.txt"]);
     git(r, &["commit", "-qm", "clean drift"]);
     let base = head();
-    let index = r.join(".oms/artifacts/index.jsonl");
-    let rows = fs::read(&index).unwrap();
     let old_outcome = json::object([
         ("schema", json::number(1)),
         ("kind", json::string("review-outcome")),
@@ -955,7 +1139,26 @@ fn reapply_on_drift(
     fs::write(&index, &with_old).unwrap();
     assert!(readmit(&base).is_err());
     assert_eq!(fs::read(plan_path).unwrap(), owned);
-    fs::write(&index, &rows).unwrap();
+    // The generation-0 PASS proof permits the exact re-admission.
+    fs::write(&index, &with_pass).unwrap();
+    // Cancellation (a Git child exiting 130) during the drift inventory or
+    // the reapply tree proof is not unprovability: it propagates as 130 with
+    // no refusal reason for a requeue, and nothing changes.
+    let shim = PathBuf::from(std::env::var_os(REAPPLY_GIT_SHIM).expect("reapply Git shim"));
+    for cut in [
+        format!("-z {old_base} {base} --"),
+        format!("read-tree {base}"),
+    ] {
+        fs::write(shim.join("cancel"), &cut).unwrap();
+        let cancelled = readmit(&base);
+        fs::remove_file(shim.join("cancel")).unwrap();
+        assert_eq!(
+            cancelled.as_ref().map_err(|e| e.code),
+            Err(130),
+            "{cut} {cancelled:?}"
+        );
+        assert_eq!(fs::read(plan_path).unwrap(), owned);
+    }
     readmit(&base).unwrap().unwrap();
     let fresh = expected_candidate(&plan, "t1").unwrap();
     let (old_v, new_v) = (old.evidence(), fresh.evidence());
@@ -998,16 +1201,26 @@ fn reapply_on_drift(
             .iter()
             .any(|h| h.text("reason") == "base-reapply")
     );
-    // The original proof cannot select the fresh candidate, and an outcome
-    // for the earlier generation does not block its first reservation.
-    fs::write(&index, &with_old).unwrap();
+    // The generation-0 PASS proof (still indexed) does not accept generation
+    // 1: no passing gate, its outcome is not selectable, and the fresh
+    // candidate still requires its own first review reservation.
+    let refused = review_gate(&plan, "t1", &delegate).unwrap_err().message;
+    assert!(refused.contains("lacks a passing review gate"), "{refused}");
+    assert!(validate_candidate_review(&plan, &fresh, &pass, Phase::BeforeAcceptance).is_err());
     oms_command_plan::candidate_review::require_no_review_outcome(&plan, &fresh).unwrap();
     oms_command_plan::candidate_review::require_unreviewed(&plan, &fresh).unwrap();
+    // Only a proof bound to generation 1 itself passes its gate.
+    let (_, fresh_proof) = pass_proof(r, &fresh, "op-review-gen1");
+    let mut with_fresh_pass = with_pass.clone();
+    with_fresh_pass.extend(&fresh_proof);
+    fs::write(&index, &with_fresh_pass).unwrap();
+    review_gate(&plan, "t1", &delegate).unwrap();
+    fs::write(&index, &with_pass).unwrap();
     let mut fresh_outcome = old_outcome.clone();
     fresh_outcome
         .set("review", json::object([("candidate", fresh.candidate())]))
         .unwrap();
-    let mut with_fresh = with_old.clone();
+    let mut with_fresh = with_pass.clone();
     with_fresh.extend(json::encoded(&fresh_outcome).unwrap());
     fs::write(&index, &with_fresh).unwrap();
     assert!(oms_command_plan::candidate_review::require_no_review_outcome(&plan, &fresh).is_err());
@@ -1059,6 +1272,43 @@ fn reapply_on_drift(
 #[test]
 fn delegate_binding_keeps_the_issued_lease_and_fences_native_review() {
     if isolated("delegate_binding_keeps_the_issued_lease_and_fences_native_review") {
+        return;
+    }
+    if std::env::var_os(REAPPLY_GIT_SHIM).is_none() {
+        // Rerun under a pass-through `git` shim the reapply fixture can arm to
+        // cancel one exact Git call (exit 130).
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Tmp::new();
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("git"))
+            .find(|path| path.is_file())
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let script = format!(
+            "#!/bin/sh\nif [ -f \"${{0%/*}}/cancel\" ]; then case \"$*\" in *\"$(cat \"${{0%/*}}/cancel\")\"*) exit 130;; esac; fi\nexec '{}' \"$@\"\n",
+            real.to_str().unwrap().replace('\'', "'\\''")
+        );
+        fs::write(fixture.0.join("git"), script).unwrap();
+        fs::set_permissions(fixture.0.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "delegate_binding_keeps_the_issued_lease_and_fences_native_review",
+            "--nocapture",
+        ]);
+        command.env(REAPPLY_GIT_SHIM, &fixture.0).env(
+            "PATH",
+            format!("{}:{}", fixture.0.display(), std::env::var("PATH").unwrap()),
+        );
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        print!("{}", String::from_utf8_lossy(&output.stdout));
         return;
     }
     use json::{number, object, string};
