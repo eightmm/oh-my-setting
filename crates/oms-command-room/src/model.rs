@@ -77,6 +77,28 @@ pub fn safe_room_path(value: &str) -> bool {
         && !value.contains(['\\', ':'])
         && value.split('/').all(|p| !matches!(p, "" | "." | ".."))
 }
+/// Completion notice text for a validated `call-result` event. It is a pure
+/// function of the sealed event, so a replay is byte-identical, and it starts
+/// with `Call exit=N` for the status projection.
+pub fn call_notice_text(event: &Value) -> String {
+    let mut text = format!(
+        "Call exit={} task={} role={} verify={}",
+        event["exit"].as_i64().unwrap_or_default(),
+        event.text("task_id"),
+        event.text("role"),
+        event.text("verify_status"),
+    );
+    if let Some(code) = event["verify_exit"].as_i64() {
+        text.push_str(&format!(" verify_exit={code}"));
+    }
+    if event.flag("needs_review") {
+        text.push_str(" needs_review");
+    }
+    if !event.text("artifact").is_empty() {
+        text.push_str(&format!(" artifact={}", event.text("artifact")));
+    }
+    text
+}
 pub fn model_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 160
