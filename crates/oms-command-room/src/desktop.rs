@@ -120,13 +120,20 @@ impl Room<'_> {
         }
         // A terminal panel attempt supersedes its Room's still-joined display
         // membership. Read the full producer projection, outside the dashboard's recent window.
+        // A resumed owner keeps its terminal predecessors while its one bound
+        // attempt is live; Room admits only one live attempt per participant.
+        let resumed = member(room, room.text("owner")).is_ok_and(|p| !p["attempt"].is_null());
+        let (mut ended, mut live) = (false, false);
         for attempt in panel_mains {
-            if attempt.terminal
-                && attempt.participant == room.text("owner")
+            if attempt.participant == room.text("owner")
                 && self.same_room(attempt.room, room.text("id"))?
             {
-                return Ok(result);
+                ended |= attempt.terminal;
+                live |= !attempt.terminal;
             }
+        }
+        if ended && (!resumed || !live) {
+            return Ok(result);
         }
         result.set("conversationBinding", "matched");
         result.set(
@@ -478,24 +485,12 @@ impl Room<'_> {
         consumer: &str,
         operations: &dyn crate::OperationsRead,
     ) -> Result<Value> {
-        let attempts = || {
-            operations
-                .attempts()
-                .iter()
-                .filter(|a| a.tool == "panel-main")
-                .map(|a| ConversationPanelAttempt {
-                    room: a.refs.text("panel_room_id"),
-                    participant: a.refs["panel_room_participant"]
-                        .as_str()
-                        .unwrap_or(&a.attempt_id),
-                    terminal: a.terminal,
-                })
-        };
         let same_owner = |found: &Value| {
             found.text("conversationBinding") == "matched"
                 && found["conversationMain"].text("room") == id
         };
-        let mut found = self.conversation_main(consumer, attempts())?;
+        // Panel lifecycle is applied below to the exact Room by attempt ID.
+        let mut found = self.conversation_main(consumer, [])?;
         if same_owner(&found) && found["conversationMain"].flag("incomplete") {
             // Spend the larger budget only to recheck this positively observed Room.
             // A pointer or an incomplete second census cannot establish uniqueness.
@@ -503,9 +498,8 @@ impl Room<'_> {
             if incomplete {
                 return Err(Error::new("room_inventory_incomplete"));
             }
-            found = self.match_conversation_main(consumer, attempts(), &rooms, false)?;
+            found = self.match_conversation_main(consumer, [], &rooms, false)?;
         }
-        operations.check()?;
         if !same_owner(&found) {
             return Err(Error::new("conversation is not the owner of this Room"));
         }
@@ -519,10 +513,38 @@ impl Room<'_> {
             || viewer.text("consumer") != consumer
             || viewer.text("provider") != "codex"
             || viewer.text("role") != "main"
+            || self.owner_retired(&room, operations.attempts())?
         {
             return Err(Error::new("conversation is not the owner of this Room"));
         }
+        operations.check()?;
         Ok(room)
+    }
+
+    /// Whether panel lifecycle retires `room`'s owner: a terminal panel Main
+    /// attempt for that participant in this Room. After an explicit resume
+    /// only the attempt the owner is bound to now counts, and it must be live;
+    /// its terminal predecessors under the same participant do not veto.
+    pub(crate) fn owner_retired(&self, room: &Value, attempts: &[crate::Attempt]) -> Result<bool> {
+        let owner = room.text("owner");
+        let bound = member(room, owner).map_or("", |p| p.text("attempt"));
+        let mut live = bound.is_empty();
+        for a in attempts.iter().filter(|a| a.tool == "panel-main") {
+            if a.refs["panel_room_participant"]
+                .as_str()
+                .unwrap_or(&a.attempt_id)
+                != owner
+                || !bound.is_empty() && a.attempt_id != bound
+                || !self.same_room(a.refs.text("panel_room_id"), room.text("id"))?
+            {
+                continue;
+            }
+            if a.terminal {
+                return Ok(true);
+            }
+            live = true;
+        }
+        Ok(!live)
     }
 
     /// A slot is private to this physical repository, Room and native Main.

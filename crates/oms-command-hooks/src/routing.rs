@@ -1004,7 +1004,9 @@ fn collaboration_mode(v: &Value, repo: &Path, ctx: &Context<'_>, prompt: bool) -
     } else {
         ""
     };
-    let (delta, state) = match room.deliver(&id, &who, &member, after, 65536, 80) {
+    // The fence is this process's own attempt, never one read from the Room.
+    let attempt = env("OMS_PANEL_MAIN_ATTEMPT");
+    let (delta, state) = match room.deliver(&id, &who, &member, &attempt, after, 65536, 80) {
         Ok(Some(delivered)) => delivered,
         Ok(None) => return String::new(),
         Err(_) => {

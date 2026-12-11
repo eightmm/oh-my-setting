@@ -696,19 +696,8 @@ impl Room<'_> {
                     };
                     self.validate_desktop_assignment(&state, e, text, consumer)?;
                     let guard = self.operations()?;
-                    for a in guard
-                        .attempts()
-                        .iter()
-                        .filter(|a| a.terminal && a.tool == "panel-main")
-                    {
-                        if a.refs["panel_room_participant"]
-                            .as_str()
-                            .unwrap_or(&a.attempt_id)
-                            == state.text("owner")
-                            && self.same_room(a.refs.text("panel_room_id"), room_id)?
-                        {
-                            return Err(Error::new("conversation is not the owner of this Room"));
-                        }
+                    if self.owner_retired(&state, guard.attempts())? {
+                        return Err(Error::new("conversation is not the owner of this Room"));
                     }
                     guard.check()?;
                     proofs.push(guard);

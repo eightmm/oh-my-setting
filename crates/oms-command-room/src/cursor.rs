@@ -115,27 +115,32 @@ impl Room<'_> {
     }
     /// Deliver to a participant selected earlier, from one fresh snapshot.
     ///
-    /// `binding` is the selected participant record. Delivery is withheld
-    /// (`None`) when the room moved or that enrollment, native consumer,
-    /// provider, role or resumed attempt no longer matches; the caller must not advance its
-    /// cursor then. The returned projection is the one the turns were sliced
-    /// from; callers filter and fence their cursor with it, never an older one.
+    /// `binding` is the selected participant record and `attempt` the panel
+    /// Main attempt the caller itself runs under (empty outside a panel Main).
+    /// Delivery is withheld (`None`) when the room moved, that enrollment,
+    /// native consumer, provider or role no longer matches, or the fresh
+    /// snapshot binds the participant to a resumed attempt other than
+    /// `attempt`; the caller must not advance its cursor then. The returned
+    /// projection is the one the turns were sliced from; callers filter and
+    /// fence their cursor with it, never an older one.
+    #[allow(clippy::too_many_arguments)]
     pub fn deliver(
         &self,
         id: &str,
         who: &str,
         binding: &Value,
+        attempt: &str,
         after: &str,
         budget: usize,
         limit: usize,
     ) -> Result<Option<(Value, Value)>> {
-        self.updates_at(id, who, Some(binding), after, budget, limit)
+        self.updates_at(id, who, Some((binding, attempt)), after, budget, limit)
     }
     fn updates_at(
         &self,
         id: &str,
         who: &str,
-        binding: Option<&Value>,
+        binding: Option<(&Value, &str)>,
         after: &str,
         budget: usize,
         limit: usize,
@@ -168,7 +173,9 @@ impl Room<'_> {
             Err(_) if binding.is_some() => return Ok(None),
             Err(e) => return Err(e),
         };
-        if binding.is_some_and(|b| {
+        // A resumed participant delivers only to the attempt it is bound to now;
+        // a previous attempt sharing the native session gets nothing.
+        if binding.is_some_and(|(b, attempt)| {
             [
                 "participant",
                 "seq",
@@ -179,6 +186,7 @@ impl Room<'_> {
             ]
             .iter()
             .any(|k| b[*k] != p[*k])
+                || !p["attempt"].is_null() && p.text("attempt") != attempt
         }) {
             return Ok(None);
         }

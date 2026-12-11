@@ -417,7 +417,7 @@ fn resume_scenario(repo: &Repo, id: &str) {
     success(resume());
     assert_eq!(log(id).unwrap(), after, "a replayed resume appended");
     assert!(
-        room.deliver(id, "main", &stale, "", 65536, 50)
+        room.deliver(id, "main", &stale, "attempt-2", "", 65536, 50)
             .unwrap()
             .is_none(),
         "the old session's selection delivered after the resume"
@@ -427,14 +427,32 @@ fn resume_scenario(repo: &Repo, id: &str) {
     let bound = oms_command_room::participant(&fresh, "main").unwrap();
     assert_eq!(bound.text("attempt"), "attempt-2");
     assert_eq!(bound["seq"], bound["initial_seq"], "the enrollment changed");
+    // The previous attempt shares the participant and native session, yet a
+    // selection made after the rebind still delivers nothing to it.
+    for caller in ["main", ""] {
+        assert!(
+            room.deliver(id, "main", bound, caller, "", 65536, 50)
+                .unwrap()
+                .is_none(),
+            "attempt {caller:?} received the resumed Main's mail"
+        );
+    }
     let (delta, state) = room
-        .deliver(id, "main", bound, "", 65536, 50)
+        .deliver(id, "main", bound, "attempt-2", "", 65536, 50)
         .unwrap()
         .unwrap();
     assert_eq!(turn_ids(&delta), ["m-unread", "m-all"]);
     assert_eq!(state.text("owner"), "main");
     let (again, _) = room
-        .deliver(id, "main", bound, delta.text("cursor"), 65536, 50)
+        .deliver(
+            id,
+            "main",
+            bound,
+            "attempt-2",
+            delta.text("cursor"),
+            65536,
+            50,
+        )
         .unwrap()
         .unwrap();
     assert!(again.list("turns").is_empty(), "delivered twice");
@@ -466,6 +484,115 @@ fn resume_scenario(repo: &Repo, id: &str) {
             .list("turns")
             .is_empty()
     );
+    // A second resume moves delivery from attempt-2 to attempt-3 only.
+    success(run(
+        repo,
+        &[
+            "send",
+            "--id",
+            &next,
+            "--participant",
+            "peer",
+            "--to",
+            "main",
+            "--text",
+            "after",
+            "--message-id",
+            "m-late",
+            "--json",
+        ],
+    ));
+    let second = [
+        attempt("main", true, "resume-session-1"),
+        attempt("attempt-2", true, "resume-session-2"),
+        attempt("attempt-3", false, "resume-session-3"),
+    ];
+    let rebound = success(run_with_services(
+        &args(&[
+            "bind",
+            "--id",
+            &next,
+            "--participant",
+            "main",
+            "--native-session",
+            "resume-session-3",
+            "--attempt",
+            "attempt-3",
+            "--json",
+        ]),
+        &repo.0,
+        &STOP,
+        &FixtureServices(&second),
+    ));
+    assert_eq!(rebound.text("replaces"), "attempt-2");
+    let (_, now) = room.selected(None, Some(&next), Some("main")).unwrap();
+    let now = now.unwrap();
+    let bound = oms_command_room::participant(&now, "main").unwrap();
+    assert_eq!(bound.text("attempt"), "attempt-3");
+    for caller in ["main", "attempt-2"] {
+        assert!(
+            room.deliver(&next, "main", bound, caller, "", 65536, 50)
+                .unwrap()
+                .is_none(),
+            "superseded attempt {caller} received mail"
+        );
+    }
+    let (late, _) = room
+        .deliver(&next, "main", bound, "attempt-3", "", 65536, 50)
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn_ids(&late), ["m-late"]);
+    // Desktop ownership follows the bound attempt: terminal predecessors under
+    // the same participant veto neither the lookup nor the writer-side check,
+    // while the bound attempt's own end still does.
+    let assign = |lifecycle: &[oms_command_room::Attempt]| {
+        run_with_services(
+            &args(&[
+                "desktop-assign",
+                "--id",
+                &next,
+                "--conversation-digest",
+                &session_digest("resume-session-3"),
+                "--request",
+                "4d6acd01-bd18-4567-bf69-ea05fb048b27",
+                "--provider",
+                "claude",
+                "--label",
+                "Find callers",
+                "--text",
+                "task",
+            ]),
+            &repo.0,
+            &STOP,
+            &FixtureServices(lifecycle),
+        )
+    };
+    let ended = [
+        attempt("main", true, "resume-session-1"),
+        attempt("attempt-2", true, "resume-session-2"),
+        attempt("attempt-3", true, "resume-session-3"),
+    ];
+    let shown = |lifecycle: &[oms_command_room::Attempt]| {
+        let mains = lifecycle
+            .iter()
+            .map(|a| oms_command_room::ConversationPanelAttempt {
+                room: a.refs.text("panel_room_id"),
+                participant: "main",
+                terminal: a.terminal,
+            })
+            .collect::<Vec<_>>();
+        room.conversation_main(&session_digest("resume-session-3"), mains)
+            .unwrap()
+            .text("conversationBinding")
+            .to_owned()
+    };
+    assert_eq!(shown(&second), "matched");
+    assert_eq!(shown(&ended), "unconfirmed");
+    assert_eq!(assign(&ended).0, 2, "an ended bound attempt kept ownership");
+    assert_eq!(assign(&second[..2]).0, 2, "a missing bound attempt kept it");
+    let assigned = success(assign(&second));
+    assert_eq!(assigned.text("status"), "assigned");
+    assert!(assigned.flag("fresh"));
 }
 /// A seal must refuse while the successor copy misses predecessor changes.
 fn seal_refused(room: &oms_command_room::Room<'_>, repo: &Repo, id: &str, who: &str, next: &str) {

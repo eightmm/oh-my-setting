@@ -2963,8 +2963,51 @@ fn thread_state_path(repo: &Path, sid: &str) -> PathBuf {
     repo.join(format!(".oms/hooks/sessions/{}.thread.json", &digest[..32]))
 }
 
+const PROBE_DIR: &str = "OMS_TEST_HOOK_PROBE_DIR";
+const PROBE_STDIN: &str = "OMS_TEST_HOOK_PROBE_STDIN";
+const PROBE_MARK: &str = "\u{1e}probe\u{1e}";
+/// Run the prompt hook in a child process that runs under Main `attempt`.
+fn hook_as(dir: &Path, attempt: &str, stdin: &str) -> String {
+    let out = Command::new(std::env::current_exe().expect("test exe"))
+        .args([
+            "--exact",
+            "syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(PROBE_DIR, dir)
+        .env(PROBE_STDIN, stdin)
+        .env("OMS_PANEL_MAIN_ATTEMPT", attempt)
+        .output()
+        .expect("spawn hook probe");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    stdout
+        .split(PROBE_MARK)
+        .nth(1)
+        .expect("probe output")
+        .to_owned()
+}
+
 #[test]
 fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
+    if let Some(dir) = std::env::var_os(PROBE_DIR) {
+        // One hook call under this child's own OMS_PANEL_MAIN_ATTEMPT.
+        let dir = PathBuf::from(dir);
+        strip_group_world_write(&dir);
+        let stdin = std::env::var(PROBE_STDIN).unwrap();
+        let (code, out, _) = run_hook(
+            "skill-router",
+            &[],
+            stdin.as_bytes(),
+            &dir,
+            &dir,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(code, 0);
+        print!("{PROBE_MARK}{}{PROBE_MARK}", String::from_utf8_lossy(&out));
+        return;
+    }
     if !clean_env_child(
         "syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt",
         &[],
@@ -3298,8 +3341,17 @@ fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
         &ResumeServices(&lifecycle),
     );
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
-    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid4).as_bytes());
-    assert_eq!(code, 0, "stderr: {err}");
+    // The previous attempt shares the native session but starts after the
+    // rebind: it gets nothing and leaves the shared cursor alone.
+    let payload = prompt_payload(sid4);
+    let withheld = |attempt: &str| {
+        let cursor = fs::read(&marker4).unwrap();
+        let out = hook_as(tmp.path(), attempt, &payload);
+        assert!(!out.contains("-mail"), "attempt {attempt} got mail: {out}");
+        assert_eq!(fs::read(&marker4).unwrap(), cursor, "{attempt} moved it");
+    };
+    withheld("main");
+    let out = hook_as(tmp.path(), "attempt-2", &payload);
     assert_eq!(out.matches("| resumed-mail").count(), 1, "{out}");
     assert!(
         !out.contains("early-mail"),
@@ -3307,9 +3359,37 @@ fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
     );
     assert!(!out.contains("acked-mail"), "acked mail redelivered: {out}");
     assert!(out.contains("--participant main"), "{out}");
-    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid4).as_bytes());
-    assert_eq!(code, 0, "stderr: {err}");
+    let out = hook_as(tmp.path(), "attempt-2", &payload);
     assert!(!out.contains("resumed-mail"), "delivered twice: {out}");
+    // A second resume on the same native session moves delivery to attempt-3.
+    send("second-mail");
+    let lifecycle = [
+        attempt("main", true),
+        attempt("attempt-2", true),
+        attempt("attempt-3", false),
+    ];
+    let resume = resume
+        .iter()
+        .map(|a| {
+            if a == "attempt-2" {
+                "attempt-3".into()
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    let (code, _, err) = oms_command_room::run_with_services(
+        &resume,
+        &repo,
+        &AtomicBool::new(false),
+        &ResumeServices(&lifecycle),
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    withheld("attempt-2");
+    withheld("main");
+    let out = hook_as(tmp.path(), "attempt-3", &payload);
+    assert_eq!(out.matches("| second-mail").count(), 1, "{out}");
+    assert!(!out.contains("resumed-mail"), "{out}");
 }
 
 struct ResumeOperations<'a>(&'a [oms_command_room::Attempt]);

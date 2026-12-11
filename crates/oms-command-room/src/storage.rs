@@ -673,7 +673,8 @@ impl Store {
         Self::acquire(&lock, stop)
     }
     /// One participant's delivery lock, keyed by its id across this store's
-    /// rooms. Taken before any Room writer lock.
+    /// rooms. Taken before any Room writer lock; a hook takes its session
+    /// cursor lock first.
     pub fn delivery_lock(
         &self,
         who: &str,

@@ -37,18 +37,24 @@ attempt. Under the participant's delivery lock and then the Room append lock it
 validates the current binding, the exact terminal previous attempt and one newer
 working attempt for this participant, Room and provider, each with its session
 digest. The operations guard remains pinned through publication. Joined
-descendants refuse the resume. Unread mail then reaches the resumed session once,
-acknowledged mail stays consumed, and a selection made for the old session
-delivers nothing. Replay is idempotent and a rollover carries the binding. This
+descendants refuse the resume. Unread mail then reaches the resumed attempt once,
+acknowledged mail stays consumed, and the previous attempt delivers nothing even
+though it shares the participant and native session. Replay is idempotent and a
+rollover carries the binding. Desktop assignment ownership then follows the bound
+attempt alone: its terminal predecessors do not veto, while its own end or absence
+does. Plan accepts the resume `bind` as the participant's canonical lineage. This
 release proof grants no usage settlement, whole-tree cleanup, team admission or
 publication authority. Stored `main-resume` events, which moved the Main to a new
 participant, stay readable; new ones are refused.
 
 Delivery reads one fresh snapshot of the resolved Room. `deliver` rechecks the
 selected participant's enrollment, native consumer, provider, role and resumed
-attempt there and withholds delivery, without a cursor, when any changed; the
-hook holds the participant's delivery lock from that snapshot through cursor
-publication. Normal delivery settles a sealed rollover first and refuses an
+attempt there and withholds delivery, without a cursor, when any changed or when
+a resumed participant is bound to an attempt other than the caller's own
+`OMS_PANEL_MAIN_ATTEMPT`. The hook holds the participant's delivery lock from that
+snapshot through cursor publication. Locks are always taken in one order: the
+session cursor lock, then the participant delivery lock, then the Room writer
+lock. Normal delivery settles a sealed rollover first and refuses an
 uncarried successor; `show --exact` still reads it. A rollover seals only after
 the successor reflects the predecessor as read under its writer lock.
 
