@@ -1267,6 +1267,64 @@ impl Worktree {
     }
 }
 
+const CARRIED: [&str; 4] = [
+    "carried-patch",
+    "carried-patch-sha256",
+    "carried-patch-base",
+    "carried-patch-attempt",
+];
+const CARRIED_LIMIT: usize = 16 * 1024 * 1024;
+
+/// A panel continuation's retained patch: the exact bytes named by their
+/// digest, within scope, for a standalone write delegation only. Validated
+/// before any worktree exists.
+fn carried_patch(
+    args: &Args,
+    scope: &[String],
+    repo: &Path,
+    read: bool,
+    planned: bool,
+    context: &Context<'_>,
+) -> Result<Option<Vec<u8>>> {
+    if !CARRIED.iter().any(|key| args.has(key)) {
+        return Ok(None);
+    }
+    if !CARRIED
+        .iter()
+        .all(|key| args.has(key) && !args.get(key).is_empty())
+    {
+        return fail("--carried-patch requires --carried-patch-sha256, -base and -attempt");
+    }
+    if read || planned || args.has("interactive") || args.has("context-manifest") {
+        return fail(
+            "--carried-patch seeds only a standalone write delegation without --interactive or --context-manifest",
+        );
+    }
+    let base = args.get("carried-patch-base");
+    if !(7..=64).contains(&base.len())
+        || !base
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !storage::identifier(args.get("carried-patch-attempt"))
+    {
+        return fail("--carried-patch-base and -attempt must be a Git object id and attempt id");
+    }
+    let bytes = storage::file(&args.path("carried-patch", context.cwd))?;
+    if bytes.is_empty() || bytes.len() > CARRIED_LIMIT {
+        return fail("carried patch is empty or exceeds 16 MiB");
+    }
+    if storage::hash(&bytes) != args.get("carried-patch-sha256") {
+        return fail("carried patch bytes do not match --carried-patch-sha256");
+    }
+    if seed_paths(&bytes, repo, context)?
+        .iter()
+        .any(|name| protected_or_out_of_scope(name, None, scope, true))
+    {
+        return fail("carried patch changes a protected or out-of-scope path");
+    }
+    Ok(Some(bytes))
+}
+
 pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     safety::parent()?;
     let requested_repo = args.path("repo", context.cwd);
@@ -1349,6 +1407,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             return fail("retained candidate changes a protected or out-of-scope path");
         }
     }
+    let carried = carried_patch(args, &scope, &repo, read, plan.is_some(), context)?;
     let brief_issues = lint(&question);
     if args.has("strict-brief") && !brief_issues.is_empty() {
         return fail(format!("brief lacks {}", brief_issues.join(", ")));
@@ -1458,6 +1517,15 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             return fail("role profile could not be resolved");
         }
         prompt.push_layer("contract", &String::from_utf8_lossy(&bytes));
+    }
+    if carried.is_some() {
+        prompt.push_layer(
+            "framing",
+            &format!(
+                "\nThe checkout already holds the retained patch of prior attempt {} as uncommitted edits. Continue from it; the result is the whole change from base.\n",
+                args.get("carried-patch-attempt")
+            ),
+        );
     }
     if let Some(seed) = plan.as_ref().and_then(|bound| bound.seed()) {
         prompt.push_layer(
@@ -1611,6 +1679,21 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     } else {
         None
     };
+    if let Some(bytes) = &carried {
+        // `git apply` is atomic: a refused patch leaves the new checkout pristine.
+        if let Err(error) = process::git_input(
+            context,
+            &worktree.path,
+            &["apply", "--binary", "--whitespace=nowarn"],
+            Some(bytes.clone()),
+        ) {
+            let _ = worktree.remove(context);
+            return fail(format!(
+                "carried patch does not apply to {base}; no worker started: {}",
+                error.message
+            ));
+        }
+    }
     let mut attempt_refs = obj([
         ("artifact", artifact.to_string_lossy().into_owned().into()),
         ("patch", patch.to_string_lossy().into_owned().into()),
@@ -1973,10 +2056,16 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             ],
         )?;
         let seeded = plan.as_ref().is_some_and(|bound| bound.seed().is_some());
-        let mut diff = vec!["diff", "--cached", "--name-only", "-z", &base, "--"];
-        if seeded {
-            diff.insert(2, "--no-renames");
-        }
+        // Both sides of a rename or copy are checked, not only its destination.
+        let diff = [
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &base,
+            "--",
+        ];
         let names = process::git(context, &worktree.path, &diff)?;
         for name in names.split(|b| *b == 0).filter(|s| !s.is_empty()) {
             let name = std::str::from_utf8(name)
@@ -2266,6 +2355,10 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                 index.set("outcome_round", V::Num(outcome_round.to_string()));
             }
         }
+    }
+    if carried.is_some() {
+        index.set("carried_patch_sha256", args.get("carried-patch-sha256"));
+        index.set("carried_patch_attempt", args.get("carried-patch-attempt"));
     }
     peer::index(&repo, &index, context)?;
     // A read-only result has nothing to admit, so once its index row is written
