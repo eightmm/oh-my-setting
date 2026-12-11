@@ -251,23 +251,28 @@ pub fn log<T>(
     use std::os::unix::fs::MetadataExt;
     relative(path)?;
     let anchor = root(repo)?;
+    // Resolved before any wait: a diverted store is refused, not waited on.
+    let store = log_store_lock(anchor.physical_root(), path)?;
     let mut settings =
         oms_lock::Settings::from_env().map_err(|_| Error::new(2, "invalid lock settings"))?;
     settings.cwd = anchor.physical_root().to_owned();
     let timeout = settings.timeout;
     let lock = oms_lock::Lock::for_file(&anchor.physical_root().join(path), settings)
         .map_err(|_| Error::new(2, "cannot derive log lock"))?;
+    // Bridge order: legacy, then store; both waits share one deadline.
     let deadline = Instant::now();
-    let guard = loop {
+    let acquire = |lock: &oms_lock::Lock| loop {
         check(interrupted)?;
         match lock.try_acquire() {
-            Ok(guard) => break guard,
+            Ok(guard) => return Ok(guard),
             Err(oms_lock::Error::Busy) if deadline.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(20))
             }
             Err(error) => return Err(Error::new(error.exit_code(), "cannot acquire log lock")),
         }
     };
+    let legacy = acquire(&lock)?;
+    let guard = crate::delegate::BridgeLocks::new(legacy, acquire(&store)?);
     check(interrupted)?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut directory = fs::open(anchor.physical_root(), flags, Mode::empty())
@@ -344,6 +349,36 @@ pub fn log<T>(
         .check()
         .map_err(|_| Error::new(2, "log lock ownership changed after append"))?;
     Ok(value)
+}
+/// The store lock for one log, `<physical parent>/.oms-locks/file-<sha256(leaf)>`,
+/// independent of `OMS_LOCK_DIR`, TMPDIR, HOME and PATH, so writers of one log
+/// (`.oms/artifacts/index.jsonl` among them) exclude each other across launch
+/// environments. Any other writer of the same file must use this key.
+fn log_store_lock(physical: &Path, path: &Path) -> Result<oms_lock::Lock> {
+    use std::os::unix::ffi::OsStrExt;
+    let unsafe_dir = || Error::new(2, "unsafe log directory");
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| Error::new(2, "missing log name"))?;
+    let store = physical.join(path.parent().unwrap_or(Path::new("")));
+    // `for_store` canonicalizes a regular file or link without complaint;
+    // refuse them here, without following links or creating anything.
+    let mut current = physical.to_owned();
+    for part in path.parent().into_iter().flat_map(Path::components) {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            _ => return Err(unsafe_dir()),
+        }
+    }
+    let key = format!("file-{}", hash(leaf.as_bytes()));
+    let lock = oms_lock::Lock::for_store(&store, &key, oms_lock::Mode::Flock)
+        .map_err(|_| Error::new(2, "cannot derive log lock"))?;
+    if lock.path() != store.join(".oms-locks").join(&key) {
+        return Err(unsafe_dir());
+    }
+    Ok(lock)
 }
 fn checkout_path(context: &crate::Context<'_>, path: &Path) -> Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;

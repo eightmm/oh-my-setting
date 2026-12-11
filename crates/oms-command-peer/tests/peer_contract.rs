@@ -10442,6 +10442,75 @@ fn delegate_replay_settles_an_interrupted_review_from_its_indexed_result_once() 
     );
 }
 
+/// Two writers of the shared artifact index under different `OMS_LOCK_DIR`
+/// values exclude each other: while one holds the log the other times out
+/// busy, then appends after it, so no row is lost or torn.
+#[test]
+fn index_appends_under_different_lock_dirs_serialise() {
+    const NAME: &str = "index_appends_under_different_lock_dirs_serialise";
+    // Set only in the re-executed writer, which names the first writer's repo.
+    const REPO: &str = "OMS_TEST_INDEX_REPO";
+    const EXPECT: &str = "OMS_TEST_INDEX_EXPECT";
+    let index = Path::new(".oms/artifacts/index.jsonl");
+    isolated(NAME, || {
+        if let Some(repo) = std::env::var_os(REPO) {
+            let written = oms_command_peer::storage::log(Path::new(&repo), index, &STOP, |_, _| {
+                Ok((b"{\"id\":\"elsewhere\"}\n".to_vec(), ()))
+            });
+            if std::env::var(EXPECT).as_deref() == Ok("busy") {
+                let error = written.expect_err("a second index writer entered");
+                assert_eq!(error.message, "cannot acquire log lock");
+            } else {
+                written.unwrap();
+            }
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let (repo, locks) = (home.join("repo"), home.join("other-locks"));
+        for dir in [&repo, &locks] {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut other = oms_lock::Settings::from_env().unwrap();
+        other.lock_dir = Some(locks.clone());
+        assert_ne!(
+            oms_lock::Lock::for_file(&repo.join(index), other)
+                .unwrap()
+                .path(),
+            oms_lock::Lock::for_file(&repo.join(index), oms_lock::Settings::from_env().unwrap())
+                .unwrap()
+                .path(),
+            "legacy lock paths must differ"
+        );
+        let elsewhere = |expect: &str| {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(REPO, &repo)
+                .env(EXPECT, expect)
+                .env("OMS_LOCK_DIR", &locks)
+                .env("OMS_LOCK_TIMEOUT", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed;"),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        oms_command_peer::storage::log(&repo, index, &STOP, |_, _| {
+            elsewhere("busy");
+            Ok((b"{\"id\":\"first\"}\n".to_vec(), ()))
+        })
+        .unwrap();
+        elsewhere("append");
+        assert_eq!(
+            fs::read(repo.join(index)).unwrap(),
+            b"{\"id\":\"first\"}\n{\"id\":\"elsewhere\"}\n"
+        );
+    });
+}
+
 #[test]
 fn delegate_overlapping_retries_of_one_operation_run_one_worker() {
     const NAME: &str = "delegate_overlapping_retries_of_one_operation_run_one_worker";

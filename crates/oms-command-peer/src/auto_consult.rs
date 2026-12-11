@@ -1209,6 +1209,7 @@ fn automatic(
     };
     let output = render(&result);
     let settle = AtomicBool::new(false);
+    seam("before-settle");
     state.update(&settle, |current| {
         if current.id != grant.id {
             return fail("consultation grant changed before settlement");
@@ -1575,13 +1576,17 @@ mod tests {
         let store = oms_command_plan::storage::plan_store_lock(&repo, &plan)
             .unwrap()
             .unwrap();
-        let grant = state.path.with_extension("state-lock");
-        let grant = oms_lock::Lock::for_store(
-            &state.home.join(grant.parent().unwrap()),
-            grant.file_name().unwrap().to_str().unwrap(),
-            oms_lock::Mode::Flock,
-        )
-        .unwrap();
+        let store_lock = |kind: &str| {
+            let lock = state.path.with_extension(kind);
+            oms_lock::Lock::for_store(
+                &state.home.join(lock.parent().unwrap()),
+                lock.file_name().unwrap().to_str().unwrap(),
+                oms_lock::Mode::Flock,
+            )
+            .unwrap()
+        };
+        let (grant, settling) = (store_lock("state-lock"), store_lock("state-lock"));
+        let dispatch = store_lock("dispatch-lock");
         at_seam("charge-locked", move || {
             assert!(matches!(excluded.try_acquire(), Err(oms_lock::Error::Busy)));
             assert!(unrelated.try_acquire().is_ok(), "lock dirs must differ");
@@ -1589,13 +1594,33 @@ mod tests {
             assert!(matches!(grant.try_acquire(), Err(oms_lock::Error::Busy)));
             *handle.borrow_mut() = Some(std::thread::spawn(late));
         });
-        let _ = automatic(&args, &state, &repo, &context, None, None, Some(&after));
+        // Settlement: the dispatch store lock is still held, and a holder of
+        // only the grant's store lock keeps settlement out. Neither consult
+        // lock half derives from OMS_LOCK_DIR (the legacy one is anchored in
+        // HOME), so a store-only holder, as after the legacy drain, is the
+        // contender that proves the store half.
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let held = holder.clone();
+        at_seam("before-settle", move || {
+            assert!(matches!(dispatch.try_acquire(), Err(oms_lock::Error::Busy)));
+            *held.borrow_mut() = Some(settling.try_acquire().unwrap());
+        });
+        let settled = automatic(&args, &state, &repo, &context, None, None, Some(&after));
+        assert!(
+            holder.borrow_mut().take().is_some(),
+            "settlement not reached"
+        );
+        assert!(
+            settled.is_err_and(|e| e.message.starts_with("consultation busy")),
+            "settlement entered past a store-lock holder"
+        );
         racer.borrow_mut().take().unwrap().join().unwrap();
         assert!(after.reserved.get() && !after.drifted.get());
         let calls = state.read().unwrap().calls;
         let [call] = calls.as_slice() else {
             panic!("one charged call expected");
         };
+        assert!(call.result.is_none(), "settlement wrote under a held lock");
         assert_eq!(
             (call.request_id.as_str(), call.task_sha256.as_str()),
             ("mwc_x", revision.as_str())
