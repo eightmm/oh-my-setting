@@ -569,14 +569,14 @@ fn council_catalog_shapes() {
     let catalog = json!({"providers":[
         {"provider":"pi", "present":true, "catalog_probe":"ok", "routable":[]},
         {"provider":"claude", "present":true, "catalog_probe":"unsupported", "catalog_models":[]},
-        {"provider":"codex", "present":true, "catalog_models":["gpt-6.1-terra", "gpt-6.2-terra"], "catalog_probe":"failed", "catalog_age_seconds":86401, "snapshot_age_seconds":172801, "model_effort_scales":{"gpt-6.1-terra":["low"],"gpt-6.2-terra":["medium"]}},
+        {"provider":"codex", "present":true, "catalog_models":["gpt-6.1-sol", "gpt-6.2-sol"], "catalog_probe":"failed", "catalog_age_seconds":86401, "snapshot_age_seconds":172801, "model_effort_scales":{"gpt-6.1-sol":["low"],"gpt-6.2-sol":["medium"]}},
         {"provider":"antigravity", "present":true, "routable":["gemini-4-carbon-high\tGemini 4 Carbon (High)"], "model_effort_scales":{"gemini-4-carbon":["high"]}, "selectors":{"gemini-4-carbon":{"high":"gemini-4-carbon-high"}}}
     ]});
     *fake.catalog.borrow_mut() = Some(catalog.clone());
     let plan = review::council_plan(Path::new("."), &request, &policy, &fake, &STOP).unwrap();
     assert_eq!(
         plan["argv"][1],
-        "claude:effort=medium:model=sonnet,codex:effort=medium:model=gpt-6.2-terra,antigravity:effort=high:model=gemini-4-carbon-high"
+        "claude:effort=medium:model=sonnet,codex:effort=medium:model=gpt-6.2-sol,antigravity:effort=high:model=gemini-4-carbon-high"
     );
     assert_eq!(plan["families"], 3);
     assert_eq!(plan["primary_calls"], 6);
@@ -668,7 +668,7 @@ fn council_catalog_shapes() {
     let plan = review::council_plan(Path::new("."), &request, &fixed, &fake, &STOP).unwrap();
     assert_eq!(
         plan["argv"][1],
-        "claude:effort=medium:model=sonnet,codex:effort=medium:model=gpt-6.2-terra,antigravity:effort=auto:model=gemini-pro-orchestrator"
+        "claude:effort=medium:model=sonnet,codex:effort=medium:model=gpt-6.2-sol,antigravity:effort=auto:model=gemini-pro-orchestrator"
     );
     assert_eq!(plan["seat_routes"][0]["effort"], "medium");
     assert_eq!(plan["seat_routes"][2]["effort"], "");
@@ -676,7 +676,7 @@ fn council_catalog_shapes() {
     assert!(plan["catalog_evidence"][2]["requested_effort"].is_null());
 
     let mut expired = catalog.clone();
-    expired["providers"][2]["model_effort_scales"]["gpt-6.2-terra"] = json!(["low"]);
+    expired["providers"][2]["model_effort_scales"]["gpt-6.2-sol"] = json!(["low"]);
     expired["providers"][2]["capability_evidence"] =
         json!({"schema":1,"source":"fixture","observed_at":1,"expires_at":2});
     *fake.catalog.borrow_mut() = Some(expired);
@@ -684,7 +684,7 @@ fn council_catalog_shapes() {
     assert_eq!(plan["catalog_evidence"][1]["effort_support"], "unknown");
 
     let mut unsupported = catalog.clone();
-    unsupported["providers"][2]["model_effort_scales"]["gpt-6.2-terra"] = json!(["low"]);
+    unsupported["providers"][2]["model_effort_scales"]["gpt-6.2-sol"] = json!(["low"]);
     *fake.catalog.borrow_mut() = Some(unsupported);
     request.dry_run = false;
     assert_eq!(
@@ -703,7 +703,7 @@ fn council_catalog_shapes() {
     assert_eq!(plan["skipped"][1]["provider"], "codex");
     assert_eq!(plan["families"], 2);
     let mut missing_exact = catalog.clone();
-    missing_exact["providers"][2]["catalog_models"] = json!(["gpt-6.0-terra"]);
+    missing_exact["providers"][2]["catalog_models"] = json!(["gpt-6.0-sol"]);
     *fake.catalog.borrow_mut() = Some(missing_exact);
     let plan = review::council_plan(Path::new("."), &request, &policy, &fake, &STOP).unwrap();
     assert_eq!(plan["catalog_evidence"][1]["catalog_status"], "available");
