@@ -115,6 +115,11 @@ fn definitions(profile: ToolProfile) -> Value {
     }
     Value::Array(tools().iter().filter(|t| profile == ToolProfile::Full || CORE.contains(&t["name"].as_str().unwrap())).map(|t| {
         let mut d = json!({"name":t["name"], "description":t["description"], "inputSchema":{"type":"object","properties":t["properties"],"required":t.get("required").cloned().unwrap_or_else(|| json!([]))}});
+        if t["name"] == "oms_peer_result" {
+            let description = format!("{} Start jobs with oms_peer_start, keep working, then pass ids to oms_peer_result to wait for whichever finishes first.", t["description"].as_str().unwrap());
+            d["description"] = json!(description);
+            d["inputSchema"]["properties"]["ids"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"Operation ids from this checkout; mutually exclusive with operation, thread, after and answer paging. Returns id, result and pending_ids; default wait is 0 seconds."});
+        }
         for key in ["annotations", "title", "outputSchema"] {
             if let Some(v) = t.get(key) { d[key] = v.clone(); }
         }
