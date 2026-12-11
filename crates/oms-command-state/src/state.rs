@@ -274,6 +274,7 @@ fn collect_snapshot(
                         .get("panel_room_participant")
                         .str()
                         .unwrap_or_else(|_| row.text("attempt_id")),
+                    attempt: row.text("attempt_id"),
                     terminal: row.get("terminal").truth(),
                 }
             });

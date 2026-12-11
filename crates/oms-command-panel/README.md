@@ -48,9 +48,11 @@ does not turn TTY exit into sealed cleanup evidence.
 
 Native resume enumerates complete Room summaries and reads current bindings with
 `room show`. Ambiguous, foreign or unverified ownership refuses before provider
-entry. A terminal Main's exact binding transfers to a fresh Main attempt through
-Room's atomic `join --replaces` contract. Joined descendants must be reconciled
-first. Physical usage liabilities survive this explicit resume. The canonical
+entry. A terminal Main's participant is kept and atomically rebound to the fresh
+Main attempt through Room's `bind --attempt` contract. Joined descendants must be
+reconciled first. Physical admission runs after that rebind, because the rebind is
+the Room lineage it checks; a refused admission leaves the participant bound to
+the failed attempt, and the next resume replaces it. Physical usage liabilities survive this explicit resume. The canonical
 library fixture uses real lifecycle/Room producers and fake provider processes;
 it covers terminal resume, live/foreign/unverified/duplicate bindings, retained
 descendants, budget refusal, spawn failure, exit 125 and cancellation. The staged

@@ -1559,8 +1559,14 @@ fn room_operations_projection(
 ) -> oms_command_room::Result<(String, Vec<oms_command_room::Attempt>)> {
     let (rows, projected) = oms_command_operations::load_projection(repo).map_err(room_error)?;
     let mut hash = Sha256::new();
+    let mut created = std::collections::BTreeMap::new();
     for row in rows {
-        hash.update(row.json(false).map_err(room_error)?);
+        let raw = row.json(false).map_err(room_error)?;
+        if row.get("event_type").text() == Some("attempt.created") {
+            let event = oms_command_room::value::parse(&raw, oms_command_room::MAX_ROW)?;
+            created.insert(event.text("attempt_id").to_owned(), event);
+        }
+        hash.update(raw);
         hash.update(b"\n");
     }
     let attempts = projected
@@ -1568,7 +1574,10 @@ fn room_operations_projection(
         .map(|row| {
             let raw = row.json(false).map_err(room_error)?;
             let row = oms_command_room::value::parse(&raw, oms_command_room::MAX_ROW)?;
-            oms_command_room::Attempt::from_projection_row(&row)
+            let creation = created
+                .get(row.text("attempt_id"))
+                .ok_or_else(|| room_error("native attempt creation unproven"))?;
+            oms_command_room::Attempt::from_projection_row(&row, creation)
         })
         .collect::<oms_command_room::Result<Vec<_>>>()?;
     Ok((format!("{:x}", hash.finalize()), attempts))
