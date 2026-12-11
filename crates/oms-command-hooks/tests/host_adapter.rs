@@ -756,6 +756,148 @@ fn main_write_guard_refuses_managed_repository_edits_from_a_panel_main_only() {
     }
 }
 
+/// The shipped Codex plugin shim binds `apply_patch` to the Main write guard,
+/// tries every candidate root, and refuses an active Main when no guard is
+/// reachable instead of letting the edit through unchecked.
+#[test]
+fn codex_plugin_shim_routes_every_root_and_fails_closed_for_main() {
+    let plugin_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/oh-my-setting");
+    let shim = fs::read_to_string(plugin_src.join("scripts/harness-hook.sh")).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(plugin_src.join("hooks.json")).unwrap()).unwrap();
+    let bound: Vec<&str> = manifest["hooks"]["PreToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["matcher"] == "apply_patch")
+        .flat_map(|g| g["hooks"].as_array().unwrap())
+        .filter_map(|h| h["command"].as_str())
+        .collect();
+    assert_eq!(
+        bound,
+        [r#"bash "${CLAUDE_PLUGIN_ROOT:-.}/scripts/harness-hook.sh" main-write-guard-hook"#]
+    );
+    let allow: Vec<&str> = shim
+        .lines()
+        .find_map(|l| l.strip_prefix("case \"$tool\" in "))
+        .and_then(|l| l.split(')').next())
+        .unwrap()
+        .split('|')
+        .collect();
+    assert!(allow.contains(&"main-write-guard-hook"), "{allow:?}");
+
+    let tmp = TempDir::new("codex-shim");
+    let t = tmp.path();
+    let stub = |dir: &str, body: &str| {
+        let lib = t.join(dir).join("scripts/lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(
+            lib.join("platform.sh"),
+            format!("oms_native_route() {{ {body}; }}\n"),
+        )
+        .unwrap();
+        t.join(dir)
+    };
+    // An unresolved hook route returns (0 or not); a resolved one execs.
+    let unstaged = stub("unstaged", "OMS_NATIVE_OUTCOME=absent; return 0");
+    let failing = stub("failing", "return 3");
+    stub(
+        "home/.oh-my-setting",
+        "shift 2; printf 'routed:%s:' \"$*\"; cat; exit 0",
+    );
+    let decoy = stub("decoy", "printf decoy; exit 0");
+    fs::write(
+        t.join("decoy/.oh-my-setting-source-root"),
+        format!("{}\n", decoy.display()),
+    )
+    .unwrap();
+    let plugin = t.join("cache/pub/plugin");
+    fs::create_dir_all(plugin.join("scripts")).unwrap();
+    fs::write(plugin.join("scripts/harness-hook.sh"), &shim).unwrap();
+    fs::write(
+        plugin.join(".oh-my-setting-source-root"),
+        format!("{}\n", unstaged.display()),
+    )
+    .unwrap();
+    fs::create_dir_all(t.join("bin")).unwrap();
+    fs::create_dir_all(t.join("empty")).unwrap();
+    // A PATH `oms` that cannot run harness-hook.
+    fs::write(t.join("bin/oms"), "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(t.join("bin/oms"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", t.join("bin").display());
+    let payload = r#"{"hook_event_name":"PreToolUse","tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Add File: x.rs\n+x\n*** End Patch\n"}}"#;
+    let run = |tool: &str, home: &str, env: &[(&str, &str)]| {
+        let mut cmd = Command::new("bash");
+        cmd.arg(plugin.join("scripts/harness-hook.sh"))
+            .arg(tool)
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", t.join(home))
+            .env("OH_MY_SETTING_DIR", &failing)
+            .envs(env.iter().copied())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), payload.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{tool} {env:?}: {err}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let main = [
+        ("OMS_PANEL_MAIN_ATTEMPT", "att-shim"),
+        ("OMS_PANEL_SESSION", "oms-shim"),
+    ];
+    let guard = "main-write-guard-hook";
+    for extra in [None, Some(("OMS_NATIVE_DISPATCHED", "1"))] {
+        let env: Vec<_> = main.iter().copied().chain(extra).collect();
+        let out = run(guard, "empty", &env);
+        let decision: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("{extra:?}: {e}: {out:?}"));
+        let specific = &decision["hookSpecificOutput"];
+        assert_eq!(specific["hookEventName"], "PreToolUse");
+        assert_eq!(specific["permissionDecision"], "deny");
+        assert!(
+            specific["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .starts_with("main write guard: ")
+        );
+    }
+    for extra in [
+        ("OMS_PANEL_DISPATCH", "1"),
+        ("OMS_HARNESS_CHILD", "1"),
+        ("OMS_HARNESS_DELEGATE_DEPTH", "1"),
+        ("OMS_MAIN_WRITE_GUARD", "0"),
+        ("OMS_MAIN_WRITE_GUARD", "off"),
+    ] {
+        assert_eq!(
+            run(guard, "empty", &[main[0], main[1], extra]),
+            "",
+            "{extra:?}"
+        );
+    }
+    assert_eq!(run(guard, "empty", &[]), "", "non-panel session");
+    assert_eq!(
+        run("syntax-guard-hook", "empty", &main),
+        "",
+        "other hooks stay open"
+    );
+    // Unstaged source root and failing OH_MY_SETTING_DIR fall through to the
+    // installed root; an inherited CLAUDE_PLUGIN_ROOT does not redirect them.
+    let decoy_root = decoy.display().to_string();
+    let env = [
+        main[0],
+        main[1],
+        ("CLAUDE_PLUGIN_ROOT", decoy_root.as_str()),
+    ];
+    assert_eq!(
+        run(guard, "home", &env),
+        format!("routed:harness-hook {guard}:{payload}")
+    );
+}
+
 fn harness(tmp: &TempDir, tool: &str, payload: &serde_json::Value) -> (i32, String) {
     let (code, out, _) = hook(tmp, "harness-hook", &[tool], payload.to_string().as_bytes());
     (code, out)
