@@ -73,7 +73,9 @@ never the sealed Room. `updates` and `ack` apply the same fence with the
 caller's `OMS_PANEL_MAIN_ATTEMPT`. The notice stays unread, and the call's
 status `read` false, until Main acks it; a rollover carries it under the same
 id even after the call left (replayed as join, notice, leave), and a reader
-whose cursor already passed it in the predecessor does not get it again. A
+whose cursor already passed it in the predecessor does not get it again. Delivery is
+at-least-once under that stable notice id: an unacked notice may reach the
+same attempt again after a rollover, and readers dedupe by id. A
 call whose parent has left keeps only the structured result.
 
 Room publication uses the existing native Codex/Claude notification producers.
