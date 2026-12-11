@@ -1981,11 +1981,11 @@ does not push, install or supply landing evidence.
 To request this refresh as a separate step of landing, add
 `--sync-shared /path/to/shared-checkout` to `oms land`. PATH is required and
 independent of `--handoff-receipt-to PATH`; use both to transfer landing evidence
-and then refresh that checkout. Sync runs only after land passes and any handoff
-succeeds. A deferred (exit 75) or refused sync leaves land passed with exit
-zero and prints `land: sync deferred: reason` or `land: sync refused: reason`;
+and refresh that checkout. Sync runs after a proven merge even if installation
+fails or is deferred, or after a successful direct land. A deferred (exit 75)
+or refused sync preserves the land result and prints `land: sync deferred: reason` or `land: sync refused: reason`;
 run `oms sync-shared` again when the checkout is idle and clean. The sync
-outcome is not written into the landing receipt. Omitting the flag preserves
+outcome is recorded separately in the landing receipt. Omitting the flag preserves
 the target HEAD, index and worktree during handoff.
 
 `oms land notes --from REV --to REV [--output NEW_FILE]` prints a release-notes skeleton
