@@ -136,6 +136,28 @@ fn invalid_own_record(stat: &rustix::fs::Stat) -> bool {
                 .is_none_or(|n| n > RECORD_BYTES))
 }
 
+fn custody_diagnostic(
+    leaf: Option<rustix::fs::Stat>,
+    uid: u32,
+    error: &impl std::fmt::Debug,
+) -> String {
+    match leaf {
+        Some(s)
+            if rustix::fs::FileType::from_raw_mode(s.st_mode)
+                != rustix::fs::FileType::RegularFile =>
+        {
+            "pending installation is not a regular file; kept, never trusted".into()
+        }
+        Some(s) if s.st_uid != uid => {
+            "pending installation owned by another user; kept, never trusted".into()
+        }
+        Some(s) if s.st_nlink != 1 => {
+            "pending installation has an extra link; kept, never trusted".into()
+        }
+        _ => format!("pending installation unreadable; kept: {error:?}"),
+    }
+}
+
 /// Unlink the record by name, after `check`; an absent leaf is success.
 fn unlink_record(store: &oms_safe_fs::Root, interrupted: &AtomicBool) -> Result<()> {
     let directory = store
@@ -338,18 +360,7 @@ pub fn retry_pending_install(
                 .pinned_metadata(OsStr::new(PENDING_INSTALL))
                 .ok()
                 .and_then(|(_, leaf)| leaf);
-            return Err(Error::new(
-                2,
-                match leaf {
-                    Some(s) if s.st_uid != uid => {
-                        "pending installation owned by another user; kept, never trusted".into()
-                    }
-                    Some(s) if s.st_nlink != 1 => {
-                        "pending installation has an extra link; kept, never trusted".into()
-                    }
-                    _ => format!("pending installation unreadable; kept: {e:?}"),
-                },
-            ));
+            return Err(Error::new(2, custody_diagnostic(leaf, uid, &e)));
         }
     };
     let outcome = decide(&root, &git, &raw, source, interrupted, services);
@@ -3982,6 +3993,15 @@ fn conflicts(c: &Context<'_>, o: &Options) -> Result<Output> {
 mod rollback_tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn directory_record_is_reported_as_non_regular() {
+        let stat = rustix::fs::stat(".").unwrap();
+        assert_eq!(
+            custody_diagnostic(Some(stat), stat.st_uid, &"read error"),
+            "pending installation is not a regular file; kept, never trusted"
+        );
+    }
 
     #[test]
     fn receipt_merge_guard_allows_only_unrequested_merge() {
