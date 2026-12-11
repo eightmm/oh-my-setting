@@ -170,6 +170,12 @@ pub(crate) fn codex_hooks(paths: &Paths) -> Result<serde_json::Value> {
         ("PreCompact", "precompact-handoff codex", None, 30),
         ("SessionStart", "resume-hook", None, 10),
         ("SessionStart", "telemetry-hook", None, 5),
+        (
+            "PreToolUse",
+            "main-write-guard-hook",
+            Some("apply_patch"),
+            5,
+        ),
         ("PostToolUse", "syntax-guard-hook", Some("apply_patch"), 5),
         ("SessionEnd", "telemetry-hook", None, 3),
     ] {

@@ -422,13 +422,38 @@ pub(crate) fn append(
         "scope":"panel_main_managed_checkout_linked_worktrees_and_submodules", "shell_write_enforcement":"unsupported",
         "disabled_in_current_environment":disabled, "effective_running_main":"unknown",
         "message":format!("Claude Main file-edit guard: {}; shell writes are advisory; running Main coverage unverified", if disabled {"disabled in this environment"} else {registration})}));
-    for provider in ["codex", "antigravity", "pi"] {
-        findings.push(json!({"section":"main write guard", "level":"info", "provider":provider,
-            "registration":"unsupported", "file_tool_coverage":[], "shell_write_enforcement":"unsupported",
-            "effective_running_main":"unknown",
-            "message":format!("{provider} Main edit policy: advisory; no OMS Main-specific write guard")}));
-    }
     let expected = crate::plugins::codex_hooks(paths)?;
+    let configuration = codex_configuration(paths, &expected);
+    // The generated hooks carry the apply_patch PreToolUse guard; they count
+    // only while the plugin is declared enabled.
+    let codex = match (
+        configuration["plugin_configuration"].as_str(),
+        configuration["generated_hooks"].as_str(),
+    ) {
+        (Some("declared_enabled"), Some("matches_expected")) => "registered",
+        (Some("declared_disabled" | "not_declared"), Some("matches_expected")) => {
+            "plugin_not_enabled"
+        }
+        (_, Some("drifted")) => "missing_or_drifted",
+        _ => "unavailable",
+    };
+    findings.push(json!({"section":"main write guard", "level":"info", "provider":"codex",
+        "registration":codex, "file_tool_coverage":["apply_patch"],
+        "scope":"panel_main_managed_checkout_linked_worktrees_and_submodules", "shell_write_enforcement":"unsupported",
+        "disabled_in_current_environment":disabled, "effective_running_main":"unknown",
+        "message":format!("Codex Main apply_patch guard: {}; shell writes are advisory; running Main coverage unverified", if disabled {"disabled in this environment"} else {codex})}));
+    for (provider, reason) in [
+        (
+            "antigravity",
+            "the host PreToolUse can deny, but OMS registers no Main write guard: its file-edit tool names and path arguments are not certified by the surface probe",
+        ),
+        ("pi", "no tool-call hook surface"),
+    ] {
+        findings.push(json!({"section":"main write guard", "level":"info", "provider":provider,
+            "registration":"unsupported", "reason":reason, "file_tool_coverage":[], "shell_write_enforcement":"unsupported",
+            "effective_running_main":"unknown",
+            "message":format!("{provider} Main edit policy: advisory; {reason}")}));
+    }
     let trace = trace(paths, &expected, services);
     let diagnosis = trace["diagnosis"]
         .as_str()
@@ -450,7 +475,6 @@ pub(crate) fn append(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let configuration = codex_configuration(paths, &expected);
     let provider = provider_side(&trace, &configuration);
     let reach = provider["managed_callback"].as_str().unwrap();
     let gap = provider["configuration_gap"]

@@ -495,6 +495,7 @@ fn main_write_guard_refuses_managed_repository_edits_from_a_panel_main_only() {
     fs::create_dir_all(&outside).unwrap();
     let link_dir = outside.join("link_dir");
     std::os::unix::fs::symlink(&sub_dir, &link_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.join("outlink")).unwrap();
     let dangling = outside.join("dangling.rs");
     std::os::unix::fs::symlink(repo.join("does-not-exist.rs"), &dangling).unwrap();
     let other_repo = tmp.path().join("other");
@@ -622,6 +623,350 @@ fn main_write_guard_refuses_managed_repository_edits_from_a_panel_main_only() {
             "{label}"
         );
     }
+
+    // Codex Main: the plugin routes apply_patch through harness-hook, which
+    // must answer with a PreToolUse deny decision rather than an exit status.
+    let codex = |patch: String| {
+        let payload = serde_json::json!({"hook_event_name":"PreToolUse","tool_name":"apply_patch",
+            "cwd":repo,"tool_input":{"command":patch}});
+        hook(
+            &tmp,
+            "harness-hook",
+            &["main-write-guard-hook"],
+            payload.to_string().as_bytes(),
+        )
+    };
+    let patch = |body: &str| format!("*** Begin Patch\n{body}*** End Patch\n");
+    let outside = tmp.path().join("notes.md");
+    for (label, body) in [
+        (
+            "Codex add relative",
+            "*** Add File: src/codex.rs\n+fn x() {}\n".into(),
+        ),
+        (
+            "Codex delete in linked worktree",
+            format!(
+                "*** Delete File: {}\n",
+                tmp.path().join("linked/a.rs").display()
+            ),
+        ),
+        (
+            "Codex move from outside into the repository",
+            format!(
+                "*** Update File: {}\n*** Move to: {}\n@@\n-a\n+b\n",
+                outside.display(),
+                repo.join("moved.rs").display()
+            ),
+        ),
+        (
+            "Codex outside add then inside update",
+            format!(
+                "*** Add File: {}\n+x\n*** Update File: src/lib.rs\n@@\n-a\n+b\n",
+                outside.display()
+            ),
+        ),
+        // Codex trims hunk headers, so indentation does not hide a target.
+        (
+            "Codex indented first header",
+            "  *** Add File: src/indented.rs\n+x\n".into(),
+        ),
+        (
+            "Codex tab-indented update after outside add",
+            format!(
+                "*** Add File: {}\n+x\n\t*** Update File: src/lib.rs\n@@\n-a\n+b\n",
+                outside.display()
+            ),
+        ),
+        // A header-like line the guard cannot classify fails closed.
+        (
+            "Codex unclassified header: unknown marker",
+            format!("*** Copy File: {}\n", outside.display()),
+        ),
+        (
+            "Codex unclassified header: miscased marker",
+            format!("*** add file: {}\n+x\n", outside.display()),
+        ),
+        // Codex keeps `~` literal: `~/x` from the repository is inside it.
+        (
+            "Codex literal tilde",
+            "*** Add File: ~/tilde.rs\n+x\n".into(),
+        ),
+        // Lexical `..` lands inside; the filesystem reading leaves it.
+        (
+            "Codex lexical parent through an outward symlink",
+            "*** Add File: outlink/../lexical.rs\n+x\n".into(),
+        ),
+        // The filesystem reading lands inside; lexical `..` leaves it.
+        (
+            "Codex symlink parent traversal",
+            format!(
+                "*** Add File: {}\n+x\n",
+                link_dir.join("../escaped.rs").display()
+            ),
+        ),
+    ] {
+        let (code, out, err) = codex(patch(&body));
+        assert_eq!((code, err.as_str()), (0, ""), "{label}");
+        if enforced {
+            let decision: serde_json::Value =
+                serde_json::from_str(&out).unwrap_or_else(|e| panic!("{label}: {e}: {out:?}"));
+            let specific = &decision["hookSpecificOutput"];
+            assert_eq!(specific["hookEventName"], "PreToolUse", "{label}");
+            assert_eq!(specific["permissionDecision"], "deny", "{label}");
+            let reason = specific["permissionDecisionReason"].as_str().unwrap();
+            assert!(
+                reason.starts_with("main write guard: ") && reason.contains("--dispatch"),
+                "{label}: {reason}"
+            );
+            assert_eq!(
+                reason.contains("cannot classify"),
+                label.starts_with("Codex unclassified header"),
+                "{label}: {reason}"
+            );
+        } else {
+            assert_eq!(out, "", "{label}");
+        }
+    }
+    for (label, body) in [
+        (
+            "Codex outside add",
+            format!("*** Add File: {}\n+x\n", outside.display()),
+        ),
+        (
+            "Codex unrelated repository",
+            format!(
+                "*** Update File: {}\n@@\n-a\n+b\n",
+                other_repo.join("a.rs").display()
+            ),
+        ),
+        ("Codex empty patch", String::new()),
+        (
+            "Codex indented outside update with rule context",
+            format!(
+                "  *** Update File: {}\n@@\n ***\n-a\n+b\n",
+                outside.display()
+            ),
+        ),
+    ] {
+        assert_eq!(
+            codex(patch(&body)),
+            (0, String::new(), String::new()),
+            "{label}"
+        );
+    }
+}
+
+/// The shipped Codex plugin shim binds `apply_patch` to the Main write guard,
+/// tries every candidate root, and refuses an active Main when no guard is
+/// reachable instead of letting the edit through unchecked.
+#[test]
+fn codex_plugin_shim_routes_every_root_and_fails_closed_for_main() {
+    let plugin_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/oh-my-setting");
+    let shim = fs::read_to_string(plugin_src.join("scripts/harness-hook.sh")).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(plugin_src.join("hooks.json")).unwrap()).unwrap();
+    let bound: Vec<&str> = manifest["hooks"]["PreToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["matcher"] == "apply_patch")
+        .flat_map(|g| g["hooks"].as_array().unwrap())
+        .filter_map(|h| h["command"].as_str())
+        .collect();
+    assert_eq!(
+        bound,
+        [r#"bash "${CLAUDE_PLUGIN_ROOT:-.}/scripts/harness-hook.sh" main-write-guard-hook"#]
+    );
+    let allow: Vec<&str> = shim
+        .lines()
+        .find_map(|l| l.strip_prefix("case \"$tool\" in "))
+        .and_then(|l| l.split(')').next())
+        .unwrap()
+        .split('|')
+        .collect();
+    assert!(allow.contains(&"main-write-guard-hook"), "{allow:?}");
+
+    let tmp = TempDir::new("codex-shim");
+    let t = tmp.path();
+    let stub = |dir: &str, body: &str| {
+        let lib = t.join(dir).join("scripts/lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(
+            lib.join("platform.sh"),
+            format!("oms_native_route() {{ {body}; }}\n"),
+        )
+        .unwrap();
+        t.join(dir)
+    };
+    // An unresolved hook route returns (0 or not); a resolved one execs.
+    // The source root is a committed, unstaged checkout with the real route
+    // library and `cargo` on PATH: the hook must not start a payload build.
+    let unstaged = t.join("unstaged");
+    fs::create_dir_all(unstaged.join("scripts/lib")).unwrap();
+    fs::create_dir_all(unstaged.join("crates/oms")).unwrap();
+    fs::copy(
+        plugin_src.join("../../scripts/lib/platform.sh"),
+        unstaged.join("scripts/lib/platform.sh"),
+    )
+    .unwrap();
+    fs::write(unstaged.join("Cargo.toml"), "").unwrap();
+    fs::write(unstaged.join("crates/oms/Cargo.toml"), "").unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(&unstaged)
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "unstaged"]);
+    let failing = stub("failing", "return 3");
+    stub(
+        "home/.oh-my-setting",
+        "shift 2; printf 'routed:%s:' \"$*\"; cat; exit 0",
+    );
+    let decoy = stub("decoy", "printf decoy; exit 0");
+    fs::write(
+        t.join("decoy/.oh-my-setting-source-root"),
+        format!("{}\n", decoy.display()),
+    )
+    .unwrap();
+    let plugin = t.join("cache/pub/plugin");
+    fs::create_dir_all(plugin.join("scripts")).unwrap();
+    fs::write(plugin.join("scripts/harness-hook.sh"), &shim).unwrap();
+    fs::write(
+        plugin.join(".oh-my-setting-source-root"),
+        format!("{}\n", unstaged.display()),
+    )
+    .unwrap();
+    fs::create_dir_all(t.join("bin")).unwrap();
+    fs::create_dir_all(t.join("empty")).unwrap();
+    // A PATH `oms` that cannot run harness-hook, and a `cargo` that records
+    // any build the hook starts.
+    let probe = t.join("probe");
+    for (name, body) in [
+        (
+            "oms",
+            "printf 'oms:%s\\n' \"${OMS_NATIVE_NO_AUTO_STAGE:-unset}\" >>",
+        ),
+        ("cargo", "printf 'cargo\\n' >>"),
+    ] {
+        let exe = t.join("bin").join(name);
+        fs::write(
+            &exe,
+            format!("#!/bin/sh\n{body} '{}'\nexit 1\n", probe.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:/usr/bin:/bin", t.join("bin").display());
+    let payload = r#"{"hook_event_name":"PreToolUse","tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Add File: x.rs\n+x\n*** End Patch\n"}}"#;
+    let run_home = |tool: &str, home: Option<&str>, env: &[(&str, &str)]| {
+        let mut cmd = Command::new("bash");
+        cmd.arg(plugin.join("scripts/harness-hook.sh"))
+            .arg(tool)
+            .env_clear()
+            .env("PATH", &path)
+            .env("OH_MY_SETTING_DIR", &failing)
+            .envs(env.iter().copied())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(home) = home {
+            cmd.env("HOME", t.join(home));
+        }
+        let mut child = cmd.spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), payload.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{tool} {home:?} {env:?}: {err}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let run = |tool: &str, home: &str, env: &[(&str, &str)]| run_home(tool, Some(home), env);
+    let main = [
+        ("OMS_PANEL_MAIN_ATTEMPT", "att-shim"),
+        ("OMS_PANEL_SESSION", "oms-shim"),
+    ];
+    let guard = "main-write-guard-hook";
+    let denied = |out: &str| {
+        let decision: serde_json::Value =
+            serde_json::from_str(out).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        decision["hookSpecificOutput"]["permissionDecision"] == "deny"
+    };
+    // Unset HOME neither aborts the shim under `set -u` nor skips the guard:
+    // an active Main with no route is refused and a reachable root routes.
+    assert!(denied(&run_home(guard, None, &main)));
+    let installed = t.join("home/.oh-my-setting").display().to_string();
+    let env = [main[0], main[1], ("OH_MY_SETTING_DIR", installed.as_str())];
+    assert_eq!(
+        run_home(guard, None, &env),
+        format!("routed:harness-hook {guard}:{payload}")
+    );
+    for extra in [None, Some(("OMS_NATIVE_DISPATCHED", "1"))] {
+        let env: Vec<_> = main.iter().copied().chain(extra).collect();
+        let out = run(guard, "empty", &env);
+        let decision: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("{extra:?}: {e}: {out:?}"));
+        let specific = &decision["hookSpecificOutput"];
+        assert_eq!(specific["hookEventName"], "PreToolUse");
+        assert_eq!(specific["permissionDecision"], "deny");
+        assert!(
+            specific["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .starts_with("main write guard: ")
+        );
+    }
+    for extra in [
+        ("OMS_PANEL_DISPATCH", "1"),
+        ("OMS_HARNESS_CHILD", "1"),
+        ("OMS_HARNESS_DELEGATE_DEPTH", "1"),
+        ("OMS_MAIN_WRITE_GUARD", "0"),
+        ("OMS_MAIN_WRITE_GUARD", "off"),
+    ] {
+        assert_eq!(
+            run(guard, "empty", &[main[0], main[1], extra]),
+            "",
+            "{extra:?}"
+        );
+    }
+    assert_eq!(run(guard, "empty", &[]), "", "non-panel session");
+    assert_eq!(
+        run("syntax-guard-hook", "empty", &main),
+        "",
+        "other hooks stay open"
+    );
+    // Unstaged source root and failing OH_MY_SETTING_DIR fall through to the
+    // installed root; an inherited CLAUDE_PLUGIN_ROOT does not redirect them.
+    let decoy_root = decoy.display().to_string();
+    let env = [
+        main[0],
+        main[1],
+        ("CLAUDE_PLUGIN_ROOT", decoy_root.as_str()),
+    ];
+    assert_eq!(
+        run(guard, "home", &env),
+        format!("routed:harness-hook {guard}:{payload}")
+    );
+    // The hook never builds a payload: the unstaged root fell through without
+    // running cargo, and the PATH `oms` fallback inherited the same refusal.
+    let probe = fs::read_to_string(&probe).unwrap();
+    assert!(!probe.contains("cargo"), "{probe}");
+    assert!(probe.lines().all(|l| l == "oms:1"), "{probe}");
 }
 
 fn harness(tmp: &TempDir, tool: &str, payload: &serde_json::Value) -> (i32, String) {
