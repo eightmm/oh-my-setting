@@ -2481,13 +2481,15 @@ fn team_protocol(route: &Route, argv: &[OsString]) -> Result<crate::process::Tea
         manifest_sha256: storage::hash(&declaration),
     })
 }
-/// Supply per-worker Cargo and test defaults only when neither the launch
-/// environment nor the inherited environment specifies a value, including empty values.
+/// Supply per-worker defaults on larger non-CI hosts, preserving explicit values.
 fn worker_fanout_defaults(
     environment: &mut Vec<(OsString, OsString)>,
     cpus: usize,
     inherited: impl Fn(&str) -> bool,
 ) {
+    if cpus < 8 || environment.iter().any(|(name, _)| name == "CI") || inherited("CI") {
+        return;
+    }
     let budget = (cpus / 4).max(2).to_string();
     for key in ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"] {
         if !environment.iter().any(|(name, _)| name == key) && !inherited(key) {
@@ -5816,7 +5818,18 @@ mod bridge_route_tests {
 
     #[test]
     fn worker_fanout_defaults_preserve_explicit_values() {
-        for (cpus, expected) in [(1, "2"), (8, "2"), (19, "4")] {
+        for cpus in [1, 7] {
+            let mut env = Vec::new();
+            worker_fanout_defaults(&mut env, cpus, |_| false);
+            assert!(env.is_empty());
+        }
+        let mut env = Vec::new();
+        worker_fanout_defaults(&mut env, 20, |key| key == "CI");
+        assert!(env.is_empty());
+        let mut env = vec![("CI".into(), "".into())];
+        worker_fanout_defaults(&mut env, 20, |_| false);
+        assert_eq!(env, vec![("CI".into(), "".into())]);
+        for (cpus, expected) in [(8, "2"), (20, "5")] {
             let mut env = Vec::new();
             worker_fanout_defaults(&mut env, cpus, |_| false);
             assert_eq!(
