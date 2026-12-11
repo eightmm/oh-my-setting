@@ -2481,6 +2481,20 @@ fn team_protocol(route: &Route, argv: &[OsString]) -> Result<crate::process::Tea
         manifest_sha256: storage::hash(&declaration),
     })
 }
+/// Supply per-worker Cargo and test defaults only when neither the launch
+/// environment nor the inherited environment specifies a value, including empty values.
+fn worker_fanout_defaults(
+    environment: &mut Vec<(OsString, OsString)>,
+    cpus: usize,
+    inherited: impl Fn(&str) -> bool,
+) {
+    let budget = (cpus / 4).max(2).to_string();
+    for key in ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"] {
+        if !environment.iter().any(|(name, _)| name == key) && !inherited(key) {
+            environment.push((key.into(), budget.clone().into()));
+        }
+    }
+}
 /// Writable dirs named by the child environment: the cargo target and every
 /// isolated provider's account home.
 fn env_rw_dirs(environment: &[(OsString, OsString)]) -> Vec<PathBuf> {
@@ -2823,6 +2837,11 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
                 .iter()
                 .filter(|(key, _)| !crate::plan_delegate::launch_key(key))
                 .cloned(),
+        );
+        worker_fanout_defaults(
+            &mut environment,
+            std::thread::available_parallelism().map_or(1, usize::from),
+            |key| std::env::var_os(key).is_some(),
         );
         let named_account = account
             .as_deref()
@@ -5795,6 +5814,23 @@ mod bridge_route_tests {
         );
     }
 
+    #[test]
+    fn worker_fanout_defaults_preserve_explicit_values() {
+        for (cpus, expected) in [(1, "2"), (8, "2"), (19, "4")] {
+            let mut env = Vec::new();
+            worker_fanout_defaults(&mut env, cpus, |_| false);
+            assert_eq!(
+                env,
+                vec![
+                    ("CARGO_BUILD_JOBS".into(), expected.into()),
+                    ("RUST_TEST_THREADS".into(), expected.into())
+                ]
+            );
+        }
+        let mut env = vec![("CARGO_BUILD_JOBS".into(), "".into())];
+        worker_fanout_defaults(&mut env, 32, |key| key == "RUST_TEST_THREADS");
+        assert_eq!(env, vec![("CARGO_BUILD_JOBS".into(), "".into())]);
+    }
     #[test]
     fn sandbox_rw_dirs_cover_every_isolated_account_home() {
         let root = std::env::temp_dir().join(format!("oms-rw-{}", std::process::id()));

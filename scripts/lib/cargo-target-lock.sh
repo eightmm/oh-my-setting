@@ -7,6 +7,21 @@
 # shellcheck source=scripts/lib/file-lock.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/file-lock.sh"
 
+# Explicit environment values, including empty ones, take precedence over defaults.
+oms_cargo_jobs_defaults() {
+  local cpus budget
+  cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || printf '1\n')"
+  case "$cpus" in ''|*[!0-9]*|0) cpus=1 ;; esac
+  # Strip leading zeroes to avoid shell arithmetic interpreting them as octal.
+  cpus="${cpus#"${cpus%%[!0]*}"}"
+  [ -n "$cpus" ] || cpus=1
+  budget=$((cpus / 4))
+  [ "$budget" -ge 2 ] || budget=2
+  export OMS_CARGO_JOBS_BUDGET="$budget"
+  if [ "${CARGO_BUILD_JOBS+x}" != x ]; then export CARGO_BUILD_JOBS="$budget"; fi
+  if [ "${RUST_TEST_THREADS+x}" != x ]; then export RUST_TEST_THREADS="$budget"; fi
+}
+
 OMS_CARGO_TARGET_LOCK=""
 OMS_CARGO_TARGET_OWNER=""
 
