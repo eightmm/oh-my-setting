@@ -115,7 +115,7 @@ returns a generic success boolean as completion authority.
 
 | Service | Required producer / result |
 |---|---|
-| `lifecycle_writer` | Actual native agent-events writer guard. Completion lock order is landings → room thread → marker set → Plan-store legacy locks (canonical, then custom plan) → Plan-store store locks sorted by path → native lifecycle writer |
+| `lifecycle_writer` | Actual native agent-events writer guard. Completion lock order is landings → room thread → marker set → canonical plan → optional custom plan → canonical Plan-store store lock (when the store exists) → native lifecycle writer |
 | `lifecycle_writer_before`, `LifecycleGuard::check` | Admission shares one absolute acquisition deadline and rechecks the native writer generation; unavailable bounded adapters refuse |
 | `project_lifecycle` | Complete input stream digest and exact native attempt projection. The plan also validates row framing, event identities, per-attempt sequence and relevant immutable ancestry/refs |
 | `project_room` | Complete input stream digest and native room projection. The plan checks canonical timestamps/sequence, membership epochs, unique native owner, swap chain and successor membership |
@@ -201,20 +201,20 @@ their existing fresh checks.
 
 ## Concurrent calls and interruption residues
 
-`oms-lock` supplies the existing Bash file-lock identity/protocol. Plan-store
-files (`tasks.json`, `progress.jsonl`, a `--file` plan) additionally take a
-`storage::plan_store_lock` (`Lock::for_store`, flock) so writers under
+`oms-lock` supplies the existing Bash file-lock identity/protocol. The default
+Plan-store files (`tasks.json`, `progress.jsonl`) additionally take a
+`storage::plan_store_lock` (`Lock::for_store`, flock, at
+`<repo>/.oms/plan/.oms-locks/plan-file-<sha256(leaf)>`) so writers under
 different `OMS_LOCK_DIR`, TMPDIR or repository spellings still exclude each
-other. A file in the repository locks in `<repo>/.oms/plan/.oms-locks/`
-(`plan-file-<sha256(leaf)>` directly in `.oms/plan`, else
-`plan-path-<sha256(relative path)>`); any other file locks at
-`<canonical parent>/.oms-locks/plan-file-<sha256(leaf)>`. A symlinked `.oms` or
-`.oms/plan` is refused before any lock is taken. For this rollout release a
-section takes every Plan-store file's legacy lock first, in the pre-migration
-order, then the store locks sorted by store-lock path (`storage::PlanFiles`),
-so cross-repository `--file` writers cannot wait on each other's store locks
-in a cycle; all are released in reverse. The legacy acquisition is removed in
-a later release once old writers and legacy-only callers outside this crate
+other. The store lock is taken only when `.oms` and `.oms/plan` already exist
+as real directories (checked without following links); while either is missing
+a section keeps only the legacy lock and creates nothing. A `.oms` or
+`.oms/plan` that is a symlink, a symlink loop or a regular file is refused with
+exit 2 before any lock is taken. `--file` plans are not migrated yet (deferred):
+they keep only their legacy lock. For this rollout release a section takes
+every legacy lock first, in the pre-migration order, then the store lock
+(`storage::PlanLocks`), released in reverse. The legacy acquisition is removed
+in a later release once old writers and legacy-only callers outside this crate
 have drained. State bytes
 use `oms-safe-fs` no-follow reads and fsynced atomic mutation; descriptor-relative
 ledger append and unlink enforce regular single-link files, anchored ancestry

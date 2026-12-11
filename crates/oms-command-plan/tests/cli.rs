@@ -2992,6 +2992,37 @@ fn plan_lock_child() {
     }
 }
 
+/// One Plan CLI writer in a separate process under `OMS_LOCK_DIR=lock_dir`,
+/// expected to exit `expect`; `add` gets a fresh task id.
+fn plan_lock_writer(cwd: &Path, argv: &[&str], expect: i32, lock_dir: &Path) {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut argv = argv.to_vec();
+    let id = format!("t{}", SEQ.fetch_add(1, Ordering::Relaxed));
+    if argv.last() == Some(&"add") {
+        argv.extend(["--id", &id, "--title", "x"]);
+    }
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "plan_lock_child",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("PLAN_LOCK_CHILD_CWD", cwd)
+        .env("PLAN_LOCK_CHILD_ARGS", argv.join("\u{1f}"))
+        .env("PLAN_LOCK_CHILD_EXPECT", expect.to_string())
+        .env("OMS_LOCK_DIR", lock_dir)
+        .env("OMS_LOCK_TIMEOUT", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{argv:?}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn plan_store_lock_excludes_writers_across_lock_environments() {
     use oms_command_plan::storage::{ACTIVE, PlanLocks, plan_store_lock};
@@ -3005,57 +3036,25 @@ fn plan_store_lock_excludes_writers_across_lock_environments() {
     let link = tmp.0.join("link");
     std::os::unix::fs::symlink(&r, &link).unwrap();
     let (dir_a, dir_b) = (tmp.0.join("locks-a"), tmp.0.join("locks-b"));
-    let seq = AtomicU64::new(0);
-    // A Plan writer in a separate process under OMS_LOCK_DIR=locks-b.
-    let writer = |cwd: &Path, argv: &[&str], expect: i32| {
-        let mut argv = argv.to_vec();
-        let id = format!("t{}", seq.fetch_add(1, Ordering::Relaxed));
-        if argv.last() == Some(&"add") {
-            argv.extend(["--id", &id, "--title", "x"]);
-        }
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "plan_lock_child",
-                "--ignored",
-                "--test-threads=1",
-            ])
-            .env("PLAN_LOCK_CHILD_CWD", cwd)
-            .env("PLAN_LOCK_CHILD_ARGS", argv.join("\u{1f}"))
-            .env("PLAN_LOCK_CHILD_EXPECT", expect.to_string())
-            .env("OMS_LOCK_DIR", &dir_b)
-            .env("OMS_LOCK_TIMEOUT", "1")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-            "{argv:?}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
+    let writer =
+        |cwd: &Path, argv: &[&str], expect: i32| plan_lock_writer(cwd, argv, expect, &dir_b);
     let settings = |dir: &Path| {
         let mut s = oms_lock::Settings::from_env().unwrap();
         s.lock_dir = Some(dir.to_owned());
         s
     };
-    let hold = |repo: &Path, file: &Path, settings: &oms_lock::Settings| {
-        let mut locks = PlanLocks::default();
-        locks
-            .pair(repo, file, settings, |lock| {
-                lock.try_acquire().map_err(|e| oms_command_plan::Error {
-                    code: e.exit_code(),
-                    message: e.to_string(),
-                })
-            })
-            .unwrap();
-        locks
-    };
     let add = ["--repo", rs, "add"];
 
     // A migrated writer under locks-a, reached through the symlinked repo
     // spelling, excludes a writer under locks-b on the physical path.
-    let held = hold(&link, &link.join(ACTIVE), &settings(&dir_a));
+    let mut held = PlanLocks::default();
+    held.pair(&link, &link.join(ACTIVE), &settings(&dir_a), |lock| {
+        lock.try_acquire().map_err(|e| oms_command_plan::Error {
+            code: e.exit_code(),
+            message: e.to_string(),
+        })
+    })
+    .unwrap();
     writer(&tmp.0, &add, 75);
     drop(held);
     writer(&tmp.0, &add, 0);
@@ -3080,6 +3079,7 @@ fn plan_store_lock_excludes_writers_across_lock_environments() {
         use oms_command_plan::{Action, Context, Plan, Request};
         let held = plan_store_lock(&r, &r.join(ACTIVE))
             .unwrap()
+            .unwrap()
             .try_acquire()
             .unwrap();
         let mut context =
@@ -3096,115 +3096,89 @@ fn plan_store_lock_excludes_writers_across_lock_environments() {
         plan.readiness_with_locked_snapshot().unwrap();
     }
 
-    // `--file` outside the repository locks beside the file's canonical
-    // directory, whatever spelling or lock environment reaches it.
-    let outside = tmp.0.join("outside/plans");
+    // `--file` migration is deferred: a `--file` plan keeps only its legacy
+    // lock, so it splits across lock environments and creates no store lock.
+    let outside = tmp.0.join("outside");
     fs::create_dir_all(&outside).unwrap();
-    let outside_link = tmp.0.join("outside-link");
-    std::os::unix::fs::symlink(&outside, &outside_link).unwrap();
     let file = outside.join("plan.json");
-    let lock = plan_store_lock(&r, &outside_link.join("plan.json")).unwrap();
-    assert_eq!(
-        lock.path().parent(),
-        Some(outside.join(".oms-locks").as_path())
-    );
-    assert_eq!(lock.path(), plan_store_lock(&r, &file).unwrap().path());
-    let via_link = outside_link.join("plan.json");
-    let init = [
-        "--repo",
-        rs,
-        "--file",
-        via_link.to_str().unwrap(),
-        "init",
-        "--goal",
-        "g",
-    ];
-    let held = hold(&r, &file, &settings(&dir_a));
-    writer(&tmp.0, &init, 75);
-    drop(held);
-    writer(&tmp.0, &init, 0);
-    assert!(file.is_file() && outside.join(".oms-locks").is_dir());
-    let held = hold(&r, &file, &settings(&dir_a));
+    let fs_ = file.to_str().unwrap();
     writer(
         &tmp.0,
-        &["--repo", rs, "--file", file.to_str().unwrap(), "add"],
-        75,
+        &["--repo", rs, "--file", fs_, "init", "--goal", "g"],
+        0,
     );
+    let with_file = ["--repo", rs, "--file", fs_, "add"];
+    let held = legacy(&file, &dir_b);
+    writer(&tmp.0, &with_file, 75);
     drop(held);
-
-    // `--file` inside the repository locks in its Plan store, not beside the
-    // file, and never leaves `.oms-locks` in the checkout root.
-    let inside = r.join("plan.json");
-    let lock = plan_store_lock(&r, &inside).unwrap();
-    assert_eq!(
-        lock.path().parent(),
-        Some(r.join(".oms/plan/.oms-locks").as_path())
-    );
-    assert_ne!(
-        lock.path(),
-        plan_store_lock(&r, &r.join(ACTIVE)).unwrap().path()
-    );
-    let init = ["--repo", rs, "--file", "plan.json", "init", "--goal", "g"];
-    let held = hold(&r, &inside, &settings(&dir_a));
-    writer(&r, &init, 75);
+    let held = legacy(&file, &dir_a);
+    writer(&tmp.0, &with_file, 0);
     drop(held);
-    writer(&r, &init, 0);
-    assert!(inside.is_file());
-    assert!(!r.join(".oms-locks").exists());
-
-    // Repo A with `--file` in B and B with `--file` in A take the two store
-    // locks in one order (A's sorts first), so neither holds B's while waiting
-    // for A's: a held A lock stops both before B's store lock is created.
-    let (a, b) = (repo_at(&tmp, "pa"), repo_at(&tmp, "pb"));
-    for repo in [&a, &b] {
-        let s = repo.to_str().unwrap();
-        assert_eq!(go(&tmp.0, &["--repo", s, "init", "--goal", "g"]).0, 0);
-    }
-    fs::remove_dir_all(b.join(".oms/plan/.oms-locks")).unwrap();
-    let cross = |from: &Path, to: &Path| {
-        let file = to.join(ACTIVE);
-        [
-            "--repo".to_owned(),
-            from.to_str().unwrap().to_owned(),
-            "--file".into(),
-            file.to_str().unwrap().to_owned(),
-            "add".into(),
-        ]
-    };
-    let held = plan_store_lock(&a, &a.join(ACTIVE))
+    // Nor does a `--file` section take the default store's lock.
+    let held = plan_store_lock(&r, &r.join(ACTIVE))
+        .unwrap()
         .unwrap()
         .try_acquire()
         .unwrap();
-    for (from, to) in [(&a, &b), (&b, &a)] {
-        let argv = cross(from, to);
-        writer(
-            &tmp.0,
-            &argv.iter().map(String::as_str).collect::<Vec<_>>(),
-            75,
-        );
-        assert!(!b.join(".oms/plan/.oms-locks").exists(), "{argv:?}");
+    writer(&tmp.0, &with_file, 0);
+    drop(held);
+    assert!(!outside.join(".oms-locks").exists());
+    assert!(!r.join(".oms-locks").exists());
+}
+
+/// The Plan-store lock is taken only in an existing real `.oms/plan`: a missing
+/// store creates nothing on read paths, and a regular-file or looping `.oms` /
+/// `.oms/plan` is a usage error (2) refused before any lock.
+#[test]
+fn plan_store_lock_requires_a_real_plan_directory() {
+    if isolated("plan_store_lock_requires_a_real_plan_directory") {
+        return;
     }
-    drop(held);
-    // Legacy locks keep the pre-migration order (own Plan first) and all
-    // precede the store locks: B's held legacy lock stops a B->A writer before
-    // it creates A's store lock.
-    fs::remove_dir_all(a.join(".oms/plan/.oms-locks")).unwrap();
-    let held = legacy(&b.join(ACTIVE), &dir_b);
-    let argv = cross(&b, &a);
-    writer(
-        &tmp.0,
-        &argv.iter().map(String::as_str).collect::<Vec<_>>(),
-        75,
-    );
-    assert!(!a.join(".oms/plan/.oms-locks").exists());
-    drop(held);
-    for (from, to) in [(&a, &b), (&b, &a)] {
-        let argv = cross(from, to);
-        writer(
-            &tmp.0,
-            &argv.iter().map(String::as_str).collect::<Vec<_>>(),
-            0,
-        );
+    let tmp = Tmp::new();
+    let r = repo(&tmp);
+    let rs = r.to_str().unwrap();
+    let oms = r.join(".oms");
+    let reads = [&["contract-list"][..], &["evidence-snapshot", "--id", "t1"]];
+    for argv in reads {
+        let (_, _, e) = go(&tmp.0, &[&["--repo", rs][..], argv].concat());
+        assert!(!oms.exists(), "{argv:?}: {e}");
+    }
+    fs::create_dir(&oms).unwrap();
+    for argv in reads {
+        let (_, _, e) = go(&tmp.0, &[&["--repo", rs][..], argv].concat());
+        assert!(!oms.join("plan").exists(), "{argv:?}: {e}");
+    }
+    fs::remove_dir(&oms).unwrap();
+    // Positive control: a healthy writer leaves a legacy lock in `locks`, so an
+    // empty `locks` below means no lock was taken.
+    let control = repo_at(&tmp, "control");
+    let cs = control.to_str().unwrap();
+    assert_eq!(go(&tmp.0, &["--repo", cs, "init", "--goal", "g"]).0, 0);
+    let locks = tmp.0.join("locks");
+    plan_lock_writer(&tmp.0, &["--repo", cs, "add"], 0, &locks);
+    assert!(fs::read_dir(&locks).unwrap().next().is_some());
+    fs::remove_dir_all(&locks).unwrap();
+    let cases: [(&str, &dyn Fn()); 3] = [
+        ("plan is a regular file", &|| {
+            fs::create_dir(&oms).unwrap();
+            fs::write(oms.join("plan"), "").unwrap();
+        }),
+        ("plan is a symlink loop", &|| {
+            fs::create_dir(&oms).unwrap();
+            std::os::unix::fs::symlink("plan", oms.join("plan")).unwrap();
+        }),
+        (".oms is a regular file", &|| fs::write(&oms, "").unwrap()),
+    ];
+    for (case, setup) in cases {
+        setup();
+        for argv in [&["add"][..], &["evidence-snapshot", "--id", "t1"]] {
+            plan_lock_writer(&tmp.0, &[&["--repo", rs][..], argv].concat(), 2, &locks);
+            assert!(
+                fs::read_dir(&locks).map_or(true, |mut d| d.next().is_none()),
+                "{case} {argv:?}: a lock was taken"
+            );
+        }
+        let _ = fs::remove_dir_all(&oms).or_else(|_| fs::remove_file(&oms));
     }
 }
 
@@ -5364,6 +5338,7 @@ case \"$*\" in *'rev-parse HEAD'*) if [ -f \"${{0%/*}}/gate\" ]; then printf ent
         .unwrap();
         let store_lock =
             oms_command_plan::storage::plan_store_lock(&r, &r.join(".oms/plan/tasks.json"))
+                .unwrap()
                 .unwrap();
         for lock in [&active_lock, &store_lock] {
             let held = lock.try_acquire().unwrap();
