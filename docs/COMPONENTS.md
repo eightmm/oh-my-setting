@@ -1734,6 +1734,8 @@ inside the existing server; log activity does not wake that wait. Default reads
 remain immediate and expiry never cancels or restarts the peer. The host timeout
 must exceed the wait; this serial stdio server cannot handle another request
 until it returns.
+Pass `ids` (1–16 operation IDs from the same checkout) to `oms_peer_result` to
+receive the first terminal result and the IDs still pending, or all pending IDs on timeout.
 Start responses include `result_arguments` for that bounded read of the same
 operation. Install/update distributes the shared waiting guidance through the
 existing global-rule and skill links; it does not add polling hooks or overwrite
