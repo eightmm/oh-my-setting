@@ -10225,6 +10225,148 @@ fn delegate_context_manifest_binds_snapshot_bundle_across_repair() {
 }
 
 #[test]
+fn delegate_replay_settles_an_interrupted_review_from_its_indexed_result_once() {
+    provider_isolated_with_env(
+        "delegate_replay_settles_an_interrupted_review_from_its_indexed_result_once",
+        "private",
+        &[("OMS_OPERATION_ID", "op-replay-1")],
+        || {
+            let repo = provider_repo();
+            repo.write(".gitignore", ".oms/\n");
+            let probe = ProviderProbe {
+                mutate: true,
+                ..ProviderProbe::default()
+            };
+            let values = args(&[
+                "--to",
+                "codex",
+                "--model",
+                "fixture",
+                "--no-task",
+                "--no-memory",
+                "--no-ml-context",
+                "Change tracked.txt for replay",
+            ]);
+            let delegate = || {
+                oms_command_peer::run_with_executor(
+                    "peer-delegate",
+                    &values,
+                    &repo.0,
+                    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                    &STOP,
+                    &probe,
+                )
+            };
+            let read = |path: &str| {
+                fs::read_to_string(repo.0.join(path))
+                    .unwrap_or_default()
+                    .lines()
+                    .map(|line| V::parse(line.as_bytes()).unwrap())
+                    .collect::<Vec<V>>()
+            };
+            let lifecycle = ".oms/lifecycle/events.jsonl";
+            let index = ".oms/artifacts/index.jsonl";
+            let first = delegate();
+            assert_eq!(first.0, 0, "{}", message(&first));
+            assert_eq!(probe.calls.lock().unwrap().len(), 1);
+            let rows = read(index);
+            assert_eq!(rows.len(), 1);
+            let row = rows[0].clone();
+            assert_eq!(row.get("state").text(), Some("review"));
+            let attempt = row.get("attempt_id").text().unwrap().to_owned();
+            // The exposed Review names the exact durable row and its digests.
+            let events = read(lifecycle);
+            let review = events.last().unwrap();
+            assert_eq!(review.get("to_state").text(), Some("review"));
+            assert_eq!(review.get("attempt_id").text(), Some(attempt.as_str()));
+            for (field, key) in [
+                ("result_event_id", "event_id"),
+                ("artifact_sha256", "artifact_sha256"),
+                ("patch_sha256", "patch_sha256"),
+            ] {
+                assert_eq!(review.get("refs").get(field), row.get(key), "{field}");
+            }
+            // A kill after the index append and before Review: drop the Review row.
+            let raw = fs::read_to_string(repo.0.join(lifecycle)).unwrap();
+            let kept = raw.lines().count() - 1;
+            let truncated: String = raw.lines().take(kept).map(|l| format!("{l}\n")).collect();
+            fs::write(repo.0.join(lifecycle), truncated).unwrap();
+            let interrupted = read(lifecycle);
+            let prior = interrupted
+                .iter()
+                .rev()
+                .find(|ev| ev.get("attempt_id").text() == Some(attempt.as_str()))
+                .unwrap();
+            assert_ne!(prior.get("to_state").text(), Some("review"));
+            for pass in 0..2 {
+                let replayed = delegate();
+                let text = message(&replayed);
+                assert_eq!(replayed.0, 0, "{text}");
+                assert_eq!(
+                    probe.calls.lock().unwrap().len(),
+                    1,
+                    "provider re-run: {text}"
+                );
+                assert_eq!(read(index), vec![row.clone()], "index changed: {text}");
+                assert_eq!(
+                    String::from_utf8_lossy(&replayed.1).lines().next(),
+                    Some(
+                        repo.0
+                            .join(row.get("artifact").text().unwrap())
+                            .to_str()
+                            .unwrap()
+                    )
+                );
+                let events = read(lifecycle);
+                let settled: Vec<&V> = events
+                    .iter()
+                    .filter(|ev| {
+                        ev.get("attempt_id").text() == Some(attempt.as_str())
+                            && ev.get("to_state").text() == Some("review")
+                    })
+                    .collect();
+                assert_eq!(settled.len(), 1, "pass {pass}: {text}");
+                assert_eq!(
+                    settled[0].get("refs").get("patch_sha256"),
+                    row.get("patch_sha256")
+                );
+                assert_eq!(
+                    settled[0].get("refs").get("result_event_id"),
+                    row.get("event_id")
+                );
+                assert_eq!(events.len(), kept + 1, "pass {pass} appended twice: {text}");
+                assert!(
+                    text.contains(if pass == 0 {
+                        "settled"
+                    } else {
+                        "already settled"
+                    }),
+                    "{text}"
+                );
+                assert!(
+                    !events
+                        .iter()
+                        .any(|ev| ev.get("event_type").text() == Some("attempt.created")
+                            && ev.get("attempt_id").text() != Some(attempt.as_str())),
+                    "replay created an attempt: {text}"
+                );
+            }
+            // Changed indexed bytes are never settled or re-run.
+            fs::write(repo.0.join(row.get("patch").text().unwrap()), "tampered\n").unwrap();
+            let refused = delegate();
+            assert_ne!(refused.0, 0);
+            assert!(
+                message(&refused).contains("bytes changed"),
+                "{}",
+                message(&refused)
+            );
+            assert_eq!(probe.calls.lock().unwrap().len(), 1);
+            assert_eq!(read(index).len(), 1);
+        },
+    );
+}
+
+#[test]
 fn delegate_scope_check_sees_both_sides_of_a_rename() {
     provider_isolated(
         "delegate_scope_check_sees_both_sides_of_a_rename",

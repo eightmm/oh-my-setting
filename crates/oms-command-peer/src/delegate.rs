@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 pub(crate) use oms_command_operations::cargo_slot::CargoTargetGuard;
 
+mod settle;
+
 pub(crate) struct Worktree {
     pub path: PathBuf,
     pub base: String,
@@ -1564,6 +1566,21 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         )?;
     }
     safety::outbound_prompt(prompt.as_bytes())?;
+    if !peer::dry(args, "peer-delegate")
+        && !args.has("export-only")
+        && let Some(row) = settle::indexed(&repo)?
+    {
+        return replay(
+            &repo,
+            args,
+            row,
+            &target.provider,
+            &question,
+            read,
+            plan.as_ref(),
+            context,
+        );
+    }
     let mut header = format!(
         "# OMS peer-delegate\n\n- provider: {}\n- base_sha: {base}\n- access: {}\n\n## Prompt\n\n{prompt}\n",
         target.provider,
@@ -1616,6 +1633,18 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     }
     if interactive && std::io::stdin().is_terminal() {
         return fail("--interactive requires NDJSON turn input on stdin; no worktree created");
+    }
+    // An unknown reserved family ("") can never match served evidence.
+    let mixed_family = plan.as_ref().and_then(|bound| bound.mixed()).map(|mixed| {
+        oms_command_plan::candidate_review::model_family(
+            mixed.text("provider"),
+            mixed.text("selector"),
+        )
+        .unwrap_or("")
+    });
+    // Refused before any worktree or attempt exists.
+    if mixed_family.is_some() && (interactive || repair != 0) {
+        return fail("mixed writer delegation permits one non-interactive round");
     }
     let worktree = Worktree::create(&repo, &base, context)?;
     let worktree_roots = worktree_rewrite_roots(&worktree.path, &requested_repo, &repo);
@@ -1694,6 +1723,15 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             ));
         }
     }
+    // Launch environment is resolved before the attempt exists, so its failure
+    // never strands a running attempt.
+    let mut extra_env = Vec::new();
+    let cargo_guard = worktree.cargo_env(&target.provider, &mut extra_env);
+    extra_env = crate::usage::operation_env(&extra_env)?;
+    if let Some(bound) = &plan {
+        extra_env.extend(bound.launch_environment()?);
+    }
+    process::TeamLocator::append_args(args, &mut extra_env)?;
     let mut attempt_refs = obj([
         ("artifact", artifact.to_string_lossy().into_owned().into()),
         ("patch", patch.to_string_lossy().into_owned().into()),
@@ -1758,28 +1796,13 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     // `terminal` only for a complete result with proven cleanup.
     let mut verifier_custody = "not-started";
     let mut repair_skipped = false;
+    // Set when no worker was ever sent anything: neither a candidate failure
+    // nor a pass.
+    let mut setup_failed = false;
     let mut interactive_stdout = String::new();
-    let mut extra_env = Vec::new();
-    let cargo_guard = worktree.cargo_env(&target.provider, &mut extra_env);
-    extra_env = crate::usage::operation_env(&extra_env)?;
-    if let Some(bound) = &plan {
-        extra_env.extend(bound.launch_environment()?);
-    }
-    process::TeamLocator::append_args(args, &mut extra_env)?;
     extra_env.push(("OMS_ATTEMPT_ID".into(), attempt.clone().into()));
     if !task_id.is_empty() {
         extra_env.push(("OMS_TASK_ID".into(), task_id.clone().into()));
-    }
-    // An unknown reserved family ("") can never match served evidence.
-    let mixed_family = plan.as_ref().and_then(|bound| bound.mixed()).map(|mixed| {
-        oms_command_plan::candidate_review::model_family(
-            mixed.text("provider"),
-            mixed.text("selector"),
-        )
-        .unwrap_or("")
-    });
-    if mixed_family.is_some() && (interactive || repair != 0) {
-        return fail("mixed writer delegation permits one non-interactive round");
     }
     let mixed_call = mixed_family.map(|_| providers::MixedCall::default());
     for round in 0..=repair {
@@ -1925,6 +1948,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                 // Start already ran, but no provider has been sent anything.
                 code = error.code.max(1);
                 needs_keep = true;
+                setup_failed = true;
                 body.extend_from_slice(
                     format!(
                         "\n## Seed\n\nRetained candidate could not be seeded: {}\n",
@@ -1936,35 +1960,46 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             }
             let timeouts = peer::route_timeouts(args, "peer-delegate", &route)?;
             let terminal_answer = std::cell::RefCell::new(None);
-            let result = plan
-                .as_ref()
-                .map_or(Ok(()), |bound| bound.check(context))
-                .and_then(|()| match &mixed_call {
-                    Some(call) => providers::execute_with_fallback_output(
-                        &mut route,
-                        "",
-                        &prompt,
-                        &worktree.path,
-                        !read,
-                        timeouts,
-                        &repo,
-                        &extra_env,
-                        providers::OutputMode::Mixed(call),
-                        &live_context,
-                    ),
-                    None => providers::execute_with_fallback_output(
-                        &mut route,
-                        args.get("fallback-model"),
-                        &prompt,
-                        &worktree.path,
-                        !read,
-                        timeouts,
-                        &repo,
-                        &extra_env,
-                        providers::OutputMode::Terminal(&terminal_answer),
-                        &live_context,
-                    ),
-                });
+            if let Err(error) = plan.as_ref().map_or(Ok(()), |bound| bound.check(context)) {
+                // The binding was refused before any provider launch.
+                code = error.code.max(1);
+                needs_keep = true;
+                setup_failed = round == 0;
+                body.extend_from_slice(
+                    format!(
+                        "\n## Setup\n\nPlan binding refused before provider launch: {}\n",
+                        error.message
+                    )
+                    .as_bytes(),
+                );
+                break;
+            }
+            let result = match &mixed_call {
+                Some(call) => providers::execute_with_fallback_output(
+                    &mut route,
+                    "",
+                    &prompt,
+                    &worktree.path,
+                    !read,
+                    timeouts,
+                    &repo,
+                    &extra_env,
+                    providers::OutputMode::Mixed(call),
+                    &live_context,
+                ),
+                None => providers::execute_with_fallback_output(
+                    &mut route,
+                    args.get("fallback-model"),
+                    &prompt,
+                    &worktree.path,
+                    !read,
+                    timeouts,
+                    &repo,
+                    &extra_env,
+                    providers::OutputMode::Terminal(&terminal_answer),
+                    &live_context,
+                ),
+            };
             let mut result = match result {
                 Ok(r) => r,
                 Err(error) => {
@@ -2229,38 +2264,25 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         }
     }
     drop(cargo_guard);
-    let no_change = !read && captured.is_empty();
+    let no_change = !setup_failed && !read && captured.is_empty();
     if no_change && !args.has("allow-no-change") && dispatch.panel.is_some() {
         code = 6;
     }
-    let attempt_state = if code == 0 {
+    // A setup failure is never a candidate outcome, so no timeout or stall
+    // classification applies to it.
+    let index_state = if code == 0 {
         "review"
-    } else if code == 124 {
-        "timed_out"
     } else if code == 130 {
         "cancelled"
+    } else if setup_failed {
+        "failed"
+    } else if code == 124 && stalled_secs.is_some() {
+        "stalled"
+    } else if code == 124 {
+        "timed_out"
     } else {
         "failed"
     };
-    let index_state = if code == 124 && stalled_secs.is_some() {
-        "stalled"
-    } else {
-        attempt_state
-    };
-    let mut refs = obj([
-        ("artifact", artifact.to_string_lossy().into_owned().into()),
-        ("patch", patch.to_string_lossy().into_owned().into()),
-        ("verify_status", verified.into()),
-        ("admit", "pending".into()),
-    ]);
-    if code == 124 && stalled_secs.is_some() {
-        refs.set("termination_reason", "stalled");
-    }
-    if !providers::panel_account(&route).is_empty() {
-        // An overflow may have moved the run off the account bound at start.
-        refs.set("panel_account", V::from(providers::panel_account(&route)));
-    }
-    transition(&repo, &attempt, attempt_state, refs, context)?;
     // The request is bound to this exact result through its index row, whose
     // digest the candidate binding carries; a malformed one is never bound.
     let consult_ref = match consult_request.filter(|_| code == 0) {
@@ -2285,10 +2307,11 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         }
         None => None,
     };
-    body.extend_from_slice(format!("\n## Exit\n\n{code}\n\n- outcome: {}\n- verification: {verified}\n- admission: pending\n",if no_change{"no_change"}else if code==0{"review"}else{"failed"}).as_bytes());
+    body.extend_from_slice(format!("\n## Exit\n\n{code}\n\n- outcome: {}\n- verification: {verified}\n- admission: pending\n",if setup_failed{"setup_failed"}else if no_change{"no_change"}else if code==0{"review"}else{"failed"}).as_bytes());
     let artifact_sha256 = storage::hash(&body);
     let patch_sha256 = storage::hash(&written_patch);
     storage::write(&repo, &artifact, body, true, context.interrupted)?;
+    // An overflow may have moved the run off the account bound at start.
     let account = providers::panel_account(&route);
     let mut index = obj([
         ("schema", 1usize.into()),
@@ -2330,6 +2353,9 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     if let Some(note) = &bound_capacity {
         index.set("bound_capacity", note.as_str());
     }
+    if setup_failed {
+        index.set("failure_class", "setup");
+    }
     if let Some(compiled) = &compiled {
         compiled.index(&mut index);
     }
@@ -2360,19 +2386,17 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         index.set("carried_patch_sha256", args.get("carried-patch-sha256"));
         index.set("carried_patch_attempt", args.get("carried-patch-attempt"));
     }
+    // The artifact above and this row are durable before any outcome is
+    // exposed; a replay of the operation settles from this exact row.
+    settle::preflight(&repo, &attempt)?;
     peer::index(&repo, &index, context)?;
+    settle::settle(&repo, &attempt, &index, &account, context.interrupted)?;
     // A read-only result has nothing to admit, so once its index row is written
     // it is complete, as a peer call is; left in review it waits on a decision
     // nobody owes and hides it from --from-task findings. The result is already
     // recorded, so a failed close only leaves the attempt in review.
-    let close_failed = read && code == 0 && {
-        let refs = if account.is_empty() {
-            obj([])
-        } else {
-            obj([("panel_account", account.into())])
-        };
-        transition(&repo, &attempt, "done", refs, context).is_err()
-    };
+    let close_failed =
+        read && code == 0 && settle::close(&repo, &attempt, &account, context.interrupted).is_err();
     let plan_review = if code == 0 {
         plan.as_ref().map_or(Ok(()), |bound| {
             bound.review(
@@ -2429,6 +2453,75 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         code,
         format!(
             "{interactive_stdout}{}\n{}\n{next}",
+            repo.join(artifact).display(),
+            repo.join(patch).display()
+        )
+        .into_bytes(),
+        note.into_bytes(),
+    ))
+}
+
+/// Settles a replayed operation from its one durable indexed result. No
+/// worktree, attempt or provider call is created, and nothing is re-run.
+#[allow(clippy::too_many_arguments)]
+fn replay(
+    repo: &Path,
+    args: &Args,
+    row: V,
+    provider: &str,
+    question: &str,
+    read: bool,
+    plan: Option<&crate::plan_delegate::BoundDelegate>,
+    context: &Context<'_>,
+) -> Result<Output> {
+    let task_id =
+        crate::dispatch_context::DispatchContext::from_environment(args.get("task-id")).task_id;
+    let binding = plan.map(|bound| bound.issued()).transpose()?;
+    settle::check_replay(repo, &row, provider, &task_id, question, binding)?;
+    let attempt = row.get("attempt_id").text().unwrap_or_default().to_owned();
+    let appended = settle::settle(repo, &attempt, &row, "", context.interrupted)?;
+    let code = match row.get("exit") {
+        V::Num(n) => n.parse::<i32>().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| Error::new(2, "indexed delegate result has no exit code"))?;
+    let mut note = format!(
+        "replayed: indexed result {} of attempt {attempt} {}; nothing re-run\n",
+        row.get("event_id").text().unwrap_or_default(),
+        if appended {
+            "settled"
+        } else {
+            "was already settled"
+        }
+    );
+    if read && code == 0 && settle::close(repo, &attempt, "", context.interrupted).is_err() {
+        note.push_str("warning: read-only result recorded but its attempt stays in review\n");
+    }
+    if code == 0
+        && let Some(bound) = plan
+    {
+        bound.review(
+            &row,
+            row.get("operation_id").text().unwrap_or_default(),
+            &attempt,
+            context,
+        )?;
+    }
+    let artifact = Path::new(row.get("artifact").text().unwrap_or_default());
+    let patch = Path::new(row.get("patch").text().unwrap_or_default());
+    let next = if code == 0 && row.get("no_change") == &V::Bool(false) && !read {
+        let repo_arg = shell_arg(repo);
+        let patch_arg = shell_arg(patch);
+        format!(
+            "next: oms patch-land --repo {repo_arg} --patch {patch_arg} (or oms patch-admit --repo {repo_arg} --patch {patch_arg})\n"
+        )
+    } else {
+        String::new()
+    };
+    Ok((
+        code,
+        format!(
+            "{}\n{}\n{next}",
             repo.join(artifact).display(),
             repo.join(patch).display()
         )
