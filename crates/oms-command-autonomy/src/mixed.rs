@@ -1180,11 +1180,14 @@ fn route_matches(v: &Value, tuple: &Tuple) -> bool {
 }
 
 /// Producer-checked authorship of a mixed Review before candidate admission
-/// or integration: one successful delegate index row for the reserved
-/// operation, carrying the claimed route, the reserved family as served by
-/// the provider stream, and a physical call whose identity is that tuple.
-/// Returns the served physical call id. Evidence only: the route's declared
-/// capability is never consulted here.
+/// or integration: the producer index row Plan retained and digest-pinned at
+/// Review (never the mutable JSONL) succeeded for the reserved operation,
+/// carries the claimed route and the reserved family as served by the
+/// provider stream, and names the one served physical call. Every closed
+/// physical call of the operation must be that call with the tuple's
+/// identity: an extra call (a fallback included) has no served evidence of
+/// its own. Returns the served physical call id. Evidence only: the route's
+/// declared capability is never consulted here.
 pub(crate) fn check_authorship(ctx: &Context<'_>, task: &Value) -> Result<String> {
     let route = &task["mixed_route"];
     let operation = value::text(route, "operation_id");
@@ -1193,42 +1196,51 @@ pub(crate) fn check_authorship(ctx: &Context<'_>, task: &Value) -> Result<String
         value::text(route, "provider"),
         value::text(route, "selector"),
     );
-    let rows = ctx
-        .rows(".oms/artifacts/index.jsonl")?
-        .into_iter()
-        .filter(|row| row["kind"] == "delegate" && row["operation_id"] == operation)
-        .collect::<Vec<_>>();
-    let calls = crate::runner::operation_calls(ctx, id, operation)?.unwrap_or_default();
-    let mut served_call = String::new();
-    let served = match rows.as_slice() {
-        [row] => {
-            let call = value::text(row, "served_call_id");
-            served_call = call.to_owned();
-            row["exit"] == 0
-                && row["state"] == "review"
-                && row["task_id"] == id
-                && row["plan_binding"]["mixed"] == *route
-                && row["patch_sha256"] == task["delegate_result"]["patch"]["sha256"]
-                && family.is_some_and(|family| row["served_family"] == family)
-                && calls.iter().any(|identity| {
-                    identity.call_id == call
-                        && identity.provider == value::text(route, "provider")
-                        // The producer records the `default` alias as unnamed.
-                        && identity.account.as_deref().unwrap_or("default")
-                            == value::text(route, "account")
-                        && identity.selected_model.as_deref()
-                            == Some(value::text(route, "selector"))
-                })
-        }
-        _ => false,
+    let result = &task["delegate_result"];
+    let reference = &result["index"];
+    let row = ctx
+        .store
+        .read(value::text(reference, "path"), 64 * 1024)
+        .ok()
+        .filter(|raw| {
+            result["kind"] == "native-delegate-review"
+                && value::digest(value::text(reference, "sha256"))
+                && value::hash(raw) == value::text(reference, "sha256")
+        })
+        .and_then(|raw| value::parse(&raw).ok())
+        .unwrap_or(Value::Null);
+    let call = value::text(&row, "served_call_id");
+    let served = !operation.is_empty()
+        && !call.is_empty()
+        && row["kind"] == "delegate"
+        && row["operation_id"] == operation
+        && row["exit"] == 0
+        && row["state"] == "review"
+        && row["task_id"] == id
+        && row["plan_binding"]["mixed"] == *route
+        && row["patch_sha256"] == result["patch"]["sha256"]
+        && family.is_some_and(|family| row["served_family"] == family);
+    let unproven = |detail: &str| {
+        Err(Error::new(
+            2,
+            format!("{SERVED_UNPROVEN}: task {id} {detail}; candidate held"),
+        ))
     };
-    require(
-        !operation.is_empty() && served,
-        format!(
-            "{SERVED_UNPROVEN}: task {id} lacks positive served-family evidence for its reserved physical call; candidate held"
-        ),
-    )?;
-    Ok(served_call)
+    if !served {
+        return unproven("lacks positive served-family evidence for its reserved physical call");
+    }
+    let calls = crate::runner::operation_calls(ctx, id, operation)?.unwrap_or_default();
+    let identical = |identity: &oms_command_telemetry::store::usage::Identity| {
+        identity.call_id == call
+            && identity.provider == value::text(route, "provider")
+            // The producer records the `default` alias as unnamed.
+            && identity.account.as_deref().unwrap_or("default") == value::text(route, "account")
+            && identity.selected_model.as_deref() == Some(value::text(route, "selector"))
+    };
+    if calls.is_empty() || !calls.iter().all(identical) {
+        return unproven("has a physical call without its own served-family evidence");
+    }
+    Ok(call.to_owned())
 }
 
 /// Final-review hold codes; each is a safe terminal id.

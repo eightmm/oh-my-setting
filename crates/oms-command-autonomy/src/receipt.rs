@@ -6056,36 +6056,41 @@ mod tests {
         assert_eq!(launch_code(&owned, &row, "t1"), mixed::ATTEMPT_UNKNOWN);
         mixed::check_authorship(&owned, &task).unwrap();
 
-        // Unknown, wrong or unjoined served authorship holds the candidate.
+        // Authorship reads the copy Plan retained and digest-pinned at Review:
+        // a forged JSONL row changes nothing, and a tampered retained family
+        // holds the candidate at admission and landing.
         let index = dir.0.join(".oms/artifacts/index.jsonl");
-        let retained = std::fs::read(&index).unwrap();
+        let jsonl = std::fs::read(&index).unwrap();
+        let copy = dir
+            .0
+            .join(value::text(&task["delegate_result"]["index"], "path"));
+        let retained = std::fs::read(&copy).unwrap();
         for (field, wrong) in [
             ("served_family", Value::Null),
             ("served_family", json!("openai")),
             ("served_call_id", json!("call_other")),
         ] {
-            let mut row = value::parse(&retained).unwrap();
-            row[field] = wrong;
+            let mut row = value::parse(&jsonl).unwrap();
+            row[field] = wrong.clone();
             let mut raw = serde_json::to_vec(&row).unwrap();
             raw.push(b'\n');
             std::fs::write(&index, raw).unwrap();
+            mixed::check_authorship(&owned, &task).unwrap();
+            std::fs::write(&index, &jsonl).unwrap();
+            let mut row = value::parse(&retained).unwrap();
+            row[field] = wrong;
+            let forged = serde_json::to_vec(&row).unwrap();
+            tamper(&copy, &forged);
             let err = mixed::check_authorship(&owned, &task).unwrap_err();
             assert!(err.message.contains(mixed::SERVED_UNPROVEN), "{field}");
-            // Landing re-checks authorship before any landing step.
-            let mut land = Args::default();
-            land.set("id", "t1");
-            land.set("to", "claude");
-            land.flags.insert("land".into());
-            let err = crate::runner::execute_bound(&owned, &land, None)
-                .err()
-                .unwrap();
-            assert!(
-                err.message.contains(mixed::SERVED_UNPROVEN),
-                "{}",
-                err.message
-            );
+            assert_land_held(&owned, "t1", "claude");
+            // Even under a matching digest the wrong evidence never proves.
+            let mut pinned = task.clone();
+            pinned["delegate_result"]["index"]["sha256"] = value::hash(&forged).into();
+            let err = mixed::check_authorship(&owned, &pinned).unwrap_err();
+            assert!(err.message.contains(mixed::SERVED_UNPROVEN), "{field}");
+            tamper(&copy, &retained);
         }
-        std::fs::write(&index, &retained).unwrap();
         mixed::check_authorship(&owned, &task).unwrap();
         // A reviewed mixed candidate never reaches repair or retry.
         for flag in ["auto-repair", "retry-known"] {
@@ -6228,17 +6233,17 @@ mod tests {
         ];
         assert_eq!(*host.judged_writers.lock().unwrap(), both);
 
-        // Absent or mismatched served evidence on either writer holds; the
-        // requested family is never assumed.
+        // A forged JSONL family never substitutes for the retained evidence;
+        // a tampered retained family on either writer holds.
         let index = dir.0.join(".oms/artifacts/index.jsonl");
-        let retained = std::fs::read_to_string(&index).unwrap();
+        let jsonl = std::fs::read_to_string(&index).unwrap();
         for (task, wrong) in [
             (1, Value::Null),
             (1, json!(anthropic)),
             (0, Value::Null),
             (0, json!(openai)),
         ] {
-            let lines = retained
+            let lines = jsonl
                 .lines()
                 .map(|line| {
                     let mut row: Value = serde_json::from_str(line).unwrap();
@@ -6249,11 +6254,27 @@ mod tests {
                 })
                 .collect::<String>();
             std::fs::write(&index, lines).unwrap();
+            mixed::check_authorship(&owned, &tasks[task]).unwrap();
+            assert_eq!(review().0, "admitted", "{task} {wrong}");
+            std::fs::write(&index, &jsonl).unwrap();
+            let copy = dir.0.join(value::text(
+                &tasks[task]["delegate_result"]["index"],
+                "path",
+            ));
+            let retained = std::fs::read(&copy).unwrap();
+            let mut row = value::parse(&retained).unwrap();
+            row["served_family"] = wrong.clone();
+            let forged = serde_json::to_vec(&row).unwrap();
+            tamper(&copy, &forged);
             let err = mixed::check_authorship(&owned, &tasks[task]).unwrap_err();
             assert!(err.message.contains(mixed::SERVED_UNPROVEN), "{wrong}");
             assert_eq!(review().0, mixed::REVIEW_UNPROVEN, "{task} {wrong}");
+            let mut pinned = tasks[task].clone();
+            pinned["delegate_result"]["index"]["sha256"] = value::hash(&forged).into();
+            let err = mixed::check_authorship(&owned, &pinned).unwrap_err();
+            assert!(err.message.contains(mixed::SERVED_UNPROVEN), "{wrong}");
+            tamper(&copy, &retained);
         }
-        std::fs::write(&index, &retained).unwrap();
         assert_eq!(review().0, "admitted");
 
         // An unresolved strict reviewer route parks with its own reason.
@@ -6293,11 +6314,46 @@ mod tests {
         receipt.cleanup_complete = Some(true);
         receipt.source_sha256 = Some(value::hash(b"unreported second call"));
         usage::record(&dir.0, &receipt, &stop).unwrap();
+        // The extra call holds the candidate at admission and landing, not
+        // only at final review.
+        let err = mixed::check_authorship(&owned, &tasks[1]).unwrap_err();
+        assert!(
+            err.message
+                .contains("without its own served-family evidence"),
+            "{}",
+            err.message
+        );
+        assert_land_held(&owned, "t2", "codex");
         let (code, detail) = review();
         assert_eq!(code, mixed::REVIEW_UNPROVEN);
         assert!(
             detail.contains("without its own served-family evidence"),
             "{detail}"
+        );
+    }
+
+    /// Rewrites an immutable retained artifact in place, keeping its mode.
+    fn tamper(path: &Path, raw: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(path, raw).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Landing re-checks served authorship before any landing step.
+    fn assert_land_held(ctx: &Context<'_>, id: &str, to: &str) {
+        let mut land = Args::default();
+        land.set("id", id);
+        land.set("to", to);
+        land.flags.insert("land".into());
+        let err = crate::runner::execute_bound(ctx, &land, None)
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains(crate::mixed::SERVED_UNPROVEN),
+            "{}",
+            err.message
         );
     }
 
