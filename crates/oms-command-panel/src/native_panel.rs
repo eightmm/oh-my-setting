@@ -7664,13 +7664,25 @@ pub(crate) mod native_lifecycle_contract {
                 &AtomicBool::new(false),
             )
             .map_err(error)?;
-            let (_, projection) = oms_command_operations::load_projection(repo).map_err(error)?;
+            let (events, projection) =
+                oms_command_operations::load_projection(repo).map_err(error)?;
+            let parse = |row: &oms_command_operations::value::V| {
+                let raw = row.json(false).map_err(error)?;
+                oms_command_room::value::parse(&raw, oms_command_room::MAX_ROW)
+            };
+            let created = events
+                .iter()
+                .filter(|e| e.get("event_type").text() == Some("attempt.created"))
+                .map(|e| parse(e).map(|e| (e.text("attempt_id").to_owned(), e)))
+                .collect::<oms_command_room::Result<std::collections::BTreeMap<_, _>>>()?;
             let attempts = projection
                 .iter()
                 .map(|row| {
-                    let raw = row.json(false).map_err(error)?;
-                    let row = oms_command_room::value::parse(&raw, oms_command_room::MAX_ROW)?;
-                    oms_command_room::Attempt::from_projection_row(&row)
+                    let row = parse(row)?;
+                    let creation = created.get(row.text("attempt_id")).ok_or_else(|| {
+                        oms_command_room::Error::new("native attempt creation unproven")
+                    })?;
+                    oms_command_room::Attempt::from_projection_row(&row, creation)
                 })
                 .collect::<oms_command_room::Result<Vec<_>>>()?;
             Ok(Box::new(RoomOperations {

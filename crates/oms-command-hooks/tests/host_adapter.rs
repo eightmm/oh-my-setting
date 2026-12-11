@@ -3308,6 +3308,7 @@ fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
         terminal,
         reason_code: None,
         created_at: String::new(),
+        created_room: "room-resume".into(),
         refs: oms_command_room::value::obj([
             ("panel_role", "main".into()),
             ("panel_owner", "codex".into()),

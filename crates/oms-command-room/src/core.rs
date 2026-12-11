@@ -836,6 +836,7 @@ impl<'a> Room<'a> {
         e.set("previous", p["consumer"].clone());
         e.set("attempt", attempt);
         e.set("replaces", replaces);
+        // A refused resume may still settle an interrupted rollover (publishing `carried`).
         self.append(id, &e, "Main resumed")?;
         Ok(e)
     }

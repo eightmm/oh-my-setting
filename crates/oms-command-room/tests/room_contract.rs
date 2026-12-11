@@ -339,6 +339,7 @@ fn resume_scenario(repo: &Repo, id: &str) {
         terminal,
         reason_code: None,
         created_at: String::new(),
+        created_room: id.into(),
         refs: oms_command_room::value::obj([
             ("panel_role", "main".into()),
             ("panel_owner", "codex".into()),
@@ -569,26 +570,55 @@ fn resume_scenario(repo: &Repo, id: &str) {
     // predecessor attempt started before the rollover is refused unwritten.
     let mut fresh = attempt("attempt-4", false, "resume-session-4");
     fresh.refs.set("panel_room_id", next.as_str());
+    fresh.created_room = next.clone();
     let third = [
         attempt("main", true, "resume-session-1"),
         attempt("attempt-2", true, "resume-session-2"),
         attempt("attempt-3", true, "resume-session-3"),
         fresh,
     ];
-    let (before_next, before_old) = (log(&next).unwrap(), log(id).unwrap());
-    let across = rebind(&next, "attempt-4", &third);
-    assert_ne!(across.0, 0, "a resume spanned a rollover");
-    assert!(
-        String::from_utf8_lossy(&across.2).contains("native resume crosses a Room rollover"),
-        "{}",
-        String::from_utf8_lossy(&across.2)
-    );
-    assert_eq!(log(&next).unwrap(), before_next, "a refused resume wrote");
-    assert_eq!(log(id).unwrap(), before_old, "a refused resume wrote");
-    let kept = room.status(&next, false).unwrap();
-    let kept = oms_command_room::participant(&kept, "main").unwrap();
-    assert_eq!(kept.text("attempt"), "attempt-3");
-    assert_eq!(kept.text("consumer"), session_digest("resume-session-3"));
+    // Plan reads each attempt's Room from its creation event, so a later
+    // lifecycle event naming the current Room proves no current-Room start.
+    let relabeled = third
+        .iter()
+        .map(|a| {
+            let created = oms_command_room::value::obj([
+                ("event_type", "attempt.created".into()),
+                ("attempt_id", a.attempt_id.as_str().into()),
+                ("refs", a.refs.clone()),
+            ]);
+            let mut refs = a.refs.clone();
+            refs.set("panel_room_id", next.as_str());
+            let projected = oms_command_room::value::obj([
+                ("attempt_id", a.attempt_id.as_str().into()),
+                ("tool", a.tool.as_str().into()),
+                ("provider", a.provider.as_str().into()),
+                ("state", a.state.as_str().into()),
+                ("terminal", a.terminal.into()),
+                ("refs", refs),
+            ]);
+            oms_command_room::Attempt::from_projection_row(&projected, &created).unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(relabeled[0].created_room, id);
+    assert_eq!(relabeled[3].created_room, next);
+    for lifecycle in [&third[..], &relabeled] {
+        let (before_next, before_old) = (log(&next).unwrap(), log(id).unwrap());
+        let across = rebind(&next, "attempt-4", lifecycle);
+        assert_ne!(across.0, 0, "a resume spanned a rollover");
+        assert!(
+            String::from_utf8_lossy(&across.2).contains("native resume crosses a Room rollover"),
+            "{}",
+            String::from_utf8_lossy(&across.2)
+        );
+        // The rollover above completed, so nothing was left to settle.
+        assert_eq!(log(&next).unwrap(), before_next, "a refused resume wrote");
+        assert_eq!(log(id).unwrap(), before_old, "a refused resume wrote");
+        let kept = room.status(&next, false).unwrap();
+        let kept = oms_command_room::participant(&kept, "main").unwrap();
+        assert_eq!(kept.text("attempt"), "attempt-3");
+        assert_eq!(kept.text("consumer"), session_digest("resume-session-3"));
+    }
     // Desktop ownership follows the bound attempt: terminal predecessors under
     // the same participant veto neither the lookup nor the writer-side check,
     // while the bound attempt's own end still does.
@@ -745,6 +775,7 @@ fn room_lifecycle_and_cursor() {
             terminal: true,
             reason_code: None,
             created_at: String::new(),
+            created_room: reserved_room.into(),
             refs: oms_command_room::value::obj([
                 ("panel_harness", "pi".into()),
                 ("panel_role", "main".into()),
@@ -1378,6 +1409,7 @@ fn reviewed_issue_receipts_belong_to_one_main_and_never_dispatch() {
                 terminal: true,
                 reason_code: None,
                 created_at: String::new(),
+                created_room: "issue-room".into(),
                 refs: oms_command_room::value::obj([
                     ("panel_room_id", "issue-room".into()),
                     ("panel_room_participant", "owner".into()),
@@ -1736,6 +1768,7 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
                 terminal: true,
                 reason_code: None,
                 created_at: String::new(),
+                created_room: "ask-room".into(),
                 refs: oms_command_room::value::obj([("panel_room_id", "ask-room".into())]),
             };
             assert_eq!(
