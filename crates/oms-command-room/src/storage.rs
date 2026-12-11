@@ -666,6 +666,84 @@ impl Store {
         self.check()?;
         Snapshot::decode(id, bytes, stat)
     }
+    // Kept local to Room: the operations ledger uses a different custody model.
+    // Caller holds the Room writer lock throughout this operation.
+    pub fn recover_torn_tail(&self, id: &str, guard: &oms_lock::Guard) -> Result<()> {
+        self.check()?;
+        let name = Self::name(id);
+        let (bytes, stat) = self.threads.read(&name, MAX_FILE)?;
+        if bytes.is_empty() || bytes.ends_with(b"\n") {
+            return Ok(());
+        }
+        let start = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let tail = &bytes[start..];
+        if parse(tail, MAX_FILE).is_ok() {
+            return Ok(());
+        }
+        let prefix = Snapshot::decode(id, bytes[..start].to_vec(), stat)?;
+        crate::model::project(&prefix.rows)?;
+        let evidence_base = format!("{id}.jsonl.torn-{}", &crate::digest(tail)[..16]);
+        let mut index = 0u64;
+        loop {
+            let evidence = OsString::from(format!("{evidence_base}-{index}"));
+            match fs::openat(
+                &self.threads.fd,
+                &evidence,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(fd) => {
+                    let mut file = File::from(fd);
+                    file.write_all(tail).map_err(io)?;
+                    file.sync_all().map_err(io)?;
+                    sync_dir(&self.threads.fd)?;
+                    let opened = fs::fstat(&file).map_err(io)?;
+                    let named = fs::statat(&self.threads.fd, &evidence, AtFlags::SYMLINK_NOFOLLOW)
+                        .map_err(io)?;
+                    if !regular(&opened)
+                        || !stable(&opened, &named)
+                        || opened.st_size != tail.len() as i64
+                    {
+                        return Err(Error::new("torn evidence changed during recovery"));
+                    }
+                    break;
+                }
+                Err(Errno::EXIST) => {
+                    index = index
+                        .checked_add(1)
+                        .ok_or_else(|| Error::new("too many torn evidence files"))?
+                }
+                Err(e) => return Err(io(e)),
+            }
+        }
+        self.check()?;
+        let fd = fs::openat(
+            &self.threads.fd,
+            &name,
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io)?;
+        let named = fs::statat(&self.threads.fd, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+        if !stable(&stat, &named) || !stable(&stat, &fs::fstat(&fd).map_err(io)?) {
+            return Err(Error::new("room log changed before recovery"));
+        }
+        guard.check().map_err(io)?;
+        let file = File::from(fd);
+        file.set_len(start as u64).map_err(io)?;
+        file.sync_all().map_err(io)?;
+        self.check()?;
+        let after = fs::fstat(&file).map_err(io)?;
+        let named = fs::statat(&self.threads.fd, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+        if !same(&stat, &after)
+            || !regular(&after)
+            || !stable(&after, &named)
+            || after.st_size != start as i64
+        {
+            return Err(Error::new("room recovery publication is uncertain"));
+        }
+        sync_dir(&self.threads.fd)
+    }
     pub fn lock(&self, id: &str, stop: &AtomicBool) -> Result<oms_lock::Guard> {
         self.check()?;
         let settings = oms_lock::Settings::from_env().map_err(io)?;
