@@ -647,6 +647,12 @@ impl Services for TestServices {
                 "fixture installer cancelled",
             ));
         }
+        if std::env::var_os("OMS_CT_INSTALL_ERROR").is_some() {
+            return Err(oms_command_landing::Error::new(
+                2,
+                "fixture supervision error",
+            ));
+        }
         let rc = std::env::var("OMS_CT_INSTALL_RC").map_or(0, |rc| rc.parse::<usize>().unwrap());
         Ok(obj([("rc", rc.into())]))
     }
@@ -7926,12 +7932,13 @@ fn land_wait_follows_only_the_exact_private_receipt_and_holder() {
 #[test]
 fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
     // A moved base defers installation; `na` and `no-update` variants owe none.
-    for (moved, draft, variant) in [
-        (false, false, ""),
-        (true, false, ""),
-        (false, true, ""),
-        (true, false, "na"),
-        (true, false, "no-update"),
+    for (moved, draft, variant, supervision_error) in [
+        (false, false, "", false),
+        (true, false, "", false),
+        (false, true, "", false),
+        (false, true, "", true),
+        (true, false, "na", false),
+        (true, false, "no-update", false),
     ] {
         let iso = Isolated::new();
         let (repo, bare) = iso.with_github_remote("prsquash");
@@ -7958,12 +7965,27 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
         if variant == "no-update" {
             args.push("--no-update");
         }
+        let shared = iso.home.path().join("shared");
+        iso.git(
+            iso.home.path(),
+            &[
+                "clone",
+                "-q",
+                bare.to_str().unwrap(),
+                shared.to_str().unwrap(),
+            ],
+        );
+        fs::write(shared.join("untracked-note"), b"other tool\n").unwrap();
+        args.extend(["--sync-shared", shared.to_str().unwrap()]);
         let installs = iso.home.path().join("installs.log");
         // The draft run's installer fails, so its merge owes an installation.
         let mut env = vec![
             ("OMS_GH_BIN", gh.to_str().unwrap()),
             ("OMS_CT_INSTALL_RC", if draft { "2" } else { "0" }),
         ];
+        if supervision_error {
+            env.push(("OMS_CT_INSTALL_ERROR", "1"));
+        }
         if variant == "na" {
             env.push(("OMS_CT_INSTALL_NA", "1"));
         }
@@ -8048,6 +8070,14 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
         }
         let (_, status, _) = iso.run("land", &repo, &["status", "--json"]);
         let row = V::parse(status.as_bytes()).expect("status json");
+        let merged = row.get("merge").get("commit").text().unwrap();
+        assert_eq!(row.get("merge").get("state").text(), Some("MERGED"));
+        assert_eq!(iso.git_out(&shared, &["rev-parse", "HEAD"]), merged);
+        assert_eq!(
+            fs::read(shared.join("untracked-note")).unwrap(),
+            b"other tool\n"
+        );
+        assert_eq!(row.get("sync").get("state").text(), Some("ok"), "{status}");
         if draft {
             assert_eq!(row.get("pr_ready").get("state").text(), Some("confirmed"));
             assert_eq!(row.get("pr_ready").get("head").text(), Some(head.as_str()));
@@ -8068,7 +8098,9 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
                 "{status}"
             );
         } else {
-            let (rc, state) = if draft {
+            let (rc, state) = if supervision_error {
+                (1usize, "failed")
+            } else if draft {
                 (2usize, "failed")
             } else {
                 (0, "passed")

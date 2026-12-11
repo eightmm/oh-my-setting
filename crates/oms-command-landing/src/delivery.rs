@@ -2662,6 +2662,15 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         .text()
         .unwrap_or("")
         .to_owned();
+    let merge_proven = (crate::hex(&merge_commit, 40) || crate::hex(&merge_commit, 64))
+        && git
+            .succeeds(&[
+                "merge-base",
+                "--is-ancestor",
+                &merge_commit,
+                &format!("refs/remotes/{}/{target}", r.remote),
+            ])
+            .unwrap_or(false);
     // The target can move after the last read; a pinned land reports success
     // only for a merge made directly onto its frozen base.
     if o.has("expected-base")
@@ -2716,7 +2725,16 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             ]),
         );
     } else if ci_scope == "full" || local_full {
-        let update = c.services.after_land(r.repo, row, c.interrupted)?;
+        let update = match c.services.after_land(r.repo, row, c.interrupted) {
+            Ok(update) => update,
+            Err(error) => {
+                if error.code == 130 && c.interrupted.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(error);
+                }
+                crate::check(c.interrupted)?;
+                obj([("rc", 1usize.into()), ("stderr", error.to_string().into())])
+            }
+        };
         row.set("update", update);
     } else {
         row.set(
@@ -2753,6 +2771,11 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         output
             .stderr
             .extend(unrecorded.unwrap_or_default().into_bytes());
+        if let Err(error) = tail(r, row, &mut output, merge_proven) {
+            output
+                .stderr
+                .extend(format!("land: post-merge step failed: {error}\n").bytes());
+        }
         return Ok(Pass::Done(output));
     }
     save(r.receipt, row, c.interrupted)?;
@@ -2764,7 +2787,7 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
     output
         .stderr
         .extend(unrecorded.unwrap_or_default().into_bytes());
-    tail(r, &mut output)?;
+    tail(r, row, &mut output, merge_proven)?;
     Ok(Pass::Done(output))
 }
 /// `oms/<type>/<slug>` from a `<type>: <description>` subject, else `oms/land-<sha12>`.
@@ -3808,18 +3831,12 @@ fn execute_pass(
         },
         c,
     )?;
-    tail(&ctx, &mut output)?;
+    tail(&ctx, &mut row, &mut output, true)?;
     Ok(Pass::Done(output))
 }
-fn tail(r: &Run<'_>, output: &mut Output) -> Result<()> {
+fn tail(r: &Run<'_>, row: &mut V, output: &mut Output, sync_allowed: bool) -> Result<()> {
     let (c, o, repo, receipt, remote, target) = (r.c, r.o, r.repo, r.receipt, r.remote, r.target);
-    if let Some(destination) = o.path("handoff-receipt-to", c.cwd) {
-        crate::notes::handoff(repo, &destination, receipt, c.interrupted)?;
-        output
-            .stdout
-            .extend_from_slice(b"land: exact receipt and range boundary handed off\n");
-    }
-    if let Some(destination) = o.path("sync-shared", c.cwd) {
+    if let Some(destination) = o.path("sync-shared", c.cwd).filter(|_| sync_allowed) {
         let mut sync_options = Options::default();
         sync_options
             .values
@@ -3834,6 +3851,7 @@ fn tail(r: &Run<'_>, output: &mut Output) -> Result<()> {
         // reported beside the passed land instead of failing it.
         match sync(c, &sync_options) {
             Ok(synced) => {
+                row.set("sync", obj([("state", "ok".into())]));
                 output.stdout.extend(synced.stdout);
                 output.stderr.extend(synced.stderr);
             }
@@ -3846,11 +3864,25 @@ fn tail(r: &Run<'_>, output: &mut Output) -> Result<()> {
                 } else {
                     "refused"
                 };
+                row.set(
+                    "sync",
+                    obj([
+                        ("state", state.into()),
+                        ("reason", error.to_string().into()),
+                    ]),
+                );
                 output
                     .stderr
                     .extend(format!("land: sync {state}: {error}\n").bytes());
             }
         }
+        save(receipt, row, c.interrupted)?;
+    }
+    if let Some(destination) = o.path("handoff-receipt-to", c.cwd) {
+        crate::notes::handoff(repo, &destination, receipt, c.interrupted)?;
+        output
+            .stdout
+            .extend_from_slice(b"land: exact receipt and range boundary handed off\n");
     }
     Ok(())
 }
