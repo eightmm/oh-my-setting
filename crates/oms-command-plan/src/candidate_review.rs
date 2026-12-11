@@ -5,6 +5,7 @@ use crate::repository::{self, ProductIndex, trim};
 use crate::storage::{MAX_JSON, MAX_PATCH, MAX_STREAM, Store};
 use crate::{DelegateBinding, Plan, Result, error, require};
 use std::collections::BTreeSet;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 pub const PROOF_DIRECTORY: &str = ".oms/artifacts/candidate-review-proofs-v1";
@@ -13,6 +14,8 @@ pub const VERSION: u64 = 1;
 pub(crate) const REQUIREMENT: &str = "candidate_review_requirement";
 pub(crate) const ACCEPTANCE: &str = "candidate_review_acceptance";
 pub(crate) const COMPLETION_SHA256: &str = "candidate_review_completion_sha256";
+/// Plan record of an exact retained patch re-admitted on a drifted base.
+pub(crate) const REAPPLY: &str = "candidate_reapply";
 
 #[derive(Clone, Debug)]
 pub struct CandidateReviewRequirement(String);
@@ -363,60 +366,15 @@ fn current_room(source: &Plan<'_>, room: &str, participant: &str) -> Result<Valu
     Ok(object([("id", string(room)), ("membership", membership)]))
 }
 
-fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result<CandidateBinding> {
-    require(
-        source.context.canonical() && task.text("state") == "review",
-        "candidate requires canonical Plan Review",
-    )?;
-    let retained = task.get("delegate_result");
-    require(
-        retained.object().is_ok(),
-        "candidate review required: missing retained native delegate review provenance",
-    )?;
-    let index = source.retained_delegate_index(task, retained)?;
-    let issue = index.get("plan_binding");
-    DelegateBinding::parse(&json::canonical(issue)?)?;
-    let base = index.text("base_sha");
-    require(
-        index.get("schema").is_int(1)
-            && index.text("kind") == "delegate"
-            && ["event_id", "attempt_id", "operation_id"]
-                .iter()
-                .all(|key| receipt_id(index.text(key), 160))
-            && index.text("task_id") == task.text("id")
-            && index.text("provider") == task.text("provider")
-            && index.get("model").str().is_ok()
-            && index.text("state") == "review"
-            && index.get("exit").is_int(0)
-            && index.get("verify_exit").is_int(0)
-            && index.get("no_change") == &Value::Bool(false)
-            && index.text("verification") == "passed"
-            && issue.text("plan_id") == plan_id
-            && retained.text("plan_id") == plan_id
-            && issue.text("task_id") == task.text("id")
-            && issue.text("lease_id") == task.text("lease_id")
-            && issue.text("lease_id") == task.text("review_lease_id")
-            && issue.get("lease_epoch") == task.get("lease_epoch")
-            && issue.text("base_sha") == base,
-        "delegate attempt, Plan, lease or base differs from retained Review",
-    )?;
-    check_indexed_delegate(&source.store, &index)?;
-    let artifact_ref = indexed_ref(&index, "artifact", "artifact_sha256");
-    let patch_ref = indexed_ref(&index, "patch", "patch_sha256");
-    let live_artifact = read_ref(&source.store, &artifact_ref, MAX_JSON)?;
-    let patch = read_ref(&source.store, &patch_ref, MAX_PATCH)?;
-    require(
-        live_artifact
-            == source.retained_delegate_bytes(task, &index, "artifact", "artifact_sha256")?
-            && patch == source.retained_delegate_bytes(task, &index, "patch", "patch_sha256")?,
-        "live and retained delegate bytes differ",
-    )?;
+/// Apply exact candidate patch bytes on `base` in an isolated index and check
+/// the result against the frozen Plan scope and verifier surfaces.
+fn checked_tree(
+    source: &Plan<'_>,
+    task: &Value,
+    base: &str,
+    patch: &[u8],
+) -> Result<(ProductIndex, String)> {
     let command = task.text("verify");
-    require(
-        !command.trim().is_empty(),
-        "candidate requires the frozen Plan verifier",
-    )?;
-
     let git = source.git();
     let owner_namespace = source.state_git().namespace()?;
     require(
@@ -433,10 +391,11 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
     product.run(
         &git,
         &["apply", "--cached", "--binary", "--whitespace=nowarn", "-"],
-        Some(&patch),
+        Some(patch),
     )?;
     let tree = product.run(&git, &["write-tree"], None)?;
-    let tree = std::str::from_utf8(trim(&tree)).map_err(error)?;
+    let tree = std::str::from_utf8(trim(&tree)).map_err(error)?.to_owned();
+    let tree = tree.as_str();
     require(repository::commit(tree), "candidate result tree is invalid")?;
     let paths = product.run(
         &git,
@@ -501,6 +460,87 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
             "verifier-surface-changed: candidate changes an existing verification surface",
         )?;
     }
+    Ok((product, tree.to_owned()))
+}
+
+fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result<CandidateBinding> {
+    require(
+        source.context.canonical() && task.text("state") == "review",
+        "candidate requires canonical Plan Review",
+    )?;
+    let retained = task.get("delegate_result");
+    require(
+        retained.object().is_ok(),
+        "candidate review required: missing retained native delegate review provenance",
+    )?;
+    let index = source.retained_delegate_index(task, retained)?;
+    let issue = index.get("plan_binding");
+    DelegateBinding::parse(&json::canonical(issue)?)?;
+    let reapply = task.opt(REAPPLY);
+    let base = reapply.map_or(index.text("base_sha"), |r| r.text("base_sha"));
+    require(
+        index.get("schema").is_int(1)
+            && index.text("kind") == "delegate"
+            && ["event_id", "attempt_id", "operation_id"]
+                .iter()
+                .all(|key| receipt_id(index.text(key), 160))
+            && index.text("task_id") == task.text("id")
+            && index.text("provider") == task.text("provider")
+            && index.get("model").str().is_ok()
+            && index.text("state") == "review"
+            && index.get("exit").is_int(0)
+            && index.get("verify_exit").is_int(0)
+            && index.get("no_change") == &Value::Bool(false)
+            && index.text("verification") == "passed"
+            && issue.text("plan_id") == plan_id
+            && retained.text("plan_id") == plan_id
+            && issue.text("task_id") == task.text("id")
+            && issue.text("lease_id") == task.text("lease_id")
+            && issue.text("lease_id") == task.text("review_lease_id")
+            && issue.get("lease_epoch") == task.get("lease_epoch")
+            && issue.text("base_sha") == index.text("base_sha"),
+        "delegate attempt, Plan, lease or base differs from retained Review",
+    )?;
+    check_indexed_delegate(&source.store, &index)?;
+    let artifact_ref = indexed_ref(&index, "artifact", "artifact_sha256");
+    let patch_ref = indexed_ref(&index, "patch", "patch_sha256");
+    let live_artifact = read_ref(&source.store, &artifact_ref, MAX_JSON)?;
+    let patch = read_ref(&source.store, &patch_ref, MAX_PATCH)?;
+    require(
+        live_artifact
+            == source.retained_delegate_bytes(task, &index, "artifact", "artifact_sha256")?
+            && patch == source.retained_delegate_bytes(task, &index, "patch", "patch_sha256")?,
+        "live and retained delegate bytes differ",
+    )?;
+    let command = task.text("verify");
+    require(
+        !command.trim().is_empty(),
+        "candidate requires the frozen Plan verifier",
+    )?;
+
+    let git = source.git();
+    let owner_namespace = source.state_git().namespace()?;
+    let (product, tree) = checked_tree(source, task, base, &patch)?;
+    let tree = tree.as_str();
+    if let Some(reapply) = reapply {
+        let from = reapply.get("reapplied_from");
+        require(
+            reapply.text("result_tree") == tree
+                && reapply.text("patch_sha256") == json::sha(&patch)
+                && from.text("index_sha256") == json::hash(&index)?
+                && from.text("base_sha") == index.text("base_sha")
+                && from.text("lease_id") == task.text("lease_id")
+                && from.get("lease_epoch") == task.get("lease_epoch")
+                && reapply.get("generation").is_int(1),
+            "reapplied candidate differs from its exact retained patch",
+        )?;
+    }
+    let diff = |options: &[&str]| {
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-renames"];
+        args.extend_from_slice(options);
+        args.extend([base, tree, "--"]);
+        product.run(&git, &args, None)
+    };
     let sizes = diff(&["--numstat", "-z"])?;
     let review_diff = diff(&["--full-index"])?;
     // The native producer and every replay share the release's candidate floor.
@@ -548,6 +588,11 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
         ("writer_provider", writer_provider),
         ("writer_model", writer_model),
     ]);
+    let mut value = value;
+    if let Some(reapply) = reapply {
+        value.set("candidate_generation", reapply.get("generation").clone())?;
+        value.set("reapplied_from", reapply.get("reapplied_from").clone())?;
+    }
     Ok(CandidateBinding {
         value,
         task: task.clone(),
@@ -555,6 +600,107 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
         review_diff,
         minimum_seats,
     })
+}
+
+/// Re-derive `expected` on `base` from its exact retained patch bytes. `Err`
+/// names why no re-admission is provable; the caller requeues instead.
+pub(crate) fn reapply_record(
+    source: &Plan<'_>,
+    expected: &CandidateBinding,
+    base: &str,
+) -> Result<std::result::Result<Value, &'static str>> {
+    // Only an unreviewed or passing candidate is re-admitted; any other
+    // verdict on these exact bytes keeps the ordinary fresh-writer refresh.
+    if selected_outcome(source, expected, &source.store.rows(INDEX, false)?)?
+        .is_some_and(|(_, checked)| checked.disposition != Disposition::Pass)
+    {
+        return Ok(Err("reviewed-candidate"));
+    }
+    // The original verification ran the frozen verifier's files as they were
+    // on the old base. Drift touching any of them would make the fresh gate run
+    // different verifier bytes, so this holds even with verifier-change consent
+    // (which covers only the candidate's own patch). Command words cannot
+    // name implicit inputs (`make check` reads `Makefile`), so the shared
+    // verification-surface classifier applies too. An unprovable inventory
+    // re-admits nothing; the caller's bounded requeue takes over.
+    let old_base = expected.value.text("base_sha");
+    let inventory = verifier_paths(expected.task.text("verify"), &source.context.execution_repo)
+        .and_then(|named| {
+            let drift = source.git().run(&[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                old_base,
+                base,
+                "--",
+            ])?;
+            Ok((named, drift))
+        });
+    let (named, drift) = match inventory {
+        Ok(inventory) => inventory,
+        Err(failure) => {
+            return proof_interrupted(source, failure).map(|()| Err("verifier-drift-unproven"));
+        }
+    };
+    if drift.split(|byte| *byte == 0).any(|raw| {
+        let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+        // A bare `.` names no file; an empty prefix would match every path.
+        // A path the classifier cannot read (non-UTF-8) counts as a surface.
+        !raw.is_empty()
+            && (std::str::from_utf8(raw).ok().is_none_or(verifier_surface)
+                || named
+                    .iter()
+                    .any(|verifier| !verifier.as_os_str().is_empty() && path.starts_with(verifier)))
+    }) {
+        return Ok(Err("verifier-drift"));
+    }
+    let tree = match checked_tree(source, &expected.task, base, &expected.patch) {
+        Ok((_, tree)) => tree,
+        Err(failure) => {
+            return proof_interrupted(source, failure).map(|()| Err("reapply-unproven"));
+        }
+    };
+    let old = &expected.value;
+    let from = object([
+        ("base_sha", old.get("base_sha").clone()),
+        ("result_tree", old.get("result_tree").clone()),
+        ("event_id", old.get("event_id").clone()),
+        ("attempt_id", old.get("attempt_id").clone()),
+        ("operation_id", old.get("operation_id").clone()),
+        ("index_sha256", old.get("index_sha256").clone()),
+        ("task_sha256", old.get("task_sha256").clone()),
+        ("lease_id", old.get("lease_id").clone()),
+        ("lease_epoch", old.get("lease_epoch").clone()),
+        ("patch", old.get("patch").clone()),
+    ]);
+    Ok(Ok(object([
+        ("generation", json::number(1)),
+        ("base_sha", string(base)),
+        ("result_tree", string(&tree)),
+        ("patch_sha256", old.get("patch").get("sha256").clone()),
+        ("reapplied_from", from),
+    ])))
+}
+
+/// A reapply proof cut by cancellation (a child exit 130 or the interrupt
+/// flag, which an undeadlined Git proof reports as an ordinary failure) is not
+/// domain unprovability: it propagates as 130 so the caller neither requeues
+/// nor spends budget. `Ok` means `failure` was a genuine proof failure.
+fn proof_interrupted(source: &Plan<'_>, failure: crate::Error) -> Result<()> {
+    if failure.code == 130
+        || source
+            .interrupted
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(crate::Error {
+            code: 130,
+            message: format!("candidate reapply proof interrupted: {}", failure.message),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn current_candidate(source: &Plan<'_>, task_id: &str) -> Result<CandidateBinding> {
@@ -1099,9 +1245,11 @@ pub fn require_no_frozen_review_outcome(
 ) -> Result<()> {
     require(
         !source.store.rows(INDEX, false)?.iter().any(|row| {
+            let candidate = row.get("review").get("candidate");
             row.text("kind") == "review-outcome"
-                && row.get("review").get("candidate").get("event_id")
-                    == expected.evidence().get("event_id")
+                && candidate.get("event_id") == expected.evidence().get("event_id")
+                && (expected.evidence().opt("candidate_generation").is_none()
+                    || candidate.get("base") == expected.evidence().get("base_sha"))
         }),
         "indexed candidate review outcome lacks its exact owner reservation",
     )
