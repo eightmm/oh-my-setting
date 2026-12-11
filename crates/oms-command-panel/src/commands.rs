@@ -2020,15 +2020,30 @@ fn dispatch_command(
     inputs.requested_account = flag_account.or(continued);
     inputs.requested_model = options.get("model").map(str::to_owned);
     inputs.requested_effort = options.get("reasoning-effort").map(str::to_owned);
-    let route = routing::allocate(
-        &policy,
-        &owner,
-        &role,
-        workload.as_deref(),
-        &access,
-        purpose.as_deref(),
-        &inputs,
-    )?;
+    let mut strict_binding = None;
+    let route = if policy.profile.is_some() {
+        let (route, evidence) = strict_dispatch_route(
+            &policy,
+            &owner,
+            &role,
+            &access,
+            workload.as_deref(),
+            purpose.as_deref(),
+            &inputs,
+        )?;
+        strict_binding = Some(evidence);
+        route
+    } else {
+        routing::allocate(
+            &policy,
+            &owner,
+            &role,
+            workload.as_deref(),
+            &access,
+            purpose.as_deref(),
+            &inputs,
+        )?
+    };
     require(
         inputs.requested_account.is_none() || route.account_pinned,
         "requested account is not configured for the routed provider",
@@ -2079,6 +2094,11 @@ fn dispatch_command(
     }
     let mut accepted = None;
     let mut preview = dispatch::dispatch_resolving(repo, &request, services, stop, &mut accepted)?;
+    if let Some(evidence) = strict_binding
+        && preview.is_object()
+    {
+        preview["strict_binding"] = evidence;
+    }
     // Shadow only: computed after the preview is final, so argv, patch, scope
     // and verifier never depend on it. `accepted` is the predecessor that
     // preview's own continuation check resolved.
@@ -2110,6 +2130,67 @@ fn dispatch_command(
         );
     }
     output(preview)
+}
+/// Opt-in routing profile: bind the best-ranked eligible tuple that resolves
+/// to its exact model, effort, selector and account before execution. A
+/// ranked tuple that fails to bind is recorded and the next one tried; the
+/// legacy allocation is never used. Destinations are the providers the
+/// legacy allocation could already send this task to.
+fn strict_dispatch_route(
+    policy: &routing::Policy,
+    owner: &str,
+    role: &str,
+    access: &str,
+    workload: Option<&str>,
+    purpose: Option<&str>,
+    inputs: &routing::RoutingInputs,
+) -> Result<(routing::Route, Value)> {
+    let mut request = routing::EnumerationRequest::new(owner, role, access, unix_now() as u64);
+    request.tier = workload.map(str::to_owned);
+    request.pins = routing::TuplePins {
+        provider: inputs.preferred.clone(),
+        model: inputs.requested_model.clone(),
+        effort: inputs.requested_effort.clone(),
+        account: inputs.requested_account.clone(),
+    };
+    request.data_destinations = inputs.installed.clone();
+    let enumeration = routing::enumerate_tuples(policy, &request, inputs)?;
+    let mut ranked: Vec<_> = enumeration
+        .tuples
+        .iter()
+        .filter(|row| row.rank.is_some())
+        .collect();
+    ranked.sort_by_key(|row| row.rank);
+    let mut skipped = vec![];
+    for row in ranked {
+        match routing::bind_strict_tuple(
+            policy,
+            &enumeration.policy_sha256,
+            &request,
+            inputs,
+            row,
+            purpose,
+        ) {
+            Ok((route, _)) => {
+                let evidence = json!({"schema":1,"profile":policy.profile,
+                    "policy_sha256":enumeration.policy_sha256,"outcome":enumeration.outcome,
+                    "selected":{"entry_id":row.entry_id,"tier":row.tier,"index":row.index,
+                        "rank":row.rank,"tuple_sha256":row.tuple_sha256},
+                    "fallback":!skipped.is_empty(),"skipped":skipped});
+                return Ok((route, evidence));
+            }
+            Err(error) => skipped.push(json!({"entry_id":row.entry_id,"tier":row.tier,
+                "index":row.index,"rank":row.rank,"reason":error.message})),
+        }
+    }
+    let reason = skipped
+        .last()
+        .and_then(|v| v["reason"].as_str().map(str::to_owned))
+        .or(enumeration.reason.map(str::to_owned))
+        .unwrap_or_else(|| "no_eligible_tuple".into());
+    Err(Error::new(format!(
+        "routing profile has no bindable tuple for role '{role}': {reason}"
+    )))
 }
 fn salvage_command(
     repo: &Path,

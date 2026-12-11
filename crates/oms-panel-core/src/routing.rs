@@ -218,7 +218,7 @@ impl Policy {
         Ok(policy)
     }
 }
-fn phase2_agy_order(model: &str) -> Result<u8> {
+pub(crate) fn phase2_agy_order(model: &str) -> Result<u8> {
     if model == "gemini-pro-orchestrator" {
         return Ok(4);
     }
@@ -1153,6 +1153,120 @@ pub fn routable_route_model(
     Ok(choice)
 }
 
+fn route_purpose(role: &str, access: &str, purpose: Option<&str>) -> Result<String> {
+    if role == "worker" {
+        let p = purpose.unwrap_or(if access == "write" {
+            "implement"
+        } else {
+            "explain"
+        });
+        require(
+            ["explain", "investigate", "implement"].contains(&p)
+                && (p != "implement" || access == "write")
+                && (p != "explain" || access == "read"),
+            "worker purpose must match access",
+        )?;
+        return Ok(p.to_owned());
+    }
+    require(purpose.is_none(), "purpose applies only to plain workers")?;
+    Ok(match role {
+        "advisor" => "advise",
+        "reviewer" => "review",
+        "researcher" | "scholar" => "research",
+        r => r,
+    }
+    .into())
+}
+/// Family an independent role must not share: the writer's, else the owner's.
+fn judged_family(owner: &str, role: &str, inputs: &RoutingInputs) -> Result<Option<String>> {
+    if !INDEPENDENT.contains(&role) {
+        return Ok(None);
+    }
+    let (provider, model) = inputs
+        .writer
+        .as_ref()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .unwrap_or((owner, inputs.owner_model.as_deref().unwrap_or_default()));
+    Ok(Some(model_family(provider, model)?.to_owned()))
+}
+/// Bind one tuple enumerated from `policy` to a frozen route. The tuple is
+/// re-resolved from the same request and inputs and must carry the expected
+/// policy and tuple digests: a row from another policy, a stale or forged row,
+/// or one without a bound account is refused, never reselected. The account
+/// is always pinned so the launch names it.
+pub fn bind_strict_tuple(
+    policy: &Policy,
+    policy_sha256: &str,
+    request: &EnumerationRequest,
+    inputs: &RoutingInputs,
+    row: &TupleRow,
+    purpose: Option<&str>,
+) -> Result<(Route, StrictRoute)> {
+    let account = row
+        .account
+        .as_deref()
+        .ok_or_else(|| Error::new("account_unbound_before_launch"))?;
+    let strict = if request.access == "write" {
+        let mut pinned = request.clone();
+        pinned.pins.account = Some(account.into());
+        StrictRoute::resolve_bound_writer(policy, &pinned, inputs, &row.entry_id, account)?
+    } else {
+        resolve_strict_route(policy, request, inputs, &row.entry_id, account)?
+    };
+    require(
+        strict.policy_sha256 == policy_sha256
+            && strict.identity.tier == row.tier
+            && strict.identity.index == row.index
+            && row.tuple_sha256.as_ref() == Some(&strict.identity.tuple_sha256),
+        "strict tuple was not enumerated from this policy",
+    )?;
+    let role = request.role.as_str();
+    let workload = match &request.tier {
+        Some(tier) => tier.clone(),
+        None => policy
+            .roles
+            .get(role)
+            .ok_or_else(|| Error::new("unsupported role"))?
+            .tier
+            .clone(),
+    };
+    let candidate = Candidate {
+        model: strict.resolved.model.clone(),
+        effort: native_model::normalized_effort(&strict.configured.effort).into(),
+        id: None,
+        ..strict.configured.clone()
+    };
+    let mut route = Route {
+        candidate,
+        role: role.into(),
+        kind: kind(role)?.into(),
+        owner: request.owner.clone(),
+        workload,
+        access: request.access.clone(),
+        purpose: route_purpose(role, &request.access, purpose)?,
+        judged_family: judged_family(&request.owner, role, inputs)?,
+        judge_note: None,
+        account: Some(account.into()),
+        account_reason: Some("strict_tuple".into()),
+        account_pinned: true,
+        explicit_target: inputs.explicit_target,
+        snapshot: None,
+    };
+    let mut snapshot = route.selection_snapshot(
+        Some(policy),
+        Some(strict.configured.clone()),
+        Some((&strict.identity.tier, strict.identity.index)),
+        Some(inputs),
+    )?;
+    require(
+        snapshot.policy_sha256.as_deref() == Some(policy_sha256),
+        "strict tuple was not enumerated from this policy",
+    )?;
+    snapshot.execution_profile = strict.execution_profile.clone();
+    route.snapshot = Some(snapshot);
+    route.freeze_snapshot()?;
+    Ok((route, strict))
+}
 pub fn allocate(
     policy: &Policy,
     owner: &str,
@@ -1281,29 +1395,7 @@ fn allocate_ranked(
         access != "write" || WRITERS.contains(&role),
         "role is read-only",
     )?;
-    let purpose = if role == "worker" {
-        let p = purpose.unwrap_or(if access == "write" {
-            "implement"
-        } else {
-            "explain"
-        });
-        require(
-            ["explain", "investigate", "implement"].contains(&p)
-                && (p != "implement" || access == "write")
-                && (p != "explain" || access == "read"),
-            "worker purpose must match access",
-        )?;
-        p.to_owned()
-    } else {
-        require(purpose.is_none(), "purpose applies only to plain workers")?;
-        match role {
-            "advisor" => "advise",
-            "reviewer" => "review",
-            "researcher" | "scholar" => "research",
-            r => r,
-        }
-        .into()
-    };
+    let purpose = route_purpose(role, access, purpose)?;
     require(
         role != "researcher" || workload == "light",
         "researchers use the light tier",
@@ -1319,16 +1411,7 @@ fn allocate_ranked(
         )?;
     }
     let independent = INDEPENDENT.contains(&role);
-    let judged_family = if independent {
-        let (provider, model) = inputs
-            .writer
-            .as_ref()
-            .map(|(a, b)| (a.as_str(), b.as_str()))
-            .unwrap_or((owner, inputs.owner_model.as_deref().unwrap_or_default()));
-        Some(model_family(provider, model)?.to_owned())
-    } else {
-        None
-    };
+    let judged_family = judged_family(owner, role, inputs)?;
     let mut candidates = policy
         .tiers
         .get(workload)
@@ -3287,6 +3370,57 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["h", "n", "c"]
         );
+        // The first AGY tuple binds its exact selector and registered account.
+        let now = crate::timestamp();
+        let inputs = RoutingInputs {
+            installed: Some(["antigravity".into()].into()),
+            catalogs: BTreeMap::from([(
+                "antigravity".into(),
+                vec!["gemini-4-hydrogen-high".into(), "gemini-4-neon-high".into()],
+            )]),
+            provider_evidence: BTreeMap::from([(
+                "antigravity".into(),
+                enum_evidence(
+                    now,
+                    json!({"selectors":{"gemini-4-hydrogen":{"high":"gemini-4-hydrogen-high"}},
+                        "model_effort_scales":{"gemini-4-hydrogen":["high"]}}),
+                ),
+            )]),
+            accounts: Some(Accounts {
+                providers: BTreeMap::from([(
+                    "antigravity".into(),
+                    ProviderAccounts {
+                        policy: "ordered".into(),
+                        accounts: vec![Account {
+                            id: "work".into(),
+                            home: PathBuf::from("/nonexistent"),
+                        }],
+                    },
+                )]),
+            }),
+            ..Default::default()
+        };
+        let request = enum_request("worker", now);
+        let rows = enumerate_tuples(&policy, &request, &inputs).unwrap();
+        let row = rows.recommended().unwrap();
+        let (route, strict) =
+            bind_strict_tuple(&policy, &rows.policy_sha256, &request, &inputs, row, None).unwrap();
+        assert_eq!(
+            (
+                row.entry_id.as_str(),
+                route.candidate.model.as_str(),
+                route.candidate.effort.as_str(),
+                route.account.as_deref(),
+                strict.resolved.effort.as_deref(),
+            ),
+            (
+                "h",
+                "gemini-4-hydrogen-high",
+                "high",
+                Some("work"),
+                Some("high")
+            )
+        );
         let mut wrong_order = value.clone();
         wrong_order["tiers"]["routine"]
             .as_array_mut()
@@ -3354,6 +3488,94 @@ mod tests {
             bound
         );
         assert!(resolve_strict_route(&policy, &request, &inputs, "opus-medium", "alpha").is_err());
+        // Binding re-resolves the enumerated row, pins its account and
+        // replays to the same frozen snapshot; nothing else is accepted.
+        let row = rows.tuples[0].clone();
+        let bind = |policy: &Policy, digest: &str, row: &TupleRow| {
+            bind_strict_tuple(policy, digest, &request, &inputs, row, None)
+        };
+        let (route, strict) = bind(&policy, &rows.policy_sha256, &row).unwrap();
+        assert_eq!(strict, bound);
+        assert_eq!(
+            (
+                route.candidate.model.as_str(),
+                route.candidate.effort.as_str(),
+                route.account.as_deref(),
+                route.account_pinned,
+                route.purpose.as_str(),
+            ),
+            ("claude-opus-5-5", "medium", Some("beta"), true, "explain")
+        );
+        let snapshot = route.snapshot.as_ref().unwrap();
+        assert_eq!(
+            snapshot.configured.as_ref().unwrap().id.as_deref(),
+            Some("opus-medium")
+        );
+        assert_eq!(
+            Some(&snapshot.candidate.as_ref().unwrap().tuple_sha256),
+            row.tuple_sha256.as_ref()
+        );
+        assert_eq!(snapshot.policy_sha256.as_ref(), Some(&rows.policy_sha256));
+        let replayed = bind(&policy, &rows.policy_sha256, &row).unwrap().0;
+        assert_eq!(
+            replayed.snapshot_sha256().unwrap(),
+            route.snapshot_sha256().unwrap()
+        );
+        let mut other = value.clone();
+        other["tie_band"]["gap"] = 7.into();
+        let other = parsed(&other).unwrap();
+        assert!(bind(&other, &rows.policy_sha256, &row).is_err());
+        assert!(bind(&policy, &"0".repeat(64), &row).is_err());
+        for forge in [
+            |r: &mut TupleRow| r.account = Some("alpha".into()),
+            |r: &mut TupleRow| r.account = None,
+            |r: &mut TupleRow| r.tuple_sha256 = Some("0".repeat(64)),
+            |r: &mut TupleRow| r.index += 1,
+            |r: &mut TupleRow| r.entry_id = "sonnet-medium".into(),
+        ] {
+            let mut forged = row.clone();
+            forge(&mut forged);
+            assert!(bind(&policy, &rows.policy_sha256, &forged).is_err());
+        }
+        // A write tuple binds through the bound-writer resolution.
+        let mut write = request.clone();
+        write.access = "write".into();
+        let written = enumerate_tuples(&policy, &write, &inputs).unwrap();
+        let bind_write = |purpose| {
+            bind_strict_tuple(
+                &policy,
+                &written.policy_sha256,
+                &write,
+                &inputs,
+                &written.tuples[0],
+                purpose,
+            )
+        };
+        let (route, strict) = bind_write(None).unwrap();
+        assert_eq!(
+            (
+                route.access.as_str(),
+                route.purpose.as_str(),
+                strict.resolved.access.as_str(),
+                route.account.as_deref(),
+            ),
+            ("write", "implement", "write", Some("beta"))
+        );
+        assert_eq!(
+            Some(
+                &route
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .candidate
+                    .as_ref()
+                    .unwrap()
+                    .tuple_sha256
+            ),
+            written.tuples[0].tuple_sha256.as_ref()
+        );
+        assert_ne!(written.tuples[0].tuple_sha256, row.tuple_sha256);
+        assert!(bind_write(Some("explain")).is_err());
         inputs
             .provider_evidence
             .get_mut("claude")

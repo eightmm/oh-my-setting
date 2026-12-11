@@ -310,6 +310,7 @@ fn route_with_source(
         requested
     };
     let mut resolved = effort.to_owned();
+    let phase2 = target.provider == "antigravity" && phase2_profile(source)?;
     if selected.is_empty() {
         let policy = config_from(source, "panel-routing.json")?;
         let tier = policy
@@ -332,6 +333,11 @@ fn route_with_source(
         } else {
             selected = "provider-default".into();
         }
+    }
+    // The Phase 2 profile never leaves the model to the CLI default, which
+    // may be an excluded family, and admits only its allowlisted families.
+    if phase2 && !phase2_agy_model(&selected) {
+        return fail("Antigravity model outside Phase 2 profile");
     }
     model_name(&selected)?;
     crate::native_model::validate_effort(&target.provider, &selected, &resolved)
@@ -362,6 +368,27 @@ fn route_with_source(
     })
 }
 
+/// Whether the source routing policy selects the Phase 2 profile; an absent
+/// policy selects none.
+fn phase2_profile(source: &Path) -> Result<bool> {
+    let bytes = storage::read(
+        source,
+        &Path::new("config").join("panel-routing.json"),
+        true,
+    )?;
+    Ok(!bytes.is_empty()
+        && V::parse(&bytes).map_err(Error::from)?.get("profile").text() == Some("phase2"))
+}
+/// Phase 2 Antigravity allowlist, matching the panel policy parser:
+/// Hydrogen, Neon, Carbon and the Carbon orchestrator.
+fn phase2_agy_model(model: &str) -> bool {
+    model == "gemini-pro-orchestrator"
+        || crate::native_model::route_family(
+            "antigravity",
+            crate::native_model::agy_base_model(model),
+        )
+        .is_some_and(|(family, _)| ["hydrogen", "neon", "carbon"].contains(&family.as_str()))
+}
 /// The `--model` value the provider CLI receives for `model` on this route.
 fn cli_model(route: &Route, model: &str) -> String {
     if route.provider == "antigravity" {
@@ -5581,6 +5608,60 @@ mod bridge_route_tests {
             assert!(resolve_route(source, "claude", "claude-opus-5-5", "ultra", "worker").is_err());
             assert!(resolve_route(source, "", "", "", "worker").is_err());
             assert!(resolve_route(source, "codex", "", "bad", "worker").is_err());
+
+            // Under the Phase 2 profile Antigravity takes the profile's first
+            // allowlisted tuple, never the CLI default or an excluded model.
+            let phase2 = home.join("phase2-source");
+            fs::create_dir_all(phase2.join("config")).unwrap();
+            let mut policy: serde_json::Value =
+                serde_json::from_str(include_str!("../../../config/panel-routing.json")).unwrap();
+            policy["schema"] = 3.into();
+            policy["profile"] = "phase2".into();
+            policy["tiers"]["deep"] = serde_json::json!([
+                {"id":"opus","provider":"claude","model":"opus","effort":"high"},
+                {"id":"hydrogen","provider":"antigravity","model":"gemini-4-hydrogen","effort":"high","access":"read"},
+                {"id":"carbon","provider":"antigravity","model":"gemini-4-carbon","effort":"high","access":"read"}
+            ]);
+            fs::write(
+                phase2.join("config/panel-routing.json"),
+                serde_json::to_vec(&policy).unwrap(),
+            )
+            .unwrap();
+            let profiled = resolve_route(&phase2, "agy", "", "", "reviewer").unwrap();
+            assert_eq!(
+                (profiled.model.as_str(), profiled.effort.as_str()),
+                ("gemini-4-hydrogen", "high")
+            );
+            for model in ["gemini-4-neon-high", "gemini-pro-orchestrator"] {
+                let effort = if model.ends_with("high") { "high" } else { "" };
+                assert_eq!(
+                    resolve_route(&phase2, "agy", model, effort, "worker")
+                        .unwrap()
+                        .model,
+                    model
+                );
+            }
+            // The routine tier declares no Antigravity tuple: no CLI default.
+            for (model, effort) in [
+                ("", "high"),
+                ("custom", "high"),
+                ("provider-default", "high"),
+                ("gemini-4-argon", "high"),
+                ("gemini-4-argon-high", "high"),
+                ("gemini-pro-orchestrator-argon", ""),
+            ] {
+                let error = resolve_route(&phase2, "agy", model, effort, "worker").unwrap_err();
+                assert_eq!(
+                    error.message, "Antigravity model outside Phase 2 profile",
+                    "{model}"
+                );
+            }
+            assert_eq!(
+                resolve_route(&phase2, "codex", "", "auto", "worker")
+                    .unwrap()
+                    .model,
+                "gpt-6.1-terra"
+            );
 
             // With a cached Antigravity catalog present, the derived selector must be listed.
             let cache_dir = home.join(".cache/oh-my-setting/capabilities");

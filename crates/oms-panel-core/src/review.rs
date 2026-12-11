@@ -292,7 +292,33 @@ pub fn council_plan(
             }
             .into();
             let effort = native_model::normalized_effort(&seat.effort);
-            let model = if fallback {
+            let model = if policy.profile.is_some() {
+                // The profile seats only its exact declared tuple: no
+                // configured-model fallback, family upgrade or substitution.
+                crate::routing::valid_route(&seat)?;
+                let model = crate::routing::resolve_route_model(
+                    Some(&report),
+                    &seat.provider,
+                    &seat.model,
+                    effort,
+                )
+                .map_err(Error::new)?;
+                if seat.provider == "antigravity" {
+                    crate::routing::phase2_agy_order(&model)?;
+                    native_model::validate_agy_exact_selector(&seat.model, &model, effort)
+                        .map_err(Error::new)?;
+                }
+                require(
+                    crate::routing::route_family(&seat.provider, &model)
+                        .is_none_or(|(_, version)| version != [u64::MAX]),
+                    "exact_selector_unknown",
+                )?;
+                require(
+                    models.contains(&model),
+                    "profile tuple absent from routable catalog",
+                )?;
+                model
+            } else if fallback {
                 crate::routing::valid_route(&seat)?;
                 crate::routing::resolve_route_model(
                     Some(&report),
@@ -322,7 +348,14 @@ pub fn council_plan(
                 model
             };
             evidence["resolved_model"] = serde_json::json!(model);
-            evidence["model_selection"] = if fallback { "configured" } else { "catalog" }.into();
+            evidence["model_selection"] = if policy.profile.is_some() {
+                "profile_exact"
+            } else if fallback {
+                "configured"
+            } else {
+                "catalog"
+            }
+            .into();
             native_model::validate_effort(&seat.provider, &model, effort).map_err(Error::new)?;
             evidence["requested_effort"] =
                 serde_json::json!((!effort.is_empty()).then_some(effort));

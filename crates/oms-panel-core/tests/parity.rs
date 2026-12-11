@@ -605,6 +605,54 @@ fn council_catalog_shapes() {
         "reported_supported"
     );
 
+    // The opt-in profile seats only exact declared tuples: no configured-model
+    // fallback, no catalog upgrade and no Antigravity model outside the profile.
+    let mut profiled = policy.clone();
+    profiled.schema = 3;
+    profiled.profile = Some("phase2".into());
+    let mut exact = catalog.clone();
+    exact["providers"][2]["model_effort_scales"]["gpt-6.1-terra"] = json!(["medium"]);
+    *fake.catalog.borrow_mut() = Some(exact.clone());
+    request.allow_partial = true;
+    let plan = review::council_plan(Path::new("."), &request, &profiled, &fake, &STOP).unwrap();
+    assert_eq!(
+        plan["argv"][1],
+        "codex:effort=medium:model=gpt-6.1-terra,antigravity:effort=high:model=gemini-4-carbon-high"
+    );
+    assert_eq!(plan["skipped"][1]["provider"], "claude");
+    assert_eq!(plan["skipped"][1]["reason"], "exact_selector_unknown");
+    for index in [1, 2] {
+        assert_eq!(
+            plan["catalog_evidence"][index]["model_selection"],
+            "profile_exact"
+        );
+    }
+    request.allow_partial = false;
+    profiled
+        .tiers
+        .get_mut("routine")
+        .unwrap()
+        .retain(|v| v.provider != "claude");
+    let unavailable = |policy: &routing::Policy, catalog: &Value| {
+        *fake.catalog.borrow_mut() = Some(catalog.clone());
+        review::council_plan(Path::new("."), &request, policy, &fake, &STOP)
+            .unwrap_err()
+            .message
+    };
+    let mut upgraded = exact.clone();
+    upgraded["providers"][2]["catalog_models"] = json!(["gpt-6.2-terra"]);
+    assert_eq!(
+        unavailable(&profiled, &upgraded),
+        "council: codex seat unavailable: profile tuple absent from routable catalog"
+    );
+    let mut argon = profiled.clone();
+    argon.council.extra[0].model = "gemini-4-argon".into();
+    assert_eq!(
+        unavailable(&argon, &exact),
+        "council: antigravity seat unavailable: excluded Antigravity model"
+    );
+    *fake.catalog.borrow_mut() = Some(catalog.clone());
+
     // Council effort_support agrees with routing for a mismatched suffixed selector,
     // even when model_effort_scales is absent.
     let mut mismatched_selector_policy = policy.clone();

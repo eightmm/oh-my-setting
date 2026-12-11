@@ -2622,6 +2622,162 @@ fn catalog_full_models_are_used_for_routing() {
         !repo.path().join(".oms").exists(),
         "route preview wrote state"
     );
+    // The opt-in routing profile binds an enumerated tuple's exact model,
+    // effort and account before execution; the legacy allocation is never used.
+    let worker = [
+        "--dispatch",
+        "worker",
+        "--owner",
+        "codex",
+        "--prompt",
+        "inspect source",
+        "--dry-run",
+    ];
+    let (code, out, err) = run(&worker);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let legacy: Value = serde_json::from_slice(&out).unwrap();
+    assert!(legacy.get("strict_binding").is_none(), "{legacy}");
+    let mut value: Value =
+        serde_json::from_str(include_str!("../../../config/panel-routing.json")).unwrap();
+    value["schema"] = 3.into();
+    value["profile"] = "phase2".into();
+    for (tier, rows) in value["tiers"].as_object_mut().unwrap() {
+        for (index, row) in rows.as_array_mut().unwrap().iter_mut().enumerate() {
+            row["id"] = format!("{tier}-{index}").into();
+        }
+    }
+    value["tiers"]["routine"] = json!([
+        {"id":"terra","provider":"codex","model":"gpt-6.1-terra","effort":"medium"},
+        {"id":"sonnet","provider":"claude","model":"claude-sonnet-5-6","effort":"medium"}
+    ]);
+    let policy_path = repo.path().join("config/panel-routing.json");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(&policy_path, serde_json::to_vec(&value).unwrap()).unwrap();
+    *services.catalog_override.borrow_mut() = Some(json!([
+        {"provider":"codex","installed":true,"models":["gpt-6.1-terra"],
+         "catalog_age_seconds":60,"model_effort_scales":{"gpt-6.1-terra":["medium"]}},
+        {"provider":"claude","installed":true,"models":["claude-sonnet-5-6"],
+         "catalog_age_seconds":60,"model_effort_scales":{"claude-sonnet-5-6":["medium"]}}
+    ]));
+    // No registered account: no tuple binds and nothing falls back to legacy.
+    let (code, _, err) = run(&worker);
+    assert_ne!(code, 0);
+    assert!(
+        String::from_utf8_lossy(&err).contains("routing profile has no bindable tuple"),
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    let cfg = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("oh-my-setting");
+    let account_home = PathBuf::from(std::env::var_os("HOME").unwrap()).join("acc/claude-strict");
+    for dir in [&cfg, &account_home] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(dir)
+            .unwrap();
+    }
+    let registry = cfg.join("provider-accounts.json");
+    assert!(
+        !registry.exists(),
+        "isolated child owns no account registry"
+    );
+    std::fs::write(
+        &registry,
+        serde_json::to_vec(&json!({"schema":1,
+            "providers":{"claude":{"accounts":[{"id":"work","home":account_home}]}}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let bound = |extra: &[&str]| {
+        let mut args = worker.to_vec();
+        args.extend_from_slice(extra);
+        let (code, out, err) = run(&args);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        serde_json::from_slice::<Value>(&out).unwrap()
+    };
+    let plan = bound(&[]);
+    let strict = &plan["strict_binding"];
+    let snapshot = &plan["route"]["snapshot"];
+    // The higher-ranked Codex tuple has no bound account: recorded, then skipped.
+    assert_eq!(strict["fallback"], true, "{plan}");
+    assert_eq!(strict["skipped"][0]["entry_id"], "terra");
+    assert_eq!(
+        strict["skipped"][0]["reason"],
+        "account_unbound_before_launch"
+    );
+    assert_eq!(strict["selected"]["entry_id"], "sonnet");
+    assert_eq!(snapshot["configured"]["id"], "sonnet");
+    assert_eq!(snapshot["policy_schema"], 3);
+    assert_eq!(snapshot["policy_sha256"], strict["policy_sha256"]);
+    assert_eq!(
+        snapshot["candidate"]["tuple_sha256"],
+        strict["selected"]["tuple_sha256"]
+    );
+    assert_eq!(
+        (
+            &plan["route"]["model"],
+            &plan["route"]["effort"],
+            &plan["route"]["account"]
+        ),
+        (
+            &json!("claude-sonnet-5-6"),
+            &json!("medium"),
+            &json!("work")
+        )
+    );
+    let argv: Vec<&str> = plan["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for pair in [
+        ["--model", "claude-sonnet-5-6"],
+        ["--account", "work"],
+        ["--reasoning-effort", "medium"],
+    ] {
+        assert!(argv.windows(2).any(|w| w == pair), "{argv:?}");
+    }
+    // Replaying the bound tuple as explicit pins binds the same tuple.
+    let replay = bound(&[
+        "--to",
+        "claude",
+        "--account",
+        "work",
+        "--model",
+        "claude-sonnet-5-6",
+        "--reasoning-effort",
+        "medium",
+    ]);
+    for field in ["entry_id", "tier", "index", "tuple_sha256"] {
+        assert_eq!(
+            replay["strict_binding"]["selected"][field], strict["selected"][field],
+            "{replay}"
+        );
+    }
+    assert_eq!(replay["strict_binding"]["fallback"], false);
+    // A pin no tuple satisfies is refused, never widened.
+    let refused = |args: &[&str], expected: &str| {
+        let (code, _, err) = run(args);
+        let err = String::from_utf8_lossy(&err);
+        assert!(code != 0 && err.contains(expected), "{args:?}: {err}");
+    };
+    refused(
+        &[
+            &worker[..],
+            &["--to", "claude", "--model", "claude-opus-5-5"],
+        ]
+        .concat(),
+        "routing profile has no bindable tuple",
+    );
+    // Argon is outside the profile: the policy itself is refused.
+    let mut argon = value.clone();
+    argon["tiers"]["deep"][2]["model"] = "gemini-4-argon".into();
+    std::fs::write(&policy_path, serde_json::to_vec(&argon).unwrap()).unwrap();
+    refused(&worker, "excluded Antigravity model");
+    std::fs::remove_file(&registry).unwrap();
+    std::fs::remove_dir_all(policy_path.parent().unwrap()).unwrap();
+    *services.catalog_override.borrow_mut() = None;
 }
 
 fn routing_accepts_present_provider_catalog() {
