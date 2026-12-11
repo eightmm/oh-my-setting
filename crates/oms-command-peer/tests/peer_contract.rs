@@ -3029,6 +3029,13 @@ fn plan_delegate_uses_exact_issued_lease_and_native_verified_result() {
                 "private-reviewed-context",
                 &[("OMS_ROOM_ID", "lead-room"), ("OMS_TEST_LEAD_CONTEXT", "1")],
             ),
+            (
+                "private-plan-replay",
+                &[
+                    ("OMS_OPERATION_ID", "op-plan-replay-1"),
+                    ("OMS_TEST_PLAN_REPLAY", "1"),
+                ],
+            ),
         ] {
             provider_isolated_with_env(name, layout, env, body);
         }
@@ -3073,6 +3080,7 @@ fn plan_delegate_uses_exact_issued_lease_and_native_verified_result() {
                 mode: &'static str,
                 calls: AtomicU64,
                 alias_during_start: Mutex<Option<PathBuf>>,
+                running_plan: Mutex<Option<Vec<u8>>>,
             }
             // A default user's private group: Git metadata a group-writable umask
             // creates stays trusted, as the host account proof allows.
@@ -3310,6 +3318,12 @@ exec "$real_git" "$@"
                             );
                         }
                         return result;
+                    }
+                    if self.mode == "replay-running" {
+                        // The Plan as a kill before Review would leave it.
+                        *self.running_plan.lock().unwrap() = Some(
+                            fs::read(self.repo.join(oms_command_plan::storage::ACTIVE)).unwrap(),
+                        );
                     }
                     self.execute(request, stop)
                 }
@@ -4504,6 +4518,8 @@ exec "$real_git" "$@"
                     "seeded-verify-fail",
                     "seeded-consult",
                 ]
+            } else if std::env::var_os("OMS_TEST_PLAN_REPLAY").is_some() {
+                &["replay-running"]
             } else if std::env::var_os("OMS_TEST_LEAD_CONTEXT").is_some() {
                 &[
                     "context-ok",
@@ -4559,6 +4575,7 @@ exec "$real_git" "$@"
                     mode,
                     calls: AtomicU64::new(0),
                     alias_during_start: Mutex::new(None),
+                    running_plan: Mutex::new(None),
                 };
                 if mode == "worktree-split-index" {
                     git_at(&repo.0, &["config", "core.splitIndex", "true"]);
@@ -5060,6 +5077,46 @@ exec "$real_git" "$@"
                     String::from_utf8_lossy(&output.1),
                     String::from_utf8_lossy(&output.2)
                 );
+                if mode == "replay-running" {
+                    // Killed after the durable index row, before Plan Review:
+                    // the task stays `running`, past what a fresh lease allows.
+                    let running = host.running_plan.lock().unwrap().take().unwrap();
+                    fs::write(&plan_file, running).unwrap();
+                    let stalled = host.plan(Request::new(Action::Show).with("id", "t1"));
+                    assert_eq!(stalled.text("state"), "running", "{message}");
+                    for pass in 0..2 {
+                        let replayed = oms_command_peer::run_with_executor(
+                            "peer-delegate",
+                            &call.iter().map(OsString::from).collect::<Vec<_>>(),
+                            &repo.0,
+                            Path::new(SOURCE),
+                            &STOP,
+                            &host,
+                        );
+                        let text = format!(
+                            "pass {pass}: {}{}",
+                            String::from_utf8_lossy(&replayed.1),
+                            String::from_utf8_lossy(&replayed.2)
+                        );
+                        assert_eq!(replayed.0, 0, "{text}");
+                        assert!(text.contains("nothing re-run"), "{text}");
+                        assert_eq!(host.calls.load(Ordering::SeqCst), 1, "{text}");
+                        let reviewed = host.plan(Request::new(Action::Show).with("id", "t1"));
+                        assert_eq!(reviewed.text("state"), "review", "{text}");
+                        assert_eq!(reviewed.text("review_lease_id"), issued.text("lease_id"));
+                        let rows = oms_command_peer::storage::rows(
+                            &fs::read(repo.0.join(".oms/artifacts/index.jsonl")).unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            rows.iter()
+                                .filter(|row| row.get("kind").text() == Some("delegate"))
+                                .count(),
+                            1,
+                            "{text}"
+                        );
+                    }
+                }
                 if let Some((snapshot, prior_events, prior_plan)) = before {
                     let reason = if mode == "context-pack-changed" {
                         "context pack bytes changed"
@@ -5102,7 +5159,8 @@ exec "$real_git" "$@"
                 }
                 if matches!(
                     mode,
-                    "ok" | "consult-request"
+                    "ok" | "replay-running"
+                        | "consult-request"
                         | "consult-invalid"
                         | "consult-transcript"
                         | "consult-tool-output"
@@ -5265,8 +5323,10 @@ exec "$real_git" "$@"
                     &STOP,
                     &host,
                 );
-                assert_ne!(
-                    replay.0, 0,
+                // Only the issued operation identity replays its settled result.
+                assert_eq!(
+                    replay.0 == 0,
+                    mode == "replay-running",
                     "replaying the old issued binding cannot resend: {mode}"
                 );
                 assert_eq!(host.calls.load(Ordering::SeqCst), before_replay);
@@ -10220,6 +10280,345 @@ fn delegate_context_manifest_binds_snapshot_bundle_across_repair() {
                 fs::read_to_string(snapshot.join(".oms/preserve.txt")).unwrap(),
                 "external ignored data\n"
             );
+        },
+    );
+}
+
+#[test]
+fn delegate_replay_settles_an_interrupted_review_from_its_indexed_result_once() {
+    provider_isolated_with_env(
+        "delegate_replay_settles_an_interrupted_review_from_its_indexed_result_once",
+        "private",
+        &[("OMS_OPERATION_ID", "op-replay-1")],
+        || {
+            let repo = provider_repo();
+            repo.write(".gitignore", ".oms/\n");
+            let probe = ProviderProbe {
+                mutate: true,
+                ..ProviderProbe::default()
+            };
+            let values = args(&[
+                "--to",
+                "codex",
+                "--model",
+                "fixture",
+                "--no-task",
+                "--no-memory",
+                "--no-ml-context",
+                "Change tracked.txt for replay",
+            ]);
+            let delegate = || {
+                oms_command_peer::run_with_executor(
+                    "peer-delegate",
+                    &values,
+                    &repo.0,
+                    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                    &STOP,
+                    &probe,
+                )
+            };
+            let read = |path: &str| {
+                fs::read_to_string(repo.0.join(path))
+                    .unwrap_or_default()
+                    .lines()
+                    .map(|line| V::parse(line.as_bytes()).unwrap())
+                    .collect::<Vec<V>>()
+            };
+            let lifecycle = ".oms/lifecycle/events.jsonl";
+            let index = ".oms/artifacts/index.jsonl";
+            let first = delegate();
+            assert_eq!(first.0, 0, "{}", message(&first));
+            assert_eq!(probe.calls.lock().unwrap().len(), 1);
+            let rows = read(index);
+            assert_eq!(rows.len(), 1);
+            let row = rows[0].clone();
+            assert_eq!(row.get("state").text(), Some("review"));
+            let attempt = row.get("attempt_id").text().unwrap().to_owned();
+            // The exposed Review names the exact durable row and its digests.
+            let events = read(lifecycle);
+            let review = events.last().unwrap();
+            assert_eq!(review.get("to_state").text(), Some("review"));
+            assert_eq!(review.get("attempt_id").text(), Some(attempt.as_str()));
+            for (field, key) in [
+                ("result_event_id", "event_id"),
+                ("artifact_sha256", "artifact_sha256"),
+                ("patch_sha256", "patch_sha256"),
+            ] {
+                assert_eq!(review.get("refs").get(field), row.get(key), "{field}");
+            }
+            // A kill after the index append and before Review: drop the Review row.
+            let raw = fs::read_to_string(repo.0.join(lifecycle)).unwrap();
+            let kept = raw.lines().count() - 1;
+            let truncated: String = raw.lines().take(kept).map(|l| format!("{l}\n")).collect();
+            fs::write(repo.0.join(lifecycle), truncated).unwrap();
+            let interrupted = read(lifecycle);
+            let prior = interrupted
+                .iter()
+                .rev()
+                .find(|ev| ev.get("attempt_id").text() == Some(attempt.as_str()))
+                .unwrap();
+            assert_ne!(prior.get("to_state").text(), Some("review"));
+            // A row readable before its index is synced is never exposed: a
+            // replay that cannot sync the index under its writer lock settles
+            // nothing.
+            let index_file = repo.0.join(index);
+            fs::set_permissions(&index_file, fs::Permissions::from_mode(0o400)).unwrap();
+            if fs::OpenOptions::new()
+                .write(true)
+                .open(&index_file)
+                .is_err()
+            {
+                let unsynced = delegate();
+                assert_ne!(unsynced.0, 0, "{}", message(&unsynced));
+                assert_eq!(read(lifecycle).len(), kept, "{}", message(&unsynced));
+                assert_eq!(probe.calls.lock().unwrap().len(), 1);
+            }
+            fs::set_permissions(&index_file, fs::Permissions::from_mode(0o600)).unwrap();
+            for pass in 0..2 {
+                let replayed = delegate();
+                let text = message(&replayed);
+                assert_eq!(replayed.0, 0, "{text}");
+                assert_eq!(
+                    probe.calls.lock().unwrap().len(),
+                    1,
+                    "provider re-run: {text}"
+                );
+                assert_eq!(read(index), vec![row.clone()], "index changed: {text}");
+                assert_eq!(
+                    String::from_utf8_lossy(&replayed.1).lines().next(),
+                    Some(
+                        repo.0
+                            .join(row.get("artifact").text().unwrap())
+                            .to_str()
+                            .unwrap()
+                    )
+                );
+                let events = read(lifecycle);
+                let settled: Vec<&V> = events
+                    .iter()
+                    .filter(|ev| {
+                        ev.get("attempt_id").text() == Some(attempt.as_str())
+                            && ev.get("to_state").text() == Some("review")
+                    })
+                    .collect();
+                assert_eq!(settled.len(), 1, "pass {pass}: {text}");
+                assert_eq!(
+                    settled[0].get("refs").get("patch_sha256"),
+                    row.get("patch_sha256")
+                );
+                assert_eq!(
+                    settled[0].get("refs").get("result_event_id"),
+                    row.get("event_id")
+                );
+                assert_eq!(events.len(), kept + 1, "pass {pass} appended twice: {text}");
+                assert!(
+                    text.contains(if pass == 0 {
+                        "settled"
+                    } else {
+                        "already settled"
+                    }),
+                    "{text}"
+                );
+                assert!(
+                    !events
+                        .iter()
+                        .any(|ev| ev.get("event_type").text() == Some("attempt.created")
+                            && ev.get("attempt_id").text() != Some(attempt.as_str())),
+                    "replay created an attempt: {text}"
+                );
+            }
+            // Changed indexed bytes are never settled or re-run.
+            fs::write(repo.0.join(row.get("patch").text().unwrap()), "tampered\n").unwrap();
+            let refused = delegate();
+            assert_ne!(refused.0, 0);
+            assert!(
+                message(&refused).contains("bytes changed"),
+                "{}",
+                message(&refused)
+            );
+            assert_eq!(probe.calls.lock().unwrap().len(), 1);
+            assert_eq!(read(index).len(), 1);
+        },
+    );
+}
+
+#[test]
+fn delegate_overlapping_retries_of_one_operation_run_one_worker() {
+    provider_isolated_with_env(
+        "delegate_overlapping_retries_of_one_operation_run_one_worker",
+        "private",
+        &[
+            ("OMS_OPERATION_ID", "op-overlap-1"),
+            ("OMS_LOCK_TIMEOUT", "1"),
+        ],
+        || {
+            // The retry fires while the first worker is provably running.
+            struct Overlap {
+                probe: ProviderProbe,
+                repo: PathBuf,
+                values: Vec<OsString>,
+                fired: AtomicBool,
+                retry: Mutex<Option<Output>>,
+            }
+            impl Executor for Overlap {
+                fn council_parallelism(&self) -> usize {
+                    self.probe.council_parallelism()
+                }
+                fn execute(
+                    &self,
+                    request: Invocation,
+                    stop: &AtomicBool,
+                ) -> oms_command_peer::Result<Completed> {
+                    if request.argv[0] != "git" && !self.fired.swap(true, Ordering::SeqCst) {
+                        let retry = oms_command_peer::run_with_executor(
+                            "peer-delegate",
+                            &self.values,
+                            &self.repo,
+                            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                            &STOP,
+                            self,
+                        );
+                        *self.retry.lock().unwrap() = Some(retry);
+                    }
+                    self.probe.execute(request, stop)
+                }
+            }
+            let repo = provider_repo();
+            repo.write(".gitignore", ".oms/\n");
+            let host = Overlap {
+                probe: ProviderProbe {
+                    mutate: true,
+                    ..ProviderProbe::default()
+                },
+                repo: repo.0.clone(),
+                values: args(&[
+                    "--to",
+                    "codex",
+                    "--model",
+                    "fixture",
+                    "--no-task",
+                    "--no-memory",
+                    "--no-ml-context",
+                    "Change tracked.txt once",
+                ]),
+                fired: AtomicBool::new(false),
+                retry: Mutex::new(None),
+            };
+            let first = oms_command_peer::run_with_executor(
+                "peer-delegate",
+                &host.values,
+                &repo.0,
+                Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                &STOP,
+                &host,
+            );
+            assert_eq!(first.0, 0, "{}", message(&first));
+            let retry = host.retry.lock().unwrap().take().unwrap();
+            assert_ne!(retry.0, 0, "{}", message(&retry));
+            assert!(
+                message(&retry).contains("operation op-overlap-1 is held by another delegate"),
+                "{}",
+                message(&retry)
+            );
+            assert_eq!(host.probe.calls.lock().unwrap().len(), 1);
+            let rows = oms_command_peer::storage::rows(
+                &fs::read(repo.0.join(".oms/artifacts/index.jsonl")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.get("kind").text() == Some("delegate"))
+                    .count(),
+                1
+            );
+            let events = oms_command_peer::storage::rows(
+                &fs::read(oms_command_operations::event_path(&repo.0)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|ev| ev.get("event_type").text() == Some("attempt.created"))
+                    .count(),
+                1
+            );
+            // Once settled, the same operation replays its one result.
+            let replayed = oms_command_peer::run_with_executor(
+                "peer-delegate",
+                &host.values,
+                &repo.0,
+                Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                &STOP,
+                &host.probe,
+            );
+            assert_eq!(replayed.0, 0, "{}", message(&replayed));
+            assert!(message(&replayed).contains("nothing re-run"));
+            assert_eq!(host.probe.calls.lock().unwrap().len(), 1);
+        },
+    );
+}
+
+#[test]
+fn delegate_strict_tuple_mismatch_is_a_typed_setup_failure() {
+    let tuple = "0".repeat(64);
+    provider_isolated_with_env(
+        "delegate_strict_tuple_mismatch_is_a_typed_setup_failure",
+        "private",
+        &[
+            ("OMS_PANEL_DISPATCH", "1"),
+            ("OMS_PANEL_BOUND_TUPLE", tuple.as_str()),
+        ],
+        || {
+            let repo = provider_repo();
+            repo.write(".gitignore", ".oms/\n");
+            let probe = ProviderProbe {
+                mutate: true,
+                ..ProviderProbe::default()
+            };
+            let out = oms_command_peer::run_with_executor(
+                "peer-delegate",
+                &args(&[
+                    "--to",
+                    "codex",
+                    "--model",
+                    "fixture",
+                    "--no-task",
+                    "--no-memory",
+                    "--no-ml-context",
+                    "Change tracked.txt under a foreign tuple",
+                ]),
+                &repo.0,
+                Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                &STOP,
+                &probe,
+            );
+            let text = message(&out);
+            assert!(out.0 != 0 && out.0 != 6, "{text}");
+            assert!(probe.calls.lock().unwrap().is_empty(), "{text}");
+            let rows = oms_command_peer::storage::rows(
+                &fs::read(repo.0.join(".oms/artifacts/index.jsonl")).unwrap(),
+            )
+            .unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row.get("kind").text() == Some("delegate"))
+                .unwrap();
+            assert_eq!(row.get("failure_class").text(), Some("setup"), "{text}");
+            assert_eq!(row.get("state").text(), Some("failed"));
+            let artifact =
+                fs::read_to_string(repo.0.join(row.get("artifact").text().unwrap())).unwrap();
+            assert!(
+                artifact.contains("does not match launch tuple"),
+                "{artifact}"
+            );
+            assert!(artifact.contains("- outcome: setup_failed"), "{artifact}");
+            let events = oms_command_peer::storage::rows(
+                &fs::read(oms_command_operations::event_path(&repo.0)).unwrap(),
+            )
+            .unwrap();
+            let settled = events.last().unwrap();
+            assert_eq!(settled.get("to_state").text(), Some("failed"));
+            assert_eq!(settled.get("reason_code").text(), Some("setup_failed"));
         },
     );
 }
