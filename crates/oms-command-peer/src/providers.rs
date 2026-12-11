@@ -5776,7 +5776,7 @@ mod bridge_route_tests {
             assert_eq!(default_agy.model, "provider-default");
             assert_eq!(default_agy.effort, "high");
             let automatic = resolve_route(source, "codex", "", "auto", "worker").unwrap();
-            assert_eq!(automatic.model, "gpt-6.1-terra");
+            assert_eq!(automatic.model, "gpt-6.2-sol");
             assert_eq!(automatic.effort, "medium");
             assert!(!automatic.explicit);
             assert_eq!(
@@ -5786,7 +5786,7 @@ mod bridge_route_tests {
                     .selected_effort
             );
             let codex_auto =
-                resolve_route(source, "codex", "gpt-6.1-terra", "auto", "worker").unwrap();
+                resolve_route(source, "codex", "gpt-6.2-sol", "auto", "worker").unwrap();
             assert_eq!(physical_effort_argument(&codex_auto), None);
             let claude_tier = resolve_route(source, "claude", "", "auto", "reviewer").unwrap();
             assert_eq!(claude_tier.model, "opus");
@@ -5901,7 +5901,7 @@ mod bridge_route_tests {
                 resolve_route(source, "codex", "", "auto", "worker")
                     .unwrap()
                     .model,
-                "gpt-6.1-terra"
+                "gpt-6.2-sol"
             );
             assert_eq!(
                 resolve_route(source, "claude", "", "auto", "reviewer")

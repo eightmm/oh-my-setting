@@ -2699,7 +2699,7 @@ mod tests {
             installed: Some(["claude".into(), "codex".into()].into()),
             catalogs: BTreeMap::from([
                 ("claude".into(), vec!["claude-opus-5-5".into()]),
-                ("codex".into(), vec!["gpt-6.1-sol".into()]),
+                ("codex".into(), vec!["gpt-6.2-sol".into()]),
             ]),
             preferred: Some("codex".into()),
             explicit_target: true,
@@ -2746,7 +2746,7 @@ mod tests {
         inputs.provider_evidence.insert(
             "codex".into(),
             ProviderEvidence::from_catalog_row(&json!({
-                "model_effort_scales": {"gpt-6.1-sol": ["low"]}
+                "model_effort_scales": {"gpt-6.2-sol": ["low"]}
             }))
             .unwrap(),
         );
@@ -5600,11 +5600,11 @@ mod tests {
         // Codex model-keyed scale remains unchanged.
         let mut codex_inputs = RoutingInputs {
             installed: Some(["codex".into()].into()),
-            catalogs: BTreeMap::from([("codex".into(), vec!["gpt-6.1-sol".into()])]),
+            catalogs: BTreeMap::from([("codex".into(), vec!["gpt-6.2-sol".into()])]),
             provider_evidence: BTreeMap::from([(
                 "codex".into(),
                 ProviderEvidence::from_catalog_row(&json!({
-                    "model_effort_scales": {"gpt-6.1-sol": ["low", "medium", "high"]},
+                    "model_effort_scales": {"gpt-6.2-sol": ["low", "medium", "high"]},
                     "selectors": {},
                     "catalog_probe": "ok"
                 }))

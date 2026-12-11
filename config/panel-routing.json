@@ -3,7 +3,7 @@
   "council": {"extra": [{"provider": "antigravity", "model": "gemini-4-carbon", "effort": "high"}]},
   "tie_band": {"gap": 15},
   "main": {
-    "codex": {"provider": "codex", "model": "gpt-6.1-sol", "effort": "high"},
+    "codex": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"},
     "claude": {"provider": "claude", "model": "opus", "effort": "high"}
   },
   "tiers": {
@@ -12,12 +12,12 @@
               {"provider": "codex", "model": "gpt-6-luna", "effort": "low"}],
     "routine": [{"provider": "pi", "model": "openrouter/thinkingmachines/inkling:free", "effort": "medium", "public_only": true},
                 {"provider": "claude", "model": "sonnet", "effort": "medium"},
-                {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"}],
+                {"provider": "codex", "model": "gpt-6.2-sol", "effort": "medium"}],
     "deep": [{"provider": "claude", "model": "opus", "effort": "high"},
-             {"provider": "codex", "model": "gpt-6.1-sol", "effort": "high"},
+             {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"},
              {"provider": "antigravity", "model": "gemini-4-carbon", "effort": "high", "access": "read"}],
     "frontier": [{"provider": "claude", "model": "fable", "effort": "high"},
-                 {"provider": "codex", "model": "gpt-6-astra", "effort": "high"},
+                 {"provider": "codex", "model": "gpt-6.2-astra", "effort": "high"},
                  {"provider": "antigravity", "model": "gemini-4-carbon", "effort": "high", "access": "read"}]
   },
   "roles": {

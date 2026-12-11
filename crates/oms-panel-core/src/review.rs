@@ -102,6 +102,29 @@ fn budget_seats(
     first.extend(repeated);
     Ok(first)
 }
+/// PeerAsk refuses two seats with one provider and model. Per resolved route the
+/// highest-tier seat that resolved stays; every other seat on that route is a
+/// duplicate, so a lower tier's catalog or effort failure cannot abort the council.
+/// Input rows are (tier rank, provider, resolved model, resolved successfully).
+fn duplicate_seats(seats: &[(usize, &str, &str, bool)]) -> Vec<bool> {
+    let mut best = std::collections::BTreeMap::new();
+    for (index, &(rank, provider, model, resolved)) in seats.iter().enumerate() {
+        if resolved {
+            let entry = best.entry((provider, model)).or_insert((rank, index));
+            if rank > entry.0 {
+                *entry = (rank, index);
+            }
+        }
+    }
+    seats
+        .iter()
+        .enumerate()
+        .map(|(index, &(rank, provider, model, _))| {
+            best.get(&(provider, model))
+                .is_some_and(|&(kept, at)| at != index && kept >= rank)
+        })
+        .collect()
+}
 /// Build the exact PeerAsk argv without executing provider calls.
 pub fn council_plan(
     repo: &Path,
@@ -171,38 +194,42 @@ pub fn council_plan(
         require((1..=2).contains(&rounds), "council rounds must be 1 or 2")?;
         rounds
     };
-    let mut seats = policy
-        .tiers
-        .get(if request.workload == "routine" {
-            "routine"
-        } else {
-            "deep"
-        })
-        .cloned()
-        .ok_or_else(|| Error::new("council tier absent"))?;
+    // Each seat carries its tier rank so a duplicate resolved route keeps the higher tier.
+    let tier = |name: &str| -> Result<Vec<_>> {
+        let rank = ["routine", "deep", "frontier"]
+            .iter()
+            .position(|v| *v == name)
+            .map_or(0, |v| v + 1);
+        Ok(policy
+            .tiers
+            .get(name)
+            .ok_or_else(|| Error::new("council tier absent"))?
+            .iter()
+            .map(|seat| (rank, seat.clone()))
+            .collect())
+    };
+    let mut seats = tier(if request.workload == "routine" {
+        "routine"
+    } else {
+        "deep"
+    })?;
     if request.workload != "routine" {
-        seats.extend(
-            policy
-                .tiers
-                .get(if request.workload == "frontier" {
-                    "frontier"
-                } else {
-                    "routine"
-                })
-                .ok_or_else(|| Error::new("council tier absent"))?
-                .clone(),
-        );
+        seats.extend(tier(if request.workload == "frontier" {
+            "frontier"
+        } else {
+            "routine"
+        })?);
     }
     for extra in &policy.council.extra {
-        if seats.iter().all(|v| v.provider != extra.provider) {
-            seats.push(extra.clone());
+        if seats.iter().all(|(_, v)| v.provider != extra.provider) {
+            seats.push((0, extra.clone()));
         }
     }
     // Council requests have no trusted public-repository authorization input.
     let mut skipped: Vec<_> = seats
         .iter()
-        .filter(|seat| seat.public_only)
-        .map(|seat| {
+        .filter(|(_, seat)| seat.public_only)
+        .map(|(_, seat)| {
             serde_json::json!({
                 "provider": seat.provider,
                 "model": seat.model,
@@ -210,11 +237,11 @@ pub fn council_plan(
             })
         })
         .collect();
-    seats.retain(|seat| !seat.public_only);
+    seats.retain(|(_, seat)| !seat.public_only);
     require(!seats.is_empty(), "council requires private routes")?;
     let providers = seats
         .iter()
-        .map(|v| v.provider.as_str())
+        .map(|(_, v)| v.provider.as_str())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>()
@@ -233,9 +260,9 @@ pub fn council_plan(
     };
     let allow_partial = request.allow_partial
         || std::env::var_os("OMS_COUNCIL_ALLOW_PARTIAL").is_some_and(|v| v == "1");
-    let mut kept = Vec::new();
+    let mut resolved = Vec::new();
     let mut catalog_evidence = Vec::new();
-    for mut seat in seats {
+    for (rank, seat) in seats {
         let mut evidence = serde_json::json!({
             "provider": seat.provider,
             "configured_model": seat.model,
@@ -346,7 +373,36 @@ pub fn council_plan(
             )?;
             Ok((model, effort.into()))
         })();
+        let route = evidence["resolved_model"]
+            .as_str()
+            .unwrap_or(&seat.model)
+            .to_owned();
         catalog_evidence.push(evidence);
+        resolved.push((rank, seat, route, resolution));
+    }
+    let duplicate = duplicate_seats(
+        &resolved
+            .iter()
+            .map(|(rank, seat, route, resolution)| {
+                (
+                    *rank,
+                    seat.provider.as_str(),
+                    route.as_str(),
+                    resolution.is_ok(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut kept = Vec::new();
+    for ((_, mut seat, route, resolution), duplicate) in resolved.into_iter().zip(duplicate) {
+        if duplicate {
+            skipped.push(serde_json::json!({
+                "provider": seat.provider,
+                "model": route,
+                "reason": "duplicate resolved council seat",
+            }));
+            continue;
+        }
         match resolution {
             Ok((model, effort)) => {
                 seat.model = model;
@@ -365,17 +421,20 @@ pub fn council_plan(
         }
     }
     let mut seats = budget_seats(kept, rounds, request.lenses.is_some())?;
-    if let Some(lenses) = &request.lenses {
-        seats = (0..lenses.len())
-            .map(|i| seats[i % seats.len()].clone())
-            .collect();
+    // One blind seat per lens, never repeating a route: surplus lenses are dropped.
+    let lenses = request.lenses.as_ref().map(|lenses| {
+        let used = lenses.len().min(seats.len());
+        seats.truncate(used);
+        lenses.split_at(used)
+    });
+    if let Some((used, _)) = lenses {
         let families = seats
             .iter()
             .map(|v| &v.provider)
             .collect::<std::collections::BTreeSet<_>>()
             .len();
         require(
-            families >= 2 && (allow_partial || lenses.len() < 3 || families >= 3),
+            families >= 2 && (allow_partial || used.len() < 3 || families >= 3),
             "council lenses require independent provider families (three for 3+ lenses)",
         )?;
     }
@@ -429,9 +488,12 @@ pub fn council_plan(
         thread.clone(),
     ]);
     let primary = seats.len() * (rounds + 1);
-    Ok(
-        serde_json::json!({"schema":1,"kind":"oms-panel-council-plan","argv":argv,"thread":thread,"seats":seats.len(),"seat_routes":seats,"catalog_evidence":catalog_evidence,"families":seats.iter().map(|v| &v.provider).collect::<std::collections::BTreeSet<_>>().len(),"primary_calls":primary,"max_format_repairs":primary,"max_calls":primary*2,"skipped":skipped,"executes":false}),
-    )
+    let mut plan = serde_json::json!({"schema":1,"kind":"oms-panel-council-plan","argv":argv,"thread":thread,"seats":seats.len(),"seat_routes":seats,"catalog_evidence":catalog_evidence,"families":seats.iter().map(|v| &v.provider).collect::<std::collections::BTreeSet<_>>().len(),"primary_calls":primary,"max_format_repairs":primary,"max_calls":primary*2,"skipped":skipped,"executes":false});
+    if let Some((used, dropped)) = lenses {
+        plan["lenses"] = serde_json::json!(used);
+        plan["dropped_lenses"] = serde_json::json!(dropped);
+    }
+    Ok(plan)
 }
 
 /// RFC 4122 URL namespace UUID, using RFC 3174 SHA-1 only for name identity.
@@ -506,6 +568,177 @@ mod uuid_tests {
         ] {
             assert_eq!(super::url_uuid_v5(name), expected);
         }
+    }
+}
+#[cfg(test)]
+mod council_seat_tests {
+    use crate::services::{CommandOutput, ExecutionRequest, NativeCommand, PeerExecutor, Services};
+    use serde_json::{Value, json};
+    use std::ffi::OsString;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn duplicate_resolved_seats_keep_the_highest_resolved_tier() {
+        let sol = "gpt-6.2-sol";
+        let agy = "gemini-4-carbon-high";
+        assert_eq!(
+            super::duplicate_seats(&[
+                (2, "claude", "opus", true),
+                (2, "codex", sol, true),
+                (2, "antigravity", agy, true),
+                (1, "claude", "sonnet", true),
+                (1, "codex", sol, false),
+                (3, "antigravity", agy, true),
+            ]),
+            [false, false, true, false, true, false]
+        );
+        // A failed higher tier is not hidden by a lower duplicate that resolved.
+        assert_eq!(
+            super::duplicate_seats(&[(2, "codex", sol, false), (1, "codex", sol, true)]),
+            [false, false]
+        );
+    }
+
+    struct Catalog(Value);
+    impl PeerExecutor for Catalog {
+        fn execute(&self, _: &ExecutionRequest, _: &AtomicBool) -> crate::Result<CommandOutput> {
+            Err(crate::Error::new("no subprocesses in council unit test"))
+        }
+    }
+    impl Services for Catalog {
+        fn command(
+            &self,
+            command: NativeCommand,
+            _: &Path,
+            _: &[OsString],
+            _: &AtomicBool,
+        ) -> crate::Result<CommandOutput> {
+            assert!(matches!(command, NativeCommand::ProviderCatalog));
+            Ok(CommandOutput {
+                stdout: serde_json::to_vec(&self.0).unwrap(),
+                cleanup_complete: true,
+                output_complete: true,
+                ..Default::default()
+            })
+        }
+    }
+    fn catalog(sol_efforts: Value) -> Catalog {
+        Catalog(json!({"providers":[
+            {"provider":"claude", "present":true, "catalog_probe":"unsupported", "catalog_models":[]},
+            {"provider":"codex", "present":true, "catalog_models":["gpt-6.2-sol"], "model_effort_scales":{"gpt-6.2-sol":sol_efforts}},
+            {"provider":"antigravity", "present":true, "routable":["gemini-4-carbon-high\tGemini 4 Carbon (High)"], "model_effort_scales":{"gemini-4-carbon":["high"]}, "selectors":{"gemini-4-carbon":{"high":"gemini-4-carbon-high"}}}
+        ]}))
+    }
+    fn deep_request(lenses: Option<&[&str]>) -> super::CouncilRequest {
+        // allow_partial would let a failing seat be skipped and hide the abort under test.
+        assert!(
+            std::env::var_os("OMS_COUNCIL_ALLOW_PARTIAL").is_none(),
+            "unset OMS_COUNCIL_ALLOW_PARTIAL to run the council seat tests"
+        );
+        super::CouncilRequest {
+            owner: "codex".into(),
+            task_id: "task-1".into(),
+            label: "council".into(),
+            prompt: "Review private repository changes".into(),
+            thread: None,
+            rounds: Some(if lenses.is_some() { 0 } else { 1 }),
+            workload: "deep".into(),
+            lenses: lenses.map(|v| v.iter().map(|&v| v.to_owned()).collect()),
+            until_agreement: false,
+            max_rounds: None,
+            allow_partial: false,
+            dry_run: true,
+            room: None,
+            main_attempt: None,
+            participant: None,
+        }
+    }
+    fn council_with(
+        policy: &crate::routing::Policy,
+        request: &super::CouncilRequest,
+        service: &Catalog,
+    ) -> crate::Result<Value> {
+        super::council_plan(
+            Path::new("."),
+            request,
+            policy,
+            service,
+            &AtomicBool::new(false),
+        )
+    }
+    fn council(request: &super::CouncilRequest, service: &Catalog) -> crate::Result<Value> {
+        council_with(
+            &crate::routing::Policy::bundled().unwrap(),
+            request,
+            service,
+        )
+    }
+
+    #[test]
+    fn deep_council_skips_a_lower_tier_duplicate_before_its_effort_fails() {
+        let plan = council(&deep_request(None), &catalog(json!(["high"]))).unwrap();
+        assert_eq!(
+            plan["argv"][1],
+            "claude:effort=high:model=opus,codex:effort=high:model=gpt-6.2-sol,antigravity:effort=high:model=gemini-4-carbon-high,claude:effort=medium:model=sonnet"
+        );
+        assert_eq!(plan["primary_calls"], 8);
+        assert_eq!(plan["max_calls"], 16);
+        assert_eq!(
+            plan["skipped"][1],
+            json!({"provider":"codex","model":"gpt-6.2-sol","reason":"duplicate resolved council seat"})
+        );
+        // Distinct configured IDs that resolve to one catalog model are one route.
+        let mut policy = crate::routing::Policy::bundled().unwrap();
+        let routine = policy.tiers.get_mut("routine").unwrap();
+        routine
+            .iter_mut()
+            .find(|v| v.provider == "codex")
+            .unwrap()
+            .model = "gpt-6.1-sol".into();
+        let mut service = catalog(json!(["high"]));
+        service.0["providers"][1]["catalog_models"] = json!(["gpt-6.1-sol", "gpt-6.2-sol"]);
+        let converged = council_with(&policy, &deep_request(None), &service).unwrap();
+        assert_eq!(converged["argv"], plan["argv"]);
+        assert_eq!(converged["skipped"], plan["skipped"]);
+        assert_eq!(
+            converged["catalog_evidence"][4]["configured_model"],
+            "gpt-6.1-sol"
+        );
+        assert_eq!(
+            converged["catalog_evidence"][4]["resolved_model"],
+            "gpt-6.2-sol"
+        );
+        // The kept higher-tier seat still aborts the council when it is unsupported.
+        assert_eq!(
+            council(&deep_request(None), &catalog(json!(["medium"])))
+                .unwrap_err()
+                .message,
+            "council: codex seat unavailable: resolved model does not report support for council reasoning effort"
+        );
+    }
+
+    #[test]
+    fn lenses_are_capped_at_the_distinct_routes() {
+        let request = deep_request(Some(&["a", "b", "c", "d", "e"]));
+        let plan = council(&request, &catalog(json!(["medium", "high"]))).unwrap();
+        let targets = plan["argv"][1]
+            .as_str()
+            .unwrap()
+            .split(',')
+            .collect::<Vec<_>>();
+        assert_eq!(
+            targets,
+            [
+                "claude:effort=high:model=opus",
+                "codex:effort=high:model=gpt-6.2-sol",
+                "antigravity:effort=high:model=gemini-4-carbon-high",
+                "claude:effort=medium:model=sonnet",
+            ]
+        );
+        assert_eq!(plan["lenses"], json!(["a", "b", "c", "d"]));
+        assert_eq!(plan["dropped_lenses"], json!(["e"]));
+        assert_eq!(plan["primary_calls"], 4);
     }
 }
 pub fn council_execute(
@@ -666,10 +899,15 @@ pub fn council_execute(
         ("OMS_PANEL_WORKLOAD".into(), "main".into()),
         ("OMS_PANEL_LABEL".into(), request.label.clone().into()),
     ];
-    if let Some(lenses) = &request.lenses {
+    if request.lenses.is_some() {
+        let lenses = crate::value::array(&plan["lenses"])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
         execution
             .environment
-            .push(("OMS_COUNCIL_LENSES".into(), lenses.join(",").into()));
+            .push(("OMS_COUNCIL_LENSES".into(), lenses.into()));
     }
     let outcome = service.command_context(crate::NativeCommand::PeerAsk, &execution, stop);
     let output = outcome.map_err(|e| Error {

@@ -921,7 +921,7 @@ weekly from its session log) is at or past `OMS_QUOTA_WARN_PCT` and was reported
 last 10 minutes, one stderr line names the window, the percentage, the age and the first
 other provider configured for the role's tier in `config/panel-routing.json`, for example
 `oms: quota hint: claude 5h window 91% used (last reported 2m ago, resets in 49m); configured
-alternative: codex gpt-6.1-sol (deep tier); dispatch continues unchanged`. Nothing is
+alternative: codex gpt-6.2-sol (deep tier); dispatch continues unchanged`. Nothing is
 recorded, no provider is swapped and the dispatch is unchanged; a missing, stale or
 rolled-over reading prints nothing.
 
@@ -1171,7 +1171,7 @@ Pi main has no such rows.
 | 6 Implement | Optional tier; scoped brief and verifier required |
 | a Advisor | Optional tier, else deep; read-only |
 | 7 Review | Optional tier, else deep; mandatory review verifier |
-| c Council | Choose routine (Sonnet, Terra), deep (Opus, Sol, Sonnet, Terra; default), or frontier (Opus, Sol, Fable, Astra) by difficulty |
+| c Council | Choose routine (Sonnet, Sol), deep (Opus, Sol, Sonnet; default), or frontier (Opus, Sol, Fable, Astra) by difficulty |
 | r Results | Numbered result list; choose a number to read summaries, evidence and model answers |
 | f Finalize | Record owner outcome, summary and evidence; request app delivery |
 | n Retry delivery | Explicitly retry a saved result; an uncertain earlier send may duplicate |
@@ -1202,8 +1202,8 @@ The launcher does not autonomously fan out before the main has a task.
 
 | Main harness | Exact model | Effort |
 | --- | --- | --- |
-| Claude main | `claude-opus-5-5` | high |
-| Codex main / gateway-backed Pi | `gpt-6.1-sol` (shown as Sol 6.1) | high |
+| Claude main | `opus` (Claude CLI alias) | high |
+| Codex main / gateway-backed Pi | `gpt-6.2-sol` | high |
 | Agy main | Native settings unless `--model` is supplied | Native settings |
 
 Set `OMS_PANEL_PUBLIC_ROUTE_OPT_IN=1` for a dispatch to allow public-only routes in a
@@ -1640,7 +1640,7 @@ shares the main home's existing OMS setup; it does not install a separate OMS co
 ### Dispatch roles and tiers
 
 Routine work tries Pi with `openrouter/thinkingmachines/inkling:free` at medium effort
-first, then the eligible Claude Sonnet and Codex Terra candidates; Pi has no weekly
+first, then the eligible Claude Sonnet and Codex Sol candidates; Pi has no weekly
 reading, so the configured preference stays first, and its exact model is checked
 against a populated local catalog. A recorded Pi provider failure can fall back once to
 an eligible tier candidate, provided a write leaves the worktree unchanged; policy
@@ -1651,10 +1651,13 @@ and frontier; an explicit `--to` may select another provider.
 
 | Tier | Configured model candidates (effort) |
 | --- | --- |
-| light | Pi `openrouter/thinkingmachines/inkling:free` (low), `claude-haiku-5-5` (low), `gpt-6-luna` (low) |
-| routine | Pi `openrouter/thinkingmachines/inkling:free` (medium), `claude-sonnet-5-5` (medium), `gpt-6.1-terra` (medium) |
-| deep | `claude-opus-5-5` (high), `gpt-6.1-sol` (high), Antigravity `gemini-4-carbon` (high, read-only) |
-| frontier | `claude-fable-5-1` (high), `gpt-6-astra` (high), Antigravity `gemini-4-carbon` (high, read-only) |
+| light | Pi `openrouter/thinkingmachines/inkling:free` (low), Claude `haiku` (low), `gpt-6-luna` (low) |
+| routine | Pi `openrouter/thinkingmachines/inkling:free` (medium), Claude `sonnet` (medium), `gpt-6.2-sol` (medium) |
+| deep | Claude `opus` (high), `gpt-6.2-sol` (high), Antigravity `gemini-4-carbon` (high, read-only) |
+| frontier | Claude `fable` (high), `gpt-6.2-astra` (high), Antigravity `gemini-4-carbon` (high, read-only) |
+
+Claude entries are CLI aliases (`haiku`, `sonnet`, `opus`, `fable`); the Claude CLI
+resolves each to its current versioned model. Codex entries name exact versioned IDs.
 
 Tier entries may declare `"access": "read"` to exclude them from every write
 selection, including provider fallback. Antigravity tier entries require this
@@ -2021,13 +2024,13 @@ The council uses read-only seats. The owner decides the outcome.
 | Workload | Routes | Seats | Primary calls with one rebuttal |
 |---|---|---|---|
 | `routine` | Routine pair + Antigravity | 3 | 6 |
-| `deep` (default) | Routine and deep pairs + Antigravity | 5 | 10 |
+| `deep` (default) | Routine and deep pairs + Antigravity | 4 | 8 |
 | `frontier` | Deep and frontier pairs + Antigravity | 5 | 10 |
 
-- Two rebuttal rounds use 9 primary calls for `routine`; `deep` and `frontier`
-  would need 15, so the council drops the latest additional same-family seat
-  (one stderr line each) until it fits: four seats, 12 primary calls, all three
-  families kept.
+- `deep` seats Sol once (at high), so it has four seats. Two rebuttal rounds use
+  9 primary calls for `routine` and 12 for `deep`; `frontier` would need 15, so
+  the council drops the latest additional same-family seat (one stderr line
+  each) until it fits: four seats, 12 primary calls, all three families kept.
 - **The budget counts primary calls.** Format repair can add one call per primary
   call. `--dry-run` reports both counts without running a model.
 - Missing required families or unavailable routes refuse the council before
@@ -2039,14 +2042,17 @@ The council uses read-only seats. The owner decides the outcome.
 The council uses the existing `peer-ask` debate, thread, artifact and lifecycle front
 doors. Omitted `--task-id` and `--label` are derived from the prompt and reported on
 stderr; dry-run JSON includes both values. `--workload routine` selects the routine pair
-(Sonnet, Terra); the default `deep` adds the deep pair (Opus, Sol), while `frontier`
-combines the deep pair with the frontier pair (Fable, Astra). Seats come from the
+(Sonnet, Sol at medium); the default `deep` adds the deep pair (Opus, Sol at high), while
+`frontier` combines the deep pair with the frontier pair (Fable, Astra). Seats come from the
 `tiers` routes and `council.extra` in `config/panel-routing.json`: routine uses the
 routine tier plus the extra Antigravity seat, deep uses the deep and routine tiers plus
 Antigravity, and frontier uses the deep and frontier tiers plus Antigravity, so every
-workload seats all three provider families (`claude`, `codex`, and `antigravity`). One
-rebuttal round means six primary calls for routine (three seats) and ten for deep or
-frontier (five seats); two rounds mean nine for routine and twelve for deep or frontier
+workload seats all three provider families (`claude`, `codex`, and `antigravity`). Seats
+that resolve to the same provider and model are seated once, keeping the higher tier's
+route and effort and listing the other under `skipped`: deep seats Sol once at high, and
+frontier seats Antigravity once from the frontier tier. One rebuttal round means six
+primary calls for routine (three seats), eight for deep (four seats) and ten for frontier
+(five seats); two rounds mean nine for routine, twelve for deep and twelve for frontier
 after one same-family seat is dropped to fit the 12-primary-call budget.
 
 Its configured Gemini ID names the base model and
@@ -2065,7 +2071,10 @@ catalog status and the effort for each seat. Opening calls and rebuttals use
 that seat's effort. AGY fixed-effort models use the provider default.
 
 
-Installation and catalog lookup checks still apply to every seat. When `codex`,
+Installation and catalog lookup checks still apply to every seat that is not a
+duplicate. A seat whose resolved provider and model match a higher tier's seat that
+resolved is skipped as a duplicate before its own effort or catalog failure can refuse
+the council; a failing higher-tier seat still refuses it. When `codex`,
 `claude`, or `antigravity` cannot seat (not installed, catalog lookup failed, model
 absent), the council refuses before any
 provider call or started-council record, exiting nonzero with one line naming the
@@ -2087,16 +2096,19 @@ is no model fallback after a seat launches or additional synthesis-model call.
 
 For blind lens reviews, add `--lenses correctness,security,compatibility` to `oms panel
 --council`. Each unique comma-separated name of 1..32 characters matching `[a-z0-9-]+`
-gets one seat; 2..12 seats are required. Assignments cycle over the exact routes
-selected by `--workload`, with the first pass covering all three provider families
-before repeating a family, and are frozen before dispatch. With at least three lenses,
+gets one seat; 2..12 lenses are accepted. Lenses are assigned in order to the distinct
+routes selected by `--workload` (three for `routine`, four for `deep` and five for
+`frontier` with the bundled policy), covering all three provider families before a
+second route of one family, and are frozen before dispatch. A route never receives two
+lenses: surplus lenses are dropped and listed under `dropped_lenses` in the plan, and
+`lenses` lists the ones seated. With at least three lenses,
 each family gets at least one lens; two-lens reviews still require two independent
 families. Lens mode defaults to `--rounds 0` and rejects every other round count: there
 are no rebuttals, but every opening still requires the deliberation evidence,
 alternatives, counterargument and verification sections.
 
 Each run uses a fresh thread; `--thread ID` supplies its prefix. Seat IDs, lenses and
-targets identify prompts, artifacts, repairs and thread turns even when targets repeat.
+targets identify prompts, artifacts, repairs and thread turns.
 Failure history stays keyed by the provider target; summaries retain the seat and lens
 labels so later calls can warn about failures and clear them on recovery. Synthesis
 remains local and labels every seat, including failures and answers omitted by the
@@ -3205,7 +3217,7 @@ hook code; older installed hooks continue to read the process's original room.
 
 ```bash
 oms room join --repo . --id team --participant sol-main --provider codex \
-  --role main --model gpt-6.1-sol --native-session EXACT_SESSION_ID
+  --role main --model gpt-6.2-sol --native-session EXACT_SESSION_ID
 oms room join --repo . --id team --participant opus-main --provider claude \
   --role main --model claude-opus-5-5 --native-session EXACT_SESSION_ID
 oms room send --repo . --id team --participant sol-main --to opus-main \
