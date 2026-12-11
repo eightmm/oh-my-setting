@@ -2024,13 +2024,13 @@ The council uses read-only seats. The owner decides the outcome.
 | Workload | Routes | Seats | Primary calls with one rebuttal |
 |---|---|---|---|
 | `routine` | Routine pair + Antigravity | 3 | 6 |
-| `deep` (default) | Routine and deep pairs + Antigravity | 5 | 10 |
+| `deep` (default) | Routine and deep pairs + Antigravity | 4 | 8 |
 | `frontier` | Deep and frontier pairs + Antigravity | 5 | 10 |
 
-- Two rebuttal rounds use 9 primary calls for `routine`; `deep` and `frontier`
-  would need 15, so the council drops the latest additional same-family seat
-  (one stderr line each) until it fits: four seats, 12 primary calls, all three
-  families kept.
+- `deep` seats Sol once (at high), so it has four seats. Two rebuttal rounds use
+  9 primary calls for `routine` and 12 for `deep`; `frontier` would need 15, so
+  the council drops the latest additional same-family seat (one stderr line
+  each) until it fits: four seats, 12 primary calls, all three families kept.
 - **The budget counts primary calls.** Format repair can add one call per primary
   call. `--dry-run` reports both counts without running a model.
 - Missing required families or unavailable routes refuse the council before
@@ -2071,7 +2071,10 @@ catalog status and the effort for each seat. Opening calls and rebuttals use
 that seat's effort. AGY fixed-effort models use the provider default.
 
 
-Installation and catalog lookup checks still apply to every seat. When `codex`,
+Installation and catalog lookup checks still apply to every seat that is not a
+duplicate. A seat whose resolved provider and model match a higher tier's seat that
+resolved is skipped as a duplicate before its own effort or catalog failure can refuse
+the council; a failing higher-tier seat still refuses it. When `codex`,
 `claude`, or `antigravity` cannot seat (not installed, catalog lookup failed, model
 absent), the council refuses before any
 provider call or started-council record, exiting nonzero with one line naming the
@@ -2093,16 +2096,19 @@ is no model fallback after a seat launches or additional synthesis-model call.
 
 For blind lens reviews, add `--lenses correctness,security,compatibility` to `oms panel
 --council`. Each unique comma-separated name of 1..32 characters matching `[a-z0-9-]+`
-gets one seat; 2..12 seats are required. Assignments cycle over the exact routes
-selected by `--workload`, with the first pass covering all three provider families
-before repeating a family, and are frozen before dispatch. With at least three lenses,
+gets one seat; 2..12 lenses are accepted. Lenses are assigned in order to the distinct
+routes selected by `--workload` (three for `routine`, four for `deep` and five for
+`frontier` with the bundled policy), covering all three provider families before a
+second route of one family, and are frozen before dispatch. A route never receives two
+lenses: surplus lenses are dropped and listed under `dropped_lenses` in the plan, and
+`lenses` lists the ones seated. With at least three lenses,
 each family gets at least one lens; two-lens reviews still require two independent
 families. Lens mode defaults to `--rounds 0` and rejects every other round count: there
 are no rebuttals, but every opening still requires the deliberation evidence,
 alternatives, counterargument and verification sections.
 
 Each run uses a fresh thread; `--thread ID` supplies its prefix. Seat IDs, lenses and
-targets identify prompts, artifacts, repairs and thread turns even when targets repeat.
+targets identify prompts, artifacts, repairs and thread turns.
 Failure history stays keyed by the provider target; summaries retain the seat and lens
 labels so later calls can warn about failures and clear them on recovery. Synthesis
 remains local and labels every seat, including failures and answers omitted by the
@@ -3211,7 +3217,7 @@ hook code; older installed hooks continue to read the process's original room.
 
 ```bash
 oms room join --repo . --id team --participant sol-main --provider codex \
-  --role main --model gpt-6.1-sol --native-session EXACT_SESSION_ID
+  --role main --model gpt-6.2-sol --native-session EXACT_SESSION_ID
 oms room join --repo . --id team --participant opus-main --provider claude \
   --role main --model claude-opus-5-5 --native-session EXACT_SESSION_ID
 oms room send --repo . --id team --participant sol-main --to opus-main \
