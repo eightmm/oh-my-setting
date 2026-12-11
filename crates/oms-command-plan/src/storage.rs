@@ -72,6 +72,137 @@ pub const MAX_ROW: usize = 1024 * 1024;
 pub const MAX_PATCH: usize = 16 * 1024 * 1024;
 pub const ACTIVE: &str = ".oms/plan/tasks.json";
 
+/// Protocol pinned for every Plan-store `for_store` lock; all writers must agree.
+pub const PLAN_LOCK_MODE: oms_lock::Mode = oms_lock::Mode::Flock;
+
+/// Store-anchored lock for a default Plan-store file (`tasks.json` or
+/// `progress.jsonl` directly in `<repo>/.oms/plan`), independent of
+/// `OMS_LOCK_DIR`, TMPDIR, HOME and PATH: `<repo>/.oms/plan/.oms-locks/
+/// plan-file-<sha256(leaf)>`.
+///
+/// `None` while `.oms` or `.oms/plan` is missing, so read and refused paths
+/// never create the store; such a section keeps only the legacy lock. A `.oms`
+/// or `.oms/plan` that exists but is not a real directory (symlink, loop,
+/// regular file) is a state error (exit 2). Checked without following links
+/// and without creating anything, so callers resolve it before any lock.
+/// `--file` plans are not migrated (deferred) and keep only the legacy lock.
+pub fn plan_store_lock(repo: &Path, file: &Path) -> Result<Option<oms_lock::Lock>> {
+    let store = repo.join(".oms/plan");
+    let (Some(dir), Some(leaf)) = (file.parent(), file.file_name()) else {
+        return Err(error("plan store lock target has no file name"));
+    };
+    require(dir == store, "plan store lock target is outside .oms/plan")?;
+    for part in [repo.join(".oms"), store.clone()] {
+        match std::fs::symlink_metadata(&part) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(error(format!("plan store {}: {e}", part.display()))),
+            Ok(m) if !m.file_type().is_dir() => {
+                return Err(error("plan store directory is not a real directory"));
+            }
+            Ok(_) => {}
+        }
+    }
+    let key = format!("plan-file-{}", json::sha(leaf.as_bytes()));
+    let lock = oms_lock::Lock::for_store(&store, &key, PLAN_LOCK_MODE).map_err(lock_error)?;
+    // `for_store` canonicalizes existing components; a divergence from the
+    // physical repository means `.oms` or `.oms/plan` was swapped for a link.
+    let physical = std::fs::canonicalize(repo).map_err(|e| error(e.to_string()))?;
+    require(
+        lock.path() == physical.join(".oms/plan/.oms-locks").join(&key),
+        "plan store directory is not a real directory",
+    )?;
+    Ok(Some(lock))
+}
+
+fn lock_error(e: oms_lock::Error) -> crate::Error {
+    crate::Error {
+        code: e.exit_code(),
+        message: e.to_string(),
+    }
+}
+
+/// Plan writer locks held for one critical section, released in reverse order.
+///
+/// Rollout bridge: a default Plan-store file is locked twice, first with the
+/// legacy `Lock::for_file` authority (exact pre-migration path and protocol, so
+/// unmigrated writers still exclude us), then, once the store exists, with
+/// [`plan_store_lock`] (so migrated writers exclude each other across differing
+/// lock environments). Every legacy lock of a section precedes its store lock.
+/// The legacy acquisition is removed in a later release, once writers that take
+/// only the legacy lock (older builds and out-of-crate callers) have drained.
+#[derive(Default)]
+pub struct PlanLocks(Vec<oms_lock::Guard>);
+
+impl PlanLocks {
+    pub fn push(&mut self, guard: oms_lock::Guard) {
+        self.0.push(guard);
+    }
+    /// Waits for `lock` until `until` (callers clamp it to their own deadline);
+    /// `for_store` alone would wait the ambient `OMS_LOCK_TIMEOUT`.
+    pub fn acquire_waiting(
+        &mut self,
+        lock: &oms_lock::Lock,
+        until: Option<std::time::Instant>,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<()> {
+        let expired = || until.is_some_and(|t| std::time::Instant::now() >= t);
+        let guard = lock
+            .acquire_with_cancel(|| cancelled() || expired())
+            .map_err(|e| match e {
+                oms_lock::Error::Cancelled if !cancelled() => oms_lock::Error::Busy,
+                e => e,
+            })
+            .map_err(lock_error)?;
+        self.push(guard);
+        Ok(())
+    }
+    /// One default Plan-store file: its store lock is resolved first, then the
+    /// legacy and the store lock are taken through `acquire`.
+    pub fn pair(
+        &mut self,
+        repo: &Path,
+        file: &Path,
+        legacy: &oms_lock::Settings,
+        mut acquire: impl FnMut(&oms_lock::Lock) -> Result<oms_lock::Guard>,
+    ) -> Result<()> {
+        let store = plan_store_lock(repo, file)?;
+        let legacy = oms_lock::Lock::for_file(file, legacy.clone()).map_err(lock_error)?;
+        self.push(acquire(&legacy)?);
+        if let Some(store) = store {
+            self.push(acquire(&store)?);
+        }
+        Ok(())
+    }
+    /// [`Self::pair`] with blocking waits under one `legacy.timeout` deadline.
+    pub fn pair_waiting(
+        &mut self,
+        repo: &Path,
+        file: &Path,
+        legacy: &oms_lock::Settings,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<()> {
+        let store = plan_store_lock(repo, file)?;
+        let until = std::time::Instant::now().checked_add(legacy.timeout);
+        let authority = oms_lock::Lock::for_file(file, legacy.clone()).map_err(lock_error)?;
+        self.acquire_waiting(&authority, until, &cancelled)?;
+        match store {
+            Some(store) => self.acquire_waiting(&store, until, &cancelled),
+            None => Ok(()),
+        }
+    }
+    pub fn check(&self) -> std::result::Result<(), oms_lock::Error> {
+        self.0.iter().try_for_each(oms_lock::Guard::check)
+    }
+}
+
+impl Drop for PlanLocks {
+    fn drop(&mut self) {
+        while let Some(held) = self.0.pop() {
+            drop(held);
+        }
+    }
+}
+
 pub struct Store {
     root: Root,
     groups: Option<crate::services::GroupResolver>,
