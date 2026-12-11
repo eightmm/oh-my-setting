@@ -443,18 +443,25 @@ root via an atomic stamp file, skipped for harness children, printing at most on
 line on stderr when started and returning immediately).
 `oms scratch-worktree prune [--repo PATH] [--older-than DAYS] [--max N] [--apply]`
 is the explicit, bounded counterpart for scratch worktrees of one repository (same Git
-common directory). It is a dry-run unless `--apply` is given and prints one JSON line per
-tree (`would-remove`, `removed`, `keep` or `defer`, with a reason) plus a summary line.
-A tree goes only when its marker owner process is dead or absent, it has been idle for
-DAYS (default 7, from the marker, tree root, `.oms` and the registry's `HEAD`, `index`
-and `logs/HEAD` timestamps), it holds no nested
-registered worktree, `.oms/tmp` entry or `.oms` task/failure/landing record, `git status`
-shows no tracked, staged or untracked non-ignored change, and its HEAD is on a remote ref
-or its commits are patch-equivalent to `origin/main` with no unpublished merge commit.
-Ignored content such as build output is removed with it. Proofs run oldest first and stop at `--max` removable trees (default
-20; later candidates are deferred); `--apply` re-proves each tree under the shared
-worktree-registry lock and removes it without `--force`. There is no process-table
-scan: a worker or land still using a dead owner's tree is covered by the idle threshold.
+common directory, including when run from a linked worktree). It is a dry-run unless
+`--apply` is given and prints one JSON line per scratch tree of the repository
+(`would-remove`, `removed`, `keep` or `defer`, with a reason), including trees with a
+damaged marker, plus a summary line; other repositories' trees and non-scratch worktrees
+are never listed or touched. A tree goes only when its marker owner process is dead or
+absent, no process has its cwd, root, executable or an open file under it (Linux
+`/proc` scan; processes of other accounts are skipped only while the scratch directory
+is owner-only, and an unreadable process of this account or a missing process table
+keeps every tree), it has been idle for DAYS (default 7, from the marker, tree root,
+`.oms` and the registry's `HEAD`, `index` and `logs/HEAD` timestamps), it holds no
+nested registered worktree, `.oms/tmp` entry or `.oms` task/failure/landing record,
+`git status` shows no tracked, staged or untracked non-ignored change, and its HEAD
+commit is an ancestor of a remote-tracking ref. Patch-equivalent but unpublished commits
+keep the tree, and any stat or read error keeps it as `unprovable`. Ignored content such
+as build output is removed with it. Proofs run oldest first and stop at `--max` removable
+trees (default 20; later candidates are deferred). `--apply` holds the worktree-registry
+lock for the whole pass, re-proves each tree immediately before removing it (Git facts
+first, then the marker, HEAD, `.oms`, nested-worktree and process checks) and removes it
+without `--force`.
 Non-ignored files still need preservation, and dry-run lines name any regenerable tree
 classes in settled delegates.
 

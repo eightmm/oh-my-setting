@@ -121,6 +121,11 @@ pub trait Services {
     ) -> Result<Box<dyn PublicationGuard + '_>> {
         Err(Error::unavailable("canonical publication fence"))
     }
+    /// Process table `scratch-worktree prune` scans for trees still in use;
+    /// where it cannot be read, every tree is kept.
+    fn proc_root(&self) -> std::path::PathBuf {
+        "/proc".into()
+    }
     fn landing_review(&self, _request: &LandingRequest<'_>) -> Result<V> {
         Err(Error::unavailable("main reviewer and peer landing review"))
     }
