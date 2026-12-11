@@ -119,6 +119,10 @@ pub struct TupleRow {
     pub rank: Option<usize>,
     /// Same digest as `Route::tuple_sha256` once the exact selector is known.
     pub tuple_sha256: Option<String>,
+    /// Digest of the policy this row was enumerated from; a binder refuses a
+    /// row whose origin differs from the policy it binds against.
+    #[serde(skip)]
+    pub policy_sha256: String,
 }
 
 /// Shared availability, read once per account/pool however many tuples use it.
@@ -580,6 +584,20 @@ pub fn shadow_strict_route(
     resolve_strict_route(policy, request, inputs, &entry, account)
 }
 
+/// Account a routing profile binds for a provider with no account registry:
+/// one fixed provider default, never a registry entry or launch `--account`.
+pub const PROVIDER_DEFAULT_ACCOUNT: &str = "provider-default";
+
+/// Account a strict binding names for `row`: its registered account, or under
+/// a routing profile the fixed provider default for Antigravity, which has no
+/// account registry. Outside a profile an unbound row stays unbound.
+pub fn bound_account<'a>(policy: &Policy, row: &'a TupleRow) -> Option<&'a str> {
+    row.account
+        .as_deref()
+        .or((policy.profile.is_some() && row.provider == "antigravity")
+            .then_some(PROVIDER_DEFAULT_ACCOUNT))
+}
+
 /// Resolve only the named eligible policy entry and account, without reselection.
 pub fn resolve_strict_route(
     policy: &Policy,
@@ -633,7 +651,9 @@ fn resolve_exact_entry(
     let enumeration = enumerate_tuples(policy, request, inputs)?;
     let missing_account = |rows: &[TupleRow]| {
         rows.iter().any(|row| {
-            row.entry_id == entry_id && row.provider == "antigravity" && row.account.is_none()
+            row.entry_id == entry_id
+                && row.provider == "antigravity"
+                && bound_account(policy, row).is_none()
         })
     };
     let mut unpinned = request.clone();
@@ -647,7 +667,7 @@ fn resolve_exact_entry(
     let row = enumeration
         .tuples
         .iter()
-        .find(|row| row.entry_id == entry_id && row.account.as_deref() == Some(account))
+        .find(|row| row.entry_id == entry_id && bound_account(policy, row) == Some(account))
         .ok_or_else(|| Error::new("strict tuple unavailable"))?;
     require(
         row.status == TupleStatus::Eligible,
@@ -935,7 +955,10 @@ pub fn enumerate_tuples(
                     .effort
                     .as_deref()
                     .is_some_and(|e| native_model::normalized_effort(e) != effort)
-                || pins.account.is_some() && pins.account.as_deref() != account_id
+                || pins.account.is_some()
+                    && pins.account.as_deref()
+                        != account_id.or((policy.profile.is_some() && provider == "antigravity")
+                            .then_some(PROVIDER_DEFAULT_ACCOUNT))
             {
                 pin_filtered += 1;
                 continue;
@@ -973,6 +996,7 @@ pub fn enumerate_tuples(
                     .as_deref()
                     .map(|s| tuple_digest(provider, s, effort, access, account_id))
                     .transpose()?,
+                policy_sha256: String::new(),
             };
             let verdict = evaluate(
                 &mut row,
@@ -1174,11 +1198,15 @@ pub fn enumerate_tuples(
         && !rows
             .iter()
             .any(|r| r.reason.is_some_and(|v| NO_LEGACY_FALLBACK.contains(&v)));
+    let policy_sha256 = crate::digest(&crate::value::encoded(
+        &serde_json::to_value(policy).map_err(Error::new)?,
+    )?);
+    for row in &mut rows {
+        row.policy_sha256.clone_from(&policy_sha256);
+    }
     Ok(TupleEnumeration {
         schema: 1,
-        policy_sha256: crate::digest(&crate::value::encoded(
-            &serde_json::to_value(policy).map_err(Error::new)?,
-        )?),
+        policy_sha256,
         tier: tier.into(),
         role: role.into(),
         access: access.into(),

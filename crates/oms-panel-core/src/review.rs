@@ -58,6 +58,9 @@ pub struct CouncilRequest {
     pub room: Option<String>,
     pub main_attempt: Option<String>,
     pub participant: Option<String>,
+    /// Account registry, readings and running counts a routing profile binds
+    /// each seat's account from; absent outside a profile, which pins none.
+    pub routing: Option<crate::routing::RoutingInputs>,
 }
 fn budget_seats(
     mut seats: Vec<crate::routing::Candidate>,
@@ -230,13 +233,15 @@ pub fn council_plan(
         || std::env::var_os("OMS_COUNCIL_ALLOW_PARTIAL").is_some_and(|v| v == "1");
     let mut kept = Vec::new();
     let mut catalog_evidence = Vec::new();
+    // Profile seat accounts by (provider, model): the launch names each one.
+    let mut seat_accounts = std::collections::BTreeMap::new();
     for mut seat in seats {
         let mut evidence = serde_json::json!({
             "provider": seat.provider,
             "configured_model": seat.model,
             "catalog_status": "missing",
         });
-        let resolution = (|| -> Result<(String, String)> {
+        let resolution = (|| -> Result<(String, String, Option<String>)> {
             let row = rows
                 .iter()
                 .find(|v| v["provider"] == seat.provider)
@@ -372,11 +377,23 @@ pub fn council_plan(
                 support != EffortSupport::ReportedUnsupported,
                 "resolved model does not report support for council reasoning effort",
             )?;
-            Ok((model, effort.into()))
+            let account = match (&request.routing, policy.profile.is_some()) {
+                (Some(inputs), true) => {
+                    crate::routing::profile_seat_account(inputs, &seat.provider, &model, effort)?
+                }
+                _ => None,
+            };
+            if let Some(account) = &account {
+                evidence["account"] = account.as_str().into();
+            }
+            Ok((model, effort.into(), account))
         })();
         catalog_evidence.push(evidence);
         match resolution {
-            Ok((model, effort)) => {
+            Ok((model, effort, account)) => {
+                if let Some(account) = account {
+                    seat_accounts.insert((seat.provider.clone(), model.clone()), account);
+                }
                 seat.model = model;
                 seat.effort = effort;
                 kept.push(seat);
@@ -432,7 +449,11 @@ pub fn council_plan(
             } else {
                 &v.effort
             };
-            format!("{}:effort={effort}:model={}", v.provider, v.model)
+            let account = seat_accounts
+                .get(&(v.provider.clone(), v.model.clone()))
+                .map(|id| format!(":account={id}"))
+                .unwrap_or_default();
+            format!("{}:effort={effort}:model={}{account}", v.provider, v.model)
         })
         .collect::<Vec<_>>()
         .join(",");

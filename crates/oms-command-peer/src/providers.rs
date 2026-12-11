@@ -310,7 +310,24 @@ fn route_with_source(
         requested
     };
     let mut resolved = effort.to_owned();
-    let phase2 = target.provider == "antigravity" && phase2_profile(source)?;
+    if let Some(policy) = phase2_policy(source) {
+        // The Phase 2 profile admits only a tuple its tier declares: an
+        // explicit model or effort selects among them, never around them.
+        let tier = phase2_tier(&policy, role);
+        let (model, effort) = phase2_entries(&policy, &tier, role)
+            .into_iter()
+            .find_map(|entry| phase2_select(entry, &target.provider, &selected, &resolved))
+            .ok_or_else(|| {
+                Error::new(
+                    2,
+                    format!(
+                        "Phase 2 profile declares no {tier} tuple for {} model '{selected}' effort '{resolved}'",
+                        target.provider
+                    ),
+                )
+            })?;
+        (selected, resolved) = (model, effort);
+    }
     if selected.is_empty() {
         let policy = config_from(source, "panel-routing.json")?;
         let tier = policy
@@ -333,11 +350,6 @@ fn route_with_source(
         } else {
             selected = "provider-default".into();
         }
-    }
-    // The Phase 2 profile never leaves the model to the CLI default, which
-    // may be an excluded family, and admits only its allowlisted families.
-    if phase2 && !phase2_agy_model(&selected) {
-        return fail("Antigravity model outside Phase 2 profile");
     }
     model_name(&selected)?;
     crate::native_model::validate_effort(&target.provider, &selected, &resolved)
@@ -368,16 +380,157 @@ fn route_with_source(
     })
 }
 
-/// Whether the source routing policy selects the Phase 2 profile; an absent
-/// policy selects none.
-fn phase2_profile(source: &Path) -> Result<bool> {
+/// The routing policy when it selects the Phase 2 profile: schema 3 with
+/// profile `phase2`. An absent, unreadable or malformed policy, or any other
+/// schema, selects none, so legacy calls keep their previous behaviour.
+fn phase2_policy(source: &Path) -> Option<V> {
     let bytes = storage::read(
         source,
         &Path::new("config").join("panel-routing.json"),
         true,
-    )?;
-    Ok(!bytes.is_empty()
-        && V::parse(&bytes).map_err(Error::from)?.get("profile").text() == Some("phase2"))
+    )
+    .ok()?;
+    let policy = V::parse(&bytes).ok()?;
+    (number(policy.get("schema")) == Some(3.0) && policy.get("profile").text() == Some("phase2"))
+        .then_some(policy)
+}
+/// Panel role and workload a panel dispatch hands its peer child, if any.
+fn panel_dispatch_route() -> Option<(String, String)> {
+    let read = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+    (std::env::var_os("OMS_PANEL_DISPATCH").as_deref() == Some(OsStr::new("1")))
+        .then(|| Some((read("OMS_PANEL_STRATEGY")?, read("OMS_PANEL_WORKLOAD")?)))
+        .flatten()
+}
+/// Tier a Phase 2 call draws from: the panel's bound workload, else the role's.
+fn phase2_tier(policy: &V, role: &str) -> String {
+    panel_dispatch_route().map_or_else(
+        || {
+            policy
+                .get("roles")
+                .get(role)
+                .get("tier")
+                .text()
+                .unwrap_or("deep")
+                .to_owned()
+        },
+        |(_, workload)| workload,
+    )
+}
+/// Private entries a Phase 2 call on `tier` may use, in declared order. As in
+/// panel enumeration, an independent role on the routine tier also sees the
+/// deep Antigravity entries.
+fn phase2_entries<'a>(policy: &'a V, tier: &str, role: &str) -> Vec<&'a V> {
+    let role = panel_dispatch_route().map_or_else(|| role.to_owned(), |(role, _)| role);
+    const TIERS: [&str; 4] = ["light", "routine", "deep", "frontier"];
+    let mut entries: Vec<&V> = if TIERS.contains(&tier) {
+        policy.get("tiers").get(tier).array().iter().collect()
+    } else if tier == "main" {
+        // A Council (workload `main`) seats tuples from several tiers and its
+        // extra seats; the panel already admitted each exact profile tuple.
+        TIERS
+            .iter()
+            .flat_map(|tier| policy.get("tiers").get(tier).array())
+            .chain(policy.get("council").get("extra").array())
+            .collect()
+    } else {
+        // Any other workload declares no tuple, so nothing is admitted.
+        Vec::new()
+    };
+    if tier == "routine"
+        && ["reviewer", "verifier", "security-auditor", "critic"].contains(&role.as_str())
+    {
+        entries.extend(
+            policy
+                .get("tiers")
+                .get("deep")
+                .array()
+                .iter()
+                .filter(|entry| text(entry, "provider") == "antigravity"),
+        );
+    }
+    entries.retain(|entry| !entry.get("public_only").truth());
+    entries
+}
+/// The exact (model, effort) `entry` gives a request for `provider` naming
+/// `model` and `effort`, where empty means the entry's own value. Antigravity
+/// compares the exact CLI selector and admits only the Phase 2 allowlist; a
+/// Claude family alias admits only a dated model of that family, as the panel
+/// resolves it from the catalog.
+fn phase2_select(entry: &V, provider: &str, model: &str, effort: &str) -> Option<(String, String)> {
+    use crate::native_model::{agy_selector, fixed_effort_model, normalized_effort, route_family};
+    let (declared, declared_effort) = (
+        text(entry, "model"),
+        normalized_effort(text(entry, "effort")),
+    );
+    let effort = normalized_effort(effort);
+    if text(entry, "provider") != provider
+        || (!effort.is_empty() && effort != declared_effort)
+        || declared.is_empty()
+    {
+        return None;
+    }
+    let same = model.is_empty()
+        || model == declared
+        || if provider == "antigravity" {
+            fixed_effort_model(provider, model).is_none()
+                && agy_selector(model, declared_effort) == agy_selector(declared, declared_effort)
+        } else {
+            route_family(provider, declared).is_some_and(|(family, version)| {
+                version == [u64::MAX]
+                    && route_family(provider, model)
+                        .is_some_and(|(other, v)| other == family && v != [u64::MAX])
+            })
+        };
+    (same && (provider != "antigravity" || phase2_agy_model(declared))).then(|| {
+        (
+            if model.is_empty() { declared } else { model }.to_owned(),
+            declared_effort.to_owned(),
+        )
+    })
+}
+/// Refuse a Phase 2 execution of `model` on `route` that its tier does not
+/// declare for this access: a write call never consumes a read-only entry.
+/// A panel dispatch names its tier; a direct write is a worker delegation;
+/// a direct read must stay within a tier that declares `primary`.
+fn phase2_admit(
+    source: &Path,
+    route: &Route,
+    model: &str,
+    write: bool,
+    primary: &str,
+) -> Result<()> {
+    let Some(policy) = phase2_policy(source) else {
+        return Ok(());
+    };
+    let declares = |tier: &str, role: &str, model: &str| {
+        phase2_entries(&policy, tier, role)
+            .into_iter()
+            .any(|entry| {
+                (!write || text(entry, "access") != "read")
+                    && phase2_select(entry, &route.provider, model, &route.effort).is_some_and(
+                        |(_, effort)| {
+                            effort == crate::native_model::normalized_effort(&route.effort)
+                        },
+                    )
+            })
+    };
+    let admitted = match panel_dispatch_route() {
+        Some((role, tier)) => declares(&tier, &role, model),
+        None if write => declares(&phase2_tier(&policy, "worker"), "worker", model),
+        None => ["light", "routine", "deep", "frontier"]
+            .into_iter()
+            .any(|tier| declares(tier, "", primary) && declares(tier, "", model)),
+    };
+    if admitted {
+        Ok(())
+    } else {
+        fail(format!(
+            "Phase 2 profile declares no {} tuple for {} model '{model}' effort '{}'",
+            if write { "write" } else { "read" },
+            route.provider,
+            route.effort
+        ))
+    }
 }
 /// Phase 2 Antigravity allowlist, matching the panel policy parser:
 /// Hydrogen, Neon, Carbon and the Carbon orchestrator.
@@ -3325,6 +3478,8 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
             return fail("bound reviewer refuses a fallback model; no request was sent");
         }
     }
+    let primary = route.model.clone();
+    phase2_admit(context.source, route, &primary, write, &primary)?;
     let extra_env = crate::usage::operation_env(extra_env)?;
     let plan_bound = crate::plan_delegate::has_launch_binding(&extra_env);
     // A fallback that reaches the CLI as the same selector is not a retry.
@@ -3345,6 +3500,15 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
     if !plan_bound && distinct && capacity(&result) && is_clean_retry(&write_snapshot, context, cwd)
     {
         model_name(fallback)?;
+        // The retry passes the same Phase 2 check as the first call; a
+        // refused fallback is reported, never executed.
+        if let Err(error) = phase2_admit(context.source, route, fallback, write, &primary) {
+            let mut result = result;
+            result.stderr.extend_from_slice(
+                format!("\nfallback model '{fallback}' refused: {}\n", error.message).as_bytes(),
+            );
+            return Ok(result);
+        }
         route.model = fallback.into();
         route.explicit = true;
         if !route.account_pinned {
@@ -4602,6 +4766,57 @@ mod bridge_route_tests {
                     30
                 );
                 assert!(calls.iter().all(|c| c.receipt.phase == Phase::Final));
+                // Under the Phase 2 profile the capacity retry passes the same
+                // membership check: an undeclared fallback is reported on the
+                // first result and never reaches the executor.
+                let profiled = repo.join("phase2-source");
+                std::fs::create_dir_all(profiled.join("config")).unwrap();
+                std::fs::write(
+                    profiled.join("config/panel-routing.json"),
+                    br#"{"schema":3,"profile":"phase2","roles":{"worker":{"tier":"routine"}},
+                    "tiers":{"routine":[{"provider":"claude","model":"first","effort":"","access":"write"}]}}"#,
+                )
+                .unwrap();
+                let refused_state = repo.join("phase2-state");
+                std::fs::create_dir(&refused_state).unwrap();
+                let refused_reports = Reports(
+                    std::sync::atomic::AtomicUsize::new(0),
+                    refused_state.clone(),
+                );
+                let refused_context = Context {
+                    source: &profiled,
+                    executor: &refused_reports,
+                    ..context
+                };
+                let mut refused_route = route.clone();
+                refused_route.model = "first".into();
+                let refused = execute_with_fallback_env(
+                    &mut refused_route,
+                    "second",
+                    b"fixture",
+                    cwd,
+                    true,
+                    12,
+                    repo,
+                    &[(
+                        "OMS_STATE_REPO".into(),
+                        refused_state.as_os_str().to_owned(),
+                    )],
+                    &refused_context,
+                )
+                .unwrap();
+                assert_eq!(refused.code, 1);
+                assert!(
+                    String::from_utf8_lossy(&refused.stderr)
+                        .contains("fallback model 'second' refused: Phase 2 profile declares no"),
+                    "{}",
+                    String::from_utf8_lossy(&refused.stderr)
+                );
+                assert_eq!(
+                    refused_reports.0.load(std::sync::atomic::Ordering::Relaxed),
+                    1
+                );
+                assert_eq!(refused_route.model, "first");
                 let timed = execute_env(
                     &mut route, b"fixture", cwd, true, 12, repo, &extra, &context,
                 )
@@ -5632,29 +5847,48 @@ mod bridge_route_tests {
                 (profiled.model.as_str(), profiled.effort.as_str()),
                 ("gemini-4-hydrogen", "high")
             );
-            for model in ["gemini-4-neon-high", "gemini-pro-orchestrator"] {
-                let effort = if model.ends_with("high") { "high" } else { "" };
-                assert_eq!(
-                    resolve_route(&phase2, "agy", model, effort, "worker")
-                        .unwrap()
-                        .model,
-                    model
+            // An explicit model or effort selects only among the tier's tuples.
+            let exact =
+                resolve_route(&phase2, "agy", "gemini-4-carbon-high", "", "reviewer").unwrap();
+            assert_eq!(
+                (exact.model.as_str(), exact.effort.as_str()),
+                ("gemini-4-carbon-high", "high")
+            );
+            let alias =
+                resolve_route(&phase2, "claude", "claude-opus-5-5", "high", "reviewer").unwrap();
+            assert_eq!(alias.model, "claude-opus-5-5");
+            let refused = |provider: &str, model: &str, effort: &str, role: &str| {
+                let error = resolve_route(&phase2, provider, model, effort, role).unwrap_err();
+                assert!(
+                    error.message.starts_with("Phase 2 profile declares no "),
+                    "{provider} {model} {effort} {role}: {}",
+                    error.message
                 );
+            };
+            for (provider, model, effort) in [
+                ("agy", "gemini-4-hydrogen", "low"),
+                ("agy", "gemini-4-neon-high", "high"),
+                ("agy", "gemini-pro-orchestrator", ""),
+                ("agy", "gemini-4-argon-high", "high"),
+                ("claude", "claude-opus-5-5", "low"),
+                ("claude", "claude-sonnet-5-5", "high"),
+                ("codex", "gpt-6.1-sol", "high"),
+            ] {
+                refused(provider, model, effort, "reviewer");
             }
-            // The routine tier declares no Antigravity tuple: no CLI default.
+            // The routine tier declares no Antigravity tuple: neither a CLI
+            // default, an allowlisted family nor an excluded one is admitted.
             for (model, effort) in [
                 ("", "high"),
                 ("custom", "high"),
                 ("provider-default", "high"),
+                ("gemini-4-neon-high", "high"),
+                ("gemini-pro-orchestrator", ""),
                 ("gemini-4-argon", "high"),
                 ("gemini-4-argon-high", "high"),
                 ("gemini-pro-orchestrator-argon", ""),
             ] {
-                let error = resolve_route(&phase2, "agy", model, effort, "worker").unwrap_err();
-                assert_eq!(
-                    error.message, "Antigravity model outside Phase 2 profile",
-                    "{model}"
-                );
+                refused("agy", model, effort, "worker");
             }
             assert_eq!(
                 resolve_route(&phase2, "codex", "", "auto", "worker")
@@ -5662,6 +5896,68 @@ mod bridge_route_tests {
                     .model,
                 "gpt-6.1-terra"
             );
+            refused("codex", "gpt-6.1-terra", "high", "worker");
+            refused("codex", "gpt-6.1-sol", "", "worker");
+            // Execution re-checks access and any capacity fallback: a write
+            // never consumes a read-only entry and Argon never runs.
+            let agy = resolve_route(&phase2, "agy", "", "", "reviewer").unwrap();
+            assert!(phase2_admit(&phase2, &agy, &agy.model, false, &agy.model).is_ok());
+            assert!(phase2_admit(&phase2, &agy, &agy.model, true, &agy.model).is_err());
+            for fallback in ["gemini-4-argon", "gemini-4-neon", "custom"] {
+                assert!(phase2_admit(&phase2, &agy, fallback, false, &agy.model).is_err());
+            }
+            assert!(phase2_admit(&phase2, &agy, "gemini-4-carbon", false, &agy.model).is_ok());
+            let codex = resolve_route(&phase2, "codex", "", "auto", "worker").unwrap();
+            assert!(phase2_admit(&phase2, &codex, &codex.model, true, &codex.model).is_ok());
+            assert!(phase2_admit(&phase2, &codex, "gpt-6.1-sol", true, &codex.model).is_err());
+
+            // A Council dispatch (workload `main`) admits any declared seat
+            // tuple and nothing else.
+            let parsed = phase2_policy(&phase2).unwrap();
+            let seat = |provider: &str, model: &str, effort: &str| {
+                phase2_entries(&parsed, "main", "advisor")
+                    .into_iter()
+                    .any(|entry| phase2_select(entry, provider, model, effort).is_some())
+            };
+            assert!(seat("codex", "gpt-6.1-terra", "medium"));
+            assert!(seat("antigravity", "gemini-4-carbon-high", "high"));
+            assert!(seat("claude", "claude-opus-5-5", "high"));
+            assert!(!seat("antigravity", "gemini-4-argon-high", "high"));
+            assert!(!seat("antigravity", "gemini-4-neon-high", "high"));
+            // Any other non-tier workload declares nothing.
+            assert!(phase2_entries(&parsed, "council", "advisor").is_empty());
+
+            // Explicit legacy calls never depend on an unreadable, malformed
+            // or schema-2 policy, even one naming the profile.
+            for (name, body) in [
+                ("unreadable", None),
+                ("malformed", Some(b"{not json".to_vec())),
+                (
+                    "schema2",
+                    Some({
+                        let mut legacy = policy.clone();
+                        legacy["schema"] = 2.into();
+                        serde_json::to_vec(&legacy).unwrap()
+                    }),
+                ),
+            ] {
+                let legacy = home.join(name);
+                let path = legacy.join("config/panel-routing.json");
+                match body {
+                    // A directory at the policy path cannot be read as a file.
+                    None => fs::create_dir_all(&path).unwrap(),
+                    Some(body) => {
+                        fs::create_dir_all(legacy.join("config")).unwrap();
+                        fs::write(&path, body).unwrap();
+                    }
+                }
+                let route =
+                    resolve_route(&legacy, "agy", "gemini-4-neon-high", "high", "worker").unwrap();
+                assert_eq!(route.model, "gemini-4-neon-high");
+                assert!(
+                    phase2_admit(&legacy, &route, "gemini-4-argon", true, &route.model).is_ok()
+                );
+            }
 
             // With a cached Antigravity catalog present, the derived selector must be listed.
             let cache_dir = home.join(".cache/oh-my-setting/capabilities");

@@ -2706,6 +2706,9 @@ fn catalog_full_models_are_used_for_routing() {
         "account_unbound_before_launch"
     );
     assert_eq!(strict["selected"]["entry_id"], "sonnet");
+    // The frozen snapshot, which the launch artifact and process receipt
+    // persist, carries the same provenance.
+    assert_eq!(&snapshot["strict_binding"], strict);
     assert_eq!(snapshot["configured"]["id"], "sonnet");
     assert_eq!(snapshot["policy_schema"], 3);
     assert_eq!(snapshot["policy_sha256"], strict["policy_sha256"]);
@@ -2769,6 +2772,56 @@ fn catalog_full_models_are_used_for_routing() {
         ]
         .concat(),
         "routing profile has no bindable tuple",
+    );
+    // Antigravity has no account registry: a read tuple binds the fixed
+    // provider default and launches without `--account`. Hydrogen is absent
+    // from the catalog at enumeration, so Neon binds and the passed-over
+    // Hydrogen tuple is recorded with its reason.
+    let mut agy = value.clone();
+    agy["tiers"]["deep"] = json!([
+        {"id":"hydrogen","provider":"antigravity","model":"gemini-4-hydrogen","effort":"high","access":"read"},
+        {"id":"neon","provider":"antigravity","model":"gemini-4-neon","effort":"high","access":"read"}
+    ]);
+    std::fs::write(&policy_path, serde_json::to_vec(&agy).unwrap()).unwrap();
+    *services.catalog_override.borrow_mut() = Some(json!([
+        {"provider":"antigravity","installed":true,"models":["gemini-4-neon-high"],
+         "catalog_age_seconds":60,"model_effort_scales":{"gemini-4-neon":["high"]},
+         "selectors":{"gemini-4-neon":{"high":"gemini-4-neon-high"}}}
+    ]));
+    let (code, out, err) = run(&[
+        "--dispatch",
+        "architect",
+        "--owner",
+        "codex",
+        "--prompt",
+        "outline the design",
+        "--dry-run",
+    ]);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let plan: Value = serde_json::from_slice(&out).unwrap();
+    let strict = &plan["strict_binding"];
+    assert_eq!(strict["selected"]["entry_id"], "neon", "{plan}");
+    assert_eq!(strict["fallback"], true);
+    assert_eq!(strict["skipped"][0]["entry_id"], "hydrogen");
+    assert_eq!(
+        (
+            &strict["skipped"][0]["status"],
+            &strict["skipped"][0]["reason"]
+        ),
+        (&json!("hold"), &json!("catalog_selector_unknown")),
+        "{strict}"
+    );
+    assert_eq!(&plan["route"]["snapshot"]["strict_binding"], strict);
+    assert_eq!(plan["route"]["model"], "gemini-4-neon-high");
+    assert!(plan["route"].get("account").is_none(), "{plan}");
+    assert_eq!(plan["route"]["account_reason"], "strict_provider_default");
+    assert!(
+        !plan["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "--account"),
+        "{plan}"
     );
     // Argon is outside the profile: the policy itself is refused.
     let mut argon = value.clone();

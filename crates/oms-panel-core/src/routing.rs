@@ -708,6 +708,11 @@ pub struct RouteSnapshot {
     /// Schema-3 entry position and resolved tuple; absent for schema 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<CandidateIdentity>,
+    /// Profile binding provenance: every enumerated tuple that was not bound,
+    /// with its reason, and whether the first preferred tuple was passed over.
+    /// Diagnostic only; absent outside a routing profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_binding: Option<Value>,
 }
 /// Policy-entry identity is `configured.id` plus its declaring tier and
 /// position under `policy_sha256`; `tuple_sha256` names the actual resolved
@@ -976,6 +981,7 @@ impl Route {
             model_family,
             execution_profile: None,
             candidate,
+            strict_binding: None,
         })
     }
 }
@@ -1202,10 +1208,21 @@ pub fn bind_strict_tuple(
     row: &TupleRow,
     purpose: Option<&str>,
 ) -> Result<(Route, StrictRoute)> {
-    let account = row
-        .account
-        .as_deref()
+    let account = enumerate::bound_account(policy, row)
         .ok_or_else(|| Error::new("account_unbound_before_launch"))?;
+    require(
+        row.policy_sha256 == policy_sha256,
+        "strict tuple was not enumerated from this policy",
+    )?;
+    // A row never replaces the caller's account pin; it can only match it.
+    require(
+        request
+            .pins
+            .account
+            .as_deref()
+            .is_none_or(|pin| pin == account),
+        "strict tuple account differs from the pinned account",
+    )?;
     let strict = if request.access == "write" {
         let mut pinned = request.clone();
         pinned.pins.account = Some(account.into());
@@ -1246,9 +1263,18 @@ pub fn bind_strict_tuple(
         purpose: route_purpose(role, &request.access, purpose)?,
         judged_family: judged_family(&request.owner, role, inputs)?,
         judge_note: None,
-        account: Some(account.into()),
-        account_reason: Some("strict_tuple".into()),
-        account_pinned: true,
+        // The fixed provider default is bound but never launched as an
+        // `--account`: the provider has no account isolation to select.
+        account: row.account.clone(),
+        account_reason: Some(
+            if row.account.is_some() {
+                "strict_tuple"
+            } else {
+                "strict_provider_default"
+            }
+            .into(),
+        ),
+        account_pinned: row.account.is_some(),
         explicit_target: inputs.explicit_target,
         snapshot: None,
     };
@@ -1899,6 +1925,44 @@ fn allocate_ranked(
 const ACTIVE_HOME_READINGS: &[&str] = &["codex"];
 /// Per-account readings, with a fresh provider-level reading lent only to the
 /// configured account labelled as the active home when its own is unusable.
+/// Account a routing profile pins for a seat of `provider` serving `model` at
+/// `effort`: the account allocation would choose (weekly bucket, running
+/// count, registry order, effort support). `None` when the provider has no
+/// registered accounts, as Antigravity never does; refused when it has some
+/// but none is eligible, so the transport never picks one in its place.
+pub fn profile_seat_account(
+    inputs: &RoutingInputs,
+    provider: &str,
+    model: &str,
+    effort: &str,
+) -> Result<Option<String>> {
+    let Some(accounts) = inputs
+        .accounts
+        .as_ref()
+        .filter(|accounts| accounts.provider(provider).is_some())
+    else {
+        return Ok(None);
+    };
+    let now = crate::timestamp();
+    let readings = account_readings(&inputs.status, provider, accounts, now);
+    let evidence = inputs.provider_evidence.get(provider);
+    accounts
+        .select_ranked(
+            provider,
+            model,
+            &readings,
+            &inputs.running_accounts,
+            false,
+            None,
+            now,
+            |id| {
+                resolved_effort_support(evidence, provider, model, effort, Some(id))
+                    != native_model::EffortSupport::ReportedUnsupported
+            },
+        )
+        .map(|(account, _, _)| Some(account.id))
+        .map_err(|_| Error::new("no_eligible_account"))
+}
 fn account_readings(status: &Value, provider: &str, accounts: &Accounts, now: u64) -> Value {
     let row = &status[provider];
     let mut readings = row["accounts"].clone();
@@ -3370,7 +3434,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["h", "n", "c"]
         );
-        // The first AGY tuple binds its exact selector and registered account.
+        // The first AGY tuple binds its exact selector and the fixed provider
+        // default account: AGY has no account registry, so none is launched.
         let now = crate::timestamp();
         let inputs = RoutingInputs {
             installed: Some(["antigravity".into()].into()),
@@ -3386,18 +3451,6 @@ mod tests {
                         "model_effort_scales":{"gemini-4-hydrogen":["high"]}}),
                 ),
             )]),
-            accounts: Some(Accounts {
-                providers: BTreeMap::from([(
-                    "antigravity".into(),
-                    ProviderAccounts {
-                        policy: "ordered".into(),
-                        accounts: vec![Account {
-                            id: "work".into(),
-                            home: PathBuf::from("/nonexistent"),
-                        }],
-                    },
-                )]),
-            }),
             ..Default::default()
         };
         let request = enum_request("worker", now);
@@ -3411,15 +3464,29 @@ mod tests {
                 route.candidate.model.as_str(),
                 route.candidate.effort.as_str(),
                 route.account.as_deref(),
+                route.account_pinned,
+                strict.resolved.account.as_str(),
                 strict.resolved.effort.as_deref(),
             ),
             (
                 "h",
                 "gemini-4-hydrogen-high",
                 "high",
-                Some("work"),
+                None,
+                false,
+                enumerate::PROVIDER_DEFAULT_ACCOUNT,
                 Some("high")
             )
+        );
+        assert_eq!(
+            Some(route.tuple_sha256().unwrap()),
+            row.tuple_sha256.clone()
+        );
+        // The fixed default is the only AGY account; any other pin binds none.
+        let mut pinned = request.clone();
+        pinned.pins.account = Some("work".into());
+        assert!(
+            bind_strict_tuple(&policy, &rows.policy_sha256, &pinned, &inputs, row, None).is_err()
         );
         let mut wrong_order = value.clone();
         wrong_order["tiers"]["routine"]
@@ -3525,6 +3592,21 @@ mod tests {
         other["tie_band"]["gap"] = 7.into();
         let other = parsed(&other).unwrap();
         assert!(bind(&other, &rows.policy_sha256, &row).is_err());
+        // An old row stays refused under a changed policy even when the
+        // caller supplies the new digest and the tuple itself still matches.
+        let fresh = enumerate_tuples(&other, &request, &inputs).unwrap();
+        assert_eq!(fresh.tuples[0].tuple_sha256, row.tuple_sha256);
+        assert!(bind(&other, &fresh.policy_sha256, &fresh.tuples[0]).is_ok());
+        assert!(bind(&other, &fresh.policy_sha256, &row).is_err());
+        // A row for another account never replaces the caller's pin.
+        let mut pinned = request.clone();
+        pinned.pins.account = Some("alpha".into());
+        assert_eq!(
+            bind_strict_tuple(&policy, &rows.policy_sha256, &pinned, &inputs, &row, None)
+                .unwrap_err()
+                .message,
+            "strict tuple account differs from the pinned account"
+        );
         assert!(bind(&policy, &"0".repeat(64), &row).is_err());
         for forge in [
             |r: &mut TupleRow| r.account = Some("alpha".into()),
@@ -3576,6 +3658,19 @@ mod tests {
         );
         assert_ne!(written.tuples[0].tuple_sha256, row.tuple_sha256);
         assert!(bind_write(Some("explain")).is_err());
+        let mut write_pinned = write.clone();
+        write_pinned.pins.account = Some("alpha".into());
+        assert!(
+            bind_strict_tuple(
+                &policy,
+                &written.policy_sha256,
+                &write_pinned,
+                &inputs,
+                &written.tuples[0],
+                None,
+            )
+            .is_err()
+        );
         inputs
             .provider_evidence
             .get_mut("claude")

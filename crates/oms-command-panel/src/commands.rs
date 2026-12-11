@@ -1248,7 +1248,7 @@ pub(crate) fn run_mode(
             }
             label
         });
-        let request = review::CouncilRequest {
+        let mut request = review::CouncilRequest {
             owner: owner(options),
             task_id,
             label,
@@ -1276,13 +1276,26 @@ pub(crate) fn run_mode(
                 Some(main_attempt(&repo, options, services, stop)?)
             },
             participant: std::env::var("OMS_ROOM_PARTICIPANT").ok(),
+            routing: None,
         };
+        let policy = policy(source)?;
+        // A routing profile pins each seat's account from the same registry,
+        // readings and running counts panel dispatch binds from.
+        if policy.profile.is_some() {
+            request.routing = Some(
+                routing_inputs(
+                    Some(&repo),
+                    Some(&execution),
+                    request.room.as_deref(),
+                    Some(&request.owner),
+                    services,
+                    stop,
+                )?
+                .0,
+            );
+        }
         return output(review::council_execute(
-            &repo,
-            &request,
-            &policy(source)?,
-            services,
-            stop,
+            &repo, &request, &policy, services, stop,
         )?);
     }
     if options.has("salvage") {
@@ -2155,14 +2168,27 @@ fn strict_dispatch_route(
     };
     request.data_destinations = inputs.installed.clone();
     let enumeration = routing::enumerate_tuples(policy, &request, inputs)?;
+    // Rows are in declared preference order. Every row that cannot bind is
+    // recorded before any is filtered, so a held or excluded preferred tuple
+    // still shows why it was passed over.
+    let skip = |row: &routing::TupleRow, reason: &str| {
+        json!({"entry_id":row.entry_id,"tier":row.tier,"index":row.index,
+            "rank":row.rank,"status":row.status,"reason":reason})
+    };
+    let mut skipped: Vec<Value> = enumeration
+        .tuples
+        .iter()
+        .filter(|row| row.rank.is_none())
+        .map(|row| skip(row, row.reason.unwrap_or("unranked")))
+        .collect();
     let mut ranked: Vec<_> = enumeration
         .tuples
         .iter()
-        .filter(|row| row.rank.is_some())
+        .enumerate()
+        .filter(|(_, row)| row.rank.is_some())
         .collect();
-    ranked.sort_by_key(|row| row.rank);
-    let mut skipped = vec![];
-    for row in ranked {
+    ranked.sort_by_key(|(_, row)| row.rank);
+    for (position, row) in ranked {
         match routing::bind_strict_tuple(
             policy,
             &enumeration.policy_sha256,
@@ -2171,16 +2197,28 @@ fn strict_dispatch_route(
             row,
             purpose,
         ) {
-            Ok((route, _)) => {
+            Ok((mut route, _)) => {
+                // A preferred row that was never tried lost on rank.
+                skipped.extend(
+                    enumeration.tuples[..position]
+                        .iter()
+                        .filter(|earlier| earlier.rank > row.rank)
+                        .map(|earlier| skip(earlier, "outranked")),
+                );
                 let evidence = json!({"schema":1,"profile":policy.profile,
                     "policy_sha256":enumeration.policy_sha256,"outcome":enumeration.outcome,
+                    "preference":"declared_order",
                     "selected":{"entry_id":row.entry_id,"tier":row.tier,"index":row.index,
                         "rank":row.rank,"tuple_sha256":row.tuple_sha256},
-                    "fallback":!skipped.is_empty(),"skipped":skipped});
+                    "fallback":position != 0,"skipped":skipped});
+                // The frozen snapshot carries the provenance into the launch
+                // artifact and the durable process receipt.
+                if let Some(snapshot) = route.snapshot.as_mut() {
+                    snapshot.strict_binding = Some(evidence.clone());
+                }
                 return Ok((route, evidence));
             }
-            Err(error) => skipped.push(json!({"entry_id":row.entry_id,"tier":row.tier,
-                "index":row.index,"rank":row.rank,"reason":error.message})),
+            Err(error) => skipped.push(skip(row, &error.message)),
         }
     }
     let reason = skipped

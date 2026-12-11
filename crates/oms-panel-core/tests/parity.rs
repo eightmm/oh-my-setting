@@ -492,6 +492,7 @@ fn uuid_vectors() {
         room: None,
         main_attempt: None,
         participant: None,
+        routing: None,
     };
     for (name, expected) in [
         ("python.org", "7af94e2b4dd950f09c9a8a48"),
@@ -565,6 +566,7 @@ fn council_catalog_shapes() {
         room: None,
         main_attempt: None,
         participant: None,
+        routing: None,
     };
     let catalog = json!({"providers":[
         {"provider":"pi", "present":true, "catalog_probe":"ok", "routable":[]},
@@ -627,6 +629,42 @@ fn council_catalog_shapes() {
             "profile_exact"
         );
     }
+    // With a registry the profile pins the bound account for a provider that
+    // has accounts; Antigravity has no account registry, so it names none.
+    let root = repo("council-accounts");
+    let home = root.join("codex-work");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&home)
+        .unwrap();
+    let registry = root.join("provider-accounts.json");
+    std::fs::write(
+        &registry,
+        serde_json::to_vec(&json!({"schema":1,
+            "providers":{"codex":{"accounts":[{"id":"work","home":home}]}}}))
+        .unwrap(),
+    )
+    .unwrap();
+    request.routing = Some(routing::RoutingInputs {
+        accounts: routing::Accounts::load(&registry).unwrap(),
+        ..Default::default()
+    });
+    let pinned = review::council_plan(Path::new("."), &request, &profiled, &fake, &STOP).unwrap();
+    assert_eq!(
+        pinned["argv"][1],
+        "codex:effort=medium:model=gpt-6.1-terra:account=work,antigravity:effort=high:model=gemini-4-carbon-high"
+    );
+    let accounts: Vec<_> = pinned["catalog_evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| Some((v["provider"].as_str()?, v["account"].as_str()?)))
+        .collect();
+    assert_eq!(accounts, [("codex", "work")]);
+    // Outside the profile the same registry pins nothing.
+    let legacy = review::council_plan(Path::new("."), &request, &policy, &fake, &STOP).unwrap();
+    assert!(!legacy["argv"][1].as_str().unwrap().contains(":account="));
+    request.routing = None;
     request.allow_partial = false;
     profiled
         .tiers
