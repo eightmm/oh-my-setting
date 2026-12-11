@@ -1132,6 +1132,8 @@ pub(crate) fn check_authorship(ctx: &Context<'_>, task: &Value) -> Result<()> {
 pub const REVIEW_UNPROVEN: &str = "mixed-final-review-authors-unproven";
 pub const REVIEW_UNBOUND: &str = "mixed-final-review-unbound";
 pub const REVIEW_UNKNOWN: &str = "mixed-final-review-unknown";
+pub const REVIEW_STALE: &str = "mixed-final-review-subject-changed";
+pub const REVIEW_INPUT: &str = "mixed-final-review-input-invalid";
 
 /// Every writer route that physically authored this owner's tree, from
 /// verified evidence only: each reserved task that reached the tree passes
@@ -1197,13 +1199,15 @@ pub(crate) enum FinalReview {
         code: String,
         detail: String,
     },
-    /// The allowance is consumed as unknown under `settlement_id`, which is
-    /// also the review call's operation.
-    Ready {
+    /// Admitted against the verified authors and not yet consumed: the caller
+    /// resolves every pre-dispatch input and the producer preflight first,
+    /// then [`consume_final_review`] charges the allowance before any spawn.
+    Admitted {
         settlement_id: String,
         reviewer: Box<Tuple>,
+        writers: Vec<(String, String)>,
     },
-    /// Replay of this owner's consumed final review.
+    /// Replay of this owner's consumed final review of the same subject.
     Settled(crate::review_allowance::Outcome),
 }
 
@@ -1214,21 +1218,53 @@ fn review_held(code: &str, detail: impl Into<String>) -> Result<FinalReview> {
     })
 }
 
-fn final_contract(receipt: &Value) -> Result<(Envelope, Contract, String)> {
+fn review_held_some(code: &str, detail: impl Into<String>) -> Result<Option<FinalReview>> {
+    review_held(code, detail).map(Some)
+}
+
+/// The exact subject one final review judges: the reviewed commit and tree,
+/// the Plan bytes, the frozen verifier, purpose and covered criteria.
+pub(crate) struct ReviewSubject<'a> {
+    pub verify: &'a str,
+    pub covers: &'a [String],
+    pub purpose: &'a str,
+}
+
+/// `final_<contract>_<subject>`: a settlement replays only for the same
+/// frozen allowance and the same reviewed tree, Plan and verifier.
+fn final_contract(
+    ctx: &Context<'_>,
+    receipt: &Value,
+    subject: &ReviewSubject<'_>,
+) -> Result<(Envelope, Contract, String, String)> {
     let (envelope, _) =
         frozen(receipt)?.ok_or_else(|| Error::new(2, "owner has no mixed policy"))?;
     let contract = envelope.allowance(
         value::text(receipt, "owner_id"),
         value::text(receipt, "spec_sha256"),
     )?;
-    let id = format!("final_{}", &contract.sha256()?[..32]);
-    Ok((envelope, contract, id))
+    let prefix = format!("final_{}_", &contract.sha256()?[..32]);
+    let digest = value::hash(value::canonical(&json!({
+        "head": ctx.git(&["rev-parse", "HEAD"])?,
+        "tree": ctx.git(&["rev-parse", "HEAD^{tree}"])?,
+        "plan_sha256": value::hash(ctx.store.read(crate::storage::ACTIVE, 8 * crate::storage::MAX_FILE)?),
+        "verify_sha256": value::hash(subject.verify),
+        "purpose": subject.purpose,
+        "covers": subject.covers,
+    }))?);
+    let id = format!("{prefix}{}", &digest[..32]);
+    Ok((envelope, contract, prefix, id))
 }
 
-fn replayed(reservation: &Reservation, id: &str) -> Option<Result<FinalReview>> {
+fn replayed(reservation: &Reservation, prefix: &str, id: &str) -> Option<Result<FinalReview>> {
     let settlement = reservation.settlement.as_ref()?;
     Some(if settlement.settlement_id == id {
         Ok(FinalReview::Settled(settlement.outcome))
+    } else if settlement.settlement_id.starts_with(prefix) {
+        review_held(
+            REVIEW_STALE,
+            "the consumed final review judged a different tree, Plan or verifier; the one allowance is spent",
+        )
     } else {
         review_held(
             "final-review-already-settled",
@@ -1237,19 +1273,33 @@ fn replayed(reservation: &Reservation, id: &str) -> Option<Result<FinalReview>> 
     })
 }
 
-/// Before the one bound final review: replay a consumed allowance; prove the
-/// actual author set; judge the reserved reviewer against it; bind the exact
-/// reviewer tuple natively; require a bound producer; admit the allowance;
-/// then consume it once as unknown before any spawn.
-pub(crate) fn prepare_final_review(ctx: &Context<'_>, receipt: &Value) -> Result<FinalReview> {
-    let (envelope, contract, id) = final_contract(receipt)?;
+/// Before the one bound final review, without consuming anything: replay a
+/// consumed allowance of this exact subject; prove the actual author set;
+/// judge the reserved reviewer against it; bind the exact reviewer tuple
+/// natively for read access.
+pub(crate) fn prepare_final_review(
+    ctx: &Context<'_>,
+    receipt: &Value,
+    subject: &ReviewSubject<'_>,
+) -> Result<FinalReview> {
+    let (envelope, _, prefix, id) = final_contract(ctx, receipt, subject)?;
     let owner = value::text(receipt, "owner_id");
     let rows = ctx.rows(PROGRESS)?;
     if let Some(replay) = Reservation::fold(&rows, owner)?
         .as_ref()
-        .and_then(|r| replayed(r, &id))
+        .and_then(|r| replayed(r, &prefix, &id))
     {
         return replay;
+    }
+    // Only the whole-goal review may spend the single allowance.
+    if subject.purpose != "goal" {
+        return review_held(
+            "mixed-intermediate-review-unsupported",
+            format!(
+                "a mixed owner has one final review; {} review is not bound",
+                subject.purpose
+            ),
+        );
     }
     let plan = ctx.plan_value()?;
     let writers = match verified_writers(ctx, owner, &rows, &plan)? {
@@ -1288,45 +1338,64 @@ pub(crate) fn prepare_final_review(ctx: &Context<'_>, receipt: &Value) -> Result
         Err(e) if e.code == 130 => return Err(e),
         Err(e) => return review_held(TRANSPORT_UNBOUND, e.message),
     }
-    if !ctx.services.bound_review_producer(&reviewer.provider) {
-        return review_held(
-            REVIEW_UNBOUND,
-            format!(
-                "no bound review producer can pin the {} reviewer tuple at spawn",
-                reviewer.provider
-            ),
+    Ok(FinalReview::Admitted {
+        settlement_id: id,
+        reviewer: Box::new(reviewer.clone()),
+        writers,
+    })
+}
+
+/// Charges the allowance once as unknown under the lock, after every
+/// pre-dispatch input and the producer preflight passed: replay, a changed
+/// contract or a failed admission still holds without a charge. `None` is
+/// a fresh charge; the caller must then dispatch once.
+pub(crate) fn consume_final_review(
+    ctx: &Context<'_>,
+    receipt: &Value,
+    subject: &ReviewSubject<'_>,
+    settlement_id: &str,
+    writers: &[(String, String)],
+) -> Result<Option<FinalReview>> {
+    let (envelope, contract, prefix, id) = final_contract(ctx, receipt, subject)?;
+    if id != settlement_id {
+        return review_held_some(
+            REVIEW_STALE,
+            "the review subject changed between admission and dispatch",
         );
     }
+    let owner = value::text(receipt, "owner_id");
+    let plan = ctx.plan_value()?;
     let _lock = ctx.lock(PROGRESS)?;
     let rows = ctx.rows(PROGRESS)?;
     let Some(reservation) = Reservation::fold(&rows, owner)? else {
-        return review_held(
+        return review_held_some(
             "final-review-allowance-missing",
             "no final review allowance was reserved",
         );
     };
-    if let Some(replay) = replayed(&reservation, &id) {
-        return replay;
+    if let Some(replay) = replayed(&reservation, &prefix, &id) {
+        return replay.map(Some);
     }
     if reservation.contract != contract {
-        return review_held(
+        return review_held_some(
             "final-review-contract-changed",
             "the reserved allowance differs from the frozen owner",
         );
     }
+    let reviewer = &envelope.reviewer;
     let mut usage = project_usage(&rows, owner, &plan, &envelope)?;
     usage.writers = writers
         .iter()
         .map(|(provider, model)| Author::from_route(Role::Retained, provider, model))
         .collect();
     match reservation.admit_final_review(&usage) {
-        Err(decline) => return review_held(decline.code(), format!("{decline:?}")),
+        Err(decline) => return review_held_some(decline.code(), format!("{decline:?}")),
         Ok(families)
             if !reviewer
                 .family()
                 .is_some_and(|f| families.iter().any(|e| e == f)) =>
         {
-            return review_held(
+            return review_held_some(
                 "independent-reviewer-unavailable",
                 "the reserved reviewer family is not eligible for the verified authors",
             );
@@ -1336,10 +1405,7 @@ pub(crate) fn prepare_final_review(ctx: &Context<'_>, receipt: &Value) -> Result
     if let Some(row) = reservation.settle_row(&id, crate::review_allowance::Outcome::Unknown)? {
         ctx.append(PROGRESS, &row)?;
     }
-    Ok(FinalReview::Ready {
-        settlement_id: id,
-        reviewer: Box::new(reviewer.clone()),
-    })
+    Ok(None)
 }
 
 /// Reconciles the consumed allowance once; unknown is a replay no-op.

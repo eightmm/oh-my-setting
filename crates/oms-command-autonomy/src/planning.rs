@@ -121,6 +121,33 @@ pub(crate) fn invoke_provider_input(
 ) -> Result<Output> {
     invoke_with_wall(ctx, tool, args, wall, Vec::new(), input)
 }
+/// The controller identity and pinned timeout every provider call carries.
+pub(crate) fn call_environment(
+    ctx: &Context<'_>,
+    tool: &str,
+    wall: ProviderWall,
+) -> Vec<(OsString, OsString)> {
+    let mut environment = vec![];
+    if let ProviderWall::Pinned(pinned) = wall
+        && PROVIDER_TOOLS.contains(&tool)
+    {
+        environment.push((
+            "OMS_PEER_TIMEOUT".into(),
+            format!("{}s", pinned.as_secs()).into(),
+        ));
+    }
+    environment.push(("OMS_STATE_REPO".into(), ctx.state.as_os_str().to_owned()));
+    if !ctx.owner_id.is_empty() {
+        environment.push(("OMS_AUTOPILOT_OWNER_ID".into(), ctx.owner_id.clone().into()));
+    }
+    if !ctx.run_id.is_empty() {
+        environment.push(("OMS_GOAL_RUN_ID".into(), ctx.run_id.clone().into()));
+    }
+    if let Some(cycle) = ctx.cycle {
+        environment.push(("OMS_GOAL_CYCLE".into(), cycle.to_string().into()));
+    }
+    environment
+}
 fn invoke_with_wall(
     ctx: &Context<'_>,
     tool: &str,
@@ -133,32 +160,9 @@ fn invoke_with_wall(
     command.wall = wall.outer();
     command.environment = environment;
     command.input = input;
-    if let ProviderWall::Pinned(pinned) = wall
-        && PROVIDER_TOOLS.contains(&tool)
-    {
-        command.environment.push((
-            "OMS_PEER_TIMEOUT".into(),
-            format!("{}s", pinned.as_secs()).into(),
-        ));
-    }
     command
         .environment
-        .push(("OMS_STATE_REPO".into(), ctx.state.as_os_str().to_owned()));
-    if !ctx.owner_id.is_empty() {
-        command
-            .environment
-            .push(("OMS_AUTOPILOT_OWNER_ID".into(), ctx.owner_id.clone().into()));
-    }
-    if !ctx.run_id.is_empty() {
-        command
-            .environment
-            .push(("OMS_GOAL_RUN_ID".into(), ctx.run_id.clone().into()));
-    }
-    if let Some(cycle) = ctx.cycle {
-        command
-            .environment
-            .push(("OMS_GOAL_CYCLE".into(), cycle.to_string().into()));
-    }
+        .extend(call_environment(ctx, tool, wall));
     let (code, stdout, stderr) = if ctx.gates.is_some() {
         ctx.services.invoke_concurrent(&command, ctx.interrupted)?
     } else {

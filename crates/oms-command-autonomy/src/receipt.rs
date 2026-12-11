@@ -2133,8 +2133,9 @@ fn mixed_review_once(
     row: &Value,
     command: &str,
     covers: &[String],
+    purpose: &str,
 ) -> Result<Output> {
-    use crate::mixed::{FinalReview, REVIEW_UNKNOWN};
+    use crate::mixed::{FinalReview, REVIEW_INPUT, REVIEW_UNBOUND, REVIEW_UNKNOWN, ReviewSubject};
     use crate::review_allowance::Outcome;
     let settled = |code: i32| Output {
         code,
@@ -2149,46 +2150,77 @@ fn mixed_review_once(
             ),
         )
     };
-    let (id, reviewer) = match crate::mixed::prepare_final_review(ctx, row)? {
-        FinalReview::Held { code, detail } => {
-            return Err(Error::new(
-                3,
-                format!("{code}: {detail}; bound mixed final review held before dispatch"),
-            ));
+    let held = |code: &str, detail: &str| -> Result<Output> {
+        Err(Error::new(
+            3,
+            format!("{code}: {detail}; bound mixed final review held before dispatch"),
+        ))
+    };
+    let replay = |review: FinalReview| -> Result<Output> {
+        match review {
+            FinalReview::Held { code, detail } => held(&code, &detail),
+            FinalReview::Settled(Outcome::Passed) => Ok(settled(0)),
+            FinalReview::Settled(Outcome::Blocked) => Ok(settled(1)),
+            FinalReview::Settled(Outcome::Unknown) => Err(unknown("outcome unknown")),
+            FinalReview::Admitted { .. } => Err(Error::new(3, "final review admitted twice")),
         }
-        FinalReview::Settled(Outcome::Passed) => return Ok(settled(0)),
-        FinalReview::Settled(Outcome::Blocked) => return Ok(settled(1)),
-        FinalReview::Settled(Outcome::Unknown) => return Err(unknown("outcome unknown")),
-        FinalReview::Ready {
+    };
+    let subject = ReviewSubject {
+        verify: command,
+        covers,
+        purpose,
+    };
+    let (id, reviewer, writers) = match crate::mixed::prepare_final_review(ctx, row, &subject)? {
+        FinalReview::Admitted {
             settlement_id,
             reviewer,
-        } => (settlement_id, reviewer),
+            writers,
+        } => (settlement_id, reviewer, writers),
+        other => return replay(other),
     };
+    // Every deterministic pre-dispatch input is resolved before the charge.
     let reviewer_timeout = value::text(&row["routing"]["reviewer"], "timeout");
     let wall = if reviewer_timeout.is_empty() {
         ctx.peer_wall
-            .map_or_else(planning::ProviderWall::from_env, Ok)?
+            .map_or_else(planning::ProviderWall::from_env, Ok)
     } else {
-        planning::ProviderWall::Pinned(verify::duration(reviewer_timeout)?)
+        verify::duration(reviewer_timeout).map(planning::ProviderWall::Pinned)
+    };
+    let wall = match wall {
+        Ok(wall) => wall,
+        Err(e) if e.code == 130 => return Err(e),
+        Err(e) => return held(REVIEW_INPUT, &e.message),
     };
     let directory = format!(".oms/artifacts/autopilot-review-{id}");
-    let result = ctx.services.bound_review(
-        &crate::BoundReviewRequest {
-            repo: &ctx.repo,
-            operation_id: &id,
-            entry_id: &reviewer.entry_id,
-            provider: &reviewer.provider,
-            selector: &reviewer.selector,
-            effort: &reviewer.effort,
-            account: &reviewer.account,
-            base: value::text(&row["contract"], "base_sha"),
-            verify: command,
-            artifact_dir: &directory,
-            covers,
-            wall: wall.outer(),
-        },
-        ctx.interrupted,
-    );
+    let environment = planning::call_environment(ctx, "peer-review", wall);
+    let request = crate::BoundReviewRequest {
+        repo: &ctx.repo,
+        operation_id: &id,
+        entry_id: &reviewer.entry_id,
+        provider: &reviewer.provider,
+        selector: &reviewer.selector,
+        effort: &reviewer.effort,
+        account: &reviewer.account,
+        base: value::text(&row["contract"], "base_sha"),
+        verify: command,
+        artifact_dir: &directory,
+        covers,
+        wall: wall.outer(),
+        environment: &environment,
+    };
+    match ctx
+        .services
+        .bound_review_preflight(&request, ctx.interrupted)
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => return held(REVIEW_UNBOUND, &reason),
+        Err(e) if e.code == 130 => return Err(e),
+        Err(e) => return held(REVIEW_UNBOUND, &e.message),
+    }
+    if let Some(other) = crate::mixed::consume_final_review(ctx, row, &subject, &id, &writers)? {
+        return replay(other);
+    }
+    let result = ctx.services.bound_review(&request, ctx.interrupted);
     let outcome = match &result {
         Ok((0, ..)) => Outcome::Passed,
         Ok((1, ..)) => Outcome::Blocked,
@@ -2216,7 +2248,7 @@ fn review_once(
     purpose: &str,
 ) -> Result<Output> {
     if crate::mixed::frozen(row)?.is_some() {
-        return mixed_review_once(ctx, row, command, covers);
+        return mixed_review_once(ctx, row, command, covers, purpose);
     }
     let head = ctx.git(&["rev-parse", "HEAD"])?;
     let plan_sha = value::hash(ctx.store.read(ACTIVE, 8 * MAX_FILE)?);
@@ -4159,8 +4191,16 @@ mod tests {
                         .fake_codex_reporter
                         .load(std::sync::atomic::Ordering::SeqCst)
         }
-        fn bound_review_producer(&self, _: &str) -> bool {
-            self.bound_review.lock().unwrap().is_some()
+        fn bound_review_preflight(
+            &self,
+            _: &crate::BoundReviewRequest<'_>,
+            _: &AtomicBool,
+        ) -> Result<std::result::Result<(), String>> {
+            Ok(if self.bound_review.lock().unwrap().is_some() {
+                Ok(())
+            } else {
+                Err("bound final review producer unavailable".into())
+            })
         }
         fn bound_review(
             &self,
@@ -6635,9 +6675,14 @@ mod tests {
         let (dir, mut row) = mixed_reviewable(&host, &stop);
         let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
         let mut raw = std::fs::read(dir.plan("autopilot-run.json")).unwrap();
-        let code = |row: &Value| match mixed::prepare_final_review(&ctx, row).unwrap() {
+        let subject = mixed::ReviewSubject {
+            verify: "true",
+            covers: &[],
+            purpose: "goal",
+        };
+        let code = |row: &Value| match mixed::prepare_final_review(&ctx, row, &subject).unwrap() {
             FinalReview::Held { code, .. } => code,
-            FinalReview::Ready { .. } => "ready".into(),
+            FinalReview::Admitted { .. } => "admitted".into(),
             FinalReview::Settled(outcome) => format!("{outcome:?}"),
         };
         // The judged family map is the verified served author only, never
@@ -6650,8 +6695,35 @@ mod tests {
             vec![("claude".to_owned(), "claude-opus-5-5".to_owned())]
         );
         *host.mixed_account.lock().unwrap() = Some("acct-antigravity".into());
-        // Without a bound producer nothing is consumed.
-        assert_eq!(code(&row), mixed::REVIEW_UNBOUND);
+        // Admission alone consumes nothing.
+        assert_eq!(code(&row), "admitted");
+        // A producer preflight refusal is a typed hold without a charge.
+        let err = review_once(&ctx, &mut row, &mut raw, "true", &[], "goal")
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains(mixed::REVIEW_UNBOUND),
+            "{}",
+            err.message
+        );
+        // An invalid pre-dispatch input holds before the charge too.
+        *host.bound_review.lock().unwrap() = Some(Some(0));
+        let mut bad = row.clone();
+        bad["routing"]["reviewer"]["timeout"] = "soon".into();
+        let err = review_once(&ctx, &mut bad, &mut raw, "true", &[], "goal")
+            .err()
+            .unwrap();
+        assert!(err.message.contains(mixed::REVIEW_INPUT), "{}", err.message);
+        // Only the whole-goal review may spend the single allowance.
+        let err = review_once(&ctx, &mut row, &mut raw, "true", &[], "milestone")
+            .err()
+            .unwrap();
+        assert!(
+            err.message
+                .contains("mixed-intermediate-review-unsupported"),
+            "{}",
+            err.message
+        );
         // A reviewer family overlapping a verified writer is refused.
         let (envelope, _) = mixed::frozen(&row).unwrap().unwrap();
         let overlap = vec![(
@@ -6694,6 +6766,7 @@ mod tests {
 
     #[test]
     fn mixed_final_review_settles_a_pass_once_and_replays_it() {
+        use crate::mixed;
         use crate::review_allowance::{Outcome, Reservation};
         let host = AdaptiveHost::default();
         let stop = AtomicBool::new(false);
@@ -6721,6 +6794,25 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(outcomes, ["unknown", "passed"]);
         assert!(host.review_calls.lock().unwrap().is_empty());
+        // A restarted controller replays the PASS of the same subject.
+        let restarted = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let out = review_once(&restarted, &mut row, &mut raw, "true", &[], "goal").unwrap();
+        assert_eq!(out.code, 0);
+        // A changed verifier or a new commit is not the reviewed subject: it
+        // holds without a resend or another settlement.
+        let stale = |row: &mut Value, raw: &mut Vec<u8>, verify: &str| {
+            let err = review_once(&restarted, row, raw, verify, &[], "goal")
+                .err()
+                .unwrap();
+            assert!(err.message.contains(mixed::REVIEW_STALE), "{}", err.message);
+        };
+        stale(&mut row, &mut raw, "false");
+        std::fs::write(dir.0.join("later.txt"), "unreviewed\n").unwrap();
+        git(&dir.0, &["add", "later.txt"]);
+        git(&dir.0, &["commit", "-qm", "later"]);
+        stale(&mut row, &mut raw, "true");
+        assert_eq!(host.bound_reviews.lock().unwrap().len(), 1);
+        assert_eq!(settlements(&restarted).len(), 2);
     }
 
     #[test]

@@ -77,8 +77,8 @@ pub struct MixedRouteRequest<'a> {
     pub destinations: &'a [String],
 }
 /// One bound whole-goal final review of a mixed owner: the reserved reviewer
-/// tuple, the consumed settlement id used as the call's operation, and the
-/// gate operands of the existing review producer. Labels only.
+/// tuple, the settlement id the producer passes as the call's operation
+/// identity, and the gate operands of the existing review producer.
 #[derive(Clone, Copy, Debug)]
 pub struct BoundReviewRequest<'a> {
     pub repo: &'a Path,
@@ -93,6 +93,8 @@ pub struct BoundReviewRequest<'a> {
     pub artifact_dir: &'a str,
     pub covers: &'a [String],
     pub wall: std::time::Duration,
+    /// Controller identity and pinned timeout, as every provider call carries.
+    pub environment: &'a [(OsString, OsString)],
 }
 /// Values the runner is about to pass to the physical launcher.
 #[derive(Clone, Copy, Debug)]
@@ -279,16 +281,22 @@ pub trait Services: oms_command_plan::Services + Sync {
     fn mixed_served_reporter(&self, provider: &str) -> bool {
         crate::mixed::SERVED_REPORTERS.contains(&provider)
     }
-    /// Whether [`Services::bound_review`] can bind `provider`'s reviewer
-    /// tuple at spawn. Checked before the allowance is consumed, so a host
-    /// without the bound producer holds the review without spending it.
-    fn bound_review_producer(&self, _provider: &str) -> bool {
-        false
+    /// Deterministic, spawn-free check that [`Services::bound_review`] can
+    /// bind this exact request at spawn. Run before the allowance is
+    /// consumed: `Ok(Err(reason))` is a confirmed refusal that holds the
+    /// review without spending it.
+    fn bound_review_preflight(
+        &self,
+        _request: &BoundReviewRequest<'_>,
+        _interrupted: &AtomicBool,
+    ) -> Result<std::result::Result<(), String>> {
+        Ok(Err("bound final review producer unavailable".into()))
     }
     /// Run one bound read-only final review through the native review
     /// producer, which compares the exact tuple with the physical call before
-    /// spawn. Exit 0 is a pass and 1 a blocking verdict; anything else is an
-    /// unknown outcome that the caller holds and never resends.
+    /// spawn. Exit 0 is a pass and 1 a blocking verdict; anything else,
+    /// including any error once called, is an unknown outcome that the caller
+    /// holds and never resends.
     fn bound_review(
         &self,
         _request: &BoundReviewRequest<'_>,
