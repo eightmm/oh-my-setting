@@ -208,27 +208,58 @@ impl State {
         result.ok_or_else(|| Error::new(2, "consultation state unavailable"))
     }
 
-    fn lock(&self, kind: &str, stop: &AtomicBool) -> Result<oms_lock::Guard> {
+    /// Bridge (see `BridgeLocks`): the legacy `<grant>.<kind>` lock under the
+    /// user state root, then the store lock with the same key in the grant's
+    /// store directory. Both waits share one 2s deadline.
+    fn lock(&self, kind: &str, stop: &AtomicBool) -> Result<crate::delegate::BridgeLocks> {
         crate::check(stop)?;
+        let locate = || Error::new(2, "cannot locate consultation lock");
+        let relative = self.path.with_extension(kind);
+        let (Some(dir), Some(key)) = (relative.parent(), relative.file_name()) else {
+            return Err(locate());
+        };
+        let store = self.home.join(dir);
+        let key = key.to_str().ok_or_else(locate)?;
+        let current =
+            oms_lock::Lock::for_store(&store, key, oms_lock::Mode::Flock).map_err(|_| locate())?;
+        // `home` is canonical: a linked component would divert the store lock.
+        if current.path() != store.join(".oms-locks").join(key) {
+            return Err(locate());
+        }
         // The authority and its lock must have the same identity across all sessions,
         // independent of TMPDIR, PATH, and project-controlled lock settings.
         let mut settings =
             oms_lock::Settings::from_env().map_err(|_| Error::new(2, "invalid lock settings"))?;
         settings.mode = oms_lock::Mode::Flock;
         settings.timeout = Duration::from_secs(2);
-        let lock =
-            oms_lock::Lock::in_root(self.home.clone(), &self.path.with_extension(kind), settings)
-                .map_err(|_| Error::new(2, "cannot locate consultation lock"))?;
-        lock.acquire_with_cancel(|| stop.load(Ordering::Acquire))
+        let until = std::time::Instant::now() + settings.timeout;
+        let legacy = oms_lock::Lock::in_root(self.home.clone(), &relative, settings)
+            .map_err(|_| locate())?;
+        let acquire = |lock: &oms_lock::Lock| {
+            lock.acquire_with_cancel(|| {
+                stop.load(Ordering::Acquire) || std::time::Instant::now() >= until
+            })
             .map_err(|e| {
+                let e = match e {
+                    oms_lock::Error::Cancelled if !stop.load(Ordering::Acquire) => {
+                        oms_lock::Error::Busy
+                    }
+                    e => e,
+                };
                 Error::new(
                     e.exit_code(),
                     "consultation busy or lock unavailable; retry with the same request id",
                 )
             })
+        };
+        let legacy = acquire(&legacy)?;
+        Ok(crate::delegate::BridgeLocks::new(
+            legacy,
+            acquire(&current)?,
+        ))
     }
 
-    fn dispatch_lock(&self, stop: &AtomicBool) -> Result<oms_lock::Guard> {
+    fn dispatch_lock(&self, stop: &AtomicBool) -> Result<crate::delegate::BridgeLocks> {
         self.lock("dispatch-lock", stop)
     }
 }
@@ -1193,18 +1224,25 @@ fn automatic(
     Ok(output)
 }
 
-/// The Plan writer lock on the Plan file this service compares, with the
-/// Plan's own lock identity and mode so it excludes every Plan writer. The
-/// wait stays well inside the owner's wall for the whole service.
-fn plan_writer_lock(repo: &Path, stop: &AtomicBool) -> Result<oms_lock::Guard> {
+/// The Plan writer locks on the Plan file this service compares, the legacy
+/// and the Plan store lock exactly as every Plan writer takes them, so it
+/// excludes Plan writers under any `OMS_LOCK_DIR`. The wait stays well inside
+/// the owner's wall for the whole service.
+fn plan_writer_lock(
+    repo: &Path,
+    stop: &AtomicBool,
+) -> Result<oms_command_plan::storage::PlanLocks> {
     crate::check(stop)?;
     let busy = || Error::new(2, "Plan writer busy; retry with the same request id");
     let mut settings = oms_lock::Settings::from_env().map_err(|_| busy())?;
     settings.timeout = settings.timeout.min(Duration::from_secs(60));
-    oms_lock::Lock::for_file(&repo.join(".oms/plan/tasks.json"), settings)
-        .map_err(|_| busy())?
-        .acquire_with_cancel(|| stop.load(Ordering::Acquire))
-        .map_err(|_| busy())
+    let mut locks = oms_command_plan::storage::PlanLocks::default();
+    locks
+        .pair_waiting(repo, &repo.join(".oms/plan/tasks.json"), &settings, || {
+            stop.load(Ordering::Acquire)
+        })
+        .map_err(|_| busy())?;
+    Ok(locks)
 }
 
 fn invoke(
@@ -1514,13 +1552,41 @@ mod tests {
         assert!(state.read().unwrap().calls.is_empty());
         // After: between the locked snapshot and the grant write, the release
         // cannot take the Plan writer lock; it proceeds once the charge exists.
+        // The release runs under another OMS_LOCK_DIR, so only the Plan store
+        // lock excludes it.
         std::fs::write(&plan, tasks("lease")).unwrap();
         let after = pin();
         let racer = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let (handle, late) = (racer.clone(), release(plan.clone()));
+        let mut elsewhere = oms_lock::Settings::from_env().unwrap();
+        elsewhere.lock_dir = Some(root.join("other-locks"));
+        let late = {
+            let (repo, plan, elsewhere) = (repo.clone(), plan.clone(), elsewhere.clone());
+            let released = tasks("other");
+            move || {
+                let mut held = oms_command_plan::storage::PlanLocks::default();
+                held.pair_waiting(&repo, &plan, &elsewhere, || false)
+                    .unwrap();
+                std::fs::write(plan, released).unwrap();
+            }
+        };
+        let handle = racer.clone();
         let excluded = writer().unwrap();
+        let unrelated = oms_lock::Lock::for_file(&plan, elsewhere).unwrap();
+        let store = oms_command_plan::storage::plan_store_lock(&repo, &plan)
+            .unwrap()
+            .unwrap();
+        let grant = state.path.with_extension("state-lock");
+        let grant = oms_lock::Lock::for_store(
+            &state.home.join(grant.parent().unwrap()),
+            grant.file_name().unwrap().to_str().unwrap(),
+            oms_lock::Mode::Flock,
+        )
+        .unwrap();
         at_seam("charge-locked", move || {
             assert!(matches!(excluded.try_acquire(), Err(oms_lock::Error::Busy)));
+            assert!(unrelated.try_acquire().is_ok(), "lock dirs must differ");
+            assert!(matches!(store.try_acquire(), Err(oms_lock::Error::Busy)));
+            assert!(matches!(grant.try_acquire(), Err(oms_lock::Error::Busy)));
             *handle.borrow_mut() = Some(std::thread::spawn(late));
         });
         let _ = automatic(&args, &state, &repo, &context, None, None, Some(&after));

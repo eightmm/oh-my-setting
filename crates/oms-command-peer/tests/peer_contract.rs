@@ -10444,21 +10444,59 @@ fn delegate_replay_settles_an_interrupted_review_from_its_indexed_result_once() 
 
 #[test]
 fn delegate_overlapping_retries_of_one_operation_run_one_worker() {
+    const NAME: &str = "delegate_overlapping_retries_of_one_operation_run_one_worker";
+    // Set only in the re-executed retry, which names the first run's repo.
+    const RETRY_REPO: &str = "OMS_TEST_OVERLAP_RETRY_REPO";
+    let values = || {
+        args(&[
+            "--to",
+            "codex",
+            "--model",
+            "fixture",
+            "--no-task",
+            "--no-memory",
+            "--no-ml-context",
+            "Change tracked.txt once",
+        ])
+    };
     provider_isolated_with_env(
-        "delegate_overlapping_retries_of_one_operation_run_one_worker",
+        NAME,
         "private",
         &[
             ("OMS_OPERATION_ID", "op-overlap-1"),
             ("OMS_LOCK_TIMEOUT", "1"),
         ],
         || {
-            // The retry fires while the first worker is provably running.
+            if let Some(repo) = std::env::var_os(RETRY_REPO) {
+                // A retry launched under another OMS_LOCK_DIR still waits for
+                // the operation and launches no worker of its own.
+                let probe = ProviderProbe::default();
+                let retry = oms_command_peer::run_with_executor(
+                    "peer-delegate",
+                    &values(),
+                    Path::new(&repo),
+                    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                    &STOP,
+                    &probe,
+                );
+                assert_ne!(retry.0, 0, "{}", message(&retry));
+                assert!(
+                    message(&retry).contains("operation op-overlap-1 is held by another delegate"),
+                    "{}",
+                    message(&retry)
+                );
+                assert!(probe.calls.lock().unwrap().is_empty());
+                return;
+            }
+            // The retry fires while the first worker is provably running, once
+            // in process and once from a process with a different lock dir.
             struct Overlap {
                 probe: ProviderProbe,
                 repo: PathBuf,
                 values: Vec<OsString>,
                 fired: AtomicBool,
                 retry: Mutex<Option<Output>>,
+                elsewhere: Mutex<Option<std::process::Output>>,
             }
             impl Executor for Overlap {
                 fn council_parallelism(&self) -> usize {
@@ -10479,6 +10517,17 @@ fn delegate_overlapping_retries_of_one_operation_run_one_worker() {
                             self,
                         );
                         *self.retry.lock().unwrap() = Some(retry);
+                        let locks =
+                            PathBuf::from(std::env::var_os("HOME").unwrap()).join("other-locks");
+                        fs::create_dir(&locks).unwrap();
+                        fs::set_permissions(&locks, fs::Permissions::from_mode(0o700)).unwrap();
+                        let elsewhere = Command::new(std::env::current_exe().unwrap())
+                            .args(["--exact", NAME, "--nocapture"])
+                            .env(RETRY_REPO, &self.repo)
+                            .env("OMS_LOCK_DIR", locks)
+                            .output()
+                            .unwrap();
+                        *self.elsewhere.lock().unwrap() = Some(elsewhere);
                     }
                     self.probe.execute(request, stop)
                 }
@@ -10491,18 +10540,10 @@ fn delegate_overlapping_retries_of_one_operation_run_one_worker() {
                     ..ProviderProbe::default()
                 },
                 repo: repo.0.clone(),
-                values: args(&[
-                    "--to",
-                    "codex",
-                    "--model",
-                    "fixture",
-                    "--no-task",
-                    "--no-memory",
-                    "--no-ml-context",
-                    "Change tracked.txt once",
-                ]),
+                values: values(),
                 fired: AtomicBool::new(false),
                 retry: Mutex::new(None),
+                elsewhere: Mutex::new(None),
             };
             let first = oms_command_peer::run_with_executor(
                 "peer-delegate",
@@ -10519,6 +10560,14 @@ fn delegate_overlapping_retries_of_one_operation_run_one_worker() {
                 message(&retry).contains("operation op-overlap-1 is held by another delegate"),
                 "{}",
                 message(&retry)
+            );
+            let elsewhere = host.elsewhere.lock().unwrap().take().unwrap();
+            assert!(
+                elsewhere.status.success()
+                    && String::from_utf8_lossy(&elsewhere.stdout).contains("1 passed;"),
+                "{}{}",
+                String::from_utf8_lossy(&elsewhere.stdout),
+                String::from_utf8_lossy(&elsewhere.stderr)
             );
             assert_eq!(host.probe.calls.lock().unwrap().len(), 1);
             let rows = oms_command_peer::storage::rows(
