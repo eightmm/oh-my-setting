@@ -2743,6 +2743,11 @@ fn catalog_full_models_are_used_for_routing() {
         "account_unbound_before_launch"
     );
     assert_eq!(strict["selected"]["entry_id"], "sonnet");
+    // The binding records the registered home the launch must still resolve.
+    assert_eq!(
+        strict["selected"]["account_home_sha256"],
+        oms_command_peer::providers::account_home_sha256(&account_home)
+    );
     // The frozen snapshot, which the launch artifact and process receipt
     // persist, carries the same provenance.
     assert_eq!(&snapshot["strict_binding"], strict);
@@ -2852,6 +2857,7 @@ fn catalog_full_models_are_used_for_routing() {
     assert_eq!(plan["route"]["model"], "gemini-4-neon-high");
     assert_eq!(strict["selected"]["tuple_sha256"], peer_digest(&plan));
     assert!(plan["route"].get("account").is_none(), "{plan}");
+    assert_eq!(strict["selected"]["account_home_sha256"], Value::Null);
     assert_eq!(plan["route"]["account_reason"], "strict_provider_default");
     assert!(
         !plan["argv"]

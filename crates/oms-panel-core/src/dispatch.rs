@@ -1308,21 +1308,33 @@ pub fn dispatch_resolving(
         "OMS_PANEL_MAIN_PARTICIPANT",
     ]);
     // A routing-profile binding hands peer the exact tuple digest it must
-    // launch verbatim; any other route clears an inherited one.
-    if request
+    // launch verbatim, and the registered account home it bound; any other
+    // route clears inherited markers.
+    let strict = request
         .route
         .snapshot
         .as_ref()
-        .is_some_and(|snapshot| snapshot.strict_binding.is_some())
-    {
-        execution_request.environment.push((
-            oms_command_peer::providers::BOUND_TUPLE_ENV.into(),
-            request.route.tuple_sha256()?.into(),
-        ));
-    } else {
-        execution_request
-            .remove_environment
-            .push(oms_command_peer::providers::BOUND_TUPLE_ENV.into());
+        .and_then(|snapshot| snapshot.strict_binding.as_ref());
+    for (key, value) in [
+        (
+            oms_command_peer::providers::BOUND_TUPLE_ENV,
+            strict.map(|_| request.route.tuple_sha256()).transpose()?,
+        ),
+        (
+            oms_command_peer::providers::BOUND_ACCOUNT_ENV,
+            strict.and_then(|s| {
+                s["selected"]["account_home_sha256"]
+                    .as_str()
+                    .map(str::to_owned)
+            }),
+        ),
+    ] {
+        match value {
+            Some(value) => execution_request
+                .environment
+                .push((key.into(), value.into())),
+            None => execution_request.remove_environment.push(key.into()),
+        }
     }
     if request.room.is_some() {
         execution_request.environment.push((
@@ -2521,6 +2533,16 @@ mod tests {
                         request.remove_environment.iter().any(|key| key == marker),
                         self.bound.is_none()
                     );
+                    // The bound account's recorded home identity travels with it.
+                    let account = oms_command_peer::providers::BOUND_ACCOUNT_ENV;
+                    let home = self.bound.as_ref().map(|_| {
+                        oms_command_peer::providers::account_home_sha256(Path::new("/bound-home"))
+                    });
+                    assert_eq!(environment(account), home.as_deref());
+                    assert_eq!(
+                        request.remove_environment.iter().any(|key| key == account),
+                        home.is_none()
+                    );
                     for name in ["OMS_PANEL_ALIAS", "OMS_PANEL_LABEL", "OMS_PANEL_CONTINUES"] {
                         assert!(request.remove_environment.iter().any(|key| key == name));
                     }
@@ -2659,7 +2681,8 @@ mod tests {
             }
             if mode == "label" {
                 request.route.freeze_snapshot().unwrap();
-                request.route.snapshot.as_mut().unwrap().strict_binding = Some(json!({"schema":1}));
+                request.route.snapshot.as_mut().unwrap().strict_binding = Some(json!({"schema":1,
+                    "selected":{"account_home_sha256":oms_command_peer::providers::account_home_sha256(Path::new("/bound-home"))}}));
             }
             let host = Host {
                 mode,

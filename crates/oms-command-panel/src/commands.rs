@@ -2194,11 +2194,28 @@ fn strict_dispatch_route(
                         .filter(|earlier| earlier.rank > row.rank)
                         .map(|earlier| skip(earlier, "outranked")),
                 );
+                // A pinned account's registered home identity: the launch must
+                // resolve the alias to this same registered home.
+                let account_home_sha256 = match route.account.as_deref() {
+                    Some(id) if route.account_pinned => Some(
+                        inputs
+                            .accounts
+                            .as_ref()
+                            .and_then(|a| a.providers.get(&route.candidate.provider))
+                            .and_then(|p| p.accounts.iter().find(|a| a.id == id))
+                            .map(|a| oms_command_peer::providers::account_home_sha256(&a.home))
+                            .ok_or_else(|| {
+                                Error::new("strict tuple account is not a registered account")
+                            })?,
+                    ),
+                    _ => None,
+                };
                 let evidence = json!({"schema":1,"profile":policy.profile,
                     "policy_sha256":enumeration.policy_sha256,"outcome":enumeration.outcome,
                     "preference":"declared_order",
                     "selected":{"entry_id":row.entry_id,"tier":row.tier,"index":row.index,
-                        "rank":row.rank,"tuple_sha256":row.tuple_sha256},
+                        "rank":row.rank,"tuple_sha256":row.tuple_sha256,
+                        "account_home_sha256":account_home_sha256},
                     "fallback":position != 0,"skipped":skipped});
                 // The frozen snapshot carries the provenance into the launch
                 // artifact and the durable process receipt.

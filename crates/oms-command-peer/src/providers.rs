@@ -2762,6 +2762,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
                     || s == "OMS_PEER_LEAD_OBSERVATION"
                     || s == "OMS_PEER_LEAD_WRITE"
                     || s == BOUND_TUPLE_ENV
+                    || s == BOUND_ACCOUNT_ENV
                     || s == crate::plan_delegate::MIXED_LAUNCH_KEY
                     || s == "SSH_AUTH_SOCK"
             })
@@ -3358,8 +3359,12 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
 /// bound before launch. Only a strict panel binding sets it; without it every
 /// call keeps its existing routing and fallback behaviour.
 pub const BOUND_TUPLE_ENV: &str = "OMS_PANEL_BOUND_TUPLE";
+/// Environment naming `account_home_sha256` of the registered account home a
+/// strict binding recorded; set exactly when the bound tuple pins an account.
+pub const BOUND_ACCOUNT_ENV: &str = "OMS_PANEL_BOUND_ACCOUNT";
 
 fn panel_bound_tuple() -> Option<String> {
+    // Accepted residual: a same-uid caller can set both markers itself (same-uid trust model).
     (std::env::var_os("OMS_PANEL_DISPATCH").as_deref() == Some(OsStr::new("1")))
         .then(|| std::env::var(BOUND_TUPLE_ENV).ok())
         .flatten()
@@ -3380,6 +3385,58 @@ pub fn bound_tuple_sha256(
     let mut bytes = serde_json::to_vec(&value).unwrap_or_default();
     bytes.push(b'\n');
     format!("{:x}", Sha256::digest(&bytes))
+}
+
+/// Identity of a registered account home: the digest of its canonical path,
+/// so a binding and its launch compare the same resolved directory.
+pub fn account_home_sha256(home: &Path) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(canonical(home).as_os_str().as_bytes())
+    )
+}
+
+/// Bound diagnostic when a panel-bound tuple's call hit capacity; the caller
+/// persists it with the launch's durable record.
+pub fn bound_capacity(result: &Completed) -> Option<String> {
+    panel_bound_tuple().and_then(|bound| capacity_note(&bound, result))
+}
+
+fn capacity_note(bound: &str, result: &Completed) -> Option<String> {
+    capacity(result)
+        .then(|| format!("bound tuple {bound} hit capacity; no fallback under a strict binding"))
+}
+
+/// A pinned bound account must still be the registered account recorded at
+/// binding: an alias that is no longer registered (including `default`, which
+/// would otherwise fall back to the standard home) or now names another home
+/// is refused before any request.
+fn check_bound_account(route: &Route, bound: &str) -> Result<()> {
+    let recorded = std::env::var(BOUND_ACCOUNT_ENV).ok();
+    let (true, Some(recorded)) = (route.account_pinned, &recorded) else {
+        return if route.account_pinned || recorded.is_some() {
+            fail(format!(
+                "bound tuple {bound} account identity does not match the binding; no request was sent"
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    let registry = load_registry(&home_dir()?)?;
+    let entry = registry
+        .get(&route.provider)
+        .and_then(|listed| listed.entries.iter().find(|e| e.id == route.account));
+    match entry {
+        None => fail(format!(
+            "bound tuple {bound} account '{}' is no longer a registered {} account; no request was sent",
+            route.account, route.provider
+        )),
+        Some(entry) if account_home_sha256(&entry.home) != *recorded => fail(format!(
+            "bound tuple {bound} account '{}' no longer resolves to the home recorded at binding; no request was sent",
+            route.account
+        )),
+        Some(_) => Ok(()),
+    }
 }
 
 /// Run a panel-bound tuple verbatim: the route must digest to the bound tuple
@@ -3410,6 +3467,7 @@ fn execute_bound_tuple<P: crate::request_context::Input + ?Sized>(
             "bound tuple {bound} does not match launch tuple {actual}; no request was sent"
         ));
     }
+    check_bound_account(route, bound)?;
     let extra_env = crate::usage::operation_env(extra_env)?;
     let mut result = execute_env_with_output(
         route,
@@ -3422,11 +3480,10 @@ fn execute_bound_tuple<P: crate::request_context::Input + ?Sized>(
         output_mode,
         context,
     )?;
-    if capacity(&result) {
-        result.stderr.extend_from_slice(
-            format!("\nbound tuple {bound} hit capacity; no fallback under a strict binding\n")
-                .as_bytes(),
-        );
+    if let Some(note) = capacity_note(bound, &result) {
+        result
+            .stderr
+            .extend_from_slice(format!("\n{note}\n").as_bytes());
     }
     Ok(result)
 }

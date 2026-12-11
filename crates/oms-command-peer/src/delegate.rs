@@ -1656,6 +1656,8 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     let mut code = 1;
     let mut stalled_secs: Option<u64> = None;
     let mut timeout_secs: Option<u64> = None;
+    // A panel-bound tuple's capacity failure, kept in the durable index row.
+    let mut bound_capacity: Option<String> = None;
     let mut body = header.into_bytes();
     let mut captured = Vec::new();
     let mut written_patch = Vec::new();
@@ -1709,6 +1711,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         outcome_round = round;
         stalled_secs = None;
         timeout_secs = None;
+        bound_capacity = None;
         let mut bound_verifier_failed = false;
         let mut repair_prompt = None;
         worktree.identity(context)?;
@@ -1892,6 +1895,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             };
             code = result.code;
             provider_terminal = result.complete && result.cleanup_complete == Some(true);
+            bound_capacity = providers::bound_capacity(&result);
             // Only an unseeded, non-mixed managed writer's terminal answer field
             // can ask; a seeded repair has already spent the one question. An
             // empty or absent terminal answer asks nothing, whatever it narrated.
@@ -1950,6 +1954,8 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                     )
                     .as_bytes(),
                 );
+            } else if let Some(note) = &bound_capacity {
+                body.extend_from_slice(format!("\n## Diagnostics\n\nerror: {note}\n").as_bytes());
             }
         }
         worktree.identity(context)?;
@@ -2232,6 +2238,9 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         ("admit", "pending".into()),
         ("no_change", no_change.into()),
     ]);
+    if let Some(note) = &bound_capacity {
+        index.set("bound_capacity", note.as_str());
+    }
     if let Some(compiled) = &compiled {
         compiled.index(&mut index);
     }
