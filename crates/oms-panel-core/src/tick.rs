@@ -2839,6 +2839,14 @@ fn wake_json_at(
     if let Some(out) = interrupted(stop) {
         return out;
     }
+    // Pending completion notices go to the current Main without another dispatch;
+    // a repo that never dispatched is left untouched.
+    if repo
+        .join(".oms/artifacts/panel-dispatch/reservations.json")
+        .exists()
+    {
+        let _ = crate::dispatch::retry_room_results(repo, services, stop);
+    }
     let mut env = env(repo, now, host, services, stop);
     // Called inside `lifecycle tick`, which already holds `.oms/tick/last.json`'s lock across the sweep.
     env.sweep_holds_receipt_lock = true;

@@ -43,8 +43,9 @@ pub use model::{
     REPEAT_AFTER, ROLES, SECOND_REMINDER_AFTER, age, member as participant, safe_room_path,
 };
 pub use model::{
-    AttemptRoom, declared_scopes, event_shape, identifier, main_owner_matches, open_questions,
-    overlaps, project, prompt_message, reminder_id, review_ids, unread_messages, visible_to,
+    AttemptRoom, call_notice_text, declared_scopes, event_shape, identifier, main_owner_matches,
+    open_questions, overlaps, project, prompt_message, reminder_id, review_ids, unread_messages,
+    visible_to,
 };
 pub use model::{
     CALL_RESERVE, CARRY_CALLS, CARRY_MESSAGES, MAIN_RESERVE, MAX_CALLS, MAX_HOPS, MAX_MESSAGES,
@@ -148,6 +149,9 @@ pub struct Session {
     pub relay_allowed: bool,
     pub relay_queue: Option<PathBuf>,
     pub agent: String,
+    /// The panel Main attempt this process runs under (`OMS_PANEL_MAIN_ATTEMPT`).
+    /// A participant resumed by another attempt refuses this caller's reads and acks.
+    pub main_attempt: Option<String>,
 }
 impl Session {
     pub fn from_env() -> Self {
@@ -165,6 +169,7 @@ impl Session {
             relay_queue: std::env::var_os("OMS_ROOM_RELAY_QUEUE")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
+            main_attempt: text("OMS_PANEL_MAIN_ATTEMPT"),
             agent: text("OMS_AGENT").unwrap_or_else(|| {
                 if text("CLAUDECODE").is_some() || text("CLAUDE_CODE_ENTRYPOINT").is_some() {
                     "claude".to_owned()

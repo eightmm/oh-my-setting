@@ -220,12 +220,36 @@ pub fn carry_plan(state: &Value, current: Option<&Value>, bounded: bool) -> Resu
         }
         keep = grown;
     };
+    // An unread completion notice outlives its departed call: the `result-<call>`
+    // handoff to a kept parent is replayed between the call's enrollment and
+    // leave, keeping its id, so the parent still reads and acks it once.
+    let orphans: Vec<(Value, Value)> = state
+        .list("messages")
+        .iter()
+        .filter(|m| {
+            let sender = m.text("sender");
+            m.text("id") == format!("result-{sender}")
+                && m.text("message_kind") == "handoff"
+                && !members.contains_key(sender)
+                && !known.contains_key(m.text("id"))
+                && keep.contains(m.text("recipient"))
+                && ids(m.list("pending_for")).contains(m.text("recipient"))
+        })
+        .filter_map(|m| {
+            let call = state
+                .list("participants")
+                .iter()
+                .find(|p| p["participant"] == m["sender"] && p["parent"] == m["recipient"])?;
+            Some((m.clone(), call.clone()))
+        })
+        .collect();
     if bounded
-        && (essential.len() > CARRY_MESSAGES
+        && (essential.len() + orphans.len() > CARRY_MESSAGES
             || keep
                 .iter()
                 .filter(|w| !members[*w].text("parent").is_empty())
                 .count()
+                + orphans.len()
                 > CARRY_CALLS
             || keep
                 .iter()
@@ -431,6 +455,57 @@ pub fn carry_plan(state: &Value, current: Option<&Value>, bounded: bool) -> Resu
             push(&mut writes, e, "Native session rebound", None);
         }
         now.remove("kind");
+    }
+    for (m, call) in orphans {
+        let mut e = obj([
+            ("kind", "join".into()),
+            ("participant", call["participant"].clone()),
+            ("provider", call["provider"].clone()),
+            ("role", call["role"].clone()),
+            ("model", call["model"].clone()),
+            ("label", call["label"].clone()),
+        ]);
+        for k in [
+            "parent",
+            "task_id",
+            "dispatch_role",
+            "purpose",
+            "state",
+            "alias",
+        ] {
+            if let Some(v) = call.get(k)
+                && !v.is_null()
+            {
+                e.set(k, v.clone());
+            }
+        }
+        push(
+            &mut writes,
+            e,
+            format!("Joined: {}", call.text("label")),
+            None,
+        );
+        push(
+            &mut writes,
+            obj([
+                ("kind", "message".into()),
+                ("id", m["id"].clone()),
+                ("sender", m["sender"].clone()),
+                ("recipient", m["recipient"].clone()),
+                ("message_kind", m["message_kind"].clone()),
+            ]),
+            m.text("text"),
+            m["ts"].as_str().map(str::to_owned),
+        );
+        push(
+            &mut writes,
+            obj([
+                ("kind", "leave".into()),
+                ("participant", call["participant"].clone()),
+            ]),
+            "Participant left",
+            None,
+        );
     }
     let mut chosen = chosen.into_values().collect::<Vec<_>>();
     chosen.sort_by_key(|m| m.number("seq"));
