@@ -609,23 +609,66 @@ pub(crate) fn swapped_root(plan: &Plan<'_>, room: &str, who: &str, provider: &st
         history.room.get("successor") == &Value::Null,
         "swapped Main Room was superseded",
     )?;
-    let (swap, _) = swaps(&[&history.room_rows], who)?;
-    let prior = history
-        .room_rows
+    root_lineage(
+        &history.room_rows,
+        &history.events,
+        who,
+        provider,
+        room,
+        &plan.context.panel_main_attempt,
+    )?;
+    membership(plan, &history, who, provider, None, false)
+}
+/// A Main whose participant differs from its attempt holds that participant
+/// through its newest Room lineage event: a `main-swap` to this provider whose
+/// predecessor was released, or an explicit resume `bind` naming this attempt
+/// while every other attempt of the participant has ended.
+fn root_lineage(
+    rows: &[Value],
+    events: &[Value],
+    who: &str,
+    provider: &str,
+    room: &str,
+    attempt: &str,
+) -> Result<()> {
+    let (swap, _) = swaps(&[rows], who)?;
+    let head = rows
         .iter()
         .rev()
         .map(|row| row.get("room_event"))
-        .find(|event| event.text("kind") == "main-swap" && event.text("participant") == who)
+        .find(|event| {
+            event.text("participant") == who
+                && (event.text("kind") == "main-swap"
+                    || event.text("kind") == "bind" && !event.text("attempt").is_empty())
+        })
         .ok_or_else(|| error("swapped Main lacks canonical Room lineage"))?;
-    let related = bindings(&history.events, who, provider, room, &swap)?;
+    let related = bindings(events, who, provider, room, &swap)?;
+    if head.text("kind") == "bind" {
+        let ended = |id: &str| {
+            related
+                .iter()
+                .any(|a| a.text("attempt_id") == id && a.get("terminal") == &Value::Bool(true))
+        };
+        // A carried resume restates its attempt without the replaced one.
+        return require(
+            head.text("attempt") == attempt
+                && related
+                    .iter()
+                    .all(|a| a.text("attempt_id") == attempt || ended(a.text("attempt_id")))
+                && related
+                    .iter()
+                    .any(|a| a.text("attempt_id") == attempt && !ended(attempt))
+                && (head.text("replaces").is_empty() || ended(head.text("replaces"))),
+            "resumed Main lacks verified predecessor release",
+        );
+    }
     require(
-        prior.text("provider") == provider
+        head.text("provider") == provider
             && related.iter().any(|attempt| {
-                attempt.text("attempt_id") == prior.text("attempt") && released(attempt, &swap)
+                attempt.text("attempt_id") == head.text("attempt") && released(attempt, &swap)
             }),
         "swapped Main lacks verified predecessor release",
-    )?;
-    membership(plan, &history, who, provider, None, false)
+    )
 }
 pub(crate) fn owner(
     plan: &Plan<'_>,
@@ -783,4 +826,67 @@ pub(crate) fn read_parent(
         historical,
     )?;
     Ok(active[0].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(raw: &str) -> Vec<Value> {
+        raw.lines()
+            .map(|l| json::parse(l.as_bytes()).unwrap())
+            .collect()
+    }
+    const ROOM: &str = "room-aaaaaaaaaaaa";
+    fn events(previous_ended: bool) -> Vec<Value> {
+        let created = |id: &str, participant: &str| {
+            format!(
+                r#"{{"attempt_id":"{id}","event_type":"attempt.created","provider":"codex","tool":"panel-main","refs":{{"panel_role":"main","panel_room_id":"{ROOM}","panel_owner":"codex","panel_room_participant":"{participant}"}}}}"#
+            )
+        };
+        let moved = |id: &str, to: &str| {
+            format!(
+                r#"{{"attempt_id":"{id}","event_type":"attempt.state_changed","to_state":"{to}"}}"#
+            )
+        };
+        let mut out = vec![created("main-a", "main-a"), moved("main-a", "working")];
+        if previous_ended {
+            out.push(moved("main-a", "done"));
+        }
+        out.extend([created("main-b", "main-a"), moved("main-b", "working")]);
+        lines(&out.join("\n"))
+    }
+    fn rooms(resume: Option<&str>) -> Vec<Value> {
+        let mut rows = vec![
+            r#"{"room_event":{"kind":"join","participant":"main-a","provider":"codex","role":"main"}}"#.to_owned(),
+            r#"{"room_event":{"kind":"bind","participant":"main-a","consumer":"c1"}}"#.to_owned(),
+        ];
+        if let Some(attempt) = resume {
+            rows.push(format!(
+                r#"{{"room_event":{{"kind":"bind","participant":"main-a","consumer":"c1","previous":"c1","attempt":"{attempt}","replaces":"main-a"}}}}"#
+            ));
+        }
+        lines(&rows.join("\n"))
+    }
+
+    #[test]
+    fn resumed_root_is_proven_by_its_resume_bind() {
+        let check = |rows: &[Value], events: &[Value]| {
+            root_lineage(rows, events, "main-a", "codex", ROOM, "main-b").map_err(|e| e.message)
+        };
+        assert_eq!(check(&rooms(Some("main-b")), &events(true)), Ok(()));
+        assert_eq!(
+            check(&rooms(None), &events(true)),
+            Err("swapped Main lacks canonical Room lineage".into())
+        );
+        for (rows, events) in [
+            (rooms(Some("main-c")), events(true)),
+            (rooms(Some("main-b")), events(false)),
+        ] {
+            assert_eq!(
+                check(&rows, &events),
+                Err("resumed Main lacks verified predecessor release".into())
+            );
+        }
+    }
 }

@@ -261,6 +261,510 @@ fn desktop_participant_reader_pages_only_shared_messages() {
 }
 
 #[test]
+fn explicit_main_resume_keeps_the_participant_and_its_mail() {
+    isolated(
+        "explicit_main_resume_keeps_the_participant_and_its_mail",
+        || {
+            let repo = Repo::new();
+            resume_scenario(&repo, "resume-room");
+            late_ack_scenario(&repo, "ack-retry");
+        },
+    );
+}
+fn turn_ids(delta: &Value) -> Vec<String> {
+    delta
+        .list("turns")
+        .iter()
+        .map(|t| t["room_event"].text("id").to_owned())
+        .collect()
+}
+fn session_digest(native: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(native.as_bytes()))[..32].to_owned()
+}
+fn resume_scenario(repo: &Repo, id: &str) {
+    success(run(repo, &["new", "--id", id, "--json"]));
+    for argv in [
+        &[
+            "--participant",
+            "main",
+            "--role",
+            "main",
+            "--native-session",
+            "resume-session-1",
+        ][..],
+        &["--participant", "peer", "--role", "worker"],
+    ] {
+        let base = ["join", "--id", id, "--provider", "codex", "--json"];
+        success(run(repo, &[&base[..], argv].concat()));
+    }
+    for (mid, to) in [("m-unread", "main"), ("m-acked", "main"), ("m-all", "all")] {
+        success(run(
+            repo,
+            &[
+                "send",
+                "--id",
+                id,
+                "--participant",
+                "peer",
+                "--to",
+                to,
+                "--text",
+                "before",
+                "--message-id",
+                mid,
+                "--json",
+            ],
+        ));
+    }
+    let ack = |room: &str, mid: &str| {
+        let argv = [
+            "ack",
+            "--id",
+            room,
+            "--participant",
+            "main",
+            "--message",
+            mid,
+            "--json",
+        ];
+        success(run(repo, &argv));
+    };
+    ack(id, "m-acked");
+    let attempt = |name: &str, terminal: bool, native: &str| oms_command_room::Attempt {
+        attempt_id: name.into(),
+        tool: "panel-main".into(),
+        provider: "codex".into(),
+        state: if terminal { "done" } else { "working" }.into(),
+        terminal,
+        reason_code: None,
+        created_at: String::new(),
+        created_room: id.into(),
+        refs: oms_command_room::value::obj([
+            ("panel_role", "main".into()),
+            ("panel_owner", "codex".into()),
+            ("panel_harness", "codex".into()),
+            ("panel_room_id", id.into()),
+            ("panel_room_participant", "main".into()),
+            ("panel_session_digest", session_digest(native).into()),
+        ]),
+    };
+    let lifecycle = [
+        attempt("main", true, "resume-session-1"),
+        attempt("attempt-2", false, "resume-session-2"),
+    ];
+    let services = FixtureServices(&lifecycle);
+    let resume = || {
+        run_with_services(
+            &args(&[
+                "bind",
+                "--id",
+                id,
+                "--participant",
+                "main",
+                "--native-session",
+                "resume-session-2",
+                "--attempt",
+                "attempt-2",
+                "--json",
+            ]),
+            &repo.0,
+            &STOP,
+            &services,
+        )
+    };
+    let room =
+        oms_command_room::Room::open(&repo.0, Default::default(), &EMPTY, &STOP, false, false)
+            .unwrap();
+    let log = |room_id: &str| fs::read(repo.0.join(format!(".oms/threads/{room_id}.jsonl")));
+    // An interrupted rollover left a provisional copy naming the old binding.
+    let successor = oms_command_room::successor_id(id);
+    let state = oms_command_room::project(&room.records(id).unwrap()).unwrap();
+    room.create(Some(&successor), "Shared work", None, None, Some(id))
+        .unwrap();
+    room.carry(&state, &successor, true).unwrap();
+    // Selection happens before the resume; its delivery must not trust it.
+    let (_, stale) = room.selected(None, Some(id), Some("main")).unwrap();
+    let stale = oms_command_room::participant(&stale.unwrap(), "main")
+        .unwrap()
+        .clone();
+    // A delivery holding the participant lock serializes the resume behind it.
+    let before = log(id).unwrap();
+    let held = room
+        .delivery_lock("main", std::time::Duration::from_secs(5))
+        .unwrap();
+    let busy =
+        oms_command_room::Room::open(&repo.0, Default::default(), &services, &STOP, false, false)
+            .unwrap()
+            .with_deadline(std::time::Instant::now() + std::time::Duration::from_millis(300));
+    let refused = busy
+        .bind(id, "main", "resume-session-2", Some("attempt-2"))
+        .unwrap_err();
+    assert!(
+        refused.message.ends_with("file lock: Busy"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(
+        log(id).unwrap(),
+        before,
+        "a resume interleaved a held delivery"
+    );
+    drop(held);
+    let resumed = success(resume());
+    assert_eq!(resumed.text("kind"), "bind");
+    assert_eq!(resumed.text("replaces"), "main");
+    let after = log(id).unwrap();
+    success(resume());
+    assert_eq!(log(id).unwrap(), after, "a replayed resume appended");
+    assert!(
+        room.deliver(id, "main", &stale, "attempt-2", "", 65536, 50)
+            .unwrap()
+            .is_none(),
+        "the old session's selection delivered after the resume"
+    );
+    let (_, fresh) = room.selected(None, Some(id), Some("main")).unwrap();
+    let fresh = fresh.unwrap();
+    let bound = oms_command_room::participant(&fresh, "main").unwrap();
+    assert_eq!(bound.text("attempt"), "attempt-2");
+    assert_eq!(bound["seq"], bound["initial_seq"], "the enrollment changed");
+    // The previous attempt shares the participant and native session, yet a
+    // selection made after the rebind still delivers nothing to it.
+    for caller in ["main", ""] {
+        assert!(
+            room.deliver(id, "main", bound, caller, "", 65536, 50)
+                .unwrap()
+                .is_none(),
+            "attempt {caller:?} received the resumed Main's mail"
+        );
+    }
+    let (delta, state) = room
+        .deliver(id, "main", bound, "attempt-2", "", 65536, 50)
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn_ids(&delta), ["m-unread", "m-all"]);
+    assert_eq!(state.text("owner"), "main");
+    let (again, _) = room
+        .deliver(
+            id,
+            "main",
+            bound,
+            "attempt-2",
+            delta.text("cursor"),
+            65536,
+            50,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(again.list("turns").is_empty(), "delivered twice");
+    // A second resume moves delivery from attempt-2 to attempt-3 only.
+    success(run(
+        repo,
+        &[
+            "send",
+            "--id",
+            id,
+            "--participant",
+            "peer",
+            "--to",
+            "main",
+            "--text",
+            "after",
+            "--message-id",
+            "m-late",
+            "--json",
+        ],
+    ));
+    let second = [
+        attempt("main", true, "resume-session-1"),
+        attempt("attempt-2", true, "resume-session-2"),
+        attempt("attempt-3", false, "resume-session-3"),
+    ];
+    let shown = |native: &str, lifecycle: &[oms_command_room::Attempt]| {
+        let mains = lifecycle
+            .iter()
+            .map(|a| oms_command_room::ConversationPanelAttempt {
+                room: a.refs.text("panel_room_id"),
+                participant: "main",
+                attempt: &a.attempt_id,
+                terminal: a.terminal,
+            })
+            .collect::<Vec<_>>();
+        room.conversation_main(&session_digest(native), mains)
+            .unwrap()
+            .text("conversationBinding")
+            .to_owned()
+    };
+    // Panel starts attempt-3 before the Room rebinds: the bound attempt-2 has
+    // ended, so a live sibling under the same participant proves nothing.
+    assert_eq!(shown("resume-session-2", &second), "unconfirmed");
+    let rebind = |room_id: &str, attempt: &str, lifecycle: &[oms_command_room::Attempt]| {
+        let native = format!("resume-session-{}", &attempt[8..]);
+        run_with_services(
+            &args(&[
+                "bind",
+                "--id",
+                room_id,
+                "--participant",
+                "main",
+                "--native-session",
+                &native,
+                "--attempt",
+                attempt,
+                "--json",
+            ]),
+            &repo.0,
+            &STOP,
+            &FixtureServices(lifecycle),
+        )
+    };
+    // Operations reads `refs: null` and `refs: ""` on creation as no refs, so
+    // such unrelated attempts name no Room and never void a resume.
+    let roomless = [Value::Null, "".into()].map(|refs| {
+        let created = oms_command_room::value::obj([
+            ("event_type", "attempt.created".into()),
+            ("attempt_id", "worker".into()),
+            ("refs", refs),
+        ]);
+        let projected = oms_command_room::value::obj([
+            ("attempt_id", "worker".into()),
+            ("tool", "delegate".into()),
+            ("provider", "codex".into()),
+            ("state", "working".into()),
+            ("terminal", false.into()),
+            ("refs", oms_command_room::value::obj([])),
+        ]);
+        oms_command_room::Attempt::from_projection_row(&projected, &created).unwrap()
+    });
+    assert!(roomless.iter().all(|a| a.created_room.is_empty()));
+    let with_roomless = second.iter().chain(&roomless).cloned().collect::<Vec<_>>();
+    let rebound = success(rebind(id, "attempt-3", &with_roomless));
+    assert_eq!(rebound.text("replaces"), "attempt-2");
+    let (_, now) = room.selected(None, Some(id), Some("main")).unwrap();
+    let now = now.unwrap();
+    let bound = oms_command_room::participant(&now, "main").unwrap();
+    assert_eq!(bound.text("attempt"), "attempt-3");
+    for caller in ["main", "attempt-2"] {
+        assert!(
+            room.deliver(id, "main", bound, caller, "", 65536, 50)
+                .unwrap()
+                .is_none(),
+            "superseded attempt {caller} received mail"
+        );
+    }
+    let (late, _) = room
+        .deliver(id, "main", bound, "attempt-3", "", 65536, 50)
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn_ids(&late), ["m-unread", "m-all", "m-late"]);
+    let next = room.rollover(id, None).unwrap();
+    assert_eq!(next, successor);
+    let carried = room.status(&next, false).unwrap();
+    assert_eq!(carried.text("owner"), "main");
+    let member = oms_command_room::participant(&carried, "main").unwrap();
+    assert_eq!(member.text("attempt"), "attempt-3");
+    assert_eq!(member.text("consumer"), session_digest("resume-session-3"));
+    let unread = room.updates(&next, "main", "", 65536, 50).unwrap();
+    assert_eq!(
+        turn_ids(&unread),
+        ["m-unread", "m-all", "m-late"],
+        "rollover lost mail"
+    );
+    let sealed = log(&next).unwrap();
+    success(rebind(id, "attempt-3", &second));
+    assert_eq!(
+        log(&next).unwrap(),
+        sealed,
+        "a replay after rollover appended"
+    );
+    for mid in ["m-unread", "m-all", "m-late"] {
+        ack(&next, mid);
+    }
+    assert!(
+        room.updates(&next, "main", "", 65536, 50)
+            .unwrap()
+            .list("turns")
+            .is_empty()
+    );
+    // Plan proves a resume from the current Room alone, so a resume whose
+    // predecessor attempt started before the rollover is refused unwritten.
+    let mut fresh = attempt("attempt-4", false, "resume-session-4");
+    fresh.refs.set("panel_room_id", next.as_str());
+    fresh.created_room = next.clone();
+    let third = [
+        attempt("main", true, "resume-session-1"),
+        attempt("attempt-2", true, "resume-session-2"),
+        attempt("attempt-3", true, "resume-session-3"),
+        fresh,
+    ];
+    // Plan reads each attempt's Room from its creation event, so a later
+    // lifecycle event naming the current Room proves no current-Room start.
+    let relabeled = third
+        .iter()
+        .map(|a| {
+            let created = oms_command_room::value::obj([
+                ("event_type", "attempt.created".into()),
+                ("attempt_id", a.attempt_id.as_str().into()),
+                ("refs", a.refs.clone()),
+            ]);
+            let mut refs = a.refs.clone();
+            refs.set("panel_room_id", next.as_str());
+            let projected = oms_command_room::value::obj([
+                ("attempt_id", a.attempt_id.as_str().into()),
+                ("tool", a.tool.as_str().into()),
+                ("provider", a.provider.as_str().into()),
+                ("state", a.state.as_str().into()),
+                ("terminal", a.terminal.into()),
+                ("refs", refs),
+            ]);
+            oms_command_room::Attempt::from_projection_row(&projected, &created).unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(relabeled[0].created_room, id);
+    assert_eq!(relabeled[3].created_room, next);
+    for lifecycle in [&third[..], &relabeled] {
+        let (before_next, before_old) = (log(&next).unwrap(), log(id).unwrap());
+        let across = rebind(&next, "attempt-4", lifecycle);
+        assert_ne!(across.0, 0, "a resume spanned a rollover");
+        assert!(
+            String::from_utf8_lossy(&across.2).contains("native resume crosses a Room rollover"),
+            "{}",
+            String::from_utf8_lossy(&across.2)
+        );
+        // The rollover above completed, so nothing was left to settle.
+        assert_eq!(log(&next).unwrap(), before_next, "a refused resume wrote");
+        assert_eq!(log(id).unwrap(), before_old, "a refused resume wrote");
+        let kept = room.status(&next, false).unwrap();
+        let kept = oms_command_room::participant(&kept, "main").unwrap();
+        assert_eq!(kept.text("attempt"), "attempt-3");
+        assert_eq!(kept.text("consumer"), session_digest("resume-session-3"));
+    }
+    // Desktop ownership follows the bound attempt: terminal predecessors under
+    // the same participant veto neither the lookup nor the writer-side check,
+    // while the bound attempt's own end still does.
+    let assign = |lifecycle: &[oms_command_room::Attempt]| {
+        run_with_services(
+            &args(&[
+                "desktop-assign",
+                "--id",
+                &next,
+                "--conversation-digest",
+                &session_digest("resume-session-3"),
+                "--request",
+                "4d6acd01-bd18-4567-bf69-ea05fb048b27",
+                "--provider",
+                "claude",
+                "--label",
+                "Find callers",
+                "--text",
+                "task",
+            ]),
+            &repo.0,
+            &STOP,
+            &FixtureServices(lifecycle),
+        )
+    };
+    let ended = [
+        attempt("main", true, "resume-session-1"),
+        attempt("attempt-2", true, "resume-session-2"),
+        attempt("attempt-3", true, "resume-session-3"),
+    ];
+    assert_eq!(shown("resume-session-3", &second), "matched");
+    assert_eq!(shown("resume-session-3", &ended), "unconfirmed");
+    assert_eq!(shown("resume-session-3", &second[..2]), "unconfirmed");
+    assert_eq!(assign(&ended).0, 2, "an ended bound attempt kept ownership");
+    assert_eq!(assign(&second[..2]).0, 2, "a missing bound attempt kept it");
+    let assigned = success(assign(&second));
+    assert_eq!(assigned.text("status"), "assigned");
+    assert!(assigned.flag("fresh"));
+}
+/// A seal must refuse while the successor copy misses predecessor changes.
+fn seal_refused(room: &oms_command_room::Room<'_>, repo: &Repo, id: &str, who: &str, next: &str) {
+    let log = repo.0.join(format!(".oms/threads/{id}.jsonl"));
+    let before = fs::read(&log).unwrap();
+    let seal = oms_command_room::value::obj([
+        ("kind", "successor".into()),
+        ("participant", who.into()),
+        ("target", next.into()),
+    ]);
+    assert!(
+        room.append(id, &seal, "Room continues").is_err(),
+        "seal accepted a stale successor copy"
+    );
+    assert_eq!(fs::read(&log).unwrap(), before);
+}
+/// An acknowledgment landing after a provisional successor copy survives the seal.
+fn late_ack_scenario(repo: &Repo, id: &str) {
+    success(run(repo, &["new", "--id", id, "--json"]));
+    for argv in [
+        &[
+            "--participant",
+            "main",
+            "--role",
+            "main",
+            "--native-session",
+            "ack-session",
+        ][..],
+        &["--participant", "peer", "--role", "worker"],
+    ] {
+        let base = ["join", "--id", id, "--provider", "codex", "--json"];
+        success(run(repo, &[&base[..], argv].concat()));
+    }
+    for (mid, to) in [("m-unread", "main"), ("m-all", "all")] {
+        success(run(
+            repo,
+            &[
+                "send",
+                "--id",
+                id,
+                "--participant",
+                "peer",
+                "--to",
+                to,
+                "--text",
+                "before",
+                "--message-id",
+                mid,
+                "--json",
+            ],
+        ));
+    }
+    let room =
+        oms_command_room::Room::open(&repo.0, Default::default(), &EMPTY, &STOP, false, false)
+            .unwrap();
+    let successor = oms_command_room::successor_id(id);
+    let state = oms_command_room::project(&room.records(id).unwrap()).unwrap();
+    room.create(Some(&successor), "Shared work", None, None, Some(id))
+        .unwrap();
+    room.carry(&state, &successor, true).unwrap();
+    let provisional = room.updates(&successor, "main", "", 65536, 50);
+    assert!(
+        provisional.is_err(),
+        "an uncarried successor delivered mail: {provisional:?}"
+    );
+    success(run(
+        repo,
+        &[
+            "ack",
+            "--id",
+            id,
+            "--participant",
+            "main",
+            "--message",
+            "m-unread",
+            "--json",
+        ],
+    ));
+    seal_refused(&room, repo, id, "main", &successor);
+    let next = room.rollover(id, None).unwrap();
+    let unread = room.updates(&next, "main", "", 65536, 50).unwrap();
+    assert_eq!(
+        turn_ids(&unread),
+        ["m-all"],
+        "an ack after the copy was lost"
+    );
+}
+#[test]
 fn room_lifecycle_and_cursor() {
     isolated("room_lifecycle_and_cursor", || {
         let repo = Repo::new();
@@ -291,6 +795,7 @@ fn room_lifecycle_and_cursor() {
             terminal: true,
             reason_code: None,
             created_at: String::new(),
+            created_room: reserved_room.into(),
             refs: oms_command_room::value::obj([
                 ("panel_harness", "pi".into()),
                 ("panel_role", "main".into()),
@@ -384,6 +889,7 @@ fn room_lifecycle_and_cursor() {
                     .map(|a| oms_command_room::ConversationPanelAttempt {
                         room: a.refs.text("panel_room_id"),
                         participant: a.refs.text("panel_room_participant"),
+                        attempt: &a.attempt_id,
                         terminal: a.terminal,
                     }),
             )
@@ -923,6 +1429,7 @@ fn reviewed_issue_receipts_belong_to_one_main_and_never_dispatch() {
                 terminal: true,
                 reason_code: None,
                 created_at: String::new(),
+                created_room: "issue-room".into(),
                 refs: oms_command_room::value::obj([
                     ("panel_room_id", "issue-room".into()),
                     ("panel_room_participant", "owner".into()),
@@ -1281,6 +1788,7 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
                 terminal: true,
                 reason_code: None,
                 created_at: String::new(),
+                created_room: "ask-room".into(),
                 refs: oms_command_room::value::obj([("panel_room_id", "ask-room".into())]),
             };
             assert_eq!(

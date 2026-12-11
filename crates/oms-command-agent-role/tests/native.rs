@@ -905,6 +905,27 @@ fn routing_defaults_order_and_validation_edges() {
     let bundled: Value =
         serde_json::from_slice(include_bytes!("../../../config/panel-routing.json")).unwrap();
     assert_eq!(apply(&bundled).0, 0);
+    let mut phase2 = baseline.clone();
+    phase2["schema"] = json!(3);
+    phase2["profile"] = json!("phase2");
+    for (tier, entries) in phase2["tiers"].as_object_mut().unwrap() {
+        for (index, entry) in entries.as_array_mut().unwrap().iter_mut().enumerate() {
+            entry["id"] = json!(format!("{tier}-{index}"));
+        }
+    }
+    assert_eq!(apply(&phase2).0, 0);
+    let mut schema3 = phase2.clone();
+    schema3.as_object_mut().unwrap().remove("profile");
+    assert_eq!(apply(&schema3).0, 0);
+    let mut bad_profile = phase2.clone();
+    bad_profile["tiers"]["deep"][2]["model"] = json!("gemini-pro-orchestrator-argon");
+    assert_ne!(apply(&bad_profile).0, 0);
+    let mut duplicate_id = phase2.clone();
+    duplicate_id["tiers"]["deep"][0]["id"] = duplicate_id["tiers"]["routine"][0]["id"].clone();
+    assert_ne!(apply(&duplicate_id).0, 0);
+    let mut misplaced_profile = baseline.clone();
+    misplaced_profile["profile"] = json!("phase2");
+    assert_ne!(apply(&misplaced_profile).0, 0);
     let mut data = baseline.clone();
     data["tiers"]["routine"][2]
         .as_object_mut()
@@ -915,7 +936,7 @@ fn routing_defaults_order_and_validation_edges() {
     assert!(!String::from_utf8_lossy(&default_effort.1).contains("model_reasoning_effort ="));
     for (pointer, replacement, message) in [
         ("", json!([]), "unsupported panel routing policy"),
-        ("/schema", json!(3), "unsupported panel routing policy"),
+        ("/schema", json!(4), "unsupported panel routing policy"),
         (
             "/auto_review",
             json!(true),

@@ -4015,17 +4015,21 @@ fn run_native(
     if auto_orchestrators {
         start_args.extend(["--ref".into(), "panel_auto_orchestrators=1".into()]);
     }
-    if let Some(replacement) = &replacement {
-        start_args.extend([
-            "--ref".into(),
-            format!("panel_room_participant={}", replacement.member),
-        ]);
+    // A resume keeps the bound Room participant, like a replacement does.
+    if let Some(member) = replacement
+        .as_ref()
+        .map(|record| &record.member)
+        .or(replaces.as_ref())
+    {
+        start_args.extend(["--ref".into(), format!("panel_room_participant={member}")]);
     }
     session_lock.check()?;
     let attempt = event_id(repo, &start_args, services, stop)?;
     let member = replacement
         .as_ref()
-        .map_or(attempt.as_str(), |record| record.member.as_str())
+        .map(|record| record.member.as_str())
+        .or(replaces.as_deref())
+        .unwrap_or(attempt.as_str())
         .to_owned();
 
     let mut join_args = vec![
@@ -4048,10 +4052,15 @@ fn run_native(
     if let Some(sid) = &native_session {
         join_args.extend(["--native-session", sid]);
     }
-    if let Some(previous) = replaces.as_deref() {
-        join_args.extend(["--replaces", previous]);
-    }
     join_args.push("--json");
+    // An explicit resume rebinds the same participant to this attempt.
+    if replaces.is_some() {
+        join_args = vec!["bind", "--id", &room_id, "--participant", &member];
+        if let Some(sid) = &native_session {
+            join_args.extend(["--native-session", sid]);
+        }
+        join_args.extend(["--attempt", &attempt, "--json"]);
+    }
     if replacement.is_none()
         && let Err(err) = services
             .command(
@@ -7655,13 +7664,25 @@ pub(crate) mod native_lifecycle_contract {
                 &AtomicBool::new(false),
             )
             .map_err(error)?;
-            let (_, projection) = oms_command_operations::load_projection(repo).map_err(error)?;
+            let (events, projection) =
+                oms_command_operations::load_projection(repo).map_err(error)?;
+            let parse = |row: &oms_command_operations::value::V| {
+                let raw = row.json(false).map_err(error)?;
+                oms_command_room::value::parse(&raw, oms_command_room::MAX_ROW)
+            };
+            let created = events
+                .iter()
+                .filter(|e| e.get("event_type").text() == Some("attempt.created"))
+                .map(|e| parse(e).map(|e| (e.text("attempt_id").to_owned(), e)))
+                .collect::<oms_command_room::Result<std::collections::BTreeMap<_, _>>>()?;
             let attempts = projection
                 .iter()
                 .map(|row| {
-                    let raw = row.json(false).map_err(error)?;
-                    let row = oms_command_room::value::parse(&raw, oms_command_room::MAX_ROW)?;
-                    oms_command_room::Attempt::from_projection_row(&row)
+                    let row = parse(row)?;
+                    let creation = created.get(row.text("attempt_id")).ok_or_else(|| {
+                        oms_command_room::Error::new("native attempt creation unproven")
+                    })?;
+                    oms_command_room::Attempt::from_projection_row(&row, creation)
                 })
                 .collect::<oms_command_room::Result<Vec<_>>>()?;
             Ok(Box::new(RoomOperations {
@@ -9705,16 +9726,24 @@ exec /bin/sleep 30
             let rows = core.records(&room_id).unwrap();
             let state = oms_command_room::project(&rows).unwrap();
             let members = state.list("participants");
-            assert_eq!(members.len(), 2);
-            assert!(!members[0].flag("joined"));
-            assert!(members[1].flag("joined"));
-            assert_eq!(state["owner"], members[1]["participant"]);
-            core.updates(&room_id, members[1].text("participant"), "", 65536, 200)
+            let main = last_main(&repo, &svc);
+            let attempt = main["attempt_id"].as_str().unwrap();
+            // The resume keeps the participant, its enrollment and ownership.
+            assert_eq!(members.len(), 1);
+            assert!(members[0].flag("joined"));
+            assert_eq!(state["owner"], members[0]["participant"]);
+            assert_eq!(
+                main["refs"]["panel_room_participant"].as_str(),
+                Some(members[0].text("participant"))
+            );
+            assert_eq!(members[0].text("attempt"), attempt);
+            assert_eq!(members[0]["seq"], members[0]["initial_seq"]);
+            core.updates(&room_id, members[0].text("participant"), "", 65536, 200)
                 .unwrap();
             let resumed = rows
                 .iter()
                 .rev()
-                .find(|r| r["room_event"].text("kind") == "main-resume")
+                .find(|r| r["room_event"].text("kind") == "bind")
                 .unwrap();
             let before = fs::read(repo.join(format!(".oms/threads/{room_id}.jsonl"))).unwrap();
             assert!(
@@ -9723,15 +9752,8 @@ exec /bin/sleep 30
                     .unwrap()
                     .0
             );
-            assert_eq!(
-                fs::read(repo.join(format!(".oms/threads/{room_id}.jsonl"))).unwrap(),
-                before
-            );
             let mut changed = resumed["room_event"].clone();
-            changed.set("kind", "join");
-            assert!(oms_command_room::event_shape(&changed).is_err());
-            changed.set("kind", "main-resume");
-            changed.set("label", "changed resume payload");
+            changed.set("attempt", "unproven-attempt");
             assert!(core.append(&room_id, &changed, "changed resume").is_err());
             assert_eq!(
                 fs::read(repo.join(format!(".oms/threads/{room_id}.jsonl"))).unwrap(),
@@ -9739,12 +9761,12 @@ exec /bin/sleep 30
             );
             let successor = core.rollover(&room_id, None).unwrap();
             let carried = core.status(&successor, false).unwrap();
-            assert!(
-                carried
-                    .list("participants")
-                    .iter()
-                    .any(|p| p["participant"] == members[1]["participant"] && p.flag("joined"))
-            );
+            assert!(carried.list("participants").iter().any(|p| {
+                p["participant"] == members[0]["participant"]
+                    && p.flag("joined")
+                    && p.text("attempt") == attempt
+            }));
+            assert_eq!(carried["owner"], members[0]["participant"]);
         }
         let rows = usage_rows(&repo);
         let finished = rows.last().unwrap();

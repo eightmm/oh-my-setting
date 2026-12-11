@@ -30,21 +30,41 @@ producer while holding its writer lock, in original creation order; the guard
 also checks the snapshot before room publication. Shared-state resolution uses
 the same explicit state-root contract as the control plane.
 
-`join --replaces PARTICIPANT --native-session ID` is an explicit Main resume.
-Under one Room append lock it validates the previous joined Main, the same
-provider/session digest, a terminal exact previous lifecycle and a fresh working
-Main lifecycle in original creation order. The operations guard remains pinned
-through publication. Both lifecycles must name this Room and native session.
-Joined descendants refuse replacement so their parent and scope blockers remain
-intact. One `main-resume` event marks the previous participant left and enrolls the new
-attempt; replay is idempotent. This release proof grants no usage settlement,
-whole-tree cleanup, team admission or publication authority. Historical joins
-without `replaces` retain their existing interpretation. The new event kind makes
-older writers refuse the log rather than silently retain two joined owners.
+`bind --participant MAIN --native-session ID --attempt ATTEMPT` is an explicit
+Main resume. It keeps the participant, its enrollment, ownership, scopes and
+acknowledgments, and only rebinds the native session to the working panel
+attempt. Under the participant's delivery lock and then the Room append lock it
+validates the current binding, the exact terminal previous attempt and one newer
+working attempt for this participant, Room and provider, each with its session
+digest. The operations guard remains pinned through publication. Joined
+descendants refuse the resume, and so does any attempt of this Main started in a
+sealed predecessor Room: a resume never spans a rollover; launch a fresh Main or
+use `oms panel --swap-main PROVIDER`. Unread mail then reaches the resumed attempt once,
+acknowledged mail stays consumed, and the previous attempt delivers nothing even
+though it shares the participant and native session. Replay is idempotent and a
+rollover carries the binding. Desktop ownership then follows the bound attempt
+alone: its terminal predecessors do not veto, while its own end or absence does,
+and a newer attempt started before the rebind proves nothing. Plan accepts the
+resume `bind` as the participant's canonical lineage within one Room. This
+release proof grants no usage settlement, whole-tree cleanup, team admission or
+publication authority. Stored `main-resume` events, which moved the Main to a new
+participant, stay readable; new ones are refused.
+
+Delivery reads one fresh snapshot of the resolved Room. `deliver` rechecks the
+selected participant's enrollment, native consumer, provider, role and resumed
+attempt there and withholds delivery, without a cursor, when any changed or when
+a resumed participant is bound to an attempt other than the caller's own
+`OMS_PANEL_MAIN_ATTEMPT`. The hook holds the participant's delivery lock from that
+snapshot through cursor publication. Locks are always taken in one order: the
+session cursor lock, then the participant delivery lock, then the Room writer
+lock. Normal delivery settles a sealed rollover first and refuses an
+uncarried successor; `show --exact` still reads it. A rollover seals only after
+the successor reflects the predecessor as read under its writer lock.
 
 Room publication uses the existing native Codex/Claude notification producers.
 Codex targets its saved receiver; Claude requires the enrolled recipient and
-explicit `--wakeup` authority. Submission, uncertainty, turn identity, persistence
+explicit `--wakeup` authority, and its intent rechecks the captured native
+receiver under the append lock. Submission, uncertainty, turn identity, persistence
 and UI-observation fields pass through unchanged. An acknowledgment is not proof
 that an agent consumed the text or that the user approved it. The library's
 `LocalServices` defaults, and a bare binary without validated source metadata,
