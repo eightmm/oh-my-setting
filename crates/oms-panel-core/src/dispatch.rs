@@ -2520,7 +2520,12 @@ mod tests {
             room(&[&base[..], argv].concat());
         }
         let registry = repo.join(".oms/artifacts/panel-dispatch/reservations.json");
-        std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+        // Lock roots must not be group-writable whatever the caller's umask.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(registry.parent().unwrap())
+            .unwrap();
         std::fs::write(
             &registry,
             serde_json::to_vec(&json!({"schema":1,"calls":{"w1":{

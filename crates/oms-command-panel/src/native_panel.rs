@@ -9738,8 +9738,21 @@ exec /bin/sleep 30
             );
             assert_eq!(members[0].text("attempt"), attempt);
             assert_eq!(members[0]["seq"], members[0]["initial_seq"]);
-            core.updates(&room_id, members[0].text("participant"), "", 65536, 200)
-                .unwrap();
+            // Mail reads fence on the reader's own attempt.
+            oms_command_room::Room::open(
+                &repo,
+                oms_command_room::Session {
+                    main_attempt: Some(attempt.into()),
+                    ..Default::default()
+                },
+                &svc,
+                &stop,
+                false,
+                false,
+            )
+            .unwrap()
+            .updates(&room_id, members[0].text("participant"), "", 65536, 200)
+            .unwrap();
             let resumed = rows
                 .iter()
                 .rev()

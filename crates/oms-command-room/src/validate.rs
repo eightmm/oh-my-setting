@@ -781,7 +781,16 @@ impl Room<'_> {
                 }
             }
             "received" => {
-                member(&state, e.text("participant"))?;
+                let reader = member(&state, e.text("participant"))?;
+                // The same fence as delivery: after a resume only the bound attempt acks.
+                if !carry.active()
+                    && !reader["attempt"].is_null()
+                    && Some(reader.text("attempt")) != self.session.main_attempt.as_deref()
+                {
+                    return Err(Error::new(
+                        "participant is resumed by another Main attempt; this attempt cannot acknowledge its mail",
+                    ));
+                }
                 let mids = strings(&e["messages"])?;
                 if mids.is_empty() || mids.len() > 200 {
                     return Err(Error::new("ack requires bounded message ids"));

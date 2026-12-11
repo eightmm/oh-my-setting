@@ -65,12 +65,16 @@ Call completion reaches Main as mail. `record_call_result` appends the
 panel's sealed `call-result` and, in the same locked batch, a `result-<call>`
 handoff from the call to its parent Main whose text (`Call exit=N task=...
 verify=... artifact=...`) derives only from that event. Replaying the sealed
-event appends nothing, so the panel's pending retry (next dispatch or lifecycle
-tick) delivers once after a kill between seal and append. Ordinary delivery
-fencing then picks the reader: a resumed attempt, never its predecessor, and
-after a rollover the successor's Main, never the sealed Room. The notice stays
-unread, and the call's status `read` false, until Main acks it. A call whose
-parent has left keeps only the structured result.
+event appends nothing, so the panel's pending retry (next dispatch, or a
+lifecycle tick that runs the wake callback) delivers once after a kill between
+seal and append. Ordinary delivery fencing then picks the reader: a resumed
+attempt, never its predecessor, and after a rollover the successor's Main,
+never the sealed Room. `updates` and `ack` apply the same fence with the
+caller's `OMS_PANEL_MAIN_ATTEMPT`. The notice stays unread, and the call's
+status `read` false, until Main acks it; a rollover carries it under the same
+id even after the call left (replayed as join, notice, leave), and a reader
+whose cursor already passed it in the predecessor does not get it again. A
+call whose parent has left keeps only the structured result.
 
 Room publication uses the existing native Codex/Claude notification producers.
 Codex targets its saved receiver; Claude requires the enrolled recipient and

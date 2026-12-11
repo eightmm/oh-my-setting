@@ -174,28 +174,52 @@ impl Room<'_> {
             Err(e) => return Err(e),
         };
         // A resumed participant delivers only to the attempt it is bound to now;
-        // a previous attempt sharing the native session gets nothing.
-        if binding.is_some_and(|(b, attempt)| {
-            [
-                "participant",
-                "seq",
-                "consumer",
-                "provider",
-                "role",
-                "attempt",
-            ]
-            .iter()
-            .any(|k| b[*k] != p[*k])
-                || !p["attempt"].is_null() && p.text("attempt") != attempt
-        }) {
+        // a previous attempt sharing the native session gets nothing. Without a
+        // selected binding the fence is this process's own attempt.
+        let attempt = binding.map_or(self.session.main_attempt.as_deref().unwrap_or(""), |b| b.1);
+        if !p["attempt"].is_null() && p.text("attempt") != attempt
+            || binding.is_some_and(|(b, _)| {
+                [
+                    "participant",
+                    "seq",
+                    "consumer",
+                    "provider",
+                    "role",
+                    "attempt",
+                ]
+                .iter()
+                .any(|k| b[*k] != p[*k])
+            })
+        {
             return Ok(None);
         }
         let mut after = after;
+        // Carried mail keeps its id, so a predecessor cursor still names what
+        // this reader already passed; the successor withholds those messages.
+        let mut seen = BTreeSet::new();
         if !after.is_empty()
             && let Some(old) = cursor_room(after)
             && old != id
             && self.predecessors(&id, true)?.contains(&old)
         {
+            let source = self.snapshot(&old)?;
+            if let Ok(at) = offset(&source, after) {
+                let joined = member(&project(&source.rows)?, who)
+                    .map(|p| p.number("seq"))
+                    .ok();
+                seen.extend(
+                    source
+                        .rows
+                        .iter()
+                        .zip(&source.ranges)
+                        .filter(|(r, range)| {
+                            range.end <= at
+                                && r["room_event"].text("kind") == "message"
+                                && joined.is_none_or(|seq| visible_to(r, who, seq))
+                        })
+                        .map(|(r, _)| r["room_event"].text("id").to_owned()),
+                );
+            }
             self.notices.borrow_mut().push(format!(
                 "room: {old} continues as {id}; reading unread mail from its start"
             ));
@@ -219,7 +243,11 @@ impl Room<'_> {
             .map(|m| m.text("id"))
             .collect();
         let unread = unread_messages(state, who)?;
-        let unread: BTreeSet<_> = unread.iter().map(|m| m.text("id")).collect();
+        let unread: BTreeSet<_> = unread
+            .iter()
+            .map(|m| m.text("id"))
+            .filter(|mid| !seen.contains(*mid))
+            .collect();
         let at = snapshot
             .rows
             .iter()
