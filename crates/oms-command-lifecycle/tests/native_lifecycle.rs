@@ -5032,6 +5032,46 @@ esac
             "{failed_body}"
         );
 
+        // A cancelled maintenance step (an interrupted installer retry) stops
+        // the public sweep with 130: no GC or wake work, prior receipt kept.
+        struct CancelledMaintenanceHost<'a>(&'a NativeServices);
+        impl Services for CancelledMaintenanceHost<'_> {
+            fn tick_maintenance(&self, _: &Path, _: &Path, _: &AtomicBool) -> Output {
+                (130, Vec::new(), b"installation interrupted\n".to_vec())
+            }
+            fn refresh_catalogs(&self, preview: bool, source: &Path, stop: &AtomicBool) -> Output {
+                self.0.refresh_catalogs(preview, source, stop)
+            }
+            fn garbage_collect(&self, _: &Path, _: &AtomicBool) -> Output {
+                panic!("a cancelled sweep must not collect garbage")
+            }
+            fn wake_idle_main(&self, _: bool, _: &Path, _: &AtomicBool) -> Output {
+                panic!("a cancelled sweep must not wake a main")
+            }
+        }
+        let schedules = source.join(".oms/tick/schedules.jsonl");
+        let had_schedules = schedules.exists();
+        if !had_schedules {
+            fs::write(&schedules, b"").unwrap();
+        }
+        let last = fs::read(source.join(".oms/tick/last.json")).unwrap();
+        let cancelled = call(
+            "tick",
+            &["run", "--repo", source.to_str().unwrap()],
+            &source,
+            &CancelledMaintenanceHost(&host),
+        );
+        if !had_schedules {
+            fs::remove_file(&schedules).unwrap();
+        }
+        assert_eq!(
+            cancelled.0,
+            130,
+            "{}",
+            String::from_utf8_lossy(&cancelled.2)
+        );
+        assert_eq!(fs::read(source.join(".oms/tick/last.json")).unwrap(), last);
+
         // Duplicate event_id in shared.md fails the sweep.
         let shared = source.join(".oms/memory/shared.md");
         let clean_shared = fs::read(&shared).unwrap();

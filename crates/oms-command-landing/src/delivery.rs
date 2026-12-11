@@ -101,24 +101,58 @@ fn private_store(directory: &Path) -> Result<Option<oms_safe_fs::Root>> {
     }
 }
 
-/// Replace (`old`) or create the record, or remove it (`new` is `None`),
-/// under its file lock and the store's private custody.
+const RECORD_BYTES: usize = 64 * 1024;
+
+fn record_read(missing_ok: bool) -> oms_safe_fs::ByteReadOptions {
+    oms_safe_fs::ByteReadOptions {
+        missing_ok,
+        max_bytes: RECORD_BYTES,
+    }
+}
+
+/// The record's bytes and descriptor identity; `None` identity when absent
+/// and `missing_ok`.
+fn read_record(
+    store: &oms_safe_fs::Root,
+    missing_ok: bool,
+) -> std::result::Result<(Vec<u8>, Option<rustix::fs::Stat>), oms_safe_fs::ByteError> {
+    store.read_no_follow_checked(Path::new(PENDING_INSTALL), record_read(missing_ok), |_| {
+        Ok::<(), oms_safe_fs::ByteError>(())
+    })
+}
+
+/// Replace or create the record (`new`), or remove it (`None`), under its
+/// file lock in `store`. With `seen`, the record must still be those bytes in
+/// that same file. Cancellation after the lock, before the unlink or before
+/// the replacement is published returns 130 with the record byte-identical.
 fn mutate_record(
+    store: &oms_safe_fs::Root,
     directory: &Path,
-    old: Option<&[u8]>,
+    seen: Option<(&[u8], &rustix::fs::Stat)>,
     new: Option<&[u8]>,
     interrupted: &AtomicBool,
 ) -> Result<()> {
     let _guard = storage::lock(&directory.join(PENDING_INSTALL), interrupted)?;
-    let root =
-        private_store(directory)?.ok_or_else(|| Error::new(2, "private land store unavailable"))?;
+    crate::check(interrupted)?;
+    let (current, identity) = read_record(store, true)
+        .map_err(|e| Error::new(2, format!("unsafe pending installation: {e:?}")))?;
+    if let Some((bytes, validated)) = seen
+        && (current != bytes
+            || !identity
+                .is_some_and(|s| (s.st_dev, s.st_ino) == (validated.st_dev, validated.st_ino)))
+    {
+        return Err(Error::new(2, "pending installation changed; kept"));
+    }
     let Some(bytes) = new else {
-        return match rustix::fs::unlinkat(
-            root.pinned_private_directory()
-                .map_err(|e| Error::new(2, format!("land store changed: {e:?}")))?,
-            PENDING_INSTALL,
-            rustix::fs::AtFlags::empty(),
-        ) {
+        if identity.is_none() {
+            return Ok(());
+        }
+        let directory = store
+            .pinned_private_directory()
+            .map_err(|e| Error::new(2, format!("land store changed: {e:?}")))?;
+        crate::check(interrupted)?;
+        return match rustix::fs::unlinkat(directory, PENDING_INSTALL, rustix::fs::AtFlags::empty())
+        {
             Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
             Err(e) => Err(Error::new(
                 2,
@@ -126,26 +160,37 @@ fn mutate_record(
             )),
         };
     };
-    root.atomic_mutate(
-        Path::new(PENDING_INSTALL),
-        oms_safe_fs::MutationOptions {
-            read: oms_safe_fs::ByteReadOptions {
-                missing_ok: old.is_none(),
-                max_bytes: 64 * 1024,
+    let cancelled = || interrupted.load(std::sync::atomic::Ordering::Acquire);
+    store
+        .atomic_mutate_checked(
+            Path::new(PENDING_INSTALL),
+            oms_safe_fs::MutationOptions {
+                read: record_read(identity.is_none()),
+                max_output: RECORD_BYTES,
+                expected_exists: Some(identity.is_some()),
+                ..Default::default()
             },
-            max_output: 64 * 1024,
-            expected_exists: Some(old.is_some()),
-            ..Default::default()
-        },
-        |current| -> std::result::Result<Vec<u8>, String> {
-            if current != old.unwrap_or_default() {
-                return Err("pending installation changed".into());
+            |now| -> std::result::Result<Vec<u8>, String> {
+                if now != current {
+                    return Err("pending installation changed".into());
+                }
+                Ok(bytes.to_vec())
+            },
+            || {
+                if cancelled() {
+                    Err("interrupted".into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .map(|_| ())
+        .map_err(|e| match e {
+            oms_safe_fs::MutationError::Transform(_) if cancelled() => {
+                Error::new(130, "interrupted; pending installation kept")
             }
-            Ok(bytes.to_vec())
-        },
-    )
-    .map(|_| ())
-    .map_err(|e| Error::new(2, format!("pending installation not saved: {e:?}")))
+            e => Error::new(2, format!("pending installation not saved: {e:?}")),
+        })
 }
 
 fn install_record(
@@ -177,28 +222,12 @@ pub fn pending_install_path(repo: &Path, interrupted: &AtomicBool) -> Result<Pat
 fn record_pending_install(r: &Run<'_>, sha: &str) -> Option<String> {
     let record = install_record(sha, r.remote, r.target, r.destination, epoch(), 0);
     let written = (|| {
-        let old = private_store(r.directory)?
-            .map(|root| -> Result<Option<Vec<u8>>> {
-                match root.pinned_metadata(OsStr::new(PENDING_INSTALL)) {
-                    Ok((_, None)) => Ok(None),
-                    Ok((_, Some(_))) => root
-                        .read_no_follow(
-                            Path::new(PENDING_INSTALL),
-                            oms_safe_fs::ByteReadOptions {
-                                missing_ok: false,
-                                max_bytes: 64 * 1024,
-                            },
-                        )
-                        .map(Some)
-                        .map_err(|e| Error::new(2, format!("unsafe pending installation: {e:?}"))),
-                    Err(e) => Err(Error::new(2, format!("land store changed: {e:?}"))),
-                }
-            })
-            .transpose()?
-            .flatten();
+        let store = private_store(r.directory)?
+            .ok_or_else(|| Error::new(2, "private land store unavailable"))?;
         mutate_record(
+            &store,
             r.directory,
-            old.as_deref(),
+            None,
             Some(&record.json(false)?),
             r.c.interrupted,
         )
@@ -212,6 +241,8 @@ fn record_pending_install(r: &Run<'_>, sha: &str) -> Option<String> {
 /// merge commit that is still the live target tip with full CI. Cancellation,
 /// including an installer exit 130, returns 130 and leaves the record
 /// byte-identical; so does an installer whose supervision did not complete.
+/// Only a definitely invalid record is deleted: one that cannot be read
+/// safely is kept and reported, with no attempt counted.
 pub fn retry_pending_install(
     repo: &Path,
     source: &Path,
@@ -244,18 +275,19 @@ pub fn retry_pending_install(
         Err(oms_lock::Error::Busy) => return Ok(()),
         Err(e) => return Err(Error::new(e.exit_code(), e.to_string())),
     };
-    let observed = store.read_no_follow(
-        Path::new(PENDING_INSTALL),
-        oms_safe_fs::ByteReadOptions {
-            missing_ok: false,
-            max_bytes: 64 * 1024,
-        },
-    );
-    let outcome = match &observed {
-        Ok(raw) => decide(&root, &git, raw, source, interrupted, services),
-        // Wrong owner, mode, link count or kind: never trusted, never installed.
-        Err(_) => Ok(Next::Delete),
+    let (raw, identity) = match read_record(&store, false) {
+        Ok((raw, Some(identity))) => (raw, identity),
+        Ok((_, None)) | Err(oms_safe_fs::ByteError::Missing) => return Ok(()),
+        // Wrong owner, mode, link count or kind, an I/O error or a changed
+        // identity proves nothing about the record: keep it, never install.
+        Err(e) => {
+            return Err(Error::new(
+                2,
+                format!("pending installation unreadable; kept: {e:?}"),
+            ));
+        }
     };
+    let outcome = decide(&root, &git, &raw, source, interrupted, services);
     // Decide first; mutate only once cancellation is ruled out.
     let outcome = match outcome {
         Err(e) if e.code == 130 || interrupted.load(std::sync::atomic::Ordering::Acquire) => {
@@ -264,12 +296,14 @@ pub fn retry_pending_install(
         other => other?,
     };
     crate::check(interrupted)?;
+    let seen = Some((raw.as_slice(), &identity));
     match outcome {
         Next::Wait => Ok(()),
-        Next::Delete => mutate_record(&directory, None, None, interrupted),
+        Next::Delete => mutate_record(&store, &directory, seen, None, interrupted),
         Next::Replace(record) => mutate_record(
+            &store,
             &directory,
-            observed.as_deref().ok(),
+            seen,
             Some(&record.json(false)?),
             interrupted,
         ),
@@ -326,12 +360,43 @@ fn decide(
     if recorded > now || now - recorded > INSTALL_RECORD_DAYS * 86_400 {
         return Ok(Next::Delete);
     }
-    if !git.succeeds(&["check-ref-format", &format!("refs/heads/{target}")])? {
+    // Only Git's definite answers retire the record: an invalid name (exit 1),
+    // a changed destination, or a remote `git remote` no longer lists (Git
+    // before 2.30 reports a missing one as a generic 128). Exit 130 is
+    // cancellation; any other failure keeps the record.
+    let run = |args: &[&str]| -> Result<crate::git::Execution> {
+        let out = git.output(&args.iter().map(OsStr::new).collect::<Vec<_>>(), None, &[])?;
+        if out.code == 130 {
+            return Err(Error::new(130, "Git interrupted"));
+        }
+        Ok(out)
+    };
+    let kept = |what: &str, code: i32| {
+        Error::new(
+            code,
+            format!("Git {what} failed; pending installation kept"),
+        )
+    };
+    match run(&["check-ref-format", &format!("refs/heads/{target}")])?.code {
+        0 => {}
+        1 => return Ok(Next::Delete),
+        code => return Err(kept("check-ref-format", code)),
+    }
+    let url = run(&["remote", "get-url", "--push", "--all", &remote])?;
+    if url.code != 0 {
+        let names = run(&["remote"])?;
+        if names.code != 0
+            || names
+                .stdout
+                .split(|b| *b == b'\n')
+                .any(|name| name == remote.as_bytes())
+        {
+            return Err(kept("remote get-url", url.code));
+        }
         return Ok(Next::Delete);
     }
-    match git.text(&["remote", "get-url", "--push", "--all", &remote]) {
-        Ok(url) if url == destination => {}
-        _ => return Ok(Next::Delete),
+    if String::from_utf8_lossy(&url.stdout).trim_end_matches(['\n', '\r']) != destination {
+        return Ok(Next::Delete);
     }
     let live = || crate::review::remote_tip(git, &destination, &target);
     if live()?.as_deref() != Some(sha.as_str()) {

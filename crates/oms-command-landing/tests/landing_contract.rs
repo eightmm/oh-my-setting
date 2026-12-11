@@ -8180,8 +8180,36 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
         let r = retry(&repo, &[("OMS_CT_INSTALL_RC", "130")]);
         assert_eq!(r.0, 130, "{r:?}");
         assert_eq!(fs::read(&record).unwrap(), counted);
-        // A foreign field, a shared mode or an age past seven days is deleted
-        // without installing; a third failed attempt deletes after installing.
+        // So is a cancelled destination lookup, never a changed destination.
+        let shim = iso.home.path().join("shim");
+        fs::create_dir_all(&shim).unwrap();
+        fs::write(
+            shim.join("git"),
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *' remote get-url '*) exit 130;; esac\nexec '{}' \"$@\"\n",
+                iso.bin.join("git").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(shim.join("git"), fs::Permissions::from_mode(0o700)).unwrap();
+        strip_group_world_write(&shim);
+        let path = format!("{}:{}", shim.display(), iso.bin.display());
+        let before = installed();
+        let r = retry(&repo, &[("PATH", &path)]);
+        assert_eq!(r.0, 130, "{r:?}");
+        assert_eq!(fs::read(&record).unwrap(), counted);
+        assert_eq!(installed(), before);
+        // A record that cannot be read safely (a shared mode) is kept and
+        // reported, never installed or counted.
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
+        let r = retry(&repo, &[("OMS_CT_INSTALL_RC", "2")]);
+        assert_eq!(r.0, 2, "{r:?}");
+        assert!(r.2.contains("kept"), "{r:?}");
+        assert_eq!(fs::read(&record).unwrap(), counted);
+        assert_eq!(installed(), before);
+        // A foreign field, a removed remote, a changed destination or an age
+        // past seven days is deleted without installing; a third failed
+        // attempt deletes after installing.
         let variant = |key: &str, value: V| {
             let mut v = pending.clone();
             v.set(key, value);
@@ -8194,7 +8222,8 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
             - 8 * 86_400;
         for (bytes, mode) in [
             (variant("extra", 1usize.into()), 0o600),
-            (saved.clone(), 0o644),
+            (variant("remote", "gone".into()), 0o600),
+            (variant("destination", "file:///changed.git".into()), 0o600),
             (variant("recorded", V::Num(aged.to_string())), 0o600),
             (variant("attempts", 2usize.into()), 0o600),
         ] {
