@@ -989,6 +989,16 @@ impl Room<'_> {
                     .unwrap_or(false)
         };
         let attempts = read.attempts();
+        // Plan proves a resumed Main from attempts of the current Room alone,
+        // so a resume never spans a rollover.
+        if attempts
+            .iter()
+            .any(|a| owns(a) && a.refs.text("panel_room_id") != state.text("id"))
+        {
+            return Err(Error::new(
+                "native resume crosses a Room rollover; launch a fresh Main or use oms panel --swap-main PROVIDER to hand off the main",
+            ));
+        }
         let exact = |attempt: &str, terminal: bool, digest: &str| {
             attempts.iter().position(|a| {
                 a.attempt_id == attempt

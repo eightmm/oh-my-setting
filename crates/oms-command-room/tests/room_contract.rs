@@ -456,41 +456,13 @@ fn resume_scenario(repo: &Repo, id: &str) {
         .unwrap()
         .unwrap();
     assert!(again.list("turns").is_empty(), "delivered twice");
-    let next = room.rollover(id, None).unwrap();
-    assert_eq!(next, successor);
-    let carried = room.status(&next, false).unwrap();
-    assert_eq!(carried.text("owner"), "main");
-    let member = oms_command_room::participant(&carried, "main").unwrap();
-    assert_eq!(member.text("attempt"), "attempt-2");
-    assert_eq!(member.text("consumer"), session_digest("resume-session-2"));
-    let unread = room.updates(&next, "main", "", 65536, 50).unwrap();
-    assert_eq!(
-        turn_ids(&unread),
-        ["m-unread", "m-all"],
-        "rollover lost mail"
-    );
-    let sealed = log(&next).unwrap();
-    success(resume());
-    assert_eq!(
-        log(&next).unwrap(),
-        sealed,
-        "a replay after rollover appended"
-    );
-    ack(&next, "m-unread");
-    ack(&next, "m-all");
-    assert!(
-        room.updates(&next, "main", "", 65536, 50)
-            .unwrap()
-            .list("turns")
-            .is_empty()
-    );
     // A second resume moves delivery from attempt-2 to attempt-3 only.
     success(run(
         repo,
         &[
             "send",
             "--id",
-            &next,
+            id,
             "--participant",
             "peer",
             "--to",
@@ -525,41 +497,98 @@ fn resume_scenario(repo: &Repo, id: &str) {
     // Panel starts attempt-3 before the Room rebinds: the bound attempt-2 has
     // ended, so a live sibling under the same participant proves nothing.
     assert_eq!(shown("resume-session-2", &second), "unconfirmed");
-    let rebound = success(run_with_services(
-        &args(&[
-            "bind",
-            "--id",
-            &next,
-            "--participant",
-            "main",
-            "--native-session",
-            "resume-session-3",
-            "--attempt",
-            "attempt-3",
-            "--json",
-        ]),
-        &repo.0,
-        &STOP,
-        &FixtureServices(&second),
-    ));
+    let rebind = |room_id: &str, attempt: &str, lifecycle: &[oms_command_room::Attempt]| {
+        let native = format!("resume-session-{}", &attempt[8..]);
+        run_with_services(
+            &args(&[
+                "bind",
+                "--id",
+                room_id,
+                "--participant",
+                "main",
+                "--native-session",
+                &native,
+                "--attempt",
+                attempt,
+                "--json",
+            ]),
+            &repo.0,
+            &STOP,
+            &FixtureServices(lifecycle),
+        )
+    };
+    let rebound = success(rebind(id, "attempt-3", &second));
     assert_eq!(rebound.text("replaces"), "attempt-2");
-    let (_, now) = room.selected(None, Some(&next), Some("main")).unwrap();
+    let (_, now) = room.selected(None, Some(id), Some("main")).unwrap();
     let now = now.unwrap();
     let bound = oms_command_room::participant(&now, "main").unwrap();
     assert_eq!(bound.text("attempt"), "attempt-3");
     for caller in ["main", "attempt-2"] {
         assert!(
-            room.deliver(&next, "main", bound, caller, "", 65536, 50)
+            room.deliver(id, "main", bound, caller, "", 65536, 50)
                 .unwrap()
                 .is_none(),
             "superseded attempt {caller} received mail"
         );
     }
     let (late, _) = room
-        .deliver(&next, "main", bound, "attempt-3", "", 65536, 50)
+        .deliver(id, "main", bound, "attempt-3", "", 65536, 50)
         .unwrap()
         .unwrap();
-    assert_eq!(turn_ids(&late), ["m-late"]);
+    assert_eq!(turn_ids(&late), ["m-unread", "m-all", "m-late"]);
+    let next = room.rollover(id, None).unwrap();
+    assert_eq!(next, successor);
+    let carried = room.status(&next, false).unwrap();
+    assert_eq!(carried.text("owner"), "main");
+    let member = oms_command_room::participant(&carried, "main").unwrap();
+    assert_eq!(member.text("attempt"), "attempt-3");
+    assert_eq!(member.text("consumer"), session_digest("resume-session-3"));
+    let unread = room.updates(&next, "main", "", 65536, 50).unwrap();
+    assert_eq!(
+        turn_ids(&unread),
+        ["m-unread", "m-all", "m-late"],
+        "rollover lost mail"
+    );
+    let sealed = log(&next).unwrap();
+    success(rebind(id, "attempt-3", &second));
+    assert_eq!(
+        log(&next).unwrap(),
+        sealed,
+        "a replay after rollover appended"
+    );
+    for mid in ["m-unread", "m-all", "m-late"] {
+        ack(&next, mid);
+    }
+    assert!(
+        room.updates(&next, "main", "", 65536, 50)
+            .unwrap()
+            .list("turns")
+            .is_empty()
+    );
+    // Plan proves a resume from the current Room alone, so a resume whose
+    // predecessor attempt started before the rollover is refused unwritten.
+    let mut fresh = attempt("attempt-4", false, "resume-session-4");
+    fresh.refs.set("panel_room_id", next.as_str());
+    let third = [
+        attempt("main", true, "resume-session-1"),
+        attempt("attempt-2", true, "resume-session-2"),
+        attempt("attempt-3", true, "resume-session-3"),
+        fresh,
+    ];
+    let (before_next, before_old) = (log(&next).unwrap(), log(id).unwrap());
+    let across = rebind(&next, "attempt-4", &third);
+    assert_ne!(across.0, 0, "a resume spanned a rollover");
+    assert!(
+        String::from_utf8_lossy(&across.2).contains("native resume crosses a Room rollover"),
+        "{}",
+        String::from_utf8_lossy(&across.2)
+    );
+    assert_eq!(log(&next).unwrap(), before_next, "a refused resume wrote");
+    assert_eq!(log(id).unwrap(), before_old, "a refused resume wrote");
+    let kept = room.status(&next, false).unwrap();
+    let kept = oms_command_room::participant(&kept, "main").unwrap();
+    assert_eq!(kept.text("attempt"), "attempt-3");
+    assert_eq!(kept.text("consumer"), session_digest("resume-session-3"));
     // Desktop ownership follows the bound attempt: terminal predecessors under
     // the same participant veto neither the lookup nor the writer-side check,
     // while the bound attempt's own end still does.

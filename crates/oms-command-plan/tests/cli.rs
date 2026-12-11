@@ -3976,22 +3976,16 @@ case \"$*\" in *'rev-parse HEAD'*) if [ -f \"${{0%/*}}/gate\" ]; then printf ent
                     ])
                 };
                 let room = ("panel_room_id", string("room-aaaaaaaaaaaa"));
-                // After a rollover main-b starts in the successor Room.
-                let next = if text.contains("room-dddddddddddd") {
-                    ("panel_room_id", string("room-dddddddddddd"))
-                } else {
-                    room.clone()
-                };
                 return Ok(ProjectedLifecycle {
                     source_sha256: json::sha(raw),
                     attempts: object([
-                        ("main-a", attempt("main-a", "done", object([room]))),
+                        ("main-a", attempt("main-a", "done", object([room.clone()]))),
                         (
                             "main-b",
                             attempt(
                                 "main-b",
                                 "working",
-                                object([next, ("panel_room_participant", string("main-a"))]),
+                                object([room, ("panel_room_participant", string("main-a"))]),
                             ),
                         ),
                     ]),
@@ -4022,24 +4016,12 @@ case \"$*\" in *'rev-parse HEAD'*) if [ -f \"${{0%/*}}/gate\" ]; then printf ent
         fn project_room(&self, room: &str, raw: &[u8]) -> oms_command_plan::Result<ProjectedRoom> {
             self.room_reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let (mut predecessor, mut successor) = (Value::Null, Value::Null);
-            for line in raw.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                let row = json::parse(line).unwrap();
-                let event = row.get("room_event");
-                match event.text("kind") {
-                    "created" => predecessor = event.get("predecessor").clone(),
-                    "successor" => successor = event.get("target").clone(),
-                    _ => {}
-                }
-            }
             Ok(ProjectedRoom {
                 source_sha256: json::sha(raw),
                 state: object([
                     ("schema", number(1)),
                     ("id", string(room)),
                     ("closed", Value::Bool(false)),
-                    ("predecessor", predecessor),
-                    ("successor", successor),
                     (
                         "participants",
                         Value::Array(vec![object([
@@ -4477,67 +4459,6 @@ case \"$*\" in *'rev-parse HEAD'*) if [ -f \"${{0%/*}}/gate\" ]; then printf ent
         root(&[bound]).unwrap_err(),
         "swapped Main lacks canonical Room lineage"
     );
-    // The same resume across a rollover: main-a ended in the sealed
-    // room-aaaa, and main-b is bound in its successor room-dddd.
-    let next_log = r.join(".oms/threads/room-dddddddddddd.jsonl");
-    let rows = |thread: &str, events: &[&str]| {
-        events
-            .iter()
-            .enumerate()
-            .map(|(i, e)| format!("{{\"schema\":1,\"thread\":\"{thread}\",\"seq\":{},\"ts\":\"2026-01-01T00:00:0{}Z\",\"room_event\":{e}}}\n", i + 1, i + 1))
-            .collect::<String>()
-    };
-    let join = r#"{"kind":"join","participant":"main-a","provider":"codex","role":"main"}"#;
-    let seal = r#"{"kind":"successor","participant":"main-a","target":"room-dddddddddddd"}"#;
-    fs::write(
-        &next_log,
-        rows(
-            "room-dddddddddddd",
-            &[
-                r#"{"kind":"created","participant":"main-a","predecessor":"room-aaaaaaaaaaaa"}"#,
-                join,
-                bound,
-                resume,
-            ],
-        ),
-    )
-    .unwrap();
-    let mut rolled = admission_context.clone();
-    rolled.panel_main_attempt = "main-b".into();
-    rolled.room_id = "room-dddddddddddd".into();
-    let rolled_plan = Plan::open(rolled, &host, &stop).unwrap();
-    let across = |sealed: &str, first: &str| {
-        fs::write(&room_log, rows("room-aaaaaaaaaaaa", &[join, bound, sealed])).unwrap();
-        fs::write(
-            &lifecycle,
-            [
-                history.replace("room-aaaaaaaaaaaa", first),
-                event(3, 3, "\"attempt_id\":\"main-a\",\"event_type\":\"attempt.state_changed\",\"to_state\":\"done\""),
-                event(4, 1, "\"attempt_id\":\"main-b\",\"event_type\":\"attempt.created\",\"provider\":\"codex\",\"tool\":\"panel-main\",\"refs\":{\"panel_role\":\"main\",\"panel_room_id\":\"room-dddddddddddd\",\"panel_room_participant\":\"main-a\",\"panel_owner\":\"codex\"}"),
-                event(5, 2, "\"attempt_id\":\"main-b\",\"event_type\":\"attempt.state_changed\",\"to_state\":\"working\""),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        rolled_plan
-            .root_admission_before(deadline())
-            .map(|guard| guard.binding().clone())
-            .map_err(|e| e.message)
-    };
-    let admitted = across(seal, "room-aaaaaaaaaaaa").unwrap();
-    assert_eq!(admitted.text("root_owner"), "main-b");
-    assert_eq!(admitted.text("room_id"), "room-dddddddddddd");
-    assert_eq!(
-        across(seal, "room-cccccccccccc").unwrap_err(),
-        "contradictory native participant history",
-        "an attempt from an unrelated Room joined the lineage"
-    );
-    let elsewhere = r#"{"kind":"successor","participant":"main-a","target":"room-eeeeeeeeeeee"}"#;
-    assert_eq!(
-        across(elsewhere, "room-aaaaaaaaaaaa").unwrap_err(),
-        "room predecessor is not sealed to its successor"
-    );
-    fs::remove_file(&next_log).unwrap();
     fs::write(&lifecycle, history).unwrap();
     fs::write(&room_log, &room_before).unwrap();
     let guard = admission_plan
