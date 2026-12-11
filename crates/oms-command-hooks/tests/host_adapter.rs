@@ -3185,8 +3185,9 @@ fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
     assert!(out.contains("mid-turn-mail"), "{out}");
     assert!(marker3.exists());
 
-    // 5. An explicit Main resume lands after this session's cursor named the old
-    //    receiver: the old binding delivers nothing and the new one exactly once.
+    // 5. An explicit Main resume keeps the participant and this session's cursor:
+    //    mail delivered before it is not repeated, acked mail stays consumed, and
+    //    unread mail arrives once. A held delivery lock blocks delivery.
     let sid4 = "sess-resume-4";
     rooms(&repo, "new --id room-resume");
     let mut join = argv(&[
@@ -3194,7 +3195,7 @@ fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
         "--id",
         "room-resume",
         "--participant",
-        "old-main",
+        "main",
         "--provider",
         "codex",
         "--role",
@@ -3216,14 +3217,48 @@ fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
     assert_eq!(code, 0, "stderr: {err}");
     assert!(!out.contains("[oms room"), "{out}");
     let marker4 = thread_state_path(&repo, sid4);
-    let saved4: serde_json::Value = serde_json::from_slice(&fs::read(&marker4).unwrap()).unwrap();
-    assert_eq!(saved4["participant"], "old-main");
+    let send = |mid: &str| {
+        rooms(
+            &repo,
+            &format!(
+                "send --id room-resume --participant rev-4 --to main --kind note --text {mid} --message-id {mid}"
+            ),
+        )
+    };
+    send("early-mail");
+    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid4).as_bytes());
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("early-mail"), "{out}");
+    send("acked-mail");
     rooms(
         &repo,
-        "send --id room-resume --participant rev-4 --to old-main --kind note --text resumed-mail",
+        "ack --id room-resume --participant main --message acked-mail",
     );
-    let attempt = |who: &str, terminal: bool| oms_command_room::Attempt {
-        attempt_id: who.into(),
+    send("resumed-mail");
+    let stop = AtomicBool::new(false);
+    let room = oms_command_room::Room::open(
+        &repo,
+        Default::default(),
+        &oms_command_room::LocalServices,
+        &stop,
+        false,
+        false,
+    )
+    .unwrap();
+    let cursor = fs::read(&marker4).unwrap();
+    let held = room
+        .delivery_lock("main", std::time::Duration::from_secs(5))
+        .unwrap();
+    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid4).as_bytes());
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(
+        !out.contains("resumed-mail"),
+        "delivered under a held lock: {out}"
+    );
+    assert_eq!(fs::read(&marker4).unwrap(), cursor);
+    drop(held);
+    let attempt = |name: &str, terminal: bool| oms_command_room::Attempt {
+        attempt_id: name.into(),
         tool: "panel-main".into(),
         provider: "codex".into(),
         state: if terminal { "done" } else { "working" }.into(),
@@ -3235,27 +3270,24 @@ fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
             ("panel_owner", "codex".into()),
             ("panel_harness", "codex".into()),
             ("panel_room_id", "room-resume".into()),
+            ("panel_room_participant", "main".into()),
             (
                 "panel_session_digest",
                 joined["consumer"].as_str().unwrap().into(),
             ),
         ]),
     };
-    let lifecycle = [attempt("old-main", true), attempt("new-main", false)];
+    let lifecycle = [attempt("main", true), attempt("attempt-2", false)];
     let mut resume = argv(&[
-        "join",
+        "bind",
         "--id",
         "room-resume",
         "--participant",
-        "new-main",
-        "--provider",
-        "codex",
-        "--role",
         "main",
         "--native-session",
         sid4,
-        "--replaces",
-        "old-main",
+        "--attempt",
+        "attempt-2",
         "--repo",
     ]);
     resume.push(repo.clone().into());
@@ -3268,10 +3300,13 @@ fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
     let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid4).as_bytes());
     assert_eq!(code, 0, "stderr: {err}");
-    assert_eq!(out.matches("resumed-mail").count(), 1, "{out}");
-    assert!(out.contains("--participant new-main"), "{out}");
-    let saved4: serde_json::Value = serde_json::from_slice(&fs::read(&marker4).unwrap()).unwrap();
-    assert_eq!(saved4["participant"], "new-main");
+    assert_eq!(out.matches("| resumed-mail").count(), 1, "{out}");
+    assert!(
+        !out.contains("early-mail"),
+        "redelivered after resume: {out}"
+    );
+    assert!(!out.contains("acked-mail"), "acked mail redelivered: {out}");
+    assert!(out.contains("--participant main"), "{out}");
     let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid4).as_bytes());
     assert_eq!(code, 0, "stderr: {err}");
     assert!(!out.contains("resumed-mail"), "delivered twice: {out}");

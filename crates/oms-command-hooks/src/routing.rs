@@ -992,6 +992,11 @@ fn collaboration_mode(v: &Value, repo: &Path, ctx: &Context<'_>, prompt: bool) -
                 .unwrap_or(member);
         }
     }
+    // A Main resume appends under this participant lock, so it lands before
+    // this snapshot or after this cursor publication, never between them.
+    let Ok(_delivery) = room.delivery_lock(&who, std::time::Duration::from_secs(1)) else {
+        return String::new();
+    };
     let old = load(&path);
     let same_binding = text(&old, "thread") == id && text(&old, "participant") == who;
     let after = if same_binding {

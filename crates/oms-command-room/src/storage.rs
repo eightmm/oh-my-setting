@@ -672,6 +672,22 @@ impl Store {
         let lock = oms_lock::Lock::for_file(&self.path(id), settings).map_err(io)?;
         Self::acquire(&lock, stop)
     }
+    /// One participant's delivery lock, keyed by its id across this store's
+    /// rooms. Taken before any Room writer lock.
+    pub fn delivery_lock(
+        &self,
+        who: &str,
+        stop: &AtomicBool,
+        wait: Duration,
+    ) -> Result<oms_lock::Guard> {
+        self.check()?;
+        let mut settings = oms_lock::Settings::from_env().map_err(io)?;
+        settings.timeout = settings.timeout.min(wait).max(Duration::from_millis(1));
+        let name = format!("delivery-{}", &crate::digest(who.as_bytes())[..32]);
+        let lock = oms_lock::Lock::for_file(&self.repo.join(".oms/threads").join(name), settings)
+            .map_err(io)?;
+        Self::acquire(&lock, stop)
+    }
     pub fn lock_before(
         &self,
         id: &str,

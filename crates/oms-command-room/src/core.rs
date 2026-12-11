@@ -29,8 +29,6 @@ pub struct Join {
     pub model: Option<String>,
     pub label: Option<String>,
     pub native_session: Option<String>,
-    /// Exact terminal Main whose native binding is transferred atomically.
-    pub replaces: Option<String>,
     pub owns: Vec<String>,
     pub parent: Option<String>,
     pub dispatch_role: Option<String>,
@@ -48,7 +46,6 @@ impl Join {
             model: None,
             label: None,
             native_session: None,
-            replaces: None,
             owns: vec![],
             parent: None,
             dispatch_role: None,
@@ -772,15 +769,7 @@ impl<'a> Room<'a> {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| join.participant.clone());
         let mut e = obj([
-            (
-                "kind",
-                if join.replaces.is_some() {
-                    "main-resume"
-                } else {
-                    "join"
-                }
-                .into(),
-            ),
+            ("kind", "join".into()),
             ("participant", join.participant.into()),
             ("provider", provider.into()),
             ("role", join.role.into()),
@@ -795,7 +784,6 @@ impl<'a> Room<'a> {
             ("state", join.state),
             ("alias", join.alias),
             ("task_id", join.task_id),
-            ("replaces", join.replaces),
         ] {
             if let Some(v) = v {
                 e.set(k, v);
@@ -807,7 +795,11 @@ impl<'a> Room<'a> {
         self.append(id, &e, &format!("Joined: {label}"))?;
         Ok(e)
     }
-    pub fn bind(&self, id: &str, who: &str, native: &str, replaces: Option<&str>) -> Result<Value> {
+    /// Bind a Main's native session. With `attempt`, an explicit panel Main
+    /// resume rebinds the same participant to that working attempt, keeping
+    /// its enrollment, ownership and acknowledgments; its delivery lock is held
+    /// across the append so no delivery interleaves.
+    pub fn bind(&self, id: &str, who: &str, native: &str, attempt: Option<&str>) -> Result<Value> {
         let native = if native == "current" {
             if member(&self.status(id, false)?, who)?.text("provider") != "claude" {
                 return Err(Error::new(
@@ -824,19 +816,65 @@ impl<'a> Room<'a> {
             ("participant", who.into()),
             ("consumer", digest(native.as_bytes())[..32].into()),
         ]);
-        if let Some(v) = replaces {
-            e.set("previous", v);
-        }
-        self.append(
-            id,
-            &e,
-            if replaces.is_some() {
-                "Native session rebound"
-            } else {
-                "Native session bound"
-            },
-        )?;
+        let Some(attempt) = attempt else {
+            self.append(id, &e, "Native session bound")?;
+            return Ok(e);
+        };
+        identifier(attempt, "resumed attempt")?;
+        let wait = self
+            .deadline
+            .map_or(std::time::Duration::from_secs(10), |d| {
+                d.saturating_duration_since(std::time::Instant::now())
+            });
+        let _delivery = self.delivery_lock(who, wait)?;
+        let state = self.status(id, false)?;
+        let p = member(&state, who)?;
+        let replaces = match p.text("attempt") {
+            "" => self.previous_attempt(&state, p, attempt)?,
+            known => known.to_owned(),
+        };
+        e.set("previous", p["consumer"].clone());
+        e.set("attempt", attempt);
+        e.set("replaces", replaces);
+        self.append(id, &e, "Main resumed")?;
         Ok(e)
+    }
+    /// Hold `who`'s delivery lock, waiting at most `wait`. Delivery takes it
+    /// from its snapshot through cursor publication, before any writer lock.
+    pub fn delivery_lock(
+        &self,
+        who: &str,
+        wait: std::time::Duration,
+    ) -> Result<impl Drop + use<'_>> {
+        identifier(who, "participant")?;
+        self.storage()?.delivery_lock(who, self.stop, wait)
+    }
+    /// The newest attempt before `attempt` that owned `p`; validation proves it.
+    fn previous_attempt(&self, state: &Value, p: &Value, attempt: &str) -> Result<String> {
+        let read = self.operations()?;
+        let attempts = read.attempts();
+        let end = attempts
+            .iter()
+            .position(|a| a.attempt_id == attempt)
+            .unwrap_or(attempts.len());
+        attempts[..end]
+            .iter()
+            .rev()
+            .find(|a| {
+                a.tool == "panel-main"
+                    && a.refs
+                        .get("panel_room_participant")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&a.attempt_id)
+                        == p.text("participant")
+                    && self
+                        .same_room(a.refs.text("panel_room_id"), state.text("id"))
+                        .unwrap_or(false)
+            })
+            .map(|a| a.attempt_id.clone())
+            .ok_or_else(|| {
+                Error::new("native resume main ownership or terminal release is unverified")
+            })
     }
     pub fn scope(&self, id: &str, who: &str, scopes: &[String]) -> Result<Value> {
         let e = obj([
@@ -3110,6 +3148,53 @@ mod optimization_tests {
         assert_eq!(crate::model::structured_of(&rows).unwrap().len(), 2);
     }
 
+    #[test]
+    fn resumed_and_stored_resume_bindings_project() {
+        let row = |seq: u64, e: Value| obj([("seq", seq.into()), ("room_event", e)]);
+        let join = |who: &str| {
+            obj([
+                ("kind", "join".into()),
+                ("participant", who.into()),
+                ("provider", "codex".into()),
+                ("role", "main".into()),
+                ("label", who.into()),
+                ("consumer", "c".repeat(32).into()),
+            ])
+        };
+        let created = row(1, obj([("kind", "created".into())]));
+        // A stored `main-resume` still moves membership and ownership.
+        let mut moved = join("next");
+        moved.set("kind", "main-resume");
+        moved.set("replaces", "main");
+        let state = project(&[created.clone(), row(2, join("main")), row(3, moved)]).unwrap();
+        assert!(member(&state, "main").is_err());
+        assert!(member(&state, "next").is_ok());
+        assert_eq!(state.text("owner"), "next");
+        // A swap after a resume clears the resumed attempt with the binding.
+        let resumed = obj([
+            ("kind", "bind".into()),
+            ("participant", "main".into()),
+            ("consumer", "d".repeat(32).into()),
+            ("previous", "c".repeat(32).into()),
+            ("attempt", "attempt-2".into()),
+            ("replaces", "main".into()),
+        ]);
+        let swap = obj([
+            ("kind", "main-swap".into()),
+            ("participant", "main".into()),
+            ("provider", "claude".into()),
+            ("model", "model-a".into()),
+            ("attempt", "attempt-3".into()),
+            ("harness", "claude".into()),
+        ]);
+        let rows = [created, row(2, join("main")), row(3, resumed)];
+        let p = project(&rows).unwrap();
+        let p = member(&p, "main").unwrap();
+        assert_eq!(p.text("attempt"), "attempt-2");
+        assert_eq!(p["seq"], p["initial_seq"]);
+        let swapped = project(&[&rows[..], &[row(4, swap)]].concat()).unwrap();
+        assert!(member(&swapped, "main").unwrap()["attempt"].is_null());
+    }
     #[test]
     fn claude_intent_binds_its_captured_receiver() {
         let path = std::env::temp_dir().join(format!("oms-room-intent-{}", unique().unwrap()));

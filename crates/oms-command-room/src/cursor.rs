@@ -1,5 +1,5 @@
 //! Opaque v1 cursors bind a stream offset to device, inode and boundary hashes.
-use crate::model::{carried_to, member, project, unread_messages, visible_to};
+use crate::model::{member, project, unread_messages, visible_to};
 use crate::value::{Value, encode, obj, parse};
 use crate::{Error, Result, Room, Snapshot, checkpoint, digest};
 use std::collections::BTreeSet;
@@ -117,7 +117,7 @@ impl Room<'_> {
     ///
     /// `binding` is the selected participant record. Delivery is withheld
     /// (`None`) when the room moved or that enrollment, native consumer,
-    /// provider or role no longer matches; the caller must not advance its
+    /// provider, role or resumed attempt no longer matches; the caller must not advance its
     /// cursor then. The returned projection is the one the turns were sliced
     /// from; callers filter and fence their cursor with it, never an older one.
     pub fn deliver(
@@ -169,23 +169,19 @@ impl Room<'_> {
             Err(e) => return Err(e),
         };
         if binding.is_some_and(|b| {
-            ["participant", "seq", "consumer", "provider", "role"]
-                .iter()
-                .any(|k| b[*k] != p[*k])
+            [
+                "participant",
+                "seq",
+                "consumer",
+                "provider",
+                "role",
+                "attempt",
+            ]
+            .iter()
+            .any(|k| b[*k] != p[*k])
         }) {
             return Ok(None);
         }
-        let carried: BTreeSet<_> = state
-            .list("messages")
-            .iter()
-            .filter(|m| carried_to(m, who))
-            .map(|m| m.text("id"))
-            .collect();
-        let deliverable = |r: &Value| {
-            visible_to(r, who, p.number("seq"))
-                || r["room_event"].text("kind") == "message"
-                    && carried.contains(r["room_event"].text("id"))
-        };
         let mut after = after;
         if !after.is_empty()
             && let Some(old) = cursor_room(after)
@@ -203,7 +199,7 @@ impl Room<'_> {
             let turns = delta
                 .list("turns")
                 .iter()
-                .filter(|r| deliverable(r))
+                .filter(|r| visible_to(r, who, p.number("seq")))
                 .cloned()
                 .collect::<Vec<_>>();
             delta.set("turns", turns);
@@ -229,25 +225,12 @@ impl Room<'_> {
         {
             return Err(Error::new("room enrollment turn changed"));
         }
-        // Carried mail predates this enrollment, so delivery starts at its first row.
-        let start = snapshot.rows[..at]
-            .iter()
-            .position(|r| {
-                r["room_event"].text("kind") == "message"
-                    && carried.contains(r["room_event"].text("id"))
-                    && unread.contains(r["room_event"].text("id"))
-            })
-            .unwrap_or(at + 1);
-        let mut current = if start < at {
-            snapshot.ranges[start].start
-        } else {
-            snapshot.ranges[at].end
-        };
+        let mut current = snapshot.ranges[at].end;
         let mut turns = Vec::new();
         let mut used = 0;
         let mut more = false;
         let mut stopped = false;
-        for (row, range) in snapshot.rows.iter().zip(&snapshot.ranges).skip(start) {
+        for (row, range) in snapshot.rows.iter().zip(&snapshot.ranges).skip(at + 1) {
             checkpoint(self.stop)?;
             let e = &row["room_event"];
             if e.text("kind") == "message" && !known.contains(e.text("id")) {
@@ -256,7 +239,7 @@ impl Room<'_> {
                 stopped = true;
                 break;
             }
-            if deliverable(row) && unread.contains(e.text("id")) {
+            if visible_to(row, who, p.number("seq")) && unread.contains(e.text("id")) {
                 if turns.len() >= limit || !turns.is_empty() && used + range.len() > budget {
                     more = true;
                     stopped = true;

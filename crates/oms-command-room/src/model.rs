@@ -204,7 +204,14 @@ pub fn allowed(kind: &str) -> &'static [&'static str] {
             "attempt",
             "harness",
         ],
-        "bind" => &["kind", "participant", "consumer", "previous"],
+        "bind" => &[
+            "kind",
+            "participant",
+            "consumer",
+            "previous",
+            "attempt",
+            "replaces",
+        ],
         "scope" => &["kind", "participant", "owns"],
         "describe" => &["kind", "participant", "label"],
         "leave" | "closed" => &["kind", "participant"],
@@ -433,33 +440,6 @@ pub fn project(rows: &[Value]) -> Result<Value> {
                     if owner.as_str() == Some(previous) {
                         owner = who.into();
                     }
-                    // The explicit resume carries the replaced Main's unacknowledged
-                    // addressed mail; acknowledged mail stays with the fenced receiver.
-                    for m in &mut messages {
-                        if receipts
-                            .get(m.text("id"))
-                            .is_some_and(|done| done.contains(previous))
-                            || !m
-                                .list("targets")
-                                .iter()
-                                .any(|p| p.as_str() == Some(previous))
-                        {
-                            continue;
-                        }
-                        let targets: Vec<Value> = m
-                            .list("targets")
-                            .iter()
-                            .map(|p| {
-                                if p.as_str() == Some(previous) {
-                                    who.into()
-                                } else {
-                                    p.clone()
-                                }
-                            })
-                            .collect();
-                        m.set("targets", targets);
-                        m.set("carried_to", who);
-                    }
                 }
                 let at = members.iter().position(|p| p.text("participant") == who);
                 let prev = at.map(|i| &members[i]);
@@ -506,6 +486,7 @@ pub fn project(rows: &[Value]) -> Result<Value> {
                 p.set("model", e["model"].clone());
                 p.set("consumer", Value::Null);
                 p.set("initial_consumer", Value::Null);
+                p.set("attempt", Value::Null);
             }
             "leave" => {
                 if let Some(p) = members.iter_mut().find(|p| p.text("participant") == who) {
@@ -527,6 +508,10 @@ pub fn project(rows: &[Value]) -> Result<Value> {
                     }
                     "bind" => {
                         p.set("consumer", e["consumer"].clone());
+                        // An explicit resume keeps the enrollment and names its new owner.
+                        if !e["attempt"].is_null() {
+                            p.set("attempt", e["attempt"].clone());
+                        }
                         if p["initial_consumer"].is_null() && p["seq"] == p["initial_seq"] {
                             p.set("initial_consumer", e["consumer"].clone());
                         }
@@ -653,10 +638,6 @@ pub fn visible_to(row: &Value, who: &str, joined_seq: u64) -> bool {
                 .is_some_and(|v| v.iter().any(|p| p.as_str() == Some(who)))
         })
 }
-/// Mail an explicit `main-resume` moved from the replaced Main to `who`.
-pub fn carried_to(message: &Value, who: &str) -> bool {
-    message.text("carried_to") == who
-}
 pub fn unread_messages(state: &Value, who: &str) -> Result<Vec<Value>> {
     let p = member(state, who)?;
     Ok(state
@@ -666,12 +647,11 @@ pub fn unread_messages(state: &Value, who: &str) -> Result<Vec<Value>> {
             m.list("pending_for")
                 .iter()
                 .any(|v| v.as_str() == Some(who))
-                && (carried_to(m, who)
-                    || visible_to(
-                        &obj([("seq", m["seq"].clone()), ("room_event", (*m).clone())]),
-                        who,
-                        p.number("seq"),
-                    ))
+                && visible_to(
+                    &obj([("seq", m["seq"].clone()), ("room_event", (*m).clone())]),
+                    who,
+                    p.number("seq"),
+                )
         })
         .cloned()
         .collect())
