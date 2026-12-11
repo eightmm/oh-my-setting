@@ -2634,6 +2634,35 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
     output_mode: OutputMode<'_>,
     context: &Context<'_>,
 ) -> Result<Completed> {
+    launch_with_output(
+        route,
+        prompt,
+        cwd,
+        write,
+        timeouts,
+        account_repo,
+        extra_env,
+        output_mode,
+        context,
+        None,
+    )
+}
+
+/// `prebound` is an account environment already validated by the caller; the
+/// first attempt uses it instead of resolving the route's account again.
+#[allow(clippy::too_many_arguments)]
+fn launch_with_output<P: crate::request_context::Input + ?Sized>(
+    route: &mut Route,
+    prompt: &P,
+    cwd: &Path,
+    write: bool,
+    timeouts: crate::peer::Timeouts,
+    account_repo: &Path,
+    extra_env: &[(OsString, OsString)],
+    output_mode: OutputMode<'_>,
+    context: &Context<'_>,
+    prebound: Option<Bound>,
+) -> Result<Completed> {
     if let OutputMode::BoundReview(call) = output_mode {
         call.reset();
     }
@@ -2769,7 +2798,7 @@ fn execute_env_with_output<P: crate::request_context::Input + ?Sized>(
         })
         .collect();
     let mut excluded = BTreeSet::new();
-    let mut rebound = None;
+    let mut rebound = prebound;
     for overflow in 0..2 {
         let write_snapshot = (!plan_bound && overflow == 0 && write && !route.account_pinned)
             .then(|| repo_state(context, cwd));
@@ -3410,8 +3439,9 @@ fn capacity_note(bound: &str, result: &Completed) -> Option<String> {
 /// A pinned bound account must still be the registered account recorded at
 /// binding: an alias that is no longer registered (including `default`, which
 /// would otherwise fall back to the standard home) or now names another home
-/// is refused before any request.
-fn check_bound_account(route: &Route, bound: &str) -> Result<()> {
+/// is refused before any request. A pinned binding returns the environment
+/// built from that validated entry, so the launch never resolves the alias again.
+fn check_bound_account(route: &Route, bound: &str) -> Result<Option<Bound>> {
     let recorded = std::env::var(BOUND_ACCOUNT_ENV).ok();
     let (true, Some(recorded)) = (route.account_pinned, &recorded) else {
         return if route.account_pinned || recorded.is_some() {
@@ -3419,10 +3449,11 @@ fn check_bound_account(route: &Route, bound: &str) -> Result<()> {
                 "bound tuple {bound} account identity does not match the binding; no request was sent"
             ))
         } else {
-            Ok(())
+            Ok(None)
         };
     };
-    let registry = load_registry(&home_dir()?)?;
+    let home = home_dir()?;
+    let registry = load_registry(&home)?;
     let entry = registry
         .get(&route.provider)
         .and_then(|listed| listed.entries.iter().find(|e| e.id == route.account));
@@ -3435,7 +3466,16 @@ fn check_bound_account(route: &Route, bound: &str) -> Result<()> {
             "bound tuple {bound} account '{}' no longer resolves to the home recorded at binding; no request was sent",
             route.account
         )),
-        Some(_) => Ok(()),
+        Some(entry) => {
+            let Some(spec) = isolated(&route.provider) else {
+                return fail(UNPROVED);
+            };
+            if !owned_private(&entry.home) || !account_serves_model(spec, &entry.home, &route.model)
+            {
+                return fail("requested provider account is unavailable");
+            }
+            bind(spec, &home, &entry.id, entry.home.clone()).map(Some)
+        }
     }
 }
 
@@ -3467,9 +3507,9 @@ fn execute_bound_tuple<P: crate::request_context::Input + ?Sized>(
             "bound tuple {bound} does not match launch tuple {actual}; no request was sent"
         ));
     }
-    check_bound_account(route, bound)?;
+    let prebound = check_bound_account(route, bound)?;
     let extra_env = crate::usage::operation_env(extra_env)?;
-    let mut result = execute_env_with_output(
+    let mut result = launch_with_output(
         route,
         prompt,
         cwd,
@@ -3479,6 +3519,7 @@ fn execute_bound_tuple<P: crate::request_context::Input + ?Sized>(
         &extra_env,
         output_mode,
         context,
+        prebound,
     )?;
     if let Some(note) = capacity_note(bound, &result) {
         result

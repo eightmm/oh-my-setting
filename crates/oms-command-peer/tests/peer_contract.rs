@@ -10811,8 +10811,17 @@ fn panel_bound_delegate_records_capacity_and_refuses_unregistered_account() {
                 "{}",
                 row.py()
             );
-            let artifact =
-                fs::read_to_string(repo.0.join(row.get("artifact").text().unwrap())).unwrap();
+            // The panel settlement joins this row by the artifact path the
+            // delegate prints on stdout.
+            let artifact_path = row.get("artifact").text().unwrap();
+            assert!(
+                String::from_utf8_lossy(&out.1)
+                    .lines()
+                    .any(|line| Path::new(line).ends_with(artifact_path)),
+                "{}",
+                message(&out)
+            );
+            let artifact = fs::read_to_string(repo.0.join(artifact_path)).unwrap();
             assert!(artifact.contains(&format!("error: {note}")), "{artifact}");
         } else {
             // The registered `default` is removed after binding: the alias

@@ -790,6 +790,28 @@ fn room_label(label: &str) -> bool {
         })
 }
 
+/// The strict-binding capacity note the delegate recorded for this call. Its
+/// row is joined by the unique artifact path the delegate printed on stdout; a
+/// missing or unreadable index leaves the receipt without the field.
+fn reported_bound_capacity(repo: &Path, stdout: &[u8]) -> Option<String> {
+    let printed = String::from_utf8_lossy(stdout);
+    crate::results::index_rows(repo)
+        .ok()?
+        .iter()
+        .rev()
+        .find(|row| {
+            row["kind"] == "delegate"
+                && row["artifact"].as_str().is_some_and(|artifact| {
+                    !artifact.is_empty()
+                        && printed
+                            .lines()
+                            .any(|line| Path::new(line).ends_with(artifact))
+                })
+        })?["bound_capacity"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_call_result(
     repo: &Path,
@@ -1470,7 +1492,14 @@ pub fn dispatch_resolving(
         }
         tx.replace(Some(&snapshot), &crate::value::encoded(&registry)?)
             .map_err(reservation_error)?;
-        let receipt = serde_json::json!({"schema":1,"member":member,"task_id":request.task_id,"exit":output.code,"cleanup_complete":output.cleanup_complete,"output_complete":output.output_complete,"state":state,"route_snapshot":request.route.snapshot,"route_snapshot_sha256":route_snapshot_sha256});
+        let mut receipt = serde_json::json!({"schema":1,"member":member,"task_id":request.task_id,"exit":output.code,"cleanup_complete":output.cleanup_complete,"output_complete":output.output_complete,"state":state,"route_snapshot":request.route.snapshot,"route_snapshot_sha256":route_snapshot_sha256});
+        if let Some(note) = strict
+            .is_some()
+            .then(|| reported_bound_capacity(execution.repo(), &output.stdout))
+            .flatten()
+        {
+            receipt["bound_capacity"] = note.into();
+        }
         tx.artifact(&member, "process", &crate::value::encoded(&receipt)?)
             .map_err(reservation_error)?;
         drop(tx);
@@ -2591,6 +2620,18 @@ mod tests {
                 if self.mode == "label_bad_verify" {
                     std::fs::write(request.cwd.join(".oms/artifacts/index.jsonl"), b"{\"kind\":\"delegate\",\"attempt_id\":\"att_worker\",\"verification\":\"passed\",\"verify_exit\":\"invalid\"}\n").unwrap();
                 }
+                // The bound delegate reports capacity in its own index row; a
+                // later row for the same task under another artifact is not it.
+                let stdout = if self.mode == "label" {
+                    std::fs::write(request.cwd.join(".oms/artifacts/index.jsonl"), b"{\"kind\":\"delegate\",\"task_id\":\"t1\",\"artifact\":\".oms/artifacts/delegate-own.md\",\"bound_capacity\":\"bound tuple own hit capacity\"}\n{\"kind\":\"delegate\",\"task_id\":\"t1\",\"artifact\":\".oms/artifacts/delegate-other.md\",\"bound_capacity\":\"bound tuple other hit capacity\"}\n").unwrap();
+                    format!(
+                        "{}\n",
+                        request.cwd.join(".oms/artifacts/delegate-own.md").display()
+                    )
+                    .into_bytes()
+                } else {
+                    Vec::new()
+                };
                 if self.mode == "error" {
                     return Err(Error {
                         code: 125,
@@ -2599,6 +2640,7 @@ mod tests {
                 }
                 Ok(CommandOutput {
                     code: if self.mode == "cancel" { 130 } else { 0 },
+                    stdout,
                     cleanup_complete: self.mode != "label_unknown",
                     output_complete: true,
                     ..Default::default()
@@ -2759,6 +2801,18 @@ mod tests {
                     .unwrap()
                     .to_owned();
                 assert_eq!(value("--participant"), Some(member.clone()));
+                let process: Value = serde_json::from_slice(
+                    &std::fs::read(root.0.join(format!(
+                        ".oms/artifacts/panel-dispatch/{member}-process.json"
+                    )))
+                    .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    process.get("bound_capacity").and_then(Value::as_str),
+                    (mode == "label").then_some("bound tuple own hit capacity"),
+                    "{mode}: {process}"
+                );
                 if mode == "label_unknown" {
                     assert!(host.results.borrow().is_empty());
                     assert_eq!(result.unwrap()["state"], "unknown");
