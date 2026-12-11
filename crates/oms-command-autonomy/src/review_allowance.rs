@@ -304,16 +304,19 @@ impl Reservation {
                             "settlement_id",
                             "outcome",
                         ],
-                        &["ts"],
+                        &["ts", "dispatch_operation_id"],
                     )?;
                     let reservation = current
                         .as_mut()
                         .ok_or_else(|| conflict("final review settlement has no reservation"))?;
                     let settlement_id = value::text(row, "settlement_id");
+                    let dispatch = &row["dispatch_operation_id"];
                     require(
                         row["schema"] == 1
                             && row["contract_sha256"] == reservation.contract_sha256
-                            && value::id(settlement_id, 160),
+                            && value::id(settlement_id, 160)
+                            && (dispatch.is_null()
+                                || dispatch.as_str().is_some_and(|d| value::id(d, 160))),
                         "malformed final review settlement",
                     )?;
                     if row["outcome"] == RELEASED {

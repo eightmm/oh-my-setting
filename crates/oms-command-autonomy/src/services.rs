@@ -84,8 +84,9 @@ pub struct MixedRouteRequest<'a> {
     pub pinned_family: Option<&'a str>,
 }
 /// One bound whole-goal final review of a mixed owner: the reserved reviewer
-/// tuple, the settlement id the producer passes as the call's operation
-/// identity, and the gate operands of the existing review producer.
+/// tuple, the fresh per-dispatch operation id (recorded with the charge) the
+/// producer passes as the call's operation identity, and the gate operands of
+/// the existing review producer.
 #[derive(Clone, Copy, Debug)]
 pub struct BoundReviewRequest<'a> {
     pub repo: &'a Path,

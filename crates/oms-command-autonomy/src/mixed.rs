@@ -1391,12 +1391,14 @@ pub(crate) fn prepare_final_review(
 /// Charges the allowance once as unknown under the lock, after every
 /// pre-dispatch input and the producer preflight passed: replay, a changed
 /// contract or a failed admission still holds without a charge. `None` is
-/// a fresh charge; the caller must then dispatch once.
+/// a fresh charge recording `dispatch`, the fresh operation id the one
+/// dispatch carries; the caller must then dispatch once with it.
 pub(crate) fn consume_final_review(
     ctx: &Context<'_>,
     receipt: &Value,
     subject: &ReviewSubject<'_>,
     settlement_id: &str,
+    dispatch: &str,
     writers: &[(String, String)],
 ) -> Result<Option<FinalReview>> {
     if let Err(detail) = subject_ready(ctx, receipt)? {
@@ -1448,7 +1450,8 @@ pub(crate) fn consume_final_review(
         }
         Ok(_) => {}
     }
-    if let Some(row) = reservation.settle_row(&id, crate::review_allowance::Outcome::Unknown)? {
+    if let Some(mut row) = reservation.settle_row(&id, crate::review_allowance::Outcome::Unknown)? {
+        row["dispatch_operation_id"] = dispatch.into();
         ctx.append(PROGRESS, &row)?;
     }
     Ok(None)
@@ -1466,15 +1469,17 @@ pub(crate) fn subject_current(
         && final_contract(ctx, receipt, subject)?.3 == settlement_id)
 }
 
-/// A verdict settles only the charged call: the verdict's single seat and
-/// the per-seat index row the producer wrote for it carry this dispatch's
-/// operation id (`settlement_id`) and the reserved reviewer's provider and
-/// exact selector. A matching verdict another invocation left in the
-/// directory, or a producer that sent no reviewer call, never settles it.
+/// A verdict settles only the charged call: the producer run is the one
+/// run of the per-seat index row carrying this dispatch's fresh operation id
+/// (`dispatch`, recorded with the charge before spawn), and the verdict must
+/// be that run's single seat with the reserved reviewer's provider and exact
+/// selector. A verdict another run left in the directory, even under the
+/// same settlement id, or a producer that sent no reviewer call, never
+/// settles it.
 pub(crate) fn charged_review(
     ctx: &Context<'_>,
     packet: &Value,
-    settlement_id: &str,
+    dispatch: &str,
     reviewer: &Tuple,
 ) -> Result<()> {
     let run = value::text(packet, "run");
@@ -1495,12 +1500,13 @@ pub(crate) fn charged_review(
         .collect::<Result<Vec<_>>>()?;
     let calls = rows
         .iter()
-        .filter(|r| r["kind"] == "review" && r["run"] == run && r["operation_id"] == settlement_id)
+        .filter(|r| r["kind"] == "review" && r["operation_id"] == dispatch)
         .collect::<Vec<_>>();
     require(
         !artifact.is_empty()
             && matches!(calls.as_slice(), [call]
-                if call["provider"] == reviewer.provider.as_str()
+                if call["run"] == run
+                    && call["provider"] == reviewer.provider.as_str()
                     && call["model"] == reviewer.selector.as_str()
                     && std::path::Path::new(value::text(call, "artifact")).file_name()
                         == Some(std::ffi::OsStr::new(artifact))),

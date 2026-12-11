@@ -2201,11 +2201,14 @@ fn mixed_review_once(
         Err(e) if e.code == 130 => return Err(e),
         Err(e) => return held(REVIEW_INPUT, &e.message),
     };
+    // A fresh operation id per dispatch: recorded with the charge and the
+    // only call identity whose run may settle it.
+    let dispatch = value::random("op_")?;
     let directory = format!(".oms/artifacts/autopilot-review-{id}");
     let environment = planning::call_environment(ctx, "peer-review", wall);
     let request = crate::BoundReviewRequest {
         repo: &ctx.repo,
-        operation_id: &id,
+        operation_id: &dispatch,
         provider: &reviewer.provider,
         selector: &reviewer.selector,
         effort: &reviewer.effort,
@@ -2226,7 +2229,9 @@ fn mixed_review_once(
         Err(e) if e.code == 130 => return Err(e),
         Err(e) => return held(REVIEW_UNBOUND, &e.message),
     };
-    if let Some(other) = crate::mixed::consume_final_review(ctx, row, &subject, &id, &writers)? {
+    if let Some(other) =
+        crate::mixed::consume_final_review(ctx, row, &subject, &id, &dispatch, &writers)?
+    {
         return replay(other);
     }
     let (code, stdout, stderr) =
@@ -2252,7 +2257,7 @@ fn mixed_review_once(
     // clean subject that was charged.
     match adaptive::review_evidence(ctx, row, &directory, code, command)
         .and_then(|reference| adaptive::evidence(ctx, &reference))
-        .and_then(|packet| crate::mixed::charged_review(ctx, &packet, &id, &reviewer))
+        .and_then(|packet| crate::mixed::charged_review(ctx, &packet, &dispatch, &reviewer))
         .and_then(|()| crate::mixed::subject_current(ctx, row, &subject, &id))
     {
         Ok(true) => {}
@@ -4312,11 +4317,17 @@ mod tests {
             let Some(Some(code)) = *self.bound_review.lock().unwrap() else {
                 return Err(Error::new(75, "bound review outcome lost"));
             };
+            // A foreign invocation's complete PASS under its own run and the
+            // given operation id stands in for a child that sent no call.
             let foreign = self.bound_foreign.lock().unwrap().clone();
+            let run = match &foreign {
+                Some(_) => "run-foreign".to_owned(),
+                None => format!("run-{}", request.operation_id),
+            };
             review_artifacts(
                 request.repo,
                 request.artifact_dir,
-                &format!("run-{}", request.operation_id),
+                &run,
                 request.base,
                 code,
                 request.verify,
@@ -6950,7 +6961,7 @@ mod tests {
         let err = held(&[]);
         assert!(err.contains(mixed::REVIEW_UNKNOWN), "{err}");
         assert_eq!(outcomes(), ["unknown", "released", "unknown"]);
-        assert_eq!(*host.bound_reviews.lock().unwrap(), [settlement_id]);
+        assert_eq!(host.bound_reviews.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -7023,7 +7034,10 @@ mod tests {
             .unwrap();
         let settlement = reservation.settlement.unwrap();
         assert_eq!(settlement.outcome, Outcome::Passed);
-        assert_eq!(settlement.settlement_id, calls[0]);
+        // The one dispatch carried a fresh operation id, recorded with the charge.
+        assert_ne!(settlement.settlement_id, calls[0]);
+        let charged = settlements(&ctx);
+        assert_eq!(charged[0]["dispatch_operation_id"], calls[0].as_str());
         let outcomes = settlements(&ctx)
             .iter()
             .map(|r| value::text(r, "outcome").to_owned())
@@ -7051,20 +7065,30 @@ mod tests {
         assert_eq!(settlements(&restarted).len(), 2);
     }
 
-    /// A PASS settles only from evidence joined to the charged call: a
-    /// complete PASS set another invocation left (its seat call carries a
-    /// different operation id) while this child sent no reviewer call keeps
-    /// the charge unknown and held.
+    /// A PASS settles only from evidence joined to the charged dispatch: a
+    /// complete PASS another run left under the same settlement id, provider
+    /// and selector, while this child sent no reviewer call, keeps the charge
+    /// unknown and held.
     #[test]
     fn mixed_final_review_ignores_a_pass_from_another_invocation() {
-        use crate::mixed;
+        use crate::mixed::{self, FinalReview};
         let host = AdaptiveHost::default();
         let stop = AtomicBool::new(false);
         let (dir, mut row) = mixed_reviewable(&host, &stop);
         *host.mixed_account.lock().unwrap() = Some("acct-antigravity".into());
         *host.bound_review.lock().unwrap() = Some(Some(0));
-        *host.bound_foreign.lock().unwrap() = Some("op_earlier".into());
         let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let subject = mixed::ReviewSubject {
+            verify: "true",
+            covers: &[],
+            purpose: "goal",
+        };
+        let FinalReview::Admitted { settlement_id, .. } =
+            mixed::prepare_final_review(&ctx, &row, &subject).unwrap()
+        else {
+            panic!("final review was not admitted");
+        };
+        *host.bound_foreign.lock().unwrap() = Some(settlement_id);
         let mut raw = std::fs::read(dir.plan("autopilot-run.json")).unwrap();
         for _ in 0..2 {
             let err = review_once(&ctx, &mut row, &mut raw, "true", &[], "goal")
