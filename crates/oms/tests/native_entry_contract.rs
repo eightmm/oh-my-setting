@@ -8766,6 +8766,84 @@ fn mixed_labelled_write_from_registered_scratch_uses_parent_plan() {
     assert!(result.2.contains("mixed-launch-unauthorized"), "{result:?}");
 }
 
+/// MX-03 native boundary: the installed binary's served-model capability
+/// (MX-01) reports only a Claude route serving an Anthropic model, and a v1
+/// policy needs two distinct writer families. Fake-Claude writers serving
+/// Anthropic and OpenAI models, and Claude plus Codex, are refused before
+/// freeze with no owner, Plan row or provider start; a same-family pair is
+/// refused by the envelope. The two-family PASS, replay and unknown-review
+/// paths are reachable only through an in-process capability override.
+#[test]
+fn native_mixed_policy_refuses_unreported_writer_families_before_freeze() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Landing::new();
+    f.provider_config();
+    std::fs::create_dir(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/check.sh"), "true\n").unwrap();
+    std::fs::write(f.repo.join("PROJECT.md"), "# Project\n## Status\n- State: confirmed\n## Project\n- Goal: deliver a semantically correct result\n## Verification\n- Required checks: `bash tests/check.sh`\n- Required check files: tests/check.sh\n## Scope\n- Scope defaults: a.txt\n## Acceptance\n- The result is correct\n").unwrap();
+    f.git(&["add", "PROJECT.md", "tests"]);
+    f.git(&["commit", "-qm", "spec"]);
+    let calls = f.f.0.join("provider-calls.log");
+    let sh = std::fs::canonicalize(f.tools.join("sh")).unwrap();
+    for name in ["claude", "codex", "antigravity"] {
+        let file = f.tools.join(name);
+        std::fs::write(
+            &file,
+            format!(
+                "#!{}\nprintf '%s\\n' \"$0\" >>'{}'\nexit 1\n",
+                sh.display(),
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let tuple = |id: &str, provider: &str, model: &str, role: &str| {
+        serde_json::json!({"tuple_id":id,"entry_id":id,"provider":provider,"model":model,
+            "selector":model,"effort":if role == "worker" { "high" } else { "" },
+            "account":format!("acct-{id}"),"endpoint":format!("{provider}-cli"),
+            "role":role,"access":if role == "worker" { "write" } else { "read" },
+            "destinations":[provider]})
+    };
+    let policy = f.repo.join(".oms/mixed-policy.json");
+    std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    for (second, expected) in [
+        (
+            tuple("w-openai", "claude", "gpt-6-sol", "worker"),
+            "writer-served-family-unprovable:claude",
+        ),
+        (
+            tuple("w-openai", "codex", "gpt-6-sol", "worker"),
+            "writer-served-family-unprovable:codex",
+        ),
+        (
+            tuple("w-anthropic-2", "claude", "claude-sonnet-5-5", "worker"),
+            "two distinct writer families",
+        ),
+    ] {
+        let body = serde_json::json!({"version":1,"kind":"oms-mixed-execution-policy",
+            "budget_units":7,"final_review_seats":1,
+            "writers":[tuple("w-anthropic","claude","claude-opus-5-5","worker"),second],
+            "reviewer":tuple("r-google","antigravity","gemini-3-pro","reviewer")});
+        std::fs::write(&policy, serde_json::to_vec_pretty(&body).unwrap()).unwrap();
+        let (code, out, err) = f.oms(&[
+            "autopilot",
+            "propose",
+            "--base",
+            "main",
+            "--unattended",
+            "--mixed-policy",
+            ".oms/mixed-policy.json",
+        ]);
+        assert_eq!(code, 2, "{out}{err}");
+        assert!(format!("{out}{err}").contains(expected), "{out}{err}");
+        for state in ["autopilot-run.json", "progress.jsonl", "tasks.json"] {
+            assert!(!f.repo.join(".oms/plan").join(state).exists(), "{state}");
+        }
+        assert!(!calls.exists(), "a provider started before freeze");
+    }
+}
+
 #[test]
 fn plan_queries_from_registered_scratch_use_only_proven_shared_state() {
     use std::{fs, os::unix::fs::symlink, path::Path};
