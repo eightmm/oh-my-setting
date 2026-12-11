@@ -28,6 +28,7 @@ fn progress_lock(plan: &Plan<'_>) -> Result<crate::storage::PlanLocks> {
     plan.checkpoint()?;
     let mut locks = crate::storage::PlanLocks::default();
     locks.pair_waiting(
+        &plan.context.state_repo,
         &plan.context.state_repo.join(PROGRESS),
         &plan.context.lock_settings,
         || plan.interrupted.load(std::sync::atomic::Ordering::Acquire),

@@ -76,21 +76,89 @@ pub const ACTIVE: &str = ".oms/plan/tasks.json";
 pub const PLAN_LOCK_MODE: oms_lock::Mode = oms_lock::Mode::Flock;
 
 /// Store-anchored lock for one Plan-store file (`tasks.json`, `progress.jsonl`
-/// or a `--file` plan): `<canonical parent>/.oms-locks/plan-file-<sha256(leaf)>`.
-/// The default Plan and `--file` naming the same physical file meet on one lock
-/// regardless of `OMS_LOCK_DIR`, TMPDIR, HOME, PATH or the invoking repository.
-pub fn plan_store_lock(file: &Path) -> std::result::Result<oms_lock::Lock, oms_lock::Error> {
+/// or a `--file` plan), independent of `OMS_LOCK_DIR`, TMPDIR, HOME and PATH.
+///
+/// A file under `repo` locks in the repository's Plan store,
+/// `<repo>/.oms/plan/.oms-locks/`: `plan-file-<sha256(leaf)>` for a file directly
+/// in `.oms/plan`, else `plan-path-<sha256(repo-relative path)>`. Any other file
+/// locks at `<canonical parent>/.oms-locks/plan-file-<sha256(leaf)>`, so another
+/// repository's `--file <B>/.oms/plan/tasks.json` meets B's own default lock.
+/// A symlinked `<repo>/.oms` or `.oms/plan` is refused (`Unsafe`) here, at
+/// construction, which creates nothing.
+pub fn plan_store_lock(
+    repo: &Path,
+    file: &Path,
+) -> std::result::Result<oms_lock::Lock, oms_lock::Error> {
     let (Some(dir), Some(leaf)) = (file.parent(), file.file_name()) else {
         return Err(oms_lock::Error::InvalidTarget);
     };
-    let key = format!("plan-file-{}", json::sha(leaf.as_bytes()));
-    oms_lock::Lock::for_store(dir, &key, PLAN_LOCK_MODE)
+    let leaf_key = || format!("plan-file-{}", json::sha(leaf.as_bytes()));
+    if !file.starts_with(repo) {
+        return oms_lock::Lock::for_store(dir, &leaf_key(), PLAN_LOCK_MODE);
+    }
+    let store = repo.join(".oms/plan");
+    let key = if dir == store {
+        leaf_key()
+    } else {
+        let relative = file
+            .strip_prefix(repo)
+            .map_err(|_| oms_lock::Error::InvalidTarget)?;
+        format!("plan-path-{}", json::sha(relative.as_os_str().as_bytes()))
+    };
+    let lock = oms_lock::Lock::for_store(&store, &key, PLAN_LOCK_MODE)?;
+    // `for_store` canonicalizes existing components; any divergence from the
+    // physical repository means `.oms` or `.oms/plan` is a symlink.
+    let physical = std::fs::canonicalize(repo).map_err(|_| oms_lock::Error::Io)?;
+    if lock.path() != physical.join(".oms/plan/.oms-locks").join(&key) {
+        return Err(oms_lock::Error::Unsafe);
+    }
+    Ok(lock)
 }
 
 fn lock_error(e: oms_lock::Error) -> crate::Error {
     crate::Error {
         code: e.exit_code(),
         message: e.to_string(),
+    }
+}
+
+/// Legacy and store authorities for the Plan-store files of one critical
+/// section, resolved before any lock is taken, so a symlinked Plan store is
+/// refused before anything is acquired or created.
+///
+/// Every Plan writer takes these after its non-Plan legacy locks and before
+/// the lifecycle writer: first all legacy locks in the pre-migration call order
+/// (so mixed-version writers keep their old order), then all store locks
+/// sorted by store-lock path, which is physical and the same in every lock
+/// environment. A writer requests store locks only once it holds all its legacy
+/// locks, and all writers request them in one order, so two writers naming the
+/// same two stores (repo A with `--file` in B and B with `--file` in A) cannot
+/// wait on each other's store locks in a cycle.
+pub struct PlanFiles {
+    legacy: Vec<oms_lock::Lock>,
+    store: Vec<oms_lock::Lock>,
+}
+
+impl PlanFiles {
+    pub fn resolve(repo: &Path, files: &[&Path], legacy: &oms_lock::Settings) -> Result<Self> {
+        let mut out = Self {
+            legacy: Vec::with_capacity(files.len()),
+            store: Vec::with_capacity(files.len()),
+        };
+        for file in files {
+            let store = plan_store_lock(repo, file).map_err(|e| match e {
+                oms_lock::Error::Unsafe => error("plan store directory is not a real directory"),
+                e => lock_error(e),
+            })?;
+            let authority = oms_lock::Lock::for_file(file, legacy.clone()).map_err(lock_error)?;
+            if !out.legacy.iter().any(|l| l.path() == authority.path()) {
+                out.legacy.push(authority);
+            }
+            out.store.push(store);
+        }
+        out.store.sort_by(|a, b| a.path().cmp(b.path()));
+        out.store.dedup_by(|a, b| a.path() == b.path());
+        Ok(out)
     }
 }
 
@@ -110,35 +178,41 @@ impl PlanLocks {
     pub fn push_legacy(&mut self, guard: oms_lock::Guard) {
         self.0.push((None, guard));
     }
-    /// Legacy then store lock for one Plan-store file, adjacent in that order.
-    pub fn pair(
+    /// Legacy then store locks in [`PlanFiles`] order; a store lock this
+    /// section already holds is skipped because guards are not reentrant.
+    pub fn acquire(
         &mut self,
-        file: &Path,
-        legacy: &oms_lock::Settings,
+        files: PlanFiles,
         mut acquire: impl FnMut(&oms_lock::Lock) -> Result<oms_lock::Guard>,
     ) -> Result<()> {
-        let authority = oms_lock::Lock::for_file(file, legacy.clone()).map_err(lock_error)?;
-        self.push_legacy(acquire(&authority)?);
-        self.store(file, acquire)
+        for legacy in &files.legacy {
+            self.push_legacy(acquire(legacy)?);
+        }
+        for store in &files.store {
+            if self
+                .0
+                .iter()
+                .any(|(path, _)| path.as_deref() == Some(store.path()))
+            {
+                continue;
+            }
+            let guard = acquire(store)?;
+            self.0.push((Some(store.path().to_owned()), guard));
+        }
+        Ok(())
     }
-    /// [`Self::pair`] with blocking waits. Both locks share one deadline,
-    /// `legacy.timeout` from the start (callers clamp it to their own deadline);
-    /// `for_store` alone would wait the ambient `OMS_LOCK_TIMEOUT`.
-    pub fn pair_waiting(
+    /// [`Self::acquire`] with blocking waits under one deadline, `timeout` from
+    /// the start (callers clamp it to their own deadline); `for_store` alone
+    /// would wait the ambient `OMS_LOCK_TIMEOUT`.
+    pub fn acquire_waiting(
         &mut self,
-        file: &Path,
-        legacy: &oms_lock::Settings,
+        files: PlanFiles,
+        timeout: std::time::Duration,
         cancelled: impl Fn() -> bool + Sync,
     ) -> Result<()> {
-        let until = std::time::Instant::now().checked_add(legacy.timeout);
-        let authority = oms_lock::Lock::for_file(file, legacy.clone()).map_err(lock_error)?;
-        self.push_legacy(
-            authority
-                .acquire_with_cancel(&cancelled)
-                .map_err(lock_error)?,
-        );
-        self.store(file, |authority| {
-            let expired = || until.is_some_and(|t| std::time::Instant::now() >= t);
+        let until = std::time::Instant::now().checked_add(timeout);
+        let expired = || until.is_some_and(|t| std::time::Instant::now() >= t);
+        self.acquire(files, |authority| {
             authority
                 .acquire_with_cancel(|| cancelled() || expired())
                 .map_err(|e| match e {
@@ -148,24 +222,27 @@ impl PlanLocks {
                 .map_err(lock_error)
         })
     }
-    /// Store lock only; skipped when this section already holds the same
-    /// physical lock, because guards are not reentrant.
-    pub fn store(
+    /// One Plan-store file: [`PlanFiles::resolve`] then [`Self::acquire`].
+    pub fn pair(
         &mut self,
+        repo: &Path,
         file: &Path,
-        acquire: impl FnOnce(&oms_lock::Lock) -> Result<oms_lock::Guard>,
+        legacy: &oms_lock::Settings,
+        acquire: impl FnMut(&oms_lock::Lock) -> Result<oms_lock::Guard>,
     ) -> Result<()> {
-        let authority = plan_store_lock(file).map_err(lock_error)?;
-        if self
-            .0
-            .iter()
-            .any(|(path, _)| path.as_deref() == Some(authority.path()))
-        {
-            return Ok(());
-        }
-        let guard = acquire(&authority)?;
-        self.0.push((Some(authority.path().to_owned()), guard));
-        Ok(())
+        self.acquire(PlanFiles::resolve(repo, &[file], legacy)?, acquire)
+    }
+    /// One Plan-store file: [`PlanFiles::resolve`] then [`Self::acquire_waiting`]
+    /// within `legacy.timeout`.
+    pub fn pair_waiting(
+        &mut self,
+        repo: &Path,
+        file: &Path,
+        legacy: &oms_lock::Settings,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<()> {
+        let files = PlanFiles::resolve(repo, &[file], legacy)?;
+        self.acquire_waiting(files, legacy.timeout, cancelled)
     }
     pub fn check(&self) -> std::result::Result<(), oms_lock::Error> {
         self.0.iter().try_for_each(|(_, guard)| guard.check())

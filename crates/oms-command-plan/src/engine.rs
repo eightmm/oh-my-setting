@@ -945,6 +945,14 @@ impl<'a> Plan<'a> {
     ) -> Result<T> {
         let mut guards = crate::storage::PlanLocks::default();
         let settings = &self.context.lock_settings;
+        // Resolved first: a symlinked Plan store is refused before any lock.
+        let repo = &self.context.state_repo;
+        let active = repo.join(ACTIVE);
+        let mut files = vec![active.as_path()];
+        if !self.context.canonical() {
+            files.push(&self.context.plan_file);
+        }
+        let files = crate::storage::PlanFiles::resolve(repo, &files, settings)?;
         let mut lock = |path: PathBuf| -> Result<()> {
             let authority = oms_lock::Lock::for_file(&path, settings.clone())
                 .map_err(|e| error(e.to_string()))?;
@@ -970,11 +978,8 @@ impl<'a> Plan<'a> {
                     .join(".oms/delegations/.marker-set-lock-target"),
             )?;
         }
-        // Plan-store files: legacy then store lock, adjacent, see `PlanLocks`.
-        guards.pair_waiting(&self.context.state_repo.join(ACTIVE), settings, || false)?;
-        if !self.context.canonical() {
-            guards.pair_waiting(&self.context.plan_file, settings, || false)?;
-        }
+        // Plan-store files in global order, see `PlanFiles`.
+        guards.acquire_waiting(files, settings.timeout, || false)?;
         let _lifecycle = if room.is_some() {
             Some(self.services.lifecycle_writer(&self.context.state_repo)?)
         } else {
@@ -1360,7 +1365,12 @@ impl<'a> Plan<'a> {
                 }
             };
         let mut guard = crate::storage::PlanLocks::default();
-        guard.pair(&self.context.state_repo.join(ACTIVE), &settings, poll)?;
+        guard.pair(
+            &self.context.state_repo,
+            &self.context.state_repo.join(ACTIVE),
+            &settings,
+            poll,
+        )?;
 
         self.proof_deadline = Some(deadline);
         let groups = std::sync::Arc::new(crate::storage::GroupProofSnapshot::new());
@@ -5693,7 +5703,7 @@ mod tests {
                     result.unwrap().unwrap();
                     // The sibling above held the legacy lock; the store lock
                     // alone must also hold off the start, interruptibly.
-                    let held = crate::storage::plan_store_lock(&repo.0.join(ACTIVE))
+                    let held = crate::storage::plan_store_lock(&repo.0, &repo.0.join(ACTIVE))
                         .unwrap()
                         .try_acquire()
                         .unwrap();

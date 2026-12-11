@@ -214,6 +214,11 @@ impl<'s> Plan<'s> {
         )?;
         admission_before(self, deadline)?;
         let wait_deadline = bounds.map_or(deadline, |b| b.wait_deadline(deadline));
+        // Resolved first: a symlinked Plan store is refused before any lock.
+        let repo = &self.context.state_repo;
+        let active = repo.join(crate::storage::ACTIVE);
+        let files =
+            crate::storage::PlanFiles::resolve(repo, &[&active], &self.context.lock_settings)?;
         let mut locks = crate::storage::PlanLocks::default();
         let bounded = |build: &dyn Fn(
             oms_lock::Settings,
@@ -239,12 +244,8 @@ impl<'s> Plan<'s> {
                 oms_lock::Lock::for_file(&target, settings)
             })?);
         }
-        // Plan store: legacy then store lock, see `PlanLocks`.
-        let active = self.context.state_repo.join(crate::storage::ACTIVE);
-        locks.push_legacy(bounded(&|settings| {
-            oms_lock::Lock::for_file(&active, settings)
-        })?);
-        locks.store(&active, |authority| bounded(&|_| Ok(authority.clone())))?;
+        // Plan store: legacy then store lock, see `PlanFiles`.
+        locks.acquire(files, |authority| bounded(&|_| Ok(authority.clone())))?;
         let lifecycle = self
             .services
             .lifecycle_writer_before(&self.context.state_repo, wait_deadline)
