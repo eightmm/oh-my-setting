@@ -930,6 +930,10 @@ fn collaboration_mode(v: &Value, repo: &Path, ctx: &Context<'_>, prompt: bool) -
     if !scan_rooms && legacy_current_id(repo).is_none() {
         return String::new();
     }
+    // The cursor lock spans selection, the delivery snapshot and cursor publication.
+    let Ok(_held) = EventLock::acquire(&path) else {
+        return String::new();
+    };
     let services = oms_command_room::LocalServices;
     let Ok(room) = oms_command_room::Room::open(
         &selected,
@@ -959,6 +963,7 @@ fn collaboration_mode(v: &Value, repo: &Path, ctx: &Context<'_>, prompt: bool) -
     else {
         return legacy_collaboration(v, repo, ctx, &room);
     };
+    // Selection is only a hint; `deliver` rechecks this binding on its own snapshot.
     let Ok(mut member) = oms_command_room::participant(&state, &who).cloned() else {
         return String::new();
     };
@@ -987,8 +992,9 @@ fn collaboration_mode(v: &Value, repo: &Path, ctx: &Context<'_>, prompt: bool) -
                 .unwrap_or(member);
         }
     }
-    let held = EventLock::acquire(&path);
-    let Ok(_held) = held else {
+    // A Main resume appends under this participant lock, so it lands before
+    // this snapshot or after this cursor publication, never between them.
+    let Ok(_delivery) = room.delivery_lock(&who, std::time::Duration::from_secs(1)) else {
         return String::new();
     };
     let old = load(&path);
@@ -998,19 +1004,24 @@ fn collaboration_mode(v: &Value, repo: &Path, ctx: &Context<'_>, prompt: bool) -
     } else {
         ""
     };
-    let delta = room.updates_with_state(&id, &who, after, 65536, 80, Some(&state));
-    let Ok(delta) = delta else {
-        return if old["delivery_error"] == true {
-            String::new()
-        } else {
-            let _ = write(
-                &path,
-                &json!({"thread":id,"participant":who,"cursor":after,"delivery_error":true}),
-            );
-            format!(
-                "[oms live] thread {id} delivery needs inspection; history was not skipped. Read oms thread updates --id {id} --max-bytes 65536 before relying on peer state."
-            )
-        };
+    // The fence is this process's own attempt, never one read from the Room.
+    let attempt = env("OMS_PANEL_MAIN_ATTEMPT");
+    let (delta, state) = match room.deliver(&id, &who, &member, &attempt, after, 65536, 80) {
+        Ok(Some(delivered)) => delivered,
+        Ok(None) => return String::new(),
+        Err(_) => {
+            return if old["delivery_error"] == true {
+                String::new()
+            } else {
+                let _ = write(
+                    &path,
+                    &json!({"thread":id,"participant":who,"cursor":after,"delivery_error":true}),
+                );
+                format!(
+                    "[oms live] thread {id} delivery needs inspection; history was not skipped. Read oms thread updates --id {id} --max-bytes 65536 before relying on peer state."
+                )
+            };
+        }
     };
     let mut lines = Vec::new();
     let mut mids = Vec::new();
@@ -1067,7 +1078,6 @@ fn collaboration_mode(v: &Value, repo: &Path, ctx: &Context<'_>, prompt: bool) -
             return String::new();
         }
     }
-    let _ = member;
     message
 }
 fn legacy_collaboration(

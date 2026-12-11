@@ -389,6 +389,60 @@ EOF
   [ "$selected" = "$expected_stages" ] || fail "lint-only execution changed stages: $selected"
   [ "$(cat "$lint_log")" = "$expected_lint_log" ] || fail "lint-only execution reached native staging or missed a Cargo check: $(cat "$lint_log")"
 
+  cp "$check_probe/bin/cargo" "$check_probe/bin/cargo.saved"
+  # Both entrypoints pass defaults and caller overrides to Cargo.
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$FANOUT_CPUS"\n' > "$check_probe/bin/nproc"
+  chmod +x "$check_probe/bin/nproc"
+  cat > "$check_probe/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s:%s\n' "${CARGO_BUILD_JOBS-unset}" "${RUST_TEST_THREADS-unset}" >> "$FANOUT_LOG"
+exit 99
+EOF
+  for entry in verify check; do
+    for setting in ci small large explicit; do
+      fanout_log="$check_probe/$entry-$setting.log"
+      overrides=()
+      cpus=20
+      expected=5:5
+      case "$setting" in
+        ci) overrides=(CI=true); expected=unset:unset ;;
+        small) cpus=4; expected=unset:unset ;;
+        explicit) overrides=(CARGO_BUILD_JOBS=7 RUST_TEST_THREADS=3); expected=7:3 ;;
+      esac
+      if [ "$entry" = verify ]; then
+        env -i HOME="$check_probe/home" PATH="$check_probe/bin:/usr/bin:/bin" TMPDIR="$check_probe/tmp" \
+          FANOUT_CPUS="$cpus" FANOUT_LOG="$fanout_log" "${overrides[@]}" bash "$repo/verify" >/dev/null 2>&1 || :
+      else
+        env -i HOME="$check_probe/home" PATH="$check_probe/bin:/usr/bin:/bin" TMPDIR="$check_probe/tmp" \
+          OMS_CHECK_FORBIDDEN_LOG="$check_probe/fanout-maint.log" OMS_CHECK_MAINT_ALLOW=1 \
+          FANOUT_CPUS="$cpus" FANOUT_LOG="$fanout_log" "${overrides[@]}" bash "$repo/scripts/check.sh" --lint-only >/dev/null 2>&1 || :
+      fi
+      [ "$(cat "$fanout_log")" = "$expected" ] || fail "$entry $setting did not propagate fan-out settings"
+    done
+  done
+
+  # The parallel runner forwards the same limits to every lane and Cargo test.
+  cp "$ROOT/scripts/lib/check-parallel.sh" "$repo/scripts/lib/check-parallel.sh"
+  cat > "$check_probe/lane" <<'EOF'
+#!/usr/bin/env bash
+printf '%s:%s\n' "$CARGO_BUILD_JOBS" "$RUST_TEST_THREADS" >> "$FANOUT_LOG"
+EOF
+  chmod +x "$check_probe/lane"
+  cat > "$check_probe/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s:%s\n' "$CARGO_BUILD_JOBS" "$RUST_TEST_THREADS" >> "$FANOUT_LOG"
+EOF
+  env -i HOME="$check_probe/home" PATH="$check_probe/bin:/usr/bin:/bin" TMPDIR="$check_probe/tmp" \
+    FANOUT_CPUS=20 FANOUT_LOG="$check_probe/lanes.log" bash -c '
+      . "$1/scripts/lib/cargo-target-lock.sh"
+      oms_cargo_jobs_defaults
+      . "$1/scripts/lib/check-parallel.sh"
+      oms_check_parallel "$2/lane" "$2/lanes"' _ "$repo" "$check_probe" >/dev/null 2>&1 || fail 'parallel fixture failed'
+  [ "$(wc -l < "$check_probe/lanes.log" | tr -d ' ')" = 7 ] || fail 'parallel fixture missed a lane'
+  [ "$(sort -u "$check_probe/lanes.log")" = 5:5 ] || fail 'parallel lanes did not inherit fan-out settings'
+
+  mv "$check_probe/bin/cargo.saved" "$check_probe/bin/cargo"
+
   bad_lint_log="$check_probe/lint-bad.log"
   printf '{"skills":null}\n' > "$repo/skills.manifest.json"
   status=0
