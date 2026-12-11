@@ -51,6 +51,11 @@ pub struct StrictRouteRequest<'a> {
     pub route: &'a ModelRoute,
     /// Only an explicitly pinned account; `None` leaves the route unresolved.
     pub account: Option<&'a str>,
+    /// Verified or frozen writer route whose family is being judged.
+    pub judged_writer: Option<(&'a str, &'a str)>,
+    /// Family a frozen mixed reviewer pins for its exact selector, taken as
+    /// that selector's verified family; `None` leaves it unverified.
+    pub pinned_family: Option<&'a str>,
 }
 /// Host-supplied strict route kept beside, never inside, the legacy route.
 /// `Resolved` holds the canonical serialized strict route. Shadow evidence
@@ -73,6 +78,38 @@ pub struct MixedRouteRequest<'a> {
     pub access: &'a str,
     /// Authorized data destinations for the task content.
     pub destinations: &'a [String],
+    /// An independent (reviewer) tuple is judged against each of these
+    /// verified writer routes under its own pinned family; empty for writers.
+    pub judged_writers: &'a [(String, String)],
+    pub pinned_family: Option<&'a str>,
+}
+/// One bound whole-goal final review of a mixed owner: the reserved reviewer
+/// tuple, the fresh per-dispatch operation id (recorded with the charge) the
+/// producer passes as the call's operation identity, and the gate operands of
+/// the existing review producer.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundReviewRequest<'a> {
+    pub repo: &'a Path,
+    pub operation_id: &'a str,
+    pub provider: &'a str,
+    pub selector: &'a str,
+    pub effort: &'a str,
+    pub account: &'a str,
+    pub base: &'a str,
+    pub verify: &'a str,
+    pub artifact_dir: &'a str,
+    pub covers: &'a [String],
+    pub wall: std::time::Duration,
+    /// Controller identity and pinned timeout, as every provider call carries.
+    pub environment: &'a [(OsString, OsString)],
+}
+/// What the bound review producer did with one charged request.
+#[derive(Debug)]
+pub enum BoundReviewRun {
+    /// Refused by the controller before any provider process started.
+    NotStarted(String),
+    /// The producer process ran; its exit still needs retained evidence.
+    Exited(CommandResult),
 }
 /// Values the runner is about to pass to the physical launcher.
 #[derive(Clone, Copy, Debug)]
@@ -258,6 +295,34 @@ pub trait Services: oms_command_plan::Services + Sync {
     /// authorship check keep their fixed production evidence regardless.
     fn mixed_served_reporter(&self, provider: &str) -> bool {
         crate::mixed::SERVED_REPORTERS.contains(&provider)
+    }
+    /// Deterministic, spawn-free check that [`Services::bound_review`] can
+    /// bind this exact request at spawn. Run before the allowance is
+    /// consumed: `Ok(Err(reason))` is a confirmed refusal that holds the
+    /// review without spending it. `Ok(Ok(home))` is the RT-01 account-home
+    /// digest it checked (`None` for an unpinned reviewer).
+    fn bound_review_preflight(
+        &self,
+        _request: &BoundReviewRequest<'_>,
+        _interrupted: &AtomicBool,
+    ) -> Result<std::result::Result<Option<String>, String>> {
+        Ok(Err("bound final review producer unavailable".into()))
+    }
+    /// Run one bound read-only final review through the native review
+    /// producer, which compares the exact tuple with the physical call before
+    /// spawn. `account_home` is the preflight digest: a registry that now
+    /// resolves the account elsewhere is [`BoundReviewRun::NotStarted`].
+    /// Only that variant proves nothing was sent; any error once called is
+    /// an unknown outcome the caller never resends.
+    fn bound_review(
+        &self,
+        _request: &BoundReviewRequest<'_>,
+        _account_home: Option<&str>,
+        _interrupted: &AtomicBool,
+    ) -> Result<BoundReviewRun> {
+        Ok(BoundReviewRun::NotStarted(
+            "bound final review producer unavailable".into(),
+        ))
     }
     /// Compare a strict shadow route with the planned physical launch and
     /// return match/mismatch/unknown evidence. Never invokes a provider.
