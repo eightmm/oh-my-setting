@@ -261,6 +261,185 @@ fn desktop_participant_reader_pages_only_shared_messages() {
 }
 
 #[test]
+fn explicit_main_resume_carries_unread_mail_once() {
+    isolated("explicit_main_resume_carries_unread_mail_once", || {
+        let repo = Repo::new();
+        let id = "resume-room";
+        success(run(&repo, &["new", "--id", id, "--json"]));
+        let join = |who: &str, role: &str, extra: &[&str], services: &FixtureServices| {
+            let mut argv = vec![
+                "join",
+                "--id",
+                id,
+                "--participant",
+                who,
+                "--provider",
+                "codex",
+                "--role",
+                role,
+            ];
+            argv.extend(extra);
+            argv.push("--json");
+            run_with_services(&args(&argv), &repo.0, &STOP, services)
+        };
+        let session = ["--native-session", "resume-session-1"];
+        let enrolled = success(join("old-main", "main", &session, &EMPTY));
+        success(join("peer", "worker", &[], &EMPTY));
+        for (mid, to, kind) in [
+            ("m-unread", "old-main", "question"),
+            ("m-acked", "old-main", "note"),
+            ("m-all", "all", "note"),
+        ] {
+            success(run(
+                &repo,
+                &[
+                    "send",
+                    "--id",
+                    id,
+                    "--participant",
+                    "peer",
+                    "--to",
+                    to,
+                    "--kind",
+                    kind,
+                    "--text",
+                    "before resume",
+                    "--message-id",
+                    mid,
+                    "--json",
+                ],
+            ));
+        }
+        success(run(
+            &repo,
+            &[
+                "ack",
+                "--id",
+                id,
+                "--participant",
+                "old-main",
+                "--message",
+                "m-acked",
+                "--json",
+            ],
+        ));
+        let attempt = |who: &str, terminal: bool| oms_command_room::Attempt {
+            attempt_id: who.into(),
+            tool: "panel-main".into(),
+            provider: "codex".into(),
+            state: if terminal { "done" } else { "working" }.into(),
+            terminal,
+            reason_code: None,
+            created_at: String::new(),
+            refs: oms_command_room::value::obj([
+                ("panel_role", "main".into()),
+                ("panel_owner", "codex".into()),
+                ("panel_harness", "codex".into()),
+                ("panel_room_id", id.into()),
+                ("panel_session_digest", enrolled["consumer"].clone()),
+            ]),
+        };
+        let lifecycle = [attempt("old-main", true), attempt("new-main", false)];
+        let resume = [&session[..], &["--replaces", "old-main"]].concat();
+        let services = FixtureServices(&lifecycle);
+        assert_eq!(
+            success(join("new-main", "main", &resume, &services)).text("kind"),
+            "main-resume"
+        );
+        let log = repo.0.join(format!(".oms/threads/{id}.jsonl"));
+        let ids = |who: &str| {
+            success(run(
+                &repo,
+                &["updates", "--id", id, "--participant", who, "--json"],
+            ))
+            .list("turns")
+            .iter()
+            .map(|t| t["room_event"].text("id").to_owned())
+            .collect::<Vec<_>>()
+        };
+        let carried = vec!["m-unread".to_owned(), "m-all".to_owned()];
+        assert_eq!(ids("new-main"), carried);
+        let before = fs::read(&log).unwrap();
+        success(join("new-main", "main", &resume, &services));
+        assert_eq!(fs::read(&log).unwrap(), before, "replayed resume appended");
+        assert_eq!(ids("new-main"), carried);
+        let room =
+            oms_command_room::Room::open(&repo.0, Default::default(), &EMPTY, &STOP, false, false)
+                .unwrap();
+        let first = room.updates(id, "new-main", "", 65536, 1).unwrap();
+        assert_eq!(first.list("turns")[0]["room_event"].text("id"), "m-unread");
+        assert!(first.flag("has_more"));
+        let next = room
+            .updates(id, "new-main", first.text("cursor"), 65536, 50)
+            .unwrap();
+        let paged: Vec<_> = next
+            .list("turns")
+            .iter()
+            .map(|t| t["room_event"].text("id"))
+            .collect();
+        assert_eq!(paged, ["m-all"]);
+        for argv in [
+            &["updates", "--id", id, "--participant", "old-main", "--json"][..],
+            &[
+                "ack",
+                "--id",
+                id,
+                "--participant",
+                "old-main",
+                "--message",
+                "m-unread",
+                "--json",
+            ],
+        ] {
+            assert_ne!(
+                run(&repo, argv).0,
+                0,
+                "fenced receiver still reads: {argv:?}"
+            );
+        }
+        let parked = [
+            "send",
+            "--id",
+            id,
+            "--participant",
+            "peer",
+            "--to",
+            "old-main",
+            "--text",
+            "late",
+        ];
+        assert_ne!(run(&repo, &parked).0, 0, "mail parked on a fenced receiver");
+        let state = success(run(&repo, &["show", "--id", id, "--exact", "--json"]));
+        assert_eq!(state.text("owner"), "new-main");
+        let next = room.rollover(id, None).unwrap();
+        let unread = |room_id: &str| {
+            room.updates(room_id, "new-main", "", 65536, 50)
+                .unwrap()
+                .list("turns")
+                .iter()
+                .map(|t| t["room_event"].text("id").to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unread(&next), carried, "rollover dropped carried mail");
+        success(run(
+            &repo,
+            &[
+                "ack",
+                "--id",
+                &next,
+                "--participant",
+                "new-main",
+                "--message",
+                "m-unread",
+                "--message",
+                "m-all",
+                "--json",
+            ],
+        ));
+        assert!(unread(&next).is_empty());
+    });
+}
+#[test]
 fn room_lifecycle_and_cursor() {
     isolated("room_lifecycle_and_cursor", || {
         let repo = Repo::new();

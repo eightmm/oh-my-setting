@@ -1,5 +1,5 @@
 //! Opaque v1 cursors bind a stream offset to device, inode and boundary hashes.
-use crate::model::{member, project, unread_messages, visible_to};
+use crate::model::{carried_to, member, project, unread_messages, visible_to};
 use crate::value::{Value, encode, obj, parse};
 use crate::{Error, Result, Room, Snapshot, checkpoint, digest};
 use std::collections::BTreeSet;
@@ -137,6 +137,17 @@ impl Room<'_> {
         if state.text("id") != id {
             return Err(Error::new("updates projection names another room"));
         }
+        let carried: BTreeSet<_> = state
+            .list("messages")
+            .iter()
+            .filter(|m| carried_to(m, who))
+            .map(|m| m.text("id"))
+            .collect();
+        let deliverable = |r: &Value| {
+            visible_to(r, who, p.number("seq"))
+                || r["room_event"].text("kind") == "message"
+                    && carried.contains(r["room_event"].text("id"))
+        };
         let mut after = after;
         if !after.is_empty()
             && let Some(old) = cursor_room(after)
@@ -154,7 +165,7 @@ impl Room<'_> {
             let turns = delta
                 .list("turns")
                 .iter()
-                .filter(|r| visible_to(r, who, p.number("seq")))
+                .filter(|r| deliverable(r))
                 .cloned()
                 .collect::<Vec<_>>();
             delta.set("turns", turns);
@@ -180,12 +191,25 @@ impl Room<'_> {
         {
             return Err(Error::new("room enrollment turn changed"));
         }
-        let mut current = snapshot.ranges[at].end;
+        // Carried mail predates this enrollment, so delivery starts at its first row.
+        let start = snapshot.rows[..at]
+            .iter()
+            .position(|r| {
+                r["room_event"].text("kind") == "message"
+                    && carried.contains(r["room_event"].text("id"))
+                    && unread.contains(r["room_event"].text("id"))
+            })
+            .unwrap_or(at + 1);
+        let mut current = if start < at {
+            snapshot.ranges[start].start
+        } else {
+            snapshot.ranges[at].end
+        };
         let mut turns = Vec::new();
         let mut used = 0;
         let mut more = false;
         let mut stopped = false;
-        for (row, range) in snapshot.rows.iter().zip(&snapshot.ranges).skip(at + 1) {
+        for (row, range) in snapshot.rows.iter().zip(&snapshot.ranges).skip(start) {
             checkpoint(self.stop)?;
             let e = &row["room_event"];
             if e.text("kind") == "message" && !known.contains(e.text("id")) {
@@ -194,7 +218,7 @@ impl Room<'_> {
                 stopped = true;
                 break;
             }
-            if visible_to(row, who, p.number("seq")) && unread.contains(e.text("id")) {
+            if deliverable(row) && unread.contains(e.text("id")) {
                 if turns.len() >= limit || !turns.is_empty() && used + range.len() > budget {
                     more = true;
                     stopped = true;

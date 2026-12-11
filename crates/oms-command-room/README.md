@@ -37,7 +37,9 @@ Main lifecycle in original creation order. The operations guard remains pinned
 through publication. Both lifecycles must name this Room and native session.
 Joined descendants refuse replacement so their parent and scope blockers remain
 intact. One `main-resume` event marks the previous participant left and enrolls the new
-attempt; replay is idempotent. This release proof grants no usage settlement,
+attempt; replay is idempotent. That event also carries the previous participant's
+unacknowledged addressed mail to the new attempt, which then receives it once;
+acknowledged mail stays put and the previous participant can no longer read or ack. This release proof grants no usage settlement,
 whole-tree cleanup, team admission or publication authority. Historical joins
 without `replaces` retain their existing interpretation. The new event kind makes
 older writers refuse the log rather than silently retain two joined owners.

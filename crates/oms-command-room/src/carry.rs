@@ -53,6 +53,21 @@ fn rooted(who: &str, joined: &BTreeMap<String, Value>) -> bool {
 /// Compute before sealing. Re-running against the successor is an idempotent
 /// reconciliation, preserving identities, native anchors, scopes and mail times.
 pub fn carry_plan(state: &Value, current: Option<&Value>, bounded: bool) -> Result<CarryPlan> {
+    // Direct mail a `main-resume` carried is re-addressed to its current receiver.
+    let mut readdressed = state.clone();
+    let messages: Vec<Value> = state
+        .list("messages")
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            if !m.text("carried_to").is_empty() && m.text("recipient") != "all" {
+                m.set("recipient", m["carried_to"].clone());
+            }
+            m
+        })
+        .collect();
+    readdressed.set("messages", messages);
+    let state = &readdressed;
     let joined: BTreeMap<String, Value> = state
         .list("participants")
         .iter()
