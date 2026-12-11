@@ -1173,6 +1173,57 @@ impl<'a> Plan<'a> {
         })
     }
 
+    /// Re-admit an owner's exact unrepaired Review on a drifted base by
+    /// applying its retained patch bytes in an isolated index. The task stays
+    /// in Review on its lease under a fresh candidate identity that links the
+    /// original; no earlier review proof can select it. `Ok(false)` means the
+    /// apply or scope proof failed (or the lease was already re-admitted) and
+    /// nothing changed, so the caller keeps the ordinary base refresh.
+    pub fn readmit_candidate_on_base(
+        &self,
+        expected: &Value,
+        base: &str,
+        reference: &str,
+    ) -> Result<bool> {
+        self.context.parent()?;
+        self.locked(true, None, || {
+            let id = expected.text("task_id");
+            let mut snapshot = self.load()?;
+            let mut task = snapshot.task(id)?.clone();
+            require_unheld_custody(&task)?;
+            let candidate = candidate_review::current_candidate(self, id)?;
+            let old_base = expected.text("base_sha");
+            require(
+                candidate.evidence() == expected
+                    && candidate_review::required(&task)?
+                    && !self.context.owner_id.is_empty()
+                    && self.context.owner_id == expected.text("owner_id")
+                    && task.opt(candidate_review::ACCEPTANCE).is_none()
+                    && old_base != base
+                    && self.git().text(&["rev-parse", "HEAD"])? == base
+                    && self.git().text(&["symbolic-ref", "--quiet", "HEAD"])? == reference
+                    && !self.open_commit_intent(id, expected.text("lease_id"))?,
+                "base reapply requires the exact owned Review, current work ref and no open landing",
+            )?;
+            self.git().ancestor(old_base, base)?;
+            if task.opt(candidate_review::REAPPLY).is_some()
+                || !task.get("repair_count").is_int(0)
+            {
+                return Ok(false);
+            }
+            let Some(record) = candidate_review::reapply_record(self, &candidate, base)? else {
+                return Ok(false);
+            };
+            self.live_veto(&mut snapshot, &[id], "candidate base reapply", true)?;
+            self.record_candidate_closure(&mut task, "base-reapply", None)?;
+            task.set(candidate_review::REAPPLY, record)?;
+            task.set("updated", string(&self.context.ts))?;
+            snapshot.put(id, task)?;
+            self.save(&mut snapshot)?;
+            Ok(true)
+        })
+    }
+
     /// Shared proof that a seeded repair candidate changes the retained one.
     pub fn seeded_change(&self, base: &str, seed: &[u8], candidate: &[u8]) -> Result<bool> {
         crate::repository::seeded_change(&self.git(), base, seed, candidate)
@@ -4928,6 +4979,10 @@ fn begin_repair(task: &mut Value, timestamp: &str) -> Result<()> {
         task.opt(crate::proposal::MIXED).is_none(),
         "mixed execution envelope v1 permits no same-lease repair claim",
     )?;
+    require(
+        task.opt(candidate_review::REAPPLY).is_none(),
+        "a re-admitted candidate permits no same-lease repair claim",
+    )?;
     task.remove("panel_accept");
     task.remove(candidate_review::ACCEPTANCE);
     task.remove("review_evidence");
@@ -4970,6 +5025,7 @@ pub(crate) fn clear_claim(s: &mut Snapshot, t: &mut Value) -> Result<()> {
     t.remove(LANDING_REVIEW_SHA256);
     t.remove(candidate_review::ACCEPTANCE);
     t.remove(candidate_review::COMPLETION_SHA256);
+    t.remove(candidate_review::REAPPLY);
     Ok(())
 }
 fn delegate_lock_error(error: oms_lock::Error) -> crate::Error {

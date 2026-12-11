@@ -205,8 +205,17 @@ pub fn validate(row: &Value) -> Result<()> {
             "candidate_review_version",
             "land",
             "mixed_execution",
+            "reapply_on_drift",
         ],
     )?;
+    if let Some(reapply) = contract.get("reapply_on_drift") {
+        require(
+            reapply == true
+                && contract["review_mode"] == "gate"
+                && contract.get("candidate_review_version").is_some(),
+            "reapply-on-drift requires a candidate review gate",
+        )?;
+    }
     crate::delivery::validate_contract(contract)?;
     crate::mixed::check_contract(row)?;
     if let Some(version) = contract.get("candidate_review_version") {
@@ -1008,6 +1017,7 @@ pub fn continuation_argv(row: &Value) -> Vec<String> {
         ("draft-pr", "draft_pr"),
         ("land", "land"),
         ("allow-verifier-change", "allow_verifier_change"),
+        ("reapply-on-drift", "reapply_on_drift"),
     ] {
         if contract[key] == true {
             argv.push(format!("--{flag}"));
@@ -1546,6 +1556,13 @@ fn fresh(ctx: &Context<'_>, args: &Args) -> Result<Value> {
     if args.flag("land") {
         row["contract"]["land"] = true.into();
     }
+    if args.flag("reapply-on-drift") {
+        require(
+            args.flag("unattended") && row["contract"]["review_mode"] == "gate",
+            "--reapply-on-drift requires --unattended candidate gates",
+        )?;
+        row["contract"]["reapply_on_drift"] = true.into();
+    }
     if args.has("mixed-policy") {
         require(
             args.flag("unattended"),
@@ -1691,6 +1708,7 @@ fn options_match(args: &Args, row: &Value) -> Result<()> {
         ("allow-verifier-change", "allow_verifier_change"),
         ("draft-pr", "draft_pr"),
         ("land", "land"),
+        ("reapply-on-drift", "reapply_on_drift"),
     ] {
         if args.flag(option) {
             require(
@@ -4562,6 +4580,39 @@ mod tests {
         ] {
             assert!(fresh(&ctx, &parse(flags)).is_err(), "{flags:?}");
         }
+        // PX-01 exact reapply on base drift: an optional frozen gate opt-in that
+        // leaves every existing contract digest unchanged when off.
+        assert!(advisory["contract"].get("reapply_on_drift").is_none());
+        let reapply = fresh(&ctx, &parse(&["--unattended", "--reapply-on-drift"])).unwrap();
+        assert_eq!(reapply["contract"]["reapply_on_drift"], true);
+        validate(&reapply).unwrap();
+        let mut unset = reapply.clone();
+        unset["contract"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reapply_on_drift");
+        assert_ne!(contract_digest(&reapply), contract_digest(&unset));
+        validate(&unset).unwrap();
+        for flags in [
+            &["--reapply-on-drift"][..],
+            &["--review-mode", "gate", "--reapply-on-drift"],
+            &[
+                "--unattended",
+                "--review-mode",
+                "shadow",
+                "--reapply-on-drift",
+            ],
+        ] {
+            assert!(fresh(&ctx, &parse(flags)).is_err(), "{flags:?}");
+        }
+        for bad in [json!(false), json!("yes")] {
+            let mut forged = reapply.clone();
+            forged["contract"]["reapply_on_drift"] = bad;
+            assert!(validate(&forged).is_err());
+        }
+        let mut shadow = reapply.clone();
+        shadow["contract"]["review_mode"] = "shadow".into();
+        assert!(validate(&shadow).is_err());
 
         let mut row = fresh(&ctx, &parse(&["--unattended"])).unwrap();
         assert_eq!(row["contract"]["draft_pr"], false);
@@ -6892,6 +6943,13 @@ mod tests {
         assert_eq!(args.action, "run");
         options_match(&args, &row).unwrap();
         assert!(args.flag("auto-repair"));
+        assert!(!args.flag("reapply-on-drift"));
+        let mut parsed = Args::parse("autopilot", &raw).unwrap();
+        parsed.flags.insert("reapply-on-drift".into());
+        assert!(
+            options_match(&parsed, &row).is_err(),
+            "reapply-on-drift cannot be added to a frozen contract"
+        );
         assert_eq!(args.text("worker-fallback-model").unwrap(), "gpt-6-luna");
         assert_eq!(
             args.required("expected-proposal-sha256").unwrap(),
@@ -6919,6 +6977,16 @@ mod tests {
         let raw: Vec<_> = argv[2..].iter().map(std::ffi::OsString::from).collect();
         let selected = Args::parse("autopilot", &raw).unwrap();
         options_match(&selected, &row).unwrap();
+        let mut reapply = row.clone();
+        reapply["contract"]["candidate_review_version"] =
+            oms_command_plan::candidate_review::VERSION.into();
+        reapply["contract"]["reapply_on_drift"] = true.into();
+        validate(&reapply).unwrap();
+        let argv = approved_continuation(&reapply).unwrap();
+        let raw: Vec<_> = argv[2..].iter().map(std::ffi::OsString::from).collect();
+        let resumed = Args::parse("autopilot", &raw).unwrap();
+        assert!(resumed.flag("reapply-on-drift"));
+        options_match(&resumed, &reapply).unwrap();
         row["contract"]["council"]["rounds"] = 1.into();
         assert_ne!(contract_digest(&row), selected_digest);
         assert!(options_match(&selected, &row).is_err());
