@@ -82,33 +82,25 @@ or unclear-failure work and low for mechanical edits, within the model's scale.
 
 1. Run `oms models` for cached catalogs and per-model effort scales. Use
    `--refresh` only when a live probe is needed.
-2. No `--model` means provider default — except for a write worker
-   (`peer-delegate`, `plan-run`, autopilot), which takes its seeded role rank
-   (the Codex Sol family, the seeded Claude worker, the medium Gemini line).
-   Codex Astra, Sol, and Luna each use the newest numeric version in the local
-   known catalog; their cost order remains Astra, Sol, Luna across versions.
-   Standard Codex workers use Sol when available, routine work uses Luna when
-   available, and recognized capacity recovery tries cheaper ranks first.
-   Missing families are not invented. This is a stable worker preset; it is
-   not computed relative to an
-   account-specific provider default. Judging calls keep that provider
-   default. Recovery tries cheaper candidates before higher ones. Other
-   providers use the registry's generation seed (`oms_provider_price_order`);
-   an unseeded generation routes as the provider default and says so.
-   `OMS_ROLE_ROUTING=0` switches this off.
+2. On `peer-delegate` and peer review routes, no `--model` reads
+   `config/panel-routing.json`: the role's tier (`worker` for a write delegate,
+   `researcher` for a read one, `reviewer` or `security-auditor` for review)
+   supplies the first private entry for the selected provider, with its
+   effort; a provider absent from that tier uses its provider default.
+   Shipped Codex entries are exact IDs (light `gpt-6-luna`, routine and deep
+   `gpt-6.2-sol` at medium and high, frontier `gpt-6.2-astra`); Claude entries
+   are CLI aliases. Panel dispatch may pin a newer catalog version of a
+   configured Codex family but never switches Codex family, and missing
+   families are not invented. No price order or cost rank is computed.
    An effective `--model NAME` is exact and never switches to a catalog entry
    or provider default. For assigned plan tasks, the reviewed assignment owns
    that effective route; run-wide model options are defaults for unassigned tasks.
-   For a substantial routine task with known paths, constraints and a verifier,
-   pass `peer-delegate --workload routine`: select the lowest seeded routable
-   rank, not the standard worker route. The parent decides from repository
+   `peer-delegate --workload routine` labels a substantial routine task with
+   known paths, constraints and a verifier and must match a frozen Plan
+   assignment; it does not change the route. The parent decides from repository
    evidence; no extra classifier call or prompt-keyword heuristic runs.
-   `--model` still wins, `OMS_ROLE_ROUTING=0` still disables presets, and an
-   unknown generation still uses provider default. This is not a spending cap:
-   existing bounded recovery may use a higher rank. Unclassified
-   plan-run/autopilot workers keep the standard route. A reviewed task
-   `assignment` can select routine work or an exact model per transport;
-   [autonomy-loop.md](autonomy-loop.md) owns its schema and precedence.
+   A reviewed task `assignment` can select routine work or an exact model per
+   transport; [autonomy-loop.md](autonomy-loop.md) owns its schema and precedence.
 3. `--fallback-model NAME` is an opt-in, one-shot fallback used only for a
    recognized capacity error. A write attempt that changed its worktree is
    never retried.
@@ -126,8 +118,8 @@ or unclear-failure work and low for mechanical edits, within the model's scale.
    when a model safeguard or unavailable-name error explicitly permits
    recovery. Policy, auth, permission, context, and verification failures do
    not route around the result.
-   Only the routable set is a candidate: Codex's known Astra, Sol, and Luna
-   families use their newest numeric version; other providers keep the
+   Only the routable set is a candidate: Codex's known Astra, Sol, Terra and
+   Luna families use their newest numeric version; other providers keep the
    provider-family newest-generation rule (`oms models` lists the rest apart).
    Unknown or malformed Codex families are not automatic routes. A previous
    generation or a model another vendor re-hosts through the CLI runs only

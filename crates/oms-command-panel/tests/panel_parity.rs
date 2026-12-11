@@ -2823,7 +2823,7 @@ fn catalog_full_models_are_used_for_routing() {
     // The display list is capped at 20; a newer model can appear later.
     let display: Vec<String> = (0..20).map(|i| format!("unrelated-{i}")).collect();
     let mut full = display.clone();
-    full.push("gpt-6.2-terra".into());
+    full.push("gpt-6.3-sol".into());
     let catalog_routes = |row: Value| {
         *services.catalog_override.borrow_mut() = Some(json!([row]));
         let (code, out, err) = run(&["--routes", "--json"]);
@@ -2839,7 +2839,7 @@ fn catalog_full_models_are_used_for_routing() {
     };
     let later = catalog_routes(row(json!(display), Some(json!(full))));
     assert_eq!(
-        later["chosen"]["builder"]["model"], "gpt-6.2-terra",
+        later["chosen"]["builder"]["model"], "gpt-6.3-sol",
         "{}",
         later["chosen"]["builder"]
     );
@@ -2847,14 +2847,14 @@ fn catalog_full_models_are_used_for_routing() {
         later["chosen"]["builder"]["snapshot"]["catalog"]["count"],
         21
     );
-    let legacy = catalog_routes(row(json!(["gpt-6.2-terra"]), None));
-    assert_eq!(legacy["chosen"]["builder"]["model"], "gpt-6.2-terra");
+    let legacy = catalog_routes(row(json!(["gpt-6.3-sol"]), None));
+    assert_eq!(legacy["chosen"]["builder"]["model"], "gpt-6.3-sol");
     assert_eq!(
         legacy["chosen"]["builder"]["snapshot"]["catalog"]["count"],
         1
     );
-    let empty = catalog_routes(row(json!(["gpt-6.2-terra"]), Some(json!([]))));
-    assert_eq!(empty["chosen"]["builder"]["model"], "gpt-6.1-terra");
+    let empty = catalog_routes(row(json!(["gpt-6.3-sol"]), Some(json!([]))));
+    assert_eq!(empty["chosen"]["builder"]["model"], "gpt-6.2-sol");
     assert_eq!(
         empty["chosen"]["builder"]["snapshot"]["catalog"]["count"],
         0
