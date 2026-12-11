@@ -3052,9 +3052,24 @@ impl oms_command_lifecycle::Services for CollabServices<'_> {
     /// `skipped`, never zero. The Codex plugin cache has no native refresh
     /// producer here, so `plugin_rc` is `skipped`.
     fn tick_maintenance(&self, repo: &Path, source: &Path, stop: &AtomicBool) -> Output {
-        match self.maintenance(repo, source, stop) {
-            Ok(row) => (0, serde_json::to_vec(&row).unwrap_or_default(), Vec::new()),
-            Err(e) => refuse(2, e),
+        let row = match self.maintenance(repo, source, stop) {
+            Ok(row) => serde_json::to_vec(&row).unwrap_or_default(),
+            Err(e) => return refuse(2, e),
+        };
+        // A merged PR's owed installation; only cancellation fails the sweep.
+        match oms_command_landing::delivery::retry_pending_install(
+            repo,
+            source,
+            stop,
+            &self.control,
+        ) {
+            Ok(()) => (0, row, Vec::new()),
+            Err(e) if e.code == 130 => refuse(130, e.message),
+            Err(e) => (
+                0,
+                row,
+                format!("tick: pending installation not retried: {}\n", e.message).into_bytes(),
+            ),
         }
     }
 
@@ -5156,6 +5171,124 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let host = CollabServices::new(&stop, source()).expect("source is available");
         let repo = Fixture::new();
+        // A child with an isolated home: tick reaches a merged PR's owed
+        // installation, and a cancelled CI lookup keeps the record and is 130.
+        if let Some(home) = std::env::var_os("OMS_TEST_TICK_RETRY_HOME") {
+            let home = Path::new(&home);
+            let git = |cwd: &Path, args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .current_dir(cwd)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            };
+            let (checkout, bare) = (home.join("repo"), home.join("bare.git"));
+            git(home, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+            git(
+                home,
+                &["init", "-q", "-b", "main", checkout.to_str().unwrap()],
+            );
+            let identity = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+            git(
+                &checkout,
+                &[
+                    &identity[..],
+                    &["commit", "-q", "--allow-empty", "-m", "init"],
+                ]
+                .concat(),
+            );
+            git(
+                &checkout,
+                &["remote", "add", "origin", bare.to_str().unwrap()],
+            );
+            git(&checkout, &["push", "-q", "origin", "main"]);
+            let sha = git(&checkout, &["rev-parse", "HEAD"]);
+            let destination = git(
+                &checkout,
+                &["remote", "get-url", "--push", "--all", "origin"],
+            );
+            let record =
+                oms_command_landing::delivery::pending_install_path(&checkout, &stop).unwrap();
+            std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+            let recorded = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let bytes = oms_command_landing::obj([
+                ("schema", 1usize.into()),
+                ("sha", sha.as_str().into()),
+                ("remote", "origin".into()),
+                ("target", "main".into()),
+                ("destination", destination.as_str().into()),
+                (
+                    "recorded",
+                    oms_command_landing::V::Num(recorded.to_string()),
+                ),
+                ("attempts", 0usize.into()),
+            ])
+            .json(false)
+            .unwrap();
+            std::fs::write(&record, &bytes).unwrap();
+            std::fs::set_permissions(&record, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let out = host.tick_maintenance(&checkout, source(), &stop);
+            assert_eq!(out.0, 130, "{}", String::from_utf8_lossy(&out.2));
+            assert_eq!(std::fs::read(&record).unwrap(), bytes);
+            assert!(
+                std::fs::read_to_string(home.join("gh.log"))
+                    .unwrap()
+                    .contains("run list")
+            );
+            return;
+        }
+        if std::env::var_os("OMS_TEST_TICK_RETRY_PARENT").is_none() {
+            let home = Fixture::new();
+            let gh = home.path().join("gh");
+            std::fs::write(
+                &gh,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> '{}/gh.log'\nexit 130\n",
+                    home.path().display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                "services_collab::tests::maintenance_receipt_has_exactly_the_native_fields",
+            ]);
+            for key in [
+                "HOME",
+                "XDG_STATE_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
+            ] {
+                child.env(key, home.path());
+            }
+            let out = child
+                .env("OMS_TEST_TICK_RETRY_HOME", home.path())
+                .env("OMS_GH_BIN", &gh)
+                .env("OMS_WORK_JOURNAL", "0")
+                .env_remove("OMS_HARNESS_CHILD")
+                .env_remove("OMS_HARNESS_DELEGATE_DEPTH")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
         if std::env::var_os("OMS_HARNESS_CHILD").is_some_and(|v| v == "1")
             || std::env::var_os("OMS_HARNESS_DELEGATE_DEPTH")
                 .is_some_and(|v| !v.is_empty() && v != "0")
@@ -5174,6 +5307,7 @@ mod tests {
                     .env_remove("OMS_HARNESS_CHILD")
                     .env_remove("OMS_HARNESS_DELEGATE_DEPTH")
                     .env("OMS_HARNESS_TEST_DELEGATED", "1")
+                    .env("OMS_TEST_TICK_RETRY_PARENT", "1")
                     .output()
                     .unwrap();
                 assert!(
@@ -5193,6 +5327,7 @@ mod tests {
                 ])
                 .env("OMS_HARNESS_CHILD", "1")
                 .env("OMS_HARNESS_TEST_DELEGATED", "1")
+                .env("OMS_TEST_TICK_RETRY_PARENT", "1")
                 .output()
                 .unwrap();
             assert!(

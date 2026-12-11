@@ -74,6 +74,470 @@ pub(crate) fn state_directory(git: &Git<'_>) -> Result<PathBuf> {
         .join("oh-my-setting/land")
         .join(format!("{name}-{crc}-{size}")))
 }
+
+/// The newest merged PR's unfinished installation. Not `.json`, so no
+/// receipt scan reads it.
+const PENDING_INSTALL: &str = "pending-install.record";
+const INSTALL_ATTEMPTS: usize = 3;
+const INSTALL_RECORD_DAYS: u64 = 7;
+
+fn epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The land store opened with receipt custody: private ancestry, and a
+/// current-user, private-mode, single-link leaf for every byte operation.
+/// `None` when the store does not exist yet.
+fn private_store(directory: &Path) -> Result<Option<oms_safe_fs::Root>> {
+    match oms_safe_fs::Root::open_private_workspace(directory, |_| false) {
+        Ok(root) => Ok(Some(root)),
+        Err(oms_safe_fs::Error::Missing) => Ok(None),
+        Err(e) => Err(Error::new(
+            2,
+            format!("private land store unavailable: {e:?}"),
+        )),
+    }
+}
+
+const RECORD_BYTES: usize = 64 * 1024;
+
+fn record_read(missing_ok: bool) -> oms_safe_fs::ByteReadOptions {
+    oms_safe_fs::ByteReadOptions {
+        missing_ok,
+        max_bytes: RECORD_BYTES,
+    }
+}
+
+/// The record's bytes and descriptor identity; `None` identity when absent
+/// and `missing_ok`.
+fn read_record(
+    store: &oms_safe_fs::Root,
+    missing_ok: bool,
+) -> std::result::Result<(Vec<u8>, Option<rustix::fs::Stat>), oms_safe_fs::ByteError> {
+    store.read_no_follow_checked(Path::new(PENDING_INSTALL), record_read(missing_ok), |_| {
+        Ok::<(), oms_safe_fs::ByteError>(())
+    })
+}
+
+/// Our own single-link record that fails receipt custody (a shared or
+/// special mode, oversize) is definitely invalid. A foreign owner, an extra
+/// link, another kind or an I/O error proves nothing about the record:
+/// unlinking an aliased name could drop the last link to a valid inode once
+/// another user removes its alias.
+fn invalid_own_record(stat: &rustix::fs::Stat) -> bool {
+    rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile
+        && stat.st_uid == rustix::process::getuid().as_raw()
+        && stat.st_nlink == 1
+        && (stat.st_mode & 0o7077 != 0
+            || usize::try_from(stat.st_size)
+                .ok()
+                .is_none_or(|n| n > RECORD_BYTES))
+}
+
+fn custody_diagnostic(
+    leaf: Option<rustix::fs::Stat>,
+    uid: u32,
+    error: &impl std::fmt::Debug,
+) -> String {
+    match leaf {
+        Some(s)
+            if rustix::fs::FileType::from_raw_mode(s.st_mode)
+                != rustix::fs::FileType::RegularFile =>
+        {
+            "pending installation is not a regular file; kept, never trusted".into()
+        }
+        Some(s) if s.st_uid != uid => {
+            "pending installation owned by another user; kept, never trusted".into()
+        }
+        Some(s) if s.st_nlink != 1 => {
+            "pending installation has an extra link; kept, never trusted".into()
+        }
+        _ => format!("pending installation unreadable; kept: {error:?}"),
+    }
+}
+
+/// Unlink the record by name, after `check`; an absent leaf is success.
+fn unlink_record(store: &oms_safe_fs::Root, interrupted: &AtomicBool) -> Result<()> {
+    let directory = store
+        .pinned_private_directory()
+        .map_err(|e| Error::new(2, format!("land store changed: {e:?}")))?;
+    crate::check(interrupted)?;
+    // Threat model: a same-user process could replace the leaf between the
+    // caller's check and this unlink. The store is private (0700) and OMS
+    // writers serialize on the record lock; same-user processes are out of scope.
+    match rustix::fs::unlinkat(directory, PENDING_INSTALL, rustix::fs::AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(Error::new(
+            2,
+            format!("pending installation not removed: {e}"),
+        )),
+    }
+}
+
+/// With the record lock held: remove our own custody-invalid record.
+/// `false` when the leaf is absent or not such a record.
+fn unlink_invalid_own(store: &oms_safe_fs::Root, interrupted: &AtomicBool) -> Result<bool> {
+    let leaf = store
+        .pinned_metadata(OsStr::new(PENDING_INSTALL))
+        .map_err(|e| Error::new(2, format!("land store changed: {e:?}")))?
+        .1;
+    if !leaf.as_ref().is_some_and(invalid_own_record) {
+        return Ok(false);
+    }
+    unlink_record(store, interrupted).map(|()| true)
+}
+
+/// Replace or create the record (`new`), or remove it (`None`), under its
+/// file lock in `store`. With `seen`, the record must still be those bytes in
+/// that same file; without it, our own custody-invalid record is replaced.
+/// Cancellation after the lock, before the unlink or before the replacement
+/// is published returns 130 with the record byte-identical.
+fn mutate_record(
+    store: &oms_safe_fs::Root,
+    directory: &Path,
+    seen: Option<(&[u8], &rustix::fs::Stat)>,
+    new: Option<&[u8]>,
+    interrupted: &AtomicBool,
+) -> Result<()> {
+    let _guard = storage::lock(&directory.join(PENDING_INSTALL), interrupted)?;
+    crate::check(interrupted)?;
+    let (current, identity) = match read_record(store, true) {
+        Ok(read) => read,
+        Err(_) if seen.is_none() && unlink_invalid_own(store, interrupted)? => (Vec::new(), None),
+        Err(e) => {
+            return Err(Error::new(2, format!("unsafe pending installation: {e:?}")));
+        }
+    };
+    if let Some((bytes, validated)) = seen
+        && (current != bytes
+            || !identity
+                .is_some_and(|s| (s.st_dev, s.st_ino) == (validated.st_dev, validated.st_ino)))
+    {
+        return Err(Error::new(2, "pending installation changed; kept"));
+    }
+    let Some(bytes) = new else {
+        if identity.is_none() {
+            return Ok(());
+        }
+        return unlink_record(store, interrupted);
+    };
+    let cancelled = || interrupted.load(std::sync::atomic::Ordering::Acquire);
+    store
+        .atomic_mutate_checked(
+            Path::new(PENDING_INSTALL),
+            oms_safe_fs::MutationOptions {
+                read: record_read(identity.is_none()),
+                max_output: RECORD_BYTES,
+                expected_exists: Some(identity.is_some()),
+                ..Default::default()
+            },
+            |now| -> std::result::Result<Vec<u8>, String> {
+                if now != current {
+                    return Err("pending installation changed".into());
+                }
+                Ok(bytes.to_vec())
+            },
+            // Cancellation is best effort: a flag set while the rename
+            // revalidates may still publish the replacement.
+            || {
+                if cancelled() {
+                    Err("interrupted".into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .map(|_| ())
+        .map_err(|e| match e {
+            oms_safe_fs::MutationError::Transform(_) if cancelled() => {
+                Error::new(130, "interrupted; pending installation kept")
+            }
+            e => Error::new(2, format!("pending installation not saved: {e:?}")),
+        })
+}
+
+fn install_record(
+    sha: &str,
+    remote: &str,
+    target: &str,
+    destination: &str,
+    recorded: u64,
+    attempts: usize,
+) -> V {
+    obj([
+        ("schema", 1usize.into()),
+        ("sha", sha.into()),
+        ("remote", remote.into()),
+        ("target", target.into()),
+        ("destination", destination.into()),
+        ("recorded", V::Num(recorded.to_string())),
+        ("attempts", attempts.into()),
+    ])
+}
+
+/// Where `land` records an installation it still owes for this checkout.
+pub fn pending_install_path(repo: &Path, interrupted: &AtomicBool) -> Result<PathBuf> {
+    let root = Git::root(repo, interrupted)?;
+    Ok(state_directory(&Git::new(&root, interrupted))?.join(PENDING_INSTALL))
+}
+
+/// Best effort: the merge already happened, so a lost record only forgoes the retry.
+fn record_pending_install(r: &Run<'_>, sha: &str) -> Option<String> {
+    let record = install_record(sha, r.remote, r.target, r.destination, epoch(), 0);
+    let written = (|| {
+        let store = private_store(r.directory)?
+            .ok_or_else(|| Error::new(2, "private land store unavailable"))?;
+        mutate_record(
+            &store,
+            r.directory,
+            None,
+            Some(&record.json(false)?),
+            r.c.interrupted,
+        )
+    })();
+    written
+        .err()
+        .map(|e| format!("land: installation will not be retried: {}\n", e.message))
+}
+
+/// Retry the installation a merged `land --pr` deferred or failed, only for a
+/// merge commit that is still the live target tip with full CI. Cancellation
+/// of this process returns 130 and leaves the record byte-identical; an
+/// installer exit 130 without it (only the child was interrupted) keeps the
+/// record, counts no attempt and is reported as an ordinary failure.
+/// Only a definitely invalid record is deleted, our own single-link
+/// custody-invalid one included: a foreign-owned, extra-linked or otherwise
+/// unreadable record is kept and reported, never trusted, with no attempt
+/// counted.
+pub fn retry_pending_install(
+    repo: &Path,
+    source: &Path,
+    interrupted: &AtomicBool,
+    services: &dyn crate::Services,
+) -> Result<()> {
+    parent()?;
+    let _groups = storage::with_group_resolver(
+        services
+            .plan()
+            .and_then(|plan| plan.group_membership_resolver()),
+    );
+    let root = Git::root(repo, interrupted)?;
+    let git = Git::new(&root, interrupted);
+    let directory = state_directory(&git)?;
+    let Some(store) = private_store(&directory)? else {
+        return Ok(());
+    };
+    let present = store
+        .pinned_metadata(OsStr::new(PENDING_INSTALL))
+        .map_err(|e| Error::new(2, format!("land store changed: {e:?}")))?
+        .1
+        .is_some();
+    if !present {
+        return Ok(());
+    }
+    // A running land owns the store; the next sweep retries.
+    let _active = match storage::file_lock(&directory.join("active"))?.try_acquire() {
+        Ok(guard) => guard,
+        Err(oms_lock::Error::Busy) => return Ok(()),
+        Err(e) => return Err(Error::new(e.exit_code(), e.to_string())),
+    };
+    let (raw, identity) = match read_record(&store, false) {
+        Ok((raw, Some(identity))) => (raw, identity),
+        Ok((_, None)) | Err(oms_safe_fs::ByteError::Missing) => return Ok(()),
+        Err(e) => {
+            let _guard = storage::lock(&directory.join(PENDING_INSTALL), interrupted)?;
+            crate::check(interrupted)?;
+            if unlink_invalid_own(&store, interrupted)? {
+                return Ok(());
+            }
+            // A foreign owner, an extra link, another kind, an I/O error or a
+            // changed identity proves nothing about the record: keep it,
+            // never install.
+            let uid = rustix::process::getuid().as_raw();
+            let leaf = store
+                .pinned_metadata(OsStr::new(PENDING_INSTALL))
+                .ok()
+                .and_then(|(_, leaf)| leaf);
+            return Err(Error::new(2, custody_diagnostic(leaf, uid, &e)));
+        }
+    };
+    let outcome = decide(&root, &git, &raw, source, interrupted, services);
+    // Decide first; mutate only once cancellation is ruled out.
+    let outcome = match outcome {
+        Err(e) if e.code == 130 || interrupted.load(std::sync::atomic::Ordering::Acquire) => {
+            return Err(Error::new(130, e.message));
+        }
+        other => other?,
+    };
+    crate::check(interrupted)?;
+    let seen = Some((raw.as_slice(), &identity));
+    match outcome {
+        Next::Wait => Ok(()),
+        Next::Delete => mutate_record(&store, &directory, seen, None, interrupted),
+        Next::Replace(record) => mutate_record(
+            &store,
+            &directory,
+            seen,
+            Some(&record.json(false)?),
+            interrupted,
+        ),
+    }
+}
+
+enum Next {
+    Wait,
+    Delete,
+    Replace(V),
+}
+
+fn decide(
+    root: &Path,
+    git: &Git<'_>,
+    raw: &[u8],
+    source: &Path,
+    interrupted: &AtomicBool,
+    services: &dyn crate::Services,
+) -> Result<Next> {
+    let Ok(record) = V::parse(raw) else {
+        return Ok(Next::Delete);
+    };
+    let (sha, remote, target, destination) = (
+        string(&record, "sha"),
+        string(&record, "remote"),
+        string(&record, "target"),
+        string(&record, "destination"),
+    );
+    let recorded = match record.get("recorded") {
+        V::Num(n) => n.parse::<u64>().ok(),
+        _ => None,
+    };
+    let attempts = (0..INSTALL_ATTEMPTS).find(|n| record.get("attempts") == &(*n).into());
+    // Exactly the fields land writes, in canonical form: anything else is foreign.
+    let (Some(recorded), Some(attempts)) = (recorded, attempts) else {
+        return Ok(Next::Delete);
+    };
+    let canonical = install_record(&sha, &remote, &target, &destination, recorded, attempts);
+    if canonical.json(false)? != raw
+        || !crate::hex(&sha, 40)
+        || destination.is_empty()
+        || remote.is_empty()
+        || remote.starts_with('-')
+        || !remote
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || target.is_empty()
+        || target.starts_with('-')
+    {
+        return Ok(Next::Delete);
+    }
+    let now = epoch();
+    if recorded > now || now - recorded > INSTALL_RECORD_DAYS * 86_400 {
+        return Ok(Next::Delete);
+    }
+    // Only Git's definite answers retire the record: an invalid name (exit 1),
+    // a changed destination, or a remote `git remote` no longer lists (Git
+    // before 2.30 reports a missing one as a generic 128). Exit 130 is
+    // cancellation; any other failure keeps the record.
+    let run = |args: &[&str]| -> Result<crate::git::Execution> {
+        let out = git.output(&args.iter().map(OsStr::new).collect::<Vec<_>>(), None, &[])?;
+        if out.code == 130 {
+            return Err(Error::new(130, "Git interrupted"));
+        }
+        Ok(out)
+    };
+    let kept = |what: &str, code: i32| {
+        Error::new(
+            code,
+            format!("Git {what} failed; pending installation kept"),
+        )
+    };
+    match run(&["check-ref-format", &format!("refs/heads/{target}")])?.code {
+        0 => {}
+        1 => return Ok(Next::Delete),
+        code => return Err(kept("check-ref-format", code)),
+    }
+    let url = run(&["remote", "get-url", "--push", "--all", &remote])?;
+    if url.code != 0 {
+        let names = run(&["remote"])?;
+        if names.code != 0
+            || names
+                .stdout
+                .split(|b| *b == b'\n')
+                .any(|name| name == remote.as_bytes())
+        {
+            return Err(kept("remote get-url", url.code));
+        }
+        return Ok(Next::Delete);
+    }
+    if String::from_utf8_lossy(&url.stdout).trim_end_matches(['\n', '\r']) != destination {
+        return Ok(Next::Delete);
+    }
+    let live = || crate::review::remote_tip(git, &destination, &target);
+    if live()?.as_deref() != Some(sha.as_str()) {
+        return Ok(Next::Delete);
+    }
+    let c = Context {
+        cwd: root,
+        source,
+        interrupted,
+        services,
+        relay_receipt: std::cell::RefCell::new(None),
+    };
+    let mut full = false;
+    for event in ["push", "workflow_dispatch"] {
+        if let Some(run) = ci::latest(&c, &destination, &sha, &target, event)?
+            && ci::conclusion(&run, &sha)? == "success"
+        {
+            let details = ci::run_details(&c, &destination, run.get("databaseId"), &sha)?;
+            if ci::full_scope(&details, &sha).is_ok_and(|scope| scope == "full") {
+                full = true;
+                break;
+            }
+        }
+    }
+    if !full {
+        return Ok(Next::Wait);
+    }
+    if live()?.as_deref() != Some(sha.as_str()) {
+        return Ok(Next::Delete);
+    }
+    crate::check(interrupted)?;
+    // Parity with `land_pr`: the same `after_land` with the same exact-SHA
+    // input, so the installer's own fetch-to-activation window is land's too.
+    let row = obj([
+        ("sha", sha.as_str().into()),
+        ("merge", obj([("commit", sha.as_str().into())])),
+    ]);
+    let rc = match services.after_land(root, &row, interrupted)?.get("rc") {
+        V::Num(n) => n.parse::<i32>().unwrap_or(1),
+        _ => 1,
+    };
+    match rc {
+        0 => Ok(Next::Delete),
+        130 if interrupted.load(std::sync::atomic::Ordering::Acquire) => {
+            Err(Error::new(130, "installation interrupted"))
+        }
+        // Only the installer was interrupted: keep the record byte-identical,
+        // count nothing, and let the sweep go on; the seven-day bound retires
+        // a case that persists.
+        130 => Err(Error::new(
+            2,
+            "installer interrupted; pending installation kept, no attempt counted",
+        )),
+        // Any other exit, including a timeout whose cleanup completed.
+        _ if attempts + 1 >= INSTALL_ATTEMPTS => Ok(Next::Delete),
+        _ => Ok(Next::Replace(install_record(
+            &sha,
+            &remote,
+            &target,
+            &destination,
+            recorded,
+            attempts + 1,
+        ))),
+    }
+}
 pub(crate) fn pr_request_parts<'a>(
     destination: &'a str,
     remote: &'a str,
@@ -2254,16 +2718,6 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
     } else if ci_scope == "full" || local_full {
         let update = c.services.after_land(r.repo, row, c.interrupted)?;
         row.set("update", update);
-        if row.get("update").get("rc") != &0usize.into() {
-            return finish(
-                r.receipt,
-                row,
-                "failed",
-                "merged; installation failed or was deferred",
-                c,
-            )
-            .map(Pass::Done);
-        }
     } else {
         row.set(
             "update",
@@ -2273,12 +2727,43 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
             ]),
         );
     }
+    // Once the outcome is known, a deferred or failed installation this land
+    // owes is recorded for the hourly tick; success and cancellation leave any
+    // earlier record alone, and the retry's live-tip check retires it.
+    let rc = row.get("update").get("rc");
+    let owed = !o.has("no-update")
+        && crate::hex(&merge_commit, 40)
+        && c.services.installs(r.repo)
+        && rc != &0usize.into()
+        && rc != &130usize.into()
+        && !c.interrupted.load(std::sync::atomic::Ordering::Acquire);
+    let unrecorded = if owed {
+        record_pending_install(r, &merge_commit)
+    } else {
+        None
+    };
+    if rc.text() != Some("skipped") && rc != &0usize.into() {
+        let mut output = finish(
+            r.receipt,
+            row,
+            "failed",
+            "merged; installation failed or was deferred",
+            c,
+        )?;
+        output
+            .stderr
+            .extend(unrecorded.unwrap_or_default().into_bytes());
+        return Ok(Pass::Done(output));
+    }
     save(r.receipt, row, c.interrupted)?;
     let message = match delete_branch.notice() {
         Some(notice) => format!("merged PR #{number} ({method}) after exact-SHA CI ({notice})"),
         None => format!("merged PR #{number} ({method}) after exact-SHA CI"),
     };
     let mut output = finish(r.receipt, row, "passed", &message, c)?;
+    output
+        .stderr
+        .extend(unrecorded.unwrap_or_default().into_bytes());
     tail(r, &mut output)?;
     Ok(Pass::Done(output))
 }
@@ -3508,6 +3993,15 @@ fn conflicts(c: &Context<'_>, o: &Options) -> Result<Output> {
 mod rollback_tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn directory_record_is_reported_as_non_regular() {
+        let stat = rustix::fs::stat(".").unwrap();
+        assert_eq!(
+            custody_diagnostic(Some(stat), stat.st_uid, &"read error"),
+            "pending installation is not a regular file; kept, never trusted"
+        );
+    }
 
     #[test]
     fn receipt_merge_guard_allows_only_unrequested_merge() {
