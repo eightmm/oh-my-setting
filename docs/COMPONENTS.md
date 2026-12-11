@@ -80,7 +80,7 @@ explains overlapping entrypoints.
 | `github` | Show GitHub project mode and cached issue/PR state; refresh, adopt merged PRs, post one evidence comment. | `oms github` | [Verification and release](#verification-and-release) |
 | `change-guard` | Warn about concurrent agent edits. | `oms change-guard` | [Delegating writes](#delegating-writes) |
 | `checkpoint` | Save a reversible snapshot of tracked Git state. | `oms checkpoint` | [Delegating writes](#delegating-writes) |
-| `scratch-worktree` | Manage scratch worktrees around active workers, with rate-limited background hygiene on `add`. | `oms scratch-worktree` | [Delegating writes](#delegating-writes) |
+| `scratch-worktree` | Manage scratch worktrees around active workers, with rate-limited background hygiene on `add` and a bounded `prune` of old, provably safe trees. | `oms scratch-worktree` | [Delegating writes](#delegating-writes) |
 
 ## State and memory
 
@@ -441,6 +441,31 @@ starts one best-effort `oms cleanup --apply` pass in the background for the same
 repository after creating the worktree (rate-limited to at most once per hour per managed
 root via an atomic stamp file, skipped for harness children, printing at most one notice
 line on stderr when started and returning immediately).
+`oms scratch-worktree prune [--repo PATH] [--older-than DAYS] [--max N] [--apply]`
+is the explicit, bounded counterpart for scratch worktrees of one repository (same Git
+common directory, including when run from a linked worktree). It is a dry-run unless
+`--apply` is given and prints one JSON line per scratch tree of the repository
+(`would-remove`, `removed`, `keep` or `defer`, with a reason), including trees with a
+damaged marker, plus a summary line; other repositories' trees and non-scratch worktrees
+are never listed or touched. A tree goes only when its marker owner process is dead or
+absent, no process has its cwd, root, executable or an open file under it (Linux
+`/proc` scan; processes of other accounts are skipped only while the scratch directory
+is owner-only, and an unreadable process of this account, a missing process table, or
+one whose `self` and scan do not show prune itself keeps every tree), it has been idle
+for DAYS (default 7, from the marker, tree root, `.oms` and the registry's `HEAD`,
+`index` and `logs/HEAD` timestamps), it holds no nested registered worktree, `.oms/tmp`
+entry, `.oms` task/failure/landing record or any other `.git` entry (ignored paths
+included, symlinks not followed), `git status` shows no tracked, staged or untracked
+non-ignored change, and its HEAD commit is a physical ancestor of a remote-tracking ref
+(replace refs and grafts ignored). Patch-equivalent but unpublished commits keep the tree, and any stat or read error keeps it as `unprovable`. Ignored content such
+as build output is removed with it. Proofs run oldest first and stop at `--max` removable
+trees (default 20; later candidates are deferred). `--apply` holds the worktree-registry
+lock for the whole pass, re-proves each tree immediately before removing it (Git facts
+first, then the marker, HEAD, `.oms`, nested-worktree and process checks) and removes it
+without `--force`.
+Accepted residuals: a concurrent fetch can move the proving remote-tracking ref between
+the ancestry proof and removal, and a root process using a tree of an owner-only scratch
+directory is invisible to the scan.
 Non-ignored files still need preservation, and dry-run lines name any regenerable tree
 classes in settled delegates.
 

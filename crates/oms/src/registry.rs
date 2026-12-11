@@ -268,7 +268,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "scratch-worktree",
-        "Scratch worktrees a parent session can add or remove while workers run.",
+        "Scratch worktrees a parent session can add, list, remove or prune while workers run.",
     ),
     (
         "session",

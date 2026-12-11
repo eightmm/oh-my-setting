@@ -247,7 +247,17 @@ fn child_entry() {
             let _ = fs::write(marker.with_extension("ack"), "");
         });
     }
-    let (code, out, err) = if tool == "retry-install" {
+    let (code, out, err) = if tool == "lock-probe" {
+        let lock =
+            oms_lock::Lock::for_file(Path::new(&args[0]), oms_lock::Settings::from_env().unwrap())
+                .unwrap();
+        let state = match lock.try_acquire() {
+            Ok(_) => "free",
+            Err(oms_lock::Error::Busy) => "busy",
+            Err(e) => panic!("{e}"),
+        };
+        (0, state.as_bytes().to_vec(), vec![])
+    } else if tool == "retry-install" {
         match oms_command_landing::delivery::retry_pending_install(&cwd, &cwd, &flag, &TestServices)
         {
             Ok(()) => (0, vec![], vec![]),
@@ -462,6 +472,29 @@ impl oms_command_plan::Services for TestPlanServices {
 impl Services for TestServices {
     fn plan(&self) -> Option<&dyn oms_command_plan::Services> {
         Some(&TestPlanServices)
+    }
+    /// A fake table names this child, which only it knows, under
+    /// `OMS_CT_PROC_SELF`, as procfs would.
+    fn proc_root(&self) -> PathBuf {
+        let Some(table) = std::env::var_os("OMS_CT_PROC_ROOT").map(PathBuf::from) else {
+            return "/proc".into();
+        };
+        if std::env::var_os("OMS_CT_PROC_SELF").is_some()
+            && table.is_dir()
+            && table != Path::new("/proc")
+        {
+            let pid = std::process::id().to_string();
+            let uid = rustix::process::getuid().as_raw();
+            fs::create_dir_all(table.join(&pid)).unwrap();
+            fs::write(
+                table.join(&pid).join("status"),
+                format!("Name:\toms\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+            )
+            .unwrap();
+            let _ = fs::remove_file(table.join("self"));
+            std::os::unix::fs::symlink(&pid, table.join("self")).unwrap();
+        }
+        table
     }
     #[cfg(target_os = "linux")]
     fn controller(&self) -> oms_command_landing::Result<oms_reference::controller::Controller> {
@@ -1538,6 +1571,368 @@ fn scratch_worktree_list_resolves_each_repository_once() {
     // one resolution per repository, including the one that fails
     assert_eq!(count("worktree list --porcelain"), 1, "{calls}");
     assert_eq!(count("--show-toplevel"), 2, "{calls}");
+}
+
+#[test]
+fn scratch_worktree_prune_removes_only_provably_safe_trees() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let iso = Isolated::new();
+    let (repo, other) = (iso.repo("prune"), iso.repo("prune-other"));
+    for r in [&repo, &other] {
+        fs::write(r.join(".git/info/exclude"), ".oms/\ntarget/\n").unwrap();
+        iso.git(r, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+    let live = std::process::id().to_string();
+    let mut reaped = Command::new("true").spawn().unwrap();
+    let dead = reaped.id().to_string();
+    reaped.wait().unwrap();
+    let add = |r: &Path| {
+        let (code, out, err) = iso.run("scratch-worktree", r, &["add", "--owner-pid", &live]);
+        assert_eq!(code, 0, "{err}");
+        PathBuf::from(out.trim())
+    };
+    let orphan = |wt: &Path| {
+        let marker = wt.parent().unwrap().join(".oh-my-setting-tmp");
+        let body: String = fs::read_to_string(&marker)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("process-start="))
+            .map(|l| match l.strip_prefix("pid=") {
+                Some(_) => format!("pid={dead}\n"),
+                None => format!("{l}\n"),
+            })
+            .collect();
+        fs::write(&marker, body).unwrap();
+    };
+    let commit = |wt: &Path, file: &str, message: &str| {
+        fs::write(wt.join(file), "change\n").unwrap();
+        iso.git(wt, &["add", file]);
+        iso.git(wt, &["commit", "-q", "-m", message]);
+    };
+    let trees: [PathBuf; 15] = std::array::from_fn(|_| add(&repo));
+    let [
+        merged,
+        spare,
+        held_cwd,
+        held_fd,
+        equivalent,
+        merging,
+        dirty,
+        unique,
+        nested,
+        tmp_entry,
+        record,
+        unreadable,
+        late,
+        corrupt,
+        owned,
+    ] = &trees;
+    for wt in &trees[..14] {
+        orphan(wt);
+    }
+    // Never this repository's: another repository's removable scratch tree and
+    // a plain linked worktree of this one.
+    let foreign = add(&other);
+    orphan(&foreign);
+    let plain = iso.home.path().join("plain");
+    iso.git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", plain.to_str().unwrap()],
+    );
+    fs::create_dir_all(merged.join("target")).unwrap();
+    fs::write(merged.join("target/build.o"), "ignored\n").unwrap();
+    // Patch-equivalent to a squash landing, but the commit itself is unpublished.
+    commit(equivalent, "c.txt", "worker");
+    commit(&repo, "c.txt", "landed by squash");
+    iso.git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    iso.git(
+        merging,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "--no-edit",
+            "refs/remotes/origin/main",
+        ],
+    );
+    // Age every timestamp the idle rule reads for `merged` past the default 7 days.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+    let registry = fs::read_to_string(merged.join(".git")).unwrap();
+    let registry = PathBuf::from(registry.trim().strip_prefix("gitdir: ").unwrap());
+    for path in [
+        merged.parent().unwrap().join(".oh-my-setting-tmp"),
+        merged.clone(),
+        registry.join("HEAD"),
+        registry.join("index"),
+        registry.join("logs/HEAD"),
+    ] {
+        fs::File::open(&path).unwrap().set_modified(old).unwrap();
+    }
+    fs::write(dirty.join("new.txt"), "untracked\n").unwrap();
+    commit(unique, "b.txt", "unpublished");
+    // A replace ref makes `unique` look like an ancestor of origin/main; only
+    // physical ancestry proves publication.
+    let sha = |dir: &Path, rev: &str| {
+        let out = iso.command(dir).args(["rev-parse", rev]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let (tip, head) = (sha(&repo, "refs/remotes/origin/main"), sha(unique, "HEAD"));
+    iso.git(&repo, &["replace", "--graft", &tip, &head]);
+    let inner = nested.join(".oms/tmp/peer-x/tree");
+    fs::create_dir_all(inner.parent().unwrap()).unwrap();
+    iso.git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", inner.to_str().unwrap()],
+    );
+    fs::create_dir_all(tmp_entry.join(".oms/tmp/peer-y")).unwrap();
+    fs::write(tmp_entry.join(".oms/tmp/peer-y/owner.json"), "{}\n").unwrap();
+    fs::create_dir_all(record.join(".oms")).unwrap();
+    fs::write(record.join(".oms/failures.jsonl"), "{}\n").unwrap();
+    // `.oms/plan` as a file: the task record cannot be inspected.
+    fs::create_dir_all(unreadable.join(".oms")).unwrap();
+    fs::write(unreadable.join(".oms/plan"), "").unwrap();
+    fs::write(corrupt.parent().unwrap().join(".oh-my-setting-tmp"), "x\n").unwrap();
+
+    // A fake process table: holders by cwd and by a deleted open file, an
+    // unreadable process of another account and a harmless one of this account.
+    let uid = fs::metadata(&repo).unwrap().uid();
+    let process = |table: &Path, pid: u32, uid: u32| {
+        let dir = table.join(pid.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("status"),
+            format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+        dir
+    };
+    let table = iso.home.path().join("proc");
+    symlink(held_cwd, process(&table, 100, uid).join("cwd")).unwrap();
+    let fds = process(&table, 101, uid).join("fd");
+    fs::create_dir(&fds).unwrap();
+    symlink(
+        format!("{}/a.txt (deleted)", held_fd.display()),
+        fds.join("7"),
+    )
+    .unwrap();
+    fs::write(process(&table, 102, uid + 1).join("fd"), "").unwrap();
+    process(&table, 103, uid);
+    let blind = iso.home.path().join("proc-blind");
+    fs::write(process(&blind, 200, uid).join("fd"), "").unwrap();
+
+    // The shim adds an `.oms/tmp` entry to `late` during its last Git proof
+    // call and probes the registry lock from every `git worktree remove`.
+    let shim = iso.home.path().join("shim");
+    fs::create_dir_all(&shim).unwrap();
+    let log = iso.home.path().join("lock.log");
+    let common = repo.join(".git/worktrees");
+    fs::write(
+        shim.join("git"),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n*' --is-ancestor '*) if [ \"$(pwd -P)\" = '{late}' ]; then '{mkdir}' -p '{late}/.oms/tmp' && : > '{late}/.oms/tmp/late'; fi ;;\n*'worktree remove'*) OMS_CT_TOOL=lock-probe OMS_CT_ARGS='{common}' '{exe}' --exact child_entry --nocapture --test-threads=1 >> '{log}' 2>&1 ;;\nesac\nexec '{git}' \"$@\"\n",
+            late = late.display(),
+            mkdir = which("mkdir").display(),
+            common = common.display(),
+            exe = iso.exe.display(),
+            log = log.display(),
+            git = which("git").display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(shim.join("git"), fs::Permissions::from_mode(0o700)).unwrap();
+    strip_group_world_write(&shim);
+    let path = format!("{}:{}", shim.display(), iso.bin.display());
+    let untouched = [foreign.display().to_string(), plain.display().to_string()];
+    let prune_in = |cwd: &Path, table: &Path, args: &[&str]| {
+        let mut argv = vec!["prune"];
+        argv.extend_from_slice(args);
+        let (code, out, err) = iso.run_env(
+            "scratch-worktree",
+            cwd,
+            &argv,
+            &[
+                ("OMS_CT_SERVICES", "1"),
+                ("OMS_CT_PROC_ROOT", table.to_str().unwrap()),
+                ("OMS_CT_PROC_SELF", "1"),
+                ("PATH", &path),
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(!untouched.iter().any(|p| out.contains(p.as_str())), "{out}");
+        out
+    };
+    let prune = |args: &[&str]| prune_in(&repo, &table, args);
+    let expect = |out: &str, path: &Path, action: &str, reason: &str| {
+        let needle = format!("\"path\":\"{}\"", path.display());
+        let row = out
+            .lines()
+            .find(|l| l.contains(&needle))
+            .unwrap_or_else(|| panic!("{needle} missing: {out}"));
+        assert!(
+            row.contains(&format!("\"action\":\"{action}\"")) && row.contains(reason),
+            "{row}"
+        );
+    };
+    let summary = |out: &str, field: &str| {
+        assert!(out.lines().last().unwrap().contains(field), "{out}");
+    };
+    let published = "HEAD is on refs/remotes/origin/main";
+    let unpublished = "HEAD is not on any remote-tracking ref";
+    let corrupt_dir = corrupt.parent().unwrap();
+    let survivors = || {
+        trees[4..].iter().all(|wt| wt.is_dir())
+            && inner.is_dir()
+            && foreign.is_dir()
+            && plain.is_dir()
+    };
+
+    // Default threshold: only the aged tree qualifies, and a dry-run proof
+    // neither deletes nor refreshes it; every tree of this repository has a line.
+    for _ in 0..2 {
+        let out = prune(&[]);
+        expect(&out, merged, "would-remove", published);
+        for wt in &trees[1..13] {
+            expect(&out, wt, "keep", "active within the --older-than threshold");
+        }
+        expect(
+            &out,
+            corrupt_dir,
+            "keep",
+            "unprovable: not a scratch marker",
+        );
+        expect(&out, owned, "keep", "owner process");
+        assert_eq!(out.lines().count(), 16, "{out}");
+        assert!(trees.iter().all(|wt| wt.is_dir()) && survivors());
+    }
+    assert!(!late.join(".oms/tmp").exists());
+    let out = prune(&["--older-than", "0", "--dry-run"]);
+    for wt in [merged, spare] {
+        expect(&out, wt, "would-remove", published);
+    }
+    expect(&out, held_cwd, "keep", "process 100 uses the tree (cwd)");
+    expect(&out, held_fd, "keep", "process 101 uses the tree (fd 7)");
+    for wt in [equivalent, merging, unique] {
+        expect(&out, wt, "keep", unpublished);
+    }
+    expect(&out, dirty, "keep", "has uncommitted or untracked changes");
+    expect(
+        &out,
+        nested,
+        "keep",
+        "contains a nested registered worktree",
+    );
+    for wt in [tmp_entry, late] {
+        expect(&out, wt, "keep", "holds .oms/tmp entries");
+    }
+    expect(&out, record, "keep", "holds .oms/failures.jsonl");
+    expect(&out, unreadable, "keep", "unprovable: ");
+    expect(
+        &out,
+        corrupt_dir,
+        "keep",
+        "unprovable: not a scratch marker",
+    );
+    expect(&out, owned, "keep", "owner process");
+    summary(&out, "\"removable\":2");
+    assert!(late.join(".oms/tmp/late").is_file());
+    // From a linked worktree the same trees are this repository's.
+    let out = prune_in(&plain, &table, &["--older-than", "0"]);
+    expect(&out, merged, "would-remove", published);
+    // The live process table never names prune itself as a holder.
+    let out = prune_in(&repo, Path::new("/proc"), &["--older-than", "0"]);
+    let row = out
+        .lines()
+        .find(|l| l.contains(&merged.display().to_string()));
+    assert!(row.is_some_and(|r| !r.contains("uses the tree")), "{out}");
+    // An unreadable process of this account, or no process table, keeps everything.
+    let out = prune_in(&repo, &blind, &["--older-than", "0"]);
+    expect(
+        &out,
+        merged,
+        "keep",
+        "unprovable: process 200 cannot be inspected",
+    );
+    summary(&out, "\"removable\":0");
+    let out = prune_in(
+        &repo,
+        &iso.home.path().join("no-proc"),
+        &["--older-than", "0"],
+    );
+    expect(&out, spare, "keep", "unprovable: cannot scan processes");
+    summary(&out, "\"removable\":0");
+    // A readable table that never shows prune itself is not this namespace's procfs.
+    let unseen = iso.home.path().join("proc-unseen");
+    process(&unseen, 103, uid);
+    let (code, out, err) = iso.run_env(
+        "scratch-worktree",
+        &repo,
+        &["prune", "--older-than", "0"],
+        &[
+            ("OMS_CT_SERVICES", "1"),
+            ("OMS_CT_PROC_ROOT", unseen.to_str().unwrap()),
+            ("PATH", &path),
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    expect(
+        &out,
+        spare,
+        "keep",
+        "unprovable: the process table does not show prune",
+    );
+    summary(&out, "\"removable\":0");
+    assert!(trees.iter().all(|wt| wt.is_dir()) && survivors());
+    assert!(!log.exists());
+
+    // A default --apply removes the aged tree, ignored build output included,
+    // while holding the worktree-registry lock.
+    let out = prune(&["--apply"]);
+    expect(&out, merged, "removed", published);
+    assert!(!merged.exists() && !merged.parent().unwrap().exists());
+    let probes = fs::read_to_string(&log).unwrap();
+    assert!(
+        probes.contains("CT_OUT=busy") && !probes.contains("CT_OUT=free"),
+        "{probes}"
+    );
+    // Holders gone: --max bounds one apply pass, the rest is deferred, then removed later.
+    for pid in ["100", "101"] {
+        fs::remove_dir_all(table.join(pid)).unwrap();
+    }
+    // An ignored nested `.git`, unregistered here, would be deleted with the tree.
+    let embedded = held_fd.join("target/dep/.git");
+    fs::create_dir_all(&embedded).unwrap();
+    let out = prune(&["--older-than", "0"]);
+    expect(
+        &out,
+        held_fd,
+        "keep",
+        "contains a nested .git at target/dep/.git",
+    );
+    fs::remove_dir(&embedded).unwrap();
+    let out = prune(&["--older-than", "0", "--apply", "--max", "1"]);
+    assert_eq!(out.matches("\"action\":\"removed\"").count(), 1, "{out}");
+    assert!(out.contains("\"action\":\"defer\""), "{out}");
+    let out = prune(&["--older-than", "0", "--apply"]);
+    assert_eq!(out.matches("\"action\":\"removed\"").count(), 2, "{out}");
+    for wt in [spare, held_cwd, held_fd] {
+        assert!(!wt.exists() && !wt.parent().unwrap().exists());
+    }
+    assert!(survivors() && dirty.join("new.txt").is_file());
+    let probes = fs::read_to_string(&log).unwrap();
+    assert_eq!(probes.matches("CT_OUT=busy").count(), 4, "{probes}");
+
+    for (args, message) in [
+        (&["prune", "--apply", "--dry-run"][..], "mutually exclusive"),
+        (&["list", "--max", "1"][..], "--max applies to prune"),
+        (
+            &["prune", "--older-than", "soon"][..],
+            "--older-than must be",
+        ),
+    ] {
+        let (code, _, err) = iso.run("scratch-worktree", &repo, args);
+        assert_eq!(code, 2, "{args:?}");
+        assert!(err.contains(message), "{err}");
+    }
 }
 
 #[test]
