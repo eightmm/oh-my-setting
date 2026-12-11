@@ -1460,15 +1460,20 @@ fn check_mixed_launch(
 /// names it: Claude's assistant `message.model`, never the init row that
 /// echoes the request, or Pi's completed-turn backend/model pair. A deadline
 /// can leave a valid prefix of an unfinished capture, so that is unknown.
-/// Other providers report no served row this check accepts, so their
+/// A route whose declared capability cannot report the served model
+/// (`oms_command_autonomy::mixed::served_report`) gets no decoder, so its
 /// authorship stays unknown.
 fn mixed_served_family(
     mixed: &oms_command_plan::json::Value,
     route: &Route,
     result: &Completed,
 ) -> Option<&'static str> {
+    use oms_command_autonomy::mixed::{ServedReport, served_report};
     use oms_command_plan::candidate_review::model_family;
     if !result.complete || result.code != 0 {
+        return None;
+    }
+    if let ServedReport::Unreported(_) = served_report(&route.provider, mixed.text("selector")) {
         return None;
     }
     let raw = result.stdout.as_slice();
@@ -6605,6 +6610,27 @@ mod mixed_writer_tests {
                 "{raw}"
             );
         }
+        // The route's declared capability withholds a decoder: a Claude
+        // route bound to a non-Anthropic selector is not a served reporter,
+        // even when its stream names a model of the reserved family.
+        let gateway = oms_command_plan::json::parse(
+            br#"{"version":1,"operation_id":"op_fixture","tuple_id":"w-gw","provider":"claude","model":"gpt-6-sol","selector":"gpt-6-sol","effort":"high","account":"acct-claude","access":"write"}"#,
+        )
+        .unwrap();
+        let gateway_route = Route {
+            model: "gpt-6-sol".into(),
+            ..pinned()
+        };
+        let gpt = concat!(
+            r#"{"type":"assistant","message":{"model":"gpt-6-sol","content":[]}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","result":"done"}"#,
+            "\n"
+        );
+        assert_eq!(
+            mixed_served_family(&gateway, &gateway_route, &settled(gpt.as_bytes())),
+            None
+        );
         // A deadline after `agent_settled` leaves a valid settled prefix that
         // the capture never completed; only a complete normal exit counts.
         for (code, complete) in [(124, false), (0, false), (1, true)] {

@@ -289,12 +289,12 @@ pub trait Services: oms_command_plan::Services + Sync {
     ) -> Result<serde_json::Value> {
         Err(Error::new(2, "native mixed route resolver unavailable"))
     }
-    /// Whether `provider`'s own write stream positively reports the served
-    /// model family of each call. A mixed policy naming any other writer is
-    /// refused before freeze and reservation; the spawn guard and the
-    /// authorship check keep their fixed production evidence regardless.
-    fn mixed_served_reporter(&self, provider: &str) -> bool {
-        crate::mixed::SERVED_REPORTERS.contains(&provider)
+    /// The served-model capability one writer route declares. A mixed
+    /// writer whose route is not [`crate::mixed::ServedReport::Reported`] is
+    /// refused before freeze and reservation and held before spawn; the
+    /// authorship check still needs per-call served evidence regardless.
+    fn served_report(&self, provider: &str, selector: &str) -> crate::mixed::ServedReport {
+        crate::mixed::served_report(provider, selector)
     }
     /// Deterministic, spawn-free check that [`Services::bound_review`] can
     /// bind this exact request at spawn. Run before the allowance is

@@ -4178,9 +4178,15 @@ mod tests {
         delegate_calls: std::sync::Mutex<Vec<DelegateCall>>,
         /// Claude native (primary, fallback) replacing the fixture route.
         claude_native: std::sync::Mutex<Option<(String, String)>>,
-        /// Test-only fake: Codex also counts as a served-family reporter at
-        /// freeze and reservation. The spawn guard never consults it.
+        /// Test-only fake: the Codex route declares a served-model report,
+        /// so a fake Codex writer freezes, reserves and launches; authorship
+        /// still needs the per-call family the stand-in stamps.
         fake_codex_reporter: AtomicBool,
+        /// Per-provider served family the mixed stand-in stamps, overriding
+        /// `mixed_served`; `None` stamps none.
+        served_by: std::sync::Mutex<std::collections::BTreeMap<String, Option<String>>>,
+        /// The strict reviewer route resolves to this `Unresolved` reason.
+        strict_unresolved: std::sync::Mutex<Option<String>>,
         /// Bound final review producer: `None` is unavailable; `Some(None)`
         /// loses the outcome; `Some(Some(code))` exits with `code`.
         bound_review: std::sync::Mutex<Option<Option<i32>>>,
@@ -4283,6 +4289,9 @@ mod tests {
                     .unwrap()
                     .push((provider.into(), model.into()));
             }
+            if let Some(reason) = self.strict_unresolved.lock().unwrap().clone() {
+                return Ok(Some(crate::StrictRouteShadow::Unresolved(reason)));
+            }
             Ok(self
                 .strict_reviewer
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -4293,12 +4302,15 @@ mod tests {
                             "effort":null,"account":request.account,"access":"read"}}))
                 }))
         }
-        fn mixed_served_reporter(&self, provider: &str) -> bool {
-            provider == "claude"
-                || provider == "codex"
-                    && self
-                        .fake_codex_reporter
-                        .load(std::sync::atomic::Ordering::SeqCst)
+        fn served_report(&self, provider: &str, selector: &str) -> crate::mixed::ServedReport {
+            if provider == "codex"
+                && self
+                    .fake_codex_reporter
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return crate::mixed::ServedReport::Reported;
+            }
+            crate::mixed::served_report(provider, selector)
         }
         fn bound_review_preflight(
             &self,
@@ -4683,32 +4695,56 @@ mod tests {
             receipt.source_sha256 = Some(value::hash(b"mixed writer stream"));
             usage::record(&call.cwd, &receipt, stop).unwrap();
             let report = b"verified mixed worker report\n";
-            let patch = b"diff --git a/src/one.rs b/src/one.rs\n--- a/src/one.rs\n+++ b/src/one.rs\n@@ -1 +1 @@\n-pub fn one() {}\n+pub fn one() -> u8 { 1 }\n";
+            let patch: &[u8] = if id == "t2" {
+                b"diff --git a/src/two.rs b/src/two.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/two.rs\n@@ -0,0 +1 @@\n+pub fn two() {}\n"
+            } else {
+                b"diff --git a/src/one.rs b/src/one.rs\n--- a/src/one.rs\n+++ b/src/one.rs\n@@ -1 +1 @@\n-pub fn one() {}\n+pub fn one() -> u8 { 1 }\n"
+            };
             let artifacts = call.cwd.join(".oms/artifacts");
             std::fs::create_dir_all(&artifacts).unwrap();
-            private(&artifacts.join("mixed.md"), report);
-            private(&artifacts.join("mixed.patch"), patch);
+            let (md, diff) = (format!("mixed-{id}.md"), format!("mixed-{id}.patch"));
+            private(&artifacts.join(&md), report);
+            private(&artifacts.join(&diff), patch);
+            // Each task's served family is the one its own provider stamps.
+            let served = self
+                .served_by
+                .lock()
+                .unwrap()
+                .get(value::text(route, "provider"))
+                .cloned()
+                .unwrap_or_else(|| self.mixed_served.lock().unwrap().clone());
             let mut index = serde_json::to_vec(&json!({
-                "schema": 1, "kind": "delegate", "event_id": "evt_mixed",
+                "schema": 1, "kind": "delegate", "event_id": format!("evt_mixed_{id}"),
                 "attempt_id": identity.attempt_id, "operation_id": operation,
                 "task_id": id, "provider": route["provider"], "model": route["selector"],
                 "base_sha": issued.base_sha(), "exit": 0, "verify_exit": 0,
                 "verification": "passed", "state": "review", "no_change": false,
-                "plan_binding": binding, "served_family": *self.mixed_served.lock().unwrap(),
+                "plan_binding": binding, "served_family": served,
                 "served_call_id": identity.call_id,
-                "artifact": ".oms/artifacts/mixed.md",
+                "artifact": format!(".oms/artifacts/{md}"),
                 "artifact_sha256": value::hash(report),
-                "patch": ".oms/artifacts/mixed.patch",
+                "patch": format!(".oms/artifacts/{diff}"),
                 "patch_sha256": value::hash(patch),
             }))
             .unwrap();
             index.push(b'\n');
-            private(&artifacts.join("index.jsonl"), &index);
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .mode(0o600)
+                    .open(artifacts.join("index.jsonl"))
+                    .unwrap()
+                    .write_all(&index)
+                    .unwrap();
+            }
             let review = Request::new(Action::Review)
                 .with("id", id.as_str())
                 .with("lease-id", running.lease_id())
-                .with("artifact", artifacts.join("mixed.md").as_os_str())
-                .with("patch", artifacts.join("mixed.patch").as_os_str());
+                .with("artifact", artifacts.join(&md).as_os_str())
+                .with("patch", artifacts.join(&diff).as_os_str());
             Plan::open(
                 oms_command_plan::Context::from_environment(&review, &call.cwd).unwrap(),
                 self,
@@ -5383,6 +5419,7 @@ mod tests {
         assert!(
             mixed::reviewer_eligible(&owned, &envelope.reviewer, &envelope.frozen_writers())
                 .unwrap()
+                .is_ok()
         );
         assert_eq!(
             *host.judged_writers.lock().unwrap(),
@@ -5394,15 +5431,23 @@ mod tests {
         );
         let mut excluded = envelope.reviewer.clone();
         excluded.destinations = vec!["codex".into()];
-        assert!(!mixed::reviewer_eligible(&owned, &excluded, &envelope.frozen_writers()).unwrap());
+        assert!(
+            mixed::reviewer_eligible(&owned, &excluded, &envelope.frozen_writers())
+                .unwrap()
+                .is_err()
+        );
         let mut relabeled = envelope.reviewer.clone();
         relabeled.selector = "claude-opus-5-5".into();
-        assert!(!mixed::reviewer_eligible(&owned, &relabeled, &envelope.frozen_writers()).unwrap());
+        assert!(
+            mixed::reviewer_eligible(&owned, &relabeled, &envelope.frozen_writers())
+                .unwrap()
+                .is_err()
+        );
         let mut overlap = envelope.writers.clone();
         overlap[1].model = envelope.reviewer.model.clone();
         overlap[1].provider = envelope.reviewer.provider.clone();
         assert!(
-            !mixed::reviewer_eligible(
+            mixed::reviewer_eligible(
                 &owned,
                 &envelope.reviewer,
                 &overlap
@@ -5411,6 +5456,7 @@ mod tests {
                     .collect::<Vec<_>>()
             )
             .unwrap()
+            .is_err()
         );
         let mut stale_owner = row.clone();
         stale_owner["owner_id"] = format!("owner_{}", "9".repeat(32)).into();
@@ -5969,7 +6015,8 @@ mod tests {
     /// is reconciled from the retained result, and authorship is accepted only
     /// with positive served-family evidence of its reserved physical call.
     /// Codex, whose stream reports no served model, passes freeze here only
-    /// through the test's fake reporter and is still held before spawn.
+    /// through the test's fake route capability and is held before spawn
+    /// under the real one.
     #[test]
     fn mixed_retained_review_requires_served_authorship_and_holds_codex() {
         use crate::mixed::{self, Admission};
@@ -6059,16 +6106,199 @@ mod tests {
         assert_eq!(crate::runner::show(&ctx, "t1").unwrap()["state"], "review");
         assert_eq!(host.delegate_calls.lock().unwrap().len(), 1);
 
-        // Writer 2 is Codex: bound exactly, yet held before any spawn.
+        // Writer 2 is Codex: bound exactly, yet held before any spawn once
+        // its route declares the real capability (no served-model report).
         let Admission::Claimed { .. } = mixed::reserve_writer(&owned, &row, "t2", 10).unwrap()
         else {
             panic!("codex writer was not admitted after writer 1 settled");
         };
         assert_eq!(launch_code(&owned, &row, "t2"), mixed::ROUTE_CHANGED);
         *host.mixed_account.lock().unwrap() = Some("acct-codex".into());
+        host.fake_codex_reporter.store(false, SeqCst);
         assert_eq!(launch_code(&owned, &row, "t2"), mixed::SERVED_UNPROVEN);
         assert_eq!(host.delegate_calls.lock().unwrap().len(), 1);
         assert_eq!(ctx.plan_value().unwrap()["tasks"]["t2"]["state"], "claimed");
+    }
+
+    /// Route-scoped served evidence (MX-01): two fake writer families, each
+    /// route declaring a served-model report and each physical call stamped
+    /// by its own provider, pass freeze, reservation, launch and authorship,
+    /// and the final reviewer is judged against both served families.
+    /// Missing or mismatched evidence on either writer holds, a contributing
+    /// call without its own evidence holds, and an unresolved strict reviewer
+    /// route surfaces its own reason.
+    #[test]
+    fn mixed_two_served_families_pass_and_unproven_evidence_holds() {
+        use crate::mixed::{self, Admission, FinalReview};
+        use oms_command_telemetry::store::{physical, usage};
+        use std::sync::atomic::Ordering::SeqCst;
+        // The native capability keeps live activation blocked for every
+        // route whose real CLI cannot report its served model.
+        for (provider, selector, reported) in [
+            ("claude", "claude-opus-5-5", true),
+            ("claude", "gpt-6-sol", false),
+            ("codex", "gpt-6-sol", false),
+            ("antigravity", "gemini-3-pro", false),
+            ("pi", "anthropic/claude-opus-5-5", false),
+            ("pi", "openai/gpt-6-sol", false),
+            ("pi", "google/gemini-3-pro", false),
+        ] {
+            let report = mixed::served_report(provider, selector);
+            assert_eq!(report.reported(), reported, "{provider} {selector}");
+            assert!(!report.reason().is_empty());
+        }
+        assert!(matches!(
+            mixed::served_report("pi", "anthropic/claude-opus-5-5"),
+            mixed::ServedReport::Unattested(_)
+        ));
+        let host = AdaptiveHost::default();
+        host.independent_routes.store(true, SeqCst);
+        host.strict_reviewer.store(true, SeqCst);
+        let family = |provider: &str, model: &str| {
+            oms_command_plan::candidate_review::model_family(provider, model)
+                .unwrap()
+                .to_owned()
+        };
+        let anthropic = family("claude", "claude-opus-5-5");
+        let openai = family("codex", "gpt-6-sol");
+        host.served_by.lock().unwrap().extend([
+            ("claude".to_owned(), Some(anthropic.clone())),
+            ("codex".to_owned(), Some(openai.clone())),
+        ]);
+        *host.mixed_worker.lock().unwrap() = Some(true);
+        let stop = AtomicBool::new(false);
+        // Freezes only because the fake Codex route declares a served report.
+        let (dir, row) = mixed_owner(&host, &stop, 7);
+        let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let mut owned = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        owned.owner_id = value::text(&row, "owner_id").into();
+        owned.run_id = "mixed-drive".into();
+        owned.cycle = Some(1);
+        // An unresolved strict reviewer route parks admission with its own
+        // reason, before any reservation is appended.
+        *host.strict_unresolved.lock().unwrap() = Some("model family unverified".into());
+        let Admission::Declined { code, detail } =
+            mixed::reserve_writer(&owned, &row, "t1", 10).unwrap()
+        else {
+            panic!("an unresolved reviewer route admitted a writer");
+        };
+        assert_eq!(code, "final-reviewer-ineligible");
+        assert!(detail.contains("model family unverified"), "{detail}");
+        assert!(ctx.rows(PROGRESS).unwrap().is_empty());
+        *host.strict_unresolved.lock().unwrap() = None;
+        let mut tasks = vec![];
+        for (id, provider) in [("t1", "claude"), ("t2", "codex")] {
+            *host.mixed_account.lock().unwrap() = Some(format!("acct-{provider}"));
+            let Admission::Claimed { .. } = mixed::reserve_writer(&owned, &row, id, 10).unwrap()
+            else {
+                panic!("{provider} writer was not admitted");
+            };
+            let mixed::Launch::Ready(attempt) = mixed::prepare_launch(&owned, &row, id).unwrap()
+            else {
+                panic!("{provider} writer was not ready");
+            };
+            let mut args = Args::default();
+            args.set("id", id);
+            args.set("to", provider);
+            crate::runner::execute_mixed(&owned, &args, &attempt.route).unwrap();
+            let mut task = crate::runner::show(&ctx, id).unwrap();
+            assert_eq!(task["state"], "review", "{id}");
+            task["id"] = id.into();
+            mixed::check_authorship(&owned, &task).unwrap();
+            tasks.push(task);
+        }
+        assert_eq!(host.delegate_calls.lock().unwrap().len(), 2);
+
+        *host.mixed_account.lock().unwrap() = Some("acct-antigravity".into());
+        let subject = mixed::ReviewSubject {
+            verify: "true",
+            covers: &[],
+            purpose: "goal",
+        };
+        let review = || match mixed::prepare_final_review(&ctx, &row, &subject).unwrap() {
+            FinalReview::Held { code, detail } => (code, detail),
+            FinalReview::Admitted { writers, .. } => ("admitted".into(), format!("{writers:?}")),
+            FinalReview::Settled(outcome) => (format!("{outcome:?}"), String::new()),
+        };
+        host.judged_writers.lock().unwrap().clear();
+        assert_eq!(review().0, "admitted");
+        let both = vec![
+            ("claude".to_owned(), "claude-opus-5-5".to_owned()),
+            ("codex".to_owned(), "gpt-6-sol".to_owned()),
+        ];
+        assert_eq!(*host.judged_writers.lock().unwrap(), both);
+
+        // Absent or mismatched served evidence on either writer holds; the
+        // requested family is never assumed.
+        let index = dir.0.join(".oms/artifacts/index.jsonl");
+        let retained = std::fs::read_to_string(&index).unwrap();
+        for (task, wrong) in [
+            (1, Value::Null),
+            (1, json!(anthropic)),
+            (0, Value::Null),
+            (0, json!(openai)),
+        ] {
+            let lines = retained
+                .lines()
+                .map(|line| {
+                    let mut row: Value = serde_json::from_str(line).unwrap();
+                    if row["task_id"] == tasks[task]["id"] {
+                        row["served_family"] = wrong.clone();
+                    }
+                    format!("{row}\n")
+                })
+                .collect::<String>();
+            std::fs::write(&index, lines).unwrap();
+            let err = mixed::check_authorship(&owned, &tasks[task]).unwrap_err();
+            assert!(err.message.contains(mixed::SERVED_UNPROVEN), "{wrong}");
+            assert_eq!(review().0, mixed::REVIEW_UNPROVEN, "{task} {wrong}");
+        }
+        std::fs::write(&index, &retained).unwrap();
+        assert_eq!(review().0, "admitted");
+
+        // An unresolved strict reviewer route parks with its own reason.
+        *host.strict_unresolved.lock().unwrap() = Some("model family unverified".into());
+        let (code, detail) = review();
+        assert_eq!(code, "final-reviewer-ineligible");
+        assert!(detail.contains("model family unverified"), "{detail}");
+        *host.strict_unresolved.lock().unwrap() = None;
+        assert_eq!(review().0, "admitted");
+
+        // A second closed call of the Codex operation has no served evidence
+        // of its own, so its requested family is not taken as authorship.
+        let operation = value::text(&tasks[1], "mixed_operation_id");
+        let identity = usage::Identity {
+            call_id: value::random("call_").unwrap(),
+            operation_id: operation.into(),
+            provider: "codex".into(),
+            selected_model: Some("gpt-6-sol".into()),
+            account: Some("acct-codex".into()),
+            task_id: Some("t2".into()),
+            attempt_id: Some(value::random("att_").unwrap()),
+            ..Default::default()
+        };
+        let physical::Registration::New(mut receipt) = physical::begin(
+            &dir.0,
+            identity,
+            None,
+            true,
+            &stop,
+            std::time::Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap() else {
+            panic!("new physical fixture")
+        };
+        receipt.revision += 1;
+        receipt.phase = usage::Phase::Final;
+        receipt.cleanup_complete = Some(true);
+        receipt.source_sha256 = Some(value::hash(b"unreported second call"));
+        usage::record(&dir.0, &receipt, &stop).unwrap();
+        let (code, detail) = review();
+        assert_eq!(code, mixed::REVIEW_UNPROVEN);
+        assert!(
+            detail.contains("without its own served-family evidence"),
+            "{detail}"
+        );
     }
 
     /// A writer pinned to the `default` account, whose physical receipt
@@ -7055,7 +7285,11 @@ mod tests {
             envelope.reviewer.provider.clone(),
             envelope.reviewer.model.clone(),
         )];
-        assert!(!mixed::reviewer_eligible(&ctx, &envelope.reviewer, &overlap).unwrap());
+        assert!(
+            mixed::reviewer_eligible(&ctx, &envelope.reviewer, &overlap)
+                .unwrap()
+                .is_err()
+        );
         assert!(settlements(&ctx).is_empty());
         assert!(host.bound_reviews.lock().unwrap().is_empty());
 

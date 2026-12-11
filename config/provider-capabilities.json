@@ -17,7 +17,8 @@
     {"id": "approval", "label": "relay an approval / permission request to the person"},
     {"id": "usage", "label": "report usage (context %, quota windows, tokens)"},
     {"id": "handoff", "label": "session handoff digest"},
-    {"id": "tool_guard", "label": "hook/guard coverage: installed writer and callback logic across pre-tool, post-tool and observational hooks (not live enforcement)"}
+    {"id": "tool_guard", "label": "hook/guard coverage: installed writer and callback logic across pre-tool, post-tool and observational hooks (not live enforcement)"},
+    {"id": "served_model", "label": "report the served model of each writer call (mixed authorship evidence)"}
   ],
   "profiles": {
     "exec-only": {
@@ -39,6 +40,7 @@
       "approval": {"status": "unsupported", "verified": "fixture", "note": "Headless transport; permission mode is fixed per call, without an approval relay."},
       "usage": {"status": "unsupported", "verified": "fixture", "note": "No measurement parser for this provider; canonical call receipts retain unknown usage, never zero."},
       "handoff": {"status": "unsupported", "verified": "fixture", "note": "Native session-handoff capture reads Claude, Codex and Antigravity sources only."},
+      "served_model": {"status": "unsupported", "verified": "fixture", "note": "No served-model decoder; oms_command_autonomy::mixed::served_report declares the route unreported, so mixed writer policies naming it are refused."},
       "tool_guard": {"status": "unsupported", "verified": "fixture", "note": "No native hook or guard writer exists for the delegated exec-only transport."}
     }
   },
@@ -87,6 +89,12 @@
         "limit": "Canonical per-call token counts and provider-client cost estimates from result envelopes; this evidence does not establish live quota or context reporting."
       },
       "handoff": {"status": "unknown", "verified": "fixture", "note": "Native session-handoff capture is implemented; current native fixtures do not establish the Claude digest output."},
+      "served_model": {
+        "status": "partial", "verified": "fixture",
+        "impl": ["crates/oms-command-peer/src/providers.rs::mixed_served_family", "crates/oms-command-autonomy/src/mixed.rs::served_report"],
+        "test": ["crates/oms-command-peer/src/providers.rs::mixed_served_family_requires_positive_reported_evidence", "crates/oms-command-autonomy/src/receipt.rs::mixed_two_served_families_pass_and_unproven_evidence_holds"],
+        "limit": "Per-call served family from stream-json assistant rows, on Anthropic-family routes only; a pin or the init row is not evidence. Fixture streams only, no live run; live mixed activation also needs a second independently attested writer family."
+      },
       "tool_guard": {
         "status": "partial", "verified": "fixture",
         "impl": ["crates/oms-command-lifecycle/src/integrations.rs::expected", "crates/oms-command-lifecycle/src/integrations.rs::hooks", "crates/oms-command-hooks/src/guards.rs::command", "crates/oms-command-hooks/src/guards.rs::git_move", "crates/oms-command-hooks/src/guards.rs::main_write"],
@@ -134,6 +142,7 @@
         "limit": "Canonical thread-cumulative tokens from native envelopes; resumed sessions without a measured baseline keep unknown per-call usage, and absent cost remains unknown. Live quota/context coverage is not established here."
       },
       "handoff": {"status": "unknown", "verified": "fixture", "note": "Native session-handoff capture is implemented; current native fixtures do not establish the Codex digest output."},
+      "served_model": {"status": "unsupported", "verified": "fixture", "note": "exec --json events carry no model and rollouts hold only the client-resolved model; the route is declared unreported, so a Codex mixed writer is refused before freeze and held before spawn."},
       "tool_guard": {
         "status": "partial", "verified": "fixture",
         "impl": ["crates/oms-command-lifecycle/src/plugins.rs::native_codex", "crates/oms-command-lifecycle/src/plugins.rs::apply_codex", "crates/oms-command-lifecycle/src/plugins.rs::codex_hooks", "crates/oms-command-hooks/src/guards.rs::main_write"],
@@ -167,6 +176,7 @@
       "approval": {"status": "unknown", "verified": "fixture", "note": "Current native fixtures do not establish an Antigravity permission-notification relay."},
       "usage": {"status": "unsupported", "verified": "fixture", "note": "Native output decoding extracts answer text without usage measurements; canonical receipts retain unknowns, and there is no native panel quota/context reader."},
       "handoff": {"status": "unknown", "verified": "fixture", "note": "Native prompts-only handoff capture is implemented, but current native fixtures do not establish its digest output; assistant output is unavailable from that source."},
+      "served_model": {"status": "unsupported", "verified": "fixture", "note": "Google adapters stamp the requested selector, not the served model; the route is declared unreported and held for mixed writing."},
       "tool_guard": {
         "status": "partial", "verified": "fixture",
         "impl": ["crates/oms-command-lifecycle/src/plugins.rs::apply", "crates/oms-command-lifecycle/src/agy_hook.rs::run"],
@@ -204,6 +214,7 @@
       "approval": {"status": "unsupported", "verified": "fixture", "note": "Workers use --no-approve; the Pi hook bridge does not forward permission events."},
       "usage": {"status": "unsupported", "verified": "fixture", "note": "Native output decoding extracts answer text without usage measurements; canonical receipts retain unknowns, and there is no native panel quota/context reader."},
       "handoff": {"status": "unsupported", "verified": "fixture", "note": "Native session-handoff capture has no Pi digest."},
+      "served_model": {"status": "unknown", "verified": "fixture", "note": "A completed-turn decoder exists for anthropic-messages and openai-completions, but installed Pi 1.5.2 emits responseModel only on substitution and routes OpenAI through Responses, and Google adapters stamp the request; routes are declared unattested or unreported, so live mixed activation stays blocked."},
       "tool_guard": {"status": "unsupported", "verified": "fixture", "main_write_guard": {"status": "unsupported", "covers": [], "note": "No tool-call hook surface."}, "note": "Pi hook events only refresh panel presence (pi_hook); native code registers no pre-tool guard for Pi."}
     },
     "cursor": {"profile": "exec-only"},
