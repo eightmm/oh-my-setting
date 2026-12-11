@@ -2,6 +2,7 @@ use crate::{
     receipt::Paths,
     runtime::{self as r, Result},
 };
+use oms_safe_fs::{ByteReadOptions, MutationError, MutationOptions, MutationPhase, Root};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,6 +23,11 @@ thread_local! {
     static FORCE_CROSS_MOUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORCE_RENAME_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORCE_PROBE_EXDEV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_COMMIT_SAVE: std::cell::Cell<Option<MutationPhase>> = const { std::cell::Cell::new(None) };
+    static FAIL_JOURNAL_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_JOURNAL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_JOURNAL_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PLANT_JOURNAL: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 const SKILL_FILE: &str = "SKILL.md";
 const HIDDEN_SKILL_FILE: &str = ".oms-hidden-SKILL.md";
@@ -46,6 +52,10 @@ struct Change {
     old_link: Option<Vec<u8>>,
     #[serde(default)]
     old_link_mode: Option<u32>,
+    /// Set from `prepare_external` until `finish_external` records `new`: the
+    /// provider may have rewritten the target, so recovery restores `old` from undo.
+    #[serde(default)]
+    unsealed: bool,
 }
 impl Change {
     fn identity(&self, path: &Path, allow_hidden_skill: bool) -> Result<Option<String>> {
@@ -72,6 +82,9 @@ pub(crate) struct Transaction {
     journal: Journal,
     complete: bool,
     notices: Vec<String>,
+    /// (dev, ino) of the journal this transaction last published; only that file
+    /// may be unlinked, never a pathname another writer created.
+    published: Option<(u64, u64)>,
     _journal_lock: oms_lock::Guard,
 }
 impl Transaction {
@@ -89,10 +102,38 @@ impl Transaction {
         r::private_dir(&dir)?;
         let journal_dir = r::physical(&dir)?;
         let path = journal_dir.join("transaction.json");
-        if r::exists(&path) {
+        let config = journal_dir
+            .parent()
+            .ok_or_else(|| r::Error(2, "invalid lifecycle journal directory".into()))?;
+        if name == "native-update" {
+            // An interrupted update can leave its incoming install's inner journal;
+            // unwind it first. Lock order matches the nested install. Known residual,
+            // tracked separately: when the update and its incoming install overlap on a
+            // target and the inner commit is uncertain, the update's in-process rollback
+            // can run while the inner journal is still outstanding.
+            let inner = config.join("native-lifecycle/transaction.json");
+            if journal_present(config, &inner)? {
+                let _inner_lock = r::lock(
+                    &paths.config.join("native-lifecycle/transaction.json"),
+                    &paths.cwd,
+                )?;
+                if journal_present(config, &inner)? {
+                    Self::recover(&inner)?;
+                }
+            }
+        }
+        if journal_present(&journal_dir, &path)? {
             Self::recover(&path)?;
         }
-        let tx = Self {
+        if name == "native-lifecycle"
+            && journal_present(config, &config.join("native-update/transaction.json"))?
+            && !crate::update::borrowed(paths)?
+        {
+            return r::fail(
+                "outstanding native update recovery journal; run oms update to recover it first",
+            );
+        }
+        let mut tx = Self {
             path,
             journal_dir,
             journal: Journal {
@@ -103,8 +144,13 @@ impl Transaction {
             },
             complete: false,
             notices: Vec::new(),
+            published: None,
             _journal_lock: journal_lock,
         };
+        #[cfg(test)]
+        if let Some(plant) = PLANT_JOURNAL.with(std::cell::Cell::take) {
+            plant(&tx.path);
+        }
         tx.save()?;
         Ok(tx)
     }
@@ -193,10 +239,79 @@ impl Transaction {
         }
         Ok(parent.to_path_buf())
     }
-    fn save(&self) -> Result<()> {
+    fn save(&mut self) -> Result<()> {
         let value = serde_json::to_value(&self.journal)
             .map_err(|_| r::Error(2, "cannot serialize lifecycle journal".into()))?;
-        r::atomic(&self.path, &r::bytes(&value)?)
+        let raw = r::bytes(&value)?;
+        let root =
+            Root::open(&self.journal_dir).map_err(|_| r::Error(2, "unsafe journal root".into()))?;
+        // The first save requires the absence the begin probe observed. A writer
+        // outside the journal lock can still create the name between this read and
+        // the rename; exclusive creation needs a private-ancestry root unavailable here.
+        let expected_exists = self.published.is_none().then_some(false);
+        let publish = || {
+            root.atomic_mutate(
+                &self.path,
+                MutationOptions {
+                    read: ByteReadOptions {
+                        missing_ok: true,
+                        max_bytes: r::LIMIT,
+                    },
+                    create_parent: true,
+                    max_output: r::LIMIT,
+                    expected_exists,
+                    ..Default::default()
+                },
+                |_| Ok::<_, ()>(raw),
+            )
+        };
+        #[cfg(test)]
+        let result = inject_commit_save_fault(self.journal.committed, publish);
+        #[cfg(not(test))]
+        let result = publish();
+        match result {
+            Ok(_) => {
+                // A published committed journal is final: no later error in save or
+                // commit may roll back under it; recovery finishes the cleanup.
+                if self.journal.committed {
+                    self.complete = true;
+                }
+                // Residual: the identity is read by pathname after the rename, so a
+                // writer outside the journal lock could swap the file in between.
+                #[cfg(test)]
+                let m: std::io::Result<fs::Metadata> =
+                    if self.journal.committed && FAIL_JOURNAL_IDENTITY.with(|v| v.replace(false)) {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        fs::symlink_metadata(&self.path)
+                    };
+                #[cfg(not(test))]
+                let m = fs::symlink_metadata(&self.path);
+                match m {
+                    Ok(m) => {
+                        self.published = Some((m.dev(), m.ino()));
+                        Ok(())
+                    }
+                    Err(error) if self.journal.committed => Err(retained(error)),
+                    Err(error) => Err(error.into()),
+                }
+            }
+            Err(
+                error @ MutationError::Storage {
+                    phase: MutationPhase::PublicationUncertain | MutationPhase::Published,
+                    ..
+                },
+            ) => {
+                // The journal on disk may already be the new one; rolling back from
+                // memory could contradict it, so leave journal and undo for recovery.
+                self.complete = true;
+                Err(retained(error))
+            }
+            Err(error) => Err(r::Error(
+                2,
+                format!("cannot save lifecycle journal: {error:?}"),
+            )),
+        }
     }
     pub fn write(&mut self, target: &Path, raw: &[u8], mode: u32) -> Result<()> {
         self.replace(target, |p| {
@@ -331,6 +446,7 @@ impl Transaction {
             hidden_new_skill,
             old_link,
             old_link_mode,
+            unsealed: false,
         };
         if let Err(error) = validate_change(&candidate, &self.journal_dir) {
             if !deferred {
@@ -410,6 +526,7 @@ impl Transaction {
             hidden_new_skill: false,
             old_link,
             old_link_mode,
+            unsealed: false,
         };
         validate_change(&candidate, &self.journal_dir)?;
         self.journal.changes.push(candidate);
@@ -560,6 +677,7 @@ impl Transaction {
             hidden_new_skill: false,
             old_link: None,
             old_link_mode: None,
+            unsealed: false,
         };
         if let Err(error) = validate_change(&candidate, &self.journal_dir) {
             remove(&candidate.staged)?;
@@ -666,6 +784,7 @@ impl Transaction {
             hidden_new_skill: false,
             old_link: None,
             old_link_mode: None,
+            unsealed: false,
         };
         validate_change(&candidate, &self.journal_dir)?;
         self.journal.changes.push(candidate);
@@ -688,8 +807,6 @@ impl Transaction {
     pub fn diagnostics(&self) -> Vec<u8> {
         self.notices.concat().into_bytes()
     }
-    /// Snapshot provider-owned files before letting its CLI rewrite them. A kill
-    /// before sealing retains the undo copy and refuses uncertain recovery.
     pub fn publish_external(&mut self, target: &Path, source: &Path) -> Result<()> {
         let link_source = if fs::symlink_metadata(source)?.file_type().is_symlink() {
             Some(fs::read_link(source)?)
@@ -701,6 +818,9 @@ impl Transaction {
             external_copy(source, p, Some((SKILL_FILE, HIDDEN_SKILL_FILE)))
         })
     }
+    /// Snapshot provider-owned files before letting its CLI rewrite them. Until
+    /// `finish_external` seals the new identities, recovery restores the snapshot
+    /// over whatever the CLI left, so a kill mid-mutation cannot strand recovery.
     pub fn prepare_external(&mut self, targets: &[PathBuf]) -> Result<usize> {
         let start = self.journal.changes.len();
         for target in targets {
@@ -734,6 +854,7 @@ impl Transaction {
                 hidden_new_skill: false,
                 old_link,
                 old_link_mode,
+                unsealed: true,
             };
             validate_change(&candidate, &self.journal_dir)?;
             self.journal.changes.push(candidate);
@@ -760,17 +881,33 @@ impl Transaction {
     pub fn finish_external(&mut self, start: usize) -> Result<()> {
         for change in &mut self.journal.changes[start..] {
             change.new = change.identity(&change.target, false)?;
+            change.unsealed = false;
         }
         self.save()
     }
     pub fn commit(mut self) -> Result<()> {
         self.journal.committed = true;
         self.save()?;
-        self.complete = true;
+        // Residual: `atomic_mutate` treats EBADF/EINVAL/ENOTSUP from the directory
+        // fsync as synced, so on such filesystems undo may go before the entry is durable.
         cleanup(&self.journal)?;
-        fs::remove_file(&self.path)?;
+        self.remove_own_journal()?;
         prune_journal_staging_dirs(&self.journal);
         r::sync_dir(&self.journal_dir)?;
+        Ok(())
+    }
+    fn remove_own_journal(&self) -> Result<()> {
+        let Some((dev, ino)) = self.published else {
+            return Ok(());
+        };
+        match fs::symlink_metadata(&self.path) {
+            Ok(m) if m.is_file() && m.dev() == dev && m.ino() == ino => {
+                fs::remove_file(&self.path)?;
+            }
+            Ok(_) => return r::fail("lifecycle journal replaced; recovery journal retained"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         Ok(())
     }
     #[cfg(test)]
@@ -791,20 +928,26 @@ impl Transaction {
         }
         validate(&journal, &journal_dir)?;
         if journal.committed {
+            // A commit whose directory sync failed may still be undone by a crash;
+            // persist the marker before any undo, possibly on another mount, is discarded.
+            fs::File::open(path)?.sync_all()?;
+            sync_journal_dir(&journal_dir)?;
             cleanup(&journal)?;
         } else {
             rollback(&journal, &journal_dir)?;
         }
         fs::remove_file(path)?;
         prune_journal_staging_dirs(&journal);
-        r::sync_dir(&journal_dir)?;
+        sync_journal_dir(&journal_dir)?;
         Ok(())
     }
 }
 impl Drop for Transaction {
     fn drop(&mut self) {
-        if !self.complete && rollback(&self.journal, &self.journal_dir).is_ok() {
-            let _ = fs::remove_file(&self.path);
+        if !self.complete
+            && rollback(&self.journal, &self.journal_dir).is_ok()
+            && self.remove_own_journal().is_ok()
+        {
             prune_journal_staging_dirs(&self.journal);
         }
     }
@@ -816,6 +959,62 @@ impl Drop for StageGuard<'_> {
             prune_staging_dir(self.0);
         }
     }
+}
+/// A `BeforePublication` fault skips the write; later phases follow the real rename.
+#[cfg(test)]
+fn inject_commit_save_fault<T>(
+    committed: bool,
+    publish: impl FnOnce() -> std::result::Result<T, MutationError<()>>,
+) -> std::result::Result<T, MutationError<()>> {
+    let fault = FAIL_COMMIT_SAVE
+        .with(std::cell::Cell::take)
+        .filter(|_| committed);
+    let storage = |phase| MutationError::Storage {
+        phase,
+        error: oms_safe_fs::ByteError::Io(rustix::io::Errno::IO),
+    };
+    match fault {
+        None => publish(),
+        Some(MutationPhase::BeforePublication) => Err(storage(MutationPhase::BeforePublication)),
+        Some(phase) => publish().and(Err(storage(phase))),
+    }
+}
+/// Only proven absence (ENOENT) reads as no journal; any other failure refuses,
+/// so a transient error can never replace an unread recovery journal.
+fn journal_present(root: &Path, path: &Path) -> Result<bool> {
+    let root = Root::open(root).map_err(|_| r::Error(2, "unsafe lifecycle journal root".into()))?;
+    let read = root.read_no_follow_retrying_stat(
+        path,
+        ByteReadOptions {
+            missing_ok: true,
+            max_bytes: r::LIMIT,
+        },
+        false,
+    );
+    #[cfg(test)]
+    let read = if FAIL_JOURNAL_PROBE.with(|v| v.replace(false)) {
+        Err(oms_safe_fs::ByteError::Io(rustix::io::Errno::IO))
+    } else {
+        read
+    };
+    let (_, stat) =
+        read.map_err(|e| r::Error(2, format!("unsafe or unreadable lifecycle journal: {e:?}")))?;
+    Ok(stat.is_some())
+}
+fn retained(error: impl std::fmt::Debug) -> r::Error {
+    r::Error(
+        2,
+        format!(
+            "lifecycle journal publication requires locked recovery; journal and undo retained: {error:?}"
+        ),
+    )
+}
+fn sync_journal_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_JOURNAL_DIR_SYNC.with(|v| v.replace(false)) {
+        return r::fail("test journal directory sync failure");
+    }
+    r::sync_dir(dir)
 }
 fn open_dir_nofollow(path: &Path) -> Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -1161,6 +1360,21 @@ fn rollback(j: &Journal, journal_dir: &Path) -> Result<()> {
         } else {
             current_old.clone()
         };
+        // An unsealed provider mutation has no recorded post-mutation identity (`new`
+        // holds the snapshot placeholder), so there is nothing to check the target
+        // against and the snapshot is restored over it. Residual: an edit made outside
+        // the install-lifecycle lock between the crash and recovery is overwritten.
+        let changed =
+            |current: &Option<String>| !c.unsealed && current.is_some() && *current != c.new;
+        if c.unsealed && c.old_link.is_none() && current_old == c.old {
+            // Untouched target: any undo, even a partial snapshot, is ours to discard.
+            remove(&c.undo)?;
+            if r::exists(&c.staged) {
+                return r::fail("unexpected external staging during rollback");
+            }
+            sync_change_dirs(c)?;
+            continue;
+        }
         let undo = c.identity(&c.undo, c.hidden_old_skill)?;
         if c.external
             && c.old_link.is_none()
@@ -1190,7 +1404,7 @@ fn rollback(j: &Journal, journal_dir: &Path) -> Result<()> {
                     && fs::read_link(&c.target).is_ok_and(|p| p.as_os_str().as_bytes() == link)
             };
             if !is_old_link() {
-                if current_new.is_some() && current_new != c.new {
+                if changed(&current_new) {
                     return r::fail("rollback conflict; lifecycle recovery journal retained");
                 }
                 remove(&c.target)?;
@@ -1208,7 +1422,7 @@ fn rollback(j: &Journal, journal_dir: &Path) -> Result<()> {
                 return r::fail("restored link changed; recovery journal retained");
             }
         } else if undo.is_some() {
-            if undo != c.old || (current_new.is_some() && current_new != c.new) {
+            if undo != c.old || changed(&current_new) {
                 return r::fail("rollback conflict; lifecycle recovery journal retained");
             }
             remove(&c.target)?;
@@ -1220,7 +1434,7 @@ fn rollback(j: &Journal, journal_dir: &Path) -> Result<()> {
             }
             fs::rename(&c.undo, &c.target)?;
         } else if c.old.is_none() {
-            if current_new.is_some() && current_new != c.new {
+            if changed(&current_new) {
                 return r::fail("new lifecycle target changed; recovery journal retained");
             }
             remove(&c.target)?;
@@ -1678,6 +1892,141 @@ mod tests {
             cwd: root.clone(),
         };
         (Dir(root), paths)
+    }
+
+    #[test]
+    fn commit_publication_phase_decides_rollback() {
+        for (phase, rolled_back) in [
+            (MutationPhase::BeforePublication, true),
+            (MutationPhase::PublicationUncertain, false),
+            (MutationPhase::Published, false),
+        ] {
+            let (_root, paths) = fixture(&format!("commit-{phase:?}"));
+            let journal = paths.config.join("native-lifecycle/transaction.json");
+            let target = paths.home.join("target");
+            fs::write(&target, b"old").unwrap();
+            let mut tx = Transaction::begin(&paths).unwrap();
+            tx.write(&target, b"new", 0o600).unwrap();
+            let undo = tx.journal.changes[0].undo.clone();
+            FAIL_COMMIT_SAVE.with(|v| v.set(Some(phase)));
+            assert!(tx.commit().is_err());
+            let expected: &[u8] = if rolled_back { b"old" } else { b"new" };
+            assert_eq!(fs::read(&target).unwrap(), expected);
+            // Once committed=true may be visible, journal and undo wait for recovery.
+            assert_eq!(
+                (journal.exists(), undo.exists()),
+                (!rolled_back, !rolled_back)
+            );
+            Transaction::begin(&paths).unwrap().commit().unwrap();
+            assert_eq!(fs::read(&target).unwrap(), expected);
+            assert!(!undo.exists());
+        }
+    }
+
+    #[test]
+    fn journal_read_error_is_not_absence() {
+        let (_root, paths) = fixture("journal-read-error");
+        let journal = paths.config.join("native-lifecycle/transaction.json");
+        let target = paths.home.join("target");
+        fs::write(&target, b"old").unwrap();
+        let mut tx = Transaction::begin(&paths).unwrap();
+        tx.write(&target, b"new", 0o600).unwrap();
+        tx.simulate_crash();
+        let saved = fs::read(&journal).unwrap();
+        FAIL_JOURNAL_PROBE.with(|v| v.set(true));
+        assert!(Transaction::begin(&paths).is_err());
+        assert_eq!(fs::read(&journal).unwrap(), saved);
+        Transaction::begin(&paths).unwrap().commit().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        symlink("missing", &journal).unwrap();
+        assert!(Transaction::begin(&paths).is_err());
+        assert!(fs::symlink_metadata(&journal).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn interrupted_update_journals_recover_inner_install_first() {
+        let (_root, paths) = fixture("nested-journals");
+        let (inner, outer) = (paths.home.join("inner"), paths.home.join("outer"));
+        let lifecycle = paths.config.join("native-lifecycle/transaction.json");
+        let update = paths.config.join("native-update/transaction.json");
+        let read = |p: &Path| fs::read(p).unwrap();
+        // An update killed while its borrowed install was mid-transaction.
+        let crash_both = || {
+            fs::write(&inner, b"old").unwrap();
+            fs::write(&outer, b"old").unwrap();
+            let mut tx = Transaction::begin(&paths).unwrap();
+            tx.write(&inner, b"new", 0o600).unwrap();
+            tx.simulate_crash();
+            let aside = lifecycle.with_file_name("aside.json");
+            fs::rename(&lifecycle, &aside).unwrap();
+            let mut tx = Transaction::begin_update(&paths).unwrap();
+            tx.write(&outer, b"new", 0o600).unwrap();
+            tx.simulate_crash();
+            fs::rename(&aside, &lifecycle).unwrap();
+        };
+        crash_both();
+        // An install unwinds its own journal, then reports the outstanding update.
+        assert!(Transaction::begin(&paths).is_err());
+        assert_eq!((read(&inner), read(&outer)), (b"old".into(), b"new".into()));
+        assert!(!lifecycle.exists() && update.exists());
+        Transaction::begin_update(&paths).unwrap().commit().unwrap();
+        assert_eq!(read(&outer), b"old");
+        crash_both();
+        Transaction::begin_update(&paths).unwrap().commit().unwrap();
+        assert_eq!((read(&inner), read(&outer)), (b"old".into(), b"old".into()));
+        assert!(!lifecycle.exists() && !update.exists());
+        Transaction::begin(&paths).unwrap().commit().unwrap();
+    }
+
+    #[test]
+    fn committed_recovery_persists_the_journal_before_discarding_undo() {
+        let (_root, paths) = fixture("commit-durable");
+        let journal = paths.config.join("native-lifecycle/transaction.json");
+        let target = paths.home.join("target");
+        fs::write(&target, b"old").unwrap();
+        let mut tx = Transaction::begin(&paths).unwrap();
+        tx.write(&target, b"new", 0o600).unwrap();
+        let undo = tx.journal.changes[0].undo.clone();
+        // committed=true renamed into place; its directory entry is not yet durable.
+        FAIL_COMMIT_SAVE.with(|v| v.set(Some(MutationPhase::Published)));
+        assert!(tx.commit().is_err());
+        FAIL_JOURNAL_DIR_SYNC.with(|v| v.set(true));
+        assert!(Transaction::begin(&paths).is_err());
+        assert!(journal.exists() && undo.exists());
+        Transaction::begin(&paths).unwrap().commit().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!undo.exists());
+    }
+
+    #[test]
+    fn identity_error_after_committed_publish_never_rolls_back() {
+        let (_root, paths) = fixture("commit-identity");
+        let journal = paths.config.join("native-lifecycle/transaction.json");
+        let target = paths.home.join("target");
+        fs::write(&target, b"old").unwrap();
+        let mut tx = Transaction::begin(&paths).unwrap();
+        tx.write(&target, b"new", 0o600).unwrap();
+        let undo = tx.journal.changes[0].undo.clone();
+        FAIL_JOURNAL_IDENTITY.with(|v| v.set(true));
+        assert!(tx.commit().is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(journal.exists() && undo.exists());
+        Transaction::begin(&paths).unwrap().commit().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!undo.exists() && !journal.exists());
+    }
+
+    #[test]
+    fn initial_save_never_replaces_or_unlinks_a_journal_it_did_not_publish() {
+        let (_root, paths) = fixture("initial-save");
+        let journal = paths.config.join("native-lifecycle/transaction.json");
+        PLANT_JOURNAL.with(|v| v.set(Some(|p: &Path| symlink("missing", p).unwrap())));
+        assert!(Transaction::begin(&paths).is_err());
+        assert!(fs::symlink_metadata(&journal).unwrap().is_symlink());
+        fs::remove_file(&journal).unwrap();
+        PLANT_JOURNAL.with(|v| v.set(Some(|p: &Path| fs::write(p, b"{}").unwrap())));
+        assert!(Transaction::begin(&paths).is_err());
+        assert_eq!(fs::read(&journal).unwrap(), b"{}");
     }
 
     fn write_skill_dir(dir: &Path, body: &str) {
@@ -2184,6 +2533,29 @@ mod tests {
             fs::read_to_string(target.join(SKILL_FILE)).unwrap(),
             "---\nname: oms-demo\n---\nv1\n"
         );
+        // A kill between the provider CLI and `finish_external` restores the snapshot,
+        // removes a target the CLI created, and discards a torn snapshot of an untouched one.
+        let created = skills.join("oms-created");
+        {
+            let mut tx = Transaction::begin(&paths).unwrap();
+            tx.prepare_external(&[target.clone(), created.clone()])
+                .unwrap();
+            fs::write(target.join(SKILL_FILE), b"---\nname: oms-demo\n---\next\n").unwrap();
+            write_skill_dir(&created, "---\nname: oms-created\n---\n");
+            tx.simulate_crash();
+        }
+        Transaction::begin(&paths).unwrap().commit().unwrap();
+        assert_eq!(external_identity(&target).unwrap(), old_ext_id);
+        assert!(!created.exists());
+        {
+            let mut tx = Transaction::begin(&paths).unwrap();
+            tx.prepare_external(std::slice::from_ref(&target)).unwrap();
+            fs::remove_file(tx.journal.changes[0].undo.join(HIDDEN_SKILL_FILE)).unwrap();
+            tx.simulate_crash();
+        }
+        Transaction::begin(&paths).unwrap().commit().unwrap();
+        assert_eq!(external_identity(&target).unwrap(), old_ext_id);
+        assert!(stage_or_undo_siblings(&skills).is_empty());
 
         // Symlink to a skill directory must never rename the symlink target's SKILL.md.
         let link_target = skills.join("oms-linked");

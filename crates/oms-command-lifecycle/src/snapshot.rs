@@ -226,7 +226,7 @@ pub(crate) fn run(paths: &Paths, options: &Options, flag: &AtomicBool) -> Result
         return Ok((0, body.into_bytes(), Vec::new()));
     }
     r::child_guard()?;
-    let _guard = r::lock(&paths.receipt, &paths.cwd)?;
+    let _guard = r::receipt_lock(paths, flag)?;
     let mut tx = Transaction::begin(paths)?;
     tx.write(&out, body.as_bytes(), 0o600)?;
     tx.commit()?;
