@@ -2373,6 +2373,145 @@ fn newly_wired_wave3_families_select_and_dispatch_without_python() {
     assert!(!f.0.join("preflight").exists());
 }
 
+/// The shipped Codex marketplace manifest runs `scripts/harness-hook.sh`, not
+/// the installer-rewritten native command, so the shim itself must reach the
+/// Main write guard and must never turn a missing route into a refusal.
+#[test]
+fn shipped_codex_plugin_shim_routes_apply_patch_to_the_main_write_guard() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let f = Fixture::new();
+    let bin = f.tool_path();
+    let source = std::env::var_os("OMS_CONTRACT_REPO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let shim =
+        std::fs::read_to_string(source.join("plugins/oh-my-setting/scripts/harness-hook.sh"))
+            .unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(source.join("plugins/oh-my-setting/hooks.json")).unwrap(),
+    )
+    .unwrap();
+    let allow = shim
+        .lines()
+        .find(|line| line.starts_with("case \"$tool\" in "))
+        .unwrap();
+    for group in manifest["hooks"]
+        .as_object()
+        .unwrap()
+        .values()
+        .flat_map(|v| v.as_array().unwrap())
+    {
+        for hook in group["hooks"].as_array().unwrap() {
+            let command = hook["command"].as_str().unwrap();
+            let verb = command.split("harness-hook.sh\" ").nth(1).unwrap();
+            let verb = verb.split(' ').next().unwrap();
+            assert!(
+                allow.contains(&format!("{verb}|")) || allow.contains(&format!("|{verb})")),
+                "{verb}"
+            );
+        }
+    }
+    // Marketplace cache layout: `$PLUGIN_ROOT/../..` is no checkout, so the
+    // source-root marker is the only route to the staged native payload.
+    let plugin = f.0.join("cache/local/oh-my-setting/1.0");
+    std::fs::create_dir_all(plugin.join("scripts")).unwrap();
+    std::fs::write(plugin.join("scripts/harness-hook.sh"), &shim).unwrap();
+    std::fs::write(
+        plugin.join(".oh-my-setting-source-root"),
+        format!("{}\n", f.0.display()),
+    )
+    .unwrap();
+    for dir in ["data", "home"] {
+        std::fs::create_dir_all(f.0.join(dir)).unwrap();
+    }
+    let repo = f.0.join("managed");
+    std::fs::create_dir(&repo).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let payload =
+        serde_json::json!({"hook_event_name":"PreToolUse","tool_name":"apply_patch","cwd":repo,
+        "tool_input":{"command":"*** Begin Patch\n*** Add File: src/x.rs\n+x\n*** End Patch\n"}})
+        .to_string();
+    let run = |path: &std::path::Path, env: &[(&str, &str)]| {
+        let mut command = f.command(path, &path.join("bash"));
+        command
+            .arg(plugin.join("scripts/harness-hook.sh"))
+            .arg("main-write-guard-hook")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for key in [
+            "CLAUDE_PLUGIN_ROOT",
+            "OH_MY_SETTING_DIR",
+            "OMS_NATIVE_DISPATCHED",
+            "OMS_NATIVE_OUTCOME",
+            "OMS_PANEL_DISPATCH",
+            "OMS_PANEL_MAIN_ATTEMPT",
+            "OMS_PANEL_SESSION",
+            "OMS_MAIN_WRITE_GUARD",
+            "OMS_HOOK_AGENT",
+        ] {
+            command.env_remove(key);
+        }
+        command
+            .env("OMS_NATIVE_NO_AUTO_STAGE", "1")
+            .envs(env.iter().copied());
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let main = [
+        ("OMS_PANEL_MAIN_ATTEMPT", "att-shim"),
+        ("OMS_PANEL_SESSION", "oms-shim"),
+    ];
+    let (code, out, err) = run(&bin, &main);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("\"permissionDecision\":\"deny\"") && out.contains("main write guard: "),
+        "Main edit must be refused: {out:?} {err:?}"
+    );
+    for (label, extra) in [
+        ("panel worker", ("OMS_PANEL_DISPATCH", "1")),
+        ("delegated child", ("OMS_HARNESS_CHILD", "1")),
+        ("guard off", ("OMS_MAIN_WRITE_GUARD", "0")),
+    ] {
+        let (code, out, err) = run(&bin, &[main[0], main[1], extra]);
+        assert_eq!((code, out.as_str()), (Some(0), ""), "{label}: {err}");
+    }
+    // No checkout route and a PATH `oms` that cannot run `harness-hook`
+    // (payload unstaged): the shim allows rather than exit 2, which Codex
+    // would treat as a refusal of every worker edit.
+    std::fs::remove_file(plugin.join(".oh-my-setting-source-root")).unwrap();
+    let current = f.binary().parent().unwrap().to_path_buf();
+    std::fs::rename(
+        &current,
+        current.with_file_name("2222222222222222222222222222222222222222"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(f.0.join("scripts/oms"), bin.join("oms")).unwrap();
+    for env in [&main[..], &[main[0], main[1], ("OMS_PANEL_DISPATCH", "1")]] {
+        let (code, out, err) = run(&bin, env);
+        assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    }
+}
+
 #[test]
 fn validate_payload_rejects_foreign_entry_in_staged_dir() {
     let f = Fixture::new();
