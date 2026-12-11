@@ -624,7 +624,8 @@ impl Services for TestServices {
     }
     /// `OMS_CT_INSTALL_LOG` records each installed commit and checkout,
     /// `OMS_CT_INSTALL_RC` sets the installer's rc, and `OMS_CT_INSTALL_CANCEL`
-    /// cancels it with an error, or with success when set to `ok`.
+    /// cancels it with an error, with success when set to `ok`, or with exit
+    /// 130 when set to `130`.
     fn after_land(
         &self,
         repo: &Path,
@@ -637,8 +638,9 @@ impl Services for TestServices {
         }
         if let Some(cancel) = std::env::var_os("OMS_CT_INSTALL_CANCEL") {
             interrupted.store(true, Ordering::Release);
-            if cancel == "ok" {
-                return Ok(obj([("rc", 0usize.into())]));
+            if cancel == "ok" || cancel == "130" {
+                let rc = if cancel == "ok" { 0usize } else { 130 };
+                return Ok(obj([("rc", rc.into())]));
             }
             return Err(oms_command_landing::Error::new(
                 2,
@@ -8021,11 +8023,13 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
             );
             fs::write(&jobs, &settling).expect("settling jobs");
             fs::write(iso.home.path().join("gh.pr.jobs99.next"), &settled).expect("settled jobs");
-            // An installing land never writes or removes an earlier record.
-            plant(b"earlier", 0o600);
+            // An installing land never writes or removes an earlier record; a
+            // failed one replaces it, even our own record with a shared mode.
+            plant(b"earlier", if draft { 0o644 } else { 0o600 });
         }
         let r = iso.run_with_services("land", &repo, &args, &env);
         assert_eq!(r.0, i32::from(draft), "{r:?}");
+        assert!(!format!("{r:?}").contains("will not be retried"), "{r:?}");
         let calls = fs::read_to_string(&log).expect("gh log");
         assert!(calls.contains("--squash --delete-branch"), "{calls}");
         assert_eq!(calls.contains("pr ready"), draft, "{calls}");
@@ -8148,8 +8152,8 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
         )
         .unwrap();
         // Cancellation during the installer keeps the record byte-identical,
-        // whether the installer then fails or reports success.
-        for cancel in ["error", "ok"] {
+        // whether the installer then fails, reports success or exits 130.
+        for cancel in ["error", "ok", "130"] {
             let r = retry(&repo, &[("OMS_CT_INSTALL_CANCEL", cancel)]);
             assert_eq!(r.0, 130, "{r:?}");
             assert_eq!(fs::read(&record).unwrap(), saved);
@@ -8175,12 +8179,14 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
                 .get("attempts"),
             &1usize.into()
         );
-        // An installer exit 130 is cancellation even without the parent flag.
+        // An installer exit 130 without the parent flag interrupted only the
+        // child: reported, not cancellation, the record kept with no attempt.
         let counted = fs::read(&record).unwrap();
         let r = retry(&repo, &[("OMS_CT_INSTALL_RC", "130")]);
-        assert_eq!(r.0, 130, "{r:?}");
+        assert_eq!(r.0, 2, "{r:?}");
+        assert!(r.2.contains("no attempt counted"), "{r:?}");
         assert_eq!(fs::read(&record).unwrap(), counted);
-        // So is a cancelled destination lookup, never a changed destination.
+        // A cancelled destination lookup is 130, never a changed destination.
         let shim = iso.home.path().join("shim");
         fs::create_dir_all(&shim).unwrap();
         fs::write(
@@ -8199,13 +8205,19 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
         assert_eq!(r.0, 130, "{r:?}");
         assert_eq!(fs::read(&record).unwrap(), counted);
         assert_eq!(installed(), before);
-        // A record that cannot be read safely (a shared mode) is kept and
-        // reported, never installed or counted.
-        fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
-        let r = retry(&repo, &[("OMS_CT_INSTALL_RC", "2")]);
-        assert_eq!(r.0, 2, "{r:?}");
-        assert!(r.2.contains("kept"), "{r:?}");
-        assert_eq!(fs::read(&record).unwrap(), counted);
+        // Our own record with a shared mode or an extra link fails custody:
+        // deleted without installing; the other link is untouched.
+        let other = iso.home.path().join("other-link");
+        for extra_link in [false, true] {
+            plant(&counted, if extra_link { 0o600 } else { 0o644 });
+            if extra_link {
+                fs::hard_link(&record, &other).unwrap();
+            }
+            let r = retry(&repo, &[("OMS_CT_INSTALL_RC", "2")]);
+            assert_eq!(r.0, 0, "{r:?}");
+            assert!(!record.exists());
+        }
+        assert_eq!(fs::read(&other).unwrap(), counted);
         assert_eq!(installed(), before);
         // A foreign field, a removed remote, a changed destination or an age
         // past seven days is deleted without installing; a third failed
@@ -8243,7 +8255,7 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
         assert_eq!(
             installed(),
             format!(
-                "{sha} {repo}\n{sha} {repo}\n{sha} {linked}\n{sha} {repo}\n{sha} {repo}\n{sha} {repo}\n"
+                "{sha} {repo}\n{sha} {repo}\n{sha} {repo}\n{sha} {linked}\n{sha} {repo}\n{sha} {repo}\n{sha} {repo}\n"
             )
         );
     }

@@ -121,10 +121,55 @@ fn read_record(
     })
 }
 
+/// Our own record that fails receipt custody (a shared or special mode, an
+/// extra link, oversize) is definitely invalid. A foreign owner, another
+/// kind or an I/O error proves nothing about the record.
+fn invalid_own_record(stat: &rustix::fs::Stat) -> bool {
+    rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile
+        && stat.st_uid == rustix::process::getuid().as_raw()
+        && (stat.st_mode & 0o7077 != 0
+            || stat.st_nlink != 1
+            || usize::try_from(stat.st_size)
+                .ok()
+                .is_none_or(|n| n > RECORD_BYTES))
+}
+
+/// Unlink the record by name, after `check`; an absent leaf is success.
+fn unlink_record(store: &oms_safe_fs::Root, interrupted: &AtomicBool) -> Result<()> {
+    let directory = store
+        .pinned_private_directory()
+        .map_err(|e| Error::new(2, format!("land store changed: {e:?}")))?;
+    crate::check(interrupted)?;
+    // Threat model: a same-user process could replace the leaf between the
+    // caller's check and this unlink. The store is private (0700) and OMS
+    // writers serialize on the record lock; same-user processes are out of scope.
+    match rustix::fs::unlinkat(directory, PENDING_INSTALL, rustix::fs::AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(Error::new(
+            2,
+            format!("pending installation not removed: {e}"),
+        )),
+    }
+}
+
+/// With the record lock held: remove our own custody-invalid record.
+/// `false` when the leaf is absent or not such a record.
+fn unlink_invalid_own(store: &oms_safe_fs::Root, interrupted: &AtomicBool) -> Result<bool> {
+    let leaf = store
+        .pinned_metadata(OsStr::new(PENDING_INSTALL))
+        .map_err(|e| Error::new(2, format!("land store changed: {e:?}")))?
+        .1;
+    if !leaf.as_ref().is_some_and(invalid_own_record) {
+        return Ok(false);
+    }
+    unlink_record(store, interrupted).map(|()| true)
+}
+
 /// Replace or create the record (`new`), or remove it (`None`), under its
 /// file lock in `store`. With `seen`, the record must still be those bytes in
-/// that same file. Cancellation after the lock, before the unlink or before
-/// the replacement is published returns 130 with the record byte-identical.
+/// that same file; without it, our own custody-invalid record is replaced.
+/// Cancellation after the lock, before the unlink or before the replacement
+/// is published returns 130 with the record byte-identical.
 fn mutate_record(
     store: &oms_safe_fs::Root,
     directory: &Path,
@@ -134,8 +179,13 @@ fn mutate_record(
 ) -> Result<()> {
     let _guard = storage::lock(&directory.join(PENDING_INSTALL), interrupted)?;
     crate::check(interrupted)?;
-    let (current, identity) = read_record(store, true)
-        .map_err(|e| Error::new(2, format!("unsafe pending installation: {e:?}")))?;
+    let (current, identity) = match read_record(store, true) {
+        Ok(read) => read,
+        Err(_) if seen.is_none() && unlink_invalid_own(store, interrupted)? => (Vec::new(), None),
+        Err(e) => {
+            return Err(Error::new(2, format!("unsafe pending installation: {e:?}")));
+        }
+    };
     if let Some((bytes, validated)) = seen
         && (current != bytes
             || !identity
@@ -147,18 +197,7 @@ fn mutate_record(
         if identity.is_none() {
             return Ok(());
         }
-        let directory = store
-            .pinned_private_directory()
-            .map_err(|e| Error::new(2, format!("land store changed: {e:?}")))?;
-        crate::check(interrupted)?;
-        return match rustix::fs::unlinkat(directory, PENDING_INSTALL, rustix::fs::AtFlags::empty())
-        {
-            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
-            Err(e) => Err(Error::new(
-                2,
-                format!("pending installation not removed: {e}"),
-            )),
-        };
+        return unlink_record(store, interrupted);
     };
     let cancelled = || interrupted.load(std::sync::atomic::Ordering::Acquire);
     store
@@ -176,6 +215,8 @@ fn mutate_record(
                 }
                 Ok(bytes.to_vec())
             },
+            // Cancellation is best effort: a flag set while the rename
+            // revalidates may still publish the replacement.
             || {
                 if cancelled() {
                     Err("interrupted".into())
@@ -238,11 +279,13 @@ fn record_pending_install(r: &Run<'_>, sha: &str) -> Option<String> {
 }
 
 /// Retry the installation a merged `land --pr` deferred or failed, only for a
-/// merge commit that is still the live target tip with full CI. Cancellation,
-/// including an installer exit 130, returns 130 and leaves the record
-/// byte-identical; so does an installer whose supervision did not complete.
-/// Only a definitely invalid record is deleted: one that cannot be read
-/// safely is kept and reported, with no attempt counted.
+/// merge commit that is still the live target tip with full CI. Cancellation
+/// of this process returns 130 and leaves the record byte-identical; an
+/// installer exit 130 without it (only the child was interrupted) keeps the
+/// record, counts no attempt and is reported as an ordinary failure.
+/// Only a definitely invalid record is deleted, our own custody-invalid one
+/// included: a foreign-owned or otherwise unreadable record is kept and
+/// reported, never trusted, with no attempt counted.
 pub fn retry_pending_install(
     repo: &Path,
     source: &Path,
@@ -278,12 +321,25 @@ pub fn retry_pending_install(
     let (raw, identity) = match read_record(&store, false) {
         Ok((raw, Some(identity))) => (raw, identity),
         Ok((_, None)) | Err(oms_safe_fs::ByteError::Missing) => return Ok(()),
-        // Wrong owner, mode, link count or kind, an I/O error or a changed
-        // identity proves nothing about the record: keep it, never install.
         Err(e) => {
+            let _guard = storage::lock(&directory.join(PENDING_INSTALL), interrupted)?;
+            crate::check(interrupted)?;
+            if unlink_invalid_own(&store, interrupted)? {
+                return Ok(());
+            }
+            // A foreign owner, another kind, an I/O error or a changed
+            // identity proves nothing about the record: keep it, never install.
+            let uid = rustix::process::getuid().as_raw();
+            let foreign = store
+                .pinned_metadata(OsStr::new(PENDING_INSTALL))
+                .is_ok_and(|(_, leaf)| leaf.is_some_and(|s| s.st_uid != uid));
             return Err(Error::new(
                 2,
-                format!("pending installation unreadable; kept: {e:?}"),
+                if foreign {
+                    "pending installation owned by another user; kept, never trusted".into()
+                } else {
+                    format!("pending installation unreadable; kept: {e:?}")
+                },
             ));
         }
     };
@@ -440,7 +496,16 @@ fn decide(
     };
     match rc {
         0 => Ok(Next::Delete),
-        130 => Err(Error::new(130, "installation interrupted")),
+        130 if interrupted.load(std::sync::atomic::Ordering::Acquire) => {
+            Err(Error::new(130, "installation interrupted"))
+        }
+        // Only the installer was interrupted: keep the record byte-identical,
+        // count nothing, and let the sweep go on; the seven-day bound retires
+        // a case that persists.
+        130 => Err(Error::new(
+            2,
+            "installer interrupted; pending installation kept, no attempt counted",
+        )),
         // Any other exit, including a timeout whose cleanup completed.
         _ if attempts + 1 >= INSTALL_ATTEMPTS => Ok(Next::Delete),
         _ => Ok(Next::Replace(install_record(

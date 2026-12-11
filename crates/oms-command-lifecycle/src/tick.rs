@@ -163,7 +163,12 @@ pub(crate) fn run(
         r::check(flag)?;
         // A repo whose receipt or wake ledger is refused keeps its receipt and
         // fails its own row; it never starves the repos sorted after it.
-        match sweep_repo(&repo, paths, services, catalog.0, flag) {
+        let mut notes = Vec::new();
+        let swept = sweep_repo(&repo, paths, services, catalog.0, flag, &mut notes);
+        for line in String::from_utf8_lossy(&notes).lines() {
+            errors.extend(format!("{}: {line}\n", repo.display()).into_bytes());
+        }
+        match swept {
             Ok(row) => receipts.push(row),
             Err(r::Error(130, message)) => return Err(r::Error(130, message)),
             Err(r::Error(_, message)) => {
@@ -188,6 +193,7 @@ fn sweep_repo(
     services: &dyn crate::Services,
     catalog_rc: i32,
     flag: &AtomicBool,
+    notes: &mut Vec<u8>,
 ) -> Result<Value> {
     if !std::fs::symlink_metadata(repo.join(".oms"))
         .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
@@ -233,8 +239,9 @@ fn sweep_repo(
     );
     let mut row = json!({"schema":1,"ran_at":r::now(),"repo":repo,"status":"failed","journal_rc":null,"reconcile_rc":reconcile.0,"memory_rc":null,"telemetry_rc":telemetry.0,"gc":"skipped","threads_closed":[],"tasks_closed":0,"plans_retired":0,"artifacts_resolved":0,"artifacts_superseded":0,"failures_retired":0,"wake":"skipped","unavailable":[]});
     let output = services.tick_maintenance(repo, &paths.source, flag);
-    // A cancelled maintenance step (an interrupted installer included) stops
-    // the sweep before GC or wake work and keeps the prior receipt.
+    // A cancelled maintenance step stops the sweep before GC or wake work and
+    // keeps the prior receipt. An installer interrupted without this process
+    // being cancelled is not 130 here: it is reported and the sweep goes on.
     if output.0 == 130 {
         return Err(r::Error(
             130,
@@ -245,6 +252,8 @@ fn sweep_repo(
         ));
     }
     let maintenance = if output.0 == 0 {
+        // A completed step's notes (an owed installation kept) are reported.
+        notes.extend_from_slice(&output.2);
         r::parse(&output.1).ok().filter(valid_maintenance)
     } else {
         None

@@ -5032,11 +5032,16 @@ esac
             "{failed_body}"
         );
 
-        // A cancelled maintenance step (an interrupted installer retry) stops
-        // the public sweep with 130: no GC or wake work, prior receipt kept.
-        struct CancelledMaintenanceHost<'a>(&'a NativeServices);
+        // A cancelled maintenance step (an installer retry this process
+        // cancelled) stops the public sweep with 130 before the next repo: no
+        // GC or wake work, prior receipt kept. An installer interrupted alone
+        // is an ordinary report; the sweep goes on to the next repo.
+        let second = source.join("second-repo");
+        fs::create_dir_all(second.join(".oms")).unwrap();
+        struct CancelledMaintenanceHost<'a>(&'a NativeServices, RefCell<Vec<PathBuf>>);
         impl Services for CancelledMaintenanceHost<'_> {
-            fn tick_maintenance(&self, _: &Path, _: &Path, _: &AtomicBool) -> Output {
+            fn tick_maintenance(&self, repo: &Path, _: &Path, _: &AtomicBool) -> Output {
+                self.1.borrow_mut().push(repo.to_owned());
                 (130, Vec::new(), b"installation interrupted\n".to_vec())
             }
             fn refresh_catalogs(&self, preview: bool, source: &Path, stop: &AtomicBool) -> Output {
@@ -5055,12 +5060,15 @@ esac
             fs::write(&schedules, b"").unwrap();
         }
         let last = fs::read(source.join(".oms/tick/last.json")).unwrap();
-        let cancelled = call(
-            "tick",
-            &["run", "--repo", source.to_str().unwrap()],
-            &source,
-            &CancelledMaintenanceHost(&host),
-        );
+        let both = [
+            "run",
+            "--repo",
+            source.to_str().unwrap(),
+            "--repo",
+            second.to_str().unwrap(),
+        ];
+        let cancelling = CancelledMaintenanceHost(&host, RefCell::default());
+        let cancelled = call("tick", &both, &source, &cancelling);
         if !had_schedules {
             fs::remove_file(&schedules).unwrap();
         }
@@ -5071,6 +5079,51 @@ esac
             String::from_utf8_lossy(&cancelled.2)
         );
         assert_eq!(fs::read(source.join(".oms/tick/last.json")).unwrap(), last);
+        assert_eq!(*cancelling.1.borrow(), vec![source.clone()]);
+        struct ChildInterruptedHost<'a>(&'a NativeServices, RefCell<Vec<PathBuf>>);
+        impl Services for ChildInterruptedHost<'_> {
+            fn tick_maintenance(&self, repo: &Path, _: &Path, _: &AtomicBool) -> Output {
+                let first = self.1.borrow().is_empty();
+                self.1.borrow_mut().push(repo.to_owned());
+                let row = json!({
+                    "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,"task_close_rc":0,
+                    "artifact_resolve_rc":0,"artifact_supersede_rc":0,"threads_closed":[],
+                    "tasks_closed":0,"plans_retired":0,"artifacts_resolved":0,
+                    "artifacts_superseded":0,"failures_retired":0
+                });
+                let note: &[u8] = if first {
+                    b"tick: pending installation not retried: installer interrupted\n"
+                } else {
+                    b""
+                };
+                (0, serde_json::to_vec(&row).unwrap(), note.to_vec())
+            }
+            fn refresh_catalogs(&self, preview: bool, source: &Path, stop: &AtomicBool) -> Output {
+                self.0.refresh_catalogs(preview, source, stop)
+            }
+            fn garbage_collect(&self, repo: &Path, stop: &AtomicBool) -> Output {
+                self.0.garbage_collect(repo, stop)
+            }
+            fn wake_idle_main(&self, scheduled: bool, repo: &Path, stop: &AtomicBool) -> Output {
+                self.0.wake_idle_main(scheduled, repo, stop)
+            }
+        }
+        let interrupted = ChildInterruptedHost(&host, RefCell::default());
+        let continued = call("tick", &both, &source, &interrupted);
+        let report = String::from_utf8_lossy(&continued.2);
+        assert_ne!(continued.0, 130, "{report}");
+        assert_eq!(*interrupted.1.borrow(), [source.clone(), second.clone()]);
+        assert!(
+            report.contains(&format!(
+                "{}: tick: pending installation not retried: installer interrupted",
+                source.display()
+            )),
+            "{report}"
+        );
+        let swept: Value = serde_json::from_slice(&continued.1).unwrap();
+        assert_eq!(swept["sweeps"][1]["repo"], json!(second), "{swept}");
+        fs::remove_dir_all(&second).unwrap();
+        fs::write(source.join(".oms/tick/last.json"), &last).unwrap();
 
         // Duplicate event_id in shared.md fails the sweep.
         let shared = source.join(".oms/memory/shared.md");
