@@ -5,6 +5,7 @@ use crate::repository::{self, ProductIndex, trim};
 use crate::storage::{MAX_JSON, MAX_PATCH, MAX_STREAM, Store};
 use crate::{DelegateBinding, Plan, Result, error, require};
 use std::collections::BTreeSet;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 pub const PROOF_DIRECTORY: &str = ".oms/artifacts/candidate-review-proofs-v1";
@@ -601,22 +602,49 @@ fn derive(source: &Plan<'_>, plan_id: &str, task: &Value, room: Value) -> Result
     })
 }
 
-/// Re-derive `expected` on `base` from its exact retained patch bytes. `None`
-/// means the apply, scope or verifier-surface proof failed.
+/// Re-derive `expected` on `base` from its exact retained patch bytes. `Err`
+/// names why no re-admission is provable; the caller requeues instead.
 pub(crate) fn reapply_record(
     source: &Plan<'_>,
     expected: &CandidateBinding,
     base: &str,
-) -> Result<Option<Value>> {
+) -> Result<std::result::Result<Value, &'static str>> {
     // Only an unreviewed or passing candidate is re-admitted; any other
     // verdict on these exact bytes keeps the ordinary fresh-writer refresh.
     if selected_outcome(source, expected, &source.store.rows(INDEX, false)?)?
         .is_some_and(|(_, checked)| checked.disposition != Disposition::Pass)
     {
-        return Ok(None);
+        return Ok(Err("reviewed-candidate"));
+    }
+    // The original verification ran the frozen verifier's files as they were
+    // on the old base. Drift touching any of them would make the fresh gate run
+    // different verifier bytes, so this holds even with verifier-change consent
+    // (which covers only the candidate's own patch).
+    let old_base = expected.value.text("base_sha");
+    let named = verifier_paths(expected.task.text("verify"), &source.context.execution_repo)?;
+    let drift = source.git().run(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        old_base,
+        base,
+        "--",
+    ])?;
+    if drift.split(|byte| *byte == 0).any(|raw| {
+        let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+        // A bare `.` names no file; an empty prefix would match every path.
+        !raw.is_empty()
+            && named
+                .iter()
+                .any(|verifier| !verifier.as_os_str().is_empty() && path.starts_with(verifier))
+    }) {
+        return Ok(Err("verifier-drift"));
     }
     let Ok((_, tree)) = checked_tree(source, &expected.task, base, &expected.patch) else {
-        return Ok(None);
+        return Ok(Err("reapply-unproven"));
     };
     let old = &expected.value;
     let from = object([
@@ -631,7 +659,7 @@ pub(crate) fn reapply_record(
         ("lease_epoch", old.get("lease_epoch").clone()),
         ("patch", old.get("patch").clone()),
     ]);
-    Ok(Some(object([
+    Ok(Ok(object([
         ("generation", json::number(1)),
         ("base_sha", string(base)),
         ("result_tree", string(&tree)),

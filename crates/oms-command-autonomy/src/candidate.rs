@@ -1557,17 +1557,46 @@ pub(crate) fn refresh_base(
         }),
         "base refresh requires terminal writer custody",
     )?;
-    require_budget(ctx, &row, 1 + candidate.minimum_seats() as u64)?;
     guard(ctx, base, reference)?;
-    // PX-01 opt-in: a provable exact reapply stays in Review under a fresh
-    // candidate identity; gate then reserves fresh verification and review.
-    if row["contract"]["reapply_on_drift"] == true
-        && plan.readmit_candidate_on_base(candidate.evidence(), base, reference)?
-    {
-        return Ok(None);
-    }
-    plan.requeue_candidate_on_base(candidate.evidence(), base, reference)?;
-    Ok(Some(runner::show(ctx, id)?))
+    let requeued = refresh_branch(
+        row["contract"]["reapply_on_drift"] == true,
+        candidate.minimum_seats() as u64,
+        &mut |units| require_budget(ctx, &row, units),
+        &mut || Ok(plan.readmit_candidate_on_base(candidate.evidence(), base, reference)?),
+        &mut |refusal| {
+            Ok(plan.requeue_candidate_on_base(candidate.evidence(), base, reference, refusal)?)
+        },
+    )?;
+    Ok(if requeued {
+        Some(runner::show(ctx, id)?)
+    } else {
+        None
+    })
+}
+
+/// Base-refresh branch order. PX-01 opt-in first: a provable exact reapply
+/// stays in Review under a fresh candidate identity and needs only the fresh
+/// review seats gate reserves next. A refused or non-opted refresh requeues
+/// for a fresh writer, which also needs the writer unit. `true` = requeued.
+fn refresh_branch(
+    reapply: bool,
+    seats: u64,
+    budget: &mut dyn FnMut(u64) -> std::result::Result<(), Hold>,
+    readmit: &mut dyn FnMut() -> Result<std::result::Result<(), &'static str>>,
+    requeue: &mut dyn FnMut(Option<&str>) -> Result<()>,
+) -> std::result::Result<bool, Hold> {
+    let refusal = if reapply {
+        budget(seats)?;
+        match readmit()? {
+            Ok(()) => return Ok(false),
+            Err(reason) => Some(reason),
+        }
+    } else {
+        None
+    };
+    budget(1 + seats)?;
+    requeue(refusal)?;
+    Ok(true)
 }
 
 /// The hold a blocking verdict takes before any repair reservation, budget
@@ -1807,6 +1836,56 @@ mod tests {
             "candidate-second-blocking-fail"
         );
         assert!(blocking_hold(false, false, false).is_none());
+    }
+
+    /// PX-01: the opt-in is checked before the writer unit, so a one-seat
+    /// reapply with one lifetime unit left proceeds, while a requeue (refused
+    /// reapply or no opt-in) still needs the writer unit plus the seats.
+    #[test]
+    fn base_refresh_reapply_needs_only_review_seats() {
+        type Readmit = std::result::Result<(), &'static str>;
+        let run = |reapply: bool, remaining: u64, readmitted: Readmit| {
+            let calls = std::cell::RefCell::new(Vec::<String>::new());
+            let held = refresh_branch(
+                reapply,
+                1,
+                &mut |units| {
+                    if units > remaining {
+                        return Err(Hold {
+                            reason: "candidate-budget-exhausted",
+                            error: Error::new(3, "exhausted"),
+                        });
+                    }
+                    Ok(())
+                },
+                &mut || {
+                    calls.borrow_mut().push("readmit".into());
+                    Ok(readmitted)
+                },
+                &mut |refusal| {
+                    let call = format!("requeue:{}", refusal.unwrap_or("-"));
+                    calls.borrow_mut().push(call);
+                    Ok(())
+                },
+            );
+            (held.map_err(|hold| hold.reason), calls.into_inner())
+        };
+        assert_eq!(run(true, 1, Ok(())), (Ok(false), vec!["readmit".into()]));
+        let exhausted = Err("candidate-budget-exhausted");
+        assert_eq!(run(false, 1, Ok(())), (exhausted, vec![]));
+        assert_eq!(run(true, 0, Ok(())), (exhausted, vec![]));
+        assert_eq!(
+            run(true, 1, Err("verifier-drift")),
+            (exhausted, vec!["readmit".into()])
+        );
+        assert_eq!(
+            run(true, 2, Err("verifier-drift")),
+            (
+                Ok(true),
+                vec!["readmit".into(), "requeue:verifier-drift".into()]
+            )
+        );
+        assert_eq!(run(false, 2, Ok(())), (Ok(true), vec!["requeue:-".into()]));
     }
 
     /// PX-01: a re-admitted candidate on the original lease needs its own

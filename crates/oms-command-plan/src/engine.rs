@@ -1128,11 +1128,13 @@ impl<'a> Plan<'a> {
 
     /// Requeue an owner's exact Review after integration advances its base.
     /// Preserve the old binding and repair count for replay and budget accounting.
+    /// `reapply_refusal` records why an opted-in re-admission was refused.
     pub fn requeue_candidate_on_base(
         &self,
         expected: &Value,
         base: &str,
         reference: &str,
+        reapply_refusal: Option<&str>,
     ) -> Result<()> {
         self.context.parent()?;
         self.locked(true, None, || {
@@ -1157,6 +1159,17 @@ impl<'a> Plan<'a> {
             self.git().ancestor(old_base, base)?;
             self.live_veto(&mut snapshot, &[id], "candidate base refresh", true)?;
             self.record_candidate_closure(&mut task, "base-refresh", None)?;
+            if let Some(reason) = reapply_refusal {
+                let row = object([
+                    ("kind", string("candidate-reapply-refused")),
+                    ("reason", string(reason)),
+                    ("ts", string(&self.context.ts)),
+                    ("base_sha", string(base)),
+                    ("lease_id", task.get("lease_id").clone()),
+                    ("lease_epoch", task.get("lease_epoch").clone()),
+                ]);
+                history(&mut task, row)?;
+            }
             task.set(
                 "candidate_base_refresh",
                 object([
@@ -1176,15 +1189,16 @@ impl<'a> Plan<'a> {
     /// Re-admit an owner's exact unrepaired Review on a drifted base by
     /// applying its retained patch bytes in an isolated index. The task stays
     /// in Review on its lease under a fresh candidate identity that links the
-    /// original; no earlier review proof can select it. `Ok(false)` means the
-    /// apply or scope proof failed (or the lease was already re-admitted) and
-    /// nothing changed, so the caller keeps the ordinary base refresh.
+    /// original; no earlier review proof can select it. `Ok(Err(reason))`
+    /// means nothing changed: the lease was already re-admitted or repaired,
+    /// drift touched a file the frozen verifier names, or the apply or scope
+    /// proof failed, so the caller keeps the ordinary base refresh.
     pub fn readmit_candidate_on_base(
         &self,
         expected: &Value,
         base: &str,
         reference: &str,
-    ) -> Result<bool> {
+    ) -> Result<std::result::Result<(), &'static str>> {
         self.context.parent()?;
         self.locked(true, None, || {
             let id = expected.text("task_id");
@@ -1209,10 +1223,11 @@ impl<'a> Plan<'a> {
             if task.opt(candidate_review::REAPPLY).is_some()
                 || !task.get("repair_count").is_int(0)
             {
-                return Ok(false);
+                return Ok(Err("reapply-spent"));
             }
-            let Some(record) = candidate_review::reapply_record(self, &candidate, base)? else {
-                return Ok(false);
+            let record = match candidate_review::reapply_record(self, &candidate, base)? {
+                Ok(record) => record,
+                Err(reason) => return Ok(Err(reason)),
             };
             self.live_veto(&mut snapshot, &[id], "candidate base reapply", true)?;
             self.record_candidate_closure(&mut task, "base-reapply", None)?;
@@ -1220,7 +1235,7 @@ impl<'a> Plan<'a> {
             task.set("updated", string(&self.context.ts))?;
             snapshot.put(id, task)?;
             self.save(&mut snapshot)?;
-            Ok(true)
+            Ok(Ok(()))
         })
     }
 

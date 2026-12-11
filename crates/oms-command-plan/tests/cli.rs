@@ -802,8 +802,17 @@ fn reapply_on_drift(
         .unwrap();
     task.set("autopilot_owner_id", json::string("owner-px01"))
         .unwrap();
+    // A frozen verifier naming a script, so drift can touch its bytes.
+    task.set("verify", json::string("sh tools/verify.sh ."))
+        .unwrap();
+    tasks.set("t1", task.clone()).unwrap();
+    altered.set("tasks", tasks.clone()).unwrap();
+    task.set("allow_verifier_change", json::Value::Bool(true))
+        .unwrap();
     tasks.set("t1", task).unwrap();
-    altered.set("tasks", tasks).unwrap();
+    let mut consented = altered.clone();
+    consented.set("tasks", tasks).unwrap();
+    let consented = json::encoded(&consented).unwrap();
     let owned = json::encoded(&altered).unwrap();
     fs::write(plan_path, &owned).unwrap();
     let stop = AtomicBool::new(false);
@@ -821,18 +830,19 @@ fn reapply_on_drift(
     let old_base = old.evidence().text("base_sha").to_owned();
     let head = || plan.git().text(&["rev-parse", "HEAD"]).unwrap();
     let readmit = |base: &str| plan.readmit_candidate_on_base(old.evidence(), base, &reference);
+    let refused = |base: &str| readmit(base).unwrap().unwrap_err();
 
     // Conflicting drift: the retained patch no longer applies; nothing changes.
     fs::write(r.join("a.txt"), "conflict").unwrap();
     git(r, &["commit", "-qam", "conflicting drift"]);
-    assert!(!readmit(&head()).unwrap());
+    assert_eq!(refused(&head()), "reapply-unproven");
     assert_eq!(fs::read(plan_path).unwrap(), owned);
     git(r, &["reset", "-q", "--hard", &old_base]);
 
     // Drift that already contains the change cannot prove a candidate either.
     fs::write(r.join("a.txt"), "y").unwrap();
     git(r, &["commit", "-qam", "absorbed drift"]);
-    assert!(!readmit(&head()).unwrap());
+    assert_eq!(refused(&head()), "reapply-unproven");
     assert_eq!(fs::read(plan_path).unwrap(), owned);
     git(r, &["reset", "-q", "--hard", &old_base]);
 
@@ -845,6 +855,34 @@ fn reapply_on_drift(
     git(r, &["reset", "-q", "--hard", &unrelated]);
     assert!(readmit(&unrelated).is_err());
     assert_eq!(fs::read(plan_path).unwrap(), owned);
+    git(r, &["reset", "-q", "--hard", &old_base]);
+
+    // Drift touching a file the frozen verifier names refuses re-admission,
+    // even with verifier-change consent (that covers only the candidate's own
+    // patch), and the ordinary requeue records why.
+    fs::create_dir_all(r.join("tools")).unwrap();
+    fs::write(r.join("tools/verify.sh"), "exit 0\n").unwrap();
+    git(r, &["add", "tools/verify.sh"]);
+    git(r, &["commit", "-qm", "verifier drift"]);
+    assert_eq!(refused(&head()), "verifier-drift");
+    assert_eq!(fs::read(plan_path).unwrap(), owned);
+    fs::write(plan_path, &consented).unwrap();
+    let consent = expected_candidate(&plan, "t1").unwrap();
+    let refusal = plan
+        .readmit_candidate_on_base(consent.evidence(), &head(), &reference)
+        .unwrap();
+    assert_eq!(refusal, Err("verifier-drift"));
+    assert_eq!(fs::read(plan_path).unwrap(), consented);
+    fs::write(plan_path, &owned).unwrap();
+    plan.requeue_candidate_on_base(old.evidence(), &head(), &reference, Some("verifier-drift"))
+        .unwrap();
+    let requeued = plan.load().unwrap().task("t1").unwrap().clone();
+    assert_eq!(requeued.text("state"), "ready");
+    let last = requeued.get("history").array().unwrap().last().unwrap();
+    assert_eq!(last.text("kind"), "candidate-reapply-refused");
+    assert_eq!(last.text("reason"), "verifier-drift");
+    assert_eq!(last.text("base_sha"), head());
+    fs::write(plan_path, &owned).unwrap();
     git(r, &["reset", "-q", "--hard", &old_base]);
 
     // Clean drift: a fresh candidate identity linked to the original. An
@@ -868,7 +906,7 @@ fn reapply_on_drift(
     assert!(readmit(&base).is_err());
     assert_eq!(fs::read(plan_path).unwrap(), owned);
     fs::write(&index, &rows).unwrap();
-    assert!(readmit(&base).unwrap());
+    readmit(&base).unwrap().unwrap();
     let fresh = expected_candidate(&plan, "t1").unwrap();
     let (old_v, new_v) = (old.evidence(), fresh.evidence());
     assert_eq!(new_v.text("base_sha"), base);
@@ -939,15 +977,15 @@ fn reapply_on_drift(
     fs::write(r.join("c.txt"), "drift").unwrap();
     git(r, &["add", "c.txt"]);
     git(r, &["commit", "-qm", "second drift"]);
-    assert!(
-        !plan
-            .readmit_candidate_on_base(new_v, &head(), &reference)
-            .unwrap()
-    );
+    let spent = plan
+        .readmit_candidate_on_base(new_v, &head(), &reference)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(spent, "reapply-spent");
     assert_eq!(fs::read(plan_path).unwrap(), after);
     // The ordinary refresh then retires the record with its lease, so the next
     // writer's candidate derives from its own index and base.
-    plan.requeue_candidate_on_base(new_v, &head(), &reference)
+    plan.requeue_candidate_on_base(new_v, &head(), &reference, Some(spent))
         .unwrap();
     let requeued = plan.load().unwrap().task("t1").unwrap().clone();
     assert_eq!(requeued.text("state"), "ready");
@@ -959,7 +997,11 @@ fn reapply_on_drift(
         .iter()
         .map(|h| h.text("reason").to_owned())
         .collect();
-    assert!(reasons.ends_with(&["base-reapply".to_owned(), "base-refresh".to_owned()]));
+    assert!(reasons.ends_with(&[
+        "base-reapply".to_owned(),
+        "base-refresh".to_owned(),
+        "reapply-spent".to_owned()
+    ]));
     git(r, &["reset", "-q", "--hard", &old_base]);
     fs::write(plan_path, &fixture).unwrap();
 }
