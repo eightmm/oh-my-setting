@@ -875,6 +875,13 @@ fn publish_call_result(
     if let Some(id) = attempt_id {
         event["attempt_id"] = id.into();
     }
+    // Main's completion notice names the retained artifact, relative to the execution repo.
+    if let Some(artifact) = row
+        .and_then(|v| v["artifact"].as_str())
+        .filter(|v| v.len() <= 512 && oms_command_room::safe_room_path(v))
+    {
+        event["artifact"] = artifact.into();
+    }
     tx.write_json(Path::new(&event_path), &event, true, 65536)?;
     drop(tx);
     service.room_call_result(repo, room, &event, stop)
@@ -894,6 +901,88 @@ fn clear_room_result_pending(store: &Store, member: &str, stop: &AtomicBool) -> 
     entry.remove("room_result_pending");
     tx.replace(Some(&snapshot), &crate::value::encoded(&registry)?)
         .map_err(reservation_error)?;
+    Ok(())
+}
+
+/// Republish every sealed Room call result still marked pending, without a
+/// new dispatch. Each replays its sealed event file, so the structured result
+/// and Main's completion notice are appended at most once; a pending mark is
+/// cleared only after publication, or once its Room or participant is gone.
+pub fn retry_room_results(repo: &Path, service: &dyn Services, stop: &AtomicBool) -> Result<()> {
+    let store = Store::open(repo)?;
+    let snapshot = {
+        let tx = store.dispatch_transaction(stop)?;
+        tx.snapshot().map_err(reservation_error)?
+    };
+    if let Some(snapshot) = snapshot {
+        let registry = crate::decode(&snapshot, MAX_REGISTRY)?;
+        if let Some(calls) = registry["calls"].as_object() {
+            for (member, entry) in calls {
+                if entry["room_result_pending"] != true {
+                    continue;
+                }
+                let Some(exit) = entry["exit"].as_i64().and_then(|v| i32::try_from(v).ok()) else {
+                    continue;
+                };
+                let Some(room) = entry["room"].as_str() else {
+                    continue;
+                };
+                let execution_repo = entry["execution_repo"]
+                    .as_str()
+                    .map(Path::new)
+                    .unwrap_or(repo);
+                let published = publish_call_result(
+                    repo,
+                    execution_repo,
+                    room,
+                    member,
+                    &text(entry, "task_id"),
+                    &text(&entry["route"], "kind"),
+                    &text(&entry["route"], "access"),
+                    exit,
+                    service,
+                    stop,
+                );
+                let permanent = if published.is_ok() {
+                    true
+                } else {
+                    let state = query(
+                        service,
+                        NativeCommand::Room,
+                        repo,
+                        &["show", "--id", room, "--json"],
+                        stop,
+                    );
+                    match state {
+                        Ok(state) if state["participants"].is_array() => {
+                            state["closed"] == true
+                                || !array(&state["participants"])
+                                    .iter()
+                                    .any(|p| p["participant"] == *member && p["joined"] == true)
+                        }
+                        _ => query(
+                            service,
+                            NativeCommand::Room,
+                            repo,
+                            &["list", "--json"],
+                            stop,
+                        )
+                        .ok()
+                        .is_some_and(|v| {
+                            v["incomplete"] == false
+                                && v["rooms"].is_array()
+                                && !array(&v["rooms"]).iter().any(|r| r["id"] == room)
+                        }),
+                    }
+                };
+                let clear_failed =
+                    permanent && clear_room_result_pending(&store, member, stop).is_err();
+                if published.is_err() || clear_failed {
+                    eprintln!("warning: could not publish or clear pending Room call result");
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1110,80 +1199,7 @@ pub fn dispatch_resolving(
                 "room caller is not the selected owner main",
             )?;
         }
-        let snapshot = {
-            let tx = store.dispatch_transaction(stop)?;
-            tx.snapshot().map_err(reservation_error)?
-        };
-        if let Some(snapshot) = snapshot {
-            let registry = crate::decode(&snapshot, MAX_REGISTRY)?;
-            if let Some(calls) = registry["calls"].as_object() {
-                for (member, entry) in calls {
-                    if entry["room_result_pending"] != true {
-                        continue;
-                    }
-                    let Some(exit) = entry["exit"].as_i64().and_then(|v| i32::try_from(v).ok())
-                    else {
-                        continue;
-                    };
-                    let Some(room) = entry["room"].as_str() else {
-                        continue;
-                    };
-                    let execution_repo = entry["execution_repo"]
-                        .as_str()
-                        .map(Path::new)
-                        .unwrap_or(repo);
-                    let published = publish_call_result(
-                        repo,
-                        execution_repo,
-                        room,
-                        member,
-                        &text(entry, "task_id"),
-                        &text(&entry["route"], "kind"),
-                        &text(&entry["route"], "access"),
-                        exit,
-                        service,
-                        stop,
-                    );
-                    let permanent = if published.is_ok() {
-                        true
-                    } else {
-                        let state = query(
-                            service,
-                            NativeCommand::Room,
-                            repo,
-                            &["show", "--id", room, "--json"],
-                            stop,
-                        );
-                        match state {
-                            Ok(state) if state["participants"].is_array() => {
-                                state["closed"] == true
-                                    || !array(&state["participants"])
-                                        .iter()
-                                        .any(|p| p["participant"] == *member && p["joined"] == true)
-                            }
-                            _ => query(
-                                service,
-                                NativeCommand::Room,
-                                repo,
-                                &["list", "--json"],
-                                stop,
-                            )
-                            .ok()
-                            .is_some_and(|v| {
-                                v["incomplete"] == false
-                                    && v["rooms"].is_array()
-                                    && !array(&v["rooms"]).iter().any(|r| r["id"] == room)
-                            }),
-                        }
-                    };
-                    let clear_failed =
-                        permanent && clear_room_result_pending(&store, member, stop).is_err();
-                    if published.is_err() || clear_failed {
-                        eprintln!("warning: could not publish or clear pending Room call result");
-                    }
-                }
-            }
-        }
+        retry_room_results(repo, service, stop)?;
     }
     let room = if let Some(room) = &request.room {
         crate::identifier(room)?;
@@ -2389,6 +2405,190 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn pending_room_result_survives_a_kill_and_notifies_main_once() {
+        use crate::{CommandOutput, PeerExecutor};
+        use std::os::unix::fs::DirBuilderExt;
+        struct Directory(PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct Ops;
+        impl oms_command_room::OperationsRead for Ops {
+            fn attempts(&self) -> &[oms_command_room::Attempt] {
+                &[]
+            }
+            fn check(&self) -> oms_command_room::Result<()> {
+                Ok(())
+            }
+        }
+        struct Fixture;
+        impl oms_command_room::Services for Fixture {
+            fn state_repository(&self, path: &Path) -> oms_command_room::Result<PathBuf> {
+                oms_command_room::Services::state_repository(&oms_command_room::LocalServices, path)
+            }
+            fn canonical_provider(&self, value: &str) -> oms_command_room::Result<String> {
+                oms_command_room::Services::canonical_provider(
+                    &oms_command_room::LocalServices,
+                    value,
+                )
+            }
+            fn operations<'a>(
+                &'a self,
+                _: &Path,
+            ) -> oms_command_room::Result<Box<dyn oms_command_room::OperationsRead + 'a>>
+            {
+                Ok(Box::new(Ops))
+            }
+        }
+        // `Killed` dies after the event is sealed; `Live` keeps the default Room publication.
+        struct Killed;
+        struct Live;
+        impl PeerExecutor for Killed {
+            fn execute(&self, _: &ExecutionRequest, _: &AtomicBool) -> Result<CommandOutput> {
+                panic!("no process is needed");
+            }
+        }
+        impl PeerExecutor for Live {
+            fn execute(&self, _: &ExecutionRequest, _: &AtomicBool) -> Result<CommandOutput> {
+                panic!("no process is needed");
+            }
+        }
+        impl Services for Killed {
+            fn command(
+                &self,
+                _: NativeCommand,
+                _: &Path,
+                _: &[OsString],
+                _: &AtomicBool,
+            ) -> Result<CommandOutput> {
+                Err(Error::new("no lifecycle projection"))
+            }
+            fn room_call_result(&self, _: &Path, _: &str, _: &Value, _: &AtomicBool) -> Result<()> {
+                Err(Error::new("killed between seal and delivery"))
+            }
+        }
+        impl Services for Live {
+            fn command(
+                &self,
+                _: NativeCommand,
+                _: &Path,
+                _: &[OsString],
+                _: &AtomicBool,
+            ) -> Result<CommandOutput> {
+                Err(Error::new("no lifecycle projection"))
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "oms-room-notice-{}",
+            crate::value::unique().unwrap()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let root = Directory(std::fs::canonicalize(root).unwrap());
+        let repo = root.0.as_path();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let stop = AtomicBool::new(false);
+        let room = |argv: &[&str]| {
+            let argv = argv.iter().map(OsString::from).collect::<Vec<_>>();
+            let (code, _, err) = oms_command_room::run_with_services(&argv, repo, &stop, &Fixture);
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        };
+        room(&["new", "--id", "room-1", "--json"]);
+        for argv in [
+            &["--participant", "main-a", "--role", "main"][..],
+            &[
+                "--participant",
+                "w1",
+                "--role",
+                "worker",
+                "--parent",
+                "main-a",
+            ],
+        ] {
+            let base = ["join", "--id", "room-1", "--provider", "codex", "--json"];
+            room(&[&base[..], argv].concat());
+        }
+        let registry = repo.join(".oms/artifacts/panel-dispatch/reservations.json");
+        std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+        std::fs::write(
+            &registry,
+            serde_json::to_vec(&json!({"schema":1,"calls":{"w1":{
+                "state":"awaiting","exit":0,"room":"room-1","task_id":"t1",
+                "route":{"kind":"worker","access":"read"},"room_result_pending":true
+            }}}))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            publish_call_result(
+                repo, repo, "room-1", "w1", "t1", "worker", "read", 0, &Killed, &stop
+            )
+            .is_err()
+        );
+        let sealed = repo.join(".oms/artifacts/panel-dispatch/w1-room-result.json");
+        assert!(
+            sealed.is_file(),
+            "the result was not sealed before delivery"
+        );
+        let log = repo.join(".oms/threads/room-1.jsonl");
+        let before = std::fs::read(&log).unwrap();
+        // The tick retries without a dispatch; a second retry appends nothing.
+        for _ in 0..2 {
+            retry_room_results(repo, &Live, &stop).unwrap();
+        }
+        let pending: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+        assert!(pending["calls"]["w1"].get("room_result_pending").is_none());
+        let appended = std::fs::read(&log).unwrap()[before.len()..].to_vec();
+        let rows = String::from_utf8(appended).unwrap();
+        assert_eq!(rows.lines().count(), 2, "{rows}");
+        assert!(
+            publish_call_result(
+                repo, repo, "room-1", "w1", "t1", "worker", "read", 0, &Live, &stop
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            std::fs::read(&log).unwrap().len(),
+            before.len() + rows.len()
+        );
+        let core = oms_command_room::Room::open(
+            repo,
+            oms_command_room::Session::default(),
+            &Fixture,
+            &stop,
+            false,
+            false,
+        )
+        .unwrap();
+        let mail = core.updates("room-1", "main-a", "", 65536, 50).unwrap();
+        let turns = mail.list("turns");
+        assert_eq!(turns.len(), 1, "{mail:?}");
+        assert_eq!(turns[0]["room_event"].text("id"), "result-w1");
+        assert_eq!(turns[0]["room_event"].text("message_kind"), "handoff");
+        assert!(
+            turns[0]
+                .text("text")
+                .starts_with("Call exit=0 task=t1 role=worker verify=not_run"),
+            "{}",
+            turns[0].text("text")
+        );
+        let status = core.status("room-1", false).unwrap();
+        assert_eq!(status["call_results"]["w1"].text("kind"), "call-result");
+        assert_eq!(status["call_results"]["w1"]["exit"].as_i64(), Some(0));
+    }
+
+    #[test]
     fn call_result_releases_overlapping_scope() {
         let mut room = json!({"participants":[
             {"participant":"main-a", "joined":true},
@@ -2903,7 +3103,7 @@ mod tests {
                 tx.write_json(path, &registry, false, 4 * 1024 * 1024)?;
                 *self.published.borrow_mut() = store.read(path, 4 * 1024 * 1024, false)?;
                 if self.mode == "label_bad_verify" {
-                    std::fs::write(request.cwd.join(".oms/artifacts/index.jsonl"), b"{\"kind\":\"delegate\",\"attempt_id\":\"att_worker\",\"verification\":\"passed\",\"verify_exit\":\"invalid\"}\n").unwrap();
+                    std::fs::write(request.cwd.join(".oms/artifacts/index.jsonl"), b"{\"kind\":\"delegate\",\"attempt_id\":\"att_worker\",\"artifact\":\".oms/artifacts/delegate/codex-delegate-20261211T071405Z-21820850.md\",\"verification\":\"passed\",\"verify_exit\":\"invalid\"}\n").unwrap();
                 }
                 // The bound delegate reports capacity in its own index row; a
                 // later row for the same task under another artifact is not it.
@@ -3111,8 +3311,13 @@ mod tests {
                 if mode == "label_bad_verify" {
                     assert_eq!(results[0]["verify_status"], "passed");
                     assert!(results[0]["verify_exit"].is_null());
+                    assert_eq!(
+                        results[0]["artifact"],
+                        ".oms/artifacts/delegate/codex-delegate-20261211T071405Z-21820850.md"
+                    );
                 } else {
                     assert_eq!(results[0]["verify_status"], "not_run");
+                    assert!(results[0].get("artifact").is_none());
                 }
                 if mode == "label_no_attempt" {
                     assert!(results[0].get("attempt_id").is_none());

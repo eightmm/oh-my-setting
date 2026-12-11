@@ -466,6 +466,221 @@ fn explicit_main_resume_keeps_the_participant_and_its_mail() {
         },
     );
 }
+#[test]
+fn completion_notice_reaches_only_the_current_main_once() {
+    isolated(
+        "completion_notice_reaches_only_the_current_main_once",
+        || {
+            let repo = Repo::new();
+            let log =
+                |room_id: &str| fs::read(repo.0.join(format!(".oms/threads/{room_id}.jsonl")));
+            let enroll = |id: &str| {
+                success(run(&repo, &["new", "--id", id, "--json"]));
+                for argv in [
+                    &[
+                        "--participant",
+                        "main",
+                        "--role",
+                        "main",
+                        "--native-session",
+                        "notice-session-1",
+                    ][..],
+                    &[
+                        "--participant",
+                        "w1",
+                        "--role",
+                        "worker",
+                        "--parent",
+                        "main",
+                    ],
+                ] {
+                    let base = ["join", "--id", id, "--provider", "codex", "--json"];
+                    success(run(&repo, &[&base[..], argv].concat()));
+                }
+            };
+            let (id, old, carried) = ("notice-resume", "notice-rollover", "notice-carry");
+            enroll(id);
+            enroll(old);
+            enroll(carried);
+            let room = oms_command_room::Room::open(
+                &repo.0,
+                Default::default(),
+                &EMPTY,
+                &STOP,
+                false,
+                false,
+            )
+            .unwrap();
+            let event = parse(br#"{"kind":"call-result","event_id":"result-0123","task_id":"task-n","call_id":"w1","role":"worker","access":"write","exit":0,"verify_status":"passed","verify_exit":0,"artifact":".oms/artifacts/delegate/codex-delegate-20261211T071405Z-21820850.md","needs_review":true}"#, 4096).unwrap();
+            // Replaying the sealed event appends the result and its notice once.
+            let record = |id: &str| {
+                let first = room.record_call_result(id, &event).unwrap();
+                let written = log(&first).unwrap();
+                assert_eq!(room.record_call_result(id, &event).unwrap(), first);
+                assert_eq!(log(&first).unwrap(), written, "a replayed notice appended");
+                first
+            };
+            let notice = |delta: &Value| {
+                delta
+                    .list("turns")
+                    .iter()
+                    .filter(|t| t["room_event"].text("id") == "result-w1")
+                    .map(|t| t.text("text").to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let selected = |id: &str| {
+                let (_, state) = room.selected(None, Some(id), Some("main")).unwrap();
+                oms_command_room::participant(&state.unwrap(), "main")
+                    .unwrap()
+                    .clone()
+            };
+            // Resume: the notice waits for the bound attempt; the previous one gets nothing.
+            assert_eq!(record(id), id);
+            success(run(
+                &repo,
+                &["leave", "--id", id, "--participant", "w1", "--json"],
+            ));
+            let attempt = |name: &str, terminal: bool, native: &str| oms_command_room::Attempt {
+                attempt_id: name.into(),
+                tool: "panel-main".into(),
+                provider: "codex".into(),
+                state: if terminal { "done" } else { "working" }.into(),
+                terminal,
+                reason_code: None,
+                created_at: String::new(),
+                created_room: id.into(),
+                refs: oms_command_room::value::obj([
+                    ("panel_role", "main".into()),
+                    ("panel_owner", "codex".into()),
+                    ("panel_harness", "codex".into()),
+                    ("panel_room_id", id.into()),
+                    ("panel_room_participant", "main".into()),
+                    ("panel_session_digest", session_digest(native).into()),
+                ]),
+            };
+            let lifecycle = [
+                attempt("main", true, "notice-session-1"),
+                attempt("attempt-2", false, "notice-session-2"),
+            ];
+            success(run_with_services(
+                &args(&[
+                    "bind",
+                    "--id",
+                    id,
+                    "--participant",
+                    "main",
+                    "--native-session",
+                    "notice-session-2",
+                    "--attempt",
+                    "attempt-2",
+                    "--json",
+                ]),
+                &repo.0,
+                &STOP,
+                &FixtureServices(&lifecycle),
+            ));
+            let bound = selected(id);
+            for old in ["main", ""] {
+                assert!(
+                    room.deliver(id, "main", &bound, old, "", 65536, 50)
+                        .unwrap()
+                        .is_none(),
+                    "previous attempt {old:?} received the notice"
+                );
+            }
+            let (delta, state) = room
+                .deliver(id, "main", &bound, "attempt-2", "", 65536, 50)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                notice(&delta),
+                [
+                    "Call exit=0 task=task-n role=worker verify=passed verify_exit=0 needs_review artifact=.oms/artifacts/delegate/codex-delegate-20261211T071405Z-21820850.md"
+                ]
+            );
+            let message = state
+                .list("messages")
+                .iter()
+                .find(|m| m.text("id") == "result-w1")
+                .unwrap()
+                .clone();
+            assert_eq!(message.text("message_kind"), "handoff");
+            assert_eq!(message.list("targets"), [Value::from("main")]);
+            let (again, _) = room
+                .deliver(
+                    id,
+                    "main",
+                    &bound,
+                    "attempt-2",
+                    delta.text("cursor"),
+                    65536,
+                    50,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(notice(&again).is_empty(), "the notice was delivered twice");
+            let status = room.status(id, false).unwrap();
+            assert_eq!(status["call_results"]["w1"].text("kind"), "call-result");
+            assert!(!status["call_results"]["w1"].flag("read"));
+            success(run(
+                &repo,
+                &[
+                    "ack",
+                    "--id",
+                    id,
+                    "--participant",
+                    "main",
+                    "--message",
+                    "result-w1",
+                    "--json",
+                ],
+            ));
+            assert!(room.status(id, false).unwrap()["call_results"]["w1"].flag("read"));
+            assert!(notice(&room.updates(id, "main", "", 65536, 50).unwrap()).is_empty());
+            // Rollover: a result sealed before the rollover lands in the successor
+            // and reaches the carried Main there; the sealed Room is left as found.
+            let stale = selected(old);
+            let next = room.rollover(old, None).unwrap();
+            let sealed = log(old).unwrap();
+            assert_eq!(record(old), next);
+            assert_eq!(
+                log(old).unwrap(),
+                sealed,
+                "a notice reached the sealed Room"
+            );
+            assert!(
+                room.deliver(old, "main", &stale, "", "", 65536, 50)
+                    .unwrap()
+                    .is_none(),
+                "the predecessor's Main received the notice"
+            );
+            let current = selected(&next);
+            let (delta, _) = room
+                .deliver(&next, "main", &current, "", "", 65536, 50)
+                .unwrap()
+                .unwrap();
+            assert_eq!(notice(&delta).len(), 1);
+            let (again, _) = room
+                .deliver(&next, "main", &current, "", delta.text("cursor"), 65536, 50)
+                .unwrap()
+                .unwrap();
+            assert!(notice(&again).is_empty(), "the notice was delivered twice");
+            // An unread notice carried by a rollover absorbs a later replay.
+            assert_eq!(record(carried), carried);
+            let next = room.rollover(carried, None).unwrap();
+            let (before_old, before_next) = (log(carried).unwrap(), log(&next).unwrap());
+            assert_eq!(room.record_call_result(carried, &event).unwrap(), next);
+            assert_eq!(log(carried).unwrap(), before_old);
+            assert_eq!(
+                log(&next).unwrap(),
+                before_next,
+                "a replay re-sent the notice"
+            );
+            let unread = room.updates(&next, "main", "", 65536, 50).unwrap();
+            assert_eq!(notice(&unread).len(), 1);
+        },
+    );
+}
 fn turn_ids(delta: &Value) -> Vec<String> {
     delta
         .list("turns")

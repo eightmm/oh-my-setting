@@ -641,6 +641,67 @@ impl<'a> Room<'a> {
             Err(e) => Err(e),
         }
     }
+    /// Record a call's sealed structured result and, in the same locked batch,
+    /// its compact `result-<call>` handoff to the call's parent Main.
+    ///
+    /// Both identities derive from the sealed event, so replaying the same
+    /// event appends nothing. The handoff is ordinary mail: delivery fencing
+    /// (resumed attempt, rollover successor) and explicit ack decide which Main
+    /// generation reads it. A call whose parent is no longer enrolled keeps
+    /// only the structured result. Returns the Room the batch was written to.
+    pub fn record_call_result(&self, id: &str, event: &Value) -> Result<String> {
+        if self.session.child {
+            return Err(Error::new(
+                "result handoffs are written by the panel, not by a worker",
+            ));
+        }
+        if event.text("kind") != "call-result" {
+            return Err(Error::new("invalid structured call result"));
+        }
+        let mut target = self.settle(id)?;
+        let mut rolled = false;
+        loop {
+            let state = project(&self.snapshot_for_write(&target)?.rows)?;
+            let call = event.text("call_id");
+            let notice = member(&state, call)
+                .ok()
+                .map(|p| p.text("parent"))
+                .filter(|parent| !parent.is_empty() && member(&state, parent).is_ok())
+                .map(|parent| {
+                    obj([
+                        ("kind", "message".into()),
+                        ("id", format!("result-{call}").into()),
+                        ("sender", call.into()),
+                        ("recipient", parent.into()),
+                        ("message_kind", "handoff".into()),
+                    ])
+                });
+            let text = call_notice_text(event);
+            let mut writes = vec![(event, "Call completed", Carry::No)];
+            if let Some(notice) = &notice {
+                writes.push((notice, text.as_str(), Carry::No));
+            }
+            match self.append_batch_at(&target, &writes) {
+                Ok(_) => return Ok(target),
+                Err(e)
+                    if e.message.contains("room continues as")
+                        || e.message.contains("room carry is unfinished") =>
+                {
+                    let next = self.settle(id)?;
+                    if next == target {
+                        return Err(e);
+                    }
+                    target = next;
+                }
+                Err(e) if e.message.contains("room message limit reached") && !rolled => {
+                    rolled = true;
+                    self.rollover(&target, None)?;
+                    target = self.settle(id)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
     pub fn create(
         &self,
         id: Option<&str>,

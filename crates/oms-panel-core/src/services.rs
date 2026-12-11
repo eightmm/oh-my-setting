@@ -293,6 +293,8 @@ pub trait Services: PeerExecutor {
     ) -> Result<Vec<(String, String)>> {
         Err(Error::new("native Plan landing proof service unavailable"))
     }
+    /// Append a sealed call result and its completion notice to the call's
+    /// parent Main. Replaying the same event appends nothing.
     fn room_call_result(
         &self,
         repo: &Path,
@@ -313,7 +315,8 @@ pub trait Services: PeerExecutor {
         let bytes = crate::value::encoded(event)?;
         let event = oms_command_room::value::parse(&bytes, oms_command_room::MAX_ROW)
             .map_err(Error::new)?;
-        room.append(room_id, &event, "Call completed")
+        // The structured result and Main's `result-<call>` notice share one batch.
+        room.record_call_result(room_id, &event)
             .map_err(Error::new)?;
         Ok(())
     }
