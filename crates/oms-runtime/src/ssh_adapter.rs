@@ -710,18 +710,6 @@ fn execute(
     json_response(code, &value, pretty)
 }
 
-fn read_runtime_file_opt(repo: &Path, path: &Path) -> Result<Vec<u8>> {
-    let root = oms_safe_fs::Root::open(repo).map_err(|e| error(format!("repository: {e:?}")))?;
-    root.read_no_follow(
-        path,
-        oms_safe_fs::ByteReadOptions {
-            missing_ok: true,
-            max_bytes: crate::storage::MAX_STATE,
-        },
-    )
-    .map_err(|e| error(format!("runtime input: {e:?}")))
-}
-
 fn read_runtime_file(repo: &Path, path: &Path) -> Result<Vec<u8>> {
     let root = oms_safe_fs::Root::open(repo).map_err(|e| error(format!("repository: {e:?}")))?;
     root.read_no_follow(
@@ -750,17 +738,10 @@ pub fn resolve_registered_target_persist(state_root: &Path, target_name: &str) -
     if !state_root.exists() {
         return Ok(crate::targets::DEFAULT_CONTROL_PERSIST);
     }
-    let raw = read_runtime_file_opt(state_root, Path::new(crate::targets::FILE))?;
-    if raw.is_empty() {
+    let Some(registry) = crate::targets::Registry::read(state_root)? else {
         return Ok(crate::targets::DEFAULT_CONTROL_PERSIST);
-    }
-    let registry = crate::value::parse(&raw)?;
-    crate::value::keys(&registry, &["schema", "targets"], &[])?;
-    require(
-        registry.get("schema").is_int(1),
-        "invalid remote target registry",
-    )?;
-    let Some(row) = registry.get("targets").opt(target_name) else {
+    };
+    let Some(row) = registry.entries().opt(target_name) else {
         return Ok(crate::targets::DEFAULT_CONTROL_PERSIST);
     };
     crate::targets::record(row)?;
@@ -768,14 +749,10 @@ pub fn resolve_registered_target_persist(state_root: &Path, target_name: &str) -
 }
 
 fn validate_target(repo: &Path, name: &str, host: &str, remote: &str) -> Result<u64> {
-    let registry = crate::value::parse(&read_runtime_file(repo, Path::new(crate::targets::FILE))?)?;
-    crate::value::keys(&registry, &["schema", "targets"], &[])?;
-    require(
-        registry.get("schema").is_int(1),
-        "invalid remote target registry",
-    )?;
+    let registry = crate::targets::Registry::read(repo)?
+        .ok_or_else(|| error("remote target registry is absent"))?;
     let row = registry
-        .get("targets")
+        .entries()
         .opt(name)
         .ok_or_else(|| error("unknown remote target"))?;
     require(
@@ -802,19 +779,10 @@ fn enforce_target_policy(
         std::env::var_os("OMS_SSH_REQUIRE_TARGET").as_deref() != Some(OsStr::new("1")),
         "--target is required by OMS_SSH_REQUIRE_TARGET",
     )?;
-    let raw = read_runtime_file_opt(repo, Path::new(crate::targets::FILE))?;
-    if raw.is_empty() {
-        return Ok(crate::targets::DEFAULT_CONTROL_PERSIST);
-    }
-    let registry = crate::value::parse(&raw)?;
-    crate::value::keys(&registry, &["schema", "targets"], &[])?;
-    require(
-        registry.get("schema").is_int(1),
-        "invalid remote target registry",
-    )?;
-    let Ok(entries) = registry.get("targets").object() else {
+    let Some(registry) = crate::targets::Registry::read(repo)? else {
         return Ok(crate::targets::DEFAULT_CONTROL_PERSIST);
     };
+    let entries = registry.entries().object()?;
     let mut matched_exact = None;
     let mut exact_approved = false;
     let mut matched_host = false;
@@ -4826,6 +4794,85 @@ mod tests {
             invoke(&["probe", "--host", "host", "--port", "0"], Path::new(".")).code,
             0
         );
+    }
+    #[test]
+    fn unnamed_execution_refuses_invalid_registry_before_launch() {
+        let temp = TempDir::new().unwrap();
+        let runtime = temp.0.join(".oms/runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let registry = runtime.join("targets.json");
+        assert_eq!(
+            enforce_target_policy(&temp.0, None, "host", "/remote").unwrap(),
+            crate::targets::DEFAULT_CONTROL_PERSIST
+        );
+        for contents in ["", "{broken", r#"{"schema":1,"targets":[]}"#] {
+            std::fs::write(&registry, contents).unwrap();
+            assert!(
+                enforce_target_policy(&temp.0, None, "host", "/remote").is_err(),
+                "registry: {contents:?}"
+            );
+            let response = invoke(
+                &[
+                    "exec",
+                    "--host",
+                    "host",
+                    "--repo",
+                    ".",
+                    "--remote-dir",
+                    "/remote",
+                    "--",
+                    "true",
+                ],
+                &temp.0,
+            );
+            assert_ne!(response.code, 0, "registry: {contents:?}");
+            assert!(
+                String::from_utf8_lossy(&response.stderr).contains("registry"),
+                "{:?}",
+                response
+            );
+        }
+        std::fs::write(&registry, r#"{"schema":1,"targets":{}}"#).unwrap();
+        std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&registry).is_err() {
+            let response = invoke(
+                &[
+                    "exec",
+                    "--host",
+                    "host",
+                    "--repo",
+                    ".",
+                    "--remote-dir",
+                    "/remote",
+                    "--",
+                    "true",
+                ],
+                &temp.0,
+            );
+            assert_ne!(response.code, 0);
+            assert!(
+                String::from_utf8_lossy(&response.stderr).contains("cannot read target registry")
+            );
+        }
+        std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&registry).unwrap();
+        std::fs::create_dir(&registry).unwrap();
+        let response = invoke(
+            &[
+                "exec",
+                "--host",
+                "host",
+                "--repo",
+                ".",
+                "--remote-dir",
+                "/remote",
+                "--",
+                "true",
+            ],
+            &temp.0,
+        );
+        assert_ne!(response.code, 0);
+        assert!(String::from_utf8_lossy(&response.stderr).contains("registry"));
     }
     #[test]
     fn execution_inputs_require_approval_and_integrity() {
