@@ -13011,6 +13011,25 @@ fn peer_delegate_help_flags_parse_and_do_not_always_refuse_and_next_step_require
                 "Goal: update tracked.txt\nScope: tracked.txt\nOutput: return patch\nDone when: check passes\n",
             )
             .unwrap();
+            // A panel continuation's retained patch, carried as four flags.
+            let carried_patch = repo.0.join("carried.patch");
+            let carried = b"diff --git a/carried.txt b/carried.txt\nnew file mode 100644\n--- /dev/null\n+++ b/carried.txt\n@@ -0,0 +1 @@\n+carried\n";
+            fs::write(&carried_patch, carried).unwrap();
+            let carried_sha = {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(carried))
+            };
+            let head = String::from_utf8(
+                Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo.0)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_owned();
             let review_path = repo.0.join("review.md");
             fs::write(&review_path, "Reviewer note: check tracked.txt.\n").unwrap();
             let pack_path = repo.0.join("pack.json");
@@ -13135,6 +13154,37 @@ fn peer_delegate_help_flags_parse_and_do_not_always_refuse_and_next_step_require
                     }
                     "--fallback-model" => {
                         call.extend(["--fallback-model".into(), "other".into()]);
+                    }
+                    "--carried-patch"
+                    | "--carried-patch-sha256"
+                    | "--carried-patch-base"
+                    | "--carried-patch-attempt" => {
+                        call.extend([
+                            "--carried-patch".into(),
+                            carried_patch.to_str().unwrap().into(),
+                            "--carried-patch-sha256".into(),
+                            carried_sha.clone(),
+                            "--carried-patch-base".into(),
+                            head.clone(),
+                            "--carried-patch-attempt".into(),
+                            "att_cafe".into(),
+                        ]);
+                        // Bytes that do not match their digest start no worker.
+                        let mut forged = call.clone();
+                        let at = forged
+                            .iter()
+                            .position(|a| a == "--carried-patch-sha256")
+                            .unwrap();
+                        forged[at + 1] = "0".repeat(64);
+                        forged.extend(["--prompt".into(), "Goal: x\n".into()]);
+                        let argv: Vec<OsString> = forged.iter().map(OsString::from).collect();
+                        let out = run_with_source("peer-delegate", &argv, &repo.0, source, &STOP);
+                        assert_ne!(out.0, 0);
+                        assert!(
+                            String::from_utf8_lossy(&out.2).contains("do not match"),
+                            "{}",
+                            String::from_utf8_lossy(&out.2)
+                        );
                     }
                     "--reasoning-effort" => {
                         call.extend(["--reasoning-effort".into(), "low".into()]);

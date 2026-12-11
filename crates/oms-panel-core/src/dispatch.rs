@@ -33,6 +33,9 @@ pub struct DispatchRequest {
     pub main: Option<String>,
     pub main_attempt: Option<String>,
     pub continue_task: Option<String>,
+    /// The predecessor whose recorded route, scope and verifier this request
+    /// carries; continuation refuses unless it selects this exact record.
+    pub predecessor: Option<Predecessor>,
     pub base: Option<String>,
     pub carried_patch: Option<CarriedPatch>,
     pub allow_stale_base: bool,
@@ -999,6 +1002,12 @@ pub fn dispatch_resolving(
     let route_snapshot_sha256 = resolved.route.snapshot_sha256()?;
     let request = &resolved;
     let (native, mut argv) = command(request, &execution)?;
+    // peer-delegate enforces scope from `--scope`; Room membership alone does not.
+    if native == NativeCommand::Delegate && request.route.access == "write" {
+        for scope in scopes.iter().filter(|v| *v != ".") {
+            argv.extend(["--scope".into(), scope.into()]);
+        }
+    }
     let scratch = if request.dry_run {
         None
     } else {
@@ -1227,8 +1236,17 @@ pub fn dispatch_resolving(
         None
     };
     let member = format!("call-{}", crate::value::unique()?);
-    let launch = serde_json::json!({"schema":2,"member":member,"task_id":request.task_id,"main":request.main,"main_attempt":request.main_attempt,
+    let mut launch = serde_json::json!({"schema":2,"member":member,"task_id":request.task_id,"main":request.main,"main_attempt":request.main_attempt,
         "room":request.room,"route":request.route,"route_snapshot_sha256":route_snapshot_sha256,"scopes":scopes,"verify":request.verify,"state":"reserved","execution_repo":execution.repo(),"created_at":crate::now()});
+    // The continued predecessor is claimed in the reservation transaction, so
+    // a delayed retry that resolved the same attempt cannot launch twice.
+    let continues = predecessor
+        .as_ref()
+        .filter(|_| request.continue_task.is_some())
+        .map(|p| p.attempt_id.clone());
+    if let Some(attempt) = &continues {
+        launch["continues"] = attempt.clone().into();
+    }
     let reservation = crate::value::encoded(&launch)?;
     let reservation_generation = {
         let tx = store.dispatch_transaction(stop)?;
@@ -1243,6 +1261,14 @@ pub fn dispatch_resolving(
             "invalid dispatch reservations",
         )?;
         let calls = registry["calls"].as_object_mut().unwrap();
+        if let Some(attempt) = &continues {
+            require(
+                !calls
+                    .values()
+                    .any(|call| call["continues"] == attempt.as_str()),
+                "predecessor was already continued by another dispatch; continue from its result instead",
+            )?;
+        }
         let (running, awaiting) = wip_counts(request, array(&attempts), calls);
         if request.route.access == "write" {
             check_wip(running, awaiting, request.continue_task.is_some())?;
@@ -1561,10 +1587,14 @@ fn settled_exit(store: &Store, member: &str, task: &str) -> bool {
 /// lifecycle store, each with the store root holding its index and patch. The
 /// worker can write its checkout, so a row counts only when this state
 /// repository's registry recorded the same member, task and main attempt for
-/// that canonical execution repository.
+/// that canonical execution repository, for the dispatch's own Room and owner.
+/// The process receipt names only member and task, so a member matching more
+/// than one checkout row is ambiguous and refused.
 fn execution_workers(
     repo: &Path,
     task: &str,
+    room: Option<&str>,
+    owner: &str,
     service: &dyn Services,
     stop: &AtomicBool,
 ) -> Result<Vec<(Value, PathBuf)>> {
@@ -1578,7 +1608,11 @@ fn execution_workers(
         .unwrap_or_default();
     let mut members = std::collections::BTreeMap::<PathBuf, Vec<(&str, &Value)>>::new();
     for (member, entry) in registry["calls"].as_object().into_iter().flatten() {
-        if entry["task_id"] != task || entry["member"] != member.as_str() {
+        if entry["task_id"] != task
+            || entry["member"] != member.as_str()
+            || entry["room"].as_str() != room
+            || entry["route"]["owner"] != owner
+        {
             continue;
         }
         let Some(execution) = entry["execution_repo"]
@@ -1602,20 +1636,29 @@ fn execution_workers(
             &["list", "--json"],
             stop,
         )?;
-        rows.extend(
-            array(&attempts)
-                .iter()
-                .filter(|row| {
-                    row["task_id"] == task
-                        && members.iter().any(|(member, main)| {
-                            row["refs"]["panel_room_participant"] == *member
-                                && row["parent_attempt_id"] == **main
-                        })
-                })
-                .map(|row| (row.clone(), execution.clone())),
-        );
+        for (member, main) in members {
+            let mut matched = array(&attempts).iter().filter(|row| {
+                row["task_id"] == task
+                    && row["refs"]["panel_room_participant"] == member
+                    && row["parent_attempt_id"] == *main
+            });
+            if let Some(row) = matched.next() {
+                require(
+                    matched.next().is_none(),
+                    "prior worker is ambiguous: one dispatch matches several checkout attempts; salvage it",
+                )?;
+                rows.push((row.clone(), execution.clone()));
+            }
+        }
     }
     Ok(rows)
+}
+
+/// A dispatched write-capable attempt: the one candidate set both predecessor
+/// selection and its recorded route defaults draw from.
+fn continued_row(v: &Value) -> bool {
+    let role = text(&v["refs"], "panel_role");
+    v["refs"]["panel_access"] == "write" || (!role.is_empty() && WRITERS.contains(&role.as_str()))
 }
 
 /// State-store attempts plus bound worker rows from execution checkouts.
@@ -1645,14 +1688,12 @@ fn continuation_lineage<'a>(
         .iter()
         .find(|v| v["attempt_id"] == main_attempt)
         .ok_or_else(|| Error::new("owning main absent"))?;
-    if selected["refs"].get("panel_room_participant").is_none() {
-        require(
-            selected["provider"] == owner
-                && room.is_none_or(|r| selected["refs"]["panel_room_id"] == r)
-                && main.is_none_or(|m| crate::state::main_participant(selected) == m),
-            "native continuation main does not match the dispatch owner, room or participant",
-        )?;
-    }
+    require(
+        selected["provider"] == owner
+            && room.is_none_or(|r| selected["refs"]["panel_room_id"] == r)
+            && main.is_none_or(|m| crate::state::main_participant(selected) == m),
+        "continuation main does not match the dispatch owner, room or participant",
+    )?;
     Ok((selected, parents))
 }
 
@@ -1681,12 +1722,26 @@ pub fn continuation(
         stop,
     )?;
     let proof_attempts = crate::results::attempts_with_main_binding(array(attempts), selected_main);
-    let foreign = execution_workers(repo, &request.task_id, service, stop)?;
+    let foreign = execution_workers(
+        repo,
+        &request.task_id,
+        request.room.as_deref(),
+        &request.route.owner,
+        service,
+        stop,
+    )?;
     let all = with_execution_workers(array(attempts), &foreign);
     let state_store = Store::open(repo)?;
+    let registry = state_store
+        .json(
+            Path::new(&format!("{DISPATCH_RECORDS}/reservations.json")),
+            MAX_REGISTRY,
+            true,
+        )?
+        .unwrap_or_default();
     let workers = all
         .iter()
-        .filter(|v| v["task_id"] == request.task_id && v["refs"]["panel_role"] == "worker");
+        .filter(|v| v["task_id"] == request.task_id && continued_row(v));
     let mut earlier = workers
         .clone()
         .filter(|v| parents.contains(&text(v, "parent_attempt_id")))
@@ -1701,6 +1756,15 @@ pub fn continuation(
         "prior worker absent for this owner, Room and task",
     )?;
     earlier.sort_by_key(|v| (text(v, "created_at"), text(v, "attempt_id")));
+    // A process receipt names only member and task: it may vouch for one row.
+    let mut members = std::collections::BTreeSet::new();
+    require(
+        earlier.iter().all(|v| {
+            let member = text(&v["refs"], "panel_room_participant");
+            member.is_empty() || members.insert(member)
+        }),
+        "prior worker is ambiguous: one dispatch matches several attempts; salvage it",
+    )?;
     require(
         earlier.iter().all(|v| {
             let settled = || {
@@ -1717,7 +1781,11 @@ pub fn continuation(
             {
                 return (v["terminal"] == true || v["state"] == "review") && settled();
             }
-            v["terminal"] == true
+            // A dispatch this repository recorded must also have settled.
+            let dispatched = registry["calls"]
+                .get(text(&v["refs"], "panel_room_participant"))
+                .is_some();
+            (v["terminal"] == true && (!dispatched || settled()))
                 || (v["state"] == "review"
                     && (crate::control::stopped(repo, v, &proof_attempts).is_ok() || settled()))
         }),
@@ -1727,6 +1795,12 @@ pub fn continuation(
     let attempt = text(last, "attempt_id");
     crate::identifier(&attempt)?;
     let record_sha256 = route_record_digest(last);
+    require(
+        request.predecessor.as_ref().is_none_or(|bound| {
+            bound.attempt_id == attempt && bound.record_sha256 == record_sha256
+        }),
+        "continued predecessor changed since its route was bound; continuation refused",
+    )?;
     let root = foreign
         .iter()
         .find(|(row, _)| row["attempt_id"] == attempt.as_str())
@@ -2076,15 +2150,14 @@ pub fn continuation_defaults(
         return Ok(None);
     };
 
-    let foreign = execution_workers(repo, task_id, service, stop)?;
+    let foreign = execution_workers(repo, task_id, room_id, owner, service, stop)?;
     let all = with_execution_workers(attempt_rows, &foreign);
     let mut owned = all
         .iter()
         .filter(|v| {
-            let role = text(&v["refs"], "panel_role");
-            let write_like = v["refs"]["panel_access"] == "write"
-                || (!role.is_empty() && WRITERS.contains(&role.as_str()));
-            v["task_id"] == task_id && write_like && parents.contains(&text(v, "parent_attempt_id"))
+            v["task_id"] == task_id
+                && continued_row(v)
+                && parents.contains(&text(v, "parent_attempt_id"))
         })
         .collect::<Vec<_>>();
     owned.sort_by_key(|v| (text(v, "created_at"), text(v, "attempt_id")));
@@ -2298,6 +2371,7 @@ mod tests {
             main: Some("main-a".into()),
             main_attempt: Some(main_attempt.into()),
             continue_task: None,
+            predecessor: None,
             base: None,
             carried_patch: None,
             allow_stale_base: false,
@@ -3191,7 +3265,7 @@ mod tests {
                 read(&host, owner, main, exact, room)
                     .unwrap_err()
                     .message
-                    .contains("native continuation main does not match")
+                    .contains("continuation main does not match")
             );
         }
 
