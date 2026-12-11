@@ -7958,6 +7958,18 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
         if variant == "no-update" {
             args.push("--no-update");
         }
+        let shared = iso.home.path().join("shared");
+        iso.git(
+            iso.home.path(),
+            &[
+                "clone",
+                "-q",
+                bare.to_str().unwrap(),
+                shared.to_str().unwrap(),
+            ],
+        );
+        fs::write(shared.join("untracked-note"), b"other tool\n").unwrap();
+        args.extend(["--sync-shared", shared.to_str().unwrap()]);
         let installs = iso.home.path().join("installs.log");
         // The draft run's installer fails, so its merge owes an installation.
         let mut env = vec![
@@ -8048,6 +8060,14 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
         }
         let (_, status, _) = iso.run("land", &repo, &["status", "--json"]);
         let row = V::parse(status.as_bytes()).expect("status json");
+        let merged = row.get("merge").get("commit").text().unwrap();
+        assert_eq!(row.get("merge").get("state").text(), Some("MERGED"));
+        assert_eq!(iso.git_out(&shared, &["rev-parse", "HEAD"]), merged);
+        assert_eq!(
+            fs::read(shared.join("untracked-note")).unwrap(),
+            b"other tool\n"
+        );
+        assert_eq!(row.get("sync").get("state").text(), Some("ok"), "{status}");
         if draft {
             assert_eq!(row.get("pr_ready").get("state").text(), Some("confirmed"));
             assert_eq!(row.get("pr_ready").get("head").text(), Some(head.as_str()));
