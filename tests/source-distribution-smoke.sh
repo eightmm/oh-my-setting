@@ -391,7 +391,7 @@ EOF
 
   cp "$check_probe/bin/cargo" "$check_probe/bin/cargo.saved"
   # Both entrypoints pass defaults and caller overrides to Cargo.
-  printf '#!/usr/bin/env bash\nprintf "16\\n"\n' > "$check_probe/bin/nproc"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$FANOUT_CPUS"\n' > "$check_probe/bin/nproc"
   chmod +x "$check_probe/bin/nproc"
   cat > "$check_probe/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
@@ -399,20 +399,24 @@ printf '%s:%s\n' "${CARGO_BUILD_JOBS-unset}" "${RUST_TEST_THREADS-unset}" >> "$F
 exit 99
 EOF
   for entry in verify check; do
-    for setting in default explicit; do
+    for setting in ci small large explicit; do
       fanout_log="$check_probe/$entry-$setting.log"
       overrides=()
-      [ "$setting" != explicit ] || overrides=(CARGO_BUILD_JOBS=7 RUST_TEST_THREADS=3)
+      cpus=20
+      expected=5:5
+      case "$setting" in
+        ci) overrides=(CI=true); expected=unset:unset ;;
+        small) cpus=4; expected=unset:unset ;;
+        explicit) overrides=(CARGO_BUILD_JOBS=7 RUST_TEST_THREADS=3); expected=7:3 ;;
+      esac
       if [ "$entry" = verify ]; then
         env -i HOME="$check_probe/home" PATH="$check_probe/bin:/usr/bin:/bin" TMPDIR="$check_probe/tmp" \
-          FANOUT_LOG="$fanout_log" "${overrides[@]}" bash "$repo/verify" >/dev/null 2>&1 || :
+          FANOUT_CPUS="$cpus" FANOUT_LOG="$fanout_log" "${overrides[@]}" bash "$repo/verify" >/dev/null 2>&1 || :
       else
         env -i HOME="$check_probe/home" PATH="$check_probe/bin:/usr/bin:/bin" TMPDIR="$check_probe/tmp" \
           OMS_CHECK_FORBIDDEN_LOG="$check_probe/fanout-maint.log" OMS_CHECK_MAINT_ALLOW=1 \
-          FANOUT_LOG="$fanout_log" "${overrides[@]}" bash "$repo/scripts/check.sh" --lint-only >/dev/null 2>&1 || :
+          FANOUT_CPUS="$cpus" FANOUT_LOG="$fanout_log" "${overrides[@]}" bash "$repo/scripts/check.sh" --lint-only >/dev/null 2>&1 || :
       fi
-      expected=4:4
-      [ "$setting" != explicit ] || expected=7:3
       [ "$(cat "$fanout_log")" = "$expected" ] || fail "$entry $setting did not propagate fan-out settings"
     done
   done
@@ -429,13 +433,13 @@ EOF
 printf '%s:%s\n' "$CARGO_BUILD_JOBS" "$RUST_TEST_THREADS" >> "$FANOUT_LOG"
 EOF
   env -i HOME="$check_probe/home" PATH="$check_probe/bin:/usr/bin:/bin" TMPDIR="$check_probe/tmp" \
-    FANOUT_LOG="$check_probe/lanes.log" bash -c '
+    FANOUT_CPUS=20 FANOUT_LOG="$check_probe/lanes.log" bash -c '
       . "$1/scripts/lib/cargo-target-lock.sh"
       oms_cargo_jobs_defaults
       . "$1/scripts/lib/check-parallel.sh"
       oms_check_parallel "$2/lane" "$2/lanes"' _ "$repo" "$check_probe" >/dev/null 2>&1 || fail 'parallel fixture failed'
   [ "$(wc -l < "$check_probe/lanes.log" | tr -d ' ')" = 7 ] || fail 'parallel fixture missed a lane'
-  [ "$(sort -u "$check_probe/lanes.log")" = 4:4 ] || fail 'parallel lanes did not inherit fan-out settings'
+  [ "$(sort -u "$check_probe/lanes.log")" = 5:5 ] || fail 'parallel lanes did not inherit fan-out settings'
 
   mv "$check_probe/bin/cargo.saved" "$check_probe/bin/cargo"
 
