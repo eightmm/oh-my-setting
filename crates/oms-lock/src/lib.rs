@@ -43,13 +43,11 @@ impl Settings {
     /// Snapshot ambient settings; never changes process globals.
     pub fn from_env() -> Result<Self, Error> {
         let get = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+        let (timeout, poll_max) = timing_from_env();
         Ok(Self {
             mode: Mode::LegacyAuto,
-            timeout: Duration::from_secs(legacy_seconds(get("OMS_LOCK_TIMEOUT").as_deref(), 300)),
-            poll_max: Duration::from_secs(legacy_seconds(
-                get("OMS_POLL_MAX_SECONDS").as_deref(),
-                10,
-            )),
+            timeout,
+            poll_max,
             lock_dir: get("OMS_LOCK_DIR").map(PathBuf::from),
             home: get("HOME")
                 .map(PathBuf::from)
@@ -82,6 +80,17 @@ impl Settings {
         }
         Ok(())
     }
+}
+
+/// OMS_LOCK_TIMEOUT and OMS_POLL_MAX_SECONDS with the legacy defaults.
+fn timing_from_env() -> (Duration, Duration) {
+    let seconds = |name: &str, default| {
+        Duration::from_secs(legacy_seconds(std::env::var_os(name).as_deref(), default))
+    };
+    (
+        seconds("OMS_LOCK_TIMEOUT", 300),
+        seconds("OMS_POLL_MAX_SECONDS", 10),
+    )
 }
 
 /// Shell unsigned-decimal seconds; empty, zero, malformed or overflow uses default.
@@ -214,6 +223,76 @@ impl Lock {
             mode: settings.selected_mode(),
             settings,
         })
+    }
+
+    /// Store-owned lock at `<canonical store_dir>/.oms-locks/<key>`.
+    ///
+    /// Identity comes only from the physical store directory (`pwd -P`
+    /// semantics via `std::fs::canonicalize`), the key and the caller-pinned
+    /// protocol. `OMS_LOCK_DIR`, HOME, TMPDIR, PATH, `OMS_LOCK_FORCE_MKDIR` and
+    /// the working directory are ignored: any of them can differ between launch
+    /// environments (shells, MCP servers, gates, delegated children), and if they
+    /// took part in identity two writers of one store could compute different
+    /// lock paths and both enter. Only `OMS_LOCK_TIMEOUT` and
+    /// `OMS_POLL_MAX_SECONDS` are read, for waiting, never for identity.
+    ///
+    /// `store_dir` must be absolute and come from the same derivation the store
+    /// uses for its data. Symlink and `..` aliases of an existing directory
+    /// resolve to one lock. When `store_dir` does not exist yet, its nearest
+    /// existing ancestor is canonicalized and the missing components are appended
+    /// lexically (`..` there is refused); acquisition then creates them and
+    /// `.oms-locks` with mode 0700 without following symlinks, so construction
+    /// and `probe` never create anything. The store directory itself may be
+    /// group-writable; `.oms-locks` must stay private (the protocol refuses a
+    /// lock parent with group or other write bits).
+    ///
+    /// `key` is one path component: non-empty, no `/` or NUL, not `.` or `..`.
+    /// `mode` must be `Flock` or `Mkdir` and identical for every writer of the
+    /// store; `LegacyAuto` is refused because it consults PATH.
+    pub fn for_store(store_dir: &Path, key: &str, mode: Mode) -> Result<Self, Error> {
+        if mode == Mode::LegacyAuto {
+            return Err(Error::InvalidSettings);
+        }
+        if key.is_empty() || key == "." || key == ".." || key.contains(['/', '\0']) {
+            return Err(Error::InvalidTarget);
+        }
+        if !store_dir.is_absolute() || store_dir.as_os_str().as_bytes().contains(&0) {
+            return Err(Error::InvalidTarget);
+        }
+        let mut existing = store_dir;
+        let mut missing = Vec::new();
+        let anchor = loop {
+            match std::fs::canonicalize(existing) {
+                Ok(physical) => break physical,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match existing.components().next_back() {
+                        Some(Component::Normal(name)) => missing.push(name),
+                        _ => return Err(Error::InvalidTarget),
+                    }
+                    existing = existing.parent().ok_or(Error::InvalidTarget)?;
+                }
+                Err(_) => return Err(Error::Io),
+            }
+        };
+        let relative: PathBuf = missing
+            .into_iter()
+            .rev()
+            .chain([OsStr::new(".oms-locks"), OsStr::new(key)])
+            .collect();
+        let (timeout, poll_max) = timing_from_env();
+        let root = PathBuf::from("/");
+        let settings = Settings {
+            mode,
+            timeout,
+            poll_max,
+            lock_dir: None,
+            home: root.clone(),
+            temp_dir: root.clone(),
+            cwd: root,
+            search_path: OsString::new(),
+            force_mkdir: false,
+        };
+        Self::in_root(anchor, &relative, settings)
     }
 
     pub(crate) fn anchor(&self) -> Option<&Path> {

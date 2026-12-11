@@ -717,3 +717,147 @@ fn killed_partial_recovery_claims_do_not_wedge_generation() {
         lock.try_acquire().unwrap().release().unwrap();
     }
 }
+
+fn backend_name(mode: Mode) -> &'static str {
+    if mode == Mode::Flock {
+        "flock"
+    } else {
+        "mkdir"
+    }
+}
+
+/// Child with its own OMS_LOCK_DIR: holds or probes a store lock and records its path.
+fn store_process(
+    root: &Path,
+    store: &Path,
+    mode: Mode,
+    scenario: &str,
+    lock_dir: &Path,
+) -> Process {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--ignored", "--exact", "store_child", "--nocapture"])
+        .env("OMS_NATIVE_FIXTURE", root)
+        .env("OMS_STORE_PATH", store)
+        .env("OMS_NATIVE_SCENARIO", scenario)
+        .env("OMS_NATIVE_BACKEND", backend_name(mode))
+        .env("OMS_LOCK_DIR", lock_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    Process(command.spawn().unwrap())
+}
+
+#[test]
+#[ignore = "compiled child fixture, invoked by store lock tests"]
+fn store_child() {
+    let root = PathBuf::from(std::env::var_os("OMS_NATIVE_FIXTURE").unwrap());
+    assert!(root.starts_with(std::env::temp_dir()));
+    let store = PathBuf::from(std::env::var_os("OMS_STORE_PATH").unwrap());
+    let mode = if std::env::var("OMS_NATIVE_BACKEND").unwrap() == "flock" {
+        Mode::Flock
+    } else {
+        Mode::Mkdir
+    };
+    let lock = Lock::for_store(&store, "writer", mode).unwrap();
+    let scenario = std::env::var("OMS_NATIVE_SCENARIO").unwrap();
+    write_private(
+        root.join(format!("{scenario}-path")),
+        lock.path().as_os_str().as_bytes(),
+    )
+    .unwrap();
+    if scenario == "hold" {
+        let guard = lock.acquire(None).unwrap();
+        write_private(root.join("ready"), b"ready").unwrap();
+        wait_for(|| root.join("release").exists());
+        guard.release().unwrap();
+    } else {
+        assert_eq!(lock.try_acquire().unwrap_err(), Error::Busy);
+    }
+}
+
+#[test]
+fn store_lock_follows_the_physical_store_not_the_environment() {
+    for mode in [Mode::Flock, Mode::Mkdir] {
+        let f = Fixture::new();
+        let store = f.0.join("store");
+        fs::create_dir(&store).unwrap();
+        // Group-writable store, as under umask 002; the lock dir stays private.
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::create_dir(f.0.join("side")).unwrap();
+        symlink(&store, f.0.join("alias")).unwrap();
+        let via_link = f.0.join("alias");
+        let via_parent = f.0.join("side/../store");
+        let physical = fs::canonicalize(&store).unwrap();
+        let expected = physical.join(".oms-locks/writer");
+        let linked = Lock::for_store(&via_link, "writer", mode).unwrap();
+        let dotted = Lock::for_store(&via_parent, "writer", mode).unwrap();
+        assert_eq!(linked.path(), expected);
+        assert_eq!(dotted.path(), expected);
+        assert_eq!(linked.mode(), mode);
+        let guard = linked.try_acquire().unwrap();
+        assert_eq!(dotted.try_acquire().unwrap_err(), Error::Busy);
+        assert_eq!(dotted.probe(), Status::Held);
+        let private = fs::symlink_metadata(physical.join(".oms-locks")).unwrap();
+        assert_eq!(private.permissions().mode() & 0o777, 0o700);
+        guard.release().unwrap();
+        dotted.try_acquire().unwrap().release().unwrap();
+
+        // Two launch environments with different OMS_LOCK_DIR values share one lock.
+        let mut holder = store_process(&f.0, &via_link, mode, "hold", &f.0.join("env-a"));
+        wait_for(|| f.0.join("ready").exists());
+        store_process(&f.0, &via_parent, mode, "try", &f.0.join("env-b")).finish();
+        assert_eq!(linked.try_acquire().unwrap_err(), Error::Busy);
+        write_private(f.0.join("release"), b"release").unwrap();
+        holder.finish();
+        for scenario in ["hold", "try"] {
+            let recorded = fs::read(f.0.join(format!("{scenario}-path"))).unwrap();
+            assert_eq!(recorded, expected.as_os_str().as_bytes());
+        }
+        assert!(!f.0.join("env-a").exists() && !f.0.join("env-b").exists());
+        linked.try_acquire().unwrap().release().unwrap();
+    }
+}
+
+#[test]
+fn store_lock_creates_a_missing_store_and_refuses_bad_names() {
+    let f = Fixture::new();
+    let physical = fs::canonicalize(&f.0).unwrap();
+    let store = f.0.join("new/store");
+    let lock = Lock::for_store(&store, "writer", Mode::Mkdir).unwrap();
+    assert_eq!(lock.path(), physical.join("new/store/.oms-locks/writer"));
+    assert_eq!(lock.probe(), Status::Free);
+    assert!(
+        !f.0.join("new").exists(),
+        "construction and probe never create"
+    );
+    let guard = lock.try_acquire().unwrap();
+    assert!(store.is_dir());
+    let existing = Lock::for_store(&store, "writer", Mode::Mkdir).unwrap();
+    assert_eq!(existing.path(), lock.path());
+    assert_eq!(existing.try_acquire().unwrap_err(), Error::Busy);
+    guard.release().unwrap();
+
+    for name in ["", ".", "..", "a/b", "/a", "a\0b"] {
+        assert_eq!(
+            Lock::for_store(&store, name, Mode::Flock).unwrap_err(),
+            Error::InvalidTarget,
+            "{name:?}"
+        );
+    }
+    for path in [
+        Path::new("relative/store"),
+        &f.0.join("missing/../store"),
+        &f.0.join("missing/.."),
+    ] {
+        assert_eq!(
+            Lock::for_store(path, "writer", Mode::Flock).unwrap_err(),
+            Error::InvalidTarget,
+            "{path:?}"
+        );
+    }
+    assert_eq!(
+        Lock::for_store(&store, "writer", Mode::LegacyAuto).unwrap_err(),
+        Error::InvalidSettings
+    );
+}
