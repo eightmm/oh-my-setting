@@ -8205,19 +8205,27 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
         assert_eq!(r.0, 130, "{r:?}");
         assert_eq!(fs::read(&record).unwrap(), counted);
         assert_eq!(installed(), before);
-        // Our own record with a shared mode or an extra link fails custody:
-        // deleted without installing; the other link is untouched.
-        let other = iso.home.path().join("other-link");
-        for extra_link in [false, true] {
-            plant(&counted, if extra_link { 0o600 } else { 0o644 });
-            if extra_link {
-                fs::hard_link(&record, &other).unwrap();
-            }
+        // Our own single-link record with a shared mode or oversize fails
+        // custody: deleted without installing.
+        for (bytes, mode) in [(counted.clone(), 0o644), (vec![b' '; 64 * 1024 + 1], 0o600)] {
+            plant(&bytes, mode);
             let r = retry(&repo, &[("OMS_CT_INSTALL_RC", "2")]);
             assert_eq!(r.0, 0, "{r:?}");
             assert!(!record.exists());
         }
+        // An extra link is kept like a foreign record: reported, never
+        // trusted, both links untouched. (A record owned by another user
+        // needs root to plant, so that keep case is not exercised here.)
+        plant(&counted, 0o600);
+        let other = iso.home.path().join("other-link");
+        fs::hard_link(&record, &other).unwrap();
+        let r = retry(&repo, &[("OMS_CT_INSTALL_RC", "2")]);
+        assert_eq!(r.0, 2, "{r:?}");
+        assert!(r.2.contains("extra link; kept, never trusted"), "{r:?}");
+        assert_eq!(fs::read(&record).unwrap(), counted);
         assert_eq!(fs::read(&other).unwrap(), counted);
+        fs::remove_file(&other).unwrap();
+        fs::remove_file(&record).unwrap();
         assert_eq!(installed(), before);
         // A foreign field, a removed remote, a changed destination or an age
         // past seven days is deleted without installing; a third failed

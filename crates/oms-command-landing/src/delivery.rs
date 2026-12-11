@@ -121,14 +121,16 @@ fn read_record(
     })
 }
 
-/// Our own record that fails receipt custody (a shared or special mode, an
-/// extra link, oversize) is definitely invalid. A foreign owner, another
-/// kind or an I/O error proves nothing about the record.
+/// Our own single-link record that fails receipt custody (a shared or
+/// special mode, oversize) is definitely invalid. A foreign owner, an extra
+/// link, another kind or an I/O error proves nothing about the record:
+/// unlinking an aliased name could drop the last link to a valid inode once
+/// another user removes its alias.
 fn invalid_own_record(stat: &rustix::fs::Stat) -> bool {
     rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile
         && stat.st_uid == rustix::process::getuid().as_raw()
+        && stat.st_nlink == 1
         && (stat.st_mode & 0o7077 != 0
-            || stat.st_nlink != 1
             || usize::try_from(stat.st_size)
                 .ok()
                 .is_none_or(|n| n > RECORD_BYTES))
@@ -283,9 +285,10 @@ fn record_pending_install(r: &Run<'_>, sha: &str) -> Option<String> {
 /// of this process returns 130 and leaves the record byte-identical; an
 /// installer exit 130 without it (only the child was interrupted) keeps the
 /// record, counts no attempt and is reported as an ordinary failure.
-/// Only a definitely invalid record is deleted, our own custody-invalid one
-/// included: a foreign-owned or otherwise unreadable record is kept and
-/// reported, never trusted, with no attempt counted.
+/// Only a definitely invalid record is deleted, our own single-link
+/// custody-invalid one included: a foreign-owned, extra-linked or otherwise
+/// unreadable record is kept and reported, never trusted, with no attempt
+/// counted.
 pub fn retry_pending_install(
     repo: &Path,
     source: &Path,
@@ -327,18 +330,24 @@ pub fn retry_pending_install(
             if unlink_invalid_own(&store, interrupted)? {
                 return Ok(());
             }
-            // A foreign owner, another kind, an I/O error or a changed
-            // identity proves nothing about the record: keep it, never install.
+            // A foreign owner, an extra link, another kind, an I/O error or a
+            // changed identity proves nothing about the record: keep it,
+            // never install.
             let uid = rustix::process::getuid().as_raw();
-            let foreign = store
+            let leaf = store
                 .pinned_metadata(OsStr::new(PENDING_INSTALL))
-                .is_ok_and(|(_, leaf)| leaf.is_some_and(|s| s.st_uid != uid));
+                .ok()
+                .and_then(|(_, leaf)| leaf);
             return Err(Error::new(
                 2,
-                if foreign {
-                    "pending installation owned by another user; kept, never trusted".into()
-                } else {
-                    format!("pending installation unreadable; kept: {e:?}")
+                match leaf {
+                    Some(s) if s.st_uid != uid => {
+                        "pending installation owned by another user; kept, never trusted".into()
+                    }
+                    Some(s) if s.st_nlink != 1 => {
+                        "pending installation has an extra link; kept, never trusted".into()
+                    }
+                    _ => format!("pending installation unreadable; kept: {e:?}"),
                 },
             ));
         }

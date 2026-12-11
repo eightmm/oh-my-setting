@@ -159,24 +159,32 @@ pub(crate) fn run(
     let catalog = services.refresh_catalogs(false, &paths.source, flag);
     let mut receipts = Vec::new();
     let mut errors = Vec::new();
-    for repo in repos {
-        r::check(flag)?;
-        // A repo whose receipt or wake ledger is refused keeps its receipt and
-        // fails its own row; it never starves the repos sorted after it.
-        let mut notes = Vec::new();
-        let swept = sweep_repo(&repo, paths, services, catalog.0, flag, &mut notes);
-        for line in String::from_utf8_lossy(&notes).lines() {
-            errors.extend(format!("{}: {line}\n", repo.display()).into_bytes());
-        }
-        match swept {
-            Ok(row) => receipts.push(row),
-            Err(r::Error(130, message)) => return Err(r::Error(130, message)),
-            Err(r::Error(_, message)) => {
-                r::check(flag)?;
-                errors.extend(format!("error: {}: {message}\n", repo.display()).into_bytes());
-                receipts.push(json!({"repo":repo,"status":"failed","reason":message}));
+    let stopped = (|| {
+        for repo in repos {
+            r::check(flag)?;
+            // A repo whose receipt or wake ledger is refused keeps its receipt and
+            // fails its own row; it never starves the repos sorted after it.
+            let mut notes = Vec::new();
+            let swept = sweep_repo(&repo, paths, services, catalog.0, flag, &mut notes);
+            for line in String::from_utf8_lossy(&notes).lines() {
+                errors.extend(format!("{}: {line}\n", repo.display()).into_bytes());
+            }
+            match swept {
+                Ok(row) => receipts.push(row),
+                Err(r::Error(130, message)) => return Err(r::Error(130, message)),
+                Err(r::Error(_, message)) => {
+                    r::check(flag)?;
+                    errors.extend(format!("error: {}: {message}\n", repo.display()).into_bytes());
+                    receipts.push(json!({"repo":repo,"status":"failed","reason":message}));
+                }
             }
         }
+        Ok(())
+    })();
+    // A cancelled sweep still emits every report it buffered before stopping.
+    if let Err(r::Error(code, message)) = stopped {
+        errors.extend(format!("error: {message}\n").into_bytes());
+        return Ok((code, Vec::new(), errors));
     }
     let failed = catalog.0 != 0
         || receipts

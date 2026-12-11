@@ -5080,11 +5080,17 @@ esac
         );
         assert_eq!(fs::read(source.join(".oms/tick/last.json")).unwrap(), last);
         assert_eq!(*cancelling.1.borrow(), vec![source.clone()]);
-        struct ChildInterruptedHost<'a>(&'a NativeServices, RefCell<Vec<PathBuf>>);
+        // With `.2`, the tick is cancelled at the second repo, after the
+        // first repo's report was buffered.
+        struct ChildInterruptedHost<'a>(&'a NativeServices, RefCell<Vec<PathBuf>>, bool);
         impl Services for ChildInterruptedHost<'_> {
-            fn tick_maintenance(&self, repo: &Path, _: &Path, _: &AtomicBool) -> Output {
+            fn tick_maintenance(&self, repo: &Path, _: &Path, stop: &AtomicBool) -> Output {
                 let first = self.1.borrow().is_empty();
                 self.1.borrow_mut().push(repo.to_owned());
+                if self.2 && !first {
+                    stop.store(true, std::sync::atomic::Ordering::Release);
+                    return (130, Vec::new(), b"installation interrupted\n".to_vec());
+                }
                 let row = json!({
                     "journal_rc":0,"ci_rc":0,"plugin_rc":0,"plan_retire_rc":0,"task_close_rc":0,
                     "artifact_resolve_rc":0,"artifact_supersede_rc":0,"threads_closed":[],
@@ -5108,20 +5114,25 @@ esac
                 self.0.wake_idle_main(scheduled, repo, stop)
             }
         }
-        let interrupted = ChildInterruptedHost(&host, RefCell::default());
+        let note = format!(
+            "{}: tick: pending installation not retried: installer interrupted",
+            source.display()
+        );
+        let interrupted = ChildInterruptedHost(&host, RefCell::default(), false);
         let continued = call("tick", &both, &source, &interrupted);
         let report = String::from_utf8_lossy(&continued.2);
         assert_ne!(continued.0, 130, "{report}");
         assert_eq!(*interrupted.1.borrow(), [source.clone(), second.clone()]);
-        assert!(
-            report.contains(&format!(
-                "{}: tick: pending installation not retried: installer interrupted",
-                source.display()
-            )),
-            "{report}"
-        );
+        assert!(report.contains(&note), "{report}");
         let swept: Value = serde_json::from_slice(&continued.1).unwrap();
         assert_eq!(swept["sweeps"][1]["repo"], json!(second), "{swept}");
+        // A later cancellation still emits the report buffered before it.
+        let stopping = ChildInterruptedHost(&host, RefCell::default(), true);
+        let stopped = call("tick", &both, &source, &stopping);
+        let report = String::from_utf8_lossy(&stopped.2);
+        assert_eq!(stopped.0, 130, "{report}");
+        assert_eq!(*stopping.1.borrow(), [source.clone(), second.clone()]);
+        assert!(report.contains(&note), "{report}");
         fs::remove_dir_all(&second).unwrap();
         fs::write(source.join(".oms/tick/last.json"), &last).unwrap();
 
