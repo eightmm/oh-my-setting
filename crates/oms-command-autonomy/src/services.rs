@@ -51,6 +51,8 @@ pub struct StrictRouteRequest<'a> {
     pub route: &'a ModelRoute,
     /// Only an explicitly pinned account; `None` leaves the route unresolved.
     pub account: Option<&'a str>,
+    /// Verified or frozen writer route whose family is being judged.
+    pub judged_writer: Option<(&'a str, &'a str)>,
 }
 /// Host-supplied strict route kept beside, never inside, the legacy route.
 /// `Resolved` holds the canonical serialized strict route. Shadow evidence

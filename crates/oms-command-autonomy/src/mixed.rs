@@ -616,7 +616,11 @@ fn declined(code: &str, detail: impl Into<String>) -> Result<Admission> {
 /// Positive live proof that the frozen read-only reviewer is eligible now:
 /// the resolved route itself must carry the frozen family and reach a frozen
 /// data destination. The native resolver's own allowlist is not trusted here.
-pub(crate) fn reviewer_eligible(ctx: &Context<'_>, reviewer: &Tuple) -> Result<bool> {
+pub(crate) fn reviewer_eligible(
+    ctx: &Context<'_>,
+    reviewer: &Tuple,
+    writers: &[Tuple],
+) -> Result<bool> {
     let route = ModelRoute {
         provider: reviewer.provider.clone(),
         model_class: String::new(),
@@ -625,35 +629,48 @@ pub(crate) fn reviewer_eligible(ctx: &Context<'_>, reviewer: &Tuple) -> Result<b
         effort: reviewer.effort.clone(),
         fallback_effort: String::new(),
     };
-    let strict = ctx.services.resolve_strict_route(
-        &ctx.repo,
-        &StrictRouteRequest {
-            role: "reviewer",
-            route: &route,
-            account: Some(&reviewer.account),
-        },
-        ctx.interrupted,
-    );
-    Ok(match strict {
-        Ok(Some(StrictRouteShadow::Resolved(v))) => {
-            v["configured"]["id"] == reviewer.entry_id.as_str()
-                && v["resolved"]["provider"] == reviewer.provider.as_str()
-                && v["resolved"]["model"] == reviewer.selector.as_str()
-                && v["resolved"]["account"] == reviewer.account.as_str()
-                && v["resolved"]["access"] == "read"
-                && model_family(
-                    value::text(&v["resolved"], "provider"),
-                    value::text(&v["resolved"], "model"),
-                )
-                .is_some_and(|family| reviewer.family() == Some(family))
-                && reviewer
-                    .destinations
-                    .iter()
-                    .any(|d| v["resolved"]["provider"] == d.as_str())
+    if writers.is_empty() {
+        return Ok(false);
+    }
+    for writer in writers {
+        if writer.family().is_none() || writer.family() == reviewer.family() {
+            return Ok(false);
         }
-        Err(e) if e.code == 130 => return Err(e),
-        _ => false,
-    })
+        let strict = ctx.services.resolve_strict_route(
+            &ctx.repo,
+            &StrictRouteRequest {
+                role: "reviewer",
+                route: &route,
+                account: Some(&reviewer.account),
+                judged_writer: Some((&writer.provider, &writer.model)),
+            },
+            ctx.interrupted,
+        );
+        let eligible = match strict {
+            Ok(Some(StrictRouteShadow::Resolved(v))) => {
+                v["configured"]["id"] == reviewer.entry_id.as_str()
+                    && v["resolved"]["provider"] == reviewer.provider.as_str()
+                    && v["resolved"]["model"] == reviewer.selector.as_str()
+                    && v["resolved"]["account"] == reviewer.account.as_str()
+                    && v["resolved"]["access"] == "read"
+                    && model_family(
+                        value::text(&v["resolved"], "provider"),
+                        value::text(&v["resolved"], "model"),
+                    )
+                    .is_some_and(|family| reviewer.family() == Some(family))
+                    && reviewer
+                        .destinations
+                        .iter()
+                        .any(|d| v["resolved"]["provider"] == d.as_str())
+            }
+            Err(e) if e.code == 130 => return Err(e),
+            _ => false,
+        };
+        if !eligible {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn writer_route_current(ctx: &Context<'_>, tuple: &Tuple) -> Result<bool> {
@@ -725,7 +742,7 @@ pub(crate) fn reserve_writer(
             "writer tuple no longer resolves to its frozen route",
         );
     }
-    if !reviewer_eligible(ctx, &envelope.reviewer)? {
+    if !reviewer_eligible(ctx, &envelope.reviewer, &envelope.writers)? {
         return declined(
             "final-reviewer-ineligible",
             "frozen final reviewer has no live eligible bound route",
@@ -1021,7 +1038,7 @@ pub(crate) fn prepare_launch(ctx: &Context<'_>, receipt: &Value, task_id: &str) 
             ),
         );
     }
-    if !reviewer_eligible(ctx, &envelope.reviewer)? {
+    if !reviewer_eligible(ctx, &envelope.reviewer, &envelope.writers)? {
         return held(
             "final-reviewer-ineligible",
             "frozen final reviewer has no live eligible bound route",

@@ -1471,10 +1471,13 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
         let enumeration = strict_enumeration_request(request);
         // Live evidence is read only when an account is pinned; without one
         // the strict route stays unresolved and no catalog is consulted.
-        let inputs = match request.account {
+        let mut inputs = match request.account {
             Some(_) => self.strict_inputs(repo, &route.provider, interrupted)?,
             None => Default::default(),
         };
+        inputs.writer = request
+            .judged_writer
+            .map(|(provider, model)| (provider.to_owned(), model.to_owned()));
         Ok(Some(strict_shadow_route(
             &policy,
             &enumeration,
@@ -5735,6 +5738,7 @@ mod tests {
                 role: "worker",
                 route: &policy_route,
                 account: Some("seat"),
+                judged_writer: None,
             };
             assert_eq!(
                 svc.resolve_strict_route(dir, &request, &stop).unwrap(),
@@ -5770,6 +5774,7 @@ mod tests {
                 role: "worker",
                 route: &legacy,
                 account: Some("seat"),
+                judged_writer: None,
             };
             let shadow = svc
                 .resolve_strict_route(source.path(), &request, &stop)
@@ -5848,6 +5853,7 @@ mod tests {
             role: "worker",
             route: &terra,
             account: None,
+            judged_writer: None,
         };
         assert_eq!(
             strict_control
@@ -5919,6 +5925,7 @@ mod tests {
                 role: "worker",
                 route,
                 account: Some("seat"),
+                judged_writer: None,
             };
             let mut enumeration = strict_enumeration_request(&request);
             enumeration.now = now;

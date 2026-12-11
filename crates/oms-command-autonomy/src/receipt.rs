@@ -3944,6 +3944,7 @@ mod tests {
         independent_routes: AtomicBool,
         /// The read-only Carbon reviewer currently resolves to its bound account.
         strict_reviewer: AtomicBool,
+        judged_writers: std::sync::Mutex<Vec<(String, String)>>,
         /// Account the native mixed writer resolver binds; `None` keeps the
         /// default unavailable resolver.
         mixed_account: std::sync::Mutex<Option<String>>,
@@ -4045,6 +4046,12 @@ mod tests {
             request: &crate::StrictRouteRequest<'_>,
             _: &AtomicBool,
         ) -> Result<Option<crate::StrictRouteShadow>> {
+            if let Some((provider, model)) = request.judged_writer {
+                self.judged_writers
+                    .lock()
+                    .unwrap()
+                    .push((provider.into(), model.into()));
+            }
             Ok(self
                 .strict_reviewer
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -5009,15 +5016,28 @@ mod tests {
         // Live reviewer eligibility is a positive precondition.
         assert_eq!(held(&row, "t1"), "final-reviewer-ineligible");
         host.strict_reviewer.store(true, SeqCst);
+        host.judged_writers.lock().unwrap().clear();
         // It follows the resolved route's family and the frozen destinations,
         // not the label that earns the independence credit.
-        assert!(mixed::reviewer_eligible(&owned, &envelope.reviewer).unwrap());
+        assert!(mixed::reviewer_eligible(&owned, &envelope.reviewer, &envelope.writers).unwrap());
+        assert_eq!(
+            *host.judged_writers.lock().unwrap(),
+            envelope
+                .writers
+                .iter()
+                .map(|writer| (writer.provider.clone(), writer.model.clone()))
+                .collect::<Vec<_>>()
+        );
         let mut excluded = envelope.reviewer.clone();
         excluded.destinations = vec!["codex".into()];
-        assert!(!mixed::reviewer_eligible(&owned, &excluded).unwrap());
+        assert!(!mixed::reviewer_eligible(&owned, &excluded, &envelope.writers).unwrap());
         let mut relabeled = envelope.reviewer.clone();
         relabeled.selector = "claude-opus-5-5".into();
-        assert!(!mixed::reviewer_eligible(&owned, &relabeled).unwrap());
+        assert!(!mixed::reviewer_eligible(&owned, &relabeled, &envelope.writers).unwrap());
+        let mut overlap = envelope.writers.clone();
+        overlap[1].model = envelope.reviewer.model.clone();
+        overlap[1].provider = envelope.reviewer.provider.clone();
+        assert!(!mixed::reviewer_eligible(&owned, &envelope.reviewer, &overlap).unwrap());
         let mut stale_owner = row.clone();
         stale_owner["owner_id"] = format!("owner_{}", "9".repeat(32)).into();
         let mut stale_proposal = row.clone();
