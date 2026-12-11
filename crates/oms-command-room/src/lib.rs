@@ -15,7 +15,7 @@
 //!
 //! Durable effects are limited to existing thread logs, their advisory CURRENT
 //! pointer, legacy thread/rollover locks and the private relay queue protocol.
-//! A partial append is withheld, never truncated. A sealed unfinished rollover
+//! A torn final append is preserved before recovery. A sealed unfinished rollover
 //! accepts only reconciliation before its carried marker. An uncertain delivery
 //! keeps its pending intent and requires explicit retry. Queue tickets identify
 //! default messages across restart; timeouts still require reconciliation.

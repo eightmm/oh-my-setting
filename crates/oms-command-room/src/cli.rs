@@ -509,7 +509,7 @@ fn execute(
                 let recipient = if let Some(to) = o.text("--to")? {
                     to.to_owned()
                 } else if session.child {
-                    let state = crate::project(&core.records(id)?)?;
+                    let state = crate::project(&core.snapshot_for_write(id)?.rows)?;
                     let p =
                         crate::model::member(&state, session.participant.as_deref().unwrap_or(""))?;
                     if p.text("parent").is_empty() {
