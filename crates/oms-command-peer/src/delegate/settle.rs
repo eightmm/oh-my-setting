@@ -5,6 +5,7 @@ use crate::{Result, V, fail, obj, storage};
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 const INDEX: &str = ".oms/artifacts/index.jsonl";
 /// Lifecycle states in which no outcome has been exposed yet.
@@ -193,12 +194,12 @@ fn issued_operation() -> Option<String> {
 /// Serialises one caller-issued operation from its replay lookup through its
 /// index append and settlement, so overlapping retries never run two workers.
 /// The wait is bounded: a provider child inherits the operation identity.
-pub(super) fn claim(repo: &Path, interrupted: &AtomicBool) -> Result<Option<oms_lock::Guard>> {
+/// Both bridge locks share one `OMS_LOCK_TIMEOUT` deadline.
+pub(super) fn claim(repo: &Path, interrupted: &AtomicBool) -> Result<Option<super::BridgeLocks>> {
     let Some(operation) = issued_operation() else {
         return Ok(None);
     };
-    let path = Path::new(".oms/tmp").join(format!("delegate-operation-{operation}"));
-    storage::lock(repo, &path, interrupted).map(Some).map_err(|error| {
+    let held = |error: crate::Error| {
         crate::Error::new(
             error.code,
             format!(
@@ -206,7 +207,52 @@ pub(super) fn claim(repo: &Path, interrupted: &AtomicBool) -> Result<Option<oms_
                 error.message
             ),
         )
-    })
+    };
+    // Resolved before any lock: a diverted store is refused, not waited on.
+    let store = operation_store_lock(repo, &operation)?;
+    let timeout = Duration::from_secs(oms_lock::legacy_seconds(
+        std::env::var_os("OMS_LOCK_TIMEOUT").as_deref(),
+        300,
+    ));
+    let start = Instant::now();
+    let path = Path::new(".oms/tmp").join(format!("delegate-operation-{operation}"));
+    let legacy = storage::lock(repo, &path, interrupted).map_err(held)?;
+    loop {
+        crate::check(interrupted)?;
+        match store.try_acquire() {
+            Ok(guard) => return Ok(Some(super::BridgeLocks::new(legacy, guard))),
+            Err(oms_lock::Error::Busy) if start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(error) => {
+                return Err(held(crate::Error::new(
+                    error.exit_code(),
+                    "could not acquire state lock",
+                )));
+            }
+        }
+    }
+}
+
+/// The operation's store lock, `<repo>/.oms/artifacts/.oms-locks/
+/// delegate-operation-<sha256(id)>`, independent of `OMS_LOCK_DIR`, TMPDIR,
+/// HOME and PATH. The id is hashed because an issued id may contain the
+/// `.stale.` infix or `.reclaim-queue` suffix that lock keys refuse.
+fn operation_store_lock(repo: &Path, operation: &str) -> Result<oms_lock::Lock> {
+    let physical = storage::root(repo)?.physical_root().to_owned();
+    let key = format!("delegate-operation-{}", storage::hash(operation.as_bytes()));
+    let lock = oms_lock::Lock::for_store(
+        &physical.join(".oms/artifacts"),
+        &key,
+        oms_lock::Mode::Flock,
+    )
+    .map_err(|e| crate::Error::new(e.exit_code(), "cannot derive delegate operation lock"))?;
+    // `for_store` follows existing components; a link at `.oms` or
+    // `.oms/artifacts` would move the lock away from the index it guards.
+    if lock.path() != physical.join(".oms/artifacts/.oms-locks").join(&key) {
+        return fail("delegate artifact store is not a real directory");
+    }
+    Ok(lock)
 }
 
 fn matching(raw: &[u8], operation: &str) -> Result<Option<V>> {

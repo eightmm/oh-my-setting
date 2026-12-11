@@ -16,6 +16,27 @@ pub(crate) use oms_command_operations::cargo_slot::CargoTargetGuard;
 
 mod settle;
 
+/// Rollout bridge held for one critical section, as for the Plan store (#943):
+/// the legacy lock is taken first (exact pre-migration path, so writers that
+/// take only it still exclude us), then the `oms_lock::Lock::for_store` lock
+/// (so writers under differing `OMS_LOCK_DIR` exclude each other). The legacy
+/// acquisition is removed once legacy-only writers have drained.
+pub(crate) struct BridgeLocks {
+    // Fields drop in declaration order: the store lock is released first.
+    store: oms_lock::Guard,
+    legacy: oms_lock::Guard,
+}
+
+impl BridgeLocks {
+    pub(crate) fn new(legacy: oms_lock::Guard, store: oms_lock::Guard) -> Self {
+        Self { store, legacy }
+    }
+    pub(crate) fn check(&self) -> std::result::Result<(), oms_lock::Error> {
+        self.legacy.check()?;
+        self.store.check()
+    }
+}
+
 pub(crate) struct Worktree {
     pub path: PathBuf,
     pub base: String,
