@@ -83,15 +83,18 @@ phase/risk와 기존 intent를 확인하는 명시적 호환 경로를 사용한
 
 ## 3. 현재 모델 배치와 향후 평가 후보
 
-아래 configured 값은 위 baseline 파일에서 읽었다. 실제 계정 catalog/served model을
-조회하지 않았으므로 사용자의 모든 계정에서 실행 가능하다는 뜻이 아니다.
+아래 configured 값은 현재 [`config/panel-routing.json`](../config/panel-routing.json)에서
+읽었다(2026-12-11 갱신). 실제 계정 catalog/served model을 조회하지 않았으므로 사용자의
+모든 계정에서 실행 가능하다는 뜻이 아니다. Claude 값은 CLI alias이며 정확한 버전은
+Claude CLI가 해석한다. AGY 값은 base model과 effort이며 routing이 catalog의 정확한
+selector(예: `gemini-4-carbon-high`)로 해석한다.
 
 | Tier | 현재 Codex configured | 현재 Claude configured | 현재 자동 AGY configured |
 |---|---|---|---|
-| light | `gpt-6-luna`, low | `claude-haiku-5-5`, low | 없음 |
-| routine | `gpt-6.1-terra`, medium | `claude-sonnet-5-5`, medium | 없음 |
-| deep | `gpt-6.1-sol`, high | `claude-opus-5-5`, high | `gemini-4-carbon-high`, read |
-| frontier | `gpt-6-astra`, high | `claude-fable-5-1`, high | `gemini-4-carbon-high`, read |
+| light | `gpt-6-luna`, low | `haiku`, low | 없음 |
+| routine | `gpt-6.2-sol`, medium | `sonnet`, medium | 없음 |
+| deep | `gpt-6.2-sol`, high | `opus`, high | `gemini-4-carbon`, high, read |
+| frontier | `gpt-6.2-astra`, high | `fable`, high | `gemini-4-carbon`, high, read |
 
 Light/routine에는 Pi/OpenRouter의 public-only 후보도 설정되어 있다. 이는 모든 role에서
 그 후보가 선택된다는 뜻이 아니다. 특히 researcher에는 별도의 family filter가 있다.
@@ -100,8 +103,10 @@ Light/routine에는 Pi/OpenRouter의 public-only 후보도 설정되어 있다. 
 
 OpenAI의 Luna/Terra/Sol/Astra 용도 구분 [O1,O2], Claude의 Haiku/Sonnet/Opus/Fable
 용도 구분 [A1]은 초기 후보 설정의 참고 자료이지 provider 간 동급 성능의 증거가 아니다.
-Terra는 시각·computer-use와 scoped work 후보이므로 일반 코드 구현 전체에서 Sol보다
-경제적이라고 단정하지 않는다. 기존 route를 유지하면서 작업군별로 비교한다.
+Routine은 공식 가이드를 반영해 Terra 대신 Sol을 medium effort로 쓰고, deep은 같은 Sol을
+high로 쓴다. Terra는 시각·computer-use와 scoped work 후보로 남지만 일반 코드 구현
+전체에서 Sol보다 경제적이라고 단정하지 않는다. 같은 model로 해석된 council seat는
+한 번만 앉히고 높은 tier의 effort를 유지한다.
 
 향후 후보: Gemini 4 Hydrogen은 routine 실행 평가, Carbon/Argon은 deep 판단 평가,
 Fable 5.2는 explicit frontier 평가 대상으로 둘 수 있다 [A1,G1]. Fable configured 5.1을

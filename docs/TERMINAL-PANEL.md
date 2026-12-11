@@ -921,7 +921,7 @@ weekly from its session log) is at or past `OMS_QUOTA_WARN_PCT` and was reported
 last 10 minutes, one stderr line names the window, the percentage, the age and the first
 other provider configured for the role's tier in `config/panel-routing.json`, for example
 `oms: quota hint: claude 5h window 91% used (last reported 2m ago, resets in 49m); configured
-alternative: codex gpt-6.1-sol (deep tier); dispatch continues unchanged`. Nothing is
+alternative: codex gpt-6.2-sol (deep tier); dispatch continues unchanged`. Nothing is
 recorded, no provider is swapped and the dispatch is unchanged; a missing, stale or
 rolled-over reading prints nothing.
 
@@ -1171,7 +1171,7 @@ Pi main has no such rows.
 | 6 Implement | Optional tier; scoped brief and verifier required |
 | a Advisor | Optional tier, else deep; read-only |
 | 7 Review | Optional tier, else deep; mandatory review verifier |
-| c Council | Choose routine (Sonnet, Terra), deep (Opus, Sol, Sonnet, Terra; default), or frontier (Opus, Sol, Fable, Astra) by difficulty |
+| c Council | Choose routine (Sonnet, Sol), deep (Opus, Sol, Sonnet; default), or frontier (Opus, Sol, Fable, Astra) by difficulty |
 | r Results | Numbered result list; choose a number to read summaries, evidence and model answers |
 | f Finalize | Record owner outcome, summary and evidence; request app delivery |
 | n Retry delivery | Explicitly retry a saved result; an uncertain earlier send may duplicate |
@@ -1202,8 +1202,8 @@ The launcher does not autonomously fan out before the main has a task.
 
 | Main harness | Exact model | Effort |
 | --- | --- | --- |
-| Claude main | `claude-opus-5-5` | high |
-| Codex main / gateway-backed Pi | `gpt-6.1-sol` (shown as Sol 6.1) | high |
+| Claude main | `opus` (Claude CLI alias) | high |
+| Codex main / gateway-backed Pi | `gpt-6.2-sol` | high |
 | Agy main | Native settings unless `--model` is supplied | Native settings |
 
 Set `OMS_PANEL_PUBLIC_ROUTE_OPT_IN=1` for a dispatch to allow public-only routes in a
@@ -1640,7 +1640,7 @@ shares the main home's existing OMS setup; it does not install a separate OMS co
 ### Dispatch roles and tiers
 
 Routine work tries Pi with `openrouter/thinkingmachines/inkling:free` at medium effort
-first, then the eligible Claude Sonnet and Codex Terra candidates; Pi has no weekly
+first, then the eligible Claude Sonnet and Codex Sol candidates; Pi has no weekly
 reading, so the configured preference stays first, and its exact model is checked
 against a populated local catalog. A recorded Pi provider failure can fall back once to
 an eligible tier candidate, provided a write leaves the worktree unchanged; policy
@@ -1651,10 +1651,13 @@ and frontier; an explicit `--to` may select another provider.
 
 | Tier | Configured model candidates (effort) |
 | --- | --- |
-| light | Pi `openrouter/thinkingmachines/inkling:free` (low), `claude-haiku-5-5` (low), `gpt-6-luna` (low) |
-| routine | Pi `openrouter/thinkingmachines/inkling:free` (medium), `claude-sonnet-5-5` (medium), `gpt-6.1-terra` (medium) |
-| deep | `claude-opus-5-5` (high), `gpt-6.1-sol` (high), Antigravity `gemini-4-carbon` (high, read-only) |
-| frontier | `claude-fable-5-1` (high), `gpt-6-astra` (high), Antigravity `gemini-4-carbon` (high, read-only) |
+| light | Pi `openrouter/thinkingmachines/inkling:free` (low), Claude `haiku` (low), `gpt-6-luna` (low) |
+| routine | Pi `openrouter/thinkingmachines/inkling:free` (medium), Claude `sonnet` (medium), `gpt-6.2-sol` (medium) |
+| deep | Claude `opus` (high), `gpt-6.2-sol` (high), Antigravity `gemini-4-carbon` (high, read-only) |
+| frontier | Claude `fable` (high), `gpt-6.2-astra` (high), Antigravity `gemini-4-carbon` (high, read-only) |
+
+Claude entries are CLI aliases (`haiku`, `sonnet`, `opus`, `fable`); the Claude CLI
+resolves each to its current versioned model. Codex entries name exact versioned IDs.
 
 Tier entries may declare `"access": "read"` to exclude them from every write
 selection, including provider fallback. Antigravity tier entries require this
@@ -2039,14 +2042,17 @@ The council uses read-only seats. The owner decides the outcome.
 The council uses the existing `peer-ask` debate, thread, artifact and lifecycle front
 doors. Omitted `--task-id` and `--label` are derived from the prompt and reported on
 stderr; dry-run JSON includes both values. `--workload routine` selects the routine pair
-(Sonnet, Terra); the default `deep` adds the deep pair (Opus, Sol), while `frontier`
-combines the deep pair with the frontier pair (Fable, Astra). Seats come from the
+(Sonnet, Sol at medium); the default `deep` adds the deep pair (Opus, Sol at high), while
+`frontier` combines the deep pair with the frontier pair (Fable, Astra). Seats come from the
 `tiers` routes and `council.extra` in `config/panel-routing.json`: routine uses the
 routine tier plus the extra Antigravity seat, deep uses the deep and routine tiers plus
 Antigravity, and frontier uses the deep and frontier tiers plus Antigravity, so every
-workload seats all three provider families (`claude`, `codex`, and `antigravity`). One
-rebuttal round means six primary calls for routine (three seats) and ten for deep or
-frontier (five seats); two rounds mean nine for routine and twelve for deep or frontier
+workload seats all three provider families (`claude`, `codex`, and `antigravity`). Seats
+that resolve to the same provider and model are seated once, keeping the higher tier's
+route and effort and listing the other under `skipped`: deep seats Sol once at high, and
+frontier seats Antigravity once from the frontier tier. One rebuttal round means six
+primary calls for routine (three seats), eight for deep (four seats) and ten for frontier
+(five seats); two rounds mean nine for routine, twelve for deep and twelve for frontier
 after one same-family seat is dropped to fit the 12-primary-call budget.
 
 Its configured Gemini ID names the base model and
