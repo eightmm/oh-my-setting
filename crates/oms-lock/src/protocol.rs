@@ -16,6 +16,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const READ_LIMIT: u64 = 65536;
 const META: [&str; 4] = ["owner", "pid", "process-start", "started"];
 const CLAIM_META: [&str; 3] = ["choosing", "generation", "ticket"];
+/// Sibling names mkdir recovery derives from a lock name: `<name>` + suffix.
+pub(crate) const RECLAIM_QUEUE: &str = ".reclaim-queue";
+/// Quarantine names are `<name>` + this infix + a unique tail.
+pub(crate) const STALE_INFIX: &str = ".stale.";
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 // Legacy bakery ties by numeric PID. Native threads share a PID, so serialize
 // just their recovery elections (never callbacks or acquisition waits).
@@ -838,7 +842,7 @@ fn reclaim(
     }
     observed.check(root, name)?;
     observed.validate_entries(&META)?;
-    let queue_name = append(name, ".reclaim-queue");
+    let queue_name = append(name, RECLAIM_QUEUE);
     match fs::mkdirat(&root.fd, &queue_name, Mode::from_raw_mode(0o700)) {
         Ok(()) | Err(Errno::EXIST) => {}
         Err(_) => return Err(Error::Io),
@@ -934,7 +938,7 @@ fn elect_and_reclaim(
             return Ok(false);
         }
     }
-    queue.check(root, &append(name, ".reclaim-queue"))?;
+    queue.check(root, &append(name, RECLAIM_QUEUE))?;
     observation.check()?;
     // The election only serializes reclaimers. Fresh inode AND metadata AND
     // stale proof protect the winner's newly acquired canonical generation.
@@ -945,7 +949,7 @@ fn elect_and_reclaim(
     if fresh != *metadata || !stale(observed, &fresh, timeout, now()?, observation)? {
         return Ok(false);
     }
-    let quarantine = append(name, &format!(".stale.{}", unique()?));
+    let quarantine = append(name, &format!("{STALE_INFIX}{}", unique()?));
     match root.stat(&quarantine) {
         Err(Errno::NOENT) => {}
         _ => return Err(Error::Unsafe),
