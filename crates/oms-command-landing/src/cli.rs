@@ -169,7 +169,10 @@ pub(crate) fn parse(tool: &str, args: &[OsString]) -> Result<Options> {
                 "json",
             ],
         ),
-        "scratch-worktree" => (&["repo", "base", "owner-pid"], &["force"]),
+        "scratch-worktree" => (
+            &["repo", "base", "owner-pid", "older-than", "max"],
+            &["force", "apply", "dry-run"],
+        ),
         "cleanup" => (&[], &["dry-run", "apply"]),
         "sync-shared" => (&["repo", "remote", "target"], &[]),
         "draft-pr" => (
@@ -419,7 +422,7 @@ pub(crate) fn usage(tool: &str) -> Option<&'static str> {
             "Usage: oms candidate <add|result|show|table> [ID] [--id CID] [--kind KIND] [--ref LABEL=VALUE] [--smiles TEXT|-] [--store-structure] [--note TEXT] [--tool NAME] [--metric KEY] [--value NUMBER] [--unit U] [--run ID|--external ID|--unlinked] [--conditions TEXT] [--higher-is-better|--lower-is-better] [--json|--format md|tsv]\n"
         }
         "scratch-worktree" => {
-            "Usage: oms scratch-worktree add [--repo PATH] [--base REV] [--owner-pid PID]\n       oms scratch-worktree remove [--repo PATH] [--force] PATH\n       oms scratch-worktree list [--repo PATH]\n"
+            "Usage: oms scratch-worktree add [--repo PATH] [--base REV] [--owner-pid PID]\n       oms scratch-worktree remove [--repo PATH] [--force] PATH\n       oms scratch-worktree list [--repo PATH]\n       oms scratch-worktree prune [--repo PATH] [--older-than DAYS] [--max N] [--dry-run|--apply]\n       prune reports one JSON line per scratch worktree of the repository and deletes only with --apply\n       (default dry-run, 7 days, at most 20): a tree goes only when its owner is dead, no process uses it,\n       it is clean, idle for DAYS, holds no nested worktree or .oms/tmp entries, and its HEAD is on a\n       remote-tracking ref; anything unprovable is kept.\n"
         }
         "cleanup" => "Usage: oms cleanup [--dry-run|--apply]\n",
         "sync-shared" => "Usage: oms sync-shared [--repo PATH] [--remote NAME] [--target BRANCH]\n",

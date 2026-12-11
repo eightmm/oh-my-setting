@@ -1,6 +1,8 @@
 //! Managed scratch registration. The marker precedes Git registration and is
 //! removed last; `.git` and the registry backpointer must describe one checkout.
-use crate::{Context, Error, Output, Result, cli::Options, git::Git, parent, require, storage};
+use crate::{
+    Context, Error, Output, Result, cli::Options, git::Git, obj, parent, require, storage,
+};
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -338,8 +340,18 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
     parent()?;
     let action = o.action("");
     require(
-        ["add", "remove", "list"].contains(&action),
-        "scratch-worktree requires add, remove or list",
+        ["add", "remove", "list", "prune"].contains(&action),
+        "scratch-worktree requires add, remove, list or prune",
+    )?;
+    for flag in ["older-than", "max", "apply", "dry-run"] {
+        require(
+            !o.has(flag) || action == "prune",
+            format!("--{flag} applies to prune"),
+        )?;
+    }
+    require(
+        !(o.has("apply") && o.has("dry-run")),
+        "--apply and --dry-run are mutually exclusive",
     )?;
     require(!o.has("base") || action == "add", "--base applies to add")?;
     require(
@@ -404,6 +416,9 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             stdout: format!("{}\n", worktree.display()).into_bytes(),
             stderr,
         });
+    }
+    if action == "prune" {
+        return prune(c, o, &base);
     }
     if !base.exists() {
         return if action == "list" {
@@ -561,17 +576,614 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
         std::fs::remove_dir(&dir)?;
     }
     drop(_registry);
+    Ok(Output {
+        code: 0,
+        stdout: format!("removed: {}\n", worktree.display()).into_bytes(),
+        stderr: release_slots(&worktree),
+    })
+}
+fn release_slots(worktree: &Path) -> Vec<u8> {
     let roots = oms_command_operations::cargo_slot::cargo_slot_roots();
-    let release = oms_command_operations::cargo_slot::release_cargo_slots(&worktree, &roots);
+    let release = oms_command_operations::cargo_slot::release_cargo_slots(worktree, &roots);
     let mut stderr = Vec::new();
     for error in release.errors {
         stderr.extend_from_slice(
             format!("scratch-worktree: cargo slot cleanup warning: {error}\n").as_bytes(),
         );
     }
+    stderr
+}
+
+const PRUNE_DEFAULT_DAYS: u64 = 7;
+const PRUNE_DEFAULT_MAX: usize = 20;
+/// Ignored per-tree records that outlive the work; their tree is kept.
+const PRUNE_RECORDS: &[&str] = &["plan/tasks.json", "failures.jsonl", "landings.jsonl"];
+
+/// The repository a prune serves: candidates must be registered in its
+/// common directory, whatever path their marker recorded.
+struct PruneScope {
+    root: PathBuf,
+    cwd: PathBuf,
+    common: PathBuf,
+    listing: String,
+}
+/// A kept tree: path, reason and idle seconds when measured.
+type PruneKeep = (PathBuf, String, Option<u64>);
+type Proof<T> = std::result::Result<T, String>;
+struct PruneCandidate {
+    dir: PathBuf,
+    worktree: PathBuf,
+    fields: BTreeMap<String, String>,
+    age: u64,
+}
+
+fn prune_line(action: &str, path: &Path, reason: &str, age: Option<u64>) -> Result<String> {
+    let mut items = vec![
+        ("action", action.into()),
+        ("path", path.to_string_lossy().into_owned().into()),
+        ("reason", reason.into()),
+    ];
+    if let Some(age) = age {
+        items.push(("age_days", ((age / 86_400) as usize).into()));
+    }
+    let raw = obj(items).json(false).map_err(|e| Error::new(2, e))?;
+    Ok(format!("{}\n", String::from_utf8_lossy(&raw).trim_end()))
+}
+fn unprovable(what: impl std::fmt::Display) -> String {
+    format!("unprovable: {what}")
+}
+/// `Ok(None)` dead or absent, `Ok(Some(pid))` live, `Err` unproven; the
+/// marker's `process-start` tells a reused pid from its original owner.
+fn owner_live(fields: &BTreeMap<String, String>) -> std::result::Result<Option<u32>, ()> {
+    let Some(raw) = fields.get("pid") else {
+        return Ok(None);
+    };
+    let pid = raw.parse::<u32>().ok().filter(|p| *p > 0).ok_or(())?;
+    if !oms_command_operations::lock::pid_alive(i64::from(pid)) {
+        return Ok(None);
+    }
+    match fields.get("process-start") {
+        Some(start)
+            if oms_command_operations::lock::process_start(pid).is_some_and(|s| s != *start) =>
+        {
+            Ok(None)
+        }
+        _ => Ok(Some(pid)),
+    }
+}
+fn gitmeta(worktree: &Path) -> Proof<PathBuf> {
+    let pointer = worktree.join(".git");
+    let meta = std::fs::symlink_metadata(&pointer).map_err(|e| format!(".git pointer: {e}"))?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return Err(".git is not a worktree pointer file".into());
+    }
+    let raw = std::fs::read_to_string(&pointer).map_err(|e| format!(".git pointer: {e}"))?;
+    let target = raw
+        .trim()
+        .strip_prefix("gitdir: ")
+        .ok_or(".git is not a worktree pointer file")?;
+    std::fs::canonicalize(worktree.join(target)).map_err(|e| format!("worktree registry: {e}"))
+}
+/// A missing path is `None`; any other stat error leaves the proof unprovable.
+fn stat_optional(path: &Path) -> Proof<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unprovable(format!("{}: {e}", path.display()))),
+    }
+}
+/// Seconds since the newest activity Git or OMS leaves on the tree. The
+/// registry directory itself is skipped: a read-only `git status` elsewhere
+/// creates `index.lock` there and would reset the age.
+fn idle_seconds(dir: &Path, worktree: &Path, meta: &Path) -> Proof<u64> {
+    let now = std::time::SystemTime::now();
+    let mut idle = None::<u64>;
+    for path in [
+        dir.join(".oh-my-setting-tmp"),
+        worktree.to_owned(),
+        worktree.join(".oms"),
+        worktree.join(".oms/artifacts"),
+        meta.join("HEAD"),
+        meta.join("index"),
+        meta.join("logs/HEAD"),
+    ] {
+        if let Some(meta) = stat_optional(&path)? {
+            let modified = meta
+                .modified()
+                .map_err(|e| unprovable(format!("{}: {e}", path.display())))?;
+            let age = now.duration_since(modified).map_or(0, |d| d.as_secs());
+            idle = Some(idle.map_or(age, |i| i.min(age)));
+        }
+    }
+    Ok(idle.unwrap_or(0))
+}
+/// The first `.git` under `worktree` other than its own pointer, relative to
+/// it. Symlinks are not followed; any read error leaves the proof unprovable.
+fn nested_git(interrupted: &AtomicBool, worktree: &Path) -> Proof<Option<PathBuf>> {
+    let own = worktree.join(".git");
+    let fail = |path: &Path, e: std::io::Error| unprovable(format!("{}: {e}", path.display()));
+    let mut dirs = vec![worktree.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        crate::check(interrupted).map_err(|e| unprovable(e.message))?;
+        for entry in std::fs::read_dir(&dir).map_err(|e| fail(&dir, e))? {
+            let entry = entry.map_err(|e| fail(&dir, e))?;
+            let path = entry.path();
+            if path == own {
+                continue;
+            }
+            if entry.file_name() == ".git" {
+                return Ok(Some(
+                    path.strip_prefix(worktree).unwrap_or(&path).to_owned(),
+                ));
+            }
+            if entry.file_type().map_err(|e| fail(&path, e))?.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    Ok(None)
+}
+/// Whether a scratch directory belongs to this repository, by evidence that
+/// survives a damaged marker: a registration in this repository's listing, a
+/// `.git` pointer into its registry, or a marker `repo` naming one of its checkouts.
+fn prune_ours(scope: &PruneScope, dir: &Path, repo: Option<&String>) -> bool {
+    let listed = || {
+        scope
+            .listing
+            .lines()
+            .filter_map(|l| l.strip_prefix("worktree "))
+            .map(Path::new)
+    };
+    if listed().any(|p| p.starts_with(dir)) {
+        return true;
+    }
+    let registry = scope.common.join("worktrees");
+    let name = dir.to_string_lossy();
+    let suffix = name.rsplit('.').next().unwrap_or("");
+    if [format!("wt-{suffix}"), "wt".into()]
+        .iter()
+        .any(|w| gitmeta(&dir.join(w)).is_ok_and(|m| m.parent() == Some(registry.as_path())))
+    {
+        return true;
+    }
+    repo.and_then(|r| std::fs::canonicalize(r).ok())
+        .is_some_and(|r| r == scope.root || listed().any(|p| p == r))
+}
+/// Git-free screening; `None` is a directory of another repository.
+fn prune_screen(
+    scope: &PruneScope,
+    dir: &Path,
+    threshold: u64,
+) -> Option<std::result::Result<PruneCandidate, PruneKeep>> {
+    let fields = match marker(dir) {
+        Ok(fields) => fields,
+        Err(e) => {
+            return prune_ours(scope, dir, None)
+                .then(|| Err((dir.to_owned(), unprovable(e.message), None)));
+        }
+    };
+    if !prune_ours(scope, dir, fields.get("repo")) {
+        return None;
+    }
+    let Some(worktree) = fields.get("worktree").map(PathBuf::from) else {
+        return Some(Err((
+            dir.to_owned(),
+            unprovable("incomplete scratch marker"),
+            None,
+        )));
+    };
+    let keep = |reason: String, age| Some(Err((worktree.clone(), reason, age)));
+    let meta = match gitmeta(&worktree) {
+        Ok(meta) => meta,
+        Err(reason) => return keep(unprovable(reason), None),
+    };
+    if meta.parent() != Some(scope.common.join("worktrees").as_path()) {
+        return keep(
+            unprovable(".git pointer leaves this repository's worktree registry"),
+            None,
+        );
+    }
+    match owner_live(&fields) {
+        Ok(None) => {}
+        Ok(Some(pid)) => return keep(format!("owner process {pid} is running"), None),
+        Err(()) => return keep("owner pid is unproven".into(), None),
+    }
+    if worktree == scope.root
+        || scope.root.starts_with(&worktree)
+        || scope.cwd.starts_with(&worktree)
+    {
+        return keep("holds the current checkout".into(), None);
+    }
+    let age = match idle_seconds(dir, &worktree, &meta) {
+        Ok(age) => age,
+        Err(reason) => return keep(reason, None),
+    };
+    if age < threshold {
+        return keep("active within the --older-than threshold".into(), Some(age));
+    }
+    Some(Ok(PruneCandidate {
+        dir: dir.to_owned(),
+        worktree,
+        fields,
+        age,
+    }))
+}
+/// `Ok(Some(use))` when a process has its cwd, root, executable or an open
+/// file under `dir`. A vanished process holds nothing; any other read error
+/// is returned, and the caller decides whether that account can matter.
+fn process_holds(process: &Path, dir: &Path) -> std::io::Result<Option<String>> {
+    let under = |target: PathBuf| {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = target.as_os_str().as_bytes();
+        let raw = raw.strip_suffix(b" (deleted)").unwrap_or(raw);
+        Path::new(OsStr::from_bytes(raw)).starts_with(dir)
+    };
+    let link = |path: PathBuf| match std::fs::read_link(&path) {
+        Ok(target) => Ok(under(target)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    for name in ["cwd", "root", "exe"] {
+        if link(process.join(name))? {
+            return Ok(Some(name.into()));
+        }
+    }
+    let fds = match std::fs::read_dir(process.join("fd")) {
+        Ok(fds) => fds,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    for fd in fds {
+        let fd = fd?;
+        if link(fd.path())? {
+            return Ok(Some(format!("fd {}", fd.file_name().to_string_lossy())));
+        }
+    }
+    Ok(None)
+}
+/// Prove no process uses `dir`. Processes of another account are skipped only
+/// while `dir` is owned by this account with no group or other access, since
+/// they cannot enter it (root is the exception this scan cannot see); an
+/// unreadable process of this account, or a missing process table, keeps the tree.
+/// A table whose `self` does not name this process, or whose scan never saw
+/// it, is not this namespace's procfs and keeps the tree too.
+fn prune_holders(proc_root: &Path, dir: &Path) -> Proof<()> {
+    let uid = rustix::process::getuid().as_raw();
+    let owner_only = std::fs::symlink_metadata(dir)
+        .map_err(|e| unprovable(format!("{}: {e}", dir.display())))
+        .map(|m| m.uid() == uid && m.mode() & 0o077 == 0)?;
+    let uid = uid.to_string();
+    let scan = |e: std::io::Error| unprovable(format!("cannot scan processes: {e}"));
+    let me = std::process::id();
+    let mut seen = false;
+    let mut blind = None;
+    for entry in std::fs::read_dir(proc_root).map_err(scan)? {
+        let entry = entry.map_err(scan)?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let status = match std::fs::read_to_string(entry.path().join("status")) {
+            Ok(status) => status,
+            // ESRCH: the process exited between open and read.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                blind.get_or_insert_with(|| format!("process {pid} cannot be inspected: {e}"));
+                continue;
+            }
+        };
+        let same = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .map(|ids| ids.split_whitespace().any(|id| id == uid));
+        seen |= pid == me && same == Some(true);
+        match (process_holds(&entry.path(), dir), same) {
+            (Ok(Some(what)), _) => return Err(format!("process {pid} uses the tree ({what})")),
+            (Ok(None), Some(_)) => {}
+            (Err(_), Some(false)) if owner_only => {}
+            (Err(e), _) => {
+                blind.get_or_insert_with(|| format!("process {pid} cannot be inspected: {e}"));
+            }
+            (Ok(None), None) => {
+                blind.get_or_insert_with(|| format!("process {pid} has no readable owner"));
+            }
+        }
+    }
+    if let Some(reason) = blind {
+        return Err(unprovable(reason));
+    }
+    let named = std::fs::read_link(proc_root.join("self")).ok();
+    if !seen || named.as_deref() != Some(Path::new(&me.to_string())) {
+        return Err(unprovable("the process table does not show prune itself"));
+    }
+    Ok(())
+}
+/// Prove one scratch directory safe to delete now: Git facts first, then the
+/// Git-free conditions and the process scan, so the last check precedes removal.
+fn prune_proof(
+    c: &Context<'_>,
+    git: &Git<'_>,
+    base: &Path,
+    scope: &mut PruneScope,
+    dir: &Path,
+    threshold: u64,
+) -> std::result::Result<(PruneCandidate, String), PruneKeep> {
+    let candidate = match prune_screen(scope, dir, threshold) {
+        Some(Ok(candidate)) => candidate,
+        Some(Err(keep)) => return Err(keep),
+        None => {
+            return Err((
+                dir.to_owned(),
+                unprovable("no longer attributable to this repository"),
+                None,
+            ));
+        }
+    };
+    let age = Some(candidate.age);
+    let keep = |reason: String| (candidate.worktree.clone(), reason, age);
+    let fail = |e: Error| keep(unprovable(e.message));
+    let head_file = |meta: &Path| {
+        std::fs::read(meta.join("HEAD")).map_err(|e| keep(unprovable(format!("HEAD: {e}"))))
+    };
+    let facts = Mutex::new(RepoFacts::from([(
+        value(&candidate.fields, "repo").map_err(fail)?.to_owned(),
+        Some(Arc::new((
+            scope.root.clone(),
+            scope.common.clone(),
+            scope.listing.clone(),
+        ))),
+    )]));
+    let (_, worktree) = validate(
+        c.interrupted,
+        base,
+        dir,
+        &candidate.fields,
+        true,
+        Some(&facts),
+    )
+    .map_err(fail)?;
+    let meta = gitmeta(&worktree).map_err(|e| keep(unprovable(e)))?;
+    let head_before = head_file(&meta)?;
+    let tree = Git::new(&worktree, c.interrupted);
+    tree.safe().map_err(fail)?;
+    let status = tree
+        .run(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])
+        .map_err(fail)?;
+    if !status.is_empty() {
+        return Err(keep("has uncommitted or untracked changes".into()));
+    }
+    let head = tree.commit("HEAD").map_err(fail)?;
+    // Physical ancestry: a local replace ref or graft must not publish `head`.
+    let remotes = tree
+        .text(&["for-each-ref", "--format=%(refname)", "refs/remotes"])
+        .map_err(fail)?;
+    let mut unread = None;
+    let mut reached = None;
+    for remote in remotes.lines() {
+        match crate::reconcile::ancestor(&tree, &head, remote).map_err(fail)? {
+            Some(true) => {
+                reached = Some(remote);
+                break;
+            }
+            Some(false) => {}
+            None => unread = unread.or(Some(remote)),
+        }
+    }
+    let reached = match (reached, unread) {
+        (Some(reached), _) => reached,
+        (None, Some(remote)) => return Err(keep(unprovable(format!("ancestry of {remote}")))),
+        (None, None) => return Err(keep("HEAD is not on any remote-tracking ref".into())),
+    };
+    scope.listing = git
+        .text(&["worktree", "list", "--porcelain"])
+        .map_err(fail)?;
+    // Git-free conditions last, so nothing created during the Git proof escapes them.
+    if marker(dir).map_err(fail)? != candidate.fields {
+        return Err(keep("scratch marker changed during prune".into()));
+    }
+    if head_before != head_file(&meta)? {
+        return Err(keep("HEAD moved during prune".into()));
+    }
+    for child in std::fs::read_dir(dir).map_err(|e| fail(e.into()))? {
+        let child = child.map_err(|e| fail(e.into()))?;
+        if child.path() != worktree && child.file_name() != ".oh-my-setting-tmp" {
+            return Err(keep("scratch directory has additional children".into()));
+        }
+    }
+    if scope.listing.lines().any(|l| {
+        l.strip_prefix("worktree ")
+            .is_some_and(|p| Path::new(p) != worktree && Path::new(p).starts_with(&worktree))
+    }) {
+        return Err(keep("contains a nested registered worktree".into()));
+    }
+    match std::fs::read_dir(worktree.join(".oms/tmp")) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return Err(keep("holds .oms/tmp entries".into()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(keep(unprovable(format!(".oms/tmp: {e}")))),
+    }
+    for record in PRUNE_RECORDS {
+        if stat_optional(&worktree.join(".oms").join(record))
+            .map_err(keep)?
+            .is_some_and(|m| m.len() > 0)
+        {
+            return Err(keep(format!("holds .oms/{record}")));
+        }
+    }
+    // Ignored paths hide an unregistered repository or another repository's worktree.
+    if let Some(found) = nested_git(c.interrupted, &worktree).map_err(keep)? {
+        return Err(keep(format!(
+            "contains a nested .git at {}",
+            found.display()
+        )));
+    }
+    prune_holders(&c.services.proc_root(), dir).map_err(keep)?;
+    Ok((candidate, format!("HEAD is on {reached}")))
+}
+/// Delete one proven tree without `--force`; the marker is restored when the
+/// directory cannot be emptied so a later pass still recognizes the residue.
+fn prune_remove(git: &Git<'_>, candidate: &PruneCandidate) -> Result<()> {
+    let marker_bytes = storage::read(&candidate.dir, Path::new(".oh-my-setting-tmp"), false)?;
+    git.raw(&[
+        OsStr::new("worktree"),
+        OsStr::new("remove"),
+        candidate.worktree.as_os_str(),
+    ])?;
+    std::fs::remove_file(candidate.dir.join(".oh-my-setting-tmp"))?;
+    if let Err(e) = std::fs::remove_dir(&candidate.dir) {
+        let _ = storage::replace(
+            &candidate.dir,
+            Path::new(".oh-my-setting-tmp"),
+            None,
+            &marker_bytes,
+        );
+        return Err(e.into());
+    }
+    Ok(())
+}
+/// Remove old, dead-owner, clean, unused scratch worktrees of one repository
+/// whose HEAD is on a remote-tracking ref; every other tree of the repository
+/// is reported with the reason it was kept.
+fn prune(c: &Context<'_>, o: &Options, base: &Path) -> Result<Output> {
+    require(o.words.len() == 1, "unexpected scratch-worktree argument")?;
+    let days = o
+        .value("older-than", &PRUNE_DEFAULT_DAYS.to_string())
+        .parse::<u64>()
+        .map_err(|_| Error::new(2, "--older-than must be a whole number of days"))?;
+    let max = o
+        .value("max", &PRUNE_DEFAULT_MAX.to_string())
+        .parse::<usize>()
+        .map_err(|_| Error::new(2, "--max must be a whole number"))?;
+    let apply = o.has("apply");
+    let root = c.repo(o)?;
+    let git = Git::new(&root, c.interrupted);
+    git.safe()?;
+    // One registry lock spans screening, every proof and every removal.
+    let registry = if apply {
+        Some(registry_lock(&git)?)
+    } else {
+        None
+    };
+    let mut scope = PruneScope {
+        cwd: std::fs::canonicalize(c.cwd)?,
+        common: common(&git)?,
+        listing: git.text(&["worktree", "list", "--porcelain"])?,
+        root: root.clone(),
+    };
+    let threshold = days.saturating_mul(86_400);
+    let mut out = String::new();
+    let mut candidates = Vec::new();
+    let mut kept = 0usize;
+    let base = match std::fs::canonicalize(base) {
+        Ok(base) => Some(base),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(base) = &base {
+        let mut entries = std::fs::read_dir(base)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            crate::check(c.interrupted)?;
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("oh-my-setting-scratch.")
+            {
+                continue;
+            }
+            match prune_screen(&scope, &entry.path(), threshold) {
+                None => {}
+                Some(Ok(candidate)) => candidates.push(candidate),
+                Some(Err((path, reason, age))) => {
+                    kept += 1;
+                    out += &prune_line("keep", &path, &reason, age)?;
+                }
+            }
+        }
+    }
+    // Oldest first, so the --max bound spends its proofs on the stalest trees.
+    candidates.sort_by(|a, b| b.age.cmp(&a.age).then_with(|| a.dir.cmp(&b.dir)));
+    let (mut removable, mut removed, mut deferred) = (0usize, 0usize, 0usize);
+    let mut released = Vec::new();
+    for candidate in candidates {
+        crate::check(c.interrupted)?;
+        if removable >= max {
+            deferred += 1;
+            out += &prune_line(
+                "defer",
+                &candidate.worktree,
+                "--max reached",
+                Some(candidate.age),
+            )?;
+            continue;
+        }
+        let base = base.as_deref().unwrap_or(Path::new("/"));
+        let (fresh, basis) = match prune_proof(c, &git, base, &mut scope, &candidate.dir, threshold)
+        {
+            Ok(proven) => proven,
+            Err((path, reason, age)) => {
+                kept += 1;
+                out += &prune_line("keep", &path, &reason, age)?;
+                continue;
+            }
+        };
+        removable += 1;
+        if !apply {
+            out += &prune_line("would-remove", &fresh.worktree, &basis, Some(fresh.age))?;
+            continue;
+        }
+        match prune_remove(&git, &fresh) {
+            Ok(()) => {
+                removed += 1;
+                released.push(fresh.worktree.clone());
+                out += &prune_line("removed", &fresh.worktree, &basis, Some(fresh.age))?;
+            }
+            Err(e) => {
+                kept += 1;
+                let reason = format!("removal failed: {}", e.message);
+                out += &prune_line("keep", &fresh.worktree, &reason, Some(fresh.age))?;
+            }
+        }
+    }
+    drop(registry);
+    let mut stderr = Vec::new();
+    for worktree in released {
+        stderr.extend(release_slots(&worktree));
+    }
+    let summary = obj([
+        ("action", "summary".into()),
+        ("mode", if apply { "apply" } else { "dry-run" }.into()),
+        ("older_than_days", (days as usize).into()),
+        ("max", max.into()),
+        ("removable", removable.into()),
+        ("removed", removed.into()),
+        ("kept", kept.into()),
+        ("deferred", deferred.into()),
+    ])
+    .json(false)
+    .map_err(|e| Error::new(2, e))?;
+    out += String::from_utf8_lossy(&summary).trim_end();
+    out.push('\n');
     Ok(Output {
         code: 0,
-        stdout: format!("removed: {}\n", worktree.display()).into_bytes(),
+        stdout: out.into_bytes(),
         stderr,
     })
 }
@@ -799,5 +1411,23 @@ mod tests {
         });
         assert!(err.is_empty());
         assert!(base.path.join(HYGIENE_STAMP).is_file());
+    }
+
+    /// The real process table names this process while it holds a file open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prune_holders_sees_an_open_file_in_the_live_process_table() {
+        let dir = storage::Temp::new("oms-wt-prune-holder").unwrap();
+        let held = std::fs::File::create(dir.path.join("held")).unwrap();
+        let found = prune_holders(Path::new("/proc"), &dir.path).unwrap_err();
+        let own = format!("process {} uses the tree (fd ", std::process::id());
+        assert!(found.starts_with(&own), "{found}");
+        drop(held);
+        let after = prune_holders(Path::new("/proc"), &dir.path);
+        // Other unreadable processes of this account may keep it unprovable.
+        assert!(
+            after.as_ref().is_ok() || after.as_ref().unwrap_err().starts_with("unprovable"),
+            "{after:?}"
+        );
     }
 }

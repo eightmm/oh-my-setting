@@ -697,7 +697,7 @@ fn observe_without_receipt(
 
 /// Physical ancestry, regardless of local replacement refs or grafts;
 /// `None` when unreadable.
-fn ancestor(git: &Git<'_>, ancestor: &str, descendant: &str) -> Result<Option<bool>> {
+pub(crate) fn ancestor(git: &Git<'_>, ancestor: &str, descendant: &str) -> Result<Option<bool>> {
     Ok(
         match probe(
             git,
