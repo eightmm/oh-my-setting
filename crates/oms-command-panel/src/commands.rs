@@ -1248,7 +1248,7 @@ pub(crate) fn run_mode(
             }
             label
         });
-        let mut request = review::CouncilRequest {
+        let request = review::CouncilRequest {
             owner: owner(options),
             task_id,
             label,
@@ -1276,26 +1276,13 @@ pub(crate) fn run_mode(
                 Some(main_attempt(&repo, options, services, stop)?)
             },
             participant: std::env::var("OMS_ROOM_PARTICIPANT").ok(),
-            routing: None,
         };
-        let policy = policy(source)?;
-        // A routing profile pins each seat's account from the same registry,
-        // readings and running counts panel dispatch binds from.
-        if policy.profile.is_some() {
-            request.routing = Some(
-                routing_inputs(
-                    Some(&repo),
-                    Some(&execution),
-                    request.room.as_deref(),
-                    Some(&request.owner),
-                    services,
-                    stop,
-                )?
-                .0,
-            );
-        }
         return output(review::council_execute(
-            &repo, &request, &policy, services, stop,
+            &repo,
+            &request,
+            &policy(source)?,
+            services,
+            stop,
         )?);
     }
     if options.has("salvage") {
@@ -2057,8 +2044,10 @@ fn dispatch_command(
             &inputs,
         )?
     };
+    // A strict binding already required any pin to equal its bound account,
+    // including Antigravity's fixed provider default that launches unpinned.
     require(
-        inputs.requested_account.is_none() || route.account_pinned,
+        inputs.requested_account.is_none() || route.account_pinned || strict_binding.is_some(),
         "requested account is not configured for the routed provider",
     )?;
     if let Some(provider) = target.as_deref() {

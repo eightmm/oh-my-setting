@@ -2695,9 +2695,46 @@ fn catalog_full_models_are_used_for_routing() {
         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
         serde_json::from_slice::<Value>(&out).unwrap()
     };
+    // The route peer rebuilds from the dispatched argv digests to the bound
+    // tuple, so the launch passes peer's verbatim check.
+    let peer_digest = |plan: &Value| {
+        let argv: Vec<&str> = plan["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let flag = |name: &str| argv.windows(2).find(|w| w[0] == name).map_or("", |w| w[1]);
+        let account = flag("--account");
+        let target = if account.is_empty() {
+            flag("--to").to_owned()
+        } else {
+            format!("{}:account={account}", flag("--to"))
+        };
+        let route = oms_command_peer::providers::resolve_route(
+            Path::new("."),
+            &target,
+            flag("--model"),
+            flag("--reasoning-effort"),
+            "worker",
+        )
+        .unwrap();
+        oms_command_peer::providers::bound_tuple_sha256(
+            &route.provider,
+            &route.model,
+            &route.effort,
+            if argv.contains(&"--read-only") {
+                "read"
+            } else {
+                "write"
+            },
+            route.account_pinned.then_some(route.account.as_str()),
+        )
+    };
     let plan = bound(&[]);
     let strict = &plan["strict_binding"];
     let snapshot = &plan["route"]["snapshot"];
+    assert_eq!(strict["selected"]["tuple_sha256"], peer_digest(&plan));
     // The higher-ranked Codex tuple has no bound account: recorded, then skipped.
     assert_eq!(strict["fallback"], true, "{plan}");
     assert_eq!(strict["skipped"][0]["entry_id"], "terra");
@@ -2813,6 +2850,7 @@ fn catalog_full_models_are_used_for_routing() {
     );
     assert_eq!(&plan["route"]["snapshot"]["strict_binding"], strict);
     assert_eq!(plan["route"]["model"], "gemini-4-neon-high");
+    assert_eq!(strict["selected"]["tuple_sha256"], peer_digest(&plan));
     assert!(plan["route"].get("account").is_none(), "{plan}");
     assert_eq!(plan["route"]["account_reason"], "strict_provider_default");
     assert!(
@@ -2822,6 +2860,33 @@ fn catalog_full_models_are_used_for_routing() {
             .iter()
             .any(|v| v == "--account"),
         "{plan}"
+    );
+    // An explicit pin to that fixed default binds the same tuple and still
+    // launches without `--account`.
+    let (code, out, err) = run(&[
+        "--dispatch",
+        "architect",
+        "--owner",
+        "codex",
+        "--to",
+        "antigravity",
+        "--account",
+        "provider-default",
+        "--prompt",
+        "outline the design",
+        "--dry-run",
+    ]);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let pinned: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(pinned["strict_binding"]["selected"], strict["selected"]);
+    assert_eq!(pinned["route"]["model"], "gemini-4-neon-high");
+    assert!(
+        !pinned["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "--account"),
+        "{pinned}"
     );
     // Argon is outside the profile: the policy itself is refused.
     let mut argon = value.clone();

@@ -492,7 +492,6 @@ fn uuid_vectors() {
         room: None,
         main_attempt: None,
         participant: None,
-        routing: None,
     };
     for (name, expected) in [
         ("python.org", "7af94e2b4dd950f09c9a8a48"),
@@ -566,7 +565,6 @@ fn council_catalog_shapes() {
         room: None,
         main_attempt: None,
         participant: None,
-        routing: None,
     };
     let catalog = json!({"providers":[
         {"provider":"pi", "present":true, "catalog_probe":"ok", "routable":[]},
@@ -606,90 +604,6 @@ fn council_catalog_shapes() {
         plan["catalog_evidence"][2]["effort_support"],
         "reported_supported"
     );
-
-    // The opt-in profile seats only exact declared tuples: no configured-model
-    // fallback, no catalog upgrade and no Antigravity model outside the profile.
-    let mut profiled = policy.clone();
-    profiled.schema = 3;
-    profiled.profile = Some("phase2".into());
-    let mut exact = catalog.clone();
-    exact["providers"][2]["model_effort_scales"]["gpt-6.1-terra"] = json!(["medium"]);
-    *fake.catalog.borrow_mut() = Some(exact.clone());
-    request.allow_partial = true;
-    let plan = review::council_plan(Path::new("."), &request, &profiled, &fake, &STOP).unwrap();
-    assert_eq!(
-        plan["argv"][1],
-        "codex:effort=medium:model=gpt-6.1-terra,antigravity:effort=high:model=gemini-4-carbon-high"
-    );
-    assert_eq!(plan["skipped"][1]["provider"], "claude");
-    assert_eq!(plan["skipped"][1]["reason"], "exact_selector_unknown");
-    for index in [1, 2] {
-        assert_eq!(
-            plan["catalog_evidence"][index]["model_selection"],
-            "profile_exact"
-        );
-    }
-    // With a registry the profile pins the bound account for a provider that
-    // has accounts; Antigravity has no account registry, so it names none.
-    let root = repo("council-accounts");
-    let home = root.join("codex-work");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&home)
-        .unwrap();
-    let registry = root.join("provider-accounts.json");
-    std::fs::write(
-        &registry,
-        serde_json::to_vec(&json!({"schema":1,
-            "providers":{"codex":{"accounts":[{"id":"work","home":home}]}}}))
-        .unwrap(),
-    )
-    .unwrap();
-    request.routing = Some(routing::RoutingInputs {
-        accounts: routing::Accounts::load(&registry).unwrap(),
-        ..Default::default()
-    });
-    let pinned = review::council_plan(Path::new("."), &request, &profiled, &fake, &STOP).unwrap();
-    assert_eq!(
-        pinned["argv"][1],
-        "codex:effort=medium:model=gpt-6.1-terra:account=work,antigravity:effort=high:model=gemini-4-carbon-high"
-    );
-    let accounts: Vec<_> = pinned["catalog_evidence"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| Some((v["provider"].as_str()?, v["account"].as_str()?)))
-        .collect();
-    assert_eq!(accounts, [("codex", "work")]);
-    // Outside the profile the same registry pins nothing.
-    let legacy = review::council_plan(Path::new("."), &request, &policy, &fake, &STOP).unwrap();
-    assert!(!legacy["argv"][1].as_str().unwrap().contains(":account="));
-    request.routing = None;
-    request.allow_partial = false;
-    profiled
-        .tiers
-        .get_mut("routine")
-        .unwrap()
-        .retain(|v| v.provider != "claude");
-    let unavailable = |policy: &routing::Policy, catalog: &Value| {
-        *fake.catalog.borrow_mut() = Some(catalog.clone());
-        review::council_plan(Path::new("."), &request, policy, &fake, &STOP)
-            .unwrap_err()
-            .message
-    };
-    let mut upgraded = exact.clone();
-    upgraded["providers"][2]["catalog_models"] = json!(["gpt-6.2-terra"]);
-    assert_eq!(
-        unavailable(&profiled, &upgraded),
-        "council: codex seat unavailable: profile tuple absent from routable catalog"
-    );
-    let mut argon = profiled.clone();
-    argon.council.extra[0].model = "gemini-4-argon".into();
-    assert_eq!(
-        unavailable(&argon, &exact),
-        "council: antigravity seat unavailable: excluded Antigravity model"
-    );
-    *fake.catalog.borrow_mut() = Some(catalog.clone());
 
     // Council effort_support agrees with routing for a mismatched suffixed selector,
     // even when model_effort_scales is absent.

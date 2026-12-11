@@ -58,9 +58,6 @@ pub struct CouncilRequest {
     pub room: Option<String>,
     pub main_attempt: Option<String>,
     pub participant: Option<String>,
-    /// Account registry, readings and running counts a routing profile binds
-    /// each seat's account from; absent outside a profile, which pins none.
-    pub routing: Option<crate::routing::RoutingInputs>,
 }
 fn budget_seats(
     mut seats: Vec<crate::routing::Candidate>,
@@ -233,15 +230,13 @@ pub fn council_plan(
         || std::env::var_os("OMS_COUNCIL_ALLOW_PARTIAL").is_some_and(|v| v == "1");
     let mut kept = Vec::new();
     let mut catalog_evidence = Vec::new();
-    // Profile seat accounts by (provider, model): the launch names each one.
-    let mut seat_accounts = std::collections::BTreeMap::new();
     for mut seat in seats {
         let mut evidence = serde_json::json!({
             "provider": seat.provider,
             "configured_model": seat.model,
             "catalog_status": "missing",
         });
-        let resolution = (|| -> Result<(String, String, Option<String>)> {
+        let resolution = (|| -> Result<(String, String)> {
             let row = rows
                 .iter()
                 .find(|v| v["provider"] == seat.provider)
@@ -297,33 +292,7 @@ pub fn council_plan(
             }
             .into();
             let effort = native_model::normalized_effort(&seat.effort);
-            let model = if policy.profile.is_some() {
-                // The profile seats only its exact declared tuple: no
-                // configured-model fallback, family upgrade or substitution.
-                crate::routing::valid_route(&seat)?;
-                let model = crate::routing::resolve_route_model(
-                    Some(&report),
-                    &seat.provider,
-                    &seat.model,
-                    effort,
-                )
-                .map_err(Error::new)?;
-                if seat.provider == "antigravity" {
-                    crate::routing::phase2_agy_order(&model)?;
-                    native_model::validate_agy_exact_selector(&seat.model, &model, effort)
-                        .map_err(Error::new)?;
-                }
-                require(
-                    crate::routing::route_family(&seat.provider, &model)
-                        .is_none_or(|(_, version)| version != [u64::MAX]),
-                    "exact_selector_unknown",
-                )?;
-                require(
-                    models.contains(&model),
-                    "profile tuple absent from routable catalog",
-                )?;
-                model
-            } else if fallback {
+            let model = if fallback {
                 crate::routing::valid_route(&seat)?;
                 crate::routing::resolve_route_model(
                     Some(&report),
@@ -353,14 +322,7 @@ pub fn council_plan(
                 model
             };
             evidence["resolved_model"] = serde_json::json!(model);
-            evidence["model_selection"] = if policy.profile.is_some() {
-                "profile_exact"
-            } else if fallback {
-                "configured"
-            } else {
-                "catalog"
-            }
-            .into();
+            evidence["model_selection"] = if fallback { "configured" } else { "catalog" }.into();
             native_model::validate_effort(&seat.provider, &model, effort).map_err(Error::new)?;
             evidence["requested_effort"] =
                 serde_json::json!((!effort.is_empty()).then_some(effort));
@@ -377,23 +339,11 @@ pub fn council_plan(
                 support != EffortSupport::ReportedUnsupported,
                 "resolved model does not report support for council reasoning effort",
             )?;
-            let account = match (&request.routing, policy.profile.is_some()) {
-                (Some(inputs), true) => {
-                    crate::routing::profile_seat_account(inputs, &seat.provider, &model, effort)?
-                }
-                _ => None,
-            };
-            if let Some(account) = &account {
-                evidence["account"] = account.as_str().into();
-            }
-            Ok((model, effort.into(), account))
+            Ok((model, effort.into()))
         })();
         catalog_evidence.push(evidence);
         match resolution {
-            Ok((model, effort, account)) => {
-                if let Some(account) = account {
-                    seat_accounts.insert((seat.provider.clone(), model.clone()), account);
-                }
+            Ok((model, effort)) => {
                 seat.model = model;
                 seat.effort = effort;
                 kept.push(seat);
@@ -449,11 +399,7 @@ pub fn council_plan(
             } else {
                 &v.effort
             };
-            let account = seat_accounts
-                .get(&(v.provider.clone(), v.model.clone()))
-                .map(|id| format!(":account={id}"))
-                .unwrap_or_default();
-            format!("{}:effort={effort}:model={}{account}", v.provider, v.model)
+            format!("{}:effort={effort}:model={}", v.provider, v.model)
         })
         .collect::<Vec<_>>()
         .join(",");

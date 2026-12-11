@@ -1307,6 +1307,23 @@ pub fn dispatch_resolving(
         "OMS_PANEL_ALIAS",
         "OMS_PANEL_MAIN_PARTICIPANT",
     ]);
+    // A routing-profile binding hands peer the exact tuple digest it must
+    // launch verbatim; any other route clears an inherited one.
+    if request
+        .route
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.strict_binding.is_some())
+    {
+        execution_request.environment.push((
+            oms_command_peer::providers::BOUND_TUPLE_ENV.into(),
+            request.route.tuple_sha256()?.into(),
+        ));
+    } else {
+        execution_request
+            .remove_environment
+            .push(oms_command_peer::providers::BOUND_TUPLE_ENV.into());
+    }
     if request.room.is_some() {
         execution_request.environment.push((
             "OMS_ROOM_ADMITTED_PARTICIPANT".into(),
@@ -2377,6 +2394,7 @@ mod tests {
             results: RefCell<Vec<Value>>,
             failed_once: Cell<bool>,
             result_rooms: RefCell<Vec<String>>,
+            bound: Option<String>,
         }
         impl PeerExecutor for Host {
             fn execute(&self, _: &ExecutionRequest, _: &AtomicBool) -> Result<CommandOutput> {
@@ -2494,6 +2512,14 @@ mod tests {
                     assert_eq!(
                         environment("OMS_ROOM_ID"),
                         (self.mode == "label").then_some("room-1")
+                    );
+                    // A profile-bound route hands peer its tuple digest; any
+                    // other route clears an inherited marker.
+                    let marker = oms_command_peer::providers::BOUND_TUPLE_ENV;
+                    assert_eq!(environment(marker), self.bound.as_deref());
+                    assert_eq!(
+                        request.remove_environment.iter().any(|key| key == marker),
+                        self.bound.is_none()
                     );
                     for name in ["OMS_PANEL_ALIAS", "OMS_PANEL_LABEL", "OMS_PANEL_CONTINUES"] {
                         assert!(request.remove_environment.iter().any(|key| key == name));
@@ -2631,6 +2657,10 @@ mod tests {
                 )
                 .unwrap();
             }
+            if mode == "label" {
+                request.route.freeze_snapshot().unwrap();
+                request.route.snapshot.as_mut().unwrap().strict_binding = Some(json!({"schema":1}));
+            }
             let host = Host {
                 mode,
                 calls: Cell::new(0),
@@ -2639,6 +2669,7 @@ mod tests {
                 results: RefCell::new(vec![]),
                 failed_once: Cell::new(false),
                 result_rooms: RefCell::new(vec![]),
+                bound: (mode == "label").then(|| request.route.tuple_sha256().unwrap()),
             };
             let result = dispatch(&root.0, &request, &host, &AtomicBool::new(false));
             assert_eq!(host.calls.get(), 1, "{mode}: {result:?}");
@@ -2811,6 +2842,7 @@ mod tests {
                 results: RefCell::new(vec![]),
                 failed_once: Cell::new(false),
                 result_rooms: RefCell::new(vec![]),
+                bound: None,
             };
             assert!(dispatch(Path::new("."), &request, &host, &AtomicBool::new(false)).is_err());
             assert_eq!(host.calls.get(), 0);

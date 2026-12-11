@@ -1925,44 +1925,6 @@ fn allocate_ranked(
 const ACTIVE_HOME_READINGS: &[&str] = &["codex"];
 /// Per-account readings, with a fresh provider-level reading lent only to the
 /// configured account labelled as the active home when its own is unusable.
-/// Account a routing profile pins for a seat of `provider` serving `model` at
-/// `effort`: the account allocation would choose (weekly bucket, running
-/// count, registry order, effort support). `None` when the provider has no
-/// registered accounts, as Antigravity never does; refused when it has some
-/// but none is eligible, so the transport never picks one in its place.
-pub fn profile_seat_account(
-    inputs: &RoutingInputs,
-    provider: &str,
-    model: &str,
-    effort: &str,
-) -> Result<Option<String>> {
-    let Some(accounts) = inputs
-        .accounts
-        .as_ref()
-        .filter(|accounts| accounts.provider(provider).is_some())
-    else {
-        return Ok(None);
-    };
-    let now = crate::timestamp();
-    let readings = account_readings(&inputs.status, provider, accounts, now);
-    let evidence = inputs.provider_evidence.get(provider);
-    accounts
-        .select_ranked(
-            provider,
-            model,
-            &readings,
-            &inputs.running_accounts,
-            false,
-            None,
-            now,
-            |id| {
-                resolved_effort_support(evidence, provider, model, effort, Some(id))
-                    != native_model::EffortSupport::ReportedUnsupported
-            },
-        )
-        .map(|(account, _, _)| Some(account.id))
-        .map_err(|_| Error::new("no_eligible_account"))
-}
 fn account_readings(status: &Value, provider: &str, accounts: &Accounts, now: u64) -> Value {
     let row = &status[provider];
     let mut readings = row["accounts"].clone();
@@ -3482,6 +3444,17 @@ mod tests {
             Some(route.tuple_sha256().unwrap()),
             row.tuple_sha256.clone()
         );
+        // Peer recomputes this digest from the launch it is about to run.
+        let peer_digest = |route: &Route| {
+            oms_command_peer::providers::bound_tuple_sha256(
+                &route.candidate.provider,
+                &route.candidate.model,
+                &route.candidate.effort,
+                &route.access,
+                route.account.as_deref(),
+            )
+        };
+        assert_eq!(peer_digest(&route), route.tuple_sha256().unwrap());
         // The fixed default is the only AGY account; any other pin binds none.
         let mut pinned = request.clone();
         pinned.pins.account = Some("work".into());
@@ -3563,6 +3536,16 @@ mod tests {
         };
         let (route, strict) = bind(&policy, &rows.policy_sha256, &row).unwrap();
         assert_eq!(strict, bound);
+        assert_eq!(
+            oms_command_peer::providers::bound_tuple_sha256(
+                "claude",
+                &route.candidate.model,
+                &route.candidate.effort,
+                "read",
+                Some("beta"),
+            ),
+            route.tuple_sha256().unwrap()
+        );
         assert_eq!(
             (
                 route.candidate.model.as_str(),
