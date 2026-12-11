@@ -6830,10 +6830,17 @@ impl oms_command_plan::Services for MixedHost {
     }
 }
 impl Services for MixedHost {
-    /// Test-only fake: Codex counts as a served-family reporter so the
-    /// codex-first fixture can freeze; the spawn guard still holds it.
-    fn mixed_served_reporter(&self, provider: &str) -> bool {
-        ["claude", "codex"].contains(&provider)
+    /// Test-only fake: the Codex route declares a served-model report so
+    /// the codex-first fixture can freeze; authorship still needs evidence.
+    fn served_report(
+        &self,
+        provider: &str,
+        selector: &str,
+    ) -> oms_command_autonomy::mixed::ServedReport {
+        if provider == "codex" {
+            return oms_command_autonomy::mixed::ServedReport::Reported;
+        }
+        oms_command_autonomy::mixed::served_report(provider, selector)
     }
     fn resolve_route(
         &self,
@@ -7186,8 +7193,12 @@ impl oms_command_plan::Services for BoundMixedHost {
     }
 }
 impl Services for BoundMixedHost {
-    fn mixed_served_reporter(&self, provider: &str) -> bool {
-        self.0.mixed_served_reporter(provider)
+    fn served_report(
+        &self,
+        provider: &str,
+        selector: &str,
+    ) -> oms_command_autonomy::mixed::ServedReport {
+        self.0.served_report(provider, selector)
     }
     fn resolve_route(
         &self,
