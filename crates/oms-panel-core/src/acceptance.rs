@@ -94,9 +94,6 @@ fn preflight<S: Services + ?Sized>(
     require(
         task["id"] == request.task_id
             && task["claimed_by_participant"] == participant
-            && array(&attempts).iter().any(|v| {
-                parents.contains(&text(v, "attempt_id")) && v["provider"] == task["provider"]
-            })
             && lease
                 .strip_prefix("lease_")
                 .is_some_and(|v| crate::hex(v, 32))
@@ -188,6 +185,8 @@ fn preflight<S: Services + ?Sized>(
     for worker in &workers {
         require(
             parents.contains(&text(worker, "parent_attempt_id"))
+                && worker["provider"].as_str().is_some_and(|v| !v.is_empty())
+                && worker["provider"] == task["provider"]
                 && worker["refs"]["panel_lease_id"] == lease
                 && worker["refs"]["panel_purpose"] != "investigate",
             "candidate worker is not bound to this main/lease or is report-only",
@@ -1651,10 +1650,10 @@ mod tests {
 
         let mut service = Authority {
             attempts: json!([
-                {"attempt_id": MAIN, "tool": "panel-main", "provider": "codex",
+                {"attempt_id": MAIN, "tool": "panel-main", "provider": "claude",
                  "state": "working", "terminal": false,
-                 "refs": {"panel_role": "main", "panel_owner": "codex", "panel_room_id": ROOM}},
-                {"attempt_id": WORKER, "tool": "peer-delegate", "parent_attempt_id": MAIN,
+                 "refs": {"panel_role": "main", "panel_owner": "claude", "panel_room_id": ROOM}},
+                {"attempt_id": WORKER, "tool": "peer-delegate", "provider": "codex", "parent_attempt_id": MAIN,
                  "state": "done", "terminal": true, "task_id": TASK,
                  "refs": {"panel_role": "worker", "panel_access": "write",
                           "panel_room_id": ROOM, "panel_room_participant": WORKER,
@@ -1663,13 +1662,13 @@ mod tests {
             room: json!({
                 "id": ROOM, "closed": false,
                 "participants": [
-                    {"participant": MAIN, "role": "main", "provider": "codex", "joined": true},
+                    {"participant": MAIN, "role": "main", "provider": "claude", "joined": true},
                     {"participant": WORKER, "role": "worker", "owns": ["product"]}
                 ]
             }),
         };
         let request = AcceptRequest {
-            owner: "codex".into(),
+            owner: "claude".into(),
             task_id: TASK.into(),
             main_attempt_id: MAIN.into(),
             message: "feat: reviewed product".into(),
@@ -1680,10 +1679,10 @@ mod tests {
             allow_floor_change: None,
         };
         let stop = AtomicBool::new(false);
-        let check = |service: &Authority| {
+        let check = |service: &Authority, request: &AcceptRequest| {
             preflight(
                 repo,
-                &request,
+                request,
                 service,
                 &stop,
                 Application::BeforeApply {
@@ -1693,13 +1692,25 @@ mod tests {
         };
         crate::control::tests::launch_bindings();
         assert_eq!(
-            check(&service).unwrap_err().message,
+            check(&service, &request).unwrap_err().message,
             "candidate outcome lacks an immutable proof reference"
         );
         assert_eq!(crate::control::tests::launch_bindings(), [json!(MAIN)]);
+        service.attempts[1]["provider"] = "claude".into();
+        assert_eq!(
+            check(&service, &request).unwrap_err().message,
+            "candidate worker is not bound to this main/lease or is report-only",
+        );
+        service.attempts[1]["provider"] = "codex".into();
+        let mut changed_digest = request.clone();
+        changed_digest.expected_patch_sha256 = Some("0".repeat(64));
+        assert_eq!(
+            check(&service, &changed_digest).unwrap_err().message,
+            "candidate does not match current plan/digest",
+        );
         service.attempts[1]["refs"]["panel_lease_id"] = format!("lease_{}", "3".repeat(32)).into();
         assert_eq!(
-            check(&service).unwrap_err().message,
+            check(&service, &request).unwrap_err().message,
             "candidate worker is not bound to this main/lease or is report-only",
         );
 
