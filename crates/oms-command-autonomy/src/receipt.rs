@@ -2133,6 +2133,12 @@ fn review_once(
     covers: &[String],
     purpose: &str,
 ) -> Result<Output> {
+    if crate::mixed::frozen(row)?.is_some() {
+        return Err(Error::new(
+            3,
+            "bound mixed final review producer unavailable; review held before dispatch",
+        ));
+    }
     let head = ctx.git(&["rev-parse", "HEAD"])?;
     let plan_sha = value::hash(ctx.store.read(ACTIVE, 8 * MAX_FILE)?);
     let previous = if !row["adaptive"]["review"].is_null() {
@@ -6443,6 +6449,24 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let err = decide(&ctx, &inspect, &mut row, &raw, None).err().unwrap();
         assert_eq!(err.code, 130, "{}", err.message);
+    }
+
+    #[test]
+    fn mixed_final_review_never_uses_unbound_peer_review() {
+        let host = AdaptiveHost::default();
+        let stop = AtomicBool::new(false);
+        let (dir, mut row) = mixed_owner(&host, &stop, 6);
+        let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let mut raw = std::fs::read(dir.plan("autopilot-run.json")).unwrap();
+        let err = review_once(&ctx, &mut row, &mut raw, "true", &[], "goal")
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains("bound mixed final review"),
+            "{}",
+            err.message
+        );
+        assert!(host.review_calls.lock().unwrap().is_empty());
     }
 
     #[test]
