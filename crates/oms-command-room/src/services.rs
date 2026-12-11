@@ -41,10 +41,14 @@ impl Attempt {
         if refs.as_object().is_none() {
             return Err(Error::new("invalid native operations references"));
         }
-        let created_refs = created
-            .get("refs")
-            .cloned()
-            .unwrap_or_else(|| crate::value::obj([]));
+        // Operations validates only truthy refs and projects `""`/`[]` as `{}`;
+        // an empty creation ref names no Room rather than voiding the read.
+        let created_refs = match created.get("refs") {
+            None | Some(Value::Null) => crate::value::obj([]),
+            Some(Value::String(s)) if s.is_empty() => crate::value::obj([]),
+            Some(Value::Array(a)) if a.is_empty() => crate::value::obj([]),
+            Some(refs) => refs.clone(),
+        };
         if created["event_type"].as_str() != Some("attempt.created")
             || created["attempt_id"] != row["attempt_id"]
             || created_refs.as_object().is_none()

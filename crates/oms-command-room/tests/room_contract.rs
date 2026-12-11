@@ -518,7 +518,27 @@ fn resume_scenario(repo: &Repo, id: &str) {
             &FixtureServices(lifecycle),
         )
     };
-    let rebound = success(rebind(id, "attempt-3", &second));
+    // Operations reads `refs: null` and `refs: ""` on creation as no refs, so
+    // such unrelated attempts name no Room and never void a resume.
+    let roomless = [Value::Null, "".into()].map(|refs| {
+        let created = oms_command_room::value::obj([
+            ("event_type", "attempt.created".into()),
+            ("attempt_id", "worker".into()),
+            ("refs", refs),
+        ]);
+        let projected = oms_command_room::value::obj([
+            ("attempt_id", "worker".into()),
+            ("tool", "delegate".into()),
+            ("provider", "codex".into()),
+            ("state", "working".into()),
+            ("terminal", false.into()),
+            ("refs", oms_command_room::value::obj([])),
+        ]);
+        oms_command_room::Attempt::from_projection_row(&projected, &created).unwrap()
+    });
+    assert!(roomless.iter().all(|a| a.created_room.is_empty()));
+    let with_roomless = second.iter().chain(&roomless).cloned().collect::<Vec<_>>();
+    let rebound = success(rebind(id, "attempt-3", &with_roomless));
     assert_eq!(rebound.text("replaces"), "attempt-2");
     let (_, now) = room.selected(None, Some(id), Some("main")).unwrap();
     let now = now.unwrap();
