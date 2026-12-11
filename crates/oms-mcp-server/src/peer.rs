@@ -1070,7 +1070,86 @@ impl Server<'_> {
         Ok(pretty(&payload))
     }
     pub(crate) fn peer_result(&self, args: &Value) -> ToolResult {
+        if args.get("ids").is_some() {
+            return self.peer_result_many(args);
+        }
         self.peer_result_snapshot(args, None)
+    }
+    fn peer_result_many(&self, args: &Value) -> ToolResult {
+        if [
+            "operation",
+            "id",
+            "thread",
+            "participant",
+            "after",
+            "answer_ref",
+            "answer_offset",
+            "answer_limit",
+            "answer_query",
+        ]
+        .iter()
+        .any(|key| args.get(key).is_some())
+        {
+            return Err(
+                "error: ids cannot be combined with an operation, thread, cursor, or answer paging"
+                    .into(),
+            );
+        }
+        let wait = integer(args, "wait_seconds", 0, 0, 50)
+            .map_err(|_| "error: wait_seconds must be an integer from 0 to 50")?;
+        let ids = args["ids"]
+            .as_array()
+            .filter(|ids| (1..=16).contains(&ids.len()))
+            .ok_or("error: ids must contain 1 to 16 operation ids")?;
+        let repo = self.repo(args)?;
+        let mut runs = Vec::with_capacity(ids.len());
+        for id in ids {
+            let op = id
+                .as_str()
+                .filter(|op| op.len() <= 128 && operation(op))
+                .ok_or("error: operation must be an id returned by oms_peer_start")?;
+            let dir = Directory::run(&repo, op, false)
+                .map_err(|_| format!("error: unknown operation: {op}"))?
+                .path;
+            runs.push((op, dir));
+        }
+        let deadline = Instant::now() + Duration::from_secs(wait as u64);
+        loop {
+            let states: Vec<_> = runs.iter().map(|(_, dir)| status(dir).0).collect();
+            if let Some(index) = states.iter().position(|state| *state != "running") {
+                let mut one = json!({"operation":runs[index].0});
+                if let Some(repo) = args.get("repo") {
+                    one["repo"] = repo.clone();
+                }
+                let (body, failed) = match self.peer_result_snapshot(&one, None) {
+                    Ok(body) => (body, false),
+                    Err(crate::ToolError::Text(body)) => (body, true),
+                    Err(error) => return Err(error),
+                };
+                let result = crate::value::from_slice(body.as_bytes())
+                    .map_err(|_| crate::ToolError::Text(body.clone()))?;
+                let pending: Vec<_> = runs
+                    .iter()
+                    .zip(&states)
+                    .filter_map(|((id, _), state)| (*state == "running").then_some(*id))
+                    .collect();
+                let response =
+                    pretty(&json!({"id":runs[index].0,"result":result,"pending_ids":pending}));
+                return if failed {
+                    Err(response.into())
+                } else {
+                    Ok(response)
+                };
+            }
+            if self.interrupted.load(Ordering::Relaxed) {
+                return Err("error: interrupted".into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(pretty(&json!({"pending_ids":ids,"result":null})));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
     }
     fn peer_result_snapshot(
         &self,

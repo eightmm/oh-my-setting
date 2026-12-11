@@ -7776,7 +7776,18 @@ fn discovery_protocols() {
     let repo = t.repo();
     let mut c = Client::new(&source, &repo, true, true, false);
     let listed = c.call("tools/list", json!({"_meta":modern()}));
-    let golden: Value = serde_json::from_str(include_str!("definitions.json")).unwrap();
+    let mut golden: Value = serde_json::from_str(include_str!("definitions.json")).unwrap();
+    let peer = golden
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|t| t["name"] == "oms_peer_result")
+        .unwrap();
+    peer["description"] = json!(format!(
+        "{} Start jobs with oms_peer_start, keep working, then pass ids to oms_peer_result to wait for whichever finishes first.",
+        peer["description"].as_str().unwrap()
+    ));
+    peer["inputSchema"]["properties"]["ids"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"Operation ids from this checkout; mutually exclusive with operation, thread, after and answer paging. Returns id, result and pending_ids; default wait is 0 seconds."});
     assert_eq!(listed["result"]["tools"], golden);
     assert_eq!(golden.as_array().unwrap().len(), 33);
     assert_eq!(listed["result"]["ttlMs"], 300000);
@@ -9500,6 +9511,62 @@ fn peer_reading() {
         assert_eq!(source.join("last-call.json").exists(), success);
     }
 }
+fn peer_result_many() {
+    let t = Temp::new();
+    let source = t.source();
+    let repo = t.repo();
+    let mut c = Client::new(&source, &repo, false, false, false);
+    let first = "consult-20200101T000000Z-deadbeef";
+    let second = "consult-20200101T000000Z-cafebabe";
+    let first_dir = run_dir(&repo, first, json!({}), None);
+    let second_dir = run_dir(&repo, second, json!({}), None);
+    let ids = json!([first, second]);
+    let timed_out = payload(&c.tool("oms_peer_result", json!({"ids":ids,"wait_seconds":1})));
+    assert_eq!(timed_out["pending_ids"], ids);
+    assert!(timed_out["result"].is_null());
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::write(second_dir.join("status"), "0\n").unwrap();
+    });
+    let result = c.tool("oms_peer_result", json!({"ids":ids,"wait_seconds":5}));
+    writer.join().unwrap();
+    good(&result);
+    let result = payload(&result);
+    assert_eq!(result["id"], second);
+    assert_eq!(result["result"]["status"], "done");
+    assert_eq!(result["pending_ids"], json!([first]));
+    std::fs::write(first_dir.join("status"), "0\n").unwrap();
+    let start = Instant::now();
+    let result = c.tool("oms_peer_result", json!({"ids":ids,"wait_seconds":5}));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    good(&result);
+    assert_eq!(payload(&result)["pending_ids"], json!([]));
+    let foreign_repo = t.0.join("foreign");
+    std::fs::create_dir(&foreign_repo).unwrap();
+    let foreign = "consult-20200101T000000Z-aaaaaaaa";
+    run_dir(&foreign_repo, foreign, json!({}), Some("0\n"));
+    bad(
+        &c.tool("oms_peer_result", json!({"operation":foreign})),
+        "unknown operation",
+    );
+    for invalid in [
+        json!([]),
+        json!(["bad"]),
+        json!(vec![first; 17]),
+        json!([first, "consult-20200101T000000Z-aaaaaaaa"]),
+    ] {
+        bad(&c.tool("oms_peer_result", json!({"ids":invalid})), "error:");
+    }
+    bad(
+        &c.tool("oms_peer_result", json!({"ids":ids,"operation":first})),
+        "error:",
+    );
+    bad(
+        &c.tool("oms_peer_result", json!({"ids":ids,"id":first})),
+        "error:",
+    );
+}
+
 fn peer_status_tasks() {
     let t = Temp::new();
     let source = t.source();
@@ -12163,7 +12230,7 @@ fn main() {
         .unwrap();
         return;
     }
-    let cases: [(&str, fn()); 44] = [
+    let cases: [(&str, fn()); 45] = [
         ("lossless_values", lossless_values),
         ("raw_peer_paths", raw_peer_paths),
         ("parser_reference", parser_reference),
@@ -12207,6 +12274,7 @@ fn main() {
         ("output_capture_reads", output_capture_reads),
         ("graph_render", graph_render),
         ("peer_reading", peer_reading),
+        ("peer_result_many", peer_result_many),
         ("peer_status_tasks", peer_status_tasks),
         ("peer_start_threads", peer_start_threads),
         ("peer_exchange_repo_argv", peer_exchange_repo_argv),
