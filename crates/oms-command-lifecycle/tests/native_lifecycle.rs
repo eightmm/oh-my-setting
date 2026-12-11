@@ -3412,8 +3412,16 @@ fn doctor_hook_evidence(
         assert_eq!(row["shell_write_enforcement"], "unsupported");
         assert_eq!(row["effective_running_main"], "unknown");
     }
-    for row in &guards[1..] {
+    assert_eq!(guards[1]["provider"], "codex");
+    // Generated hooks do not load until the plugin is declared enabled.
+    assert_eq!(guards[1]["registration"], "plugin_not_enabled");
+    assert_eq!(guards[1]["file_tool_coverage"], json!(["apply_patch"]));
+    for row in &guards[2..] {
         assert_eq!(row["registration"], "unsupported");
+        assert!(
+            row["reason"].as_str().is_some_and(|r| !r.is_empty()),
+            "{row}"
+        );
         assert_eq!(row["file_tool_coverage"], json!([]));
     }
     assert_eq!(diagnostic(&baseline)["trace"]["status"], "missing");
@@ -3428,7 +3436,17 @@ fn doctor_hook_evidence(
         "[plugins.\"oh-my-setting@oh-my-setting-local\"]\nenabled = true\n",
     )
     .unwrap();
-    let configured = diagnostic(&report());
+    let configured_report = report();
+    let configured = diagnostic(&configured_report);
+    assert!(
+        configured_report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["section"] == "main write guard"
+                && row["provider"] == "codex"
+                && row["registration"] == "registered")
+    );
     assert_eq!(
         configured["configuration"]["plugin_configuration"],
         "declared_enabled"
