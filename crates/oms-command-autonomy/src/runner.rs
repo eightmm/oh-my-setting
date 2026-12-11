@@ -471,6 +471,7 @@ fn strict_route(ctx: &Context<'_>, role: &str, resolved: &ModelRoute) -> Option<
         // No plan-run surface pins an account; the launcher binds one later.
         account: None,
         judged_writer: None,
+        pinned_family: None,
     };
     // A panicking host seam is evidence too; the payload is never recorded.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

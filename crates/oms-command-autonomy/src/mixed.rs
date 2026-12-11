@@ -654,6 +654,7 @@ pub(crate) fn reviewer_eligible(
                 route: &route,
                 account: Some(&reviewer.account),
                 judged_writer: Some((provider, model)),
+                pinned_family: reviewer.family(),
             },
             ctx.interrupted,
         );
@@ -1026,6 +1027,8 @@ pub(crate) fn prepare_launch(ctx: &Context<'_>, receipt: &Value, task_id: &str) 
             role: &tuple.role,
             access: &tuple.access,
             destinations: &tuple.destinations,
+            judged_writers: &[],
+            pinned_family: None,
         },
         ctx.interrupted,
     );
@@ -1069,7 +1072,11 @@ fn route_matches(v: &Value, tuple: &Tuple) -> bool {
     v["configured"]["id"] == tuple.entry_id.as_str()
         && resolved["provider"] == tuple.provider.as_str()
         && resolved["model"] == tuple.selector.as_str()
-        && resolved["effort"] == tuple.effort.as_str()
+        // A fixed-effort reviewer resolves no physical effort.
+        && match &resolved["effort"] {
+            Value::Null => tuple.effort.is_empty(),
+            effort => effort == tuple.effort.as_str(),
+        }
         && resolved["account"] == tuple.account.as_str()
         && resolved["access"] == tuple.access.as_str()
         && value::digest(value::text(v, "policy_sha256"))
@@ -1134,6 +1141,7 @@ pub const REVIEW_UNBOUND: &str = "mixed-final-review-unbound";
 pub const REVIEW_UNKNOWN: &str = "mixed-final-review-unknown";
 pub const REVIEW_STALE: &str = "mixed-final-review-subject-changed";
 pub const REVIEW_INPUT: &str = "mixed-final-review-input-invalid";
+pub const REVIEW_RELEASED: &str = "mixed-final-review-released-before-spawn";
 
 /// Every writer route that physically authored this owner's tree, from
 /// verified evidence only: each reserved task that reached the tree passes
@@ -1230,8 +1238,27 @@ pub(crate) struct ReviewSubject<'a> {
     pub purpose: &'a str,
 }
 
+/// A clean working tree on a resolvable frozen base, or why not: the
+/// producer reviews the working tree against that base, so the subject is
+/// the committed tree only when nothing is uncommitted or untracked.
+fn subject_ready(ctx: &Context<'_>, receipt: &Value) -> Result<std::result::Result<(), String>> {
+    if let Err(e) = ctx.clean() {
+        return Ok(Err(e.message));
+    }
+    let base = value::text(&receipt["contract"], "base_sha");
+    if base.is_empty()
+        || base.starts_with('-')
+        || ctx
+            .git(&["rev-parse", "--verify", &format!("{base}^{{commit}}")])
+            .is_err()
+    {
+        return Ok(Err("the frozen review base is not a commit".into()));
+    }
+    Ok(Ok(()))
+}
+
 /// `final_<contract>_<subject>`: a settlement replays only for the same
-/// frozen allowance and the same reviewed tree, Plan and verifier.
+/// frozen allowance and the same reviewed base, tree, Plan and verifier.
 fn final_contract(
     ctx: &Context<'_>,
     receipt: &Value,
@@ -1244,7 +1271,9 @@ fn final_contract(
         value::text(receipt, "spec_sha256"),
     )?;
     let prefix = format!("final_{}_", &contract.sha256()?[..32]);
+    let base = value::text(&receipt["contract"], "base_sha");
     let digest = value::hash(value::canonical(&json!({
+        "base": ctx.git(&["rev-parse", "--verify", &format!("{base}^{{commit}}")])?,
         "head": ctx.git(&["rev-parse", "HEAD"])?,
         "tree": ctx.git(&["rev-parse", "HEAD^{tree}"])?,
         "plan_sha256": value::hash(ctx.store.read(crate::storage::ACTIVE, 8 * crate::storage::MAX_FILE)?),
@@ -1282,6 +1311,9 @@ pub(crate) fn prepare_final_review(
     receipt: &Value,
     subject: &ReviewSubject<'_>,
 ) -> Result<FinalReview> {
+    if let Err(detail) = subject_ready(ctx, receipt)? {
+        return review_held(REVIEW_INPUT, detail);
+    }
     let (envelope, _, prefix, id) = final_contract(ctx, receipt, subject)?;
     let owner = value::text(receipt, "owner_id");
     let rows = ctx.rows(PROGRESS)?;
@@ -1324,6 +1356,8 @@ pub(crate) fn prepare_final_review(
             role: &reviewer.role,
             access: &reviewer.access,
             destinations: &reviewer.destinations,
+            judged_writers: &writers,
+            pinned_family: reviewer.family(),
         },
         ctx.interrupted,
     );
@@ -1356,6 +1390,9 @@ pub(crate) fn consume_final_review(
     settlement_id: &str,
     writers: &[(String, String)],
 ) -> Result<Option<FinalReview>> {
+    if let Err(detail) = subject_ready(ctx, receipt)? {
+        return review_held_some(REVIEW_INPUT, detail);
+    }
     let (envelope, contract, prefix, id) = final_contract(ctx, receipt, subject)?;
     if id != settlement_id {
         return review_held_some(
@@ -1406,6 +1443,33 @@ pub(crate) fn consume_final_review(
         ctx.append(PROGRESS, &row)?;
     }
     Ok(None)
+}
+
+/// After the producer returns: the tree is still clean and the subject is
+/// still the one charged, so a verdict may settle that settlement id.
+pub(crate) fn subject_current(
+    ctx: &Context<'_>,
+    receipt: &Value,
+    subject: &ReviewSubject<'_>,
+    settlement_id: &str,
+) -> Result<bool> {
+    Ok(subject_ready(ctx, receipt)?.is_ok()
+        && final_contract(ctx, receipt, subject)?.3 == settlement_id)
+}
+
+/// Returns the unknown charge of `settlement_id` after a refusal confirmed
+/// before any provider process started; nothing else is ever released.
+pub(crate) fn release_final_review(
+    ctx: &Context<'_>,
+    receipt: &Value,
+    settlement_id: &str,
+) -> Result<()> {
+    let owner = value::text(receipt, "owner_id");
+    let _lock = ctx.lock(PROGRESS)?;
+    let rows = ctx.rows(PROGRESS)?;
+    let reservation = Reservation::fold(&rows, owner)?
+        .ok_or_else(|| Error::new(3, "final review allowance reservation missing"))?;
+    ctx.append(PROGRESS, &reservation.release_row(settlement_id)?)
 }
 
 /// Reconciles the consumed allowance once; unknown is a replay no-op.

@@ -21,6 +21,8 @@ use std::collections::BTreeSet;
 pub const VERSION: u64 = 1;
 pub const RESERVED: &str = "autopilot-final-review-allowance-reserved";
 pub const SETTLED: &str = "autopilot-final-review-allowance-settled";
+/// Settlement outcome that returns an unknown charge before any spawn.
+const RELEASED: &str = "released";
 /// Served families `candidate_review::model_family` can prove.
 pub const FAMILIES: [&str; 3] = ["anthropic", "google", "openai"];
 const MAX_UNITS: u64 = 1000;
@@ -307,17 +309,21 @@ impl Reservation {
                     let reservation = current
                         .as_mut()
                         .ok_or_else(|| conflict("final review settlement has no reservation"))?;
-                    let settlement = Settlement {
-                        settlement_id: value::text(row, "settlement_id").into(),
-                        outcome: Outcome::parse(value::text(row, "outcome"))?,
-                    };
+                    let settlement_id = value::text(row, "settlement_id");
                     require(
                         row["schema"] == 1
                             && row["contract_sha256"] == reservation.contract_sha256
-                            && value::id(&settlement.settlement_id, 160),
+                            && value::id(settlement_id, 160),
                         "malformed final review settlement",
                     )?;
-                    reservation.settle(settlement)?;
+                    if row["outcome"] == RELEASED {
+                        reservation.release(settlement_id)?;
+                    } else {
+                        reservation.settle(Settlement {
+                            settlement_id: settlement_id.into(),
+                            outcome: Outcome::parse(value::text(row, "outcome"))?,
+                        })?;
+                    }
                 }
                 _ => {}
             }
@@ -386,6 +392,30 @@ impl Reservation {
             .admit_final_review(usage)
             .map_err(|d| conflict(d.code()))?;
         reserve_row(next, Some(supersedes))
+    }
+
+    /// Clears an unknown charge of exactly this review. Only a refusal
+    /// confirmed before any provider process started may release it.
+    fn release(&mut self, settlement_id: &str) -> Result<()> {
+        require(
+            self.settlement.as_ref().is_some_and(|prior| {
+                prior.settlement_id == settlement_id && prior.outcome == Outcome::Unknown
+            }),
+            "only an unknown charge of the same final review is released",
+        )?;
+        self.settlement = None;
+        Ok(())
+    }
+
+    /// Row releasing the unknown charge of `settlement_id` after a confirmed
+    /// pre-spawn refusal; a passed, blocked or other charge is refused.
+    pub fn release_row(&self, settlement_id: &str) -> Result<Value> {
+        self.clone().release(settlement_id)?;
+        Ok(
+            json!({"schema":1,"kind":SETTLED,"owner_id":self.contract.owner_id,
+            "contract_sha256":self.contract_sha256,"settlement_id":settlement_id,
+            "outcome":RELEASED,"ts":value::now()}),
+        )
     }
 
     /// Row to append for the final review settlement, or `None` on replay.
@@ -653,6 +683,19 @@ mod tests {
             Some(r.clone())
         );
         assert!(r.settle_row("final_1", Outcome::Blocked).is_err());
+        // Only an unknown charge of the same review is released.
+        assert!(r.release_row("final_1").is_err());
+        let (mut fresh, f) = bound(&c);
+        assert!(f.release_row("final_1").is_err());
+        fresh.push(f.settle_row("final_1", Outcome::Unknown).unwrap().unwrap());
+        let f = Reservation::fold(&fresh, "ap_fixture").unwrap().unwrap();
+        assert!(f.release_row("final_2").is_err());
+        fresh.push(f.release_row("final_1").unwrap());
+        let f = Reservation::fold(&fresh, "ap_fixture").unwrap().unwrap();
+        assert_eq!(f.settlement, None);
+        // A duplicated release row no longer finds its unknown charge.
+        fresh.push(fresh.last().unwrap().clone());
+        assert!(Reservation::fold(&fresh, "ap_fixture").is_err());
         // A reviewer family shared with any actual writer is refused.
         let (_, google) = bound(&contract(4, 1, &["google"]));
         let shared = Usage {

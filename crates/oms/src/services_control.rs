@@ -330,9 +330,6 @@ fn text_of(value: &Value, key: &str) -> String {
         .to_owned()
 }
 
-/// Read-only enumeration request for a strict shadow route. The legacy launch
-/// already sends this task to its provider, so that provider is the only
-/// approved data destination; nothing here widens access.
 /// Providers whose bound read-only review tuple the RT-01 path can pin at
 /// spawn: Codex and Claude on a registered account, Antigravity on its fixed
 /// provider default.
@@ -365,7 +362,6 @@ fn bound_review_launch(
     };
     if !id_ok(request.operation_id)
         || request.selector.is_empty()
-        || request.effort.is_empty()
         || request.base.is_empty()
         || request.verify.is_empty()
         || request.wall.is_zero()
@@ -398,9 +394,11 @@ fn bound_review_launch(
         provider.into(),
         "--model".into(),
         request.selector.into(),
-        "--reasoning-effort".into(),
-        request.effort.into(),
     ];
+    // A fixed-effort reviewer carries no effort, so none is requested.
+    if !request.effort.is_empty() {
+        args.extend(["--reasoning-effort".into(), request.effort.into()]);
+    }
     if pinned.is_some() {
         args.extend(["--account".into(), request.account.into()]);
     }
@@ -436,32 +434,41 @@ fn bound_review_launch(
     Ok((args, environment))
 }
 
-/// The gate exit stands only when the retained verdict file agrees with it;
-/// a refusal or lost run that still exits 0 or 1 is an unknown outcome.
-fn bound_review_verdict(repo: &Path, artifact_dir: &str, code: i32) -> i32 {
-    if code != 0 && code != 1 {
-        return code;
+/// The producer recomputes the tuple digest from its own route resolution
+/// and refuses a mismatch after the charge, so it is compared before.
+fn bound_review_route_matches(
+    source: &Path,
+    request: &oms_command_autonomy::BoundReviewRequest<'_>,
+) -> Result<(), String> {
+    let route = oms_command_peer::providers::resolve_route(
+        source,
+        request.provider,
+        request.selector,
+        request.effort,
+        "reviewer",
+    )
+    .map_err(|e| format!("bound reviewer route unavailable: {}", e.message))?;
+    let pinned = request.provider != "antigravity";
+    let digest = |provider: &str, model: &str, effort: &str| {
+        oms_command_peer::providers::bound_tuple_sha256(
+            provider,
+            model,
+            effort,
+            "read",
+            pinned.then_some(request.account),
+        )
+    };
+    if digest(&route.provider, &route.model, &route.effort)
+        != digest(request.provider, request.selector, request.effort)
+    {
+        return Err("the review producer would resolve a different tuple".into());
     }
-    let directory = repo.join(artifact_dir);
-    let mut overall = std::fs::read_dir(&directory)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with("_verdicts-") && n.ends_with(".json"))
-        })
-        .filter_map(|entry| std::fs::read(entry.path()).ok())
-        .filter_map(|raw| serde_json::from_slice::<Value>(&raw).ok())
-        .map(|verdict| verdict["overall"].as_i64());
-    match (overall.next(), overall.next()) {
-        (Some(Some(found)), None) if found == i64::from(code) => code,
-        _ => 2,
-    }
+    Ok(())
 }
 
+/// Read-only enumeration request for a strict shadow route. The legacy launch
+/// already sends this task to its provider, so that provider is the only
+/// approved data destination; nothing here widens access.
 fn strict_enumeration_request(
     request: &oms_command_autonomy::StrictRouteRequest<'_>,
 ) -> oms_panel_core::routing::EnumerationRequest {
@@ -475,7 +482,68 @@ fn strict_enumeration_request(
     enumeration.pins.provider = Some(provider.clone());
     enumeration.pins.account = request.account.map(str::to_owned);
     enumeration.data_destinations = Some([provider.clone()].into());
+    if let Some(family) = request.pinned_family {
+        enumeration.verified_families.insert(
+            format!("{provider}:{}", request.route.primary),
+            family.into(),
+        );
+    }
     enumeration
+}
+/// The exact bound mixed tuple by its approved entry and pinned account. An
+/// independent (reviewer) tuple carries its pinned family and is judged
+/// against every verified writer route; each must bind the same route.
+fn bound_mixed_route(
+    policy: &oms_panel_core::routing::Policy,
+    request: &oms_command_autonomy::services::MixedRouteRequest<'_>,
+    inputs: &oms_panel_core::routing::RoutingInputs,
+    now: u64,
+) -> Result<Value, String> {
+    use oms_panel_core::routing::{EnumerationRequest, INDEPENDENT, StrictRoute};
+    let mut enumeration =
+        EnumerationRequest::new(request.provider, request.role, request.access, now);
+    enumeration.pins.provider = Some(request.provider.into());
+    enumeration.pins.account = Some(request.account.into());
+    enumeration.data_destinations = Some(request.destinations.iter().cloned().collect());
+    let resolve = match request.access {
+        "write" => StrictRoute::resolve_bound_writer,
+        "read" => StrictRoute::resolve_bound_reader,
+        _ => return Err("mixed route access must be read or write".into()),
+    };
+    let judged: Vec<Option<(String, String)>> = if INDEPENDENT.contains(&request.role) {
+        let family = request
+            .pinned_family
+            .ok_or("an independent mixed tuple needs its pinned family")?;
+        if request.judged_writers.is_empty() {
+            return Err("an independent mixed tuple needs its judged writers".into());
+        }
+        enumeration.verified_families.insert(
+            format!("{}:{}", request.provider, request.selector),
+            family.into(),
+        );
+        request.judged_writers.iter().cloned().map(Some).collect()
+    } else {
+        vec![None]
+    };
+    let mut bound: Option<Value> = None;
+    for writer in judged {
+        let mut inputs = inputs.clone();
+        inputs.writer = writer;
+        let route = resolve(
+            policy,
+            &enumeration,
+            &inputs,
+            request.entry_id,
+            request.account,
+        )
+        .map_err(|e| e.message)?;
+        let route = serde_json::to_value(route).map_err(|_| "invalid mixed route".to_owned())?;
+        if bound.as_ref().is_some_and(|b| *b != route) {
+            return Err("the mixed tuple binds a different route per judged writer".into());
+        }
+        bound = Some(route);
+    }
+    bound.ok_or_else(|| "no mixed route resolved".into())
 }
 /// Identify the strict route of an already resolved legacy route; every
 /// refusal is kept as an unresolved reason, never a reselection.
@@ -1042,6 +1110,25 @@ impl<'a> ControlServices<'a> {
             inputs.catalogs.insert(provider.into(), models);
         }
         Ok(inputs)
+    }
+    /// The exact bound review launch, spawn-free: the native producer, the
+    /// registered account and the tuple digest the producer will recompute
+    /// from its own route resolution must all agree.
+    fn bound_review_command(
+        &self,
+        request: &oms_command_autonomy::BoundReviewRequest<'_>,
+    ) -> Result<(Vec<OsString>, Environment), String> {
+        if self.native.is_empty() || !native_verb("peer-review") {
+            return Err("no native review command prefix".into());
+        }
+        let accounts = oms_panel_core::routing::Accounts::configured().map_err(|e| e.message)?;
+        let launch = bound_review_launch(
+            request,
+            accounts.as_ref(),
+            std::env::var_os(oms_command_peer::providers::BOUND_ACCOUNT_ENV).is_some(),
+        )?;
+        bound_review_route_matches(&self.source, request)?;
+        Ok(launch)
     }
     fn run_supervised(
         &self,
@@ -1638,35 +1725,8 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let mut enumeration = oms_panel_core::routing::EnumerationRequest::new(
-            request.provider,
-            request.role,
-            request.access,
-            now,
-        );
-        enumeration.pins.provider = Some(request.provider.into());
-        enumeration.pins.account = Some(request.account.into());
-        enumeration.data_destinations = Some(request.destinations.iter().cloned().collect());
-        let resolve = match request.access {
-            "write" => oms_panel_core::routing::StrictRoute::resolve_bound_writer,
-            "read" => oms_panel_core::routing::StrictRoute::resolve_bound_reader,
-            _ => {
-                return Err(autonomy_error(
-                    2,
-                    "mixed route access must be read or write",
-                ));
-            }
-        };
         let inputs = self.strict_inputs(repo, request.provider, interrupted)?;
-        let route = resolve(
-            &policy,
-            &enumeration,
-            &inputs,
-            request.entry_id,
-            request.account,
-        )
-        .map_err(|e| autonomy_error(2, e.message))?;
-        serde_json::to_value(route).map_err(|_| autonomy_error(2, "invalid mixed writer route"))
+        bound_mixed_route(&policy, request, &inputs, now).map_err(|e| autonomy_error(2, e))
     }
     fn bound_review_preflight(
         &self,
@@ -1676,46 +1736,30 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
         if interrupted.load(Ordering::Acquire) {
             return Err(autonomy_error(130, "interrupted"));
         }
-        // `invoke` refuses these too, but only after the charge.
-        if self.native.is_empty() || !native_verb("peer-review") {
-            return Ok(Err("no native review command prefix".into()));
-        }
-        let accounts = oms_panel_core::routing::Accounts::configured()
-            .map_err(|e| autonomy_error(2, e.message))?;
-        Ok(bound_review_launch(
-            request,
-            accounts.as_ref(),
-            std::env::var_os(oms_command_peer::providers::BOUND_ACCOUNT_ENV).is_some(),
-        )
-        .map(drop))
+        Ok(self.bound_review_command(request).map(drop))
     }
     /// Runs the existing gate review producer under the RT-01 bound-tuple
     /// binding: peer launches the exact tuple and registered account home
-    /// verbatim or sends nothing. Any failure here is an unknown outcome.
+    /// verbatim or sends nothing. A refusal before the child is invoked is
+    /// confirmed not started; every later failure is an unknown outcome.
     fn bound_review(
         &self,
         request: &oms_command_autonomy::BoundReviewRequest<'_>,
         interrupted: &AtomicBool,
-    ) -> oms_command_autonomy::Result<oms_command_autonomy::CommandResult> {
-        let accounts = oms_panel_core::routing::Accounts::configured()
-            .map_err(|e| autonomy_error(2, e.message))?;
-        let (args, environment) = bound_review_launch(
-            request,
-            accounts.as_ref(),
-            std::env::var_os(oms_command_peer::providers::BOUND_ACCOUNT_ENV).is_some(),
-        )
-        .map_err(|reason| autonomy_error(2, reason))?;
+    ) -> oms_command_autonomy::Result<oms_command_autonomy::BoundReviewRun> {
+        use oms_command_autonomy::BoundReviewRun;
+        if interrupted.load(Ordering::Acquire) {
+            return Ok(BoundReviewRun::NotStarted("interrupted".into()));
+        }
+        let (args, environment) = match self.bound_review_command(request) {
+            Ok(launch) => launch,
+            Err(reason) => return Ok(BoundReviewRun::NotStarted(reason)),
+        };
         let mut command = oms_command_autonomy::Invocation::new("peer-review", request.repo, args);
         command.wall = request.wall;
         command.environment = environment;
-        let (code, stdout, mut stderr) = self.invoke(&command, interrupted)?;
-        let checked = bound_review_verdict(request.repo, request.artifact_dir, code);
-        if checked != code {
-            stderr.extend_from_slice(
-                b"\nautopilot: bound review exit is not backed by its retained verdict\n",
-            );
-        }
-        Ok((checked, stdout, stderr))
+        self.invoke(&command, interrupted)
+            .map(BoundReviewRun::Exited)
     }
     fn strict_route_preflight(
         &self,
@@ -5746,11 +5790,10 @@ mod tests {
     }
 
     /// The production bound review producer pins the exact read tuple and
-    /// registered account home through the RT-01 markers, refuses what it
-    /// cannot pin before any spawn, and trusts a gate exit only with its
-    /// retained verdict.
+    /// registered account home through the RT-01 markers and refuses what it
+    /// cannot pin before any spawn.
     #[test]
-    fn bound_review_launch_pins_the_reserved_tuple_and_checks_the_verdict() {
+    fn bound_review_launch_pins_the_reserved_tuple() {
         use oms_command_peer::providers::{
             BOUND_ACCOUNT_ENV, BOUND_TUPLE_ENV, account_home_sha256, bound_tuple_sha256,
         };
@@ -5760,7 +5803,6 @@ mod tests {
         let request = oms_command_autonomy::BoundReviewRequest {
             repo: repo.path(),
             operation_id: "final_a_b",
-            entry_id: "gpt-high",
             provider: "codex",
             selector: "gpt-5.5",
             effort: "high",
@@ -5797,7 +5839,10 @@ mod tests {
             assert!(has(pair), "{pair:?} in {args:?}");
         }
         assert!(args.iter().any(|a| a == "--gate"));
-        let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        let get_in = |env: &[(OsString, OsString)], key: &str| {
+            env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+        let get = |key: &str| get_in(&env, key);
         assert_eq!(
             get(BOUND_TUPLE_ENV),
             Some(bound_tuple_sha256("codex", "gpt-5.5", "high", "read", Some("work")).into())
@@ -5849,30 +5894,49 @@ mod tests {
             )
             .is_err()
         );
-        // A gate exit stands only with one agreeing retained verdict.
-        let dir = repo.path().join(request.artifact_dir);
+        // A fixed-effort reviewer requests no effort and digests none.
+        let fixed = oms_command_autonomy::BoundReviewRequest {
+            selector: "gemini-pro-orchestrator",
+            effort: "",
+            ..agy
+        };
+        let (args, env) = bound_review_launch(&fixed, None, false).unwrap();
+        assert!(!args.iter().any(|a| a == "--reasoning-effort"));
+        // The producer's own route resolution digests the same tuple.
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (provider, selector, effort, account) in [
+            ("codex", "gpt-6.1-terra", "medium", "work"),
+            ("claude", "claude-opus-5-5", "medium", "work"),
+            ("antigravity", "gemini-pro-orchestrator", "", fixed.account),
+            ("antigravity", "gemini-4-carbon-high", "", fixed.account),
+            ("antigravity", "gemini-4-carbon-high", "high", fixed.account),
+        ] {
+            let tuple = oms_command_autonomy::BoundReviewRequest {
+                provider,
+                selector,
+                effort,
+                account,
+                ..request
+            };
+            assert_eq!(
+                bound_review_route_matches(&source, &tuple),
+                Ok(()),
+                "{provider} {selector} {effort:?}"
+            );
+        }
+        // A tuple the producer's route resolution refuses holds before the
+        // charge instead of after it.
+        let refused = oms_command_autonomy::BoundReviewRequest {
+            effort: "extreme",
+            ..request
+        };
+        assert!(bound_review_route_matches(&source, &refused).is_err());
         assert_eq!(
-            bound_review_verdict(repo.path(), request.artifact_dir, 0),
-            2
-        );
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("_verdicts-r1.json"), br#"{"overall":1}"#).unwrap();
-        assert_eq!(
-            bound_review_verdict(repo.path(), request.artifact_dir, 0),
-            2
-        );
-        assert_eq!(
-            bound_review_verdict(repo.path(), request.artifact_dir, 1),
-            1
-        );
-        assert_eq!(
-            bound_review_verdict(repo.path(), request.artifact_dir, 124),
-            124
-        );
-        std::fs::write(dir.join("_verdicts-r2.json"), br#"{"overall":1}"#).unwrap();
-        assert_eq!(
-            bound_review_verdict(repo.path(), request.artifact_dir, 1),
-            2
+            get_in(&env, BOUND_TUPLE_ENV),
+            Some(
+                bound_tuple_sha256("antigravity", "gemini-pro-orchestrator", "", "read", None)
+                    .into()
+            )
         );
     }
 
@@ -6058,6 +6122,7 @@ mod tests {
                 route: &policy_route,
                 account: Some("seat"),
                 judged_writer: None,
+                pinned_family: None,
             };
             assert_eq!(
                 svc.resolve_strict_route(dir, &request, &stop).unwrap(),
@@ -6094,6 +6159,7 @@ mod tests {
                 route: &legacy,
                 account: Some("seat"),
                 judged_writer: None,
+                pinned_family: None,
             };
             let shadow = svc
                 .resolve_strict_route(source.path(), &request, &stop)
@@ -6173,6 +6239,7 @@ mod tests {
             route: &terra,
             account: None,
             judged_writer: None,
+            pinned_family: None,
         };
         assert_eq!(
             strict_control
@@ -6245,6 +6312,7 @@ mod tests {
                 route,
                 account: Some("seat"),
                 judged_writer: None,
+                pinned_family: None,
             };
             let mut enumeration = strict_enumeration_request(&request);
             enumeration.now = now;
@@ -6419,6 +6487,145 @@ mod tests {
             pinned(&model_route("antigravity", "gemini-4-argon", "high")),
             StrictRouteShadow::Unresolved("strict_entry_unmatched".into())
         );
+
+        // A frozen read-only reviewer of each provider is judged against
+        // every verified writer under its pinned family, through both the
+        // bound mixed route and the strict shadow route the controller uses.
+        let terra_writer = ("codex".to_owned(), "gpt-6.1-terra".to_owned());
+        let opus_writer = ("claude".to_owned(), "claude-opus-5-5".to_owned());
+        let both = [terra_writer.clone(), opus_writer.clone()];
+        let mut reviewing = strict_policy.clone();
+        reviewing["roles"]["reviewer"]["tier"] = "routine".into();
+        let mut phase2 = reviewing.clone();
+        phase2["profile"] = "phase2".into();
+        let policy =
+            oms_panel_core::routing::Policy::parse(reviewing.to_string().as_bytes()).unwrap();
+        for (entry, provider, selector, effort, family, writers) in [
+            (
+                "terra",
+                "codex",
+                "gpt-6.1-terra",
+                "medium",
+                "openai",
+                &both[1..],
+            ),
+            (
+                "opus",
+                "claude",
+                "claude-opus-5-5",
+                "medium",
+                "anthropic",
+                &both[..1],
+            ),
+            (
+                "orchestrator",
+                "antigravity",
+                "gemini-pro-orchestrator",
+                "",
+                "google",
+                &both[..],
+            ),
+        ] {
+            let destinations = [provider.to_owned()];
+            let mut request = oms_command_autonomy::services::MixedRouteRequest {
+                entry_id: entry,
+                provider,
+                selector,
+                effort,
+                account: "seat",
+                role: "reviewer",
+                access: "read",
+                destinations: &destinations,
+                judged_writers: writers,
+                pinned_family: Some(family),
+            };
+            let bound = bound_mixed_route(&policy, &request, &inputs, now)
+                .unwrap_or_else(|e| panic!("{provider} reviewer: {e}"));
+            assert_eq!(bound["resolved"]["model"], selector);
+            assert_eq!(bound["resolved"]["access"], "read");
+            assert_eq!(bound["resolved"]["account"], "seat");
+            let expected_effort = if effort.is_empty() {
+                Value::Null
+            } else {
+                effort.into()
+            };
+            assert_eq!(bound["resolved"]["effort"], expected_effort);
+            let route = model_route(provider, selector, effort);
+            for writer in writers {
+                let strict = StrictRouteRequest {
+                    role: "reviewer",
+                    route: &route,
+                    account: Some("seat"),
+                    judged_writer: Some((&writer.0, &writer.1)),
+                    pinned_family: Some(family),
+                };
+                let mut enumeration = strict_enumeration_request(&strict);
+                enumeration.now = now;
+                let mut judged = inputs.clone();
+                judged.writer = Some(writer.clone());
+                let shadow = strict_shadow_route(&policy, &enumeration, &judged, &route);
+                assert!(
+                    matches!(&shadow, StrictRouteShadow::Resolved(v) if v["resolved"]["model"] == selector),
+                    "{provider} reviewer: {shadow:?}"
+                );
+                // Without the pinned family the reviewer stays unverified.
+                let mut unpinned = enumeration.clone();
+                unpinned.verified_families.clear();
+                assert!(matches!(
+                    strict_shadow_route(&policy, &unpinned, &judged, &route),
+                    StrictRouteShadow::Unresolved(_)
+                ));
+            }
+            // No pinned family, no judged writer or a writer of the
+            // reviewer's own family never binds.
+            request.pinned_family = None;
+            assert!(bound_mixed_route(&policy, &request, &inputs, now).is_err());
+            request.pinned_family = Some(family);
+            request.judged_writers = &[];
+            assert!(bound_mixed_route(&policy, &request, &inputs, now).is_err());
+            let own = [(provider.to_owned(), selector.to_owned())];
+            request.judged_writers = &own;
+            assert!(bound_mixed_route(&policy, &request, &inputs, now).is_err());
+        }
+        // Under the Phase 2 profile an unregistered Antigravity reviewer
+        // binds its provider default, the one account its launch accepts.
+        let phase2 = oms_panel_core::routing::Policy::parse(phase2.to_string().as_bytes()).unwrap();
+        let mut unregistered = inputs.clone();
+        if let Some(accounts) = unregistered.accounts.as_mut() {
+            accounts.providers.remove("antigravity");
+        }
+        let default = oms_panel_core::routing::PROVIDER_DEFAULT_ACCOUNT;
+        let destinations = ["antigravity".to_owned()];
+        let request = oms_command_autonomy::services::MixedRouteRequest {
+            entry_id: "orchestrator",
+            provider: "antigravity",
+            selector: "gemini-pro-orchestrator",
+            effort: "",
+            account: default,
+            role: "reviewer",
+            access: "read",
+            destinations: &destinations,
+            judged_writers: &both,
+            pinned_family: Some("google"),
+        };
+        let bound = bound_mixed_route(&phase2, &request, &unregistered, now).unwrap();
+        assert_eq!(bound["resolved"]["account"], default);
+        assert_eq!(bound["resolved"]["effort"], Value::Null);
+        let launch = oms_command_autonomy::BoundReviewRequest {
+            repo: strict_source.path(),
+            operation_id: "final_a_b",
+            provider: "antigravity",
+            selector: "gemini-pro-orchestrator",
+            effort: "",
+            account: default,
+            base: "abc",
+            verify: "true",
+            artifact_dir: ".oms/artifacts/autopilot-review-final_a_b",
+            covers: &[],
+            wall: Duration::from_secs(90),
+            environment: &[],
+        };
+        assert!(bound_review_launch(&launch, None, false).is_ok());
 
         stop.store(true, Ordering::Release);
         assert_eq!(
