@@ -885,6 +885,56 @@ fn reapply_on_drift(
     fs::write(plan_path, &owned).unwrap();
     git(r, &["reset", "-q", "--hard", &old_base]);
 
+    // `make check` names no file, yet drift touching the Makefile it reads is
+    // a verification surface: no re-admission, and the requeue records why.
+    let mut make = json::parse(&owned).unwrap();
+    let mut make_tasks = make.get("tasks").clone();
+    let mut make_task = make_tasks.get("t1").clone();
+    make_task.set("verify", json::string("make check")).unwrap();
+    make_tasks.set("t1", make_task).unwrap();
+    make.set("tasks", make_tasks).unwrap();
+    let make = json::encoded(&make).unwrap();
+    fs::write(plan_path, &make).unwrap();
+    let make_candidate = expected_candidate(&plan, "t1").unwrap();
+    fs::write(r.join("Makefile"), "check:\n\ttrue\n").unwrap();
+    git(r, &["add", "Makefile"]);
+    git(r, &["commit", "-qm", "makefile drift"]);
+    let reason = plan
+        .readmit_candidate_on_base(make_candidate.evidence(), &head(), &reference)
+        .unwrap();
+    assert_eq!(reason, Err("verifier-drift"));
+    assert_eq!(fs::read(plan_path).unwrap(), make);
+    plan.requeue_candidate_on_base(make_candidate.evidence(), &head(), &reference, reason.err())
+        .unwrap();
+    let requeued = plan.load().unwrap().task("t1").unwrap().clone();
+    assert_eq!(requeued.text("state"), "ready");
+    let last = requeued.get("history").array().unwrap().last().unwrap();
+    assert_eq!(last.text("reason"), "verifier-drift");
+    fs::write(plan_path, &owned).unwrap();
+    git(r, &["reset", "-q", "--hard", &old_base]);
+
+    // An unprovable drift inventory (here a drift tree Git cannot read) does
+    // not park: nothing is re-admitted and the ordinary requeue records why.
+    fs::write(r.join("b.txt"), "drift").unwrap();
+    git(r, &["add", "b.txt"]);
+    git(r, &["commit", "-qm", "unreadable drift"]);
+    let tree = plan.git().text(&["rev-parse", "HEAD^{tree}"]).unwrap();
+    let object = r.join(".git/objects").join(&tree[..2]).join(&tree[2..]);
+    let bytes = fs::read(&object).unwrap();
+    fs::remove_file(&object).unwrap();
+    let reason = readmit(&head()).unwrap();
+    fs::write(&object, bytes).unwrap();
+    assert_eq!(reason, Err("verifier-drift-unproven"));
+    assert_eq!(fs::read(plan_path).unwrap(), owned);
+    plan.requeue_candidate_on_base(old.evidence(), &head(), &reference, reason.err())
+        .unwrap();
+    let requeued = plan.load().unwrap().task("t1").unwrap().clone();
+    assert_eq!(requeued.text("state"), "ready");
+    let last = requeued.get("history").array().unwrap().last().unwrap();
+    assert_eq!(last.text("reason"), "verifier-drift-unproven");
+    fs::write(plan_path, &owned).unwrap();
+    git(r, &["reset", "-q", "--hard", &old_base]);
+
     // Clean drift: a fresh candidate identity linked to the original. An
     // outcome for the original bytes without its proof fails closed first.
     fs::write(r.join("b.txt"), "drift").unwrap();

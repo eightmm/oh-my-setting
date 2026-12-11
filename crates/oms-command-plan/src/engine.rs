@@ -1191,7 +1191,8 @@ impl<'a> Plan<'a> {
     /// in Review on its lease under a fresh candidate identity that links the
     /// original; no earlier review proof can select it. `Ok(Err(reason))`
     /// means nothing changed: the lease was already re-admitted or repaired,
-    /// drift touched a file the frozen verifier names, or the apply or scope
+    /// drift touched a file the frozen verifier names or a verification
+    /// surface, the drift inventory was unprovable, or the apply or scope
     /// proof failed, so the caller keeps the ordinary base refresh.
     pub fn readmit_candidate_on_base(
         &self,

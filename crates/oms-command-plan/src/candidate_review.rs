@@ -619,27 +619,38 @@ pub(crate) fn reapply_record(
     // The original verification ran the frozen verifier's files as they were
     // on the old base. Drift touching any of them would make the fresh gate run
     // different verifier bytes, so this holds even with verifier-change consent
-    // (which covers only the candidate's own patch).
+    // (which covers only the candidate's own patch). Command words cannot
+    // name implicit inputs (`make check` reads `Makefile`), so the shared
+    // verification-surface classifier applies too. An unprovable inventory
+    // re-admits nothing; the caller's bounded requeue takes over.
     let old_base = expected.value.text("base_sha");
-    let named = verifier_paths(expected.task.text("verify"), &source.context.execution_repo)?;
-    let drift = source.git().run(&[
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-renames",
-        "--name-only",
-        "-z",
-        old_base,
-        base,
-        "--",
-    ])?;
+    let inventory = verifier_paths(expected.task.text("verify"), &source.context.execution_repo)
+        .and_then(|named| {
+            let drift = source.git().run(&[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                old_base,
+                base,
+                "--",
+            ])?;
+            Ok((named, drift))
+        });
+    let Ok((named, drift)) = inventory else {
+        return Ok(Err("verifier-drift-unproven"));
+    };
     if drift.split(|byte| *byte == 0).any(|raw| {
         let path = Path::new(std::ffi::OsStr::from_bytes(raw));
         // A bare `.` names no file; an empty prefix would match every path.
+        // A path the classifier cannot read (non-UTF-8) counts as a surface.
         !raw.is_empty()
-            && named
-                .iter()
-                .any(|verifier| !verifier.as_os_str().is_empty() && path.starts_with(verifier))
+            && (std::str::from_utf8(raw).ok().is_none_or(verifier_surface)
+                || named
+                    .iter()
+                    .any(|verifier| !verifier.as_os_str().is_empty() && path.starts_with(verifier)))
     }) {
         return Ok(Err("verifier-drift"));
     }
