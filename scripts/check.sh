@@ -10,6 +10,10 @@ umask 022
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 
+# shellcheck source=scripts/lib/cargo-target-lock.sh
+. "$ROOT/scripts/lib/cargo-target-lock.sh"
+oms_cargo_jobs_defaults
+
 # Report-only prerequisite check: prints and exits before any runtime dir,
 # lease, install, or build is created.
 if [ "${1:-}" = --preflight ]; then
