@@ -28,6 +28,15 @@
 //! ([`SERVED_UNPROVABLE`]), so it never consumes budget or holds later
 //! writers; the spawn guard stays as defense in depth.
 //! Records hold account and endpoint labels only, never credentials.
+//!
+//! The whole-goal final review is charged once, then dispatched with the
+//! account home its preflight checked, and settles only from evidence joined
+//! to that call (`charged_review`). Accepted conservative residuals:
+//! a deterministic refusal raised inside the `peer-review` child (after the
+//! controller invoked it) keeps the allowance consumed and the outcome held
+//! as [`REVIEW_UNKNOWN`], never success and never zero cost.
+//! An interrupted or failed release of a confirmed pre-spawn refusal likewise
+//! leaves the charge consumed and held as unknown; it is never resent.
 use crate::review_allowance::{Author, Claim, Contract, Reservation, Role, Usage};
 use crate::storage::{Context, PROGRESS};
 use crate::{Error, ModelRoute, Result, StrictRouteRequest, StrictRouteShadow, require, value};
@@ -1455,6 +1464,48 @@ pub(crate) fn subject_current(
 ) -> Result<bool> {
     Ok(subject_ready(ctx, receipt)?.is_ok()
         && final_contract(ctx, receipt, subject)?.3 == settlement_id)
+}
+
+/// A verdict settles only the charged call: the verdict's single seat and
+/// the per-seat index row the producer wrote for it carry this dispatch's
+/// operation id (`settlement_id`) and the reserved reviewer's provider and
+/// exact selector. A matching verdict another invocation left in the
+/// directory, or a producer that sent no reviewer call, never settles it.
+pub(crate) fn charged_review(
+    ctx: &Context<'_>,
+    packet: &Value,
+    settlement_id: &str,
+    reviewer: &Tuple,
+) -> Result<()> {
+    let run = value::text(packet, "run");
+    let seats = packet["verdict"]["seats"].as_array().map(Vec::as_slice);
+    let artifact = match seats {
+        Some([seat]) if seat["provider"] == reviewer.provider.as_str() => {
+            value::text(seat, "artifact")
+        }
+        _ => "",
+    };
+    let index = ctx
+        .source
+        .read(".oms/artifacts/index.jsonl", crate::storage::MAX_LEDGER)?;
+    let rows = index
+        .split(|b| *b == b'\n')
+        .filter(|b| !b.is_empty())
+        .map(value::parse)
+        .collect::<Result<Vec<_>>>()?;
+    let calls = rows
+        .iter()
+        .filter(|r| r["kind"] == "review" && r["run"] == run && r["operation_id"] == settlement_id)
+        .collect::<Vec<_>>();
+    require(
+        !artifact.is_empty()
+            && matches!(calls.as_slice(), [call]
+                if call["provider"] == reviewer.provider.as_str()
+                    && call["model"] == reviewer.selector.as_str()
+                    && std::path::Path::new(value::text(call, "artifact")).file_name()
+                        == Some(std::ffi::OsStr::new(artifact))),
+        "review verdict is not backed by this charged reviewer call",
+    )
 }
 
 /// Returns the unknown charge of `settlement_id` after a refusal confirmed

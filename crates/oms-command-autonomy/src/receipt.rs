@@ -2217,37 +2217,43 @@ fn mixed_review_once(
         wall: wall.outer(),
         environment: &environment,
     };
-    match ctx
+    let account_home = match ctx
         .services
         .bound_review_preflight(&request, ctx.interrupted)
     {
-        Ok(Ok(())) => {}
+        Ok(Ok(home)) => home,
         Ok(Err(reason)) => return held(REVIEW_UNBOUND, &reason),
         Err(e) if e.code == 130 => return Err(e),
         Err(e) => return held(REVIEW_UNBOUND, &e.message),
-    }
+    };
     if let Some(other) = crate::mixed::consume_final_review(ctx, row, &subject, &id, &writers)? {
         return replay(other);
     }
-    let (code, stdout, stderr) = match ctx.services.bound_review(&request, ctx.interrupted) {
-        Ok(crate::BoundReviewRun::NotStarted(reason)) => {
-            crate::mixed::release_final_review(ctx, row, &id)?;
-            if ctx.interrupted.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(Error::new(130, "interrupted"));
+    let (code, stdout, stderr) =
+        match ctx
+            .services
+            .bound_review(&request, account_home.as_deref(), ctx.interrupted)
+        {
+            Ok(crate::BoundReviewRun::NotStarted(reason)) => {
+                crate::mixed::release_final_review(ctx, row, &id)?;
+                if ctx.interrupted.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(Error::new(130, "interrupted"));
+                }
+                return held(REVIEW_RELEASED, &reason);
             }
-            return held(REVIEW_RELEASED, &reason);
-        }
-        Ok(crate::BoundReviewRun::Exited(result)) => result,
-        Err(e) if e.code == 130 => return Err(e),
-        Err(e) => return Err(unknown(&e.message)),
-    };
+            Ok(crate::BoundReviewRun::Exited(result)) => result,
+            Err(e) if e.code == 130 => return Err(e),
+            Err(e) => return Err(unknown(&e.message)),
+        };
     if code != 0 && code != 1 {
         return Err(unknown(&format!("producer exit {code}")));
     }
     // A verdict settles only with its retained evidence, for the exact
     // clean subject that was charged.
     match adaptive::review_evidence(ctx, row, &directory, code, command)
-        .and_then(|_| crate::mixed::subject_current(ctx, row, &subject, &id))
+        .and_then(|reference| adaptive::evidence(ctx, &reference))
+        .and_then(|packet| crate::mixed::charged_review(ctx, &packet, &id, &reviewer))
+        .and_then(|()| crate::mixed::subject_current(ctx, row, &subject, &id))
     {
         Ok(true) => {}
         Ok(false) => return Err(unknown("the review subject changed during the review")),
@@ -4032,7 +4038,8 @@ mod tests {
     }
     /// Mode 0600: a group-writable file would need a host account proof the test has none of.
     /// The retained gate evidence `peer-review --gate` writes for one run:
-    /// scope, verdict, verifier receipt and canonical index rows.
+    /// scope, verdict, verifier receipt and canonical index rows, plus the
+    /// one seat call `(operation id, provider, model)` it records.
     fn review_artifacts(
         repo: &Path,
         directory: &str,
@@ -4040,6 +4047,7 @@ mod tests {
         base: &str,
         exit: i32,
         command: &str,
+        (operation, provider, model): (&str, &str, &str),
     ) -> Value {
         use std::io::Write;
         std::fs::create_dir_all(repo.join(directory)).unwrap();
@@ -4053,18 +4061,19 @@ mod tests {
         let seat = if exit == 0 { "pass" } else { "fail" };
         private(
             &repo.join(format!("{directory}/_verdicts-{run}.json")),
-            &value::pretty(&json!({"run":run,"overall":exit,"seats":[{"verdict":seat}]})).unwrap(),
+            &value::pretty(&json!({"run":run,"overall":exit,"seats":[{"verdict":seat,"provider":provider,"artifact":format!("{provider}-{run}.md")}]})).unwrap(),
         );
         let verify_path = format!("{directory}/_verify-{run}.json");
         private(&repo.join(&verify_path), &scope_raw);
         let check = json!({"kind":"review-verify","operation_id":run,"exit":0,"covers":[format!("criterion-plan-acceptance-{}",&value::hash(command)[..10])],"source":verify_path,"source_sha256":value::hash(&scope_raw),"verified_head":scope["head"]});
         let outcome = json!({"kind":"review-outcome","operation_id":run,"exit":exit,"review_scope":{"diff_sha256":scope["diff_sha256"],"head":scope["head"],"gate":true}});
+        let call = json!({"kind":"review","run":run,"operation_id":operation,"provider":provider,"model":model,"artifact":format!("{directory}/{provider}-{run}.md"),"exit":0});
         std::fs::OpenOptions::new()
             .append(true)
             .create(true)
             .open(repo.join(".oms/artifacts/index.jsonl"))
             .unwrap()
-            .write_all(format!("{check}\n{outcome}\n").as_bytes())
+            .write_all(format!("{check}\n{outcome}\n{call}\n").as_bytes())
             .unwrap();
         scope
     }
@@ -4156,6 +4165,9 @@ mod tests {
         bound_not_started: AtomicBool,
         /// A tracked path the producer edits while the review runs.
         bound_dirties: std::sync::Mutex<Option<String>>,
+        /// The producer sends no reviewer call; the directory holds a PASS
+        /// another invocation (this operation id) left behind.
+        bound_foreign: std::sync::Mutex<Option<String>>,
     }
     impl oms_command_plan::Services for AdaptiveHost {
         fn group_membership_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
@@ -4265,11 +4277,11 @@ mod tests {
         }
         fn bound_review_preflight(
             &self,
-            _: &crate::BoundReviewRequest<'_>,
+            request: &crate::BoundReviewRequest<'_>,
             _: &AtomicBool,
-        ) -> Result<std::result::Result<(), String>> {
+        ) -> Result<std::result::Result<Option<String>, String>> {
             Ok(if self.bound_review.lock().unwrap().is_some() {
-                Ok(())
+                Ok(Some(format!("home-{}", request.account)))
             } else {
                 Err("bound final review producer unavailable".into())
             })
@@ -4277,8 +4289,14 @@ mod tests {
         fn bound_review(
             &self,
             request: &crate::BoundReviewRequest<'_>,
+            account_home: Option<&str>,
             _: &AtomicBool,
         ) -> Result<crate::BoundReviewRun> {
+            // Dispatch receives the account home its preflight checked.
+            assert_eq!(
+                account_home,
+                Some(format!("home-{}", request.account).as_str())
+            );
             if self
                 .bound_not_started
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -4294,13 +4312,19 @@ mod tests {
             let Some(Some(code)) = *self.bound_review.lock().unwrap() else {
                 return Err(Error::new(75, "bound review outcome lost"));
             };
+            let foreign = self.bound_foreign.lock().unwrap().clone();
             review_artifacts(
                 request.repo,
                 request.artifact_dir,
-                request.operation_id,
+                &format!("run-{}", request.operation_id),
                 request.base,
                 code,
                 request.verify,
+                (
+                    foreign.as_deref().unwrap_or(request.operation_id),
+                    request.provider,
+                    request.selector,
+                ),
             );
             if let Some(path) = self.bound_dirties.lock().unwrap().as_deref() {
                 std::fs::write(request.repo.join(path), "edited during review\n").unwrap();
@@ -7027,6 +7051,39 @@ mod tests {
         assert_eq!(settlements(&restarted).len(), 2);
     }
 
+    /// A PASS settles only from evidence joined to the charged call: a
+    /// complete PASS set another invocation left (its seat call carries a
+    /// different operation id) while this child sent no reviewer call keeps
+    /// the charge unknown and held.
+    #[test]
+    fn mixed_final_review_ignores_a_pass_from_another_invocation() {
+        use crate::mixed;
+        let host = AdaptiveHost::default();
+        let stop = AtomicBool::new(false);
+        let (dir, mut row) = mixed_reviewable(&host, &stop);
+        *host.mixed_account.lock().unwrap() = Some("acct-antigravity".into());
+        *host.bound_review.lock().unwrap() = Some(Some(0));
+        *host.bound_foreign.lock().unwrap() = Some("op_earlier".into());
+        let ctx = Context::new(dir.0.clone(), dir.0.clone(), &host, &stop).unwrap();
+        let mut raw = std::fs::read(dir.plan("autopilot-run.json")).unwrap();
+        for _ in 0..2 {
+            let err = review_once(&ctx, &mut row, &mut raw, "true", &[], "goal")
+                .err()
+                .unwrap();
+            assert!(
+                err.message.contains(mixed::REVIEW_UNKNOWN),
+                "{}",
+                err.message
+            );
+        }
+        assert_eq!(host.bound_reviews.lock().unwrap().len(), 1);
+        let outcomes = settlements(&ctx)
+            .iter()
+            .map(|r| value::text(r, "outcome").to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(outcomes, ["unknown"]);
+    }
+
     #[test]
     fn adaptive_review_requires_exact_native_sources_and_distinguishes_failed_checks() {
         let host = AdaptiveHost::default();
@@ -7133,6 +7190,7 @@ mod tests {
             value::text(&row["contract"], "base_sha"),
             1,
             command,
+            (run, "codex", "gpt-5.5"),
         );
         let finding = json!({"run":run,"severity":"blocking","quote_found":true,"line_anchor_status":"verified","diff_sha256":scope["diff_sha256"],"file":"src/one.rs","source_sha256":value::hash(std::fs::read(dir.0.join("src/one.rs")).unwrap()),"quote":"pub fn one() {}","message":"behavior one is missing"});
         private(

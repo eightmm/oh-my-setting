@@ -336,6 +336,9 @@ fn text_of(value: &Value, key: &str) -> String {
 const BOUND_REVIEWERS: [&str; 3] = ["codex", "claude", "antigravity"];
 
 type Environment = Vec<(OsString, OsString)>;
+/// Producer argv, its environment and the RT-01 account-home digest pinned
+/// in that environment (`None` for an unpinned reviewer).
+type BoundLaunch = (Vec<OsString>, Environment, Option<String>);
 
 /// The exact `peer-review` launch of one bound mixed final review, or the
 /// reason it cannot be bound. Spawn-free and deterministic for one account
@@ -344,7 +347,7 @@ fn bound_review_launch(
     request: &oms_command_autonomy::BoundReviewRequest<'_>,
     accounts: Option<&oms_panel_core::routing::Accounts>,
     inherited_bound_account: bool,
-) -> Result<(Vec<OsString>, Environment), String> {
+) -> Result<BoundLaunch, String> {
     use oms_command_peer::providers::{
         BOUND_ACCOUNT_ENV, BOUND_TUPLE_ENV, account_home_sha256, bound_tuple_sha256,
     };
@@ -428,10 +431,21 @@ fn bound_review_launch(
         (BOUND_TUPLE_ENV.into(), tuple.into()),
         ("OMS_OPERATION_ID".into(), request.operation_id.into()),
     ]);
-    if let Some(home) = pinned {
+    if let Some(home) = &pinned {
         environment.push((BOUND_ACCOUNT_ENV.into(), home.into()));
     }
-    Ok((args, environment))
+    Ok((args, environment, pinned))
+}
+
+/// Dispatch launches only the account home its preflight checked: a registry
+/// that now resolves the reviewer alias to another home (or pins where the
+/// preflight did not) is refused before spawn.
+fn preflight_account_home(launched: Option<&str>, preflight: Option<&str>) -> Result<(), String> {
+    if launched == preflight {
+        Ok(())
+    } else {
+        Err("the reviewer account no longer resolves to the home the preflight checked".into())
+    }
 }
 
 /// The producer recomputes the tuple digest from its own route resolution
@@ -1117,7 +1131,7 @@ impl<'a> ControlServices<'a> {
     fn bound_review_command(
         &self,
         request: &oms_command_autonomy::BoundReviewRequest<'_>,
-    ) -> Result<(Vec<OsString>, Environment), String> {
+    ) -> Result<BoundLaunch, String> {
         if self.native.is_empty() || !native_verb("peer-review") {
             return Err("no native review command prefix".into());
         }
@@ -1732,11 +1746,11 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
         &self,
         request: &oms_command_autonomy::BoundReviewRequest<'_>,
         interrupted: &AtomicBool,
-    ) -> oms_command_autonomy::Result<std::result::Result<(), String>> {
+    ) -> oms_command_autonomy::Result<std::result::Result<Option<String>, String>> {
         if interrupted.load(Ordering::Acquire) {
             return Err(autonomy_error(130, "interrupted"));
         }
-        Ok(self.bound_review_command(request).map(drop))
+        Ok(self.bound_review_command(request).map(|(_, _, home)| home))
     }
     /// Runs the existing gate review producer under the RT-01 bound-tuple
     /// binding: peer launches the exact tuple and registered account home
@@ -1745,16 +1759,23 @@ impl oms_command_autonomy::Services for ControlServices<'_> {
     fn bound_review(
         &self,
         request: &oms_command_autonomy::BoundReviewRequest<'_>,
+        account_home: Option<&str>,
         interrupted: &AtomicBool,
     ) -> oms_command_autonomy::Result<oms_command_autonomy::BoundReviewRun> {
         use oms_command_autonomy::BoundReviewRun;
         if interrupted.load(Ordering::Acquire) {
             return Ok(BoundReviewRun::NotStarted("interrupted".into()));
         }
-        let (args, environment) = match self.bound_review_command(request) {
-            Ok(launch) => launch,
-            Err(reason) => return Ok(BoundReviewRun::NotStarted(reason)),
-        };
+        let (args, environment) =
+            match self
+                .bound_review_command(request)
+                .and_then(|(args, environment, home)| {
+                    preflight_account_home(home.as_deref(), account_home)
+                        .map(|()| (args, environment))
+                }) {
+                Ok(launch) => launch,
+                Err(reason) => return Ok(BoundReviewRun::NotStarted(reason)),
+            };
         let mut command = oms_command_autonomy::Invocation::new("peer-review", request.repo, args);
         command.wall = request.wall;
         command.environment = environment;
@@ -5789,6 +5810,62 @@ mod tests {
         assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), committed);
     }
 
+    /// Dispatch launches only the account home its preflight digested: an
+    /// alias the registry moved to another home after the charge is a
+    /// confirmed pre-spawn refusal, and the launch pins the checked home.
+    #[test]
+    fn bound_review_dispatch_refuses_an_account_home_moved_since_preflight() {
+        use oms_command_peer::providers::BOUND_ACCOUNT_ENV;
+        use oms_panel_core::routing::{Account, Accounts, ProviderAccounts};
+        let repo = Tmp::new();
+        let request = oms_command_autonomy::BoundReviewRequest {
+            repo: repo.path(),
+            operation_id: "final_a_b",
+            provider: "codex",
+            selector: "gpt-5.5",
+            effort: "high",
+            account: "work",
+            base: "abc",
+            verify: "true",
+            artifact_dir: ".oms/artifacts/autopilot-review-final_a_b",
+            covers: &[],
+            wall: Duration::from_secs(90),
+            environment: &[],
+        };
+        let registry = |home: &str| Accounts {
+            providers: [(
+                "codex".to_owned(),
+                ProviderAccounts {
+                    policy: "ordered".into(),
+                    accounts: vec![Account {
+                        id: "work".into(),
+                        home: repo.path().join(home),
+                    }],
+                },
+            )]
+            .into(),
+        };
+        let (_, _, checked) = bound_review_launch(&request, Some(&registry("a")), false).unwrap();
+        let checked = checked.expect("a pinned reviewer digests its home");
+        let (_, env, moved) = bound_review_launch(&request, Some(&registry("b")), false).unwrap();
+        assert_ne!(moved.as_deref(), Some(checked.as_str()));
+        assert!(preflight_account_home(moved.as_deref(), Some(&checked)).is_err());
+        assert!(preflight_account_home(None, Some(&checked)).is_err());
+        assert!(preflight_account_home(Some(&checked), None).is_err());
+        let (_, env_a, same) = bound_review_launch(&request, Some(&registry("a")), false).unwrap();
+        assert_eq!(
+            preflight_account_home(same.as_deref(), Some(&checked)),
+            Ok(())
+        );
+        let pinned = |env: &[(OsString, OsString)]| {
+            env.iter()
+                .find(|(k, _)| k == BOUND_ACCOUNT_ENV)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(pinned(&env_a), Some(checked.clone().into()));
+        assert_ne!(pinned(&env), Some(checked.into()));
+    }
+
     /// The production bound review producer pins the exact read tuple and
     /// registered account home through the RT-01 markers and refuses what it
     /// cannot pin before any spawn.
@@ -5827,7 +5904,7 @@ mod tests {
             )]
             .into(),
         };
-        let (args, env) = bound_review_launch(&request, Some(&accounts), false).unwrap();
+        let (args, env, _) = bound_review_launch(&request, Some(&accounts), false).unwrap();
         let has = |pair: [&str; 2]| args.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]);
         for pair in [
             ["--providers", "codex"],
@@ -5879,7 +5956,7 @@ mod tests {
             account: oms_panel_core::routing::PROVIDER_DEFAULT_ACCOUNT,
             ..request
         };
-        let (args, env) = bound_review_launch(&agy, None, false).unwrap();
+        let (args, env, _) = bound_review_launch(&agy, None, false).unwrap();
         assert!(!args.iter().any(|a| a == "--account"));
         assert!(!env.iter().any(|(k, _)| k == BOUND_ACCOUNT_ENV));
         assert!(bound_review_launch(&agy, None, true).is_err());
@@ -5900,7 +5977,7 @@ mod tests {
             effort: "",
             ..agy
         };
-        let (args, env) = bound_review_launch(&fixed, None, false).unwrap();
+        let (args, env, _) = bound_review_launch(&fixed, None, false).unwrap();
         assert!(!args.iter().any(|a| a == "--reasoning-effort"));
         // The producer's own route resolution digests the same tuple.
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

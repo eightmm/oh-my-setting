@@ -298,21 +298,25 @@ pub trait Services: oms_command_plan::Services + Sync {
     /// Deterministic, spawn-free check that [`Services::bound_review`] can
     /// bind this exact request at spawn. Run before the allowance is
     /// consumed: `Ok(Err(reason))` is a confirmed refusal that holds the
-    /// review without spending it.
+    /// review without spending it. `Ok(Ok(home))` is the RT-01 account-home
+    /// digest it checked (`None` for an unpinned reviewer).
     fn bound_review_preflight(
         &self,
         _request: &BoundReviewRequest<'_>,
         _interrupted: &AtomicBool,
-    ) -> Result<std::result::Result<(), String>> {
+    ) -> Result<std::result::Result<Option<String>, String>> {
         Ok(Err("bound final review producer unavailable".into()))
     }
     /// Run one bound read-only final review through the native review
     /// producer, which compares the exact tuple with the physical call before
-    /// spawn. Only [`BoundReviewRun::NotStarted`] proves nothing was sent;
-    /// any error once called is an unknown outcome the caller never resends.
+    /// spawn. `account_home` is the preflight digest: a registry that now
+    /// resolves the account elsewhere is [`BoundReviewRun::NotStarted`].
+    /// Only that variant proves nothing was sent; any error once called is
+    /// an unknown outcome the caller never resends.
     fn bound_review(
         &self,
         _request: &BoundReviewRequest<'_>,
+        _account_home: Option<&str>,
         _interrupted: &AtomicBool,
     ) -> Result<BoundReviewRun> {
         Ok(BoundReviewRun::NotStarted(
