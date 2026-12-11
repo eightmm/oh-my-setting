@@ -17,6 +17,9 @@ pub struct CarriedPatch {
     pub sha256: String,
     pub base: String,
     pub attempt: String,
+    /// Store root holding `patch`: the predecessor's execution checkout.
+    #[serde(skip)]
+    pub root: PathBuf,
 }
 #[derive(Clone, Debug)]
 pub struct DispatchRequest {
@@ -30,6 +33,9 @@ pub struct DispatchRequest {
     pub main: Option<String>,
     pub main_attempt: Option<String>,
     pub continue_task: Option<String>,
+    /// The predecessor whose recorded route, scope and verifier this request
+    /// carries; continuation refuses unless it selects this exact record.
+    pub predecessor: Option<Predecessor>,
     pub base: Option<String>,
     pub carried_patch: Option<CarriedPatch>,
     pub allow_stale_base: bool,
@@ -996,6 +1002,12 @@ pub fn dispatch_resolving(
     let route_snapshot_sha256 = resolved.route.snapshot_sha256()?;
     let request = &resolved;
     let (native, mut argv) = command(request, &execution)?;
+    // peer-delegate enforces scope from `--scope`; Room membership alone does not.
+    if native == NativeCommand::Delegate && request.route.access == "write" {
+        for scope in scopes.iter().filter(|v| *v != ".") {
+            argv.extend(["--scope".into(), scope.into()]);
+        }
+    }
     let scratch = if request.dry_run {
         None
     } else {
@@ -1042,7 +1054,12 @@ pub fn dispatch_resolving(
     if let Some(carried) = &request.carried_patch
         && let Some(position) = argv.iter().position(|v| v == "--carried-patch")
     {
-        argv[position + 1] = store.repo().join(&carried.patch).into_os_string();
+        let root = if carried.root.as_os_str().is_empty() {
+            store.repo()
+        } else {
+            &carried.root
+        };
+        argv[position + 1] = root.join(&carried.patch).into_os_string();
     }
     if crate::routing::INDEPENDENT.contains(&request.route.role.as_str()) {
         for task in request
@@ -1219,8 +1236,17 @@ pub fn dispatch_resolving(
         None
     };
     let member = format!("call-{}", crate::value::unique()?);
-    let launch = serde_json::json!({"schema":2,"member":member,"task_id":request.task_id,"main":request.main,"main_attempt":request.main_attempt,
+    let mut launch = serde_json::json!({"schema":2,"member":member,"task_id":request.task_id,"main":request.main,"main_attempt":request.main_attempt,
         "room":request.room,"route":request.route,"route_snapshot_sha256":route_snapshot_sha256,"scopes":scopes,"verify":request.verify,"state":"reserved","execution_repo":execution.repo(),"created_at":crate::now()});
+    // The continued predecessor is claimed in the reservation transaction, so
+    // a delayed retry that resolved the same attempt cannot launch twice.
+    let continues = predecessor
+        .as_ref()
+        .filter(|_| request.continue_task.is_some())
+        .map(|p| p.attempt_id.clone());
+    if let Some(attempt) = &continues {
+        launch["continues"] = attempt.clone().into();
+    }
     let reservation = crate::value::encoded(&launch)?;
     let reservation_generation = {
         let tx = store.dispatch_transaction(stop)?;
@@ -1235,6 +1261,14 @@ pub fn dispatch_resolving(
             "invalid dispatch reservations",
         )?;
         let calls = registry["calls"].as_object_mut().unwrap();
+        if let Some(attempt) = &continues {
+            require(
+                !calls
+                    .values()
+                    .any(|call| call["continues"] == attempt.as_str()),
+                "predecessor was already continued by another dispatch; continue from its result instead",
+            )?;
+        }
         let (running, awaiting) = wip_counts(request, array(&attempts), calls);
         if request.route.access == "write" {
             check_wip(running, awaiting, request.continue_task.is_some())?;
@@ -1384,30 +1418,16 @@ pub fn dispatch_resolving(
             serde_json::to_string(&context).map_err(Error::new)?.into(),
         ));
     }
-    if request.continue_task.is_some() {
-        let parents = crate::control::lineage(
-            repo,
-            array(&attempts),
-            request.main_attempt.as_deref().unwrap(),
-            service,
-            stop,
-            false,
-        )?;
-        let previous = array(&attempts)
-            .iter()
-            .filter(|v| {
-                v["task_id"] == request.task_id
-                    && v["refs"]["panel_role"] == "worker"
-                    && parents.contains(&text(v, "parent_attempt_id"))
-            })
-            .max_by_key(|v| (text(v, "created_at"), text(v, "attempt_id")))
-            .ok_or_else(|| Error::new("continuation predecessor unavailable"))?;
+    if let Some(previous) = predecessor
+        .as_ref()
+        .filter(|_| request.continue_task.is_some())
+    {
         execution_request
             .environment
             .retain(|(name, _)| name != "OMS_PANEL_CONTINUES");
         execution_request.environment.push((
             "OMS_PANEL_CONTINUES".into(),
-            text(previous, "attempt_id").into(),
+            previous.attempt_id.clone().into(),
         ));
     }
     if request.no_web && request.route.role == "researcher" {
@@ -1492,7 +1512,14 @@ pub fn dispatch_resolving(
         }
         tx.replace(Some(&snapshot), &crate::value::encoded(&registry)?)
             .map_err(reservation_error)?;
-        let mut receipt = serde_json::json!({"schema":1,"member":member,"task_id":request.task_id,"exit":output.code,"cleanup_complete":output.cleanup_complete,"output_complete":output.output_complete,"state":state,"route_snapshot":request.route.snapshot,"route_snapshot_sha256":route_snapshot_sha256});
+        // Only a protected dispatch proof establishes whole-tree containment;
+        // `cleanup_complete` alone may cover just the process group.
+        let supervision = if proof.is_some() {
+            WHOLE_TREE
+        } else {
+            "unproven"
+        };
+        let mut receipt = serde_json::json!({"schema":1,"member":member,"task_id":request.task_id,"exit":output.code,"cleanup_complete":output.cleanup_complete,"output_complete":output.output_complete,"supervision":supervision,"state":state,"route_snapshot":request.route.snapshot,"route_snapshot_sha256":route_snapshot_sha256});
         if let Some(note) = strict
             .is_some()
             .then(|| reported_bound_capacity(execution.repo(), &output.stdout))
@@ -1539,6 +1566,150 @@ pub fn dispatch_resolving(
     })
 }
 
+const DISPATCH_RECORDS: &str = ".oms/artifacts/panel-dispatch";
+
+/// Receipt `supervision` value for a whole-tree contained exit.
+const WHOLE_TREE: &str = "whole_tree";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Settled,
+    /// Cleanup completed only for a scope narrower than the whole process
+    /// tree, such as a process group: a descendant may still be live.
+    Partial,
+    Unsettled,
+}
+
+/// The dispatch's own settlement receipt for `member`: its supervised process
+/// returned with complete cleanup and output under whole-tree supervision. A
+/// missing, `unknown` or incomplete receipt is not a settled exit.
+fn settled_exit(store: &Store, member: &str, task: &str) -> Exit {
+    if crate::identifier(member).is_err() {
+        return Exit::Unsettled;
+    }
+    match store
+        .json_owned(
+            Path::new(&format!("{DISPATCH_RECORDS}/{member}-process.json")),
+            MAX_REGISTRY,
+        )
+        .ok()
+        .flatten()
+    {
+        Some(v)
+            if v["member"] == member
+                && v["task_id"] == task
+                && v["state"] == "awaiting"
+                && v["cleanup_complete"] == true
+                && v["output_complete"] == true
+                && v["exit"].as_i64().is_some() =>
+        {
+            if v["supervision"] == WHOLE_TREE {
+                Exit::Settled
+            } else {
+                Exit::Partial
+            }
+        }
+        _ => Exit::Unsettled,
+    }
+}
+
+/// Worker rows a dispatch into another checkout recorded in that checkout's
+/// lifecycle store, each with the store root holding its index and patch. The
+/// worker can write its checkout, so a row counts only when this state
+/// repository's registry recorded the same member, task and main attempt for
+/// that canonical execution repository, for the dispatch's own Room and owner.
+/// The process receipt names only member and task, so a member matching more
+/// than one checkout row is ambiguous and refused.
+fn execution_workers(
+    repo: &Path,
+    task: &str,
+    room: Option<&str>,
+    owner: &str,
+    service: &dyn Services,
+    stop: &AtomicBool,
+) -> Result<Vec<(Value, PathBuf)>> {
+    let state = std::fs::canonicalize(repo).map_err(Error::new)?;
+    let registry = Store::open(repo)?
+        .json(
+            Path::new(&format!("{DISPATCH_RECORDS}/reservations.json")),
+            MAX_REGISTRY,
+            true,
+        )?
+        .unwrap_or_default();
+    let mut members = std::collections::BTreeMap::<PathBuf, Vec<(&str, &Value)>>::new();
+    for (member, entry) in registry["calls"].as_object().into_iter().flatten() {
+        if entry["task_id"] != task
+            || entry["member"] != member.as_str()
+            || entry["room"].as_str() != room
+            || entry["route"]["owner"] != owner
+        {
+            continue;
+        }
+        let Some(execution) = entry["execution_repo"]
+            .as_str()
+            .and_then(|v| std::fs::canonicalize(v).ok())
+            .filter(|v| *v != state)
+        else {
+            continue;
+        };
+        members
+            .entry(execution)
+            .or_default()
+            .push((member, &entry["main_attempt"]));
+    }
+    let mut rows = Vec::new();
+    for (execution, members) in members {
+        let attempts = query(
+            service,
+            NativeCommand::Events,
+            &execution,
+            &["list", "--json"],
+            stop,
+        )?;
+        for (member, main) in members {
+            let mut matched = array(&attempts).iter().filter(|row| {
+                row["task_id"] == task
+                    && row["refs"]["panel_room_participant"] == member
+                    && row["parent_attempt_id"] == *main
+                    && worker_bound(row, room, owner)
+            });
+            if let Some(row) = matched.next() {
+                require(
+                    matched.next().is_none(),
+                    "prior worker is ambiguous: one dispatch matches several checkout attempts; salvage it",
+                )?;
+                rows.push((row.clone(), execution.clone()));
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// The worker row itself records this dispatch's Room and owner. Parent
+/// lineage alone does not bind it: another owner's or Room's dispatch can share
+/// the parent, and a reservation match binds only the registry entry.
+fn worker_bound(row: &Value, room: Option<&str>, owner: &str) -> bool {
+    row["refs"]["panel_owner"] == owner && row["refs"]["panel_room_id"].as_str() == room
+}
+
+/// A dispatched write-capable attempt: the one candidate set both predecessor
+/// selection and its recorded route defaults draw from.
+fn continued_row(v: &Value) -> bool {
+    let role = text(&v["refs"], "panel_role");
+    v["refs"]["panel_access"] == "write" || (!role.is_empty() && WRITERS.contains(&role.as_str()))
+}
+
+/// State-store attempts plus bound worker rows from execution checkouts.
+fn with_execution_workers(attempts: &[Value], foreign: &[(Value, PathBuf)]) -> Vec<Value> {
+    let mut all = attempts.to_vec();
+    for (row, _) in foreign {
+        if !all.iter().any(|v| v["attempt_id"] == row["attempt_id"]) {
+            all.push(row.clone());
+        }
+    }
+    all
+}
+
 #[allow(clippy::too_many_arguments)]
 fn continuation_lineage<'a>(
     repo: &Path,
@@ -1555,14 +1726,12 @@ fn continuation_lineage<'a>(
         .iter()
         .find(|v| v["attempt_id"] == main_attempt)
         .ok_or_else(|| Error::new("owning main absent"))?;
-    if selected["refs"].get("panel_room_participant").is_none() {
-        require(
-            selected["provider"] == owner
-                && room.is_none_or(|r| selected["refs"]["panel_room_id"] == r)
-                && main.is_none_or(|m| crate::state::main_participant(selected) == m),
-            "native continuation main does not match the dispatch owner, room or participant",
-        )?;
-    }
+    require(
+        selected["provider"] == owner
+            && room.is_none_or(|r| selected["refs"]["panel_room_id"] == r)
+            && main.is_none_or(|m| crate::state::main_participant(selected) == m),
+        "continuation main does not match the dispatch owner, room or participant",
+    )?;
     Ok((selected, parents))
 }
 
@@ -1591,29 +1760,102 @@ pub fn continuation(
         stop,
     )?;
     let proof_attempts = crate::results::attempts_with_main_binding(array(attempts), selected_main);
-    let mut earlier = array(attempts)
+    let foreign = execution_workers(
+        repo,
+        &request.task_id,
+        request.room.as_deref(),
+        &request.route.owner,
+        service,
+        stop,
+    )?;
+    let all = with_execution_workers(array(attempts), &foreign);
+    let state_store = Store::open(repo)?;
+    let registry = state_store
+        .json(
+            Path::new(&format!("{DISPATCH_RECORDS}/reservations.json")),
+            MAX_REGISTRY,
+            true,
+        )?
+        .unwrap_or_default();
+    let workers = all
         .iter()
+        .filter(|v| v["task_id"] == request.task_id && continued_row(v));
+    let mut earlier = workers
+        .clone()
         .filter(|v| {
-            v["task_id"] == request.task_id
-                && parents.contains(&text(v, "parent_attempt_id"))
-                && v["refs"]["panel_role"] == "worker"
+            parents.contains(&text(v, "parent_attempt_id"))
+                && worker_bound(v, request.room.as_deref(), &request.route.owner)
         })
         .collect::<Vec<_>>();
-    earlier.sort_by_key(|v| (text(v, "created_at"), text(v, "attempt_id")));
+    if earlier.is_empty() && workers.clone().next().is_some() {
+        return Err(Error::new(
+            "prior worker belongs to another owner, Main or Room; continuation refused",
+        ));
+    }
     require(
-        !earlier.is_empty()
-            && earlier.iter().all(|v| {
-                v["terminal"] == true
-                    || (v["state"] == "review"
-                        && crate::control::stopped(repo, v, &proof_attempts).is_ok())
-            }),
-        "prior worker absent or termination unconfirmed",
+        !earlier.is_empty(),
+        "prior worker absent for this owner, Room and task",
+    )?;
+    earlier.sort_by_key(|v| (text(v, "created_at"), text(v, "attempt_id")));
+    // A process receipt names only member and task: it may vouch for one row.
+    let mut members = std::collections::BTreeSet::new();
+    require(
+        earlier.iter().all(|v| {
+            let member = text(&v["refs"], "panel_room_participant");
+            member.is_empty() || members.insert(member)
+        }),
+        "prior worker is ambiguous: one dispatch matches several attempts; salvage it",
+    )?;
+    let mut partial = false;
+    let confirmed = earlier.iter().all(|v| {
+        let exit = settled_exit(
+            &state_store,
+            &text(&v["refs"], "panel_room_participant"),
+            &request.task_id,
+        );
+        let settled = || exit == Exit::Settled;
+        let confirmed = (|| {
+            // A checkout row's own terminal state is worker-writable evidence.
+            if foreign
+                .iter()
+                .any(|(row, _)| row["attempt_id"] == v["attempt_id"])
+            {
+                return (v["terminal"] == true || v["state"] == "review") && settled();
+            }
+            // A dispatch this repository recorded must also have settled.
+            let dispatched = registry["calls"]
+                .get(text(&v["refs"], "panel_room_participant"))
+                .is_some();
+            (v["terminal"] == true && (!dispatched || settled()))
+                || (v["state"] == "review"
+                    && (crate::control::stopped(repo, v, &proof_attempts).is_ok() || settled()))
+        })();
+        partial |= !confirmed && exit == Exit::Partial;
+        confirmed
+    });
+    require(
+        !partial,
+        "prior worker's exit has no whole-tree containment proof (process-group cleanup is ambiguous), so a descendant may still be live; salvage it",
+    )?;
+    require(
+        confirmed,
+        "prior worker is live or its termination is unconfirmed; wait for its settled exit or salvage it",
     )?;
     let last = earlier[earlier.len() - 1];
     let attempt = text(last, "attempt_id");
     crate::identifier(&attempt)?;
     let record_sha256 = route_record_digest(last);
-    let rows = crate::results::index_rows(repo)?;
+    require(
+        request.predecessor.as_ref().is_none_or(|bound| {
+            bound.attempt_id == attempt && bound.record_sha256 == record_sha256
+        }),
+        "continued predecessor changed since its route was bound; continuation refused",
+    )?;
+    let root = foreign
+        .iter()
+        .find(|(row, _)| row["attempt_id"] == attempt.as_str())
+        .map_or_else(|| repo.to_owned(), |(_, root)| root.clone());
+    let rows = crate::results::index_rows(&root)?;
     let latest = rows.iter().rev().find(|v| {
         v["task_id"] == request.task_id && v["attempt_id"] == attempt && v["kind"] == "delegate"
     });
@@ -1627,7 +1869,7 @@ pub fn continuation(
                         .as_i64()
                         .is_some_and(|n| (1..124).contains(&n))))
     });
-    let store = Store::open(repo)?;
+    let store = Store::open(&root)?;
     let selected = if last["state"] != "done" && !eligible {
         if let Some(meta) = crate::salvage::continuation_patch(&store, &request.task_id, &attempt)?
         {
@@ -1711,6 +1953,7 @@ pub fn continuation(
                     sha256: text(&row, "patch_sha256"),
                     base,
                     attempt: attempt.clone(),
+                    root: root.clone(),
                 });
             }
         }
@@ -1957,13 +2200,15 @@ pub fn continuation_defaults(
         return Ok(None);
     };
 
-    let mut owned = attempt_rows
+    let foreign = execution_workers(repo, task_id, room_id, owner, service, stop)?;
+    let all = with_execution_workers(attempt_rows, &foreign);
+    let mut owned = all
         .iter()
         .filter(|v| {
-            let role = text(&v["refs"], "panel_role");
-            let write_like = v["refs"]["panel_access"] == "write"
-                || (!role.is_empty() && WRITERS.contains(&role.as_str()));
-            v["task_id"] == task_id && write_like && parents.contains(&text(v, "parent_attempt_id"))
+            v["task_id"] == task_id
+                && continued_row(v)
+                && parents.contains(&text(v, "parent_attempt_id"))
+                && worker_bound(v, room_id, owner)
         })
         .collect::<Vec<_>>();
     owned.sort_by_key(|v| (text(v, "created_at"), text(v, "attempt_id")));
@@ -1986,14 +2231,14 @@ pub fn continuation_defaults(
     };
 
     if let Some(row) = owned.into_iter().next_back() {
-        let refs = &row["refs"];
-        let member = text(refs, "panel_room_participant");
-        let role = text(refs, "panel_role");
-        let role = if role.is_empty() {
-            "worker".to_owned()
-        } else {
-            role
-        };
+        // A checkout row's refs are worker-writable: only its registry-bound
+        // member and its final account are used; other route evidence comes
+        // from the dispatch records.
+        let checkout = foreign
+            .iter()
+            .any(|(other, _)| other["attempt_id"] == row["attempt_id"]);
+        let member = text(&row["refs"], "panel_room_participant");
+        let refs = if checkout { &Value::Null } else { &row["refs"] };
 
         let public_launch = if !member.is_empty() {
             store
@@ -2061,7 +2306,46 @@ pub fn continuation_defaults(
             .map(str::to_owned);
 
         // `panel_account` is `provider:id` or a legacy bare `id`.
-        let raw = refs["panel_account"].as_str().unwrap_or_default();
+        let role = if checkout {
+            text(
+                &public_launch
+                    .as_ref()
+                    .map_or(Value::Null, |v| v["route"].clone()),
+                "role",
+            )
+        } else {
+            text(refs, "panel_role")
+        };
+        let role = if role.is_empty() {
+            "worker".to_owned()
+        } else {
+            role
+        };
+        let launched_account = public_launch.as_ref().and_then(|v| {
+            let route = &v["route"];
+            Some(format!(
+                "{}:{}",
+                route["provider"].as_str()?,
+                route["account"].as_str().filter(|v| !v.is_empty())?
+            ))
+        });
+        // The attempt's final account, recorded after any capacity retry moved
+        // it off the launch binding, is the one the continuation inherits.
+        // A checkout row's account naming another provider than its launch is
+        // not evidence; the launch binding stands.
+        let final_account = row["refs"]["panel_account"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .filter(|v| {
+                !checkout
+                    || launched_account.as_deref().is_none_or(|launched| {
+                        launched.split_once(':').map(|(p, _)| p)
+                            == v.split_once(':').map(|(p, _)| p)
+                    })
+            });
+        let raw = final_account
+            .or(launched_account.as_deref().filter(|_| checkout))
+            .unwrap_or_default();
         let (account_provider, account) = match raw.split_once(':') {
             Some((p, id)) if !p.is_empty() && !id.is_empty() => {
                 (Some(p.to_owned()), Some(id.to_owned()))
@@ -2151,6 +2435,7 @@ mod tests {
             main: Some("main-a".into()),
             main_attempt: Some(main_attempt.into()),
             continue_task: None,
+            predecessor: None,
             base: None,
             carried_patch: None,
             allow_stale_base: false,
@@ -2808,6 +3093,8 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap();
+                // No protected proof: cleanup is not whole-tree evidence.
+                assert_eq!(process["supervision"], "unproven", "{mode}: {process}");
                 assert_eq!(
                     process.get("bound_capacity").and_then(Value::as_str),
                     (mode == "label").then_some("bound tuple own hit capacity"),
@@ -2928,6 +3215,120 @@ mod tests {
     }
 
     #[test]
+    fn continuation_defaults_inherit_a_checkout_attempts_final_account() {
+        use crate::services::{CommandOutput, PeerExecutor};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        struct Directory(PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct Host {
+            execution: PathBuf,
+            account: &'static str,
+        }
+        impl PeerExecutor for Host {
+            fn execute(&self, _: &ExecutionRequest, _: &AtomicBool) -> Result<CommandOutput> {
+                panic!("no process is needed");
+            }
+        }
+        impl Services for Host {
+            fn command(
+                &self,
+                command: NativeCommand,
+                repo: &Path,
+                _: &[OsString],
+                _: &AtomicBool,
+            ) -> Result<CommandOutput> {
+                assert_eq!(command, NativeCommand::Events);
+                let rows = if repo == self.execution {
+                    // A capacity retry moved the worker off the launch account.
+                    json!([{
+                        "attempt_id": "att-worker", "parent_attempt_id": "att-main",
+                        "task_id": "t-acct", "provider": "codex", "state": "done",
+                        "terminal": true,
+                        "refs": {"panel_owner": "codex", "panel_access": "write",
+                            "panel_role": "worker", "panel_room_participant": "call-acct",
+                            "panel_account": self.account}
+                    }])
+                } else {
+                    json!([{
+                        "attempt_id": "att-main", "tool": "panel-main", "provider": "codex",
+                        "state": "working", "terminal": false,
+                        "refs": {"panel_role": "main", "panel_room_participant": "main-a"}
+                    }])
+                };
+                Ok(CommandOutput {
+                    stdout: serde_json::to_vec(&rows).unwrap(),
+                    cleanup_complete: true,
+                    output_complete: true,
+                    ..CommandOutput::default()
+                })
+            }
+        }
+        let base = std::env::temp_dir().join(format!(
+            "oms-cont-account-{}-{}",
+            std::process::id(),
+            crate::value::unique().unwrap()
+        ));
+        let _cleanup = Directory(base.clone());
+        let (state, execution) = (base.join("state"), base.join("exec"));
+        let records = state.join(DISPATCH_RECORDS);
+        for dir in [&records, &execution] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(dir)
+                .unwrap();
+        }
+        let (state, execution) = (
+            std::fs::canonicalize(state).unwrap(),
+            std::fs::canonicalize(execution).unwrap(),
+        );
+        let launch = json!({
+            "schema": 2, "member": "call-acct", "task_id": "t-acct", "main_attempt": "att-main",
+            "route": {"owner": "codex", "role": "worker", "provider": "codex", "account": "first",
+                "model": "gpt", "effort": "medium"},
+            "state": "awaiting", "execution_repo": execution.to_string_lossy()
+        });
+        for (name, body) in [
+            (
+                "reservations.json",
+                json!({"schema": 1, "calls": {"call-acct": launch}}),
+            ),
+            ("call-acct-launch.json", launch.clone()),
+        ] {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(state.join(DISPATCH_RECORDS).join(name))
+                .unwrap();
+            std::io::Write::write_all(&mut file, &serde_json::to_vec(&body).unwrap()).unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        let read = |account| {
+            let host = Host {
+                execution: execution.clone(),
+                account,
+            };
+            continuation_defaults(&state, "codex", None, None, "t-acct", None, &host, &stop)
+                .unwrap()
+                .unwrap()
+        };
+        let defaults = read("codex:second");
+        assert_eq!(defaults.attempt_id, "att-worker");
+        assert_eq!(defaults.provider.as_deref(), Some("codex"));
+        assert_eq!(defaults.account.as_deref(), Some("second"), "{defaults:?}");
+        assert!(!defaults.account_conflict);
+        // A worker-written account for another provider keeps the launch binding.
+        let defaults = read("claude:other");
+        assert_eq!(defaults.account.as_deref(), Some("first"), "{defaults:?}");
+        assert!(!defaults.account_conflict);
+    }
+
+    #[test]
     fn continuation_defaults_require_exact_native_main_binding() {
         use crate::services::{CommandOutput, PeerExecutor};
 
@@ -2963,7 +3364,28 @@ mod tests {
                                 "state": "done", "terminal": true,
                                 "refs": {
                                     "panel_role": "worker", "panel_access": "write",
+                                    "panel_owner": "codex", "panel_room_id": "room-1",
                                     "panel_room_participant": "call-native-continuation"
+                                }
+                            },
+                            // Same parent lineage, but the row names another
+                            // owner or Room: never this dispatch's predecessor.
+                            {
+                                "attempt_id": "att-zz-other-owner", "parent_attempt_id": "att-native-main",
+                                "task_id": "native-continuation", "state": "done", "terminal": true,
+                                "refs": {
+                                    "panel_role": "worker", "panel_access": "write",
+                                    "panel_owner": "claude", "panel_room_id": "room-1",
+                                    "panel_room_participant": "call-other-owner"
+                                }
+                            },
+                            {
+                                "attempt_id": "att-zz-other-room", "parent_attempt_id": "att-native-main",
+                                "task_id": "native-continuation", "state": "done", "terminal": true,
+                                "refs": {
+                                    "panel_role": "worker", "panel_access": "write",
+                                    "panel_owner": "codex", "panel_room_id": "room-other",
+                                    "panel_room_participant": "call-other-room"
                                 }
                             },
                             {
@@ -2980,6 +3402,7 @@ mod tests {
                                 "task_id": "native-continuation", "state": "done", "terminal": true,
                                 "refs": {
                                     "panel_role": "worker", "panel_access": "write",
+                                    "panel_owner": "codex", "panel_room_id": "room-other",
                                     "panel_room_participant": "call-legacy-continuation"
                                 }
                             }
@@ -3044,7 +3467,7 @@ mod tests {
                 read(&host, owner, main, exact, room)
                     .unwrap_err()
                     .message
-                    .contains("native continuation main does not match")
+                    .contains("continuation main does not match")
             );
         }
 
@@ -3190,7 +3613,8 @@ mod tests {
             "state": "done", "terminal": true,
             "refs": {
                 "panel_room_participant": "call-native-continuation",
-                "panel_access": "write", "panel_role": "worker"
+                "panel_access": "write", "panel_role": "worker",
+                "panel_owner": "codex", "panel_room_id": "room-1"
             }
         });
         assert_eq!(route_record_digest(&row), defaults.record_sha256);

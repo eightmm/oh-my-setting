@@ -1484,6 +1484,11 @@ fn swap_lineage() {
         json!({"thread":"room-1","room_event":{"kind":"main-swap","participant":"main-member","attempt":"main-old","provider":"codex"}}),
     ];
     assert!(results::finalize_snapshot(&repo, &request, &fake, &STOP).is_ok());
+    // Participant IDs are unique only within one Room: the same participant's
+    // earlier Main in another Room is not this lineage.
+    fake.attempts.borrow_mut()[0]["refs"]["panel_room_id"] = "room-other".into();
+    assert!(results::finalize_snapshot(&repo, &request, &fake, &STOP).is_err());
+    fake.attempts.borrow_mut()[0]["refs"]["panel_room_id"] = "room-1".into();
     fake.history.borrow_mut()[1]["room_event"]["attempt"] = "foreign-attempt".into();
     assert!(results::finalize_snapshot(&repo, &request, &fake, &STOP).is_err());
 }

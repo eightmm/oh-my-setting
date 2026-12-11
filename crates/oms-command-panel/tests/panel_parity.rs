@@ -285,6 +285,8 @@ struct Fake {
     real_catalog: std::cell::Cell<bool>,
     catalog_override: RefCell<Option<Value>>,
     capability_evidence: RefCell<Option<Value>>,
+    /// Lifecycle rows a separate execution checkout's store serves.
+    execution_attempts: RefCell<Option<(PathBuf, Vec<Value>)>>,
 }
 
 impl PeerExecutor for Fake {
@@ -384,11 +386,18 @@ impl Services for Fake {
     fn command(
         &self,
         command: NativeCommand,
-        _repo: &Path,
+        repo: &Path,
         args: &[OsString],
         _: &AtomicBool,
     ) -> Result<CommandOutput> {
         self.native_seen.borrow_mut().push((command, args.to_vec()));
+        if command == NativeCommand::Events
+            && args == ["list", "--json"]
+            && let Some((root, rows)) = &*self.execution_attempts.borrow()
+            && std::fs::canonicalize(repo).ok().as_ref() == Some(root)
+        {
+            return Ok(json_out(Value::Array(rows.clone())));
+        }
         match command {
             NativeCommand::ProviderCatalog => {
                 let policy = oms_panel_core::routing::Policy::bundled()?;
@@ -784,6 +793,216 @@ const ATTEMPT_ENV_PROBE: (&str, &str) = (
     concat!("fixture-attempt", "-token-0"),
 );
 
+/// A writer dispatched into a managed scratch checkout records its attempt,
+/// index row and patch in that checkout while the dispatch records stay in
+/// the state repository; once its settled exit is recorded, `--continue`
+/// returns to the same tuple, and live, unsettled or foreign ones are held.
+fn continue_after_settled_scratch_worker() {
+    let repo = TempDir::new("oms-panel-cont-scratch");
+    let base = init_git_repo(repo.path());
+    ensure_private_oms_dirs(repo.path());
+    let wt_root = PathBuf::from(std::env::var_os("OMS_DELEGATE_WORKTREE_ROOT").unwrap());
+    let parent = wt_root.join("oh-my-setting-scratch.c0ffee0000000001");
+    ensure_private_dir(&parent);
+    let scratch = parent.join("wt-c0ffee0000000001");
+    git_ok(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &scratch.to_string_lossy(),
+            &base,
+        ],
+    );
+    let scratch = std::fs::canonicalize(&scratch).unwrap();
+    let state = std::fs::canonicalize(repo.path()).unwrap();
+    write_private_file(
+        &parent.join(".oh-my-setting-tmp"),
+        format!(
+            "kind=oh-my-setting-temp\ntemporary=1\nrepo={}\nworktree={}\n",
+            state.display(),
+            scratch.display()
+        )
+        .as_bytes(),
+    );
+    ensure_private_oms_dirs(&scratch);
+    let services = Fake::default();
+    setup_fake_room(&services, "room-scr");
+    let route = json!({"access": "write", "role": "worker", "kind": "worker", "owner": "claude",
+        "provider": "claude", "model": "sonnet", "effort": "medium", "purpose": "implement",
+        "workload": "routine"});
+    let room_of = std::cell::Cell::new("room-scr");
+    let launch = |main: &str| {
+        json!({"schema": 2, "member": "call-prev", "task_id": "task-scr", "main": "main-owner",
+            "main_attempt": main, "room": room_of.get(), "route": route, "scopes": ["src"],
+            "verify": "cargo test", "state": "awaiting", "exit": 0,
+            "execution_repo": scratch.to_string_lossy()})
+    };
+    let records = state.join(".oms/artifacts/panel-dispatch");
+    ensure_private_dir(&records);
+    let supervision = std::cell::Cell::new("whole_tree");
+    let write_records = |main: &str, settled: &str| {
+        let launch = launch(main);
+        write_private_file(
+            &records.join("reservations.json"),
+            &serde_json::to_vec(&json!({"schema": 1, "calls": {"call-prev": launch}})).unwrap(),
+        );
+        write_private_file(
+            &records.join("call-prev-launch.json"),
+            &serde_json::to_vec(&launch).unwrap(),
+        );
+        write_private_file(
+            &records.join("call-prev-process.json"),
+            &serde_json::to_vec(
+                &json!({"schema": 1, "member": "call-prev", "task_id": "task-scr",
+                "exit": 0, "cleanup_complete": true, "output_complete": true,
+                "supervision": supervision.get(), "state": settled}),
+            )
+            .unwrap(),
+        );
+    };
+    let worker = |state: &str, parent: &str| {
+        json!({"attempt_id": "att-prev", "tool": "peer-delegate", "task_id": "task-scr",
+            "parent_attempt_id": parent, "provider": "claude", "state": state, "terminal": false,
+            "created_at": "2026-12-11T00:00:00Z",
+            "refs": {"panel_owner": "claude", "panel_room_id": "room-scr",
+                "panel_room_participant": "call-prev", "panel_role": "worker",
+                "panel_access": "write", "panel_model": "sonnet", "panel_effort": "medium"}})
+    };
+    write_private_file(&scratch.join(".oms/artifacts/prev.patch"), b"");
+    let row = json!({"schema": 1, "event_id": "ev-prev", "ts": "2026-12-11T00:01:00Z",
+        "kind": "delegate", "task_id": "task-scr", "attempt_id": "att-prev", "exit": 0,
+        "patch": ".oms/artifacts/prev.patch", "patch_sha256": sha_hex(b"")});
+    std::fs::write(
+        scratch.join(".oms/artifacts/index.jsonl"),
+        format!("{}\n", serde_json::to_string(&row).unwrap()),
+    )
+    .unwrap();
+    let brief = scratch.join(".oms/continue-brief.md");
+    std::fs::write(&brief, "continue work\n").unwrap();
+    let cont = |worker_row: Value| {
+        *services.execution_attempts.borrow_mut() = Some((scratch.clone(), vec![worker_row]));
+        let (code, stdout, stderr) = run_with_services(
+            "panel",
+            &os(&[
+                "--repo",
+                &scratch.to_string_lossy(),
+                "--room",
+                "room-scr",
+                "--owner",
+                "claude",
+                "--continue",
+                "task-scr",
+                "--brief-file",
+                &brief.to_string_lossy(),
+                "--dry-run",
+            ]),
+            repo.path(),
+            repo.path(),
+            &STOP,
+            &services,
+        );
+        (code, stdout, String::from_utf8_lossy(&stderr).into_owned())
+    };
+
+    // Exited normally: the dispatch recorded a settled exit. The exact
+    // predecessor, its recorded tuple and its verifier are recovered.
+    write_records("att-main", "awaiting");
+    let (code, stdout, stderr) = cont(worker("review", "att-main"));
+    assert_eq!(code, 0, "stderr={stderr}");
+    let plan: Value = serde_json::from_slice(&stdout).unwrap();
+    let affinity = &plan["route_affinity"];
+    assert_eq!(
+        affinity["predecessor_attempt_sha256"],
+        json!(sha_hex(b"att-prev")),
+        "{plan}"
+    );
+    let tuple = oms_panel_core::dispatch::RouteTuple {
+        provider: "claude".into(),
+        model: "sonnet".into(),
+        effort: "medium".into(),
+        account: None,
+    };
+    assert_eq!(
+        affinity["predecessor_tuple_sha256"],
+        json!(sha_hex(&serde_json::to_vec(&tuple).unwrap())),
+        "{plan}"
+    );
+    assert!(plan["argv"].to_string().contains("cargo test"), "{plan}");
+    // The recorded tuple and scope bind the launch; a conflicting flag refuses.
+    assert_eq!(plan["route"]["model"], "sonnet", "{plan}");
+    assert!(
+        plan["argv"].to_string().contains(r#""--scope","src""#),
+        "{plan}"
+    );
+
+    // Foreign Room: the same participant, task and Main recorded by another
+    // Room's dispatch is never adopted.
+    room_of.set("room-other");
+    write_records("att-main", "awaiting");
+    let (code, _, stderr) = cont(worker("review", "att-main"));
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("unrecorded") || stderr.contains("absent"),
+        "{stderr}"
+    );
+    room_of.set("room-scr");
+    write_records("att-main", "awaiting");
+    // Foreign row: the reservation is this dispatch's, but the checkout row
+    // itself names another Room or owner; it is never adopted.
+    for (key, value) in [("panel_room_id", "room-other"), ("panel_owner", "codex")] {
+        let mut row = worker("review", "att-main");
+        row["refs"][key] = json!(value);
+        let (code, _, stderr) = cont(row);
+        assert_ne!(code, 0, "{key}");
+        assert!(
+            stderr.contains("unrecorded") || stderr.contains("another owner"),
+            "{stderr}"
+        );
+    }
+
+    // Live: no settled exit for a working attempt.
+    let (code, _, stderr) = cont(worker("working", "att-main"));
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("live or its termination is unconfirmed"),
+        "{stderr}"
+    );
+    // Ambiguous: the process returned without proven cleanup, whatever the
+    // worker-writable checkout row claims.
+    write_records("att-main", "unknown");
+    for (state, terminal) in [("review", false), ("done", true)] {
+        let mut row = worker(state, "att-main");
+        row["terminal"] = json!(terminal);
+        let (code, _, stderr) = cont(row);
+        assert_ne!(code, 0);
+        assert!(stderr.contains("termination is unconfirmed"), "{stderr}");
+    }
+    // Partial supervision: cleanup completed for the process group only, so a
+    // descendant outside it may still be live; the exit is held, not accepted.
+    for scope in ["unproven", "process_group"] {
+        supervision.set(scope);
+        write_records("att-main", "awaiting");
+        let (code, _, stderr) = cont(worker("review", "att-main"));
+        assert_ne!(code, 0);
+        assert!(
+            stderr.contains("no whole-tree containment proof"),
+            "{stderr}"
+        );
+    }
+    supervision.set("whole_tree");
+    // Foreign: another Main's worker for the same task is never adopted.
+    write_records("att-other", "awaiting");
+    // Route binding already finds no recorded predecessor for this Main.
+    let (code, _, stderr) = cont(worker("review", "att-other"));
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("another owner, Main or Room") || stderr.contains("unrecorded"),
+        "{stderr}"
+    );
+}
+
 fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     // Account registries are seeded explicitly and Git reads no host or
     // system configuration, templates or hooks: never the host's.
@@ -896,7 +1115,7 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         format!("{}\n", serde_json::to_string(&prev_row).unwrap()),
     )
     .unwrap();
-    services.telemetry.borrow_mut().push(prev_row);
+    services.telemetry.borrow_mut().push(prev_row.clone());
 
     let brief_path = repo.path().join(".oms/continue-brief.md");
     std::fs::write(&brief_path, "continue work\n").unwrap();
@@ -965,8 +1184,26 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     builder["attempt_id"] = json!("att-prev-builder");
     builder["refs"]["panel_role"] = json!("builder");
     builder["panel"]["role"] = json!("builder");
+    // One dispatch's receipt vouches for one attempt: a second row under the
+    // same participant is ambiguous and held.
+    services.attempts.borrow_mut().push(builder.clone());
+    let (code, _, stderr) = cont(&[]);
+    assert_ne!(code, 0);
+    assert!(String::from_utf8_lossy(&stderr).contains("ambiguous"));
+    services.attempts.borrow_mut().pop();
+    builder["refs"]["panel_room_participant"] = json!("call-prev-builder");
     services.attempts.borrow_mut().push(builder);
-    let (code, stdout, stderr) = cont(&[]);
+    // The newest write dispatch is the predecessor and needs its own outcome.
+    let index = repo.path().join(".oms/artifacts/index.jsonl");
+    let prior_index = std::fs::read(&index).unwrap();
+    let mut builder_row = prev_row.clone();
+    builder_row["event_id"] = json!("ev-prev-builder");
+    builder_row["attempt_id"] = json!("att-prev-builder");
+    let mut extended = prior_index.clone();
+    extended.extend(format!("{builder_row}\n").bytes());
+    std::fs::write(&index, extended).unwrap();
+    // No dispatch record holds this predecessor's verifier: the flag supplies it.
+    let (code, stdout, stderr) = cont(&["--verify", "cargo test"]);
     assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
     let plan: Value = serde_json::from_slice(&stdout).unwrap();
     assert_eq!(plan["route"]["role"], "builder");
@@ -976,11 +1213,12 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     assert!(!plan["argv"].to_string().contains("--scope"), "{plan}");
     assert!(plan["argv"].to_string().contains("cargo test"), "{plan}");
     services.attempts.borrow_mut().pop();
-    let (code, stdout, stderr) = cont(&["--to", "claude"]);
-    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
-    let plan: Value = serde_json::from_slice(&stdout).unwrap();
-    assert!(!plan["argv"].to_string().contains("--account"), "{plan}");
-    assert!(plan["route"].get("account_pinned").is_none(), "{plan}");
+    std::fs::write(&index, prior_index).unwrap();
+    // The recorded provider binds the launch: `--to` for another provider
+    // refuses instead of dropping the binding.
+    let (code, _, stderr) = cont(&["--to", "claude"]);
+    assert_ne!(code, 0);
+    assert!(String::from_utf8_lossy(&stderr).contains("conflicts with the continued predecessor"));
     // An explicit account that no registry holds is refused, never ignored.
     let (code, _, _) = cont(&["--to", "codex", "--account", "zz-none"]);
     assert_ne!(code, 0);
@@ -1078,6 +1316,7 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     let (affinity, _, _) = preview(&[]);
     assert_eq!(affinity["status"], "unknown", "{affinity}");
     assert_eq!(affinity["predecessor_attempt_sha256"], accepted("att-prev"));
+    services.attempts.borrow_mut().last_mut().unwrap()["refs"]["panel_provider"] = json!("claude");
     let (affinity, claude, _) = preview(&["--to", "claude"]);
     assert_eq!(affinity["status"], "overridden", "{affinity}");
     assert_eq!(affinity["reason"], "operator_route_override");
@@ -1122,7 +1361,16 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         affinity["predecessor_tuple_sha256"],
         tuple_digest(&claude["model"], &claude["effort"], None)
     );
-    assert_eq!(reused, baseline);
+    // The recorded model and effort now bind the launch: the argv and tuple
+    // match the unrecorded baseline, and the snapshot records the pin.
+    assert_eq!(reused["argv"], baseline["argv"]);
+    for key in ["provider", "model", "effort"] {
+        assert_eq!(reused["route"][key], baseline["route"][key]);
+    }
+    assert_eq!(
+        reused["route"]["snapshot"]["requested_model"],
+        claude["model"]
+    );
     // Account evidence is only this allocation's own registry load: a valid
     // Claude registry leaves the unbound predecessor unresolved, and so does
     // one the loader rejected or read as absent while its bytes were present.
@@ -1188,15 +1436,18 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     rewritten.last_mut().unwrap()["refs"]["panel_account"] = json!("claude:other");
     *services.attempts_before_list.borrow_mut() =
         Some((services.events_lists.get() - lists, rewritten));
+    // The launch is bound to the record its route came from: a changed record
+    // is refused, never launched on the earlier route.
     account(Some("claude:work"));
-    let (affinity, rebound, _) = preview(&[]);
+    let (code, _, stderr) = cont(&[]);
     assert!(services.attempts_before_list.borrow().is_none());
     account(None);
-    assert_eq!(affinity["status"], "unknown", "{affinity}");
-    assert_eq!(affinity["reason"], "predecessor_record_changed");
-    assert_eq!(affinity["predecessor_attempt_sha256"], accepted("att-prev"));
-    assert!(affinity["predecessor_tuple_sha256"].is_null(), "{affinity}");
-    assert_eq!(rebound, bound_again);
+    assert_ne!(code, 0);
+    assert!(
+        String::from_utf8_lossy(&stderr).contains("changed since its route was bound"),
+        "{}",
+        String::from_utf8_lossy(&stderr)
+    );
     for (body, reason) in [
         (claude_registry, "account_binding_unrecorded"),
         (b"{".to_vec(), "account_registry_unresolved"),
@@ -1264,9 +1515,8 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     // The top alternate is prohibited: a Fable predecessor is never reusable
     // without an explicit target, and the dispatch stays byte-identical.
     record(&json!("fable"), &json!("high"));
-    let (affinity, prohibited, _) = preview(&[]);
-    assert_eq!(affinity["status"], "ineligible", "{affinity}");
-    assert_eq!(prohibited, baseline);
+    let (code, _, _) = cont(&[]);
+    assert_ne!(code, 0, "a recorded Fable route launched without --to");
     // No recorded route string reaches stdout, raw or JSON-escaped, whatever
     // its shape, status or override: a refused token and environment
     // secrets, one holding a quote that escaping would split.
@@ -1278,24 +1528,25 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
             (claude["model"].clone(), json!(secret)),
         ] {
             record(&model, &effort);
+            // An unlaunchable recorded tuple, or a conflicting flag, refuses.
             for extra in [&[][..], &["--reasoning-effort", "medium"][..]] {
-                let (affinity, _, stdout) = preview(extra);
-                assert_ne!(affinity["status"], "reusable", "{affinity}");
-                let text = String::from_utf8_lossy(&stdout);
-                assert!(
-                    !text.contains(secret) && !text.contains(&escaped[1..escaped.len() - 1]),
-                    "{affinity}"
-                );
+                let (code, stdout, stderr) = cont(extra);
+                assert_ne!(code, 0);
+                for text in [&stdout, &stderr] {
+                    let text = String::from_utf8_lossy(text);
+                    assert!(
+                        !text.contains(secret) && !text.contains(&escaped[1..escaped.len() - 1]),
+                        "{text}"
+                    );
+                }
             }
         }
     }
     record(&claude["model"], &claude["effort"]);
-    let (affinity, _, _) = preview(&["--reasoning-effort", "medium"]);
+    let (affinity, _, _) = preview(&["--reasoning-effort", claude["effort"].as_str().unwrap()]);
     assert_eq!(affinity["status"], "overridden", "{affinity}");
-    // Policy drift: the same recorded tuple no longer resolves. With routine
-    // Claude drifted to Fable, a recorded Fable tuple matches the policy entry
-    // exactly yet stays prohibited without an explicit target, and the dispatch
-    // equals the run without any predecessor route evidence.
+    // Policy drift: the recorded tuple still launches as recorded, not as the
+    // drifted entry; a recorded Fable tuple without `--to` is refused.
     let policy_path = repo.path().join("config/panel-routing.json");
     std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
     for (model, effort) in [("opus", "high"), ("fable", "high")] {
@@ -1311,39 +1562,29 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         if model == "fable" {
             record(&json!(model), &json!(effort));
         }
-        let (affinity, dispatched, _) = preview(&[]);
-        assert_eq!(affinity["status"], "ineligible", "{affinity}");
         if model == "fable" {
-            record(&Value::Null, &Value::Null);
-            let (unrecorded, stripped, _) = preview(&[]);
-            assert_eq!(unrecorded["status"], "unknown", "{unrecorded}");
-            assert_eq!(dispatched, stripped);
-        } else {
-            assert_eq!(
-                affinity["predecessor_tuple_sha256"],
-                tuple_digest(&claude["model"], &claude["effort"], None)
+            assert_ne!(
+                cont(&[]).0,
+                0,
+                "a recorded Fable route launched without --to"
             );
+        } else {
+            let (_, drifted, _) = preview(&[]);
+            assert_eq!(drifted["route"]["model"], claude["model"], "{drifted}");
+            assert_eq!(drifted["route"]["effort"], claude["effort"], "{drifted}");
         }
     }
     std::fs::remove_dir_all(policy_path.parent().unwrap()).unwrap();
     record(&claude["model"], &claude["effort"]);
-    // A newer write-like record than the accepted worker is not the predecessor,
-    // and its attempt id is never reported, whatever it holds.
-    let mut builder = services.attempts.borrow().last().unwrap().clone();
-    builder["attempt_id"] = json!("att-prev-builder");
-    builder["refs"]["panel_role"] = json!("builder");
-    builder["panel"]["role"] = json!("builder");
-    services.attempts.borrow_mut().push(builder);
-    let (affinity, _, _) = preview(&[]);
-    assert_eq!(affinity["status"], "unknown", "{affinity}");
-    assert_eq!(affinity["reason"], "predecessor_not_newest_dispatch");
-    assert_eq!(affinity["predecessor_attempt_sha256"], accepted("att-prev"));
-    assert!(affinity["predecessor_tuple_sha256"].is_null());
-    services.attempts.borrow_mut().last_mut().unwrap()["attempt_id"] = json!(ATTEMPT_ENV_PROBE.1);
-    let (affinity, _, stdout) = preview(&[]);
+    // A second attempt under the predecessor's participant is ambiguous: its
+    // one exit receipt cannot vouch for both, so continuation holds.
+    let mut twin = services.attempts.borrow().last().unwrap().clone();
+    twin["attempt_id"] = json!("att-prev-twin");
+    services.attempts.borrow_mut().push(twin);
+    let (code, _, stderr) = cont(&[]);
     services.attempts.borrow_mut().pop();
-    assert_eq!(affinity["status"], "unknown", "{affinity}");
-    assert!(!String::from_utf8_lossy(&stdout).contains(ATTEMPT_ENV_PROBE.1));
+    assert_ne!(code, 0);
+    assert!(String::from_utf8_lossy(&stderr).contains("ambiguous"));
     // The accepted attempt id itself never reaches stdout, even when it equals
     // an identifier-shaped environment value: only its digest is reported.
     let index = repo.path().join(".oms/artifacts/index.jsonl");
@@ -1363,20 +1604,18 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     services.telemetry.borrow_mut().push(probe_row);
     let mut probe = services.attempts.borrow().last().unwrap().clone();
     probe["attempt_id"] = json!(ATTEMPT_ENV_PROBE.1);
+    probe["refs"]["panel_room_participant"] = json!("call-probe");
     services.attempts.borrow_mut().push(probe);
-    let (affinity, _, stdout) = preview(&[]);
+    let (affinity, _, stdout) = preview(&["--verify", "cargo test"]);
     services.attempts.borrow_mut().pop();
     services.telemetry.borrow_mut().pop();
-    std::fs::write(&index, index_rows).unwrap();
-    assert_eq!(affinity["status"], "reusable", "{affinity}");
+    std::fs::write(&index, &index_rows).unwrap();
     assert_eq!(
         affinity["predecessor_attempt_sha256"],
         accepted(ATTEMPT_ENV_PROBE.1)
     );
     assert!(!String::from_utf8_lossy(&stdout).contains(ATTEMPT_ENV_PROBE.1));
-    // A newer terminal worker carrying a verified patch appears just before
-    // the preview's own continuation read: the report names the worker that
-    // the preview resolved and carries, not the first check's.
+    // A newer terminal worker carrying a verified patch.
     let carried = b"diff --git a/carried.txt b/carried.txt\nnew file mode 100644\n--- /dev/null\n+++ b/carried.txt\n@@ -0,0 +1 @@\n+carried\n";
     let carried_rel = ".oms/artifacts/next.patch";
     std::fs::write(repo.path().join(carried_rel), carried).unwrap();
@@ -1392,49 +1631,51 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         "patch_sha256": sha_hex(carried),
         "base_sha": git_ok(repo.path(), &["rev-parse", "HEAD"]).trim(),
     });
-    let mut rows = std::fs::read_to_string(&index).unwrap();
-    rows.push_str(&format!("{next_row}\n"));
-    std::fs::write(&index, rows).unwrap();
+    std::fs::write(&index, format!("{index_rows}{next_row}\n")).unwrap();
     services.telemetry.borrow_mut().push(next_row);
     let mut next = services.attempts.borrow().last().unwrap().clone();
-    // Same member: its launch record still supplies the inherited verifier.
     next["attempt_id"] = json!("att-prev-next");
+    next["refs"]["panel_room_participant"] = json!("call-prev-next");
+    // Appearing after the route was bound, just before the preview's own
+    // continuation read, it is a changed predecessor and is refused.
     let with_next = {
         let mut attempts = services.attempts.borrow().clone();
-        attempts.push(next);
+        attempts.push(next.clone());
         attempts
     };
     let lists = services.events_lists.get();
     let _ = preview(&[]);
     let per_preview = services.events_lists.get() - lists;
     *services.attempts_before_list.borrow_mut() = Some((per_preview, with_next));
-    let (affinity, raced, _) = preview(&[]);
+    let (code, _, stderr) = cont(&[]);
     assert!(services.attempts_before_list.borrow().is_none());
+    assert_ne!(code, 0);
+    assert!(String::from_utf8_lossy(&stderr).contains("changed since its route was bound"));
+    // Recorded before the dispatch (the race left it in place), it is the
+    // predecessor and its patch is carried in a form the real peer-delegate
+    // parser accepts.
+    assert_eq!(services.attempts.borrow().last(), Some(&next));
+    let (_, carried_plan, _) = preview(&["--verify", "cargo test"]);
     assert_eq!(
-        raced["carried_patch"]["attempt"], "att-prev-next",
-        "{raced}"
+        carried_plan["carried_patch"]["attempt"], "att-prev-next",
+        "{carried_plan}"
     );
-    assert_eq!(
-        affinity["predecessor_attempt_sha256"],
-        accepted("att-prev-next"),
-        "{affinity}"
+    let mut argv = carried_plan["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| std::ffi::OsString::from(v.as_str().unwrap()))
+        .collect::<Vec<_>>();
+    assert!(
+        argv.iter().any(|v| v == "--carried-patch"),
+        "{carried_plan}"
     );
-    assert_eq!(affinity["status"], "unknown", "{affinity}");
-    assert_eq!(affinity["reason"], "predecessor_not_newest_dispatch");
-    // With a non-empty carried patch, reuse and absent evidence also leave the
-    // full preview identical.
-    record(&Value::Null, &Value::Null);
-    let (affinity, carried_baseline, _) = preview(&[]);
-    assert_eq!(affinity["status"], "unknown", "{affinity}");
-    assert_eq!(
-        carried_baseline["carried_patch"]["attempt"],
-        "att-prev-next"
-    );
-    record(&claude["model"], &claude["effort"]);
-    let (affinity, carried_reuse, _) = preview(&[]);
-    assert_eq!(affinity["status"], "reusable", "{affinity}");
-    assert_eq!(carried_reuse, carried_baseline);
+    argv.push("--help".into());
+    let parsed = oms_command_peer::run("peer-delegate", &argv, repo.path(), &STOP);
+    assert_eq!(parsed.0, 0, "{}", String::from_utf8_lossy(&parsed.2));
     services.attempts.borrow_mut().pop();
+    services.telemetry.borrow_mut().pop();
+    std::fs::write(&index, &index_rows).unwrap();
     {
         let mut attempts = services.attempts.borrow_mut();
         let refs = attempts.last_mut().unwrap()["refs"]
@@ -9946,7 +10187,7 @@ fn main() {
         .skip(1)
         .filter(|arg| !arg.starts_with('-') && arg != "panel_parity")
         .collect();
-    let cases: [(&str, fn()); 15] = [
+    let cases: [(&str, fn()); 16] = [
         (
             "chats_native_identity_binding",
             chats_native_identity_binding,
@@ -9974,6 +10215,10 @@ fn main() {
         (
             "empty_scope_preserved_on_continue_and_dry_run_launch",
             empty_scope_preserved_on_continue_and_dry_run_launch,
+        ),
+        (
+            "continue_after_settled_scratch_worker",
+            continue_after_settled_scratch_worker,
         ),
         (
             "settle_review_and_recommend_parity",
