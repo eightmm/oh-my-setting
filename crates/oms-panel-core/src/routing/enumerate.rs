@@ -889,6 +889,20 @@ pub fn enumerate_tuples(
                 .map(|(index, entry)| ("deep", index, entry)),
         );
     }
+    if policy.profile.is_some() {
+        let mut agy: Vec<_> = entries
+            .iter()
+            .copied()
+            .filter(|(_, _, entry)| entry.provider == "antigravity")
+            .collect();
+        agy.sort_by_key(|(_, _, entry)| phase2_agy_order(&entry.model).unwrap_or(u8::MAX));
+        let mut ordered = agy.into_iter();
+        for entry in &mut entries {
+            if entry.2.provider == "antigravity" {
+                *entry = ordered.next().expect("same Antigravity entry count");
+            }
+        }
+    }
     let today = chrono::DateTime::<chrono::Utc>::from_timestamp(now as i64, 0)
         .map(|v| v.format("%Y-%m-%d").to_string())
         .unwrap_or_default();

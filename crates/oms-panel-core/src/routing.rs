@@ -84,6 +84,8 @@ pub struct Council {
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub schema: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub main: BTreeMap<String, Candidate>,
     pub tiers: BTreeMap<String, Vec<Candidate>>,
     pub roles: BTreeMap<String, RoleTier>,
@@ -121,6 +123,13 @@ impl Policy {
         )?;
         require(
             policy
+                .profile
+                .as_deref()
+                .is_none_or(|profile| policy.schema == 3 && profile == "phase2"),
+            "unsupported routing profile",
+        )?;
+        require(
+            policy
                 .main
                 .keys()
                 .map(String::as_str)
@@ -153,8 +162,14 @@ impl Policy {
             require(!routes.is_empty(), "empty panel tier")?;
             let mut providers = BTreeSet::new();
             let mut tuples = BTreeSet::new();
+            let mut last_agy = 0;
             for route in routes {
                 valid_route(route)?;
+                if policy.profile.is_some() && route.provider == "antigravity" {
+                    let order = phase2_agy_order(&route.model)?;
+                    require(order >= last_agy, "invalid Phase 2 Antigravity order")?;
+                    last_agy = order;
+                }
                 if policy.schema == 2 {
                     require(route.id.is_none(), "candidate ids require routing schema 3")?;
                     require(providers.insert(&route.provider), "duplicate tier provider")?;
@@ -191,6 +206,9 @@ impl Policy {
         let mut extra = BTreeSet::new();
         for route in &policy.council.extra {
             valid_route(route)?;
+            if policy.profile.is_some() && route.provider == "antigravity" {
+                phase2_agy_order(&route.model)?;
+            }
             require(extra.insert(&route.provider), "duplicate council provider")?;
             require(
                 route.id.is_none(),
@@ -198,6 +216,20 @@ impl Policy {
             )?;
         }
         Ok(policy)
+    }
+}
+fn phase2_agy_order(model: &str) -> Result<u8> {
+    if model == "gemini-pro-orchestrator" {
+        return Ok(4);
+    }
+    match route_family("antigravity", native_model::agy_base_model(model))
+        .map(|(family, _)| family)
+        .as_deref()
+    {
+        Some("hydrogen") => Ok(1),
+        Some("neon") => Ok(2),
+        Some("carbon") => Ok(3),
+        _ => Err(Error::new("Antigravity model outside Phase 2 profile")),
     }
 }
 fn valid_candidate_id(id: &str) -> Result<()> {
@@ -1227,6 +1259,10 @@ fn allocate_ranked(
     inputs: &RoutingInputs,
     mut evidence: Option<&mut AllocationEvidence>,
 ) -> Result<(Route, Option<AccountRank>)> {
+    require(
+        policy.profile.is_none(),
+        "Phase 2 profile requires strict tuple binding",
+    )?;
     crate::identifier(owner)?;
     let board_kind = kind(role)?;
     let workload = tier.unwrap_or(
@@ -3226,6 +3262,116 @@ mod tests {
             {"id":"opus-medium","provider":"claude","model":"claude-opus-5-5","effort":"medium"},
             {"id":"terra","provider":"codex","model":"gpt-6.1-terra","effort":"medium"},
         ])
+    }
+    #[test]
+    fn phase2_profile_is_explicit_and_restricts_agy_candidates() {
+        assert_eq!(Policy::bundled().unwrap().schema, 2);
+        let mut value = schema_three();
+        value["profile"] = "phase2".into();
+        value["tiers"]["routine"] = json!([
+            {"id":"h","provider":"antigravity","model":"gemini-4-hydrogen","effort":"high","access":"read"},
+            {"id":"n","provider":"antigravity","model":"gemini-4-neon","effort":"high","access":"read"},
+            {"id":"c","provider":"antigravity","model":"gemini-4-carbon","effort":"high","access":"read"}
+        ]);
+        let policy = parsed(&value).unwrap();
+        let rows = enumerate_tuples(
+            &policy,
+            &enum_request("worker", crate::timestamp()),
+            &RoutingInputs::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            rows.tuples
+                .iter()
+                .map(|row| row.entry_id.as_str())
+                .collect::<Vec<_>>(),
+            ["h", "n", "c"]
+        );
+        let mut wrong_order = value.clone();
+        wrong_order["tiers"]["routine"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 2);
+        assert!(parsed(&wrong_order).is_err());
+        for model in [
+            "gemini-4-argon",
+            "gemini-4-other",
+            "gemini-pro-orchestrator-argon",
+        ] {
+            let mut rejected = value.clone();
+            rejected["tiers"]["routine"][0]["model"] = model.into();
+            assert!(parsed(&rejected).is_err(), "{model}");
+        }
+        value["schema"] = 2.into();
+        assert!(parsed(&value).is_err());
+    }
+    #[test]
+    fn phase2_profile_enumerates_pins_and_binds_registered_accounts() {
+        let now = crate::timestamp();
+        let mut value = schema_three();
+        value["profile"] = "phase2".into();
+        value["tiers"]["routine"] = enum_routine();
+        let policy = parsed(&value).unwrap();
+        let mut inputs = enum_inputs(now);
+        inputs.accounts = Some(Accounts {
+            providers: BTreeMap::from([(
+                "claude".into(),
+                ProviderAccounts {
+                    policy: "ordered".into(),
+                    accounts: ["alpha", "beta"]
+                        .map(|id| Account {
+                            id: id.into(),
+                            home: PathBuf::from("/nonexistent"),
+                        })
+                        .into(),
+                },
+            )]),
+        });
+        let mut request = enum_request("worker", now);
+        let rows = enumerate_tuples(&policy, &request, &inputs).unwrap();
+        assert_eq!(rows.tuples.len(), 7);
+        assert_eq!(
+            rows.tuples
+                .iter()
+                .filter(|row| row.provider == "claude")
+                .count(),
+            6
+        );
+        request.pins = TuplePins {
+            provider: Some("claude".into()),
+            model: Some("claude-opus-5-5".into()),
+            effort: Some("medium".into()),
+            account: Some("beta".into()),
+        };
+        let rows = enumerate_tuples(&policy, &request, &inputs).unwrap();
+        assert_eq!(rows.tuples.len(), 1);
+        assert_eq!(rows.tuples[0].entry_id, "opus-medium");
+        let bound =
+            resolve_strict_route(&policy, &request, &inputs, "opus-medium", "beta").unwrap();
+        let frozen = serde_json::to_vec(&bound).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<StrictRoute>(&frozen).unwrap(),
+            bound
+        );
+        assert!(resolve_strict_route(&policy, &request, &inputs, "opus-medium", "alpha").is_err());
+        inputs
+            .provider_evidence
+            .get_mut("claude")
+            .unwrap()
+            .capability_evidence = Some(
+            CapabilityEvidence::parse(&json!({
+                "schema":1,"source":"fixture","account_alias":"alpha",
+                "observed_at":now - 60,"expires_at":now + 60
+            }))
+            .unwrap(),
+        );
+        let scoped = enumerate_tuples(&policy, &request, &inputs).unwrap();
+        assert_eq!(
+            scoped.tuples[0].reason,
+            Some("capability_account_scope_mismatch")
+        );
+        assert!(resolve_strict_route(&policy, &request, &inputs, "opus-medium", "beta").is_err());
+        assert!(allocate(&policy, "codex", "worker", None, "read", None, &inputs).is_err());
     }
     #[test]
     fn agy_policy_rejects_excluded_models() {
