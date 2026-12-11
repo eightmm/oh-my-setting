@@ -799,7 +799,41 @@ fn codex_plugin_shim_routes_every_root_and_fails_closed_for_main() {
         t.join(dir)
     };
     // An unresolved hook route returns (0 or not); a resolved one execs.
-    let unstaged = stub("unstaged", "OMS_NATIVE_OUTCOME=absent; return 0");
+    // The source root is a committed, unstaged checkout with the real route
+    // library and `cargo` on PATH: the hook must not start a payload build.
+    let unstaged = t.join("unstaged");
+    fs::create_dir_all(unstaged.join("scripts/lib")).unwrap();
+    fs::create_dir_all(unstaged.join("crates/oms")).unwrap();
+    fs::copy(
+        plugin_src.join("../../scripts/lib/platform.sh"),
+        unstaged.join("scripts/lib/platform.sh"),
+    )
+    .unwrap();
+    fs::write(unstaged.join("Cargo.toml"), "").unwrap();
+    fs::write(unstaged.join("crates/oms/Cargo.toml"), "").unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(&unstaged)
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "unstaged"]);
     let failing = stub("failing", "return 3");
     stub(
         "home/.oh-my-setting",
@@ -821,35 +855,67 @@ fn codex_plugin_shim_routes_every_root_and_fails_closed_for_main() {
     .unwrap();
     fs::create_dir_all(t.join("bin")).unwrap();
     fs::create_dir_all(t.join("empty")).unwrap();
-    // A PATH `oms` that cannot run harness-hook.
-    fs::write(t.join("bin/oms"), "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(t.join("bin/oms"), fs::Permissions::from_mode(0o755)).unwrap();
+    // A PATH `oms` that cannot run harness-hook, and a `cargo` that records
+    // any build the hook starts.
+    let probe = t.join("probe");
+    for (name, body) in [
+        (
+            "oms",
+            "printf 'oms:%s\\n' \"${OMS_NATIVE_NO_AUTO_STAGE:-unset}\" >>",
+        ),
+        ("cargo", "printf 'cargo\\n' >>"),
+    ] {
+        let exe = t.join("bin").join(name);
+        fs::write(
+            &exe,
+            format!("#!/bin/sh\n{body} '{}'\nexit 1\n", probe.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let path = format!("{}:/usr/bin:/bin", t.join("bin").display());
     let payload = r#"{"hook_event_name":"PreToolUse","tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Add File: x.rs\n+x\n*** End Patch\n"}}"#;
-    let run = |tool: &str, home: &str, env: &[(&str, &str)]| {
+    let run_home = |tool: &str, home: Option<&str>, env: &[(&str, &str)]| {
         let mut cmd = Command::new("bash");
         cmd.arg(plugin.join("scripts/harness-hook.sh"))
             .arg(tool)
             .env_clear()
             .env("PATH", &path)
-            .env("HOME", t.join(home))
             .env("OH_MY_SETTING_DIR", &failing)
             .envs(env.iter().copied())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        if let Some(home) = home {
+            cmd.env("HOME", t.join(home));
+        }
         let mut child = cmd.spawn().unwrap();
         std::io::Write::write_all(&mut child.stdin.take().unwrap(), payload.as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert_eq!(out.status.code(), Some(0), "{tool} {env:?}: {err}");
+        assert_eq!(out.status.code(), Some(0), "{tool} {home:?} {env:?}: {err}");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
+    let run = |tool: &str, home: &str, env: &[(&str, &str)]| run_home(tool, Some(home), env);
     let main = [
         ("OMS_PANEL_MAIN_ATTEMPT", "att-shim"),
         ("OMS_PANEL_SESSION", "oms-shim"),
     ];
     let guard = "main-write-guard-hook";
+    let denied = |out: &str| {
+        let decision: serde_json::Value =
+            serde_json::from_str(out).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        decision["hookSpecificOutput"]["permissionDecision"] == "deny"
+    };
+    // Unset HOME neither aborts the shim under `set -u` nor skips the guard:
+    // an active Main with no route is refused and a reachable root routes.
+    assert!(denied(&run_home(guard, None, &main)));
+    let installed = t.join("home/.oh-my-setting").display().to_string();
+    let env = [main[0], main[1], ("OH_MY_SETTING_DIR", installed.as_str())];
+    assert_eq!(
+        run_home(guard, None, &env),
+        format!("routed:harness-hook {guard}:{payload}")
+    );
     for extra in [None, Some(("OMS_NATIVE_DISPATCHED", "1"))] {
         let env: Vec<_> = main.iter().copied().chain(extra).collect();
         let out = run(guard, "empty", &env);
@@ -896,6 +962,11 @@ fn codex_plugin_shim_routes_every_root_and_fails_closed_for_main() {
         run(guard, "home", &env),
         format!("routed:harness-hook {guard}:{payload}")
     );
+    // The hook never builds a payload: the unstaged root fell through without
+    // running cargo, and the PATH `oms` fallback inherited the same refusal.
+    let probe = fs::read_to_string(&probe).unwrap();
+    assert!(!probe.contains("cargo"), "{probe}");
+    assert!(probe.lines().all(|l| l == "oms:1"), "{probe}");
 }
 
 fn harness(tmp: &TempDir, tool: &str, payload: &serde_json::Value) -> (i32, String) {

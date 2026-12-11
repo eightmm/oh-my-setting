@@ -2375,7 +2375,8 @@ fn newly_wired_wave3_families_select_and_dispatch_without_python() {
 
 /// The shipped Codex marketplace manifest runs `scripts/harness-hook.sh`, not
 /// the installer-rewritten native command, so the shim itself must reach the
-/// Main write guard and must never turn a missing route into a refusal.
+/// Main write guard; a missing route refuses only an active Main and never
+/// exits 2, which Codex would read as a refusal of every worker edit.
 #[test]
 fn shipped_codex_plugin_shim_routes_apply_patch_to_the_main_write_guard() {
     use std::io::Write;
@@ -2496,8 +2497,8 @@ fn shipped_codex_plugin_shim_routes_apply_patch_to_the_main_write_guard() {
         assert_eq!((code, out.as_str()), (Some(0), ""), "{label}: {err}");
     }
     // No checkout route and a PATH `oms` that cannot run `harness-hook`
-    // (payload unstaged): the shim allows rather than exit 2, which Codex
-    // would treat as a refusal of every worker edit.
+    // (payload unstaged): the shim's own refusal stops an active Main, and a
+    // worker is allowed with exit 0.
     std::fs::remove_file(plugin.join(".oh-my-setting-source-root")).unwrap();
     let current = f.binary().parent().unwrap().to_path_buf();
     std::fs::rename(
@@ -2506,10 +2507,15 @@ fn shipped_codex_plugin_shim_routes_apply_patch_to_the_main_write_guard() {
     )
     .unwrap();
     std::os::unix::fs::symlink(f.0.join("scripts/oms"), bin.join("oms")).unwrap();
-    for env in [&main[..], &[main[0], main[1], ("OMS_PANEL_DISPATCH", "1")]] {
-        let (code, out, err) = run(&bin, env);
-        assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
-    }
+    let (code, out, err) = run(&bin, &main);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("\"permissionDecision\":\"deny\"")
+            && out.contains("main write guard: the OMS native guard is unreachable"),
+        "unroutable Main edit must be refused by the shim: {out:?} {err:?}"
+    );
+    let (code, out, err) = run(&bin, &[main[0], main[1], ("OMS_PANEL_DISPATCH", "1")]);
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
 }
 
 #[test]

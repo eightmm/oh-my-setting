@@ -25,9 +25,12 @@ case "${OMS_NATIVE_DISPATCHED:-}:$tool:${OMS_HARNESS_CHILD:-0}" in
   1:*|*:skill-router:1|*:turn-guard:1) exit 0 ;;
 esac
 
+# A hook never builds a payload: Codex kills it at its timeout, which skips the
+# guard, so an unstaged root (and PATH `oms`) must fall through at once.
+export OMS_NATIVE_NO_AUTO_STAGE=1
 # A routed call execs and never returns; a return is an unresolved route, so
-# every candidate is tried before PATH `oms`.
-for root in "$SOURCE_ROOT" "${OH_MY_SETTING_DIR:-}" "$PLUGIN_ROOT/../.." "$HOME/.oh-my-setting"; do
+# every candidate is tried before PATH `oms`. An unset HOME drops only its root.
+for root in "$SOURCE_ROOT" "${OH_MY_SETTING_DIR:-}" "$PLUGIN_ROOT/../.." "${HOME:+$HOME/.oh-my-setting}"; do
   [ -n "$root" ] && [ -f "$root/scripts/lib/platform.sh" ] || continue
   # shellcheck source=scripts/lib/platform.sh
   . "$root/scripts/lib/platform.sh"
