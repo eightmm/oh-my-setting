@@ -1221,9 +1221,9 @@ fn git_checkout(path: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((top, main_write_physical(&shared)))
 }
 
-/// A panel Overall Main manages only. Its file-edit tools are refused inside
-/// the repository it manages, linked worktrees and submodules included; other
-/// paths pass.
+/// A panel Overall Main manages only. Its file-edit tools (Claude file tools,
+/// Codex `apply_patch`) are refused inside the repository it manages, linked
+/// worktrees and submodules included; other paths pass.
 pub fn main_write(raw: &[u8], ctx: &Context<'_>) -> Output {
     // Managed workers inherit OMS_PANEL_MAIN_ATTEMPT and the oms-* session but
     // carry OMS_PANEL_DISPATCH=1 (set by dispatch and review; Main removes it).
@@ -1238,8 +1238,19 @@ pub fn main_write(raw: &[u8], ctx: &Context<'_>) -> Output {
     let Some(v) = document(raw) else {
         return (0,vec![],b"main write guard: cannot evaluate this edit (hook payload is not valid JSON); allowing it unchecked.\n".to_vec());
     };
-    let target = first(&v["tool_input"], &["file_path", "notebook_path"]);
-    if target.is_empty() {
+    let input = &v["tool_input"];
+    let target = first(input, &["file_path", "notebook_path"]);
+    let targets = if !target.is_empty() {
+        vec![target.to_owned()]
+    } else if text(&v, "tool_name") == "apply_patch" {
+        // Every added, updated, deleted or moved path; absolute and `..`
+        // names are judged below, not skipped.
+        let patch = input.as_str().unwrap_or_else(|| text(input, "command"));
+        shell::patch_paths(patch, true)
+    } else {
+        vec![]
+    };
+    if targets.iter().all(String::is_empty) {
         return empty();
     }
     let payload_dir = expand(payload_cwd(&v, ctx.cwd));
@@ -1253,16 +1264,18 @@ pub fn main_write(raw: &[u8], ctx: &Context<'_>) -> Output {
     let Some((managed_root, managed_common)) = git_checkout(&managed) else {
         return empty();
     };
-    let expanded = expand(Path::new(target));
-    let edited_raw = if expanded.is_absolute() {
-        expanded
-    } else {
-        cwd.join(expanded)
+    let inside = |target: &str| {
+        let expanded = expand(Path::new(target));
+        let edited_raw = if expanded.is_absolute() {
+            expanded
+        } else {
+            cwd.join(expanded)
+        };
+        let edited_phys = main_write_physical(&edited_raw);
+        edited_phys.starts_with(&managed_root)
+            || git_checkout(&edited_phys).is_some_and(|(_, common)| common == managed_common)
     };
-    let edited_phys = main_write_physical(&edited_raw);
-    let inside = edited_phys.starts_with(&managed_root)
-        || git_checkout(&edited_phys).is_some_and(|(_, common)| common == managed_common);
-    if !inside {
+    if !targets.iter().any(|t| !t.is_empty() && inside(t)) {
         return empty();
     }
     (2,vec![],b"main write guard: a panel Overall Main manages only, and this file is inside the repository it manages. Instead: assign the change with oms panel --dispatch ROLE --access write, return a fix to its writer with --continue TASK_ID, or send a conflict to --dispatch integrator. Write a brief or other scratch file outside the repository (session scratch or TMPDIR). If the user told this Main to make this change itself, record that in the Room and ask them to make the edit in their own shell (or start the panel with OMS_MAIN_WRITE_GUARD=0).\n".to_vec())

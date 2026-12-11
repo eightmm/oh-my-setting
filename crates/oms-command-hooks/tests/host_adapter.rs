@@ -622,6 +622,85 @@ fn main_write_guard_refuses_managed_repository_edits_from_a_panel_main_only() {
             "{label}"
         );
     }
+
+    // Codex Main: the plugin routes apply_patch through harness-hook, which
+    // must answer with a PreToolUse deny decision rather than an exit status.
+    let codex = |patch: String| {
+        let payload = serde_json::json!({"hook_event_name":"PreToolUse","tool_name":"apply_patch",
+            "cwd":repo,"tool_input":{"command":patch}});
+        hook(
+            &tmp,
+            "harness-hook",
+            &["main-write-guard-hook"],
+            payload.to_string().as_bytes(),
+        )
+    };
+    let patch = |body: &str| format!("*** Begin Patch\n{body}*** End Patch\n");
+    let outside = tmp.path().join("notes.md");
+    for (label, body) in [
+        (
+            "Codex add relative",
+            "*** Add File: src/codex.rs\n+fn x() {}\n".into(),
+        ),
+        (
+            "Codex delete in linked worktree",
+            format!(
+                "*** Delete File: {}\n",
+                tmp.path().join("linked/a.rs").display()
+            ),
+        ),
+        (
+            "Codex move from outside into the repository",
+            format!(
+                "*** Update File: {}\n*** Move to: {}\n@@\n-a\n+b\n",
+                outside.display(),
+                repo.join("moved.rs").display()
+            ),
+        ),
+        (
+            "Codex outside add then inside update",
+            format!(
+                "*** Add File: {}\n+x\n*** Update File: src/lib.rs\n@@\n-a\n+b\n",
+                outside.display()
+            ),
+        ),
+    ] {
+        let (code, out, err) = codex(patch(&body));
+        assert_eq!((code, err.as_str()), (0, ""), "{label}");
+        if enforced {
+            let decision: serde_json::Value = serde_json::from_str(&out).expect(&out);
+            let specific = &decision["hookSpecificOutput"];
+            assert_eq!(specific["hookEventName"], "PreToolUse", "{label}");
+            assert_eq!(specific["permissionDecision"], "deny", "{label}");
+            let reason = specific["permissionDecisionReason"].as_str().unwrap();
+            assert!(
+                reason.starts_with("main write guard: ") && reason.contains("--dispatch"),
+                "{label}: {reason}"
+            );
+        } else {
+            assert_eq!(out, "", "{label}");
+        }
+    }
+    for (label, body) in [
+        (
+            "Codex outside add",
+            format!("*** Add File: {}\n+x\n", outside.display()),
+        ),
+        (
+            "Codex unrelated repository",
+            format!(
+                "*** Update File: {}\n@@\n-a\n+b\n",
+                other_repo.join("a.rs").display()
+            ),
+        ),
+        ("Codex empty patch", String::new()),
+    ] {
+        assert_eq!(
+            codex(patch(&body)),
+            (0, String::new(), String::new()),
+            "{label}"
+        );
+    }
 }
 
 fn harness(tmp: &TempDir, tool: &str, payload: &serde_json::Value) -> (i32, String) {

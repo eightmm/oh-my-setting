@@ -2,7 +2,7 @@
 set -euo pipefail
 
 tool="${1:-}"
-case "$tool" in skill-router|turn-guard|precompact-handoff|resume-hook|syntax-guard-hook|telemetry-hook) ;; *) exit 0 ;; esac
+case "$tool" in skill-router|turn-guard|precompact-handoff|resume-hook|main-write-guard-hook|syntax-guard-hook|telemetry-hook) ;; *) exit 0 ;; esac
 # Only the Codex plugin dispatches here; Codex SessionStart carries no turn_id.
 export OMS_HOOK_AGENT="${OMS_HOOK_AGENT:-codex}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

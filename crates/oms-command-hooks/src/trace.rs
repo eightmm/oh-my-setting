@@ -15,6 +15,7 @@ enum Event {
     Stop,
     PreCompact,
     SessionStart,
+    PreToolUse,
     PostToolUse,
     SessionEnd,
     #[serde(other)]
@@ -28,6 +29,7 @@ impl Event {
             Self::Stop => "Stop",
             Self::PreCompact => "PreCompact",
             Self::SessionStart => "SessionStart",
+            Self::PreToolUse => "PreToolUse",
             Self::PostToolUse => "PostToolUse",
             Self::SessionEnd => "SessionEnd",
             Self::Unknown => "unknown",
@@ -64,6 +66,10 @@ pub(crate) fn callback(tool: &str) -> Option<&'static Callback> {
         Callback {
             handler: "resume-hook",
             events: &[SessionStart],
+        },
+        Callback {
+            handler: "main-write-guard-hook",
+            events: &[PreToolUse],
         },
         Callback {
             handler: "syntax-guard-hook",

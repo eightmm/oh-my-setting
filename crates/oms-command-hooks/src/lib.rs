@@ -366,6 +366,19 @@ fn dispatch(
                     .get_or_init(|| AtomicBool::new(false))
             });
             let mut out = dispatch(callback.handler, &args[1..], stdin, &selected, None);
+            if callback.handler == "main-write-guard-hook" && out.0 == 2 {
+                // Codex denies a PreToolUse call only with a non-empty reason; the
+                // exit status is not relied on because the plugin shim exits 0.
+                out = (
+                    0,
+                    common::json_line(&serde_json::json!({"hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": String::from_utf8_lossy(&out.2).trim_end(),
+                    }})),
+                    vec![],
+                );
+            }
             if let Some(trace) = trace {
                 trace.dispatched(
                     out.0,
