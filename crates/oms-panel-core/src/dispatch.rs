@@ -17,6 +17,9 @@ pub struct CarriedPatch {
     pub sha256: String,
     pub base: String,
     pub attempt: String,
+    /// Store root holding `patch`: the predecessor's execution checkout.
+    #[serde(skip)]
+    pub root: PathBuf,
 }
 #[derive(Clone, Debug)]
 pub struct DispatchRequest {
@@ -1042,7 +1045,12 @@ pub fn dispatch_resolving(
     if let Some(carried) = &request.carried_patch
         && let Some(position) = argv.iter().position(|v| v == "--carried-patch")
     {
-        argv[position + 1] = store.repo().join(&carried.patch).into_os_string();
+        let root = if carried.root.as_os_str().is_empty() {
+            store.repo()
+        } else {
+            &carried.root
+        };
+        argv[position + 1] = root.join(&carried.patch).into_os_string();
     }
     if crate::routing::INDEPENDENT.contains(&request.route.role.as_str()) {
         for task in request
@@ -1384,30 +1392,16 @@ pub fn dispatch_resolving(
             serde_json::to_string(&context).map_err(Error::new)?.into(),
         ));
     }
-    if request.continue_task.is_some() {
-        let parents = crate::control::lineage(
-            repo,
-            array(&attempts),
-            request.main_attempt.as_deref().unwrap(),
-            service,
-            stop,
-            false,
-        )?;
-        let previous = array(&attempts)
-            .iter()
-            .filter(|v| {
-                v["task_id"] == request.task_id
-                    && v["refs"]["panel_role"] == "worker"
-                    && parents.contains(&text(v, "parent_attempt_id"))
-            })
-            .max_by_key(|v| (text(v, "created_at"), text(v, "attempt_id")))
-            .ok_or_else(|| Error::new("continuation predecessor unavailable"))?;
+    if let Some(previous) = predecessor
+        .as_ref()
+        .filter(|_| request.continue_task.is_some())
+    {
         execution_request
             .environment
             .retain(|(name, _)| name != "OMS_PANEL_CONTINUES");
         execution_request.environment.push((
             "OMS_PANEL_CONTINUES".into(),
-            text(previous, "attempt_id").into(),
+            previous.attempt_id.clone().into(),
         ));
     }
     if request.no_web && request.route.role == "researcher" {
@@ -1539,6 +1533,102 @@ pub fn dispatch_resolving(
     })
 }
 
+const DISPATCH_RECORDS: &str = ".oms/artifacts/panel-dispatch";
+
+/// The dispatch's own settlement receipt for `member`: its supervised process
+/// returned with complete cleanup and output. A missing, `unknown` or
+/// incomplete receipt is not a settled exit.
+fn settled_exit(store: &Store, member: &str, task: &str) -> bool {
+    crate::identifier(member).is_ok()
+        && store
+            .json_owned(
+                Path::new(&format!("{DISPATCH_RECORDS}/{member}-process.json")),
+                MAX_REGISTRY,
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|v| {
+                v["member"] == member
+                    && v["task_id"] == task
+                    && v["state"] == "awaiting"
+                    && v["cleanup_complete"] == true
+                    && v["output_complete"] == true
+                    && v["exit"].as_i64().is_some()
+            })
+}
+
+/// Worker rows a dispatch into another checkout recorded in that checkout's
+/// lifecycle store, each with the store root holding its index and patch. The
+/// worker can write its checkout, so a row counts only when this state
+/// repository's registry recorded the same member, task and main attempt for
+/// that canonical execution repository.
+fn execution_workers(
+    repo: &Path,
+    task: &str,
+    service: &dyn Services,
+    stop: &AtomicBool,
+) -> Result<Vec<(Value, PathBuf)>> {
+    let state = std::fs::canonicalize(repo).map_err(Error::new)?;
+    let registry = Store::open(repo)?
+        .json(
+            Path::new(&format!("{DISPATCH_RECORDS}/reservations.json")),
+            MAX_REGISTRY,
+            true,
+        )?
+        .unwrap_or_default();
+    let mut members = std::collections::BTreeMap::<PathBuf, Vec<(&str, &Value)>>::new();
+    for (member, entry) in registry["calls"].as_object().into_iter().flatten() {
+        if entry["task_id"] != task || entry["member"] != member.as_str() {
+            continue;
+        }
+        let Some(execution) = entry["execution_repo"]
+            .as_str()
+            .and_then(|v| std::fs::canonicalize(v).ok())
+            .filter(|v| *v != state)
+        else {
+            continue;
+        };
+        members
+            .entry(execution)
+            .or_default()
+            .push((member, &entry["main_attempt"]));
+    }
+    let mut rows = Vec::new();
+    for (execution, members) in members {
+        let attempts = query(
+            service,
+            NativeCommand::Events,
+            &execution,
+            &["list", "--json"],
+            stop,
+        )?;
+        rows.extend(
+            array(&attempts)
+                .iter()
+                .filter(|row| {
+                    row["task_id"] == task
+                        && members.iter().any(|(member, main)| {
+                            row["refs"]["panel_room_participant"] == *member
+                                && row["parent_attempt_id"] == **main
+                        })
+                })
+                .map(|row| (row.clone(), execution.clone())),
+        );
+    }
+    Ok(rows)
+}
+
+/// State-store attempts plus bound worker rows from execution checkouts.
+fn with_execution_workers(attempts: &[Value], foreign: &[(Value, PathBuf)]) -> Vec<Value> {
+    let mut all = attempts.to_vec();
+    for (row, _) in foreign {
+        if !all.iter().any(|v| v["attempt_id"] == row["attempt_id"]) {
+            all.push(row.clone());
+        }
+    }
+    all
+}
+
 #[allow(clippy::too_many_arguments)]
 fn continuation_lineage<'a>(
     repo: &Path,
@@ -1591,29 +1681,57 @@ pub fn continuation(
         stop,
     )?;
     let proof_attempts = crate::results::attempts_with_main_binding(array(attempts), selected_main);
-    let mut earlier = array(attempts)
+    let foreign = execution_workers(repo, &request.task_id, service, stop)?;
+    let all = with_execution_workers(array(attempts), &foreign);
+    let state_store = Store::open(repo)?;
+    let workers = all
         .iter()
-        .filter(|v| {
-            v["task_id"] == request.task_id
-                && parents.contains(&text(v, "parent_attempt_id"))
-                && v["refs"]["panel_role"] == "worker"
-        })
+        .filter(|v| v["task_id"] == request.task_id && v["refs"]["panel_role"] == "worker");
+    let mut earlier = workers
+        .clone()
+        .filter(|v| parents.contains(&text(v, "parent_attempt_id")))
         .collect::<Vec<_>>();
+    if earlier.is_empty() && workers.clone().next().is_some() {
+        return Err(Error::new(
+            "prior worker belongs to another owner, Main or Room; continuation refused",
+        ));
+    }
+    require(
+        !earlier.is_empty(),
+        "prior worker absent for this owner, Room and task",
+    )?;
     earlier.sort_by_key(|v| (text(v, "created_at"), text(v, "attempt_id")));
     require(
-        !earlier.is_empty()
-            && earlier.iter().all(|v| {
-                v["terminal"] == true
-                    || (v["state"] == "review"
-                        && crate::control::stopped(repo, v, &proof_attempts).is_ok())
-            }),
-        "prior worker absent or termination unconfirmed",
+        earlier.iter().all(|v| {
+            let settled = || {
+                settled_exit(
+                    &state_store,
+                    &text(&v["refs"], "panel_room_participant"),
+                    &request.task_id,
+                )
+            };
+            // A checkout row's own terminal state is worker-writable evidence.
+            if foreign
+                .iter()
+                .any(|(row, _)| row["attempt_id"] == v["attempt_id"])
+            {
+                return (v["terminal"] == true || v["state"] == "review") && settled();
+            }
+            v["terminal"] == true
+                || (v["state"] == "review"
+                    && (crate::control::stopped(repo, v, &proof_attempts).is_ok() || settled()))
+        }),
+        "prior worker is live or its termination is unconfirmed; wait for its settled exit or salvage it",
     )?;
     let last = earlier[earlier.len() - 1];
     let attempt = text(last, "attempt_id");
     crate::identifier(&attempt)?;
     let record_sha256 = route_record_digest(last);
-    let rows = crate::results::index_rows(repo)?;
+    let root = foreign
+        .iter()
+        .find(|(row, _)| row["attempt_id"] == attempt.as_str())
+        .map_or_else(|| repo.to_owned(), |(_, root)| root.clone());
+    let rows = crate::results::index_rows(&root)?;
     let latest = rows.iter().rev().find(|v| {
         v["task_id"] == request.task_id && v["attempt_id"] == attempt && v["kind"] == "delegate"
     });
@@ -1627,7 +1745,7 @@ pub fn continuation(
                         .as_i64()
                         .is_some_and(|n| (1..124).contains(&n))))
     });
-    let store = Store::open(repo)?;
+    let store = Store::open(&root)?;
     let selected = if last["state"] != "done" && !eligible {
         if let Some(meta) = crate::salvage::continuation_patch(&store, &request.task_id, &attempt)?
         {
@@ -1711,6 +1829,7 @@ pub fn continuation(
                     sha256: text(&row, "patch_sha256"),
                     base,
                     attempt: attempt.clone(),
+                    root: root.clone(),
                 });
             }
         }
@@ -1957,7 +2076,9 @@ pub fn continuation_defaults(
         return Ok(None);
     };
 
-    let mut owned = attempt_rows
+    let foreign = execution_workers(repo, task_id, service, stop)?;
+    let all = with_execution_workers(attempt_rows, &foreign);
+    let mut owned = all
         .iter()
         .filter(|v| {
             let role = text(&v["refs"], "panel_role");
@@ -1986,14 +2107,13 @@ pub fn continuation_defaults(
     };
 
     if let Some(row) = owned.into_iter().next_back() {
-        let refs = &row["refs"];
-        let member = text(refs, "panel_room_participant");
-        let role = text(refs, "panel_role");
-        let role = if role.is_empty() {
-            "worker".to_owned()
-        } else {
-            role
-        };
+        // A checkout row's refs are worker-writable: only its registry-bound
+        // member is used, and route evidence comes from the dispatch records.
+        let checkout = foreign
+            .iter()
+            .any(|(other, _)| other["attempt_id"] == row["attempt_id"]);
+        let member = text(&row["refs"], "panel_room_participant");
+        let refs = if checkout { &Value::Null } else { &row["refs"] };
 
         let public_launch = if !member.is_empty() {
             store
@@ -2061,7 +2181,34 @@ pub fn continuation_defaults(
             .map(str::to_owned);
 
         // `panel_account` is `provider:id` or a legacy bare `id`.
-        let raw = refs["panel_account"].as_str().unwrap_or_default();
+        let role = if checkout {
+            text(
+                &public_launch
+                    .as_ref()
+                    .map_or(Value::Null, |v| v["route"].clone()),
+                "role",
+            )
+        } else {
+            text(refs, "panel_role")
+        };
+        let role = if role.is_empty() {
+            "worker".to_owned()
+        } else {
+            role
+        };
+        let launched_account = public_launch.as_ref().and_then(|v| {
+            let route = &v["route"];
+            Some(format!(
+                "{}:{}",
+                route["provider"].as_str()?,
+                route["account"].as_str().filter(|v| !v.is_empty())?
+            ))
+        });
+        let raw = if checkout {
+            launched_account.as_deref().unwrap_or_default()
+        } else {
+            refs["panel_account"].as_str().unwrap_or_default()
+        };
         let (account_provider, account) = match raw.split_once(':') {
             Some((p, id)) if !p.is_empty() && !id.is_empty() => {
                 (Some(p.to_owned()), Some(id.to_owned()))

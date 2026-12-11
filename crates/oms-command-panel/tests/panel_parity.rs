@@ -285,6 +285,8 @@ struct Fake {
     real_catalog: std::cell::Cell<bool>,
     catalog_override: RefCell<Option<Value>>,
     capability_evidence: RefCell<Option<Value>>,
+    /// Lifecycle rows a separate execution checkout's store serves.
+    execution_attempts: RefCell<Option<(PathBuf, Vec<Value>)>>,
 }
 
 impl PeerExecutor for Fake {
@@ -384,11 +386,18 @@ impl Services for Fake {
     fn command(
         &self,
         command: NativeCommand,
-        _repo: &Path,
+        repo: &Path,
         args: &[OsString],
         _: &AtomicBool,
     ) -> Result<CommandOutput> {
         self.native_seen.borrow_mut().push((command, args.to_vec()));
+        if command == NativeCommand::Events
+            && args == ["list", "--json"]
+            && let Some((root, rows)) = &*self.execution_attempts.borrow()
+            && std::fs::canonicalize(repo).ok().as_ref() == Some(root)
+        {
+            return Ok(json_out(Value::Array(rows.clone())));
+        }
         match command {
             NativeCommand::ProviderCatalog => {
                 let policy = oms_panel_core::routing::Policy::bundled()?;
@@ -783,6 +792,165 @@ const ATTEMPT_ENV_PROBE: (&str, &str) = (
     "OMS_FIXTURE_ATTEMPT_TOKEN",
     concat!("fixture-attempt", "-token-0"),
 );
+
+/// A writer dispatched into a managed scratch checkout records its attempt,
+/// index row and patch in that checkout while the dispatch records stay in
+/// the state repository; once its settled exit is recorded, `--continue`
+/// returns to the same tuple, and live, unsettled or foreign ones are held.
+fn continue_after_settled_scratch_worker() {
+    let repo = TempDir::new("oms-panel-cont-scratch");
+    let base = init_git_repo(repo.path());
+    ensure_private_oms_dirs(repo.path());
+    let wt_root = PathBuf::from(std::env::var_os("OMS_DELEGATE_WORKTREE_ROOT").unwrap());
+    let parent = wt_root.join("oh-my-setting-scratch.c0ffee0000000001");
+    ensure_private_dir(&parent);
+    let scratch = parent.join("wt-c0ffee0000000001");
+    git_ok(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &scratch.to_string_lossy(),
+            &base,
+        ],
+    );
+    let scratch = std::fs::canonicalize(&scratch).unwrap();
+    let state = std::fs::canonicalize(repo.path()).unwrap();
+    write_private_file(
+        &parent.join(".oh-my-setting-tmp"),
+        format!(
+            "kind=oh-my-setting-temp\ntemporary=1\nrepo={}\nworktree={}\n",
+            state.display(),
+            scratch.display()
+        )
+        .as_bytes(),
+    );
+    ensure_private_oms_dirs(&scratch);
+    let services = Fake::default();
+    setup_fake_room(&services, "room-scr");
+    let route = json!({"access": "write", "role": "worker", "kind": "worker", "owner": "claude",
+        "provider": "codex", "model": "gpt-5.5", "effort": "xhigh", "purpose": "implement",
+        "workload": "routine"});
+    let launch = |main: &str| {
+        json!({"schema": 2, "member": "call-prev", "task_id": "task-scr", "main": "main-owner",
+            "main_attempt": main, "room": "room-scr", "route": route, "scopes": ["src"],
+            "verify": "cargo test", "state": "awaiting", "exit": 0,
+            "execution_repo": scratch.to_string_lossy()})
+    };
+    let records = state.join(".oms/artifacts/panel-dispatch");
+    ensure_private_dir(&records);
+    let write_records = |main: &str, settled: &str| {
+        let launch = launch(main);
+        write_private_file(
+            &records.join("reservations.json"),
+            &serde_json::to_vec(&json!({"schema": 1, "calls": {"call-prev": launch}})).unwrap(),
+        );
+        write_private_file(
+            &records.join("call-prev-launch.json"),
+            &serde_json::to_vec(&launch).unwrap(),
+        );
+        write_private_file(
+            &records.join("call-prev-process.json"),
+            &serde_json::to_vec(
+                &json!({"schema": 1, "member": "call-prev", "task_id": "task-scr",
+                "exit": 0, "cleanup_complete": true, "output_complete": true, "state": settled}),
+            )
+            .unwrap(),
+        );
+    };
+    let worker = |state: &str, parent: &str| {
+        json!({"attempt_id": "att-prev", "tool": "peer-delegate", "task_id": "task-scr",
+            "parent_attempt_id": parent, "provider": "codex", "state": state, "terminal": false,
+            "created_at": "2026-12-11T00:00:00Z",
+            "refs": {"panel_owner": "claude", "panel_room_id": "room-scr",
+                "panel_room_participant": "call-prev", "panel_role": "worker",
+                "panel_access": "write", "panel_model": "gpt-5.5", "panel_effort": "xhigh"}})
+    };
+    write_private_file(&scratch.join(".oms/artifacts/prev.patch"), b"");
+    let row = json!({"schema": 1, "event_id": "ev-prev", "ts": "2026-12-11T00:01:00Z",
+        "kind": "delegate", "task_id": "task-scr", "attempt_id": "att-prev", "exit": 0,
+        "patch": ".oms/artifacts/prev.patch", "patch_sha256": sha_hex(b"")});
+    std::fs::write(
+        scratch.join(".oms/artifacts/index.jsonl"),
+        format!("{}\n", serde_json::to_string(&row).unwrap()),
+    )
+    .unwrap();
+    let brief = scratch.join(".oms/continue-brief.md");
+    std::fs::write(&brief, "continue work\n").unwrap();
+    let cont = |worker_row: Value| {
+        *services.execution_attempts.borrow_mut() = Some((scratch.clone(), vec![worker_row]));
+        let (code, stdout, stderr) = run_with_services(
+            "panel",
+            &os(&[
+                "--repo",
+                &scratch.to_string_lossy(),
+                "--room",
+                "room-scr",
+                "--owner",
+                "claude",
+                "--continue",
+                "task-scr",
+                "--brief-file",
+                &brief.to_string_lossy(),
+                "--dry-run",
+            ]),
+            repo.path(),
+            repo.path(),
+            &STOP,
+            &services,
+        );
+        (code, stdout, String::from_utf8_lossy(&stderr).into_owned())
+    };
+
+    // Exited normally: the dispatch recorded a settled exit. The exact
+    // predecessor, its recorded tuple and its verifier are recovered.
+    write_records("att-main", "awaiting");
+    let (code, stdout, stderr) = cont(worker("review", "att-main"));
+    assert_eq!(code, 0, "stderr={stderr}");
+    let plan: Value = serde_json::from_slice(&stdout).unwrap();
+    let affinity = &plan["route_affinity"];
+    assert_eq!(
+        affinity["predecessor_attempt_sha256"],
+        json!(sha_hex(b"att-prev")),
+        "{plan}"
+    );
+    let tuple = oms_panel_core::dispatch::RouteTuple {
+        provider: "codex".into(),
+        model: "gpt-5.5".into(),
+        effort: "xhigh".into(),
+        account: None,
+    };
+    assert_eq!(
+        affinity["predecessor_tuple_sha256"],
+        json!(sha_hex(&serde_json::to_vec(&tuple).unwrap())),
+        "{plan}"
+    );
+    assert!(plan["argv"].to_string().contains("cargo test"), "{plan}");
+
+    // Live: no settled exit for a working attempt.
+    let (code, _, stderr) = cont(worker("working", "att-main"));
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("live or its termination is unconfirmed"),
+        "{stderr}"
+    );
+    // Ambiguous: the process returned without proven cleanup, whatever the
+    // worker-writable checkout row claims.
+    write_records("att-main", "unknown");
+    for (state, terminal) in [("review", false), ("done", true)] {
+        let mut row = worker(state, "att-main");
+        row["terminal"] = json!(terminal);
+        let (code, _, stderr) = cont(row);
+        assert_ne!(code, 0);
+        assert!(stderr.contains("termination is unconfirmed"), "{stderr}");
+    }
+    // Foreign: another Main's worker for the same task is never adopted.
+    write_records("att-other", "awaiting");
+    let (code, _, stderr) = cont(worker("review", "att-other"));
+    assert_ne!(code, 0);
+    assert!(stderr.contains("another owner, Main or Room"), "{stderr}");
+}
 
 fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     // Account registries are seeded explicitly and Git reads no host or
@@ -9946,7 +10114,7 @@ fn main() {
         .skip(1)
         .filter(|arg| !arg.starts_with('-') && arg != "panel_parity")
         .collect();
-    let cases: [(&str, fn()); 15] = [
+    let cases: [(&str, fn()); 16] = [
         (
             "chats_native_identity_binding",
             chats_native_identity_binding,
@@ -9974,6 +10142,10 @@ fn main() {
         (
             "empty_scope_preserved_on_continue_and_dry_run_launch",
             empty_scope_preserved_on_continue_and_dry_run_launch,
+        ),
+        (
+            "continue_after_settled_scratch_worker",
+            continue_after_settled_scratch_worker,
         ),
         (
             "settle_review_and_recommend_parity",
