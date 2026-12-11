@@ -943,12 +943,12 @@ impl<'a> Plan<'a> {
         room: Option<&str>,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        let mut guards = Vec::new();
+        let mut guards = crate::storage::PlanLocks::default();
         let settings = &self.context.lock_settings;
         let mut lock = |path: PathBuf| -> Result<()> {
             let authority = oms_lock::Lock::for_file(&path, settings.clone())
                 .map_err(|e| error(e.to_string()))?;
-            guards.push(authority.acquire(None).map_err(|e| crate::Error {
+            guards.push_legacy(authority.acquire(None).map_err(|e| crate::Error {
                 code: e.exit_code(),
                 message: e.to_string(),
             })?);
@@ -970,9 +970,10 @@ impl<'a> Plan<'a> {
                     .join(".oms/delegations/.marker-set-lock-target"),
             )?;
         }
-        lock(self.context.state_repo.join(ACTIVE))?;
+        // Plan-store files: legacy then store lock, adjacent, see `PlanLocks`.
+        guards.pair_waiting(&self.context.state_repo.join(ACTIVE), settings, || false)?;
         if !self.context.canonical() {
-            lock(self.context.plan_file.clone())?;
+            guards.pair_waiting(&self.context.plan_file, settings, || false)?;
         }
         let _lifecycle = if room.is_some() {
             Some(self.services.lifecycle_writer(&self.context.state_repo)?)
@@ -1323,7 +1324,7 @@ impl<'a> Plan<'a> {
         deadline: std::time::Instant,
     ) -> Result<(
         Self,
-        oms_lock::Guard,
+        crate::storage::PlanLocks,
         std::sync::Arc<crate::storage::GroupProofSnapshot>,
     )> {
         self.context.parent()?;
@@ -1338,27 +1339,28 @@ impl<'a> Plan<'a> {
             .min(deadline.saturating_duration_since(std::time::Instant::now()));
         Context::before(self.interrupted, Some(deadline))?;
         let lock_deadline = std::time::Instant::now() + settings.timeout;
-        let authority = oms_lock::Lock::for_file(&self.context.state_repo.join(ACTIVE), settings)
-            .map_err(delegate_lock_error)?;
         // Another Plan writer may hold ACTIVE briefly: poll within the lock
         // timeout and start deadline, so contention delays a start and
-        // interruption stays prompt.
-        let guard =
-            loop {
-                Context::before(self.interrupted, Some(deadline))?;
+        // interruption stays prompt. One deadline covers both bridge locks.
+        let interrupted = self.interrupted;
+        let poll =
+            |authority: &oms_lock::Lock| loop {
+                Context::before(interrupted, Some(deadline))?;
                 match authority.try_acquire() {
-                    Ok(guard) => break guard,
+                    Ok(guard) => return Ok(guard),
                     Err(oms_lock::Error::Busy) if std::time::Instant::now() < lock_deadline => {
                         std::thread::sleep(crate::team::BOUNDED_LOCK_POLL.min(
                             lock_deadline.saturating_duration_since(std::time::Instant::now()),
                         ));
                     }
                     Err(error) => {
-                        Context::before(self.interrupted, Some(deadline))?;
+                        Context::before(interrupted, Some(deadline))?;
                         return Err(delegate_lock_error(error));
                     }
                 }
             };
+        let mut guard = crate::storage::PlanLocks::default();
+        guard.pair(&self.context.state_repo.join(ACTIVE), &settings, poll)?;
 
         self.proof_deadline = Some(deadline);
         let groups = std::sync::Arc::new(crate::storage::GroupProofSnapshot::new());
@@ -5689,13 +5691,12 @@ mod tests {
             match mode {
                 "qualified" => {
                     result.unwrap().unwrap();
-                    let held = oms_lock::Lock::for_file(
-                        &repo.0.join(ACTIVE),
-                        context.lock_settings.clone(),
-                    )
-                    .unwrap()
-                    .try_acquire()
-                    .unwrap();
+                    // The sibling above held the legacy lock; the store lock
+                    // alone must also hold off the start, interruptibly.
+                    let held = crate::storage::plan_store_lock(&repo.0.join(ACTIVE))
+                        .unwrap()
+                        .try_acquire()
+                        .unwrap();
                     let interrupt = AtomicBool::new(false);
                     let waited = Instant::now();
                     let interrupted = std::thread::scope(|scope| {

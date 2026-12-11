@@ -48,7 +48,7 @@ pub struct AdmissionGuard<'p, 's> {
     deadline: Instant,
     binding: Value,
     lifecycle: Box<dyn crate::services::LifecycleGuard + 'p>,
-    locks: Vec<oms_lock::Guard>,
+    locks: crate::storage::PlanLocks,
 }
 fn admission_before(plan: &Plan<'_>, deadline: Instant) -> Result<()> {
     if plan.interrupted.load(std::sync::atomic::Ordering::Acquire) {
@@ -214,25 +214,37 @@ impl<'s> Plan<'s> {
         )?;
         admission_before(self, deadline)?;
         let wait_deadline = bounds.map_or(deadline, |b| b.wait_deadline(deadline));
-        let mut locks = Vec::new();
-        // Same writer order as Plan::locked; physical/campaign locks come later.
-        for relative in [
-            ".oms/landings.jsonl".to_owned(),
-            format!(".oms/threads/{}.jsonl", self.context.room_id),
-            ".oms/delegations/.marker-set-lock-target".into(),
-            crate::storage::ACTIVE.into(),
-        ] {
-            let target = self.context.state_repo.join(relative);
-            let guard = acquire_bounded_lock(
+        let mut locks = crate::storage::PlanLocks::default();
+        let bounded = |build: &dyn Fn(
+            oms_lock::Settings,
+        )
+            -> std::result::Result<oms_lock::Lock, oms_lock::Error>| {
+            acquire_bounded_lock(
                 self.context.lock_settings.clone(),
                 self.interrupted,
                 deadline,
                 wait_deadline,
                 "team admission writer is busy",
-                |settings| oms_lock::Lock::for_file(&target, settings),
-            )?;
-            locks.push(guard);
+                build,
+            )
+        };
+        // Same writer order as Plan::locked; physical/campaign locks come later.
+        for relative in [
+            ".oms/landings.jsonl".to_owned(),
+            format!(".oms/threads/{}.jsonl", self.context.room_id),
+            ".oms/delegations/.marker-set-lock-target".into(),
+        ] {
+            let target = self.context.state_repo.join(relative);
+            locks.push_legacy(bounded(&|settings| {
+                oms_lock::Lock::for_file(&target, settings)
+            })?);
         }
+        // Plan store: legacy then store lock, see `PlanLocks`.
+        let active = self.context.state_repo.join(crate::storage::ACTIVE);
+        locks.push_legacy(bounded(&|settings| {
+            oms_lock::Lock::for_file(&active, settings)
+        })?);
+        locks.store(&active, |authority| bounded(&|_| Ok(authority.clone())))?;
         let lifecycle = self
             .services
             .lifecycle_writer_before(&self.context.state_repo, wait_deadline)
@@ -281,26 +293,20 @@ impl AdmissionGuard<'_, '_> {
     /// later dispatch writer is held; it is not an admission check by itself.
     pub fn check_pinned(&self) -> Result<()> {
         admission_before(self.plan, self.deadline)?;
-        for lock in &self.locks {
-            lock.check().map_err(|e| error(e.to_string()))?;
-        }
+        self.locks.check().map_err(|e| error(e.to_string()))?;
         self.lifecycle.check()?;
         admission_before(self.plan, self.deadline)
     }
     fn check_current(&self) -> Result<()> {
         admission_before(self.plan, self.deadline)?;
-        for lock in &self.locks {
-            lock.check().map_err(|e| error(e.to_string()))?;
-        }
+        self.locks.check().map_err(|e| error(e.to_string()))?;
         self.lifecycle.check()?;
         require(
             self.current()? == self.binding,
             "team admission binding changed",
         )?;
         self.lifecycle.check()?;
-        for lock in &self.locks {
-            lock.check().map_err(|e| error(e.to_string()))?;
-        }
+        self.locks.check().map_err(|e| error(e.to_string()))?;
         if self.request.is_some() {
             require(
                 parse_ts(self.binding.text("expires_at")) > parse_ts(&admission_time()?),

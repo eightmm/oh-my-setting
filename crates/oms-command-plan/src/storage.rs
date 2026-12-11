@@ -72,6 +72,114 @@ pub const MAX_ROW: usize = 1024 * 1024;
 pub const MAX_PATCH: usize = 16 * 1024 * 1024;
 pub const ACTIVE: &str = ".oms/plan/tasks.json";
 
+/// Protocol pinned for every Plan-store `for_store` lock; all writers must agree.
+pub const PLAN_LOCK_MODE: oms_lock::Mode = oms_lock::Mode::Flock;
+
+/// Store-anchored lock for one Plan-store file (`tasks.json`, `progress.jsonl`
+/// or a `--file` plan): `<canonical parent>/.oms-locks/plan-file-<sha256(leaf)>`.
+/// The default Plan and `--file` naming the same physical file meet on one lock
+/// regardless of `OMS_LOCK_DIR`, TMPDIR, HOME, PATH or the invoking repository.
+pub fn plan_store_lock(file: &Path) -> std::result::Result<oms_lock::Lock, oms_lock::Error> {
+    let (Some(dir), Some(leaf)) = (file.parent(), file.file_name()) else {
+        return Err(oms_lock::Error::InvalidTarget);
+    };
+    let key = format!("plan-file-{}", json::sha(leaf.as_bytes()));
+    oms_lock::Lock::for_store(dir, &key, PLAN_LOCK_MODE)
+}
+
+fn lock_error(e: oms_lock::Error) -> crate::Error {
+    crate::Error {
+        code: e.exit_code(),
+        message: e.to_string(),
+    }
+}
+
+/// Plan writer locks held for one critical section, released in reverse order.
+///
+/// Rollout bridge: each Plan-store file is locked twice, first with the legacy
+/// `Lock::for_file` authority (exact pre-migration path and protocol, so
+/// unmigrated writers still exclude us), then with [`plan_store_lock`] (so
+/// migrated writers exclude each other across differing lock environments).
+/// The legacy acquisition is removed in a later release, once writers that take
+/// only the legacy lock (older builds and out-of-crate callers) have drained.
+#[derive(Default)]
+pub struct PlanLocks(Vec<(Option<PathBuf>, oms_lock::Guard)>);
+
+impl PlanLocks {
+    /// A non-Plan slot (landings, Room, marker set) kept on its legacy lock.
+    pub fn push_legacy(&mut self, guard: oms_lock::Guard) {
+        self.0.push((None, guard));
+    }
+    /// Legacy then store lock for one Plan-store file, adjacent in that order.
+    pub fn pair(
+        &mut self,
+        file: &Path,
+        legacy: &oms_lock::Settings,
+        mut acquire: impl FnMut(&oms_lock::Lock) -> Result<oms_lock::Guard>,
+    ) -> Result<()> {
+        let authority = oms_lock::Lock::for_file(file, legacy.clone()).map_err(lock_error)?;
+        self.push_legacy(acquire(&authority)?);
+        self.store(file, acquire)
+    }
+    /// [`Self::pair`] with blocking waits. Both locks share one deadline,
+    /// `legacy.timeout` from the start (callers clamp it to their own deadline);
+    /// `for_store` alone would wait the ambient `OMS_LOCK_TIMEOUT`.
+    pub fn pair_waiting(
+        &mut self,
+        file: &Path,
+        legacy: &oms_lock::Settings,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<()> {
+        let until = std::time::Instant::now().checked_add(legacy.timeout);
+        let authority = oms_lock::Lock::for_file(file, legacy.clone()).map_err(lock_error)?;
+        self.push_legacy(
+            authority
+                .acquire_with_cancel(&cancelled)
+                .map_err(lock_error)?,
+        );
+        self.store(file, |authority| {
+            let expired = || until.is_some_and(|t| std::time::Instant::now() >= t);
+            authority
+                .acquire_with_cancel(|| cancelled() || expired())
+                .map_err(|e| match e {
+                    oms_lock::Error::Cancelled if !cancelled() => oms_lock::Error::Busy,
+                    e => e,
+                })
+                .map_err(lock_error)
+        })
+    }
+    /// Store lock only; skipped when this section already holds the same
+    /// physical lock, because guards are not reentrant.
+    pub fn store(
+        &mut self,
+        file: &Path,
+        acquire: impl FnOnce(&oms_lock::Lock) -> Result<oms_lock::Guard>,
+    ) -> Result<()> {
+        let authority = plan_store_lock(file).map_err(lock_error)?;
+        if self
+            .0
+            .iter()
+            .any(|(path, _)| path.as_deref() == Some(authority.path()))
+        {
+            return Ok(());
+        }
+        let guard = acquire(&authority)?;
+        self.0.push((Some(authority.path().to_owned()), guard));
+        Ok(())
+    }
+    pub fn check(&self) -> std::result::Result<(), oms_lock::Error> {
+        self.0.iter().try_for_each(|(_, guard)| guard.check())
+    }
+}
+
+impl Drop for PlanLocks {
+    fn drop(&mut self) {
+        while let Some(held) = self.0.pop() {
+            drop(held);
+        }
+    }
+}
+
 pub struct Store {
     root: Root,
     groups: Option<crate::services::GroupResolver>,

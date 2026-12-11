@@ -115,7 +115,7 @@ returns a generic success boolean as completion authority.
 
 | Service | Required producer / result |
 |---|---|
-| `lifecycle_writer` | Actual native agent-events writer guard. Completion lock order is landings → room thread → marker set → canonical plan → optional custom plan → native lifecycle writer |
+| `lifecycle_writer` | Actual native agent-events writer guard. Completion lock order is landings → room thread → marker set → canonical plan (legacy, store) → optional custom plan (legacy, store) → native lifecycle writer |
 | `lifecycle_writer_before`, `LifecycleGuard::check` | Admission shares one absolute acquisition deadline and rechecks the native writer generation; unavailable bounded adapters refuse |
 | `project_lifecycle` | Complete input stream digest and exact native attempt projection. The plan also validates row framing, event identities, per-attempt sequence and relevant immutable ancestry/refs |
 | `project_room` | Complete input stream digest and native room projection. The plan checks canonical timestamps/sequence, membership epochs, unique native owner, swap chain and successor membership |
@@ -201,7 +201,15 @@ their existing fresh checks.
 
 ## Concurrent calls and interruption residues
 
-`oms-lock` supplies the existing Bash file-lock identity/protocol. State bytes
+`oms-lock` supplies the existing Bash file-lock identity/protocol. Plan-store
+files (`tasks.json`, `progress.jsonl`, a `--file` plan) additionally take a
+`storage::plan_store_lock` (`Lock::for_store`, flock) at
+`<canonical parent>/.oms-locks/plan-file-<sha256(leaf)>`, so writers under
+different `OMS_LOCK_DIR`, TMPDIR or repository spellings still exclude each
+other. For this rollout release each such file takes the legacy lock first and
+the store lock second, released in reverse; the legacy acquisition is removed
+in a later release once old writers and legacy-only callers outside this crate
+have drained. State bytes
 use `oms-safe-fs` no-follow reads and fsynced atomic mutation; descriptor-relative
 ledger append and unlink enforce regular single-link files, anchored ancestry
 and observed generation checks. Read and write bounds apply to complete inputs;

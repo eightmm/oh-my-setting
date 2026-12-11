@@ -2972,6 +2972,167 @@ fn state_env_child() {
     assert!(!tmp.join("repo/src/.oms").exists());
 }
 
+/// Child half of `plan_store_lock_excludes_writers_across_lock_environments`:
+/// one Plan CLI writer under the lock environment the parent supplies.
+#[test]
+#[ignore = "driven by plan_store_lock_excludes_writers_across_lock_environments"]
+fn plan_lock_child() {
+    let var = |name| std::env::var_os(name).unwrap();
+    let argv = var("PLAN_LOCK_CHILD_ARGS");
+    let argv: Vec<&str> = argv.to_str().unwrap().split('\u{1f}').collect();
+    let (c, o, e) = go(Path::new(&var("PLAN_LOCK_CHILD_CWD")), &argv);
+    let expect: i32 = var("PLAN_LOCK_CHILD_EXPECT")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(c, expect, "{argv:?}: {o}{e}");
+    if expect == 75 {
+        assert!(e.contains("Busy"), "{e}");
+    }
+}
+
+#[test]
+fn plan_store_lock_excludes_writers_across_lock_environments() {
+    use oms_command_plan::storage::{ACTIVE, PlanLocks, plan_store_lock};
+    if isolated("plan_store_lock_excludes_writers_across_lock_environments") {
+        return;
+    }
+    let tmp = Tmp::new();
+    let r = repo(&tmp);
+    let rs = r.to_str().unwrap();
+    assert_eq!(go(&tmp.0, &["--repo", rs, "init", "--goal", "g"]).0, 0);
+    let link = tmp.0.join("link");
+    std::os::unix::fs::symlink(&r, &link).unwrap();
+    let (dir_a, dir_b) = (tmp.0.join("locks-a"), tmp.0.join("locks-b"));
+    let seq = AtomicU64::new(0);
+    // A Plan writer in a separate process under OMS_LOCK_DIR=locks-b.
+    let writer = |cwd: &Path, argv: &[&str], expect: i32| {
+        let mut argv = argv.to_vec();
+        let id = format!("t{}", seq.fetch_add(1, Ordering::Relaxed));
+        if argv.last() == Some(&"add") {
+            argv.extend(["--id", &id, "--title", "x"]);
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "plan_lock_child",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("PLAN_LOCK_CHILD_CWD", cwd)
+            .env("PLAN_LOCK_CHILD_ARGS", argv.join("\u{1f}"))
+            .env("PLAN_LOCK_CHILD_EXPECT", expect.to_string())
+            .env("OMS_LOCK_DIR", &dir_b)
+            .env("OMS_LOCK_TIMEOUT", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{argv:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let settings = |dir: &Path| {
+        let mut s = oms_lock::Settings::from_env().unwrap();
+        s.lock_dir = Some(dir.to_owned());
+        s
+    };
+    let hold = |file: &Path, settings: &oms_lock::Settings| {
+        let mut locks = PlanLocks::default();
+        locks
+            .pair(file, settings, |lock| {
+                lock.try_acquire().map_err(|e| oms_command_plan::Error {
+                    code: e.exit_code(),
+                    message: e.to_string(),
+                })
+            })
+            .unwrap();
+        locks
+    };
+    let add = ["--repo", rs, "add"];
+
+    // A migrated writer under locks-a, reached through the symlinked repo
+    // spelling, excludes a writer under locks-b on the physical path.
+    let held = hold(&link.join(ACTIVE), &settings(&dir_a));
+    writer(&tmp.0, &add, 75);
+    drop(held);
+    writer(&tmp.0, &add, 0);
+
+    // Control: the legacy lock alone splits across lock environments...
+    let legacy = |file: &Path, dir: &Path| {
+        oms_lock::Lock::for_file(file, settings(dir))
+            .unwrap()
+            .try_acquire()
+            .unwrap()
+    };
+    let held = legacy(&r.join(ACTIVE), &dir_a);
+    writer(&tmp.0, &add, 0);
+    drop(held);
+    // ...but an unmigrated writer sharing the environment still excludes.
+    let held = legacy(&r.join(ACTIVE), &dir_b);
+    writer(&tmp.0, &add, 75);
+    drop(held);
+
+    // The store wait honours a caller-clamped lock timeout, not the ambient one.
+    {
+        use oms_command_plan::{Action, Context, Plan, Request};
+        let held = plan_store_lock(&r.join(ACTIVE))
+            .unwrap()
+            .try_acquire()
+            .unwrap();
+        let mut context =
+            Context::from_environment_at(&Request::new(Action::Ready), &r, &r, None).unwrap();
+        context.lock_settings.timeout = std::time::Duration::from_millis(200);
+        let stop = AtomicBool::new(false);
+        let plan = Plan::open(context, &Host, &stop).unwrap();
+        let started = std::time::Instant::now();
+        let busy = plan.readiness_with_locked_snapshot().err().unwrap();
+        assert_eq!(busy.code, 75, "{busy}");
+        assert!(busy.message.contains("Busy"), "{busy}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        drop(held);
+        plan.readiness_with_locked_snapshot().unwrap();
+    }
+
+    // `--file` outside the repository locks beside the file's canonical
+    // directory, whatever spelling or lock environment reaches it.
+    let outside = tmp.0.join("outside/plans");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_link = tmp.0.join("outside-link");
+    std::os::unix::fs::symlink(&outside, &outside_link).unwrap();
+    let file = outside.join("plan.json");
+    let lock = plan_store_lock(&outside_link.join("plan.json")).unwrap();
+    assert_eq!(
+        lock.path().parent(),
+        Some(outside.join(".oms-locks").as_path())
+    );
+    assert_eq!(lock.path(), plan_store_lock(&file).unwrap().path());
+    let via_link = outside_link.join("plan.json");
+    let init = [
+        "--repo",
+        rs,
+        "--file",
+        via_link.to_str().unwrap(),
+        "init",
+        "--goal",
+        "g",
+    ];
+    let held = hold(&file, &settings(&dir_a));
+    writer(&tmp.0, &init, 75);
+    drop(held);
+    writer(&tmp.0, &init, 0);
+    assert!(file.is_file() && outside.join(".oms-locks").is_dir());
+    let held = hold(&file, &settings(&dir_a));
+    writer(
+        &tmp.0,
+        &["--repo", rs, "--file", file.to_str().unwrap(), "add"],
+        75,
+    );
+    drop(held);
+}
+
 #[test]
 fn state_repo_env_defaults_the_repository() {
     if isolated("state_repo_env_defaults_the_repository") {
@@ -3180,9 +3341,12 @@ fn symlinked_leaves_and_plan_directory_fail_closed() {
     let moved = tmp.0.join("moved-plan");
     fs::rename(r.join(".oms/plan"), &moved).unwrap();
     std::os::unix::fs::symlink(&moved, r.join(".oms/plan")).unwrap();
+    fs::remove_dir_all(moved.join(".oms-locks")).unwrap();
     let (c, o, e) = go(&tmp.0, &["--repo", rs, "list"]);
     assert_eq!((c, o.as_str()), (2, ""), "{e}");
     assert!(e.starts_with("error: "), "{e}");
+    // The refusal precedes the store lock: nothing is created through the link.
+    assert!(!moved.join(".oms-locks").exists());
     // A symlinked markers directory is refused rather than dereferenced.
     fs::remove_file(r.join(".oms/plan")).unwrap();
     fs::rename(&moved, r.join(".oms/plan")).unwrap();
@@ -5113,32 +5277,37 @@ case \"$*\" in *'rev-parse HEAD'*) if [ -f \"${{0%/*}}/gate\" ]; then printf ent
     {
         use oms_command_plan::team::AdmissionBounds;
         // Short lock_wait bound aborts quickly when a writer lock is held,
-        // even when the outer call deadline is far in the future.
+        // even when the outer call deadline is far in the future. Both the
+        // legacy and the store-anchored Plan lock are writer locks.
         let active_lock = oms_lock::Lock::for_file(
             &r.join(".oms/plan/tasks.json"),
             oms_lock::Settings::from_env().unwrap(),
         )
         .unwrap();
-        let held = active_lock.try_acquire().unwrap();
-        let started = std::time::Instant::now();
-        let busy = admission_plan
-            .team_admission_bounded(
-                admission.clone(),
-                started + std::time::Duration::from_secs(30),
-                AdmissionBounds {
-                    lock_wait: std::time::Duration::from_millis(120),
-                    lock_hold: std::time::Duration::from_secs(5),
-                },
-            )
-            .err()
-            .unwrap();
-        assert_eq!(busy.code, 75, "{busy}");
-        assert!(busy.message.contains("busy"), "{busy}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
-        drop(held);
+        let store_lock =
+            oms_command_plan::storage::plan_store_lock(&r.join(".oms/plan/tasks.json")).unwrap();
+        for lock in [&active_lock, &store_lock] {
+            let held = lock.try_acquire().unwrap();
+            let started = std::time::Instant::now();
+            let busy = admission_plan
+                .team_admission_bounded(
+                    admission.clone(),
+                    started + std::time::Duration::from_secs(30),
+                    AdmissionBounds {
+                        lock_wait: std::time::Duration::from_millis(120),
+                        lock_hold: std::time::Duration::from_secs(5),
+                    },
+                )
+                .err()
+                .unwrap();
+            assert_eq!(busy.code, 75, "{busy}");
+            assert!(busy.message.contains("busy"), "{busy}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            drop(held);
+        }
 
         // Short lock_hold bound aborts a hung critical section and releases all
-        // four writer locks instead of stalling up to the outer 30s/300s deadline.
+        // writer locks instead of stalling up to the outer 30s/300s deadline.
         fs::write(git_bin.join("gate"), b"wait").unwrap();
         let started = std::time::Instant::now();
         let hold_expired = admission_plan
@@ -5156,6 +5325,7 @@ case \"$*\" in *'rev-parse HEAD'*) if [ -f \"${{0%/*}}/gate\" ]; then printf ent
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         fs::remove_file(git_bin.join("gate")).unwrap();
         active_lock.try_acquire().unwrap().check().unwrap();
+        store_lock.try_acquire().unwrap().check().unwrap();
     }
     for field in [
         "spec",

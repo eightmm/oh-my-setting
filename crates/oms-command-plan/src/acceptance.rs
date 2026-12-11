@@ -24,19 +24,15 @@ pub(crate) fn after_drive(plan: &Plan<'_>, terminal: &Value) -> Result<Response>
     )
 }
 
-fn progress_lock(plan: &Plan<'_>) -> Result<oms_lock::Guard> {
+fn progress_lock(plan: &Plan<'_>) -> Result<crate::storage::PlanLocks> {
     plan.checkpoint()?;
-    oms_lock::Lock::for_file(
+    let mut locks = crate::storage::PlanLocks::default();
+    locks.pair_waiting(
         &plan.context.state_repo.join(PROGRESS),
-        plan.context.lock_settings.clone(),
-    )
-    .and_then(|lock| {
-        lock.acquire_with_cancel(|| plan.interrupted.load(std::sync::atomic::Ordering::Acquire))
-    })
-    .map_err(|e| crate::Error {
-        code: e.exit_code(),
-        message: e.to_string(),
-    })
+        &plan.context.lock_settings,
+        || plan.interrupted.load(std::sync::atomic::Ordering::Acquire),
+    )?;
+    Ok(locks)
 }
 
 fn fresh_at(row: &Value, now: i128) -> bool {
