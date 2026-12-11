@@ -20,10 +20,14 @@ pub struct Attempt {
     pub reason_code: Option<String>,
     pub created_at: String,
     pub refs: Value,
+    /// `panel_room_id` as recorded by `attempt.created`; later lifecycle
+    /// events may overwrite it in `refs`, and Plan reads this one.
+    pub created_room: String,
 }
 impl Attempt {
     /// Do not coerce absent/malformed terminal flags into a release proof.
-    pub fn from_projection_row(row: &Value) -> Result<Self> {
+    /// `created` is this attempt's `attempt.created` event row.
+    pub fn from_projection_row(row: &Value, created: &Value) -> Result<Self> {
         let field = |name: &str| {
             row[name]
                 .as_str()
@@ -36,6 +40,22 @@ impl Attempt {
             .unwrap_or_else(|| crate::value::obj([]));
         if refs.as_object().is_none() {
             return Err(Error::new("invalid native operations references"));
+        }
+        // Operations validates only truthy refs and projects `""`/`[]` as `{}`;
+        // an empty creation ref names no Room rather than voiding the read.
+        let created_refs = match created.get("refs") {
+            None | Some(Value::Null) => crate::value::obj([]),
+            Some(Value::String(s)) if s.is_empty() => crate::value::obj([]),
+            Some(Value::Array(a)) if a.is_empty() => crate::value::obj([]),
+            Some(refs) => refs.clone(),
+        };
+        if created["event_type"].as_str() != Some("attempt.created")
+            || created["attempt_id"] != row["attempt_id"]
+            || created_refs.as_object().is_none()
+            || !created_refs["panel_room_id"].is_null()
+                && created_refs["panel_room_id"].as_str().is_none()
+        {
+            return Err(Error::new("native attempt creation unproven"));
         }
         let reason_code = if row["reason_code"].is_null() {
             None
@@ -57,6 +77,7 @@ impl Attempt {
                 .transpose()?
                 .unwrap_or_default(),
             refs,
+            created_room: created_refs.text("panel_room_id").to_owned(),
         })
     }
 }

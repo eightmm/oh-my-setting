@@ -4487,7 +4487,37 @@ case \"$*\" in *'rev-parse HEAD'*) if [ -f \"${{0%/*}}/gate\" ]; then printf ent
             {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            let terminal = std::str::from_utf8(raw).unwrap().contains("cancelled");
+            let text = std::str::from_utf8(raw).unwrap();
+            if text.contains("\"main-b\"") {
+                // A resumed Main: main-a ended and main-b owns its participant.
+                let attempt = |id: &str, state: &str, refs: Value| {
+                    object([
+                        ("attempt_id", string(id)),
+                        ("tool", string("panel-main")),
+                        ("provider", string("codex")),
+                        ("parent_attempt_id", string("")),
+                        ("terminal", Value::Bool(state == "done")),
+                        ("state", string(state)),
+                        ("refs", refs),
+                    ])
+                };
+                let room = ("panel_room_id", string("room-aaaaaaaaaaaa"));
+                return Ok(ProjectedLifecycle {
+                    source_sha256: json::sha(raw),
+                    attempts: object([
+                        ("main-a", attempt("main-a", "done", object([room.clone()]))),
+                        (
+                            "main-b",
+                            attempt(
+                                "main-b",
+                                "working",
+                                object([room, ("panel_room_participant", string("main-a"))]),
+                            ),
+                        ),
+                    ]),
+                });
+            }
+            let terminal = text.contains("cancelled");
             Ok(ProjectedLifecycle {
                 source_sha256: json::sha(raw),
                 attempts: object([(
@@ -4910,6 +4940,53 @@ case \"$*\" in *'rev-parse HEAD'*) if [ -f \"${{0%/*}}/gate\" ]; then printf ent
         write: false,
     };
     let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // An explicit resume keeps participant main-a on the new attempt main-b,
+    // with no prior swap: the Room `bind` naming main-b is its canonical lineage.
+    let lifecycle = r.join(".oms/lifecycle/events.jsonl");
+    let room_log = r.join(".oms/threads/room-aaaaaaaaaaaa.jsonl");
+    let room_before = fs::read(&room_log).unwrap();
+    // Lifecycle `seq` counts per attempt; `n` only orders the timestamps.
+    let event = |n: u8, seq: u8, body: &str| {
+        format!(
+            "{{\"schema\":1,\"event_id\":\"evt-{n}\",\"seq\":{seq},\"ts\":\"2026-01-01T00:00:0{n}Z\",{body}}}\n"
+        )
+    };
+    fs::write(
+        &lifecycle,
+        [
+            history.to_owned(),
+            event(3, 3, "\"attempt_id\":\"main-a\",\"event_type\":\"attempt.state_changed\",\"to_state\":\"done\""),
+            event(4, 1, "\"attempt_id\":\"main-b\",\"event_type\":\"attempt.created\",\"provider\":\"codex\",\"tool\":\"panel-main\",\"refs\":{\"panel_role\":\"main\",\"panel_room_id\":\"room-aaaaaaaaaaaa\",\"panel_room_participant\":\"main-a\",\"panel_owner\":\"codex\"}"),
+            event(5, 2, "\"attempt_id\":\"main-b\",\"event_type\":\"attempt.state_changed\",\"to_state\":\"working\""),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let mut resumed = admission_context.clone();
+    resumed.panel_main_attempt = "main-b".into();
+    let resumed_plan = Plan::open(resumed, &host, &stop).unwrap();
+    let root = |rows: &[&str]| {
+        let mut raw = room_before.clone();
+        for (i, row) in rows.iter().enumerate() {
+            raw.extend(format!("{{\"schema\":1,\"thread\":\"room-aaaaaaaaaaaa\",\"seq\":{},\"ts\":\"2026-01-01T00:00:0{}Z\",\"room_event\":{row}}}\n", i + 2, i + 2).bytes());
+        }
+        fs::write(&room_log, raw).unwrap();
+        resumed_plan
+            .root_admission_before(deadline())
+            .map(|guard| guard.binding().clone())
+            .map_err(|e| e.message)
+    };
+    let bound = r#"{"kind":"bind","participant":"main-a","consumer":"c1"}"#;
+    let resume = r#"{"kind":"bind","participant":"main-a","consumer":"c1","previous":"c1","attempt":"main-b","replaces":"main-a"}"#;
+    let admitted = root(&[bound, resume]).unwrap();
+    assert_eq!(admitted.text("root_owner"), "main-b");
+    assert_eq!(admitted.text("root_participant"), "main-a");
+    assert_eq!(
+        root(&[bound]).unwrap_err(),
+        "swapped Main lacks canonical Room lineage"
+    );
+    fs::write(&lifecycle, history).unwrap();
+    fs::write(&room_log, &room_before).unwrap();
     let guard = admission_plan
         .team_admission_before(admission.clone(), deadline())
         .unwrap();

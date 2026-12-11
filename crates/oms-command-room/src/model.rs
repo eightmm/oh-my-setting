@@ -204,7 +204,14 @@ pub fn allowed(kind: &str) -> &'static [&'static str] {
             "attempt",
             "harness",
         ],
-        "bind" => &["kind", "participant", "consumer", "previous"],
+        "bind" => &[
+            "kind",
+            "participant",
+            "consumer",
+            "previous",
+            "attempt",
+            "replaces",
+        ],
         "scope" => &["kind", "participant", "owns"],
         "describe" => &["kind", "participant", "label"],
         "leave" | "closed" => &["kind", "participant"],
@@ -479,6 +486,7 @@ pub fn project(rows: &[Value]) -> Result<Value> {
                 p.set("model", e["model"].clone());
                 p.set("consumer", Value::Null);
                 p.set("initial_consumer", Value::Null);
+                p.set("attempt", Value::Null);
             }
             "leave" => {
                 if let Some(p) = members.iter_mut().find(|p| p.text("participant") == who) {
@@ -500,6 +508,10 @@ pub fn project(rows: &[Value]) -> Result<Value> {
                     }
                     "bind" => {
                         p.set("consumer", e["consumer"].clone());
+                        // An explicit resume keeps the enrollment and names its new owner.
+                        if !e["attempt"].is_null() {
+                            p.set("attempt", e["attempt"].clone());
+                        }
                         if p["initial_consumer"].is_null() && p["seq"] == p["initial_seq"] {
                             p.set("initial_consumer", e["consumer"].clone());
                         }

@@ -9,6 +9,39 @@ pub const DEFAULT_CONTROL_PERSIST: u64 = 1800;
 pub const MIN_CONTROL_PERSIST: u64 = 60;
 pub const MAX_CONTROL_PERSIST: u64 = 14400;
 
+pub(crate) struct Registry(Value);
+
+impl Registry {
+    pub(crate) fn read(repo: &Path) -> Result<Option<Self>> {
+        let root = oms_safe_fs::Root::open(repo)
+            .map_err(|e| error(format!("target registry repository: {e:?}")))?;
+        let raw = match root.read_no_follow(
+            Path::new(FILE),
+            oms_safe_fs::ByteReadOptions {
+                missing_ok: false,
+                max_bytes: crate::storage::MAX_STATE,
+            },
+        ) {
+            Ok(raw) => raw,
+            Err(oms_safe_fs::ByteError::Missing) => return Ok(None),
+            Err(e) => return Err(error(format!("cannot read target registry: {e:?}"))),
+        };
+        let registry = (|| -> Result<Self> {
+            let value = parse(&raw)?;
+            keys(&value, &["schema", "targets"], &[])?;
+            require(value.get("schema").is_int(1), "invalid schema")?;
+            value.get("targets").object()?;
+            Ok(Self(value))
+        })()
+        .map_err(|e| error(format!("invalid target registry: {e}")))?;
+        Ok(Some(registry))
+    }
+
+    pub(crate) fn entries(&self) -> &Value {
+        self.0.get("targets")
+    }
+}
+
 pub fn validate_control_persist(secs: u64) -> Result<u64> {
     require(
         (MIN_CONTROL_PERSIST..=MAX_CONTROL_PERSIST).contains(&secs),

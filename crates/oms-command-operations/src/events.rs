@@ -255,7 +255,7 @@ fn append_lifecycle_checked_inner(
     let path = event_path(repo);
     let _lock = FileLock::acquire(&path, interrupted)?;
     observe(CheckedAppendPhase::LockAcquired);
-    let rows = read_rows(&path)?;
+    let rows = storage::read_lifecycle_recovering(&path, &_lock)?;
     let projection = projection::project_values(&rows)?;
     let attempt = candidate.get("attempt_id").py();
     let current = select(&projection, &attempt);
@@ -315,7 +315,7 @@ fn append_lifecycle_batch(
     let path = event_path(repo);
     let _lock = FileLock::acquire(&path, interrupted)?;
     let mut ledger = storage::Ledger::open(&path, true, false)?;
-    let mut history = storage::parse_rows(&path, &ledger.read()?)?;
+    let mut history = ledger.read_lifecycle_recovering(&_lock)?;
     let original = history.len();
     let mut projection = projection::Projection::default();
     projection.extend(&history)?;
@@ -482,7 +482,7 @@ pub fn create_attempt(
     }
     let path = event_path(repo);
     let _lock = FileLock::acquire(&path, interrupted)?;
-    let rows = read_rows(&path)?;
+    let rows = storage::read_lifecycle_recovering(&path, &_lock)?;
     projection::project_values(&rows)?;
     if !key.is_empty() {
         let matches: Vec<_> = rows
@@ -804,7 +804,12 @@ pub(crate) fn execute(
             Ok(())
         }
         "resume" => {
-            let values = project_attempts(&read_rows(&event_path(repo))?)?;
+            let path = event_path(repo);
+            let rows = {
+                let lock = FileLock::acquire(&path, interrupted)?;
+                storage::read_lifecycle_recovering(&path, &lock)?
+            };
+            let values = project_attempts(&rows)?;
             let id = safe(&args.string("attempt"), "attempt", false)?;
             let parent = values
                 .iter()
@@ -871,7 +876,7 @@ fn recover(
     let path = event_path(repo);
     let _lock = FileLock::acquire(&path, interrupted)?;
     let mut ledger = storage::Ledger::open(&path, true, false)?;
-    let rows = storage::parse_rows(&path, &ledger.read()?)?;
+    let rows = ledger.read_lifecycle_recovering(&_lock)?;
     let projection = projection::project_values(&rows)?;
     let mut current = select(&projection, &attempt)
         .cloned()
@@ -982,7 +987,7 @@ fn reconcile(
     }
     let path = event_path(repo);
     let _lock = FileLock::acquire(&path, interrupted)?;
-    let mut rows = read_rows(&path)?;
+    let mut rows = storage::read_lifecycle_recovering(&path, &_lock)?;
     let attempts = project_attempts(&rows)?;
     let now = now_seconds();
     let mut stale = Vec::new();

@@ -790,6 +790,28 @@ fn room_label(label: &str) -> bool {
         })
 }
 
+/// The strict-binding capacity note the delegate recorded for this call. Its
+/// row is joined by the unique artifact path the delegate printed on stdout; a
+/// missing or unreadable index leaves the receipt without the field.
+fn reported_bound_capacity(repo: &Path, stdout: &[u8]) -> Option<String> {
+    let printed = String::from_utf8_lossy(stdout);
+    crate::results::index_rows(repo)
+        .ok()?
+        .iter()
+        .rev()
+        .find(|row| {
+            row["kind"] == "delegate"
+                && row["artifact"].as_str().is_some_and(|artifact| {
+                    !artifact.is_empty()
+                        && printed
+                            .lines()
+                            .any(|line| Path::new(line).ends_with(artifact))
+                })
+        })?["bound_capacity"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_call_result(
     repo: &Path,
@@ -1307,6 +1329,35 @@ pub fn dispatch_resolving(
         "OMS_PANEL_ALIAS",
         "OMS_PANEL_MAIN_PARTICIPANT",
     ]);
+    // A routing-profile binding hands peer the exact tuple digest it must
+    // launch verbatim, and the registered account home it bound; any other
+    // route clears inherited markers.
+    let strict = request
+        .route
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.strict_binding.as_ref());
+    for (key, value) in [
+        (
+            oms_command_peer::providers::BOUND_TUPLE_ENV,
+            strict.map(|_| request.route.tuple_sha256()).transpose()?,
+        ),
+        (
+            oms_command_peer::providers::BOUND_ACCOUNT_ENV,
+            strict.and_then(|s| {
+                s["selected"]["account_home_sha256"]
+                    .as_str()
+                    .map(str::to_owned)
+            }),
+        ),
+    ] {
+        match value {
+            Some(value) => execution_request
+                .environment
+                .push((key.into(), value.into())),
+            None => execution_request.remove_environment.push(key.into()),
+        }
+    }
     if request.room.is_some() {
         execution_request.environment.push((
             "OMS_ROOM_ADMITTED_PARTICIPANT".into(),
@@ -1441,7 +1492,14 @@ pub fn dispatch_resolving(
         }
         tx.replace(Some(&snapshot), &crate::value::encoded(&registry)?)
             .map_err(reservation_error)?;
-        let receipt = serde_json::json!({"schema":1,"member":member,"task_id":request.task_id,"exit":output.code,"cleanup_complete":output.cleanup_complete,"output_complete":output.output_complete,"state":state,"route_snapshot":request.route.snapshot,"route_snapshot_sha256":route_snapshot_sha256});
+        let mut receipt = serde_json::json!({"schema":1,"member":member,"task_id":request.task_id,"exit":output.code,"cleanup_complete":output.cleanup_complete,"output_complete":output.output_complete,"state":state,"route_snapshot":request.route.snapshot,"route_snapshot_sha256":route_snapshot_sha256});
+        if let Some(note) = strict
+            .is_some()
+            .then(|| reported_bound_capacity(execution.repo(), &output.stdout))
+            .flatten()
+        {
+            receipt["bound_capacity"] = note.into();
+        }
         tx.artifact(&member, "process", &crate::value::encoded(&receipt)?)
             .map_err(reservation_error)?;
         drop(tx);
@@ -2377,6 +2435,7 @@ mod tests {
             results: RefCell<Vec<Value>>,
             failed_once: Cell<bool>,
             result_rooms: RefCell<Vec<String>>,
+            bound: Option<String>,
         }
         impl PeerExecutor for Host {
             fn execute(&self, _: &ExecutionRequest, _: &AtomicBool) -> Result<CommandOutput> {
@@ -2495,6 +2554,24 @@ mod tests {
                         environment("OMS_ROOM_ID"),
                         (self.mode == "label").then_some("room-1")
                     );
+                    // A profile-bound route hands peer its tuple digest; any
+                    // other route clears an inherited marker.
+                    let marker = oms_command_peer::providers::BOUND_TUPLE_ENV;
+                    assert_eq!(environment(marker), self.bound.as_deref());
+                    assert_eq!(
+                        request.remove_environment.iter().any(|key| key == marker),
+                        self.bound.is_none()
+                    );
+                    // The bound account's recorded home identity travels with it.
+                    let account = oms_command_peer::providers::BOUND_ACCOUNT_ENV;
+                    let home = self.bound.as_ref().map(|_| {
+                        oms_command_peer::providers::account_home_sha256(Path::new("/bound-home"))
+                    });
+                    assert_eq!(environment(account), home.as_deref());
+                    assert_eq!(
+                        request.remove_environment.iter().any(|key| key == account),
+                        home.is_none()
+                    );
                     for name in ["OMS_PANEL_ALIAS", "OMS_PANEL_LABEL", "OMS_PANEL_CONTINUES"] {
                         assert!(request.remove_environment.iter().any(|key| key == name));
                     }
@@ -2543,6 +2620,18 @@ mod tests {
                 if self.mode == "label_bad_verify" {
                     std::fs::write(request.cwd.join(".oms/artifacts/index.jsonl"), b"{\"kind\":\"delegate\",\"attempt_id\":\"att_worker\",\"verification\":\"passed\",\"verify_exit\":\"invalid\"}\n").unwrap();
                 }
+                // The bound delegate reports capacity in its own index row; a
+                // later row for the same task under another artifact is not it.
+                let stdout = if self.mode == "label" {
+                    std::fs::write(request.cwd.join(".oms/artifacts/index.jsonl"), b"{\"kind\":\"delegate\",\"task_id\":\"t1\",\"artifact\":\".oms/artifacts/delegate-own.md\",\"bound_capacity\":\"bound tuple own hit capacity\"}\n{\"kind\":\"delegate\",\"task_id\":\"t1\",\"artifact\":\".oms/artifacts/delegate-other.md\",\"bound_capacity\":\"bound tuple other hit capacity\"}\n").unwrap();
+                    format!(
+                        "{}\n",
+                        request.cwd.join(".oms/artifacts/delegate-own.md").display()
+                    )
+                    .into_bytes()
+                } else {
+                    Vec::new()
+                };
                 if self.mode == "error" {
                     return Err(Error {
                         code: 125,
@@ -2551,6 +2640,7 @@ mod tests {
                 }
                 Ok(CommandOutput {
                     code: if self.mode == "cancel" { 130 } else { 0 },
+                    stdout,
                     cleanup_complete: self.mode != "label_unknown",
                     output_complete: true,
                     ..Default::default()
@@ -2631,6 +2721,11 @@ mod tests {
                 )
                 .unwrap();
             }
+            if mode == "label" {
+                request.route.freeze_snapshot().unwrap();
+                request.route.snapshot.as_mut().unwrap().strict_binding = Some(json!({"schema":1,
+                    "selected":{"account_home_sha256":oms_command_peer::providers::account_home_sha256(Path::new("/bound-home"))}}));
+            }
             let host = Host {
                 mode,
                 calls: Cell::new(0),
@@ -2639,6 +2734,7 @@ mod tests {
                 results: RefCell::new(vec![]),
                 failed_once: Cell::new(false),
                 result_rooms: RefCell::new(vec![]),
+                bound: (mode == "label").then(|| request.route.tuple_sha256().unwrap()),
             };
             let result = dispatch(&root.0, &request, &host, &AtomicBool::new(false));
             assert_eq!(host.calls.get(), 1, "{mode}: {result:?}");
@@ -2705,6 +2801,18 @@ mod tests {
                     .unwrap()
                     .to_owned();
                 assert_eq!(value("--participant"), Some(member.clone()));
+                let process: Value = serde_json::from_slice(
+                    &std::fs::read(root.0.join(format!(
+                        ".oms/artifacts/panel-dispatch/{member}-process.json"
+                    )))
+                    .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    process.get("bound_capacity").and_then(Value::as_str),
+                    (mode == "label").then_some("bound tuple own hit capacity"),
+                    "{mode}: {process}"
+                );
                 if mode == "label_unknown" {
                     assert!(host.results.borrow().is_empty());
                     assert_eq!(result.unwrap()["state"], "unknown");
@@ -2811,6 +2919,7 @@ mod tests {
                 results: RefCell::new(vec![]),
                 failed_once: Cell::new(false),
                 result_rooms: RefCell::new(vec![]),
+                bound: None,
             };
             assert!(dispatch(Path::new("."), &request, &host, &AtomicBool::new(false)).is_err());
             assert_eq!(host.calls.get(), 0);

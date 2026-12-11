@@ -253,6 +253,83 @@ impl Ledger {
         self.read_len = Some(bytes.len() as u64);
         Ok(bytes)
     }
+    // Kept local to the ledger: Room has descriptor-pinned directory custody.
+    // Caller must hold the lifecycle writer lock.
+    pub(crate) fn read_lifecycle_recovering(
+        &mut self,
+        lock: &crate::lock::FileLock,
+    ) -> Result<Vec<V>> {
+        let before = self.file.metadata().map_err(|e| e.to_string())?;
+        let bytes = self.read()?;
+        if bytes.is_empty() || bytes.ends_with(b"\n") {
+            return parse_rows(&self.path, &bytes);
+        }
+        let start = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let tail = &bytes[start..];
+        if V::parse(tail).is_ok() {
+            return parse_rows(&self.path, &bytes);
+        }
+        let rows = parse_rows(&self.path, &bytes[..start])?;
+        crate::projection::project_values(&rows)?;
+        let base = self
+            .path
+            .file_name()
+            .ok_or("ledger has no name")?
+            .to_string_lossy();
+        let evidence = format!("{base}.torn-{}", random_hex(16)?);
+        let mut evidence_file: File = rfs::openat(
+            &self.parent,
+            evidence.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|e| e.to_string())?
+        .into();
+        evidence_file
+            .write_all(tail)
+            .and_then(|_| evidence_file.sync_all())
+            .map_err(|e| e.to_string())?;
+        self.parent.sync_all().map_err(|e| e.to_string())?;
+        let evidence_opened = evidence_file.metadata().map_err(|e| e.to_string())?;
+        let evidence_named: fs::Metadata = fs::symlink_metadata(
+            self.path
+                .parent()
+                .ok_or("ledger has no parent")?
+                .join(&evidence),
+        )
+        .map_err(|e| e.to_string())?;
+        if !regular(&evidence_opened)
+            || !regular(&evidence_named)
+            || !same(&evidence_opened, &evidence_named)
+            || evidence_opened.len() != tail.len() as u64
+            || evidence_named.len() != evidence_opened.len()
+        {
+            return Err("torn evidence changed during recovery".into());
+        }
+        self.check()?;
+        let current = self.file.metadata().map_err(|e| e.to_string())?;
+        if before.len() != bytes.len() as u64
+            || before.len() != current.len()
+            || before.mtime() != current.mtime()
+            || before.mtime_nsec() != current.mtime_nsec()
+            || before.ctime() != current.ctime()
+            || before.ctime_nsec() != current.ctime_nsec()
+        {
+            return Err("ledger changed before recovery".into());
+        }
+        lock.check()?;
+        self.file
+            .set_len(start as u64)
+            .and_then(|_| self.file.sync_all())
+            .map_err(|e| e.to_string())?;
+        self.check()?;
+        if self.file.metadata().map_err(|e| e.to_string())?.len() != start as u64 {
+            return Err("ledger recovery publication is uncertain".into());
+        }
+        self.parent.sync_all().map_err(|e| e.to_string())?;
+        self.read_len = Some(start as u64);
+        Ok(rows)
+    }
     fn read_from(&mut self, offset: u64) -> Result<Vec<u8>> {
         self.file
             .seek(SeekFrom::Start(offset))
@@ -353,6 +430,13 @@ impl Ledger {
         self.check()?;
         self.parent.sync_all().map_err(|e| e.to_string())
     }
+}
+
+pub(crate) fn read_lifecycle_recovering(
+    path: &Path,
+    lock: &crate::lock::FileLock,
+) -> Result<Vec<V>> {
+    Ledger::open(path, true, false)?.read_lifecycle_recovering(lock)
 }
 
 pub fn read_bytes(path: &Path) -> Result<Vec<u8>> {

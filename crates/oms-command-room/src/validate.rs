@@ -243,6 +243,9 @@ impl Room<'_> {
                         "successor room does not name this room as its predecessor",
                     ));
                 }
+                // Under this log's writer lock, nothing can land between this
+                // check and the seal, so post-seal carry has nothing left to lose.
+                self.check_seal(&state, e.text("target"))?;
             }
             "main-swap" => {
                 if !e
@@ -345,6 +348,37 @@ impl Room<'_> {
                 if !hex(consumer, 32) {
                     return Err(Error::new("invalid native session binding"));
                 }
+                if !e["attempt"].is_null() {
+                    // An explicit resume keeps this enrollment, owner and cursor.
+                    id(e, "attempt", "resumed attempt")?;
+                    if p["attempt"] == e["attempt"] && p["consumer"] == e["consumer"] {
+                        return Ok(false);
+                    }
+                    // Only a carry may restore a resumed binding onto an unbound copy.
+                    if (!carry.active() || !p.text("consumer").is_empty())
+                        && (p.text("consumer").is_empty() || e["previous"] != p["consumer"])
+                    {
+                        return Err(Error::new(
+                            "native resume binding changed; resume from the current binding",
+                        ));
+                    }
+                    if state.list("participants").iter().any(|o| {
+                        o.flag("joined")
+                            && o.text("consumer") == consumer
+                            && o["participant"] != p["participant"]
+                    }) {
+                        return Err(Error::new(
+                            "native session already has a participant in this room",
+                        ));
+                    }
+                    if !carry.active() {
+                        self.validate_resume(&state, p, e, proofs)?;
+                    }
+                    return Ok(true);
+                }
+                if !e["replaces"].is_null() {
+                    return Err(Error::new("native resume needs its attempt"));
+                }
                 if !p.text("consumer").is_empty() {
                     if p.text("consumer") == consumer {
                         return Ok(false);
@@ -414,6 +448,18 @@ impl Room<'_> {
                             "Claude app delivery needs an enrolled native main",
                         ));
                     }
+                    // Only the intent binds its captured receiver; a receipt must
+                    // still settle an intent whose receiver later moved.
+                    if e.text("status") == "pending" && !carry.active() {
+                        let Carry::Receiver(consumer) = carry else {
+                            return Err(Error::new(
+                                "Claude app delivery intent needs its captured receiver",
+                            ));
+                        };
+                        if p.text("consumer") != consumer {
+                            return Err(Error::new("Claude app receiver changed; publish again"));
+                        }
+                    }
                 }
                 let prior = self.prior_publication(&state, target)?;
                 if e.text("status") == "pending" {
@@ -438,6 +484,12 @@ impl Room<'_> {
                 }
             }
             "join" | "main-resume" => {
+                // Stored resumes stay readable; a resume now rebinds its participant.
+                if kind == "main-resume" {
+                    return Err(Error::new(
+                        "native resume keeps its participant; use oms room bind --attempt",
+                    ));
+                }
                 id(e, "participant", "participant")?;
                 id(e, "provider", "provider")?;
                 if self.services.canonical_provider(e.text("provider"))? != e.text("provider") {
@@ -460,7 +512,6 @@ impl Room<'_> {
                         p.flag("joined")
                             && p["consumer"] == e["consumer"]
                             && p["participant"] != e["participant"]
-                            && p["participant"] != e["replaces"]
                     })
                 {
                     return Err(Error::new(
@@ -515,12 +566,6 @@ impl Room<'_> {
                     }
                     if p.flag("joined") {
                         return Err(Error::new("leave before changing participant metadata"));
-                    }
-                }
-                if !e["replaces"].is_null() {
-                    id(e, "replaces", "previous main")?;
-                    if carry.active() || e.text("role") != "main" || prior.is_some() {
-                        return Err(Error::new("native resume needs a fresh main participant"));
                     }
                 }
                 if !carry.active() && !e.text("parent").is_empty() && !scopes.is_empty() {
@@ -651,19 +696,8 @@ impl Room<'_> {
                     };
                     self.validate_desktop_assignment(&state, e, text, consumer)?;
                     let guard = self.operations()?;
-                    for a in guard
-                        .attempts()
-                        .iter()
-                        .filter(|a| a.terminal && a.tool == "panel-main")
-                    {
-                        if a.refs["panel_room_participant"]
-                            .as_str()
-                            .unwrap_or(&a.attempt_id)
-                            == state.text("owner")
-                            && self.same_room(a.refs.text("panel_room_id"), room_id)?
-                        {
-                            return Err(Error::new("conversation is not the owner of this Room"));
-                        }
+                    if self.owner_retired(&state, guard.attempts())? {
+                        return Err(Error::new("conversation is not the owner of this Room"));
                     }
                     guard.check()?;
                     proofs.push(guard);
@@ -911,6 +945,83 @@ impl Room<'_> {
         }
         Ok(Some((state.text("id").to_owned(), p)))
     }
+    /// Prove an explicit panel Main resume: the participant's previous attempt
+    /// released it and one newer working attempt owns it with the new session.
+    fn validate_resume<'s>(
+        &'s self,
+        state: &Value,
+        p: &Value,
+        event: &Value,
+        proofs: &mut Vec<Box<dyn OperationsRead + 's>>,
+    ) -> Result<()> {
+        let who = p.text("participant");
+        id(event, "replaces", "previous attempt")?;
+        if state
+            .list("participants")
+            .iter()
+            .any(|c| c.flag("joined") && c.text("parent") == who)
+        {
+            return Err(Error::new(
+                "native resume has joined descendants; reconcile them before resuming the main",
+            ));
+        }
+        if !p.text("parent").is_empty()
+            || !p["attempt"].is_null() && p["attempt"] != event["replaces"]
+        {
+            return Err(Error::new(
+                "native resume binding changed or belongs to another main",
+            ));
+        }
+        let read = self.operations()?;
+        let owns = |a: &crate::Attempt| {
+            a.tool == "panel-main"
+                && a.provider == p.text("provider")
+                && a.refs.text("panel_role") == "main"
+                && a.refs.text("panel_owner") == a.provider
+                && main_owner_matches(a.refs.text("panel_harness"), &a.provider)
+                && a.refs
+                    .get("panel_room_participant")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&a.attempt_id)
+                    == who
+                && self
+                    .same_room(a.refs.text("panel_room_id"), state.text("id"))
+                    .unwrap_or(false)
+        };
+        let attempts = read.attempts();
+        // Plan proves a resumed Main from attempts of the current Room alone,
+        // at creation and after every later event, so a resume never spans a
+        // rollover.
+        if attempts.iter().any(|a| {
+            owns(a)
+                && (a.created_room != state.text("id")
+                    || a.refs.text("panel_room_id") != state.text("id"))
+        }) {
+            return Err(Error::new(
+                "native resume crosses a Room rollover; launch a fresh Main or use oms panel --swap-main PROVIDER to hand off the main",
+            ));
+        }
+        let exact = |attempt: &str, terminal: bool, digest: &str| {
+            attempts.iter().position(|a| {
+                a.attempt_id == attempt
+                    && owns(a)
+                    && a.terminal == terminal
+                    && (terminal || a.state == "working")
+                    && a.refs.text("panel_session_digest") == digest
+            })
+        };
+        let old = exact(event.text("replaces"), true, p.text("consumer"));
+        let new = exact(event.text("attempt"), false, event.text("consumer"));
+        let live = attempts.iter().filter(|a| !a.terminal && owns(a)).count();
+        if live != 1 || !old.zip(new).is_some_and(|(old, new)| old < new) {
+            return Err(Error::new(
+                "native resume main ownership or terminal release is unverified",
+            ));
+        }
+        read.check()?;
+        proofs.push(read);
+        Ok(())
+    }
     fn validate_new_main<'s>(
         &'s self,
         rows: &[Value],
@@ -927,61 +1038,10 @@ impl Room<'_> {
                     && p["participant"] != event["participant"]
             })
             .collect::<Vec<_>>();
-        if others.is_empty() && event["replaces"].is_null() {
+        if others.is_empty() {
             return Ok(());
         }
         let read = self.operations()?;
-        if !event["replaces"].is_null() {
-            let previous = member(state, event.text("replaces"))?;
-            if state
-                .list("participants")
-                .iter()
-                .any(|p| p.flag("joined") && p["parent"] == previous["participant"])
-            {
-                return Err(Error::new(
-                    "native resume has joined descendants; reconcile them before replacing the main",
-                ));
-            }
-            if previous.text("role") != "main"
-                || !previous.text("parent").is_empty()
-                || !event.text("parent").is_empty()
-                || previous["provider"] != event["provider"]
-                || previous.text("consumer").is_empty()
-                || previous["consumer"] != event["consumer"]
-            {
-                return Err(Error::new(
-                    "native resume binding changed or belongs to another main",
-                ));
-            }
-            let exact = |who: &str, terminal: bool| {
-                read.attempts().iter().position(|a| {
-                    a.attempt_id == who
-                        && a.tool == "panel-main"
-                        && a.provider == event.text("provider")
-                        && a.terminal == terminal
-                        && (terminal || a.state == "working")
-                        && a.refs.text("panel_role") == "main"
-                        && a.refs.text("panel_owner") == a.provider
-                        && main_owner_matches(a.refs.text("panel_harness"), &a.provider)
-                        && a.refs
-                            .get("panel_room_participant")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&a.attempt_id)
-                            == who
-                        && self
-                            .same_room(a.refs.text("panel_room_id"), state.text("id"))
-                            .unwrap_or(false)
-                        && a.refs.text("panel_session_digest") == event.text("consumer")
-                })
-            };
-            let old = exact(event.text("replaces"), true);
-            let new = exact(event.text("participant"), false);
-            if !old.zip(new).is_some_and(|(old, new)| old < new) {
-                return Err(Error::new(
-                    "native resume main ownership or terminal release is unverified",
-                ));
-            }
-        }
         let mut here: BTreeSet<String> = self
             .predecessors(state.text("id"), true)?
             .into_iter()

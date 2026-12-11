@@ -2963,8 +2963,51 @@ fn thread_state_path(repo: &Path, sid: &str) -> PathBuf {
     repo.join(format!(".oms/hooks/sessions/{}.thread.json", &digest[..32]))
 }
 
+const PROBE_DIR: &str = "OMS_TEST_HOOK_PROBE_DIR";
+const PROBE_STDIN: &str = "OMS_TEST_HOOK_PROBE_STDIN";
+const PROBE_MARK: &str = "\u{1e}probe\u{1e}";
+/// Run the prompt hook in a child process that runs under Main `attempt`.
+fn hook_as(dir: &Path, attempt: &str, stdin: &str) -> String {
+    let out = Command::new(std::env::current_exe().expect("test exe"))
+        .args([
+            "--exact",
+            "syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(PROBE_DIR, dir)
+        .env(PROBE_STDIN, stdin)
+        .env("OMS_PANEL_MAIN_ATTEMPT", attempt)
+        .output()
+        .expect("spawn hook probe");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    stdout
+        .split(PROBE_MARK)
+        .nth(1)
+        .expect("probe output")
+        .to_owned()
+}
+
 #[test]
 fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
+    if let Some(dir) = std::env::var_os(PROBE_DIR) {
+        // One hook call under this child's own OMS_PANEL_MAIN_ATTEMPT.
+        let dir = PathBuf::from(dir);
+        strip_group_world_write(&dir);
+        let stdin = std::env::var(PROBE_STDIN).unwrap();
+        let (code, out, _) = run_hook(
+            "skill-router",
+            &[],
+            stdin.as_bytes(),
+            &dir,
+            &dir,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(code, 0);
+        print!("{PROBE_MARK}{}{PROBE_MARK}", String::from_utf8_lossy(&out));
+        return;
+    }
     if !clean_env_child(
         "syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt",
         &[],
@@ -3184,6 +3227,195 @@ fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("mid-turn-mail"), "{out}");
     assert!(marker3.exists());
+
+    // 5. An explicit Main resume keeps the participant and this session's cursor:
+    //    mail delivered before it is not repeated, acked mail stays consumed, and
+    //    unread mail arrives once. A held delivery lock blocks delivery.
+    let sid4 = "sess-resume-4";
+    rooms(&repo, "new --id room-resume");
+    let mut join = argv(&[
+        "join",
+        "--id",
+        "room-resume",
+        "--participant",
+        "main",
+        "--provider",
+        "codex",
+        "--role",
+        "main",
+        "--native-session",
+        sid4,
+        "--json",
+        "--repo",
+    ]);
+    join.push(repo.clone().into());
+    let (code, joined, err) = oms_command_room::run(&join, &repo, &AtomicBool::new(false));
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let joined: serde_json::Value = serde_json::from_slice(&joined).unwrap();
+    rooms(
+        &repo,
+        "join --id room-resume --participant rev-4 --role reviewer",
+    );
+    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid4).as_bytes());
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(!out.contains("[oms room"), "{out}");
+    let marker4 = thread_state_path(&repo, sid4);
+    let send = |mid: &str| {
+        rooms(
+            &repo,
+            &format!(
+                "send --id room-resume --participant rev-4 --to main --kind note --text {mid} --message-id {mid}"
+            ),
+        )
+    };
+    send("early-mail");
+    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid4).as_bytes());
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("early-mail"), "{out}");
+    send("acked-mail");
+    rooms(
+        &repo,
+        "ack --id room-resume --participant main --message acked-mail",
+    );
+    send("resumed-mail");
+    let stop = AtomicBool::new(false);
+    let room = oms_command_room::Room::open(
+        &repo,
+        Default::default(),
+        &oms_command_room::LocalServices,
+        &stop,
+        false,
+        false,
+    )
+    .unwrap();
+    let cursor = fs::read(&marker4).unwrap();
+    let held = room
+        .delivery_lock("main", std::time::Duration::from_secs(5))
+        .unwrap();
+    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid4).as_bytes());
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(
+        !out.contains("resumed-mail"),
+        "delivered under a held lock: {out}"
+    );
+    assert_eq!(fs::read(&marker4).unwrap(), cursor);
+    drop(held);
+    let attempt = |name: &str, terminal: bool| oms_command_room::Attempt {
+        attempt_id: name.into(),
+        tool: "panel-main".into(),
+        provider: "codex".into(),
+        state: if terminal { "done" } else { "working" }.into(),
+        terminal,
+        reason_code: None,
+        created_at: String::new(),
+        created_room: "room-resume".into(),
+        refs: oms_command_room::value::obj([
+            ("panel_role", "main".into()),
+            ("panel_owner", "codex".into()),
+            ("panel_harness", "codex".into()),
+            ("panel_room_id", "room-resume".into()),
+            ("panel_room_participant", "main".into()),
+            (
+                "panel_session_digest",
+                joined["consumer"].as_str().unwrap().into(),
+            ),
+        ]),
+    };
+    let lifecycle = [attempt("main", true), attempt("attempt-2", false)];
+    let mut resume = argv(&[
+        "bind",
+        "--id",
+        "room-resume",
+        "--participant",
+        "main",
+        "--native-session",
+        sid4,
+        "--attempt",
+        "attempt-2",
+        "--repo",
+    ]);
+    resume.push(repo.clone().into());
+    let (code, _, err) = oms_command_room::run_with_services(
+        &resume,
+        &repo,
+        &AtomicBool::new(false),
+        &ResumeServices(&lifecycle),
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    // The previous attempt shares the native session but starts after the
+    // rebind: it gets nothing and leaves the shared cursor alone.
+    let payload = prompt_payload(sid4);
+    let withheld = |attempt: &str| {
+        let cursor = fs::read(&marker4).unwrap();
+        let out = hook_as(tmp.path(), attempt, &payload);
+        assert!(!out.contains("-mail"), "attempt {attempt} got mail: {out}");
+        assert_eq!(fs::read(&marker4).unwrap(), cursor, "{attempt} moved it");
+    };
+    withheld("main");
+    let out = hook_as(tmp.path(), "attempt-2", &payload);
+    assert_eq!(out.matches("| resumed-mail").count(), 1, "{out}");
+    assert!(
+        !out.contains("early-mail"),
+        "redelivered after resume: {out}"
+    );
+    assert!(!out.contains("acked-mail"), "acked mail redelivered: {out}");
+    assert!(out.contains("--participant main"), "{out}");
+    let out = hook_as(tmp.path(), "attempt-2", &payload);
+    assert!(!out.contains("resumed-mail"), "delivered twice: {out}");
+    // A second resume on the same native session moves delivery to attempt-3.
+    send("second-mail");
+    let lifecycle = [
+        attempt("main", true),
+        attempt("attempt-2", true),
+        attempt("attempt-3", false),
+    ];
+    let resume = resume
+        .iter()
+        .map(|a| {
+            if a == "attempt-2" {
+                "attempt-3".into()
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    let (code, _, err) = oms_command_room::run_with_services(
+        &resume,
+        &repo,
+        &AtomicBool::new(false),
+        &ResumeServices(&lifecycle),
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    withheld("attempt-2");
+    withheld("main");
+    let out = hook_as(tmp.path(), "attempt-3", &payload);
+    assert_eq!(out.matches("| second-mail").count(), 1, "{out}");
+    assert!(!out.contains("resumed-mail"), "{out}");
+}
+
+struct ResumeOperations<'a>(&'a [oms_command_room::Attempt]);
+impl oms_command_room::OperationsRead for ResumeOperations<'_> {
+    fn attempts(&self) -> &[oms_command_room::Attempt] {
+        self.0
+    }
+    fn check(&self) -> oms_command_room::Result<()> {
+        Ok(())
+    }
+}
+struct ResumeServices<'a>(&'a [oms_command_room::Attempt]);
+impl oms_command_room::Services for ResumeServices<'_> {
+    fn state_repository(&self, path: &Path) -> oms_command_room::Result<PathBuf> {
+        oms_command_room::LocalServices.state_repository(path)
+    }
+    fn canonical_provider(&self, provider: &str) -> oms_command_room::Result<String> {
+        oms_command_room::LocalServices.canonical_provider(provider)
+    }
+    fn operations<'a>(
+        &'a self,
+        _: &Path,
+    ) -> oms_command_room::Result<Box<dyn oms_command_room::OperationsRead + 'a>> {
+        Ok(Box::new(ResumeOperations(self.0)))
+    }
 }
 
 #[test]

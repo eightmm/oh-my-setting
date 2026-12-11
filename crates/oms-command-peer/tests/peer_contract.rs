@@ -10706,6 +10706,155 @@ fn message(out: &Output) -> String {
     )
 }
 
+// New: no other delegate test runs under a panel-bound tuple.
+#[test]
+fn panel_bound_delegate_records_capacity_and_refuses_unregistered_account() {
+    const NAME: &str = "panel_bound_delegate_records_capacity_and_refuses_unregistered_account";
+    account_isolated(NAME, &[], |home| {
+        let registry = home.join(".config/oh-my-setting/provider-accounts.json");
+        let accounts = |ids: &[(&str, &str)]| {
+            let rows: Vec<String> = ids
+                .iter()
+                .map(|(id, dir)| {
+                    format!(r#"{{"id":"{id}","home":"{}"}}"#, home.join(dir).display())
+                })
+                .collect();
+            let body = format!(
+                r#"{{"schema":1,"providers":{{"claude":{{"accounts":[{}]}}}}}}"#,
+                rows.join(",")
+            );
+            fs::write(&registry, body).unwrap();
+        };
+        let claude = |script: &str| {
+            fs::write(home.join("bin/claude"), format!("#!/bin/sh\nprintf 'claude|%s\\n' \"$CLAUDE_CONFIG_DIR\" >> \"$HOME/calls.log\"\n{script}")).unwrap();
+        };
+        let delegate = |repo: &Repo| {
+            account_delegate(
+                repo,
+                &[
+                    "--to",
+                    "claude",
+                    "--account",
+                    "default",
+                    "--reasoning-effort",
+                    "medium",
+                ],
+            )
+        };
+        let Ok(phase) = std::env::var("BOUND_PHASE") else {
+            // The binding registers `default` at the standard home and records
+            // that home's identity; each phase runs under the bound markers.
+            accounts(&[("default", ".claude"), ("work", "acc/work")]);
+            let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+            let route = oms_command_peer::providers::resolve_route(
+                source,
+                "claude:account=default",
+                "fixture",
+                "medium",
+                "worker",
+            )
+            .unwrap();
+            let tuple = oms_command_peer::providers::bound_tuple_sha256(
+                &route.provider,
+                &route.model,
+                &route.effort,
+                "read",
+                Some("default"),
+            );
+            let identity = oms_command_peer::providers::account_home_sha256(&home.join(".claude"));
+            for phase in ["capacity", "removed"] {
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                let output = clean_env_child(&mut command)
+                    .args(["--exact", NAME, "--nocapture"])
+                    .env(CHILD_ENV, NAME)
+                    .env("HOME", home)
+                    .env("PATH", std::env::var_os("PATH").unwrap())
+                    .env("BOUND_PHASE", phase)
+                    .env("OMS_PANEL_DISPATCH", "1")
+                    .env(oms_command_peer::providers::BOUND_TUPLE_ENV, &tuple)
+                    .env(oms_command_peer::providers::BOUND_ACCOUNT_ENV, &identity)
+                    .output()
+                    .unwrap();
+                let out = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    output.status.success() && out.contains("1 passed;"),
+                    "{phase}: {out}"
+                );
+            }
+            return;
+        };
+        let _ = fs::remove_file(home.join("calls.log"));
+        let repo = account_repo();
+        let tuple = std::env::var(oms_command_peer::providers::BOUND_TUPLE_ENV).unwrap();
+        if phase == "capacity" {
+            // A bound tuple's capacity failure runs once and is persisted in
+            // the launch's durable index row and artifact, not only stderr.
+            claude("echo 'rate limit reached' >&2\nexit 1\n");
+            let out = delegate(&repo);
+            assert_ne!(out.0, 0, "{}", message(&out));
+            assert_eq!(account_log(home), ["claude|$HOME/.claude"]);
+            let note =
+                format!("bound tuple {tuple} hit capacity; no fallback under a strict binding");
+            let rows = fs::read_to_string(repo.0.join(".oms/artifacts/index.jsonl")).unwrap();
+            let row = rows
+                .lines()
+                .map(|line| V::parse(line.as_bytes()).unwrap())
+                .find(|row| row.get("kind").text() == Some("delegate"))
+                .unwrap();
+            assert_eq!(
+                row.get("bound_capacity").text(),
+                Some(note.as_str()),
+                "{}",
+                row.py()
+            );
+            // The panel settlement joins this row by the artifact path the
+            // delegate prints on stdout.
+            let artifact_path = row.get("artifact").text().unwrap();
+            assert!(
+                String::from_utf8_lossy(&out.1)
+                    .lines()
+                    .any(|line| Path::new(line).ends_with(artifact_path)),
+                "{}",
+                message(&out)
+            );
+            let artifact = fs::read_to_string(repo.0.join(artifact_path)).unwrap();
+            assert!(artifact.contains(&format!("error: {note}")), "{artifact}");
+        } else {
+            // The registered `default` is removed after binding: the alias
+            // would fall back to the standard home, so the launch is refused.
+            accounts(&[("work", "acc/work")]);
+            claude(
+                "printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}\\n'\n",
+            );
+            let out = delegate(&repo);
+            assert_ne!(out.0, 0);
+            let expected = format!(
+                "bound tuple {tuple} account 'default' is no longer a registered claude account; no request was sent"
+            );
+            let rows =
+                fs::read_to_string(repo.0.join(".oms/artifacts/index.jsonl")).unwrap_or_default();
+            let artifact = rows
+                .lines()
+                .map(|line| V::parse(line.as_bytes()).unwrap())
+                .find(|row| row.get("kind").text() == Some("delegate"))
+                .map(|row| {
+                    fs::read_to_string(repo.0.join(row.get("artifact").text().unwrap())).unwrap()
+                })
+                .unwrap_or_default();
+            assert!(
+                artifact.contains(&expected),
+                "{}\n{artifact}",
+                message(&out)
+            );
+            assert!(account_log(home).is_empty(), "{:?}", account_log(home));
+        }
+    });
+}
+
 #[test]
 fn provider_accounts_select_pin_overflow_and_validate() {
     account_isolated(
