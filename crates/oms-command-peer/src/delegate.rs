@@ -1331,6 +1331,21 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     safety::parent()?;
     let requested_repo = args.path("repo", context.cwd);
     let repo = storage::repository(context, &requested_repo)?;
+    let live = !peer::dry(args, "peer-delegate") && !args.has("export-only");
+    // Held from the replay lookup through the index append and settlement.
+    let operation_guard = if live {
+        settle::claim(&repo, context.interrupted)?
+    } else {
+        None
+    };
+    // A Plan-bound result is looked up before the lease is prepared: Start
+    // already moved its task past `claimed`, and the durable row decides.
+    if live
+        && args.has("plan-binding")
+        && let Some(row) = settle::indexed(&repo, context.interrupted)?
+    {
+        return plan_replay(&repo, args, row, context);
+    }
     let mut resolved = args.clone();
     let mut plan = crate::plan_delegate::BoundDelegate::prepare(&mut resolved, &repo, context)?;
     let args = &resolved;
@@ -1566,20 +1581,21 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         )?;
     }
     safety::outbound_prompt(prompt.as_bytes())?;
-    if !peer::dry(args, "peer-delegate")
-        && !args.has("export-only")
-        && let Some(row) = settle::indexed(&repo)?
+    if live
+        && plan.is_none()
+        && let Some(row) = settle::indexed(&repo, context.interrupted)?
     {
-        return replay(
+        let task_id =
+            crate::dispatch_context::DispatchContext::from_environment(args.get("task-id")).task_id;
+        settle::check_replay(
             &repo,
-            args,
-            row,
+            &row,
             &target.provider,
-            &question,
-            read,
-            plan.as_ref(),
-            context,
-        );
+            &task_id,
+            Some(&question),
+            None,
+        )?;
+        return replay(&repo, row, read, |_, _| Ok(()), context);
     }
     let mut header = format!(
         "# OMS peer-delegate\n\n- provider: {}\n- base_sha: {base}\n- access: {}\n\n## Prompt\n\n{prompt}\n",
@@ -1972,6 +1988,13 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                     )
                     .as_bytes(),
                 );
+                break;
+            }
+            if let Some(refusal) = bound_tuple_refusal(&route, !read) {
+                code = 2;
+                needs_keep |= plan.is_some();
+                setup_failed = round == 0;
+                body.extend_from_slice(format!("\n## Setup\n\n{refusal}\n").as_bytes());
                 break;
             }
             let result = match &mixed_call {
@@ -2368,6 +2391,14 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     }
     if let Some(plan) = &plan {
         index.set("plan_binding", plan.issued()?);
+        // The post-Start binding lets a replay publish this exact Review
+        // without re-deriving the running task's digest.
+        if let Some((_, started)) = extra_env
+            .iter()
+            .find(|(key, _)| key == "OMS_DELEGATE_PLAN_BINDING")
+        {
+            index.set("plan_start_binding", V::parse(started.as_bytes())?);
+        }
         if let Some(reference) = consult_ref {
             index.set("consult_request", reference);
         }
@@ -2389,7 +2420,15 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     // The artifact above and this row are durable before any outcome is
     // exposed; a replay of the operation settles from this exact row.
     settle::preflight(&repo, &attempt)?;
-    peer::index(&repo, &index, context)?;
+    if let Some(guard) = &operation_guard {
+        guard.check().map_err(|_| {
+            Error::new(
+                2,
+                "operation lock ownership changed before its result was indexed",
+            )
+        })?;
+    }
+    settle::append(&repo, &index, context.interrupted)?;
     settle::settle(&repo, &attempt, &index, &account, context.interrupted)?;
     // A read-only result has nothing to admit, so once its index row is written
     // it is complete, as a peer call is; left in review it waits on a decision
@@ -2461,23 +2500,15 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     ))
 }
 
-/// Settles a replayed operation from its one durable indexed result. No
-/// worktree, attempt or provider call is created, and nothing is re-run.
-#[allow(clippy::too_many_arguments)]
+/// Settles a replayed operation from its one durable, checked indexed result.
+/// No worktree, attempt or provider call is created, and nothing is re-run.
 fn replay(
     repo: &Path,
-    args: &Args,
     row: V,
-    provider: &str,
-    question: &str,
     read: bool,
-    plan: Option<&crate::plan_delegate::BoundDelegate>,
+    publish: impl FnOnce(&V, &str) -> Result<()>,
     context: &Context<'_>,
 ) -> Result<Output> {
-    let task_id =
-        crate::dispatch_context::DispatchContext::from_environment(args.get("task-id")).task_id;
-    let binding = plan.map(|bound| bound.issued()).transpose()?;
-    settle::check_replay(repo, &row, provider, &task_id, question, binding)?;
     let attempt = row.get("attempt_id").text().unwrap_or_default().to_owned();
     let appended = settle::settle(repo, &attempt, &row, "", context.interrupted)?;
     let code = match row.get("exit") {
@@ -2497,15 +2528,8 @@ fn replay(
     if read && code == 0 && settle::close(repo, &attempt, "", context.interrupted).is_err() {
         note.push_str("warning: read-only result recorded but its attempt stays in review\n");
     }
-    if code == 0
-        && let Some(bound) = plan
-    {
-        bound.review(
-            &row,
-            row.get("operation_id").text().unwrap_or_default(),
-            &attempt,
-            context,
-        )?;
+    if code == 0 {
+        publish(&row, &attempt)?;
     }
     let artifact = Path::new(row.get("artifact").text().unwrap_or_default());
     let patch = Path::new(row.get("patch").text().unwrap_or_default());
@@ -2528,6 +2552,83 @@ fn replay(
         .into_bytes(),
         note.into_bytes(),
     ))
+}
+
+/// Replays a Plan-bound operation whose task may already be `running` or in
+/// Review. The row must carry the caller's exact issued binding; its Plan
+/// Review is published only through the post-Start binding the producer
+/// recorded, or accepted when Plan already retains it for this operation.
+fn plan_replay(repo: &Path, args: &Args, row: V, context: &Context<'_>) -> Result<Output> {
+    use oms_command_plan::{Action, DelegateBinding, Request, json as plan_json};
+    let domain = crate::plan_delegate::domain;
+    if args.all("plan-task").len() != 1 || args.all("plan-binding").len() != 1 {
+        return fail("plan lease requires one --plan-task and its issued --plan-binding");
+    }
+    let issued =
+        DelegateBinding::parse(args.required("plan-binding")?.as_bytes()).map_err(domain)?;
+    if issued.task_id() != args.required("plan-task")? {
+        return fail("Plan delegation task differs from its issued lease binding");
+    }
+    let provider = Target::parse(args.required("to")?)?.provider;
+    let binding = V::parse(&issued.encode().map_err(domain)?)?;
+    settle::check_replay(repo, &row, &provider, issued.task_id(), None, Some(binding))?;
+    let publish = |row: &V, _: &str| -> Result<()> {
+        let services = context.executor.plan_delegate_services().ok_or_else(|| {
+            Error::new(
+                2,
+                "plan lease integration requires the owning native Plan adapter",
+            )
+        })?;
+        let plan = crate::plan_delegate::open_plan_before(
+            repo,
+            &crate::native::state_repo(repo)?,
+            context.cwd,
+            services,
+            context.interrupted,
+            std::time::Instant::now() + std::time::Duration::from_secs(20),
+        )?;
+        let operation = row.get("operation_id").text().unwrap_or_default();
+        if plan.check_delegate_review(&issued, operation).is_ok() {
+            return Ok(());
+        }
+        let started = row.get("plan_start_binding");
+        if !started.truth() {
+            return fail(
+                "replayed Plan result has no recorded Start binding; its Plan Review needs the owner",
+            );
+        }
+        let started = DelegateBinding::parse(&started.json(false)?).map_err(domain)?;
+        let path = |field: &str| repo.join(row.get(field).text().unwrap_or_default());
+        let request = Request::new(Action::Review)
+            .with("id", started.task_id())
+            .with("lease-id", started.lease_id())
+            .with("artifact", path("artifact").as_os_str())
+            .with("patch", path("patch").as_os_str());
+        let proof = plan_json::parse(&row.json(false)?).map_err(domain)?;
+        plan.execute_bound_task(&request, &started, Some(&proof))
+            .map_err(domain)?;
+        Ok(())
+    };
+    replay(repo, row, false, publish, context)
+}
+
+/// A strict panel launch tuple this route cannot match is refused here, before
+/// the provider layer would refuse it, so the run records a typed setup
+/// failure instead of a provider outcome.
+fn bound_tuple_refusal(route: &providers::Route, write: bool) -> Option<String> {
+    let bound = (std::env::var_os("OMS_PANEL_DISPATCH").as_deref() == Some(OsStr::new("1")))
+        .then(|| std::env::var(providers::BOUND_TUPLE_ENV).ok())
+        .flatten()?;
+    let actual = providers::bound_tuple_sha256(
+        &route.provider,
+        &route.model,
+        &route.effort,
+        if write { "write" } else { "read" },
+        route.account_pinned.then_some(route.account.as_str()),
+    );
+    (actual != bound).then(|| {
+        format!("bound tuple {bound} does not match launch tuple {actual}; no request was sent")
+    })
 }
 
 fn shell_arg(path: &Path) -> String {

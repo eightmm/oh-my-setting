@@ -182,20 +182,37 @@ pub(super) fn close(
     }
 }
 
-/// The one indexed delegate result of the caller-issued operation, if any.
 /// Only an operation identity supplied by the issuer can name a replay; a
-/// self-minted identity is never looked up.
-pub(super) fn indexed(repo: &Path) -> Result<Option<V>> {
-    let Some(operation) = std::env::var("OMS_OPERATION_ID")
+/// self-minted identity is never looked up or serialised.
+fn issued_operation() -> Option<String> {
+    std::env::var("OMS_OPERATION_ID")
         .ok()
         .filter(|id| storage::identifier(id))
-    else {
+}
+
+/// Serialises one caller-issued operation from its replay lookup through its
+/// index append and settlement, so overlapping retries never run two workers.
+/// The wait is bounded: a provider child inherits the operation identity.
+pub(super) fn claim(repo: &Path, interrupted: &AtomicBool) -> Result<Option<oms_lock::Guard>> {
+    let Some(operation) = issued_operation() else {
         return Ok(None);
     };
-    let raw = storage::read(repo, Path::new(INDEX), true)?;
-    let mut rows = storage::rows(&raw)?.into_iter().filter(|row| {
+    let path = Path::new(".oms/tmp").join(format!("delegate-operation-{operation}"));
+    storage::lock(repo, &path, interrupted).map(Some).map_err(|error| {
+        crate::Error::new(
+            error.code,
+            format!(
+                "operation {operation} is held by another delegate ({}); retry after it settles",
+                error.message
+            ),
+        )
+    })
+}
+
+fn matching(raw: &[u8], operation: &str) -> Result<Option<V>> {
+    let mut rows = storage::rows(raw)?.into_iter().filter(|row| {
         row.get("kind").text() == Some("delegate")
-            && row.get("operation_id").text() == Some(operation.as_str())
+            && row.get("operation_id").text() == Some(operation)
     });
     match (rows.next(), rows.next()) {
         (None, _) => Ok(None),
@@ -206,13 +223,80 @@ pub(super) fn indexed(repo: &Path) -> Result<Option<V>> {
     }
 }
 
-/// Proves the indexed bytes are still the recorded result of this request.
+/// The one indexed delegate result of the caller-issued operation, if any.
+/// A row can be readable before its writer synced it, so the index is made
+/// durable under its writer lock before the row is returned.
+pub(super) fn indexed(repo: &Path, interrupted: &AtomicBool) -> Result<Option<V>> {
+    let Some(operation) = issued_operation() else {
+        return Ok(None);
+    };
+    let Some(row) = matching(&storage::read(repo, Path::new(INDEX), true)?, &operation)? else {
+        return Ok(None);
+    };
+    storage::log(repo, Path::new(INDEX), interrupted, |old, _| {
+        if matching(old, &operation)?.as_ref() != Some(&row) {
+            return fail(
+                "indexed delegate result changed during replay; reconcile before retrying",
+            );
+        }
+        Ok((Vec::new(), ()))
+    })?;
+    Ok(Some(row))
+}
+
+/// Appends the delegate result row unless the caller-issued operation already
+/// indexed one; the index never holds two results of one operation.
+pub(super) fn append(repo: &Path, row: &V, interrupted: &AtomicBool) -> Result<()> {
+    let mut body = row.json(false)?;
+    body.push(b'\n');
+    if body.len() > storage::MAX_ROW {
+        return fail("record exceeds size limit");
+    }
+    let operation = issued_operation();
+    storage::log(repo, Path::new(INDEX), interrupted, |old, _| {
+        if let Some(operation) = &operation
+            && matching(old, operation)?.is_some()
+        {
+            return fail(format!(
+                "operation {operation} already indexed a delegate result; refusing a second"
+            ));
+        }
+        storage::rows(old)?;
+        Ok((body, ()))
+    })
+}
+
+/// Syncs an indexed result file and its directory; the bytes were checked
+/// against their recorded digest just before.
+fn sync(repo: &Path, path: &Path) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, fsync, open};
+    let unsafe_file = |_| crate::Error::new(2, "indexed delegate result is not durable");
+    let file = open(
+        repo.join(path),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(unsafe_file)?;
+    fsync(&file).map_err(unsafe_file)?;
+    let parent = repo.join(path.parent().unwrap_or(Path::new("")));
+    let directory = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(unsafe_file)?;
+    fsync(&directory).map_err(unsafe_file)
+}
+
+/// Proves the indexed bytes are still the recorded result of this request and
+/// makes them durable. A Plan-bound replay is bound by its issued task digest,
+/// so it has no prompt text to compare.
 pub(super) fn check_replay(
     repo: &Path,
     row: &V,
     provider: &str,
     task_id: &str,
-    question: &str,
+    question: Option<&str>,
     binding: Option<V>,
 ) -> Result<()> {
     if row.get("provider").text() != Some(provider)
@@ -234,6 +318,7 @@ pub(super) fn check_replay(
             return fail("indexed delegate result bytes changed; refusing to re-run or settle");
         }
         if field == "artifact"
+            && let Some(question) = question
             && !bytes
                 .windows(question.len().max(1))
                 .any(|window| window == question.as_bytes())
@@ -242,6 +327,7 @@ pub(super) fn check_replay(
                 "operation already indexed a delegate result for a different brief; refusing to re-run",
             );
         }
+        sync(repo, Path::new(path))?;
     }
     Ok(())
 }
