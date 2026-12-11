@@ -9,6 +9,14 @@ pub const MAX_STATE: usize = 8 * 1024 * 1024;
 /// Read caller-supplied scratch input through one descriptor, including external
 /// files. NONBLOCK avoids hanging on a FIFO before the regular-file check.
 pub(crate) fn input(repo: &Path, path: &Path, maximum: usize) -> Result<Vec<u8>> {
+    input_named(repo, path, maximum, "content")
+}
+pub(crate) fn input_named(
+    repo: &Path,
+    path: &Path,
+    maximum: usize,
+    name: &'static str,
+) -> Result<Vec<u8>> {
     use rustix::fs::{self, FileType, Mode, OFlags};
     use std::io::Read;
     let target = if path.is_absolute() {
@@ -52,7 +60,7 @@ pub(crate) fn input(repo: &Path, path: &Path, maximum: usize) -> Result<Vec<u8>>
         "input changed while reading",
     )?;
     require(!bytes.contains(&0), "input contains NUL")?;
-    crate::outbound(&bytes)?;
+    crate::value::outbound_named(&bytes, name)?;
     Ok(bytes)
 }
 /// A captured physical root. No creation or repair occurs at open.
