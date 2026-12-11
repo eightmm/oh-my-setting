@@ -174,6 +174,11 @@ pub trait Services {
     fn after_land(&self, _repo: &Path, _receipt: &V, _interrupted: &AtomicBool) -> Result<V> {
         Err(Error::unavailable("CI-authorized install and handoff"))
     }
+    /// Whether `after_land` runs an installer for this checkout rather than
+    /// reporting it not applicable; mirrors the host installer's own check.
+    fn installs(&self, repo: &Path) -> bool {
+        repo.join("scripts/oms").is_file() && repo.join("crates/oms/Cargo.toml").is_file()
+    }
     fn failure_report(&self, _repo: &Path, _fingerprint: &str) -> Result<V> {
         Err(Error::unavailable("allowlisted failure report"))
     }

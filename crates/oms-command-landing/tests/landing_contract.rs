@@ -648,6 +648,10 @@ impl Services for TestServices {
         let rc = std::env::var("OMS_CT_INSTALL_RC").map_or(0, |rc| rc.parse::<usize>().unwrap());
         Ok(obj([("rc", rc.into())]))
     }
+    /// `OMS_CT_INSTALL_NA` makes the checkout one the installer does not apply to.
+    fn installs(&self, _: &Path) -> bool {
+        std::env::var_os("OMS_CT_INSTALL_NA").is_none()
+    }
 }
 
 /// `TestServices` plus landing authorities that accept and append each call
@@ -7919,7 +7923,14 @@ fn land_wait_follows_only_the_exact_private_receipt_and_holder() {
 
 #[test]
 fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
-    for (moved, draft) in [(false, false), (true, false), (false, true)] {
+    // A moved base defers installation; `na` and `no-update` variants owe none.
+    for (moved, draft, variant) in [
+        (false, false, ""),
+        (true, false, ""),
+        (false, true, ""),
+        (true, false, "na"),
+        (true, false, "no-update"),
+    ] {
         let iso = Isolated::new();
         let (repo, bare) = iso.with_github_remote("prsquash");
         let head = iso.commit_as(
@@ -7934,7 +7945,7 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
             fs::write(iso.home.path().join("gh.pr.draft"), "true\n").expect("draft");
         }
         fs::write(iso.home.path().join("gh.pr.squash"), "").expect("squash flag");
-        let args = [
+        let mut args = vec![
             "--merge",
             "--ci-wait",
             "1",
@@ -7942,12 +7953,34 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
             "bash scripts/check.sh --parallel",
             "--ignore-siblings",
         ];
+        if variant == "no-update" {
+            args.push("--no-update");
+        }
         let installs = iso.home.path().join("installs.log");
         // The draft run's installer fails, so its merge owes an installation.
-        let env = [
+        let mut env = vec![
             ("OMS_GH_BIN", gh.to_str().unwrap()),
             ("OMS_CT_INSTALL_RC", if draft { "2" } else { "0" }),
         ];
+        if variant == "na" {
+            env.push(("OMS_CT_INSTALL_NA", "1"));
+        }
+        // The land store exists once a land has run in this isolated home.
+        let store = iso.home.path().join(".local/state/oh-my-setting/land");
+        let record = || {
+            let store = fs::read_dir(&store)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            store.join("pending-install.record")
+        };
+        let plant = |bytes: &[u8], mode: u32| {
+            let record = record();
+            fs::write(&record, bytes).unwrap();
+            fs::set_permissions(&record, fs::Permissions::from_mode(mode)).unwrap();
+        };
         if moved {
             fs::write(iso.home.path().join("gh.pr.moved"), "").expect("moved flag");
         } else {
@@ -7988,6 +8021,8 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
             );
             fs::write(&jobs, &settling).expect("settling jobs");
             fs::write(iso.home.path().join("gh.pr.jobs99.next"), &settled).expect("settled jobs");
+            // An installing land never writes or removes an earlier record.
+            plant(b"earlier", 0o600);
         }
         let r = iso.run_with_services("land", &repo, &args, &env);
         assert_eq!(r.0, i32::from(draft), "{r:?}");
@@ -8021,7 +8056,11 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
         if moved {
             assert_eq!(
                 row.get("update").get("reason").text(),
-                Some("merge-commit-pending-ci"),
+                Some(if variant == "no-update" {
+                    "disabled"
+                } else {
+                    "merge-commit-pending-ci"
+                }),
                 "{status}"
             );
         } else {
@@ -8040,16 +8079,22 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
                 row.get("push").get("base").text().unwrap_or_default()
             );
         }
-        // The owed installation is one record in the land store, never a receipt.
-        let store = iso.home.path().join(".local/state/oh-my-setting/land");
-        let store = fs::read_dir(store).unwrap().next().unwrap().unwrap().path();
-        let record = store.join("pending-install.record");
+        // The owed installation is one private record in the land store, never a receipt.
+        let record = record();
         if !moved && !draft {
-            assert!(!record.exists(), "installed land owes nothing");
+            assert_eq!(fs::read(&record).unwrap(), b"earlier");
+            continue;
+        }
+        if !variant.is_empty() {
+            assert!(!record.exists(), "{variant}: no installation owed");
             continue;
         }
         let sha = row.get("merge").get("commit").text().unwrap().to_owned();
         let saved = fs::read(&record).expect("owed installation recorded");
+        assert_eq!(
+            fs::metadata(&record).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let pending = V::parse(&saved).unwrap();
         assert_eq!(pending.get("sha").text(), Some(sha.as_str()));
         assert_eq!(pending.get("attempts"), &0usize.into());
@@ -8130,6 +8175,35 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
                 .get("attempts"),
             &1usize.into()
         );
+        // An installer exit 130 is cancellation even without the parent flag.
+        let counted = fs::read(&record).unwrap();
+        let r = retry(&repo, &[("OMS_CT_INSTALL_RC", "130")]);
+        assert_eq!(r.0, 130, "{r:?}");
+        assert_eq!(fs::read(&record).unwrap(), counted);
+        // A foreign field, a shared mode or an age past seven days is deleted
+        // without installing; a third failed attempt deletes after installing.
+        let variant = |key: &str, value: V| {
+            let mut v = pending.clone();
+            v.set(key, value);
+            v.json(false).unwrap()
+        };
+        let aged = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 8 * 86_400;
+        for (bytes, mode) in [
+            (variant("extra", 1usize.into()), 0o600),
+            (saved.clone(), 0o644),
+            (variant("recorded", V::Num(aged.to_string())), 0o600),
+            (variant("attempts", 2usize.into()), 0o600),
+        ] {
+            plant(&bytes, mode);
+            let r = retry(&repo, &[("OMS_CT_INSTALL_RC", "2")]);
+            assert_eq!(r.0, 0, "{r:?}");
+            assert!(!record.exists());
+        }
+        plant(&saved, 0o600);
         // Full CI at the live tip installs that commit once from a subdirectory.
         let r = retry(&subdirectory, &[]);
         assert_eq!(r.0, 0, "{r:?}");
@@ -8139,7 +8213,9 @@ fn land_pr_installs_a_tree_equal_squash_and_defers_when_the_base_moved() {
         let (repo, linked) = (repo.display(), linked.display());
         assert_eq!(
             installed(),
-            format!("{sha} {repo}\n{sha} {repo}\n{sha} {linked}\n{sha} {repo}\n")
+            format!(
+                "{sha} {repo}\n{sha} {repo}\n{sha} {linked}\n{sha} {repo}\n{sha} {repo}\n{sha} {repo}\n"
+            )
         );
     }
 }
