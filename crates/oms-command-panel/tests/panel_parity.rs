@@ -841,6 +841,7 @@ fn continue_after_settled_scratch_worker() {
     };
     let records = state.join(".oms/artifacts/panel-dispatch");
     ensure_private_dir(&records);
+    let supervision = std::cell::Cell::new("whole_tree");
     let write_records = |main: &str, settled: &str| {
         let launch = launch(main);
         write_private_file(
@@ -855,7 +856,8 @@ fn continue_after_settled_scratch_worker() {
             &records.join("call-prev-process.json"),
             &serde_json::to_vec(
                 &json!({"schema": 1, "member": "call-prev", "task_id": "task-scr",
-                "exit": 0, "cleanup_complete": true, "output_complete": true, "state": settled}),
+                "exit": 0, "cleanup_complete": true, "output_complete": true,
+                "supervision": supervision.get(), "state": settled}),
             )
             .unwrap(),
         );
@@ -947,6 +949,18 @@ fn continue_after_settled_scratch_worker() {
     );
     room_of.set("room-scr");
     write_records("att-main", "awaiting");
+    // Foreign row: the reservation is this dispatch's, but the checkout row
+    // itself names another Room or owner; it is never adopted.
+    for (key, value) in [("panel_room_id", "room-other"), ("panel_owner", "codex")] {
+        let mut row = worker("review", "att-main");
+        row["refs"][key] = json!(value);
+        let (code, _, stderr) = cont(row);
+        assert_ne!(code, 0, "{key}");
+        assert!(
+            stderr.contains("unrecorded") || stderr.contains("another owner"),
+            "{stderr}"
+        );
+    }
 
     // Live: no settled exit for a working attempt.
     let (code, _, stderr) = cont(worker("working", "att-main"));
@@ -965,6 +979,19 @@ fn continue_after_settled_scratch_worker() {
         assert_ne!(code, 0);
         assert!(stderr.contains("termination is unconfirmed"), "{stderr}");
     }
+    // Partial supervision: cleanup completed for the process group only, so a
+    // descendant outside it may still be live; the exit is held, not accepted.
+    for scope in ["unproven", "process_group"] {
+        supervision.set(scope);
+        write_records("att-main", "awaiting");
+        let (code, _, stderr) = cont(worker("review", "att-main"));
+        assert_ne!(code, 0);
+        assert!(
+            stderr.contains("no whole-tree containment proof"),
+            "{stderr}"
+        );
+    }
+    supervision.set("whole_tree");
     // Foreign: another Main's worker for the same task is never adopted.
     write_records("att-other", "awaiting");
     // Route binding already finds no recorded predecessor for this Main.

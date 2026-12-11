@@ -10225,6 +10225,65 @@ fn delegate_context_manifest_binds_snapshot_bundle_across_repair() {
 }
 
 #[test]
+fn delegate_scope_check_sees_both_sides_of_a_rename() {
+    provider_isolated(
+        "delegate_scope_check_sees_both_sides_of_a_rename",
+        "private",
+        || {
+            struct Rename(ProviderProbe);
+            impl Executor for Rename {
+                fn execute(
+                    &self,
+                    request: Invocation,
+                    stop: &AtomicBool,
+                ) -> oms_command_peer::Result<Completed> {
+                    if request.argv[0] == "codex" {
+                        fs::create_dir_all(request.cwd.join("src")).unwrap();
+                        fs::rename(
+                            request.cwd.join("tracked.txt"),
+                            request.cwd.join("src/tracked.txt"),
+                        )
+                        .unwrap();
+                    }
+                    self.0.execute(request, stop)
+                }
+            }
+            let repo = provider_repo();
+            repo.write(".gitignore", ".oms/\n");
+            let probe = Rename(ProviderProbe::default());
+            let output = oms_command_peer::run_with_executor(
+                "peer-delegate",
+                &args(&[
+                    "--to",
+                    "codex",
+                    "--model",
+                    "fixture",
+                    "--no-task",
+                    "--no-memory",
+                    "--no-ml-context",
+                    "--scope",
+                    "src/",
+                    "Move tracked.txt into src",
+                ]),
+                &repo.0,
+                Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                &STOP,
+                &probe,
+            );
+            assert_eq!(probe.0.calls.lock().unwrap().len(), 1);
+            let artifact =
+                fs::read_to_string(String::from_utf8_lossy(&output.1).lines().next().unwrap())
+                    .unwrap();
+            assert_ne!(output.0, 0, "{}", message(&output));
+            assert!(
+                artifact.contains("protected or out-of-scope path; patch withheld"),
+                "{artifact}"
+            );
+        },
+    );
+}
+
+#[test]
 fn panel_dispatch_delegate_records_parent_refs_and_index_digests() {
     isolated(
         "panel_dispatch_delegate_records_parent_refs_and_index_digests",

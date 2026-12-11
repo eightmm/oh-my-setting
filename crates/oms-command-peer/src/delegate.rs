@@ -2056,10 +2056,16 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
             ],
         )?;
         let seeded = plan.as_ref().is_some_and(|bound| bound.seed().is_some());
-        let mut diff = vec!["diff", "--cached", "--name-only", "-z", &base, "--"];
-        if seeded {
-            diff.insert(2, "--no-renames");
-        }
+        // Both sides of a rename or copy are checked, not only its destination.
+        let diff = [
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &base,
+            "--",
+        ];
         let names = process::git(context, &worktree.path, &diff)?;
         for name in names.split(|b| *b == 0).filter(|s| !s.is_empty()) {
             let name = std::str::from_utf8(name)

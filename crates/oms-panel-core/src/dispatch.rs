@@ -1512,7 +1512,14 @@ pub fn dispatch_resolving(
         }
         tx.replace(Some(&snapshot), &crate::value::encoded(&registry)?)
             .map_err(reservation_error)?;
-        let mut receipt = serde_json::json!({"schema":1,"member":member,"task_id":request.task_id,"exit":output.code,"cleanup_complete":output.cleanup_complete,"output_complete":output.output_complete,"state":state,"route_snapshot":request.route.snapshot,"route_snapshot_sha256":route_snapshot_sha256});
+        // Only a protected dispatch proof establishes whole-tree containment;
+        // `cleanup_complete` alone may cover just the process group.
+        let supervision = if proof.is_some() {
+            WHOLE_TREE
+        } else {
+            "unproven"
+        };
+        let mut receipt = serde_json::json!({"schema":1,"member":member,"task_id":request.task_id,"exit":output.code,"cleanup_complete":output.cleanup_complete,"output_complete":output.output_complete,"supervision":supervision,"state":state,"route_snapshot":request.route.snapshot,"route_snapshot_sha256":route_snapshot_sha256});
         if let Some(note) = strict
             .is_some()
             .then(|| reported_bound_capacity(execution.repo(), &output.stdout))
@@ -1561,26 +1568,49 @@ pub fn dispatch_resolving(
 
 const DISPATCH_RECORDS: &str = ".oms/artifacts/panel-dispatch";
 
+/// Receipt `supervision` value for a whole-tree contained exit.
+const WHOLE_TREE: &str = "whole_tree";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Settled,
+    /// Cleanup completed only for a scope narrower than the whole process
+    /// tree, such as a process group: a descendant may still be live.
+    Partial,
+    Unsettled,
+}
+
 /// The dispatch's own settlement receipt for `member`: its supervised process
-/// returned with complete cleanup and output. A missing, `unknown` or
-/// incomplete receipt is not a settled exit.
-fn settled_exit(store: &Store, member: &str, task: &str) -> bool {
-    crate::identifier(member).is_ok()
-        && store
-            .json_owned(
-                Path::new(&format!("{DISPATCH_RECORDS}/{member}-process.json")),
-                MAX_REGISTRY,
-            )
-            .ok()
-            .flatten()
-            .is_some_and(|v| {
-                v["member"] == member
-                    && v["task_id"] == task
-                    && v["state"] == "awaiting"
-                    && v["cleanup_complete"] == true
-                    && v["output_complete"] == true
-                    && v["exit"].as_i64().is_some()
-            })
+/// returned with complete cleanup and output under whole-tree supervision. A
+/// missing, `unknown` or incomplete receipt is not a settled exit.
+fn settled_exit(store: &Store, member: &str, task: &str) -> Exit {
+    if crate::identifier(member).is_err() {
+        return Exit::Unsettled;
+    }
+    match store
+        .json_owned(
+            Path::new(&format!("{DISPATCH_RECORDS}/{member}-process.json")),
+            MAX_REGISTRY,
+        )
+        .ok()
+        .flatten()
+    {
+        Some(v)
+            if v["member"] == member
+                && v["task_id"] == task
+                && v["state"] == "awaiting"
+                && v["cleanup_complete"] == true
+                && v["output_complete"] == true
+                && v["exit"].as_i64().is_some() =>
+        {
+            if v["supervision"] == WHOLE_TREE {
+                Exit::Settled
+            } else {
+                Exit::Partial
+            }
+        }
+        _ => Exit::Unsettled,
+    }
 }
 
 /// Worker rows a dispatch into another checkout recorded in that checkout's
@@ -1641,6 +1671,7 @@ fn execution_workers(
                 row["task_id"] == task
                     && row["refs"]["panel_room_participant"] == member
                     && row["parent_attempt_id"] == *main
+                    && worker_bound(row, room, owner)
             });
             if let Some(row) = matched.next() {
                 require(
@@ -1652,6 +1683,13 @@ fn execution_workers(
         }
     }
     Ok(rows)
+}
+
+/// The worker row itself records this dispatch's Room and owner. Parent
+/// lineage alone does not bind it: another owner's or Room's dispatch can share
+/// the parent, and a reservation match binds only the registry entry.
+fn worker_bound(row: &Value, room: Option<&str>, owner: &str) -> bool {
+    row["refs"]["panel_owner"] == owner && row["refs"]["panel_room_id"].as_str() == room
 }
 
 /// A dispatched write-capable attempt: the one candidate set both predecessor
@@ -1744,7 +1782,10 @@ pub fn continuation(
         .filter(|v| v["task_id"] == request.task_id && continued_row(v));
     let mut earlier = workers
         .clone()
-        .filter(|v| parents.contains(&text(v, "parent_attempt_id")))
+        .filter(|v| {
+            parents.contains(&text(v, "parent_attempt_id"))
+                && worker_bound(v, request.room.as_deref(), &request.route.owner)
+        })
         .collect::<Vec<_>>();
     if earlier.is_empty() && workers.clone().next().is_some() {
         return Err(Error::new(
@@ -1765,15 +1806,15 @@ pub fn continuation(
         }),
         "prior worker is ambiguous: one dispatch matches several attempts; salvage it",
     )?;
-    require(
-        earlier.iter().all(|v| {
-            let settled = || {
-                settled_exit(
-                    &state_store,
-                    &text(&v["refs"], "panel_room_participant"),
-                    &request.task_id,
-                )
-            };
+    let mut partial = false;
+    let confirmed = earlier.iter().all(|v| {
+        let exit = settled_exit(
+            &state_store,
+            &text(&v["refs"], "panel_room_participant"),
+            &request.task_id,
+        );
+        let settled = || exit == Exit::Settled;
+        let confirmed = (|| {
             // A checkout row's own terminal state is worker-writable evidence.
             if foreign
                 .iter()
@@ -1788,7 +1829,16 @@ pub fn continuation(
             (v["terminal"] == true && (!dispatched || settled()))
                 || (v["state"] == "review"
                     && (crate::control::stopped(repo, v, &proof_attempts).is_ok() || settled()))
-        }),
+        })();
+        partial |= !confirmed && exit == Exit::Partial;
+        confirmed
+    });
+    require(
+        !partial,
+        "prior worker's exit has no whole-tree containment proof (process-group cleanup is ambiguous), so a descendant may still be live; salvage it",
+    )?;
+    require(
+        confirmed,
         "prior worker is live or its termination is unconfirmed; wait for its settled exit or salvage it",
     )?;
     let last = earlier[earlier.len() - 1];
@@ -2158,6 +2208,7 @@ pub fn continuation_defaults(
             v["task_id"] == task_id
                 && continued_row(v)
                 && parents.contains(&text(v, "parent_attempt_id"))
+                && worker_bound(v, room_id, owner)
         })
         .collect::<Vec<_>>();
     owned.sort_by_key(|v| (text(v, "created_at"), text(v, "attempt_id")));
@@ -2181,7 +2232,8 @@ pub fn continuation_defaults(
 
     if let Some(row) = owned.into_iter().next_back() {
         // A checkout row's refs are worker-writable: only its registry-bound
-        // member is used, and route evidence comes from the dispatch records.
+        // member and its final account are used; other route evidence comes
+        // from the dispatch records.
         let checkout = foreign
             .iter()
             .any(|(other, _)| other["attempt_id"] == row["attempt_id"]);
@@ -2277,11 +2329,23 @@ pub fn continuation_defaults(
                 route["account"].as_str().filter(|v| !v.is_empty())?
             ))
         });
-        let raw = if checkout {
-            launched_account.as_deref().unwrap_or_default()
-        } else {
-            refs["panel_account"].as_str().unwrap_or_default()
-        };
+        // The attempt's final account, recorded after any capacity retry moved
+        // it off the launch binding, is the one the continuation inherits.
+        // A checkout row's account naming another provider than its launch is
+        // not evidence; the launch binding stands.
+        let final_account = row["refs"]["panel_account"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .filter(|v| {
+                !checkout
+                    || launched_account.as_deref().is_none_or(|launched| {
+                        launched.split_once(':').map(|(p, _)| p)
+                            == v.split_once(':').map(|(p, _)| p)
+                    })
+            });
+        let raw = final_account
+            .or(launched_account.as_deref().filter(|_| checkout))
+            .unwrap_or_default();
         let (account_provider, account) = match raw.split_once(':') {
             Some((p, id)) if !p.is_empty() && !id.is_empty() => {
                 (Some(p.to_owned()), Some(id.to_owned()))
@@ -3029,6 +3093,8 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap();
+                // No protected proof: cleanup is not whole-tree evidence.
+                assert_eq!(process["supervision"], "unproven", "{mode}: {process}");
                 assert_eq!(
                     process.get("bound_capacity").and_then(Value::as_str),
                     (mode == "label").then_some("bound tuple own hit capacity"),
@@ -3149,6 +3215,120 @@ mod tests {
     }
 
     #[test]
+    fn continuation_defaults_inherit_a_checkout_attempts_final_account() {
+        use crate::services::{CommandOutput, PeerExecutor};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        struct Directory(PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct Host {
+            execution: PathBuf,
+            account: &'static str,
+        }
+        impl PeerExecutor for Host {
+            fn execute(&self, _: &ExecutionRequest, _: &AtomicBool) -> Result<CommandOutput> {
+                panic!("no process is needed");
+            }
+        }
+        impl Services for Host {
+            fn command(
+                &self,
+                command: NativeCommand,
+                repo: &Path,
+                _: &[OsString],
+                _: &AtomicBool,
+            ) -> Result<CommandOutput> {
+                assert_eq!(command, NativeCommand::Events);
+                let rows = if repo == self.execution {
+                    // A capacity retry moved the worker off the launch account.
+                    json!([{
+                        "attempt_id": "att-worker", "parent_attempt_id": "att-main",
+                        "task_id": "t-acct", "provider": "codex", "state": "done",
+                        "terminal": true,
+                        "refs": {"panel_owner": "codex", "panel_access": "write",
+                            "panel_role": "worker", "panel_room_participant": "call-acct",
+                            "panel_account": self.account}
+                    }])
+                } else {
+                    json!([{
+                        "attempt_id": "att-main", "tool": "panel-main", "provider": "codex",
+                        "state": "working", "terminal": false,
+                        "refs": {"panel_role": "main", "panel_room_participant": "main-a"}
+                    }])
+                };
+                Ok(CommandOutput {
+                    stdout: serde_json::to_vec(&rows).unwrap(),
+                    cleanup_complete: true,
+                    output_complete: true,
+                    ..CommandOutput::default()
+                })
+            }
+        }
+        let base = std::env::temp_dir().join(format!(
+            "oms-cont-account-{}-{}",
+            std::process::id(),
+            crate::value::unique().unwrap()
+        ));
+        let _cleanup = Directory(base.clone());
+        let (state, execution) = (base.join("state"), base.join("exec"));
+        let records = state.join(DISPATCH_RECORDS);
+        for dir in [&records, &execution] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(dir)
+                .unwrap();
+        }
+        let (state, execution) = (
+            std::fs::canonicalize(state).unwrap(),
+            std::fs::canonicalize(execution).unwrap(),
+        );
+        let launch = json!({
+            "schema": 2, "member": "call-acct", "task_id": "t-acct", "main_attempt": "att-main",
+            "route": {"owner": "codex", "role": "worker", "provider": "codex", "account": "first",
+                "model": "gpt", "effort": "medium"},
+            "state": "awaiting", "execution_repo": execution.to_string_lossy()
+        });
+        for (name, body) in [
+            (
+                "reservations.json",
+                json!({"schema": 1, "calls": {"call-acct": launch}}),
+            ),
+            ("call-acct-launch.json", launch.clone()),
+        ] {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(state.join(DISPATCH_RECORDS).join(name))
+                .unwrap();
+            std::io::Write::write_all(&mut file, &serde_json::to_vec(&body).unwrap()).unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        let read = |account| {
+            let host = Host {
+                execution: execution.clone(),
+                account,
+            };
+            continuation_defaults(&state, "codex", None, None, "t-acct", None, &host, &stop)
+                .unwrap()
+                .unwrap()
+        };
+        let defaults = read("codex:second");
+        assert_eq!(defaults.attempt_id, "att-worker");
+        assert_eq!(defaults.provider.as_deref(), Some("codex"));
+        assert_eq!(defaults.account.as_deref(), Some("second"), "{defaults:?}");
+        assert!(!defaults.account_conflict);
+        // A worker-written account for another provider keeps the launch binding.
+        let defaults = read("claude:other");
+        assert_eq!(defaults.account.as_deref(), Some("first"), "{defaults:?}");
+        assert!(!defaults.account_conflict);
+    }
+
+    #[test]
     fn continuation_defaults_require_exact_native_main_binding() {
         use crate::services::{CommandOutput, PeerExecutor};
 
@@ -3184,7 +3364,28 @@ mod tests {
                                 "state": "done", "terminal": true,
                                 "refs": {
                                     "panel_role": "worker", "panel_access": "write",
+                                    "panel_owner": "codex", "panel_room_id": "room-1",
                                     "panel_room_participant": "call-native-continuation"
+                                }
+                            },
+                            // Same parent lineage, but the row names another
+                            // owner or Room: never this dispatch's predecessor.
+                            {
+                                "attempt_id": "att-zz-other-owner", "parent_attempt_id": "att-native-main",
+                                "task_id": "native-continuation", "state": "done", "terminal": true,
+                                "refs": {
+                                    "panel_role": "worker", "panel_access": "write",
+                                    "panel_owner": "claude", "panel_room_id": "room-1",
+                                    "panel_room_participant": "call-other-owner"
+                                }
+                            },
+                            {
+                                "attempt_id": "att-zz-other-room", "parent_attempt_id": "att-native-main",
+                                "task_id": "native-continuation", "state": "done", "terminal": true,
+                                "refs": {
+                                    "panel_role": "worker", "panel_access": "write",
+                                    "panel_owner": "codex", "panel_room_id": "room-other",
+                                    "panel_room_participant": "call-other-room"
                                 }
                             },
                             {
@@ -3201,6 +3402,7 @@ mod tests {
                                 "task_id": "native-continuation", "state": "done", "terminal": true,
                                 "refs": {
                                     "panel_role": "worker", "panel_access": "write",
+                                    "panel_owner": "codex", "panel_room_id": "room-other",
                                     "panel_room_participant": "call-legacy-continuation"
                                 }
                             }
@@ -3411,7 +3613,8 @@ mod tests {
             "state": "done", "terminal": true,
             "refs": {
                 "panel_room_participant": "call-native-continuation",
-                "panel_access": "write", "panel_role": "worker"
+                "panel_access": "write", "panel_role": "worker",
+                "panel_owner": "codex", "panel_room_id": "room-1"
             }
         });
         assert_eq!(route_record_digest(&row), defaults.record_sha256);
