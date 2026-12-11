@@ -2728,27 +2728,11 @@ fn land_pr(r: &Run<'_>, row: &mut V, base: &str, active: oms_lock::Guard) -> Res
         let update = match c.services.after_land(r.repo, row, c.interrupted) {
             Ok(update) => update,
             Err(error) => {
-                if error.code == 130 {
+                if error.code == 130 && c.interrupted.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(error);
                 }
                 crate::check(c.interrupted)?;
-                row.set(
-                    "update",
-                    obj([("rc", 1usize.into()), ("stderr", error.to_string().into())]),
-                );
-                let mut output = finish(
-                    r.receipt,
-                    row,
-                    "failed",
-                    "merged; installation failed or was deferred",
-                    c,
-                )?;
-                if let Err(error) = tail(r, row, &mut output, merge_proven) {
-                    output
-                        .stderr
-                        .extend(format!("land: post-merge step failed: {error}\n").bytes());
-                }
-                return Ok(Pass::Done(output));
+                obj([("rc", 1usize.into()), ("stderr", error.to_string().into())])
             }
         };
         row.set("update", update);
