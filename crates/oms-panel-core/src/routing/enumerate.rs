@@ -636,6 +636,28 @@ impl StrictRoute {
         )?;
         Ok(route)
     }
+
+    /// The read-only counterpart of [`Self::resolve_bound_writer`] for a
+    /// bound reviewer launch: the exact entry and pinned account under read
+    /// access, never a write route or a reselection.
+    pub fn resolve_bound_reader(
+        policy: &Policy,
+        request: &EnumerationRequest,
+        inputs: &RoutingInputs,
+        entry_id: &str,
+        account: &str,
+    ) -> Result<StrictRoute> {
+        require(
+            request.access == "read" && request.pins.account.as_deref() == Some(account),
+            "bound reader resolution requires read access and its pinned account",
+        )?;
+        let route = resolve_exact_entry(policy, request, inputs, entry_id, account)?;
+        require(
+            route.resolved.access == "read",
+            "bound reader entry is not a read route",
+        )?;
+        Ok(route)
+    }
 }
 
 /// The exact eligible entry and account lookup shared by the read-only
@@ -1482,6 +1504,20 @@ mod bound_writer_tests {
         read.access = "read".into();
         assert!(
             StrictRoute::resolve_bound_writer(&policy, &read, &inputs, "opus-high", "seat")
+                .is_err()
+        );
+        // The bound reader binds the same exact entry read-only, and only that.
+        let reader =
+            StrictRoute::resolve_bound_reader(&policy, &read, &inputs, "opus-high", "seat")
+                .unwrap();
+        assert_eq!(reader.resolved.access, "read");
+        assert_eq!(reader.resolved.account, "seat");
+        assert!(
+            StrictRoute::resolve_bound_reader(&policy, &request, &inputs, "opus-high", "seat")
+                .is_err()
+        );
+        assert!(
+            StrictRoute::resolve_bound_reader(&policy, &read, &inputs, "opus-high", "other")
                 .is_err()
         );
         // An account registry that no longer lists the seat holds the launch.
