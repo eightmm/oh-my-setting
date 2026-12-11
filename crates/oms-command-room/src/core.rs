@@ -100,6 +100,8 @@ pub struct LineageEntry {
 pub(crate) enum Carry<'a> {
     No,
     DesktopOwner(&'a str),
+    /// The native consumer an app intent captured for its receiver.
+    Receiver(&'a str),
     Replay(Option<&'a str>),
 }
 impl Carry<'_> {
@@ -600,15 +602,24 @@ impl<'a> Room<'a> {
         Ok(applied)
     }
     pub fn append(&self, id: &str, event: &Value, text: &str) -> Result<(bool, String)> {
+        self.append_with(id, event, text, Carry::No)
+    }
+    fn append_with(
+        &self,
+        id: &str,
+        event: &Value,
+        text: &str,
+        carry: Carry<'_>,
+    ) -> Result<(bool, String)> {
         let target = self.resolve(id)?;
-        match self.append_at(&target, event, text, Carry::No) {
+        match self.append_at(&target, event, text, carry) {
             Ok(v) => Ok((v, target)),
             Err(e)
                 if e.message.contains("room continues as")
                     || e.message.contains("room carry is unfinished") =>
             {
                 let target = self.settle(id)?;
-                Ok((self.append_at(&target, event, text, Carry::No)?, target))
+                Ok((self.append_at(&target, event, text, carry)?, target))
             }
             Err(e) => Err(e),
         }
@@ -1498,7 +1509,11 @@ impl<'a> Room<'a> {
             ("target", target.clone().into()),
         ]);
         // Intent validation under the append lock serializes concurrent publishers.
-        self.append(id, &e, "App delivery intent")?;
+        // The captured receiver is rechecked there, so a rebind refuses the intent.
+        match consumer.as_deref() {
+            Some(c) => self.append_with(id, &e, "App delivery intent", Carry::Receiver(c))?,
+            None => self.append(id, &e, "App delivery intent")?,
+        };
         self.checkpoint()?;
         let receipt = self.services.deliver(DeliveryRequest {
             repository: &self.repo,
@@ -3095,6 +3110,56 @@ mod optimization_tests {
         assert_eq!(crate::model::structured_of(&rows).unwrap().len(), 2);
     }
 
+    #[test]
+    fn claude_intent_binds_its_captured_receiver() {
+        let path = std::env::temp_dir().join(format!("oms-room-intent-{}", unique().unwrap()));
+        std::fs::create_dir(&path).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            struct Fixture;
+            impl Services for Fixture {
+                fn canonical_provider(&self, value: &str) -> Result<String> {
+                    Ok(value.to_owned())
+                }
+                fn state_repository(&self, path: &Path) -> Result<PathBuf> {
+                    Ok(path.to_owned())
+                }
+            }
+            let stop = AtomicBool::new(false);
+            let room = Room::open(&path, Session::default(), &Fixture, &stop, true, false).unwrap();
+            room.create(Some("intent"), "Intent", None, None, None)
+                .unwrap();
+            let mut join = Join::new("lead", "claude");
+            join.native_session = Some("session-a".into());
+            let captured = room
+                .join("intent", join)
+                .unwrap()
+                .text("consumer")
+                .to_owned();
+            let mut intent = obj([
+                ("kind", "publication".into()),
+                ("id", "publish-intent".into()),
+                ("digest", "a".repeat(64).into()),
+                ("status", "pending".into()),
+                ("delivery_unknown", true.into()),
+                ("retry", false.into()),
+                ("target", "claude.lead".into()),
+            ]);
+            let other = "0".repeat(32);
+            let intend = |carry| room.append_at("intent", &intent, "App delivery intent", carry);
+            assert!(intend(Carry::No).is_err(), "unbound intent accepted");
+            assert!(intend(Carry::Receiver(&other)).is_err());
+            assert!(intend(Carry::Receiver(&captured)).unwrap());
+            intent.set("status", "persisted");
+            intent.set("delivery_unknown", false);
+            assert!(
+                room.append_at("intent", &intent, "App delivery: persisted", Carry::No)
+                    .unwrap(),
+                "a receipt must settle its intent without the receiver"
+            );
+        });
+        std::fs::remove_dir_all(path).unwrap();
+        result.unwrap();
+    }
     #[test]
     fn append_batch_stages_validation_and_preserves_prior_bytes() {
         let path = std::env::temp_dir().join(format!("oms-room-batch-{}", unique().unwrap()));

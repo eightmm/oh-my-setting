@@ -3184,6 +3184,122 @@ fn syntax_guard_skips_room_scan_without_signal_and_delivers_after_prompt() {
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("mid-turn-mail"), "{out}");
     assert!(marker3.exists());
+
+    // 5. An explicit Main resume lands after this session's cursor named the old
+    //    receiver: the old binding delivers nothing and the new one exactly once.
+    let sid4 = "sess-resume-4";
+    rooms(&repo, "new --id room-resume");
+    let mut join = argv(&[
+        "join",
+        "--id",
+        "room-resume",
+        "--participant",
+        "old-main",
+        "--provider",
+        "codex",
+        "--role",
+        "main",
+        "--native-session",
+        sid4,
+        "--json",
+        "--repo",
+    ]);
+    join.push(repo.clone().into());
+    let (code, joined, err) = oms_command_room::run(&join, &repo, &AtomicBool::new(false));
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let joined: serde_json::Value = serde_json::from_slice(&joined).unwrap();
+    rooms(
+        &repo,
+        "join --id room-resume --participant rev-4 --role reviewer",
+    );
+    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid4).as_bytes());
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(!out.contains("[oms room"), "{out}");
+    let marker4 = thread_state_path(&repo, sid4);
+    let saved4: serde_json::Value = serde_json::from_slice(&fs::read(&marker4).unwrap()).unwrap();
+    assert_eq!(saved4["participant"], "old-main");
+    rooms(
+        &repo,
+        "send --id room-resume --participant rev-4 --to old-main --kind note --text resumed-mail",
+    );
+    let attempt = |who: &str, terminal: bool| oms_command_room::Attempt {
+        attempt_id: who.into(),
+        tool: "panel-main".into(),
+        provider: "codex".into(),
+        state: if terminal { "done" } else { "working" }.into(),
+        terminal,
+        reason_code: None,
+        created_at: String::new(),
+        refs: oms_command_room::value::obj([
+            ("panel_role", "main".into()),
+            ("panel_owner", "codex".into()),
+            ("panel_harness", "codex".into()),
+            ("panel_room_id", "room-resume".into()),
+            (
+                "panel_session_digest",
+                joined["consumer"].as_str().unwrap().into(),
+            ),
+        ]),
+    };
+    let lifecycle = [attempt("old-main", true), attempt("new-main", false)];
+    let mut resume = argv(&[
+        "join",
+        "--id",
+        "room-resume",
+        "--participant",
+        "new-main",
+        "--provider",
+        "codex",
+        "--role",
+        "main",
+        "--native-session",
+        sid4,
+        "--replaces",
+        "old-main",
+        "--repo",
+    ]);
+    resume.push(repo.clone().into());
+    let (code, _, err) = oms_command_room::run_with_services(
+        &resume,
+        &repo,
+        &AtomicBool::new(false),
+        &ResumeServices(&lifecycle),
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid4).as_bytes());
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(out.matches("resumed-mail").count(), 1, "{out}");
+    assert!(out.contains("--participant new-main"), "{out}");
+    let saved4: serde_json::Value = serde_json::from_slice(&fs::read(&marker4).unwrap()).unwrap();
+    assert_eq!(saved4["participant"], "new-main");
+    let (code, out, err) = hook(&tmp, "skill-router", &[], prompt_payload(sid4).as_bytes());
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(!out.contains("resumed-mail"), "delivered twice: {out}");
+}
+
+struct ResumeOperations<'a>(&'a [oms_command_room::Attempt]);
+impl oms_command_room::OperationsRead for ResumeOperations<'_> {
+    fn attempts(&self) -> &[oms_command_room::Attempt] {
+        self.0
+    }
+    fn check(&self) -> oms_command_room::Result<()> {
+        Ok(())
+    }
+}
+struct ResumeServices<'a>(&'a [oms_command_room::Attempt]);
+impl oms_command_room::Services for ResumeServices<'_> {
+    fn state_repository(&self, path: &Path) -> oms_command_room::Result<PathBuf> {
+        oms_command_room::LocalServices.state_repository(path)
+    }
+    fn canonical_provider(&self, provider: &str) -> oms_command_room::Result<String> {
+        oms_command_room::LocalServices.canonical_provider(provider)
+    }
+    fn operations<'a>(
+        &'a self,
+        _: &Path,
+    ) -> oms_command_room::Result<Box<dyn oms_command_room::OperationsRead + 'a>> {
+        Ok(Box::new(ResumeOperations(self.0)))
+    }
 }
 
 #[test]

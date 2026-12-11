@@ -243,6 +243,9 @@ impl Room<'_> {
                         "successor room does not name this room as its predecessor",
                     ));
                 }
+                // Under this log's writer lock, nothing can land between this
+                // check and the seal, so post-seal carry has nothing left to lose.
+                self.check_seal(&state, e.text("target"))?;
             }
             "main-swap" => {
                 if !e
@@ -413,6 +416,18 @@ impl Room<'_> {
                         return Err(Error::new(
                             "Claude app delivery needs an enrolled native main",
                         ));
+                    }
+                    // Only the intent binds its captured receiver; a receipt must
+                    // still settle an intent whose receiver later moved.
+                    if e.text("status") == "pending" && !carry.active() {
+                        let Carry::Receiver(consumer) = carry else {
+                            return Err(Error::new(
+                                "Claude app delivery intent needs its captured receiver",
+                            ));
+                        };
+                        if p.text("consumer") != consumer {
+                            return Err(Error::new("Claude app receiver changed; publish again"));
+                        }
                     }
                 }
                 let prior = self.prior_publication(&state, target)?;

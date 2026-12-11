@@ -108,34 +108,72 @@ impl Room<'_> {
         budget: usize,
         limit: usize,
     ) -> Result<Value> {
-        self.updates_with_state(id, who, after, budget, limit, None)
+        Ok(self
+            .updates_at(id, who, None, after, budget, limit)?
+            .ok_or_else(|| Error::new("room delivery withheld"))?
+            .0)
     }
-    pub fn updates_with_state(
+    /// Deliver to a participant selected earlier, from one fresh snapshot.
+    ///
+    /// `binding` is the selected participant record. Delivery is withheld
+    /// (`None`) when the room moved or that enrollment, native consumer,
+    /// provider or role no longer matches; the caller must not advance its
+    /// cursor then. The returned projection is the one the turns were sliced
+    /// from; callers filter and fence their cursor with it, never an older one.
+    pub fn deliver(
         &self,
         id: &str,
         who: &str,
+        binding: &Value,
         after: &str,
         budget: usize,
         limit: usize,
-        state: Option<&Value>,
-    ) -> Result<Value> {
+    ) -> Result<Option<(Value, Value)>> {
+        self.updates_at(id, who, Some(binding), after, budget, limit)
+    }
+    fn updates_at(
+        &self,
+        id: &str,
+        who: &str,
+        binding: Option<&Value>,
+        after: &str,
+        budget: usize,
+        limit: usize,
+    ) -> Result<Option<(Value, Value)>> {
         if !(1..=crate::MAX_ROW).contains(&budget) || !(1..=200).contains(&limit) {
             return Err(Error::new(
                 "updates requires bytes 1..65536 and turns 1..200",
             ));
         }
-        let id = self.resolve(id)?;
-        let snapshot = self.snapshot(&id)?;
-        let loaded;
-        if let Some(state) = state {
-            loaded = state.clone();
+        // Normal delivery reads only a finished successor; exact reads stay available.
+        let requested = id;
+        let id = if self.session.child {
+            self.resolve(id)?
         } else {
-            loaded = project(&snapshot.rows)?;
+            self.settle(id)?
+        };
+        if binding.is_some() && id != requested {
+            return Ok(None);
         }
+        let snapshot = self.snapshot(&id)?;
+        let loaded = project(&snapshot.rows)?;
         let state = &loaded;
-        let p = member(state, who)?;
-        if state.text("id") != id {
-            return Err(Error::new("updates projection names another room"));
+        if !state["predecessor"].is_null() && !state.flag("carried") {
+            return Err(Error::new(
+                "room carry is unfinished; read it with oms room show --exact",
+            ));
+        }
+        let p = match member(state, who) {
+            Ok(p) => p,
+            Err(_) if binding.is_some() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if binding.is_some_and(|b| {
+            ["participant", "seq", "consumer", "provider", "role"]
+                .iter()
+                .any(|k| b[*k] != p[*k])
+        }) {
+            return Ok(None);
         }
         let carried: BTreeSet<_> = state
             .list("messages")
@@ -169,7 +207,7 @@ impl Room<'_> {
                 .cloned()
                 .collect::<Vec<_>>();
             delta.set("turns", turns);
-            return Ok(delta);
+            return Ok(Some((delta, loaded)));
         }
         let known: BTreeSet<_> = state
             .list("messages")
@@ -232,13 +270,14 @@ impl Room<'_> {
         if !stopped {
             current = snapshot.bytes.len();
         }
-        Ok(obj([
+        let delta = obj([
             ("schema", 1u64.into()),
             ("thread", id.into()),
             ("turns", turns.into()),
             ("cursor", cursor(&snapshot, current)?.into()),
             ("has_more", more.into()),
-        ]))
+        ]);
+        Ok(Some((delta, loaded)))
     }
     fn delta(
         &self,

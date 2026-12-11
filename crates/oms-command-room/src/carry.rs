@@ -523,7 +523,43 @@ pub fn carry_plan(state: &Value, current: Option<&Value>, bounded: bool) -> Resu
             .collect(),
     })
 }
+/// Seal refusals that a rollover repairs before trying again.
+pub(crate) const STALE_CARRY: &str = "room changed after its successor copy; carry again";
+pub(crate) const DIVERGED_CARRY: &str = "successor copy addresses mail a resume moved";
 impl Room<'_> {
+    /// Refuse a seal unless the successor already reflects `state`, the
+    /// predecessor read under its writer lock.
+    pub(crate) fn check_seal(&self, state: &Value, new: &str) -> Result<()> {
+        let current = project(&self.snapshot(new)?.rows)?;
+        if current.flag("carried") {
+            return Err(Error::new("successor room already finished another carry"));
+        }
+        let moved: BTreeMap<&str, &str> = state
+            .list("messages")
+            .iter()
+            .filter(|m| !m.text("carried_to").is_empty())
+            .map(|m| (m.text("id"), m.text("carried_to")))
+            .collect();
+        // A copied row cannot be re-addressed; only a fresh copy reaches the new receiver.
+        if current.list("messages").iter().any(|m| {
+            moved
+                .get(m.text("id"))
+                .is_some_and(|to| !m.list("targets").iter().any(|p| p.as_str() == Some(to)))
+        }) {
+            return Err(Error::new(DIVERGED_CARRY));
+        }
+        let swapped = current.list("participants").iter().any(|p| {
+            state.list("participants").iter().any(|w| {
+                w["participant"] == p["participant"]
+                    && w.flag("joined")
+                    && (p["provider"] != w["provider"] || p["model"] != w["model"])
+            })
+        });
+        if swapped || !carry_plan(state, Some(&current), true)?.writes.is_empty() {
+            return Err(Error::new(STALE_CARRY));
+        }
+        Ok(())
+    }
     pub fn carry(&self, state: &Value, new: &str, bounded: bool) -> Result<Vec<Value>> {
         if self.session.child {
             return Err(Error::new("a worker cannot carry a room"));
@@ -679,33 +715,71 @@ impl Room<'_> {
             .ok_or_else(|| Error::new("rollover needs an enrolled main"))?;
         carry_plan(&state, None, true)?;
         guard.check()?;
-        // Recovery only removes an empty successor under both legacy locks.
-        let append_guard = store.lock(&new, self.stop)?;
-        if store.threads.exists(&Store::name(&new))? {
-            let snapshot = self.snapshot(&new)?;
-            if snapshot.bytes.is_empty() {
+        self.fresh_successor(old, &new, &state, false)?;
+        let seal = obj([
+            ("kind", "successor".into()),
+            ("participant", chosen["participant"].clone()),
+            ("target", new.clone().into()),
+        ]);
+        let mut tries = 0;
+        loop {
+            if !self.carried(&new)? {
+                self.carry(&state, &new, true)?;
+            }
+            guard.check()?;
+            match self.append_at(old, &seal, &format!("Room continues as {new}"), Carry::No) {
+                Ok(_) => break,
+                Err(e) if tries < 3 && e.message == STALE_CARRY => {}
+                Err(e) if tries < 3 && e.message == DIVERGED_CARRY => {
+                    guard.check()?;
+                    self.fresh_successor(old, &new, &state, true)?;
+                }
+                Err(e) => return Err(e),
+            }
+            tries += 1;
+        }
+        guard.check()?;
+        self.complete(old, &new)?;
+        Ok(new)
+    }
+    /// Create the successor, or reuse its derived copy. With `discard`, an
+    /// unsealed, uncarried copy is removed first: it holds only replayed
+    /// predecessor state, so rebuilding it loses nothing. Caller holds the
+    /// predecessor's rollover lock.
+    fn fresh_successor(&self, old: &str, new: &str, state: &Value, discard: bool) -> Result<()> {
+        let store = self.storage()?;
+        // Recovery removes an empty successor under both legacy locks.
+        let append_guard = store.lock(new, self.stop)?;
+        if store.threads.exists(&Store::name(new))? {
+            self.invalidate(new);
+            let snapshot = self.snapshot(new)?;
+            let derived = discard
+                && project(&snapshot.rows)
+                    .is_ok_and(|s| s.text("predecessor") == old && !s.flag("carried"))
+                && self.tail_successor(old)?.is_none();
+            if snapshot.bytes.is_empty() || derived {
                 append_guard
                     .check()
                     .map_err(|e| Error::new(e.to_string()))?;
                 store
                     .threads
-                    .unlink(&Store::name(&new), Some(&snapshot.stat))?;
-                self.invalidate(&new);
+                    .unlink(&Store::name(new), Some(&snapshot.stat))?;
+                self.invalidate(new);
             }
         }
         append_guard
             .release()
             .map_err(|e| Error::new(e.to_string()))?;
-        if !store.threads.exists(&Store::name(&new))? {
+        if !store.threads.exists(&Store::name(new))? {
             self.create(
-                Some(&new),
+                Some(new),
                 state.text("title"),
                 state["task_id"].as_str(),
                 state["creator"].as_str(),
                 Some(old),
             )?;
         } else {
-            let snapshot = self.snapshot(&new)?;
+            let snapshot = self.snapshot(new)?;
             if snapshot.rows.len() == 1
                 && snapshot.rows[0].flag("live")
                 && snapshot.rows[0]["room_event"].is_null()
@@ -715,27 +789,11 @@ impl Room<'_> {
                     state["creator"].as_str(),
                     Some(old),
                 )?;
-                self.append_at(&new, &e, state.text("title"), Carry::No)?;
-            } else if self.predecessor(&new)?.as_deref() != Some(old) {
+                self.append_at(new, &e, state.text("title"), Carry::No)?;
+            } else if self.predecessor(new)?.as_deref() != Some(old) {
                 return Err(Error::new("successor room id collision"));
             }
         }
-        if !self.carried(&new)? {
-            self.carry(&state, &new, true)?;
-        }
-        guard.check()?;
-        self.append_at(
-            old,
-            &obj([
-                ("kind", "successor".into()),
-                ("participant", chosen["participant"].clone()),
-                ("target", new.clone().into()),
-            ]),
-            &format!("Room continues as {new}"),
-            Carry::No,
-        )?;
-        guard.check()?;
-        self.complete(old, &new)?;
-        Ok(new)
+        Ok(())
     }
 }

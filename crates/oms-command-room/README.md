@@ -44,9 +44,19 @@ whole-tree cleanup, team admission or publication authority. Historical joins
 without `replaces` retain their existing interpretation. The new event kind makes
 older writers refuse the log rather than silently retain two joined owners.
 
+Delivery reads one fresh snapshot of the resolved Room. `deliver` rechecks the
+selected participant's enrollment, native consumer, provider and role there and
+withholds delivery, without a cursor, when any changed; the hook holds its
+cursor lock from selection through cursor publication. Normal delivery settles a
+sealed rollover first and refuses an uncarried successor; `show --exact` still
+reads it. A rollover seals only after the successor reflects the predecessor as
+read under its writer lock. An uncarried successor holds only replayed state, so
+a copy addressing mail that a later resume moved is discarded and rebuilt.
+
 Room publication uses the existing native Codex/Claude notification producers.
 Codex targets its saved receiver; Claude requires the enrolled recipient and
-explicit `--wakeup` authority. Submission, uncertainty, turn identity, persistence
+explicit `--wakeup` authority, and its intent rechecks the captured native
+receiver under the append lock. Submission, uncertainty, turn identity, persistence
 and UI-observation fields pass through unchanged. An acknowledgment is not proof
 that an agent consumed the text or that the user approved it. The library's
 `LocalServices` defaults, and a bare binary without validated source metadata,
