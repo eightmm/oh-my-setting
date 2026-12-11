@@ -23,10 +23,13 @@
 //! is accepted only from positive served-family evidence of that physical
 //! call ([`SERVED_UNPROVEN`] otherwise). An unknown cut keeps custody and
 //! budget ([`ATTEMPT_UNKNOWN`]); nothing ever launches a replacement.
-//! A writer provider that cannot report its served family is refused when
-//! the policy is frozen and again before any reservation
-//! ([`SERVED_UNPROVABLE`]), so it never consumes budget or holds later
-//! writers; the spawn guard stays as defense in depth.
+//! Each writer route declares its served-model capability ([`ServedReport`],
+//! route-scoped through [`crate::Services::served_report`]). A route that
+//! cannot report is refused when the policy is frozen and again before any
+//! reservation ([`SERVED_UNPROVABLE`]), so it never consumes budget or holds
+//! later writers, and is held before spawn ([`SERVED_UNPROVEN`]). The
+//! capability never stands in for evidence: every contributing physical call
+//! still needs its own matching served report, and absence holds.
 //! Records hold account and endpoint labels only, never credentials.
 //!
 //! The whole-goal final review is charged once, then dispatched with the
@@ -57,11 +60,63 @@ pub const REPAIR_UNBOOKED: &str = "mixed-repair-unbooked";
 /// Reserve-time decline code (a safe terminal id); the freeze error and the
 /// decline detail name the provider as `writer-served-family-unprovable:<provider>`.
 pub const SERVED_UNPROVABLE: &str = "writer-served-family-unprovable";
-/// Providers whose own write stream reports the served model (Claude
-/// `stream-json` assistant rows). Codex `exec --json` events carry no model
-/// and its rollout files hold only the client-resolved model, so a Codex
-/// writer is refused before freeze and, failing that, held before spawn.
-pub(crate) const SERVED_REPORTERS: [&str; 1] = ["claude"];
+/// Whether one writer route's own stream reports the served model of each
+/// physical call. Route-scoped: a harness such as Pi differs per backend.
+/// Only [`ServedReport::Reported`] admits a writer; per-call evidence is
+/// still required at authorship.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServedReport {
+    /// The stream names the served model per call (Claude `stream-json`
+    /// assistant rows).
+    Reported,
+    /// A decoder exists, but the installed CLI has not been shown to emit
+    /// the field it needs; live activation stays blocked.
+    Unattested(&'static str),
+    /// The real CLI cannot report the served model on this route.
+    Unreported(&'static str),
+}
+
+impl ServedReport {
+    pub fn reported(self) -> bool {
+        self == Self::Reported
+    }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Reported => "the route reports its served model per call",
+            Self::Unattested(reason) | Self::Unreported(reason) => reason,
+        }
+    }
+}
+
+/// The native served-model capability of one writer route, from what each
+/// installed adapter emits (gap map of 2026-12-11), not from what OMS can
+/// decode in fixtures.
+pub fn served_report(provider: &str, selector: &str) -> ServedReport {
+    match (provider, model_family(provider, selector)) {
+        ("claude", Some("anthropic")) => ServedReport::Reported,
+        ("claude", _) => {
+            ServedReport::Unreported("a Claude route reports only an Anthropic-family served model")
+        }
+        ("codex", _) => ServedReport::Unreported(
+            "Codex exec --json events carry no model and its rollouts hold only the client-resolved model",
+        ),
+        ("antigravity", _) => ServedReport::Unreported(
+            "its Google adapters stamp the requested selector, not the served model",
+        ),
+        ("pi", Some("anthropic")) => ServedReport::Unattested(
+            "Pi's Anthropic adapter emits responseModel only on substitution, so an exact serve carries no served model",
+        ),
+        ("pi", Some("openai")) => ServedReport::Unattested(
+            "Pi's installed OpenAI catalog routes through Responses, which drops the served model; only a configured Completions model reports it",
+        ),
+        ("pi", _) => ServedReport::Unreported(
+            "Pi's Google and other adapters stamp the requested selector, not the served model",
+        ),
+        _ => ServedReport::Unreported("no served-model decoder exists for this provider route"),
+    }
+}
+
 const CYCLE: &str = "autopilot-cycle";
 const CANDIDATE_ROWS: [&str; 2] = [
     "autopilot-candidate-review-reserved",
@@ -300,13 +355,13 @@ fn scan_decoded(value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The first writer provider without a positive served-family reporter.
-fn unprovable_writer<'a>(ctx: &Context<'_>, envelope: &'a Envelope) -> Option<&'a str> {
-    envelope
-        .writers
-        .iter()
-        .map(|t| t.provider.as_str())
-        .find(|provider| !ctx.services.mixed_served_reporter(provider))
+/// The first writer route whose declared capability cannot report its
+/// served family, with the provider and the capability's reason.
+fn unprovable_writer(ctx: &Context<'_>, envelope: &Envelope) -> Option<(String, &'static str)> {
+    envelope.writers.iter().find_map(|t| {
+        let report = ctx.services.served_report(&t.provider, &t.selector);
+        (!report.reported()).then(|| (t.provider.clone(), report.reason()))
+    })
 }
 
 /// Reads and checks one explicit policy file for a fresh owner.
@@ -316,11 +371,11 @@ pub(crate) fn load(ctx: &Context<'_>, path: &std::path::Path) -> Result<Value> {
     let decoded = value::parse(&raw)?;
     scan_decoded(&decoded)?;
     let envelope = Envelope::parse(&decoded)?;
-    if let Some(provider) = unprovable_writer(ctx, &envelope) {
+    if let Some((provider, reason)) = unprovable_writer(ctx, &envelope) {
         return Err(Error::new(
             2,
             format!(
-                "{SERVED_UNPROVABLE}:{provider}: its write stream reports no served model family, so its authorship could never be proved; mixed policy refused before freeze"
+                "{SERVED_UNPROVABLE}:{provider}: {reason}, so its authorship could never be proved; mixed policy refused before freeze"
             ),
         ));
     }
@@ -634,12 +689,13 @@ fn declined(code: &str, detail: impl Into<String>) -> Result<Admission> {
 /// the resolved route itself must carry the frozen family and reach a frozen
 /// data destination. The native resolver's own allowlist is not trusted here.
 /// `writers` are the judged (provider, model) routes: frozen tuples before
-/// any write, verified served calls before the final review.
+/// any write, verified served calls before the final review. `Ok(Err(why))`
+/// names the refusal, including an unresolved strict route's own reason.
 pub(crate) fn reviewer_eligible(
     ctx: &Context<'_>,
     reviewer: &Tuple,
     writers: &[(String, String)],
-) -> Result<bool> {
+) -> Result<std::result::Result<(), String>> {
     let route = ModelRoute {
         provider: reviewer.provider.clone(),
         model_class: String::new(),
@@ -649,12 +705,14 @@ pub(crate) fn reviewer_eligible(
         fallback_effort: String::new(),
     };
     if writers.is_empty() {
-        return Ok(false);
+        return Ok(Err("no judged writer route".into()));
     }
     for (provider, model) in writers {
         let family = model_family(provider, model);
         if family.is_none() || family == reviewer.family() {
-            return Ok(false);
+            return Ok(Err(format!(
+                "writer {provider}/{model} has no known family or shares the reviewer family"
+            )));
         }
         let strict = ctx.services.resolve_strict_route(
             &ctx.repo,
@@ -667,9 +725,9 @@ pub(crate) fn reviewer_eligible(
             },
             ctx.interrupted,
         );
-        let eligible = match strict {
+        let refusal = match strict {
             Ok(Some(StrictRouteShadow::Resolved(v))) => {
-                v["configured"]["id"] == reviewer.entry_id.as_str()
+                let exact = v["configured"]["id"] == reviewer.entry_id.as_str()
                     && v["resolved"]["provider"] == reviewer.provider.as_str()
                     && v["resolved"]["model"] == reviewer.selector.as_str()
                     && v["resolved"]["account"] == reviewer.account.as_str()
@@ -682,16 +740,38 @@ pub(crate) fn reviewer_eligible(
                     && reviewer
                         .destinations
                         .iter()
-                        .any(|d| v["resolved"]["provider"] == d.as_str())
+                        .any(|d| v["resolved"]["provider"] == d.as_str());
+                (!exact).then(|| {
+                    "resolved reviewer route differs from the frozen entry, selector, account, read access, family or destinations".to_owned()
+                })
             }
+            Ok(Some(StrictRouteShadow::Unresolved(reason))) => {
+                Some(format!("strict reviewer route unresolved: {reason}"))
+            }
+            Ok(None) => Some("no strict reviewer route applies".into()),
             Err(e) if e.code == 130 => return Err(e),
-            _ => false,
+            Err(e) => Some(format!("strict reviewer route refused: {}", e.message)),
         };
-        if !eligible {
-            return Ok(false);
+        if let Some(reason) = refusal {
+            return Ok(Err(format!(
+                "judged against {provider}/{model}: {}",
+                one_line(&reason, 240)
+            )));
         }
     }
-    Ok(true)
+    Ok(Ok(()))
+}
+
+/// A bounded single-line rendering of host-supplied text for a park detail.
+fn one_line(text: &str, max: usize) -> String {
+    let mut line = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    if line.chars().count() > max {
+        line = line.chars().take(max).chain("...".chars()).collect();
+    }
+    line
 }
 
 fn writer_route_current(ctx: &Context<'_>, tuple: &Tuple) -> Result<bool> {
@@ -726,11 +806,11 @@ pub(crate) fn reserve_writer(
     // An owner frozen before this check existed is refused here, before any
     // reservation could hold later writers. Terminal reasons are safe ids,
     // so the provider travels in the detail.
-    if let Some(provider) = unprovable_writer(ctx, &envelope) {
+    if let Some((provider, reason)) = unprovable_writer(ctx, &envelope) {
         return declined(
             SERVED_UNPROVABLE,
             format!(
-                "{SERVED_UNPROVABLE}:{provider}: its served model family cannot be proved; no reservation made"
+                "{SERVED_UNPROVABLE}:{provider}: {reason}; its served model family cannot be proved; no reservation made"
             ),
         );
     }
@@ -763,10 +843,10 @@ pub(crate) fn reserve_writer(
             "writer tuple no longer resolves to its frozen route",
         );
     }
-    if !reviewer_eligible(ctx, &envelope.reviewer, &envelope.frozen_writers())? {
+    if let Err(why) = reviewer_eligible(ctx, &envelope.reviewer, &envelope.frozen_writers())? {
         return declined(
             "final-reviewer-ineligible",
-            "frozen final reviewer has no live eligible bound route",
+            format!("frozen final reviewer has no live eligible bound route ({why})"),
         );
     }
     let contract = envelope.allowance(owner, value::text(receipt, "spec_sha256"))?;
@@ -1052,19 +1132,21 @@ pub(crate) fn prepare_launch(ctx: &Context<'_>, receipt: &Value, task_id: &str) 
             "native resolver bound a different entry, selector, effort, account or access",
         );
     }
-    if !SERVED_REPORTERS.contains(&tuple.provider.as_str()) {
+    let report = ctx.services.served_report(&tuple.provider, &tuple.selector);
+    if !report.reported() {
         return held(
             SERVED_UNPROVEN,
             format!(
-                "{} cannot prove its served model family per call; its mixed launch stays held",
-                tuple.provider
+                "{} cannot prove its served model family per call ({}); its mixed launch stays held",
+                tuple.provider,
+                report.reason()
             ),
         );
     }
-    if !reviewer_eligible(ctx, &envelope.reviewer, &envelope.frozen_writers())? {
+    if let Err(why) = reviewer_eligible(ctx, &envelope.reviewer, &envelope.frozen_writers())? {
         return held(
             "final-reviewer-ineligible",
-            "frozen final reviewer has no live eligible bound route",
+            format!("frozen final reviewer has no live eligible bound route ({why})"),
         );
     }
     Ok(Launch::Ready(Box::new(Attempt {
@@ -1098,10 +1180,15 @@ fn route_matches(v: &Value, tuple: &Tuple) -> bool {
 }
 
 /// Producer-checked authorship of a mixed Review before candidate admission
-/// or integration: one successful delegate index row for the reserved
-/// operation, carrying the claimed route, the reserved family as served by
-/// the provider stream, and a physical call whose identity is that tuple.
-pub(crate) fn check_authorship(ctx: &Context<'_>, task: &Value) -> Result<()> {
+/// or integration: the producer index row Plan retained and digest-pinned at
+/// Review (never the mutable JSONL) succeeded for the reserved operation,
+/// carries the claimed route and the reserved family as served by the
+/// provider stream, and names the one served physical call. Every closed
+/// physical call of the operation must be that call with the tuple's
+/// identity: an extra call (a fallback included) has no served evidence of
+/// its own. Returns the served physical call id. Evidence only: the route's
+/// declared capability is never consulted here.
+pub(crate) fn check_authorship(ctx: &Context<'_>, task: &Value) -> Result<String> {
     let route = &task["mixed_route"];
     let operation = value::text(route, "operation_id");
     let id = value::text(task, "id");
@@ -1109,39 +1196,51 @@ pub(crate) fn check_authorship(ctx: &Context<'_>, task: &Value) -> Result<()> {
         value::text(route, "provider"),
         value::text(route, "selector"),
     );
-    let rows = ctx
-        .rows(".oms/artifacts/index.jsonl")?
-        .into_iter()
-        .filter(|row| row["kind"] == "delegate" && row["operation_id"] == operation)
-        .collect::<Vec<_>>();
-    let calls = crate::runner::operation_calls(ctx, id, operation)?.unwrap_or_default();
-    let served = match rows.as_slice() {
-        [row] => {
-            let call = value::text(row, "served_call_id");
-            row["exit"] == 0
-                && row["state"] == "review"
-                && row["task_id"] == id
-                && row["plan_binding"]["mixed"] == *route
-                && row["patch_sha256"] == task["delegate_result"]["patch"]["sha256"]
-                && family.is_some_and(|family| row["served_family"] == family)
-                && calls.iter().any(|identity| {
-                    identity.call_id == call
-                        && identity.provider == value::text(route, "provider")
-                        // The producer records the `default` alias as unnamed.
-                        && identity.account.as_deref().unwrap_or("default")
-                            == value::text(route, "account")
-                        && identity.selected_model.as_deref()
-                            == Some(value::text(route, "selector"))
-                })
-        }
-        _ => false,
+    let result = &task["delegate_result"];
+    let reference = &result["index"];
+    let row = ctx
+        .store
+        .read(value::text(reference, "path"), 64 * 1024)
+        .ok()
+        .filter(|raw| {
+            result["kind"] == "native-delegate-review"
+                && value::digest(value::text(reference, "sha256"))
+                && value::hash(raw) == value::text(reference, "sha256")
+        })
+        .and_then(|raw| value::parse(&raw).ok())
+        .unwrap_or(Value::Null);
+    let call = value::text(&row, "served_call_id");
+    let served = !operation.is_empty()
+        && !call.is_empty()
+        && row["kind"] == "delegate"
+        && row["operation_id"] == operation
+        && row["exit"] == 0
+        && row["state"] == "review"
+        && row["task_id"] == id
+        && row["plan_binding"]["mixed"] == *route
+        && row["patch_sha256"] == result["patch"]["sha256"]
+        && family.is_some_and(|family| row["served_family"] == family);
+    let unproven = |detail: &str| {
+        Err(Error::new(
+            2,
+            format!("{SERVED_UNPROVEN}: task {id} {detail}; candidate held"),
+        ))
     };
-    require(
-        !operation.is_empty() && served,
-        format!(
-            "{SERVED_UNPROVEN}: task {id} lacks positive served-family evidence for its reserved physical call; candidate held"
-        ),
-    )
+    if !served {
+        return unproven("lacks positive served-family evidence for its reserved physical call");
+    }
+    let calls = crate::runner::operation_calls(ctx, id, operation)?.unwrap_or_default();
+    let identical = |identity: &oms_command_telemetry::store::usage::Identity| {
+        identity.call_id == call
+            && identity.provider == value::text(route, "provider")
+            // The producer records the `default` alias as unnamed.
+            && identity.account.as_deref().unwrap_or("default") == value::text(route, "account")
+            && identity.selected_model.as_deref() == Some(value::text(route, "selector"))
+    };
+    if calls.is_empty() || !calls.iter().all(identical) {
+        return unproven("has a physical call without its own served-family evidence");
+    }
+    Ok(call.to_owned())
 }
 
 /// Final-review hold codes; each is a safe terminal id.
@@ -1154,9 +1253,10 @@ pub const REVIEW_RELEASED: &str = "mixed-final-review-released-before-spawn";
 
 /// Every writer route that physically authored this owner's tree, from
 /// verified evidence only: each reserved task that reached the tree passes
-/// [`check_authorship`] and contributes every closed physical call of its
-/// operation, fallbacks included. Any unproven or unreserved contributor,
-/// or a reserved task without a retained candidate, yields `Err(detail)`.
+/// [`check_authorship`] and contributes its served physical call. Any other
+/// closed call of the operation (a fallback included), any unproven or
+/// unreserved contributor, or a reserved task without a retained candidate,
+/// yields `Err(detail)`.
 fn verified_writers(
     ctx: &Context<'_>,
     owner: &str,
@@ -1179,14 +1279,22 @@ fn verified_writers(
             return Ok(Err(format!("mixed task {id} is not joined to {operation}")));
         }
         task["id"] = id.into();
-        if let Err(e) = check_authorship(ctx, &task) {
-            return Ok(Err(e.message));
-        }
+        let served = match check_authorship(ctx, &task) {
+            Ok(served) => served,
+            Err(e) => return Ok(Err(e.message)),
+        };
         let calls = crate::runner::operation_calls(ctx, id, operation)?.unwrap_or_default();
         if calls.is_empty() {
             return Ok(Err(format!("mixed task {id} has no closed physical call")));
         }
         for call in calls {
+            // Served evidence joins one call; any other contributor's family
+            // would only be its requested model, which is never assumed.
+            if call.call_id != served {
+                return Ok(Err(format!(
+                    "{SERVED_UNPROVEN}: mixed task {id} has a physical call without its own served-family evidence"
+                )));
+            }
             let model = call.selected_model.unwrap_or_default();
             if model_family(&call.provider, &model).is_none() {
                 return Ok(Err(format!(
@@ -1348,10 +1456,12 @@ pub(crate) fn prepare_final_review(
         Err(detail) => return review_held(REVIEW_UNPROVEN, detail),
     };
     let reviewer = &envelope.reviewer;
-    if !reviewer_eligible(ctx, reviewer, &writers)? {
+    if let Err(why) = reviewer_eligible(ctx, reviewer, &writers)? {
         return review_held(
             "final-reviewer-ineligible",
-            "reserved reviewer shares a verified writer family or has no live bound route",
+            format!(
+                "reserved reviewer shares a verified writer family or has no live bound route ({why})"
+            ),
         );
     }
     let resolved = ctx.services.resolve_mixed_route(
