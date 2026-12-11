@@ -812,7 +812,14 @@ fn store_lock_follows_the_physical_store_not_the_environment() {
         assert_eq!(linked.mode(), mode);
         let guard = linked.try_acquire().unwrap();
         assert_eq!(dotted.try_acquire().unwrap_err(), Error::Busy);
-        assert_eq!(dotted.probe(), Status::Held);
+        assert_eq!(
+            dotted.probe(),
+            if mode == Mode::Flock && !cfg!(target_os = "linux") {
+                Status::Unknown
+            } else {
+                Status::Held
+            }
+        );
         let private = fs::symlink_metadata(physical.join(".oms-locks")).unwrap();
         assert_eq!(private.permissions().mode() & 0o777, 0o700);
         guard.release().unwrap();
@@ -875,7 +882,19 @@ fn store_lock_creates_a_missing_store_and_refuses_bad_names() {
     assert_eq!(existing.try_acquire().unwrap_err(), Error::Busy);
     guard.release().unwrap();
 
-    for name in ["", ".", "..", "a/b", "/a", "a\0b"] {
+    // Reserved mkdir recovery siblings of another key are refused too.
+    for name in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        "/a",
+        "a\0b",
+        ".reclaim-queue",
+        "writer.reclaim-queue",
+        "writer.stale.1.2.3",
+        "writer.stale.",
+    ] {
         assert_eq!(
             Lock::for_store(&store, name, Mode::Flock).unwrap_err(),
             Error::InvalidTarget,
@@ -900,7 +919,7 @@ fn store_lock_creates_a_missing_store_and_refuses_bad_names() {
 }
 
 #[test]
-fn store_lock_refuses_dangling_aliases_and_retargeted_stores() {
+fn store_lock_refuses_dangling_aliases() {
     for mode in [Mode::Flock, Mode::Mkdir] {
         let f = Fixture::new();
         // A dangling alias at or above a missing store would split identity
@@ -927,58 +946,5 @@ fn store_lock_refuses_dangling_aliases_and_retargeted_stores() {
         lock.try_acquire().unwrap().release().unwrap();
         let resolved = Lock::for_store(&f.0.join("leaf"), "writer", mode).unwrap();
         assert_eq!(resolved.path(), lock.path());
-
-        // Retargeting a leaf or ancestor alias between construction and
-        // acquisition, or while held, invalidates the stale lock and leaves the
-        // new target untouched.
-        for (index, alias_is_leaf) in [true, false].into_iter().enumerate() {
-            let a = f.0.join(format!("a{index}"));
-            let b = f.0.join(format!("b{index}"));
-            for dir in [&a, &b] {
-                fs::create_dir_all(dir.join("store")).unwrap();
-            }
-            let link = f.0.join(format!("link{index}"));
-            let (target_a, target_b, store) = if alias_is_leaf {
-                (a.join("store"), b.join("store"), link.clone())
-            } else {
-                (a.clone(), b.clone(), link.join("store"))
-            };
-            let retarget = |to: &Path| {
-                let _ = fs::remove_file(&link);
-                symlink(to, &link).unwrap();
-            };
-            retarget(&target_a);
-            let stale = Lock::for_store(&store, "writer", mode).unwrap();
-            retarget(&target_b);
-            assert_eq!(stale.try_acquire().unwrap_err(), Error::Changed);
-            assert_eq!(fs::read_dir(b.join("store")).unwrap().count(), 0);
-            let fresh = Lock::for_store(&store, "writer", mode).unwrap();
-            let held = fresh.try_acquire().unwrap();
-            assert_eq!(stale.probe(), Status::Unknown);
-            retarget(&target_a);
-            assert_eq!(held.check(), Err(Error::Changed));
-            drop(held);
-            let guard = stale.try_acquire().unwrap();
-            guard.check().unwrap();
-            guard.release().unwrap();
-        }
-
-        // A store spelled through an alias and missing at construction revalidates
-        // on probe and acquisition too, before and after creation.
-        fs::create_dir(f.0.join("c")).unwrap();
-        fs::create_dir_all(f.0.join("d/new/store")).unwrap();
-        symlink(f.0.join("c"), f.0.join("link-c")).unwrap();
-        let created = Lock::for_store(&f.0.join("link-c/new/store"), "writer", mode).unwrap();
-        assert_eq!(created.probe(), Status::Free);
-        fs::remove_file(f.0.join("link-c")).unwrap();
-        symlink(f.0.join("d"), f.0.join("link-c")).unwrap();
-        assert_eq!(created.probe(), Status::Unknown);
-        assert_eq!(created.try_acquire().unwrap_err(), Error::Changed);
-        assert_eq!(fs::read_dir(f.0.join("d/new/store")).unwrap().count(), 0);
-        fs::remove_file(f.0.join("link-c")).unwrap();
-        symlink(f.0.join("c"), f.0.join("link-c")).unwrap();
-        let guard = created.try_acquire().unwrap();
-        guard.check().unwrap();
-        guard.release().unwrap();
     }
 }

@@ -170,8 +170,6 @@ impl Cancellation {
 pub struct Lock {
     path: PathBuf,
     anchor: Option<PathBuf>,
-    /// Caller spelling of a store directory, revalidated against the walk.
-    alias: Option<PathBuf>,
     mode: Mode,
     settings: Settings,
 }
@@ -195,7 +193,6 @@ impl Lock {
         Ok(Self {
             path,
             anchor: None,
-            alias: None,
             mode: settings.selected_mode(),
             settings,
         })
@@ -223,7 +220,6 @@ impl Lock {
         Ok(Self {
             path,
             anchor: Some(anchor),
-            alias: None,
             mode: settings.selected_mode(),
             settings,
         })
@@ -241,26 +237,37 @@ impl Lock {
     /// `OMS_POLL_MAX_SECONDS` are read, for waiting, never for identity.
     ///
     /// `store_dir` must be absolute and come from the same derivation the store
-    /// uses for its data. Symlink and `..` aliases of an existing directory
+    /// uses for its data. It is canonicalized once, at construction, and the lock
+    /// keeps only that physical path: symlink and `..` aliases of one directory
     /// resolve to one lock. When `store_dir` does not exist yet, its nearest
     /// existing ancestor is canonicalized and the missing components are appended
     /// lexically (`..` there is refused, and so is a dangling symlink at or above
     /// the store, whose spelling would not converge); acquisition creates them and
     /// `.oms-locks` with mode 0700 without following symlinks. Construction and
-    /// `probe` never create anything. Acquisition (on every wait iteration),
-    /// `probe` and `Guard::check` re-resolve the caller's `store_dir`; once it no
-    /// longer names the locked directory they fail with `Changed` (`probe`
-    /// reports `Unknown`), so a retargeted alias cannot yield two holders. The store directory may be group-writable; `.oms-locks` must stay
-    /// private.
+    /// `probe` never create anything.
     ///
-    /// `key` is one path component: non-empty, no `/` or NUL, not `.` or `..`.
+    /// Accepted residuals: a same-uid actor that retargets a symlink in
+    /// `store_dir` after construction leaves this lock guarding the old physical
+    /// store while the caller's spelling names a new one, undetected. A group
+    /// member with write access to a group-writable store directory can rename
+    /// `.oms-locks` away under a live holder and admit a second holder.
+    ///
+    /// `key` is one path component: non-empty, no `/` or NUL, not `.` or `..`,
+    /// not ending in `.reclaim-queue` and not containing `.stale.`, because mkdir
+    /// recovery derives those sibling names from another key.
     /// `mode` must be `Flock` or `Mkdir` and identical for every writer of the
     /// store; `LegacyAuto` is refused because it consults PATH.
     pub fn for_store(store_dir: &Path, key: &str, mode: Mode) -> Result<Self, Error> {
         if mode == Mode::LegacyAuto {
             return Err(Error::InvalidSettings);
         }
-        if key.is_empty() || key == "." || key == ".." || key.contains(['/', '\0']) {
+        if key.is_empty()
+            || key == "."
+            || key == ".."
+            || key.contains(['/', '\0'])
+            || key.ends_with(protocol::RECLAIM_QUEUE)
+            || key.contains(protocol::STALE_INFIX)
+        {
             return Err(Error::InvalidTarget);
         }
         if !store_dir.is_absolute() || store_dir.as_os_str().as_bytes().contains(&0) {
@@ -314,16 +321,11 @@ impl Lock {
             search_path: OsString::new(),
             force_mkdir: false,
         };
-        let mut lock = Self::in_root(anchor, &relative, settings)?;
-        lock.alias = Some(store_dir.to_owned());
-        Ok(lock)
+        Self::in_root(anchor, &relative, settings)
     }
 
     pub(crate) fn anchor(&self) -> Option<&Path> {
         self.anchor.as_deref()
-    }
-    pub(crate) fn alias(&self) -> Option<&Path> {
-        self.alias.as_deref()
     }
 
     pub fn path(&self) -> &Path {

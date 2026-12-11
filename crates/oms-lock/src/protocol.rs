@@ -16,6 +16,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const READ_LIMIT: u64 = 65536;
 const META: [&str; 4] = ["owner", "pid", "process-start", "started"];
 const CLAIM_META: [&str; 3] = ["choosing", "generation", "ticket"];
+/// Sibling names mkdir recovery derives from a lock name: `<name>` + suffix.
+pub(crate) const RECLAIM_QUEUE: &str = ".reclaim-queue";
+/// Quarantine names are `<name>` + this infix + a unique tail.
+pub(crate) const STALE_INFIX: &str = ".stale.";
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 // Legacy bakery ties by numeric PID. Native threads share a PID, so serialize
 // just their recovery elections (never callbacks or acquisition waits).
@@ -91,21 +95,9 @@ fn open_dir(fd: &OwnedFd, name: &OsStr) -> Result<OwnedFd, Error> {
     Ok(directory)
 }
 
-/// Follows `alias` like the caller would and requires it to name `store`, or
-/// to be missing when `store` is.
-fn alias_names(alias: &Path, store: Option<&Stat>) -> Result<(), Error> {
-    match (fs::statat(fs::CWD, alias, AtFlags::empty()), store) {
-        (Ok(named), Some(store)) if same(&named, store) => Ok(()),
-        (Err(Errno::NOENT), None) => Ok(()),
-        (Err(Errno::LOOP | Errno::NOTDIR), _) => Err(Error::Unsafe),
-        _ => Err(Error::Changed),
-    }
-}
-
 #[derive(Debug)]
 struct AnchorChain {
     caller_path: PathBuf,
-    alias: Option<PathBuf>,
     physical_path: PathBuf,
     fd: OwnedFd,
     stat: Stat,
@@ -172,7 +164,6 @@ impl Root {
     }
     fn open_in_anchor(
         anchor_path: &Path,
-        alias: Option<&Path>,
         parent_path: &Path,
         create: bool,
     ) -> Result<Option<Self>, Error> {
@@ -220,17 +211,7 @@ impl Root {
                 }
             } else {
                 match fs::statat(&fd, &seg, AtFlags::SYMLINK_NOFOLLOW) {
-                    Err(Errno::NOENT) => {
-                        // The store directory is the last component before the lock parent.
-                        if let Some(alias) = alias {
-                            let store = match len - 1 {
-                                0 => Some(&anchor_stat),
-                                depth => recorded.get(depth - 1).map(|(_, st)| st),
-                            };
-                            alias_names(alias, store)?;
-                        }
-                        return Ok(None);
-                    }
+                    Err(Errno::NOENT) => return Ok(None),
                     Err(Errno::LOOP | Errno::NOTDIR) => return Err(Error::Unsafe),
                     Err(_) => return Err(Error::Io),
                     Ok(st)
@@ -260,7 +241,6 @@ impl Root {
             identity,
             anchor: Some(AnchorChain {
                 caller_path: anchor_path.to_owned(),
-                alias: alias.map(Path::to_owned),
                 physical_path: physical_anchor,
                 fd: anchor_fd,
                 stat: anchor_stat,
@@ -335,13 +315,6 @@ impl Root {
             if file_kind(&current) != FileType::Directory || !owned(&current) || !owned(&descriptor)
             {
                 return Err(Error::Unsafe);
-            }
-            if let Some(alias) = &chain.alias {
-                let store = match chain.segments.len().checked_sub(2) {
-                    Some(index) => &chain.segments[index].1,
-                    None => &chain.stat,
-                };
-                alias_names(alias, Some(store))?;
             }
             return Ok(());
         }
@@ -718,7 +691,7 @@ pub(crate) fn acquire(
     };
     let parent = lock.path.parent().ok_or(Error::InvalidTarget)?;
     let root = if let Some(anchor) = lock.anchor() {
-        Root::open_in_anchor(anchor, lock.alias(), parent, true)?.ok_or(Error::Io)?
+        Root::open_in_anchor(anchor, parent, true)?.ok_or(Error::Io)?
     } else {
         Root::open(parent, true)?
     };
@@ -869,7 +842,7 @@ fn reclaim(
     }
     observed.check(root, name)?;
     observed.validate_entries(&META)?;
-    let queue_name = append(name, ".reclaim-queue");
+    let queue_name = append(name, RECLAIM_QUEUE);
     match fs::mkdirat(&root.fd, &queue_name, Mode::from_raw_mode(0o700)) {
         Ok(()) | Err(Errno::EXIST) => {}
         Err(_) => return Err(Error::Io),
@@ -965,7 +938,7 @@ fn elect_and_reclaim(
             return Ok(false);
         }
     }
-    queue.check(root, &append(name, ".reclaim-queue"))?;
+    queue.check(root, &append(name, RECLAIM_QUEUE))?;
     observation.check()?;
     // The election only serializes reclaimers. Fresh inode AND metadata AND
     // stale proof protect the winner's newly acquired canonical generation.
@@ -976,7 +949,7 @@ fn elect_and_reclaim(
     if fresh != *metadata || !stale(observed, &fresh, timeout, now()?, observation)? {
         return Ok(false);
     }
-    let quarantine = append(name, &format!(".stale.{}", unique()?));
+    let quarantine = append(name, &format!("{STALE_INFIX}{}", unique()?));
     match root.stat(&quarantine) {
         Err(Errno::NOENT) => {}
         _ => return Err(Error::Unsafe),
@@ -1004,7 +977,7 @@ pub(crate) fn probe(lock: &Lock) -> Result<Status, Error> {
     };
     let parent = lock.path.parent().ok_or(Error::InvalidTarget)?;
     let root = if let Some(anchor) = lock.anchor() {
-        match Root::open_in_anchor(anchor, lock.alias(), parent, false)? {
+        match Root::open_in_anchor(anchor, parent, false)? {
             Some(root) => root,
             None => return Ok(Status::Free),
         }
