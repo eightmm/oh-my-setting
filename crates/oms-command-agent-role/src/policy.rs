@@ -32,11 +32,15 @@ fn allowed(value: &Value, required: &[&str], optional: &[&str]) -> bool {
                 .all(|k| required.contains(&k.as_str()) || optional.contains(&k.as_str()))
     })
 }
-fn route(value: &Value) -> bool {
+fn route(value: &Value, tier_entry: bool) -> bool {
     if !allowed(
         value,
         &["provider", "model"],
-        &["effort", "public_only", "access"],
+        if tier_entry {
+            &["effort", "public_only", "access", "id"]
+        } else {
+            &["effort", "public_only", "access"]
+        },
     ) {
         return false;
     }
@@ -66,8 +70,11 @@ pub(crate) fn load(root: &Path) -> Result<Value, String> {
     if !allowed(
         &value,
         &["schema", "main", "tiers", "roles"],
-        &["tie_band", "council"],
-    ) || value["schema"].as_f64() != Some(2.0)
+        &["tie_band", "council", "profile"],
+    ) || !(value["schema"].as_f64() == Some(2.0) || value["schema"].as_u64() == Some(3))
+        || value
+            .get("profile")
+            .is_some_and(|p| value["schema"] != 3 || !(p.is_null() || p.as_str() == Some("phase2")))
     {
         return Err("unsupported panel routing policy".into());
     }
@@ -83,7 +90,11 @@ pub(crate) fn load(root: &Path) -> Result<Value, String> {
     }
     if let Some(council) = value.get("council") {
         let extra = council["extra"].as_array();
-        if !keys(council, &["extra"]) || extra.is_none() || extra.unwrap().iter().any(|r| !route(r))
+        if !keys(council, &["extra"])
+            || extra.is_none()
+            || extra.unwrap().iter().any(|r| {
+                !route(r, false) || (value["profile"] == "phase2" && agy_order(r).is_none())
+            })
         {
             return Err("invalid panel council extra routes".into());
         }
@@ -103,32 +114,75 @@ pub(crate) fn load(root: &Path) -> Result<Value, String> {
     }
     for provider in ["codex", "claude"] {
         let r = &value["main"][provider];
-        if !route(r) || r["provider"] != provider {
+        if !route(r, false) || r["provider"] != provider {
             return Err(format!("invalid panel route: main/{provider}"));
         }
     }
     if !keys(&value["tiers"], TIERS) {
         return Err("invalid panel tiers".into());
     }
+    let schema3 = value["schema"] == 3;
+    let mut ids = BTreeSet::new();
     for tier in TIERS {
         let Some(routes) = value["tiers"][tier].as_array() else {
             return Err(format!("invalid panel tier: {tier}"));
         };
         if routes.is_empty()
-            || routes
-                .iter()
-                .any(|r| !route(r) || (r["provider"] == "antigravity" && r["access"] != "read"))
+            || routes.iter().any(|r| {
+                !route(r, schema3) || (r["provider"] == "antigravity" && r["access"] != "read")
+            })
         {
             return Err(format!("invalid panel tier: {tier}"));
         }
-        if routes
-            .iter()
-            .map(|r| r["provider"].as_str().unwrap())
-            .collect::<BTreeSet<_>>()
-            .len()
-            != routes.len()
+        if !schema3
+            && routes
+                .iter()
+                .map(|r| r["provider"].as_str().unwrap())
+                .collect::<BTreeSet<_>>()
+                .len()
+                != routes.len()
         {
             return Err(format!("duplicate provider in panel tier: {tier}"));
+        }
+        if schema3 {
+            let mut tuples = BTreeSet::new();
+            let mut last_agy = 0;
+            for r in routes {
+                let id = r["id"].as_str().unwrap_or("");
+                if id.is_empty()
+                    || id.len() > 64
+                    || !id.as_bytes()[0].is_ascii_lowercase()
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
+                    || !ids.insert(id.to_owned())
+                {
+                    return Err(format!("invalid candidate id in panel tier: {tier}"));
+                }
+                let provider = r["provider"].as_str().unwrap();
+                let model = r["model"].as_str().unwrap();
+                let model = native_model::fixed_effort_model(provider, model).unwrap_or(model);
+                let effort = native_model::normalized_effort(r["effort"].as_str().unwrap_or(""));
+                let tuple = (
+                    provider,
+                    model,
+                    effort,
+                    r["access"].as_str().unwrap_or("write"),
+                    r["public_only"].as_bool().unwrap_or(false),
+                );
+                if !tuples.insert(tuple) {
+                    return Err(format!("duplicate candidate in panel tier: {tier}"));
+                }
+                if value["profile"] == "phase2" && provider == "antigravity" {
+                    let order = agy_order(r).ok_or_else(|| {
+                        format!("invalid Antigravity model in panel tier: {tier}")
+                    })?;
+                    if order < last_agy {
+                        return Err(format!("invalid Antigravity order in panel tier: {tier}"));
+                    }
+                    last_agy = order;
+                }
+            }
         }
     }
     if !keys(&value["roles"], KINDS) {
@@ -144,4 +198,23 @@ pub(crate) fn load(root: &Path) -> Result<Value, String> {
         }
     }
     Ok(value)
+}
+
+fn agy_order(route: &Value) -> Option<u8> {
+    if route["provider"] != "antigravity" {
+        return Some(0);
+    }
+    let model = route["model"].as_str()?;
+    if model == "gemini-pro-orchestrator" {
+        return Some(4);
+    }
+    match native_model::route_family("antigravity", native_model::agy_base_model(model))?
+        .0
+        .as_str()
+    {
+        "hydrogen" => Some(1),
+        "neon" => Some(2),
+        "carbon" => Some(3),
+        _ => None,
+    }
 }
