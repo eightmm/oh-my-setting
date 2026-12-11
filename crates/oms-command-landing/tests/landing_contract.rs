@@ -1541,6 +1541,193 @@ fn scratch_worktree_list_resolves_each_repository_once() {
 }
 
 #[test]
+fn scratch_worktree_prune_removes_only_provably_safe_trees() {
+    let iso = Isolated::new();
+    let repo = iso.repo("prune");
+    fs::write(repo.join(".git/info/exclude"), ".oms/\ntarget/\n").unwrap();
+    iso.git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let live = std::process::id().to_string();
+    let mut reaped = Command::new("true").spawn().unwrap();
+    let dead = reaped.id().to_string();
+    reaped.wait().unwrap();
+    let add = || {
+        let (code, out, err) = iso.run("scratch-worktree", &repo, &["add", "--owner-pid", &live]);
+        assert_eq!(code, 0, "{err}");
+        PathBuf::from(out.trim())
+    };
+    let orphan = |wt: &Path| {
+        let marker = wt.parent().unwrap().join(".oh-my-setting-tmp");
+        let body: String = fs::read_to_string(&marker)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("process-start="))
+            .map(|l| match l.strip_prefix("pid=") {
+                Some(_) => format!("pid={dead}\n"),
+                None => format!("{l}\n"),
+            })
+            .collect();
+        fs::write(&marker, body).unwrap();
+    };
+    let commit = |wt: &Path, file: &str, message: &str| {
+        fs::write(wt.join(file), "change\n").unwrap();
+        iso.git(wt, &["add", file]);
+        iso.git(wt, &["commit", "-q", "-m", message]);
+    };
+    let (merged, spare, equivalent, merging, dirty, unique, nested, owned) =
+        (add(), add(), add(), add(), add(), add(), add(), add());
+    for wt in [
+        &merged,
+        &spare,
+        &equivalent,
+        &merging,
+        &dirty,
+        &unique,
+        &nested,
+    ] {
+        orphan(wt);
+    }
+    fs::create_dir_all(merged.join("target")).unwrap();
+    fs::write(merged.join("target/build.o"), "ignored\n").unwrap();
+    commit(&equivalent, "c.txt", "worker");
+    commit(&repo, "c.txt", "landed by squash");
+    iso.git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    // Only an unpublished merge commit, which `git cherry` never lists.
+    iso.git(
+        &merging,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "--no-edit",
+            "refs/remotes/origin/main",
+        ],
+    );
+    // Age every timestamp the idle rule reads for `merged` past the default 7 days.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+    let registry = fs::read_to_string(merged.join(".git")).unwrap();
+    let registry = PathBuf::from(registry.trim().strip_prefix("gitdir: ").unwrap());
+    for path in [
+        merged.parent().unwrap().join(".oh-my-setting-tmp"),
+        merged.clone(),
+        registry.join("HEAD"),
+        registry.join("index"),
+        registry.join("logs/HEAD"),
+    ] {
+        fs::File::open(&path).unwrap().set_modified(old).unwrap();
+    }
+    fs::write(dirty.join("new.txt"), "untracked\n").unwrap();
+    commit(&unique, "b.txt", "unpublished");
+    let inner = nested.join(".oms/tmp/peer-x/tree");
+    fs::create_dir_all(inner.parent().unwrap()).unwrap();
+    iso.git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", inner.to_str().unwrap()],
+    );
+    let all = [
+        &merged,
+        &spare,
+        &equivalent,
+        &merging,
+        &dirty,
+        &unique,
+        &nested,
+        &owned,
+    ];
+    let prune = |args: &[&str]| {
+        let mut argv = vec!["prune"];
+        argv.extend_from_slice(args);
+        let (code, out, err) = iso.run("scratch-worktree", &repo, &argv);
+        assert_eq!(code, 0, "{err}");
+        out
+    };
+    let line = |out: &str, wt: &Path| -> String {
+        let needle = format!("\"path\":\"{}\"", wt.display());
+        out.lines()
+            .find(|l| l.contains(&needle))
+            .unwrap_or_else(|| panic!("{needle} missing: {out}"))
+            .to_owned()
+    };
+    let expect = |out: &str, wt: &Path, action: &str, reason: &str| {
+        let row = line(out, wt);
+        assert!(
+            row.contains(&format!("\"action\":\"{action}\"")) && row.contains(reason),
+            "{row}"
+        );
+    };
+    let published = "published on refs/remotes/origin/main";
+
+    // Default threshold: only the aged tree qualifies, and a dry-run proof
+    // neither deletes nor refreshes it.
+    for _ in 0..2 {
+        let out = prune(&[]);
+        expect(&out, &merged, "would-remove", published);
+        for wt in [&spare, &equivalent, &merging, &dirty, &unique, &nested] {
+            expect(&out, wt, "keep", "active within the --older-than threshold");
+        }
+        expect(&out, &owned, "keep", "owner process");
+        assert!(all.iter().all(|wt| wt.is_dir()));
+    }
+    let out = prune(&["--older-than", "0", "--dry-run"]);
+    expect(&out, &merged, "would-remove", published);
+    expect(&out, &spare, "would-remove", published);
+    expect(
+        &out,
+        &equivalent,
+        "would-remove",
+        "merged into refs/remotes/origin/main",
+    );
+    expect(&out, &merging, "keep", "has unpublished merge commits");
+    expect(&out, &dirty, "keep", "has uncommitted or untracked changes");
+    expect(&out, &unique, "keep", "has unique unpublished commits");
+    expect(
+        &out,
+        &nested,
+        "keep",
+        "contains a nested registered worktree",
+    );
+    expect(&out, &owned, "keep", "owner process");
+    assert!(
+        out.lines().last().unwrap().contains("\"removable\":3"),
+        "{out}"
+    );
+    assert!(all.iter().all(|wt| wt.is_dir()) && inner.is_dir());
+
+    // A default --apply removes the aged tree, ignored build output included.
+    let out = prune(&["--apply"]);
+    expect(&out, &merged, "removed", published);
+    assert!(!merged.exists() && !merged.parent().unwrap().exists());
+    // --max bounds one apply pass; the rest is deferred, then removed later.
+    let out = prune(&["--older-than", "0", "--apply", "--max", "1"]);
+    assert_eq!(out.matches("\"action\":\"removed\"").count(), 1, "{out}");
+    assert!(out.contains("\"action\":\"defer\""), "{out}");
+    let out = prune(&["--older-than", "0", "--apply"]);
+    assert_eq!(out.matches("\"action\":\"removed\"").count(), 1, "{out}");
+    for wt in [&spare, &equivalent] {
+        assert!(!wt.exists() && !wt.parent().unwrap().exists());
+    }
+    assert!(
+        [&merging, &dirty, &unique, &nested, &owned]
+            .iter()
+            .all(|wt| wt.is_dir())
+            && inner.is_dir()
+    );
+    assert!(dirty.join("new.txt").is_file());
+
+    for (args, message) in [
+        (&["prune", "--apply", "--dry-run"][..], "mutually exclusive"),
+        (&["list", "--max", "1"][..], "--max applies to prune"),
+        (
+            &["prune", "--older-than", "soon"][..],
+            "--older-than must be",
+        ),
+    ] {
+        let (code, _, err) = iso.run("scratch-worktree", &repo, args);
+        assert_eq!(code, 2, "{args:?}");
+        assert!(err.contains(message), "{err}");
+    }
+}
+
+#[test]
 fn group_writable_git_dir_requires_account_proof() {
     let iso = Isolated::new();
     let repo = iso.repo("proof");
