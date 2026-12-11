@@ -102,6 +102,9 @@ pub(crate) fn encoded(value: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 pub fn outbound(bytes: &[u8]) -> Result<()> {
+    outbound_named(bytes, "content")
+}
+pub(crate) fn outbound_named(bytes: &[u8], name: &'static str) -> Result<()> {
     let values: Vec<_> = std::env::vars_os().collect();
     require(
         values.len() <= oms_scrub::MAX_ENV_ENTRIES
@@ -118,10 +121,18 @@ pub fn outbound(bytes: &[u8]) -> Result<()> {
         .collect();
     let hits =
         oms_scrub::scan(bytes, &env).map_err(|_| Error::new("panel outbound scan failed"))?;
-    require(
-        hits.is_empty(),
-        "panel outbound content refused by scrubber",
-    )
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let findings = hits
+        .iter()
+        .take(5)
+        .map(|hit| format!("{name} line {}: {}", hit.line, hit.class))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(Error::new(format!(
+        "panel outbound content refused by scrubber: {findings}; remove or rephrase the named lines; the scrubber text itself is never echoed"
+    )))
 }
 pub fn redact(bytes: &[u8]) -> Result<String> {
     let values: Vec<_> = std::env::vars_os().collect();
