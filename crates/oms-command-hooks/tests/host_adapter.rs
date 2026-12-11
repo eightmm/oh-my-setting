@@ -495,6 +495,7 @@ fn main_write_guard_refuses_managed_repository_edits_from_a_panel_main_only() {
     fs::create_dir_all(&outside).unwrap();
     let link_dir = outside.join("link_dir");
     std::os::unix::fs::symlink(&sub_dir, &link_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.join("outlink")).unwrap();
     let dangling = outside.join("dangling.rs");
     std::os::unix::fs::symlink(repo.join("does-not-exist.rs"), &dangling).unwrap();
     let other_repo = tmp.path().join("other");
@@ -664,17 +665,62 @@ fn main_write_guard_refuses_managed_repository_edits_from_a_panel_main_only() {
                 outside.display()
             ),
         ),
+        // Codex trims hunk headers, so indentation does not hide a target.
+        (
+            "Codex indented first header",
+            "  *** Add File: src/indented.rs\n+x\n".into(),
+        ),
+        (
+            "Codex tab-indented update after outside add",
+            format!(
+                "*** Add File: {}\n+x\n\t*** Update File: src/lib.rs\n@@\n-a\n+b\n",
+                outside.display()
+            ),
+        ),
+        // A header-like line the guard cannot classify fails closed.
+        (
+            "Codex unclassified header: unknown marker",
+            format!("*** Copy File: {}\n", outside.display()),
+        ),
+        (
+            "Codex unclassified header: miscased marker",
+            format!("*** add file: {}\n+x\n", outside.display()),
+        ),
+        // Codex keeps `~` literal: `~/x` from the repository is inside it.
+        (
+            "Codex literal tilde",
+            "*** Add File: ~/tilde.rs\n+x\n".into(),
+        ),
+        // Lexical `..` lands inside; the filesystem reading leaves it.
+        (
+            "Codex lexical parent through an outward symlink",
+            "*** Add File: outlink/../lexical.rs\n+x\n".into(),
+        ),
+        // The filesystem reading lands inside; lexical `..` leaves it.
+        (
+            "Codex symlink parent traversal",
+            format!(
+                "*** Add File: {}\n+x\n",
+                link_dir.join("../escaped.rs").display()
+            ),
+        ),
     ] {
         let (code, out, err) = codex(patch(&body));
         assert_eq!((code, err.as_str()), (0, ""), "{label}");
         if enforced {
-            let decision: serde_json::Value = serde_json::from_str(&out).expect(&out);
+            let decision: serde_json::Value =
+                serde_json::from_str(&out).unwrap_or_else(|e| panic!("{label}: {e}: {out:?}"));
             let specific = &decision["hookSpecificOutput"];
             assert_eq!(specific["hookEventName"], "PreToolUse", "{label}");
             assert_eq!(specific["permissionDecision"], "deny", "{label}");
             let reason = specific["permissionDecisionReason"].as_str().unwrap();
             assert!(
                 reason.starts_with("main write guard: ") && reason.contains("--dispatch"),
+                "{label}: {reason}"
+            );
+            assert_eq!(
+                reason.contains("cannot classify"),
+                label.starts_with("Codex unclassified header"),
                 "{label}: {reason}"
             );
         } else {
@@ -694,6 +740,13 @@ fn main_write_guard_refuses_managed_repository_edits_from_a_panel_main_only() {
             ),
         ),
         ("Codex empty patch", String::new()),
+        (
+            "Codex indented outside update with rule context",
+            format!(
+                "  *** Update File: {}\n@@\n ***\n-a\n+b\n",
+                outside.display()
+            ),
+        ),
     ] {
         assert_eq!(
             codex(patch(&body)),
