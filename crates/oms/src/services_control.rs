@@ -35,7 +35,7 @@ use oms_supervisor::capture::{CaptureOptions, LimitAction};
 use oms_supervisor::process::{Progress, Reactor, Request, Scope, StopReason, Streams};
 use serde_json::Value;
 use std::ffi::OsString;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
