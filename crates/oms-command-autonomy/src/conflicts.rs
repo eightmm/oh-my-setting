@@ -443,7 +443,6 @@ impl Drop for Worktree {
         if self.added {
             let path = self.path.to_string_lossy().into_owned();
             let _ = git_raw(&self.repo, &["worktree", "remove", "--force", &path]);
-            let _ = git_raw(&self.repo, &["worktree", "prune"]);
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }

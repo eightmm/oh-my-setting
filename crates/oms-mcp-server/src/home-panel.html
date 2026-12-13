@@ -174,7 +174,7 @@ function norm(c){
   const plan=c.plan&&typeof c.plan==='object'?{done:num(c.plan.done),total:num(c.plan.total)}:null;
   const crew=(Array.isArray(c.crew)?c.crew:[]).slice(0,3).filter(w=>w&&typeof w==='object').map((w,i)=>({provider:prov(w.provider),role:str(w.role,24),id:str(w.id,24)||String(i)}));
   const total=Math.max(crew.length,Math.min(num(c.crewTotal)||0,999));
-  return{alias,state,area,main:prov(c.main),branch:str(c.branch,120),dirty:c.dirty===true,goal:str(c.goal,240),next:str(c.next,200),
+  return{alias,state,area,main:prov(c.main),branch:str(c.branch,120),dirty:typeof c.dirty==='boolean'?c.dirty:null,goal:str(c.goal,240),next:str(c.next,200),
     plan:plan&&plan.total?{done:Math.min(plan.done||0,plan.total),total:plan.total}:null,attention:Math.min(num(c.attention)||0,99),
     active:(num(c.active)||0)>0||c.active===true||total>0,degraded:c.degraded===true,observedAt:c.observedAt??null,crew,total};
 }
@@ -257,7 +257,7 @@ function detail(c){
   left.append(block(L.next,para(c.next||L.unknown)));
   if(c.goal)left.append(block(L.goal,para(c.goal)));
   const mid=document.createElement('div');mid.style.display='grid';mid.style.gap='12px';
-  if(c.branch)mid.append(block(L.branch,para(c.branch+' · '+(c.dirty?L.dirty:L.clean),'mono')));
+  if(c.branch)mid.append(block(L.branch,para(c.branch+' · '+(c.dirty===true?L.dirty:c.dirty===false?L.clean:L.unknown),'mono')));
   if(c.plan)mid.append(block(L.plan,para(`${c.plan.done} / ${c.plan.total} (${pct(c)}%)`)));
   const seen=para(seenText(c));seen.dataset.seen=c.alias;mid.append(block(L.seen,seen));
   const ul=document.createElement('ul');ul.className='crew';

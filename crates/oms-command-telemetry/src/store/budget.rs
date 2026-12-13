@@ -1,7 +1,7 @@
 //! Shared spend projection. Callers supply canonical operation/intent snapshots
 //! under their admission lock; this pure calculation grants no launch authority.
 use super::usage::{AccountedCall, Cost, Phase, Projection};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limit {
@@ -114,6 +114,70 @@ pub struct PhysicalClaim<'a> {
     pub call_id: &'a str,
     pub operation_id: &'a str,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Main,
+    Planner,
+    Worker,
+    CandidateReview,
+    FinalReview,
+    Consultation,
+    Council,
+    Repair,
+    Fallback,
+}
+
+/// Canonical owner snapshot. A retry on another provider still belongs to
+/// the same operation and role.
+#[derive(Clone, Copy, Debug)]
+pub struct ScopedOperation<'a> {
+    pub owner_id: &'a str,
+    pub role: Role,
+    pub operation: Operation<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScopedClaim<'a> {
+    pub owner_id: &'a str,
+    pub role: Role,
+    pub claim: PhysicalClaim<'a>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RoleLimits {
+    pub calls: Option<u64>,
+    pub tokens: Option<u64>,
+    pub cost_microusd: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScopedPolicy<'a> {
+    pub owner_id: &'a str,
+    pub spend: Policy,
+    pub max_calls: u64,
+    /// Each distinct final-review operation can occupy one required seat.
+    /// Its retries spend calls while leaving the other seats available.
+    pub final_review_seats: u64,
+    pub role_limits: BTreeMap<Role, RoleLimits>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoleCommitment {
+    /// Distinct operations holding an escrow or at least one physical call.
+    pub operations: u64,
+    /// Each physical call counts once. An operation without calls holds one
+    /// slot until a pre-invocation refusal is proven.
+    pub calls: u64,
+    pub tokens: u64,
+    pub cost_microusd: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopedSummary {
+    pub total: Summary,
+    pub by_role: BTreeMap<Role, RoleCommitment>,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dimension {
     pub measured: u64,
@@ -154,7 +218,7 @@ impl Dimension {
         measured: u64,
         reserved: u64,
         reports: u64,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         add(&mut self.measured, measured)?;
         add(&mut self.reports, reports)?;
         let commitment = if !active && known {
@@ -173,7 +237,7 @@ impl Dimension {
         if !known {
             add(&mut self.unknown_operations, 1)?;
         }
-        Ok(())
+        Ok(commitment)
     }
 }
 fn identifier(id: &str) -> bool {
@@ -190,7 +254,13 @@ pub fn project(
     operations: &[Operation<'_>],
     claims: &[PhysicalClaim<'_>],
 ) -> Result<Summary> {
-    calculate(policy, usage, operations, claims.iter().copied())
+    calculate(
+        policy,
+        usage,
+        operations.iter().copied(),
+        claims.iter().copied(),
+        |_, _| Ok(()),
+    )
 }
 /// Tests the complete after-projection, including a fresh retry's own claim.
 /// It never reserves resources, writes an intent or invokes an executor.
@@ -210,17 +280,189 @@ pub fn admit_candidate(
     let after = calculate(
         policy,
         usage,
-        operations,
+        operations.iter().copied(),
         claims.iter().copied().chain([candidate]),
+        |_, _| Ok(()),
     )?;
     policy.check_after(after.commitment())?;
     Ok(after)
 }
+
+impl RoleCommitment {
+    fn accumulate(&mut self, other: Self) -> Result<()> {
+        add(&mut self.operations, other.operations)?;
+        add(&mut self.calls, other.calls)?;
+        add(&mut self.tokens, other.tokens)?;
+        add(&mut self.cost_microusd, other.cost_microusd)
+    }
+}
+
+impl ScopedPolicy<'_> {
+    fn validate(&self) -> Result<()> {
+        if !identifier(self.owner_id) || self.final_review_seats > self.max_calls {
+            return Err(Error::Invalid("invalid owner or final review allowance"));
+        }
+        for cap in self.role_limits.values() {
+            if (cap.tokens.is_some() && self.spend.tokens.is_none())
+                || (cap.cost_microusd.is_some() && self.spend.cost_microusd.is_none())
+            {
+                return Err(Error::Invalid("role limit requires a per-call reservation"));
+            }
+        }
+        // The required seats must fit even before the first operation. Use the
+        // same per-call reservations and role caps as candidate admission.
+        match self.check_after(&ScopedSummary::default()) {
+            Err(Error::Exhausted(_)) => {
+                Err(Error::Invalid("caps cannot fund required final review"))
+            }
+            result => result,
+        }
+    }
+
+    fn check_after(&self, after: &ScopedSummary) -> Result<()> {
+        let review = after
+            .by_role
+            .get(&Role::FinalReview)
+            .copied()
+            .unwrap_or_default();
+        let remaining = self.final_review_seats.saturating_sub(review.operations);
+        let floor = |limit: Option<Limit>| {
+            remaining
+                .checked_mul(limit.map_or(0, |limit| limit.per_call))
+                .ok_or(Error::Overflow)
+        };
+        let allowance = RoleCommitment {
+            calls: remaining,
+            tokens: floor(self.spend.tokens)?,
+            cost_microusd: floor(self.spend.cost_microusd)?,
+            ..Default::default()
+        };
+        let mut total = allowance;
+        for used in after.by_role.values() {
+            total.accumulate(*used)?;
+        }
+        if total.calls > self.max_calls {
+            return Err(Error::Exhausted("calls"));
+        }
+        self.spend.check_after(Commitment {
+            tokens: total.tokens,
+            cost_microusd: total.cost_microusd,
+            conflicts: after.total.conflicts,
+        })?;
+        for (role, cap) in &self.role_limits {
+            let mut used = after.by_role.get(role).copied().unwrap_or_default();
+            if *role == Role::FinalReview {
+                used.accumulate(allowance)?;
+            }
+            for (limit, amount, key) in [
+                (cap.calls, used.calls, "role calls"),
+                (cap.tokens, used.tokens, "role tokens"),
+                (cap.cost_microusd, used.cost_microusd, "role cost_microusd"),
+            ] {
+                if limit.is_some_and(|max| amount > max) {
+                    return Err(Error::Exhausted(key));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Projects one owner's complete operation and claim snapshots. Usage may
+/// cover other owners. Receipts for included operations require an explicit
+/// matching claim because a receipt alone does not attest an owner or role.
+/// A zero-call consultation observation adds no operation or claim of its own.
+/// The returned totals describe current commitments, excluding future seats.
+pub fn project_scoped(
+    policy: &ScopedPolicy<'_>,
+    usage: &Projection,
+    operations: &[ScopedOperation<'_>],
+    claims: &[ScopedClaim<'_>],
+) -> Result<ScopedSummary> {
+    calculate_scoped(policy, usage, operations, claims, None)
+}
+
+/// Checks the hypothetical after-state, including outstanding final-review
+/// seats. An overspend in any role blocks admission, including final review.
+/// Competing candidates must be rechecked against the caller's latest
+/// serialized snapshot.
+pub fn admit_scoped_candidate(
+    policy: &ScopedPolicy<'_>,
+    usage: &Projection,
+    operations: &[ScopedOperation<'_>],
+    claims: &[ScopedClaim<'_>],
+    candidate: ScopedClaim<'_>,
+) -> Result<ScopedSummary> {
+    let after = calculate_scoped(policy, usage, operations, claims, Some(candidate))?;
+    policy.check_after(&after)?;
+    Ok(after)
+}
+
+fn calculate_scoped(
+    policy: &ScopedPolicy<'_>,
+    usage: &Projection,
+    operations: &[ScopedOperation<'_>],
+    claims: &[ScopedClaim<'_>],
+    candidate: Option<ScopedClaim<'_>>,
+) -> Result<ScopedSummary> {
+    policy.validate()?;
+    let mut bindings = BTreeMap::new();
+    for op in operations {
+        if op.owner_id != policy.owner_id {
+            return Err(Error::Conflict);
+        }
+        if bindings.insert(op.operation.id, op).is_some() {
+            return Err(Error::Invalid("duplicate scoped operation identity"));
+        }
+    }
+    let all = claims.iter().copied().chain(candidate);
+    for scoped in all.clone() {
+        let op = bindings
+            .get(scoped.claim.operation_id)
+            .ok_or(Error::Invalid("claim operation is missing"))?;
+        if scoped.owner_id != op.owner_id || scoped.role != op.role {
+            return Err(Error::Conflict);
+        }
+    }
+    if candidate
+        .is_some_and(|c| bindings[c.claim.operation_id].operation.state != OperationState::Active)
+    {
+        return Err(Error::Invalid("candidate operation is not active"));
+    }
+    let recorded: BTreeSet<_> = claims
+        .iter()
+        .map(|s| (s.claim.operation_id, s.claim.call_id))
+        .collect();
+    let mut by_role = BTreeMap::<Role, RoleCommitment>::new();
+    let total = calculate(
+        &policy.spend,
+        usage,
+        operations.iter().map(|s| s.operation),
+        all.map(|s| s.claim),
+        |id, used| {
+            by_role
+                .entry(bindings[id].role)
+                .or_default()
+                .accumulate(used)
+        },
+    )?;
+    for call in &usage.calls {
+        let id = &call.receipt.identity;
+        if bindings.contains_key(id.operation_id.as_str())
+            && !recorded.contains(&(id.operation_id.as_str(), id.call_id.as_str()))
+        {
+            return Err(Error::Invalid("receipt lacks a scoped physical claim"));
+        }
+    }
+    Ok(ScopedSummary { total, by_role })
+}
+
 fn calculate<'a>(
     policy: &Policy,
     usage: &'a Projection,
-    operations: &[Operation<'a>],
+    operations: impl Iterator<Item = Operation<'a>>,
     claims: impl Iterator<Item = PhysicalClaim<'a>>,
+    mut account: impl FnMut(&str, RoleCommitment) -> Result<()>,
 ) -> Result<Summary> {
     policy.validate()?;
     let mut by_operation = BTreeMap::new();
@@ -273,9 +515,14 @@ fn calculate<'a>(
         calls.entry(claim.call_id).or_insert(None);
     }
     let mut summary = Summary::default();
-    for (_, (state, calls)) in by_operation {
+    for (id, (state, calls)) in by_operation {
         add(&mut summary.physical_calls, calls.len() as u64)?;
         let refused = calls.is_empty() && state == OperationState::RefusedBeforeInvocation;
+        let mut commitment = RoleCommitment {
+            operations: u64::from(!refused),
+            calls: (calls.len() as u64).max(u64::from(!refused)),
+            ..Default::default()
+        };
         let active = state == OperationState::Active;
         let complete = refused
             || !calls.is_empty()
@@ -294,9 +541,19 @@ fn calculate<'a>(
             &mut summary.intent_only_calls,
             calls.values().filter(|call| call.is_none()).count() as u64,
         )?;
-        for (limit, dimension, tokens) in [
-            (policy.tokens, &mut summary.tokens, true),
-            (policy.cost_microusd, &mut summary.cost_microusd, false),
+        for (limit, dimension, tokens, committed) in [
+            (
+                policy.tokens,
+                &mut summary.tokens,
+                true,
+                &mut commitment.tokens,
+            ),
+            (
+                policy.cost_microusd,
+                &mut summary.cost_microusd,
+                false,
+                &mut commitment.cost_microusd,
+            ),
         ] {
             let reserve = limit.map_or(0, |limit| limit.per_call);
             let mut measured = 0;
@@ -327,7 +584,7 @@ fn calculate<'a>(
             if calls.is_empty() || active {
                 liability = liability.max(reserve);
             }
-            dimension.observe(
+            *committed = dimension.observe(
                 active,
                 complete && reports == calls.len() as u64,
                 measured,
@@ -335,6 +592,7 @@ fn calculate<'a>(
                 reports,
             )?;
         }
+        account(id, commitment)?;
     }
     Ok(summary)
 }

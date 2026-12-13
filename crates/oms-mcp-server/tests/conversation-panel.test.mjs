@@ -2620,6 +2620,40 @@ test('v35 usage strip reads once after the first screen, shows only recorded win
   assert.equal(p.get('usage-rows').textContent,'No record');assert.match(p.get('usage-strip').getAttribute('aria-label'),/No record/);
 });
 
+test('More Git reports only observed cleanliness and independent upstream counts',async()=>{
+  const cases=[
+    [{},'Git status unconfirmed'],
+    [{dirty:null,ahead:0},'Git status unconfirmed'],
+    [{dirty:'false',ahead:'0',behind:0},'Git status unconfirmed'],
+    [{dirty:0,ahead:0,behind:null},'Git status unconfirmed'],
+    [{available:false,dirty:false},'Git status unconfirmed'],
+    [{available:'true',dirty:false},'Git status unconfirmed'],
+    [{available:undefined,dirty:true},'Git status unconfirmed'],
+    [{dirty:false},'clean'],
+    [{dirty:null,ahead:0,behind:0},'Git status unconfirmed · even with origin/feat'],
+    [{dirty:true,ahead:0,behind:0},'changes · even with origin/feat'],
+    [{dirty:false,ahead:0,behind:0,upstream:null},'clean'],
+    [{dirty:false,ahead:0,behind:0,upstream:' '},'clean'],
+    [{dirty:false,ahead:2,behind:3},'clean · ahead 2 · behind 3'],
+    [{dirty:true,ahead:4},'changes · ahead 4'],
+    [{dirty:false,ahead:-1,behind:2},'clean · behind 2'],
+    [{dirty:true,ahead:1.5,behind:Number.MAX_SAFE_INTEGER+1},'changes'],
+    [{dirty:null,behind:3},'Git status unconfirmed · behind 3','Git 상태 미확인 · 뒤처짐 3'],
+  ];
+  for(const [fields,en,ko] of cases){
+    const f=moreFixture({key:'b'.repeat(64)}),result=f.tools.oms_panel_git_status();
+    result.git={available:true,branch:'feat/<x>',upstream:'origin/feat',...fields};
+    f.tools.oms_panel_git_status=()=>result;
+    const p=await panel(['one','two'],dashboard,{locale:'en',timers:f.timers,tools:f.tools});
+    await p.open('input',{arguments:{project:'one'}});
+    await p.event('more-pr','click');
+    const status=()=>kids(p.get('more-pr-body')).find(e=>e.tagName==='p').textContent;
+    assert.equal(status(),'feat/<x> · '+en,JSON.stringify(fields));
+    if(ko){await choose(p,'ko');assert.equal(status(),'feat/<x> · '+ko);}
+    assert.equal(count(p,'oms_panel_git_status'),1);
+  }
+});
+
 test('v34 More sections read on first expand, sort PRs by failure and join result titles from work',async()=>{
   const state={key:'b'.repeat(64)},f=moreFixture(state),p=await panel(['one','two'],dashboard,{locale:'en',timers:f.timers,tools:f.tools,openLinks:true});
   await p.open('input',{arguments:{project:'one'}});await settle();
@@ -3400,6 +3434,9 @@ test('HP-04 portfolio view renders cards on multi-project catalog, searches safe
   const areaChips=p.get('pf-areas').children;
   assert.ok(areaChips.length>=3);
   assert.doesNotMatch(p.get('pf-list').textContent,/hidden-area|withheld-branch|withheld-goal|withheld-next/);
+  assert.deepEqual([...p.run('portfolioCards.map(c=>c.dirty)')],[true,false,false,null,undefined]);
+  assert.match(p.get('pf-list').textContent,/feat\/auth · changes/);
+  assert.doesNotMatch(p.get('pf-list').textContent,/main · changes/);
   assert.match(p.get('pf-list').textContent,/stale/);
   // Auto-refresh pauses when document is hidden and resumes when visible.
   assert.ok([...jobs.values()].some(j=>j.ms===20000));

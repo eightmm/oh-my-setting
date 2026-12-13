@@ -2573,12 +2573,15 @@ fn settle_review_and_recommend_parity() {
         assert!(out.status.success(), "git {args:?}");
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
+    let put_entry = |mode: &str, oid: &str, path: &str| {
+        let info = format!("{mode},{oid},{path}");
+        staged_git(&["update-index", "--add", "--cacheinfo", &info], None);
+    };
     let tree_with = |entries: &[(&str, &str)]| {
         staged_git(&["read-tree", "HEAD"], None);
         for (path, body) in entries {
             let blob = staged_git(&["hash-object", "-w", "--stdin"], Some(body));
-            let info = format!("100644,{blob},{path}");
-            staged_git(&["update-index", "--add", "--cacheinfo", &info], None);
+            put_entry("100644", &blob, path);
         }
         staged_git(&["write-tree"], None)
     };
@@ -2593,6 +2596,43 @@ fn settle_review_and_recommend_parity() {
         assert_eq!(measured["diff"]["lines"], 1);
         assert_eq!(measured["risk"], risk, "{path}");
         assert_eq!(has_reason(&measured, "protected_change"), risk == "high");
+    }
+
+    // Only index entries change. No link, executable or submodule is checked out.
+    let mode_tree = |base: &str, path: &str, mode: &str, oid: &str| {
+        staged_git(&["read-tree", base], None);
+        put_entry(mode, oid, path);
+        staged_git(&["write-tree"], None)
+    };
+    let readme = staged_git(&["rev-parse", "HEAD:README.md"], None);
+    let commit_oid = staged_git(&["rev-parse", "HEAD"], None);
+    let target = staged_git(&["hash-object", "-w", "--stdin"], Some("missing-target"));
+    let executable = mode_tree("HEAD", "README.md", "100755", &readme);
+    let symlink = mode_tree("HEAD", "docs/link.md", "120000", &target);
+    let retargeted = mode_tree("HEAD", "docs/link.md", "120000", &readme);
+    let gitlink = mode_tree("HEAD", "README.md", "160000", &commit_oid);
+    let protected_mix = mode_tree(&symlink, "Cargo.toml", "100644", &readme);
+    let regular = tree_with(&[("docs/link.md", "new file mode 120000\n")]);
+    for (base, tip, risk) in [
+        ("HEAD", regular.as_str(), "low"),
+        (regular.as_str(), "HEAD", "low"),
+        ("HEAD", &executable, "medium"),
+        ("HEAD", &symlink, "medium"),
+        (regular.as_str(), &symlink, "medium"),
+        (symlink.as_str(), &retargeted, "medium"),
+        (symlink.as_str(), "HEAD", "medium"),
+        ("HEAD", &gitlink, "medium"),
+        ("HEAD", &protected_mix, "high"),
+    ] {
+        let range = format!("{base}..{tip}");
+        let measured = profile(&["implement", "--diff", &range, "--risk", "low"]).1;
+        assert_eq!(measured["diff"]["risk"], risk, "{measured}");
+        assert_eq!(measured["risk"], risk);
+        if tip == executable {
+            assert_eq!(measured["diff"]["lines"], 0);
+        }
+        let declared = profile(&["deterministic", "--diff", &range]).1;
+        assert_eq!(declared["level"], if risk == "low" { "L0" } else { "L6" });
     }
 
     // Ambient and repository Git configuration cannot change measured patch bytes.
@@ -3462,6 +3502,7 @@ fn teams_are_read_only_and_keep_unknown_evidence_and_stable_ids() {
             .env("OMS_TEAM_VIEW_CHILD", "1")
             .env("OMS_HARNESS_CHILD", "1")
             .env("OMS_HARNESS_DELEGATE_DEPTH", "1")
+            .env_remove("OMS_STATE_REPO")
             .env_remove("OMS_PANEL_READER_BOARD")
             .status()
             .unwrap();
