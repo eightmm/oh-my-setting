@@ -408,6 +408,11 @@ mod tests {
     }
     #[test]
     fn read_only_sources_keep_errors_absence_and_scope_visible() {
+        if crate::dispatch::rerun_without_repo_overrides(
+            "teams::tests::read_only_sources_keep_errors_absence_and_scope_visible",
+        ) {
+            return;
+        }
         struct Host {
             bad: bool,
             calls: Cell<usize>,
