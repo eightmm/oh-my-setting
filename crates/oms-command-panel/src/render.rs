@@ -7204,16 +7204,13 @@ fn receipt_token_details(
             )
         })
     };
-    let retained = if receipt["last_observed"] == true {
-        " · last observed"
-    } else {
-        ""
-    };
-    let overflow = if reported == calls && receipt["total"].is_null() {
-        " · sum unavailable"
-    } else {
-        ""
-    };
+    let mut fields = vec![format!("{reported}/{calls} call totals")];
+    if reported == calls && receipt["total"].is_null() {
+        fields.push("sum unavailable".into());
+    }
+    if receipt["last_observed"] == true {
+        fields.push("last observed".into());
+    }
     let grouped = providers
         .values()
         .any(|row| !rows(&row["launch_accounts"]).is_empty());
@@ -7222,20 +7219,39 @@ fn receipt_token_details(
     } else {
         "Receipts"
     };
-    let Some(coverage) = line(
-        heading,
-        format!("{reported}/{calls} call totals{overflow}{retained}"),
-    )
-    .or_else(|| {
-        grouped
-            .then(|| {
-                let last = if retained.is_empty() { "" } else { " last" };
-                line(heading, format!("{reported}/{calls} totals{last}"))
-            })
-            .flatten()
-    }) else {
-        return Vec::new();
+    let wrapped = |text: &str, style| {
+        wrap_words(text, inner_width).into_iter().map(move |part| {
+            card_row_lr(
+                vec![Span::raw(part, inner_width, Some(style))],
+                vec![],
+                columns,
+                use_cards,
+                None,
+                colored,
+            )
+        })
     };
+    let mut out = Vec::new();
+    if let Some(coverage) = line(heading, fields.join(" · ")) {
+        out.push(coverage);
+    } else if grouped {
+        fields[0] = format!("{reported}/{calls} totals");
+        let compact = fields.join(" · ");
+        if let Some(coverage) = line(heading, compact.clone()) {
+            out.push(coverage);
+        } else {
+            out.extend(wrapped(heading, SGR_MUTED));
+            if width(&compact) <= inner_width {
+                out.extend(wrapped(&compact, SGR_TEXT));
+            } else {
+                for field in fields {
+                    out.extend(wrapped(&field, SGR_TEXT));
+                }
+            }
+        }
+    } else {
+        return out;
+    }
     let count = |components: &Value, field: &str, partial: Option<&str>| {
         if let Some(n) = components[field].as_u64() {
             return n.to_string();
@@ -7249,31 +7265,49 @@ fn receipt_token_details(
             _ => "?".into(),
         }
     };
-    let mut out = vec![coverage];
+    let push_pair = |out: &mut Vec<String>, left: String, right: String| {
+        if let Some(row) = line(&left, right.clone()) {
+            out.push(row);
+        } else {
+            out.extend(wrapped(&left, SGR_TEXT));
+            out.extend(wrapped(&right, SGR_TEXT));
+        }
+    };
     for (provider, components) in providers {
         let provider = match provider.as_str() {
             "codex" => "Codex",
             "claude" => "Claude",
             "antigravity" | "agy" => "AGY",
+            other if grouped && !oms_command_peer::storage::identifier(other) => "?",
             other => other,
         };
         let accounts = rows(&components["launch_accounts"]);
         if accounts.is_empty() {
+            let counts = |partial| {
+                ["input", "output", "cache_read", "cache_write"]
+                    .map(|field| count(components, field, partial))
+            };
             let row = |partial, compact| {
-                let [input, output, read, write] = ["input", "output", "cache_read", "cache_write"]
-                    .map(|field| count(components, field, partial));
+                let [input, output, read, write] = counts(partial);
                 if compact {
                     format!("In {input} Out {output} Read {read} Write {write}")
                 } else {
                     format!("In {input} · Out {output} · Cache read {read} · Write {write}")
                 }
             };
-            out.extend(
-                line(provider, row(Some("partial "), false))
-                    .or_else(|| line(provider, row(Some("p"), false)))
-                    .or_else(|| line(provider, row(Some("p"), true)))
-                    .or_else(|| line(provider, row(None, true))),
-            );
+            if let Some(row) = line(provider, row(Some("partial "), false))
+                .or_else(|| line(provider, row(Some("p"), false)))
+                .or_else(|| line(provider, row(Some("p"), true)))
+            {
+                out.push(row);
+            } else if grouped {
+                out.extend(wrapped(provider, SGR_MUTED));
+                let [input, output, read, write] = counts(Some("p"));
+                push_pair(&mut out, format!("In {input}"), format!("Out {output}"));
+                push_pair(&mut out, format!("Read {read}"), format!("Write {write}"));
+            } else {
+                out.extend(line(provider, row(None, true)));
+            }
             continue;
         }
         for account in accounts {
@@ -7294,19 +7328,23 @@ fn receipt_token_details(
             let full = format!(
                 "In {input} · Out {output} · Cache {read}/{write} · Rsn {reasoning} · Total {total}"
             );
-            if let Some(row) = line(&label, full.clone()) {
+            if let Some(row) = line(&label, full) {
                 out.push(row);
                 continue;
             }
             let compact =
                 format!("In {input} Out {output} R{read} W{write} Rsn{reasoning} T{total}");
-            if let Some(row) = line(&label, compact.clone()) {
+            if let Some(row) = line(&label, compact) {
                 out.push(row);
                 continue;
             }
-            // Keep the exact alias and counter names when both cannot fit one line.
-            for row in wrap(&format!("{label} · {full}"), inner_width.max(1)) {
-                out.extend(line(&row, String::new()));
+            out.extend(wrapped(&label, SGR_MUTED));
+            for (left, right) in [
+                (format!("In {input}"), format!("Out {output}")),
+                (format!("Read {read}"), format!("Write {write}")),
+                (format!("Rsn {reasoning}"), format!("Total {total}")),
+            ] {
+                push_pair(&mut out, left, right);
             }
         }
     }
@@ -7917,15 +7955,61 @@ pub fn teams(report: &Value, columns: usize) -> String {
     wrap(&safe, columns).join("\n") + "\n"
 }
 
+fn current_result_lines(row: &Value, columns: usize) -> Vec<String> {
+    if row["native_assignment"].is_object() {
+        return Vec::new();
+    }
+    fn fact(field: &Value) -> Option<&str> {
+        let s = field.as_str()?.trim();
+        (!s.is_empty()
+            && s.len() <= 160
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" _-(),;".contains(&b)))
+        .then_some(s)
+    }
+    let mut lines = Vec::new();
+    if let Some(state) = fact(&row["representative_state"]) {
+        lines.extend(wrap_words(&format!("Current {state}"), columns));
+    }
+    let stages = [
+        ("Implement", "implement"),
+        ("Verify", "verify"),
+        ("Review", "review"),
+        ("Main", "main_decision"),
+    ]
+    .into_iter()
+    .filter_map(|(label, key)| fact(&row["stages"][key]["state"]).map(|s| format!("{label} {s}")))
+    .collect::<Vec<_>>();
+    let together = stages.join(" · ");
+    if !together.is_empty() && width(&together) <= columns {
+        lines.push(together);
+    } else {
+        for stage in stages {
+            lines.extend(wrap_words(&stage, columns));
+        }
+    }
+    if let Some(next) = fact(&row["next_action"]).filter(|s| *s != "none") {
+        lines.extend(wrap_words(&format!("Next {next}"), columns));
+    }
+    lines
+}
+
 pub fn results(report: &Value, columns: usize) -> String {
     let mut lines = vec!["OMS · Results".into(), "─".repeat(columns.clamp(12, 60))];
     for row in rows(&report["rows"]) {
-        lines.push(format!(
-            "■ {} · {} · {}",
-            text(row, "task_id"),
-            text(row, "outcome"),
-            text(row, "title")
-        ));
+        let current = current_result_lines(row, columns);
+        let has_current = !current.is_empty();
+        let details = |item: &Value, keys: [&str; 3], extra: Option<&str>| {
+            keys.map(|k| text(item, k))
+                .into_iter()
+                .filter(|s| !has_current || !s.trim().is_empty())
+                .chain(extra)
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        let title = details(row, ["task_id", "outcome", "title"], None);
+        lines.push(format!("■ {title}"));
+        lines.extend(current);
         if let Some(issue) = row["issue"].as_str().filter(|v| !v.is_empty()) {
             lines.extend(wrap(issue, columns));
         }
@@ -7937,13 +8021,29 @@ pub fn results(report: &Value, columns: usize) -> String {
         if row["answer_truncated"] == true {
             lines.push("... (answer truncated)".into());
         }
-        for call in rows(&row["calls"]) {
-            lines.push(format!(
-                "  ├─ {} · {} · {}",
-                text(call, "kind"),
-                text(call, "selected_model"),
-                text(call, "reason_code")
-            ));
+        let result_summary = row["result"]["summary"]
+            .as_str()
+            .filter(|s| !s.is_empty() && row["summary"].as_str() != Some(s));
+        let calls = rows(&row["calls"]);
+        if has_current {
+            if let Some(summary) = result_summary {
+                lines.extend(wrap(summary, columns));
+            }
+            if !calls.is_empty() {
+                lines.push("Call history".into());
+            }
+        }
+        for call in calls {
+            let exit = call["exit"]
+                .as_i64()
+                .filter(|_| has_current)
+                .map(|n| format!("exit {n}"));
+            let header = details(
+                call,
+                ["kind", "selected_model", "reason_code"],
+                exit.as_deref(),
+            );
+            lines.push(format!("  ├─ {header}"));
             for key in ["answer", "answer_excerpt", "summary"] {
                 if let Some(value) = call[key].as_str().filter(|v| !v.is_empty()) {
                     lines.extend(wrap(value, columns));
@@ -7954,9 +8054,7 @@ pub fn results(report: &Value, columns: usize) -> String {
                 lines.push("  ... (answer truncated)".into());
             }
         }
-        if let Some(summary) = row["result"]["summary"].as_str().filter(|v| !v.is_empty())
-            && row["summary"].as_str() != Some(summary)
-        {
+        if let Some(summary) = result_summary.filter(|_| !has_current) {
             lines.extend(wrap(summary, columns));
         }
         let entry = &row["native_assignment"];
@@ -13820,9 +13918,95 @@ mod tests {
             "{narrow:?}"
         );
         assert!(narrow.iter().all(|row| width(row) <= 43));
+        assert!(narrow.join("\n").contains("sum unavailable"), "{narrow:?}");
+        let mut retained = report.clone();
+        retained["collection"] = json!({"ok":true,"pending":true});
+        let receipts = &mut retained["board_receipt_tokens"]["cmp-1"];
+        receipts["calls"] = json!(3);
+        receipts["reported"] = json!(3);
+        let accounts = &mut receipts["providers"]["codex"]["launch_accounts"];
+        accounts[0]["reasoning"] = json!(0);
+        accounts[0]["total"] = json!(u64::MAX);
+        accounts[1]["total"] = json!(1);
+        accounts[1]["reported"]["total"] = json!(2);
+        accounts[1]["reported"]["reasoning"] = json!(1);
+        for columns in [28, 32, 40, 44, 52, 53, 60, 68, 69, 80] {
+            for colored in [false, true] {
+                let rows = frame_styled(&retained, &nav, columns, 32, &read, colored, true);
+                assert_eq!(rows.len(), 32);
+                let rows: Vec<_> = rows.iter().map(|row| strip_sgr(row)).collect();
+                assert!(rows.iter().all(|row| width(row) <= columns), "{rows:?}");
+                let detail = rows.join("\n");
+                let (_, coverage) = detail.split_once("Launch receipts").expect(&detail);
+                let (coverage, accounts) = coverage.split_once("Codex @seat-a").expect(&detail);
+                for label in ["3/3", "sum unavailable", "last observed"] {
+                    assert!(coverage.contains(label), "{columns}: {detail}");
+                }
+                for row in coverage.lines().map(|s| s.trim_matches(['│', ' '])) {
+                    for status in ["sum unavailable", "last observed"] {
+                        if row.contains(status) {
+                            assert!(row.split(" · ").any(|part| part == status), "{row}");
+                        }
+                    }
+                    assert!(!row.ends_with("last"), "{row}");
+                }
+                let (seat, unknown) = accounts.split_once("Codex @?").expect(&detail);
+                if matches!(columns, 68 | 69) {
+                    assert!(
+                        seat.contains("In 0 Out 0 R0 W? Rsn0 T18446744073709551615"),
+                        "{columns}: {detail}"
+                    );
+                } else {
+                    for label in ["In 0", "Rsn 0", "Total 18446744073709551615"] {
+                        assert!(seat.contains(label), "{columns}: {detail}");
+                    }
+                }
+                assert!(unknown.contains("In p1/2"), "{columns}: {detail}");
+                assert!(
+                    unknown.contains("Rsn p1/2") || unknown.contains("Rsnp1/2"),
+                    "{columns}: {detail}"
+                );
+            }
+        }
+        let mut mixed = retained.clone();
+        let receipts = &mut mixed["board_receipt_tokens"]["cmp-1"];
+        receipts["calls"] = json!(5);
+        receipts["reported"] = json!(5);
+        receipts["providers"]["claude"] = json!({
+            "input":17, "output":null, "cache_read":0, "cache_write":null,
+            "calls":2, "reported":{"output":1}
+        });
+        for colored in [false, true] {
+            let rows = frame_styled(&mixed, &nav, 28, 32, &read, colored, true);
+            let detail = rows
+                .iter()
+                .map(|row| strip_sgr(row))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let (_, providers) = detail.split_once("Launch receipts").expect(&detail);
+            let (_, legacy) = providers.split_once("Claude").expect(&detail);
+            let (counters, _) = legacy.split_once("Participant").expect(&detail);
+            for label in ["In 17", "Out p1/2", "Read 0", "Write ?"] {
+                assert!(counters.contains(label), "{detail}");
+            }
+        }
+        let providers = &mut retained["board_receipt_tokens"]["cmp-1"]["providers"];
+        let mut groups = providers.as_object_mut().unwrap().remove("codex").unwrap();
+        groups["launch_accounts"][0]["alias"] = json!("west-launch-account-012345");
+        groups["launch_accounts"][1]["alias"] = json!("invalid/alias");
+        providers["invalid/provider"] = groups;
+        let detail = frame(&retained, &nav, 28, 32, &read).join("\n");
+        assert!(detail.contains("@west-launch-account-012345"), "{detail}");
+        assert!(detail.contains("? @?"), "{detail}");
+        assert!(!detail.contains("invalid/"), "{detail}");
         report["board_receipt_tokens"]["cmp-1"]["total"] = json!(0);
         let detail = frame(&report, &nav, 80, 13, &read).join("\n");
         assert!(detail.contains("0 · Receipts"), "{detail}");
+        let detail = frame(&report, &nav, 28, 32, &read).join("\n");
+        assert!(
+            detail.contains("0 · Receipts") && !detail.contains("sum unavailable"),
+            "{detail}"
+        );
         report
             .as_object_mut()
             .unwrap()
@@ -14452,6 +14636,16 @@ mod tests {
         reported["native_assignment"]["verification"] = "unverified".into();
         reported["native_assignment"]["next_action"] =
             json!({"reason":"Reconcile the exact retained result digest"});
+        let typed = results(&json!({"rows":[reported.clone()]}), 140);
+        reported["stages"] = json!({"main_decision":{"state":"pending"}});
+        reported["representative_state"] = "pending".into();
+        for next in [
+            "record main decision",
+            "Reconcile the exact retained result digest",
+        ] {
+            reported["next_action"] = next.into();
+            assert_eq!(results(&json!({"rows":[reported.clone()]}), 140), typed);
+        }
         for columns in [32, 56, 160] {
             let shown = results(&json!({"rows":[reported.clone()]}), columns);
             assert!(shown.lines().all(|line| width(line) <= columns), "{shown}");
@@ -14503,6 +14697,77 @@ mod tests {
                 let compact: String = fact.chars().filter(|c| !c.is_whitespace()).collect();
                 assert!(joined.contains(&compact), "{fact}: {shown}");
             }
+        }
+    }
+
+    #[test]
+    fn ordinary_results_show_current_stages_before_call_history() {
+        let mut row = json!({
+            "task_id":"repair", "outcome":null, "title":"Repair",
+            "stages":{"implement":{"state":"passed","exit":0}, "verify":{"state":"passed"},
+                "review":{"state":"not_run"}, "main_decision":{"state":"pending"}},
+            "representative_state":"pending", "next_action":"review current candidate",
+            "summary":"Repair returned", "result":{"summary":"Result note"}, "calls":[
+                {"kind":"review","answer":"GATE failed","superseded":true},
+                {"kind":"delegate","exit":0,"answer":"New patch returned"}]
+        });
+        for (review, next) in [
+            ("not_run", "review current candidate"),
+            ("passed", "record main decision"),
+        ] {
+            row["stages"]["review"]["state"] = review.into();
+            row["next_action"] = next.into();
+            for columns in [28, 140] {
+                let shown = results(&json!({"rows":[row.clone()]}), columns);
+                assert!(shown.lines().all(|line| width(line) <= columns), "{shown}");
+                let (current, history) = shown.split_once("Call history\n").expect(&shown);
+                let facts = current.split_whitespace().collect::<Vec<_>>().join(" ");
+                for fact in [
+                    "■ repair · Repair",
+                    "Current pending",
+                    "Implement passed",
+                    "Verify passed",
+                    &format!("Review {review}"),
+                    "Main pending",
+                    &format!("Next {next}"),
+                    "Repair returned",
+                    "Result note",
+                ] {
+                    assert!(facts.contains(fact), "{fact} in {shown}");
+                }
+                assert!(!current.contains("GATE") && !current.contains("accepted"));
+                assert!(history.contains("├─ review\nGATE failed"));
+                assert!(history.contains("├─ delegate · exit 0\nNew patch returned"));
+            }
+        }
+        for decision in ["accepted", "rejected"] {
+            row["outcome"] = decision.into();
+            row["stages"]["main_decision"]["state"] = decision.into();
+            row["representative_state"] = format!("main_decision {decision}").into();
+            row["next_action"] = "none".into();
+            let shown = results(&json!({"rows":[row.clone()]}), 140);
+            assert!(shown.contains(&format!("Main {decision}")));
+            assert!(shown.contains(&format!("Current main_decision {decision}")));
+            assert!(!shown.contains("Next"));
+        }
+        let partial = json!({"task_id":"partial","representative_state":{"path":"/private/report"},
+            "stages":{"implement":{"state":"unknown","attempt_id":"/private/attempt"},
+                "verify":{"state":0}, "review":{"state":""}, "main_decision":{"state":"pending\n\u{1b}[2J/private"}},
+            "next_action":"$(touch /private/file)"});
+        let shown = results(&json!({"rows":[partial]}), 30);
+        assert!(shown.contains("Implement unknown"), "{shown}");
+        for omitted in [
+            "Verify",
+            "Review",
+            "Main",
+            "Current",
+            "Next",
+            "private",
+            "touch",
+            "\x1b",
+            "Call history",
+        ] {
+            assert!(!shown.contains(omitted), "{omitted} in {shown}");
         }
     }
 

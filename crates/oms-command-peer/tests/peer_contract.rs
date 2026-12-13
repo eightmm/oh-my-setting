@@ -52,12 +52,16 @@ fn isolated(name: &str, body: impl FnOnce()) {
 struct Repo(PathBuf);
 impl Repo {
     fn new() -> Self {
+        Self::with_mode(0o777)
+    }
+    fn with_mode(mode: u32) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
         let path = std::env::temp_dir().join(format!(
             "oms-contract-{}-{}",
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir(&path).unwrap();
+        fs::DirBuilder::new().mode(mode).create(&path).unwrap();
         let repo = Self(path.canonicalize().unwrap());
         repo.git(&["init", "-q"]);
         repo
@@ -155,7 +159,7 @@ fn provider_isolated_inner(
         }
         return;
     }
-    let fixture = Repo::new();
+    let fixture = Repo::with_mode(if layout == "private" { 0o700 } else { 0o777 });
     for bin in PROVIDER_BINS {
         executable_fixture(&fixture, &format!("bin/{bin}"));
     }
@@ -498,15 +502,49 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
         ));
         return;
     }
+    if std::env::var(CHILD_ENV).as_deref() == Ok(NAME) {
+        managed_consult_scenario(
+            NAME,
+            source,
+            NONCE,
+            &std::env::var("OMS_TEST_CONSULT_SCENARIO").unwrap(),
+        );
+    } else {
+        for scenario in [
+            "native-error",
+            "account",
+            "checked-base",
+            "admission",
+            "exit",
+            "incomplete",
+            "worktree-drift",
+            "oversized",
+            "redacted",
+            "stale",
+            "busy",
+            "drift",
+            "recovery",
+        ] {
+            managed_consult_scenario(NAME, source, NONCE, scenario);
+        }
+    }
+}
+
+fn managed_consult_scenario(name: &str, source: &Path, nonce: &str, scenario: &str) {
     provider_isolated_with_env(
-        NAME,
+        name,
         "private",
         &[
             ("OMS_AUTOPILOT_OWNER_ID", "owner_fixture"),
             // A leaked copy of the nonce in the environment is not authority.
-            ("OMS_CONSULT_CAPABILITY", NONCE),
+            ("OMS_CONSULT_CAPABILITY", nonce),
             // An ordinary consult from the writer's own provider.
             ("OMS_AGENT", "codex"),
+            ("OMS_TEST_CONSULT_SCENARIO", scenario),
+            (
+                "OMS_LOCK_TIMEOUT",
+                if scenario == "busy" { "1" } else { "300" },
+            ),
         ],
         || {
             let repo = provider_repo();
@@ -531,6 +569,125 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                 )),
                 ..Default::default()
             };
+            struct MoveTask<'a> {
+                repo: &'a Repo,
+                scenario: &'a str,
+                first: AtomicBool,
+                probe: &'a ProviderProbe,
+                writer: Mutex<Option<oms_lock::Guard>>,
+                grant: std::sync::OnceLock<PathBuf>,
+                charged: std::sync::OnceLock<Vec<u8>>,
+            }
+            impl Executor for MoveTask<'_> {
+                fn with_physical_contract(
+                    &self,
+                    attempt: &oms_command_peer::process::PhysicalAttempt<'_>,
+                    deadline: std::time::Instant,
+                    stop: &AtomicBool,
+                    register: oms_command_peer::process::RegisterPhysical<'_>,
+                ) -> oms_command_peer::Result<()> {
+                    if self.scenario == "admission" && self.first.swap(false, Ordering::SeqCst) {
+                        return Err(oms_command_peer::Error::new(
+                            75,
+                            "fixture admission refused",
+                        ));
+                    }
+                    self.probe
+                        .with_physical_contract(attempt, deadline, stop, register)
+                }
+
+                fn execute(
+                    &self,
+                    request: Invocation,
+                    stop: &AtomicBool,
+                ) -> oms_command_peer::Result<Completed> {
+                    let move_task = || {
+                        let path = self.repo.0.join(".oms/plan/tasks.json");
+                        let mut plan: serde_json::Value =
+                            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                        plan["tasks"]["task"]["summary"] = "moved during invocation".into();
+                        fs::write(path, serde_json::to_vec(&plan).unwrap()).unwrap();
+                    };
+                    if self.scenario == "stale"
+                        && request.argv.iter().any(|a| a == "worktree")
+                        && request.argv.iter().any(|a| a == "add")
+                        && self.first.swap(false, Ordering::SeqCst)
+                    {
+                        move_task();
+                    }
+                    if request.argv[0] != "git" && self.first.swap(false, Ordering::SeqCst) {
+                        self.charged
+                            .set(fs::read(self.grant.get().unwrap()).unwrap())
+                            .unwrap();
+                        match self.scenario {
+                            "exit" | "incomplete" => {
+                                self.probe.execute(request.clone(), stop)?;
+                                let mut child = request;
+                                if self.scenario == "exit" {
+                                    child.argv = args(&["/bin/sh", "-c", "exit 124"]);
+                                } else {
+                                    child.argv = args(&["/bin/sh", "-c", "exec sleep 10"]);
+                                    child.timeout = Duration::from_millis(100);
+                                }
+                                let done = Native.execute(child, stop)?;
+                                assert_eq!(done.code, 124);
+                                assert_eq!(done.complete, self.scenario == "exit");
+                                return Ok(done);
+                            }
+                            "worktree-drift" => {
+                                fs::write(request.cwd.join("tracked.txt"), "unexpected edit")
+                                    .unwrap();
+                                return self.probe.execute(request, stop);
+                            }
+                            "native-error" => {
+                                let mut result = self.probe.execute(request, stop)?;
+                                result.stdout = br#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"private diagnostic"}"#.to_vec();
+                                return Ok(result);
+                            }
+                            "oversized" | "redacted" => {
+                                let mut result = self.probe.execute(request, stop)?;
+                                let answer = if self.scenario == "oversized" {
+                                    vec![b'x'; 16 * 1024 + 1]
+                                } else {
+                                    concat!("Use /ho", "me/fixture/private").as_bytes().to_vec()
+                                };
+                                result.stdout = native_provider_answer("claude".as_ref(), &answer);
+                                return Ok(result);
+                            }
+                            "drift" => {
+                                move_task();
+                                return self.probe.execute(request, stop);
+                            }
+                            _ => {}
+                        }
+                        let path = self.repo.0.join(".oms/plan/tasks.json");
+                        let lock = oms_lock::Lock::for_file(
+                            &path,
+                            oms_lock::Settings::from_env().unwrap(),
+                        )
+                        .unwrap();
+                        *self.writer.lock().unwrap() = Some(lock.acquire(None).unwrap());
+                        if self.scenario == "recovery" {
+                            move_task();
+                        }
+                    } else if request.argv[0] != "git" {
+                        let mut done = self.probe.execute(request, stop)?;
+                        done.stdout =
+                            native_provider_answer("claude".as_ref(), b"Use the second file.");
+                        return Ok(done);
+                    }
+                    self.probe.execute(request, stop)
+                }
+            }
+            let moving = MoveTask {
+                repo: &repo,
+                scenario,
+                first: AtomicBool::new(true),
+                probe: &probe,
+                writer: Mutex::new(None),
+                grant: Default::default(),
+                charged: Default::default(),
+            };
             let run = |argv: &[&str]| {
                 oms_command_peer::run_with_executor(
                     "consult",
@@ -538,7 +695,7 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                     &repo.0,
                     source,
                     &STOP,
-                    &probe,
+                    &moving,
                 )
             };
             let status = || {
@@ -551,7 +708,7 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                 .open("/dev/ptmx")
                 .unwrap();
             let granted = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--nocapture"])
+                .args(["--exact", name, "--nocapture"])
                 .stdin(terminal)
                 .env("OMS_TEST_GRANT_CHECKOUT", &repo.0)
                 .env_remove("OMS_AGENT")
@@ -605,7 +762,7 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                     .write_all(&serde_json::to_vec(&record).unwrap())
                     .unwrap();
             };
-            let capability = |id: &str, revision: &str| capability_for(id, revision, NONCE);
+            let capability = |id: &str, revision: &str| capability_for(id, revision, nonce);
             // The owner hands the nonce to the service only on its stdin pipe.
             let call_as = |nonce: &str, id: &str, prompt: &str, grant: &str, writer: &str| {
                 let (read, write) = rustix::pipe::pipe().unwrap();
@@ -630,7 +787,7 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                 ])
             };
             let call = |id: &str, prompt: &str, grant: &str, writer: &str| {
-                call_as(NONCE, id, prompt, grant, writer)
+                call_as(nonce, id, prompt, grant, writer)
             };
             let managed = |id: &str, prompt: &str, grant: &str, writer: &str| {
                 capability(id, &revision());
@@ -730,14 +887,14 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
             let intact = fs::read(&foreign).unwrap();
             refused("mwc_m1", "Which lock?", &grant, "codex");
             assert_eq!(fs::read(&foreign).unwrap(), intact);
-            let record = record_for(NONCE);
+            let record = record_for(nonce);
             // The matching nonce in the service's environment, with nothing
             // on its stdin, opens nothing either.
             capability("mwc_m1", &revision());
             let intact = fs::read(&record).unwrap();
             assert_eq!(
                 std::env::var("OMS_CONSULT_CAPABILITY").as_deref(),
-                Ok(NONCE)
+                Ok(nonce)
             );
             let (code, _, _) = call_as("", "mwc_m1", "Which lock?", &grant, "codex");
             assert_ne!(code, 0);
@@ -774,6 +931,7 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                 .find(|path| path.extension().is_some_and(|ext| ext == "json"))
                 .unwrap();
             fs::set_permissions(&grant_file, fs::Permissions::from_mode(0o000)).unwrap();
+            moving.grant.set(grant_file.clone()).unwrap();
             let blind = managed("mwc_m0", "Which lock?", &grant, "claude");
             fs::set_permissions(&grant_file, fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(blind["status"], "unknown", "{blind}");
@@ -805,9 +963,17 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                 String::from_utf8_lossy(&err)
             );
             assert_eq!((calls(), status()["charged"].as_u64()), (0, Some(0)));
-            // A task that moves while the call waits for the dispatch lock is
-            // held before any charge, never answered under the old binding.
-            {
+            let deadline = || {
+                std::time::Instant::now()
+                    + Duration::from_secs(
+                        std::env::var("OMS_TEST_CALL_TIMEOUT")
+                            .ok()
+                            .and_then(|n| n.parse().ok())
+                            .unwrap_or(30),
+                    )
+            };
+            // Cancellation and task drift before the charge both leave the request unspent.
+            for interrupt in [true, false] {
                 let tasks = fs::read(repo.0.join(".oms/plan/tasks.json")).unwrap();
                 capability("mwc_m1", &revision());
                 let mut settings = oms_lock::Settings::from_env().unwrap();
@@ -825,13 +991,7 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                     .acquire(None)
                     .unwrap();
                     let worker = scope.spawn(|| call("mwc_m1", "Which lock?", &grant, "codex"));
-                    let bound = std::time::Instant::now()
-                        + Duration::from_secs(
-                            std::env::var("OMS_TEST_CALL_TIMEOUT")
-                                .ok()
-                                .and_then(|n| n.parse().ok())
-                                .unwrap_or(30),
-                        );
+                    let bound = deadline();
                     // The capability is consumed just before the lock wait.
                     while record.exists() {
                         assert!(
@@ -840,25 +1000,225 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                         );
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    let mut plan: serde_json::Value = serde_json::from_slice(&tasks).unwrap();
-                    plan["tasks"]["task"]["summary"] = "moved".into();
-                    repo.write(".oms/plan/tasks.json", serde_json::to_vec(&plan).unwrap());
+                    if interrupt {
+                        STOP.store(true, Ordering::Release);
+                    } else {
+                        let mut plan: serde_json::Value = serde_json::from_slice(&tasks).unwrap();
+                        plan["tasks"]["task"]["summary"] = "moved".into();
+                        repo.write(".oms/plan/tasks.json", serde_json::to_vec(&plan).unwrap());
+                    }
                     drop(lock);
                     worker.join().unwrap()
                 });
+                STOP.store(false, Ordering::Release);
                 repo.write(".oms/plan/tasks.json", tasks);
                 let held: serde_json::Value = serde_json::from_slice(&success(held)).unwrap();
-                assert_eq!(held["status"], "held", "{held}");
-                assert!(
-                    held["text"]
-                        .as_str()
-                        .unwrap()
-                        .contains("revision, lease or epoch")
+                assert_eq!(
+                    held["status"],
+                    if interrupt { "declined" } else { "held" },
+                    "{held}"
                 );
+                assert!(held["operation_id"].is_null());
+                if !interrupt {
+                    assert!(
+                        held["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("revision, lease or epoch")
+                    );
+                }
                 assert_eq!((calls(), status()["charged"].as_u64()), (0, Some(0)));
             }
+            let tasks = fs::read(repo.0.join(".oms/plan/tasks.json")).unwrap();
+            if scenario != "recovery" {
+                let registry = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap())
+                    .join("oh-my-setting/provider-accounts.json");
+                if scenario == "account" {
+                    fs::write(&registry, b"invalid fixture registry").unwrap();
+                }
+                if scenario == "checked-base" {
+                    rows.iter_mut()
+                        .find(|row| row["request_id"] == "mwc_m1")
+                        .unwrap()["base_sha"] = "0".repeat(40).into();
+                    progress(&rows);
+                }
+                let first = managed("mwc_m1", "Which lock?", &grant, "codex");
+                drop(moving.writer.lock().unwrap().take());
+                let delivery_blocked = matches!(scenario, "busy" | "drift");
+                let uncertain = matches!(scenario, "incomplete" | "worktree-drift");
+                let without_attempt = matches!(scenario, "account" | "checked-base");
+                let refused = without_attempt || scenario == "admission";
+                let launches = usize::from(!refused && scenario != "stale");
+                if scenario == "account" {
+                    fs::remove_file(registry).unwrap();
+                }
+                if without_attempt {
+                    moving.first.store(false, Ordering::SeqCst);
+                }
+                let op = first["operation_id"].as_str().unwrap();
+                assert_eq!(
+                    first["status"],
+                    if uncertain || delivery_blocked {
+                        "unknown"
+                    } else {
+                        "failed"
+                    },
+                    "{scenario}: {first}"
+                );
+                assert_eq!(calls(), launches);
+                assert_eq!(status()["charged"], 1);
+                if scenario == "stale" {
+                    let moved = managed("mwc_m1", "Which lock?", &grant, "codex");
+                    assert_eq!(moved["status"], "unknown");
+                    assert_eq!(moved["operation_id"], op);
+                    assert_eq!(calls(), 0);
+                }
+                if !delivery_blocked {
+                    repo.write(".oms/plan/tasks.json", &tasks);
+                    let replay = managed("mwc_m1", "Which lock?", &grant, "codex");
+                    assert_eq!(replay["status"], first["status"], "{scenario}: {replay}");
+                    assert_eq!(replay["operation_id"], op);
+                    assert_eq!(calls(), launches);
+                }
+                let record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&grant_file).unwrap()).unwrap();
+                if !uncertain && !delivery_blocked {
+                    assert_eq!(first["text"], "");
+                    assert_eq!(status()["pending"], 0);
+                    let failed = &record["calls"][0]["result"];
+                    assert_eq!(
+                        failed["attempt_id"].as_str().unwrap().is_empty(),
+                        without_attempt
+                    );
+                    assert_ne!(failed["code"], 0);
+                    let reason = match scenario {
+                        "stale" => "Plan changed before provider launch",
+                        "exit" => "provider exited unsuccessfully",
+                        _ if refused => "consultation refused before provider launch",
+                        _ => "provider completed without a shareable answer",
+                    };
+                    assert_eq!(failed["text"], reason);
+                    assert!(record["calls"][0]["result_sha256"].is_string());
+                }
+                let mut second = reserved("mwc_next", "Which file?", &grant, "codex");
+                second["repair_operation_id"] = "op_next".into();
+                let mut next_eligible = eligible.clone();
+                next_eligible["repair_operation_id"] = "op_next".into();
+                rows.extend([next_eligible, second]);
+                rows.push(serde_json::json!({"kind":"autopilot-candidate-consult-settled","owner_id":"owner_fixture",
+                    "decision":if uncertain || delivery_blocked { "spent" } else { "failed" },"request_id":"mwc_m1",
+                    "grant_id":grant,"grant_store":store,"peer_operation_id":op,"repair_operation_id":"op_repair",
+                    "task_id":"task","lease_id":"lease","lease_epoch":3}));
+                if delivery_blocked {
+                    assert_eq!(status()["pending"], 1);
+                    assert!(record["calls"][0]["published"].is_object());
+                    let mut crossed = rows.clone();
+                    crossed.last_mut().unwrap()["peer_operation_id"] =
+                        format!("op_{}", "b".repeat(32)).into();
+                    progress(&crossed);
+                    assert_eq!(
+                        managed("mwc_next", "Which file?", &grant, "codex")["status"],
+                        "declined"
+                    );
+                    assert_eq!(status()["charged"], 1);
+                    assert_eq!(calls(), launches);
+                }
+                progress(&rows);
+                let second = managed("mwc_next", "Which file?", &grant, "codex");
+                if uncertain {
+                    assert_eq!(second["status"], "declined");
+                    assert_eq!(status()["pending"], 1);
+                    assert_eq!(status()["charged"], 1);
+                    assert_eq!(calls(), launches);
+                } else {
+                    assert_eq!(second["status"], "answered", "{scenario}: {second}");
+                    assert_eq!(
+                        second["text"].as_str().unwrap().trim(),
+                        "Use the second file."
+                    );
+                    assert_ne!(second["operation_id"], op);
+                    assert_eq!(managed("mwc_next", "Which file?", &grant, "codex"), second);
+                    assert_eq!(status()["pending"], 0);
+                    assert_eq!(status()["charged"], 2);
+                    assert_eq!(calls(), launches + 1);
+                }
+                return;
+            }
+            // The fixture holds the Plan writer from launch through result publication.
+            // Interrupt delivery at that durable boundary, then re-enter the service.
+            let held = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| managed("mwc_m1", "Which lock?", &grant, "codex"));
+                let bound = deadline();
+                loop {
+                    let record: serde_json::Value =
+                        serde_json::from_slice(&fs::read(&grant_file).unwrap()).unwrap();
+                    if record["calls"][0]["published"].is_object() {
+                        break;
+                    }
+                    assert!(
+                        !worker.is_finished() && std::time::Instant::now() < bound,
+                        "no published result"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                STOP.store(true, Ordering::Release);
+                let held = worker.join().unwrap();
+                STOP.store(false, Ordering::Release);
+                drop(moving.writer.lock().unwrap().take().unwrap());
+                held
+            });
+            assert_eq!(held["status"], "unknown", "{held}");
+            assert_eq!(status()["pending"], 1);
+            assert_eq!(status()["charged"], 1);
+            assert_eq!(calls(), 1);
+            assert_eq!(
+                managed("mwc_m1", "Which lock?", &grant, "codex")["status"],
+                "unknown"
+            );
+            let mut changed_lease: serde_json::Value = serde_json::from_slice(&tasks).unwrap();
+            changed_lease["tasks"]["task"]["lease_id"] = "reissued".into();
+            changed_lease["tasks"]["task"]["lease_epoch"] = 4.into();
+            repo.write(
+                ".oms/plan/tasks.json",
+                serde_json::to_vec(&changed_lease).unwrap(),
+            );
+            assert_eq!(
+                managed("mwc_m1", "Which lock?", &grant, "codex")["status"],
+                "unknown"
+            );
+            assert_eq!(calls(), 1);
+            let mut finished: serde_json::Value = serde_json::from_slice(&tasks).unwrap();
+            finished["tasks"]["task"]["state"] = "done".into();
+            repo.write(
+                ".oms/plan/tasks.json",
+                serde_json::to_vec(&finished).unwrap(),
+            );
+            assert_eq!(
+                managed("mwc_m1", "Which lock?", &grant, "codex")["status"],
+                "unknown"
+            );
+            repo.write(".oms/plan/tasks.json", tasks);
+            let published = fs::read(&grant_file).unwrap();
+            success(run(&["--disable-auto"]));
+            assert_eq!(
+                managed("mwc_m1", "Which lock?", &grant, "codex")["status"],
+                "unknown"
+            );
+            assert_eq!(status()["pending"], 1);
+            let mut replacement: serde_json::Value = serde_json::from_slice(&published).unwrap();
+            replacement["id"] = "grant_replacement".into();
+            replacement["calls"] = serde_json::json!([]);
+            fs::write(&grant_file, serde_json::to_vec(&replacement).unwrap()).unwrap();
+            assert_eq!(
+                managed("mwc_m1", "Which lock?", &grant, "codex")["status"],
+                "unknown"
+            );
+            assert_eq!(status()["charged"], 0);
+            fs::write(&grant_file, &published).unwrap();
             let answered = managed("mwc_m1", "Which lock?", &grant, "codex");
             assert_eq!(answered["status"], "answered");
+            assert_eq!(held["operation_id"], answered["operation_id"]);
+            assert_eq!(status()["pending"], 0);
             // The physical launcher's operation id, recorded with the charge.
             let operation = answered["operation_id"].as_str().unwrap().to_owned();
             assert!(
@@ -874,15 +1234,99 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
             // Replay reuses the settled receipt without a second call.
             assert_eq!(managed("mwc_m1", "Which lock?", &grant, "codex"), answered);
             assert_eq!((calls(), status()["charged"].as_u64()), (1, Some(1)));
-            // A lost response stays reserved and unknown; it never relaunches.
-            let grant_path = fs::read_dir(home.join(".local/state/oh-my-setting/auto-consult"))
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
-                .unwrap();
+            let prior = fs::read(&grant_file).unwrap();
+            let settled: serde_json::Value = serde_json::from_slice(&prior).unwrap();
+            let entry = &settled["calls"][0];
+            assert_eq!(entry["lease_id"], "lease");
+            assert_eq!(entry["lease_epoch"], 3);
+            assert!(entry.get("published").is_none());
+            let usage = oms_command_telemetry::store::usage::load(&repo.0).unwrap();
+            assert_eq!(usage.calls.len(), 1);
+            let identity = &usage.calls[0].receipt.identity;
+            assert_eq!(identity.operation_id, operation);
+            assert_eq!(
+                identity.attempt_id.as_deref(),
+                entry["result"]["attempt_id"].as_str()
+            );
+            let reject_replay = |record: &serde_json::Value, case: &str| {
+                let bytes = serde_json::to_vec(record).unwrap();
+                fs::write(&grant_file, &bytes).unwrap();
+                let replay = managed("mwc_m1", "Which lock?", &grant, "codex");
+                assert_eq!(replay["status"], "unknown", "{case}");
+                assert_eq!(fs::read(&grant_file).unwrap(), bytes, "{case}");
+                assert_eq!(calls(), 1, "{case}");
+            };
+            for (path, value) in [
+                ("/operation_id", format!("op_{}", "b".repeat(32)).into()),
+                ("/result/text", "Different advice.".into()),
+                ("/result/attempt_id", "different".into()),
+                ("/result/settled_at", 1.into()),
+                ("/result/code", 1.into()),
+            ] {
+                let mut changed = settled.clone();
+                *changed["calls"][0].pointer_mut(path).unwrap() = value;
+                reject_replay(&changed, path);
+            }
+            let mut conflict = settled.clone();
+            let evidence: serde_json::Value = serde_json::from_slice(&published).unwrap();
+            conflict["calls"][0]["published"] = evidence["calls"][0]["published"].clone();
+            reject_replay(&conflict, "conflicting publication");
+            for field in ["charge_sha256", "result_sha256"] {
+                let mut incomplete = settled.clone();
+                incomplete["calls"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field)
+                    .unwrap();
+                reject_replay(&incomplete, field);
+            }
+            // Legacy settlements predate both digests and may omit lease fields.
+            let mut legacy = settled.clone();
+            for field in ["lease_id", "lease_epoch", "charge_sha256", "result_sha256"] {
+                assert!(
+                    legacy["calls"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(field)
+                        .is_some()
+                );
+            }
+            fs::write(&grant_file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            assert_eq!(managed("mwc_m1", "Which lock?", &grant, "codex"), answered);
+            for (field, value) in [
+                ("attempt_id", "".into()),
+                ("settled_at", 0.into()),
+                ("text", "".into()),
+                ("text", "x".repeat(16 * 1024 + 1).into()),
+                ("text", concat!("/ho", "me/fixture/private").into()),
+            ] {
+                let mut invalid = legacy.clone();
+                invalid["calls"][0]["result"][field] = value;
+                reject_replay(&invalid, field);
+            }
+            legacy["calls"][0]["result"]["code"] = 1.into();
+            legacy["calls"][0]["result"]["attempt_id"] = "".into();
+            fs::write(&grant_file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            assert_eq!(
+                managed("mwc_m1", "Which lock?", &grant, "codex")["status"],
+                "failed"
+            );
+            for (field, value) in [
+                ("lease_id", serde_json::json!("different")),
+                ("lease_epoch", serde_json::json!(4)),
+                ("lease_id", serde_json::Value::Null),
+                ("lease_epoch", serde_json::Value::Null),
+            ] {
+                let mut crossed = settled.clone();
+                crossed["calls"][0][field] = value;
+                fs::write(&grant_file, serde_json::to_vec(&crossed).unwrap()).unwrap();
+                assert_eq!(
+                    managed("mwc_m1", "Which lock?", &grant, "codex")["status"],
+                    "unknown"
+                );
+            }
             // An entry under a managed id without managed provenance or the
             // pinned base never replays as advice.
-            let prior = fs::read(&grant_path).unwrap();
             for forged_base in [None, Some("0".repeat(40))] {
                 let mut forged: serde_json::Value = serde_json::from_slice(&prior).unwrap();
                 let mut entry = forged["calls"][0].clone();
@@ -895,25 +1339,49 @@ fn managed_auto_consult_spends_one_call_per_owner_reservation() {
                     Some(other) => entry["base"] = other.as_str().into(),
                 }
                 forged["calls"].as_array_mut().unwrap().push(entry);
-                fs::write(&grant_path, serde_json::to_vec(&forged).unwrap()).unwrap();
+                fs::write(&grant_file, serde_json::to_vec(&forged).unwrap()).unwrap();
                 assert_eq!(
                     managed("mwc_m7", "Which lock?", &grant, "codex")["status"],
                     "unknown"
                 );
             }
-            fs::write(&grant_path, &prior).unwrap();
+            fs::write(&grant_file, &prior).unwrap();
             assert_eq!(calls(), 1);
+            // A lost response stays reserved and unknown; it never relaunches.
             let mut lost: serde_json::Value = serde_json::from_slice(&prior).unwrap();
             assert_eq!(lost["calls"][0]["operation_id"], operation.as_str());
             lost["calls"][0]["result"] = serde_json::Value::Null;
-            fs::write(&grant_path, serde_json::to_vec(&lost).unwrap()).unwrap();
+            fs::write(&grant_file, serde_json::to_vec(&lost).unwrap()).unwrap();
             assert_eq!(
                 managed("mwc_m1", "Which lock?", &grant, "codex")["status"],
                 "unknown"
             );
+            // A charge without a published answer stays pending despite its usage receipt.
+            let charged = moving.charged.get().unwrap();
+            fs::write(&grant_file, charged).unwrap();
+            assert_eq!(
+                managed("mwc_m1", "Which lock?", &grant, "codex")["status"],
+                "unknown"
+            );
+            assert_eq!(status()["pending"], 1);
+            assert_eq!(fs::read(&grant_file).unwrap(), *charged);
+            for (key, value) in [
+                ("operation_id", format!("op_{}", "b".repeat(32))),
+                ("lease_id", "other".into()),
+            ] {
+                let mut crossed: serde_json::Value = serde_json::from_slice(&published).unwrap();
+                crossed["calls"][0][key] = value.into();
+                fs::write(&grant_file, serde_json::to_vec(&crossed).unwrap()).unwrap();
+                assert_eq!(
+                    managed("mwc_m1", "Which lock?", &grant, "codex")["status"],
+                    "unknown"
+                );
+                assert_eq!(status()["pending"], 1);
+                assert_eq!(calls(), 1);
+            }
             // Re-entering the same reservation reconciles once the grant holds
             // the settlement again.
-            fs::write(&grant_path, &prior).unwrap();
+            fs::write(&grant_file, &prior).unwrap();
             assert_eq!(managed("mwc_m1", "Which lock?", &grant, "codex"), answered);
             // Revocation after reservation is unknown, not a fresh decline.
             success(run(&["--disable-auto"]));

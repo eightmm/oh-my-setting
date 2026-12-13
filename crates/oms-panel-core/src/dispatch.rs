@@ -1370,8 +1370,10 @@ pub fn dispatch_resolving(
             .into(),
         ),
     ]);
+    // A Main's issued operation is its own; peer mints one per dispatched call.
     execution_request.remove_environment = crate::services::args(&[
         "OMS_ATTEMPT_ID",
+        "OMS_OPERATION_ID",
         "OMS_PANEL_NO_WEB",
         "OMS_RESUME_USAGE_BASELINE",
         "OMS_PANEL_CONTINUES",
@@ -2397,6 +2399,31 @@ pub fn continuation_defaults(
     Ok(None)
 }
 
+/// Run the exact fixture against its temporary repository when the caller has
+/// redirected Room or state storage. The child inherits the caller's role.
+#[cfg(test)]
+pub(crate) fn rerun_without_repo_overrides(test: &str) -> bool {
+    let overrides = ["OMS_ROOM_REPO", "OMS_STATE_REPO"];
+    if overrides.iter().all(|key| std::env::var_os(key).is_none()) {
+        return false;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    for key in overrides {
+        command.env_remove(key);
+    }
+    let output = command
+        .args(["--exact", test, "--nocapture"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed;"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2408,6 +2435,11 @@ mod tests {
     fn pending_room_result_survives_a_kill_and_notifies_main_once() {
         use crate::{CommandOutput, PeerExecutor};
         use std::os::unix::fs::DirBuilderExt;
+        if rerun_without_repo_overrides(
+            "dispatch::tests::pending_room_result_survives_a_kill_and_notifies_main_once",
+        ) {
+            return;
+        }
         struct Directory(PathBuf);
         impl Drop for Directory {
             fn drop(&mut self) {
@@ -2906,6 +2938,163 @@ mod tests {
         }
     }
 
+    /// A launching process's own OMS_OPERATION_ID never becomes a dispatched
+    /// worker's: each child, spawned as the host spawns it, indexes its own.
+    #[test]
+    fn a_parent_operation_id_never_reaches_dispatched_workers() {
+        use crate::services::{CommandOutput, PeerExecutor};
+        use std::os::unix::fs::DirBuilderExt;
+        const NAME: &str =
+            "dispatch::tests::a_parent_operation_id_never_reaches_dispatched_workers";
+        const STAGE: &str = "OMS_DISPATCH_OPERATION_TEST_STAGE";
+        const ROOT: &str = "OMS_DISPATCH_OPERATION_TEST_ROOT";
+        const SENTINEL: &str = "op_dispatch_parent_sentinel";
+        let exe = std::env::current_exe().unwrap();
+        let rerun = |stage: &str| {
+            let mut child = std::process::Command::new(&exe);
+            child.args(["--exact", NAME, "--nocapture", "--test-threads=1"]);
+            child.env(STAGE, stage);
+            child
+        };
+        let finish = |child: &mut std::process::Command| {
+            let output = child.output().unwrap();
+            let body = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.status.success() && body.contains("1 passed;"),
+                "{body}"
+            );
+        };
+        match std::env::var(STAGE).as_deref() {
+            // Stands in for the peer child: it indexes under its inherited env.
+            Ok("worker") => {
+                let request = oms_command_telemetry::store::AppendArtifactRequest {
+                    kind: "delegate".into(),
+                    provider: "claude".into(),
+                    task_id: Some("t1".into()),
+                    inherit_env: true,
+                    ..Default::default()
+                };
+                let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+                oms_command_telemetry::store::append_artifact_index(
+                    &root,
+                    &request,
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+            }
+            Ok("parent") => {
+                assert_eq!(std::env::var("OMS_OPERATION_ID").unwrap(), SENTINEL);
+                struct Host<'a>(&'a dyn Fn(&ExecutionRequest));
+                impl PeerExecutor for Host<'_> {
+                    fn execute(
+                        &self,
+                        _: &ExecutionRequest,
+                        _: &AtomicBool,
+                    ) -> Result<CommandOutput> {
+                        panic!("dispatch launches through command_context");
+                    }
+                }
+                impl Services for Host<'_> {
+                    fn command(
+                        &self,
+                        command: NativeCommand,
+                        _: &Path,
+                        _: &[OsString],
+                        _: &AtomicBool,
+                    ) -> Result<CommandOutput> {
+                        assert_eq!(command, NativeCommand::Events);
+                        Ok(CommandOutput {
+                            stdout: b"[]".to_vec(),
+                            cleanup_complete: true,
+                            output_complete: true,
+                            ..Default::default()
+                        })
+                    }
+                    fn command_context(
+                        &self,
+                        command: NativeCommand,
+                        request: &ExecutionRequest,
+                        _: &AtomicBool,
+                    ) -> Result<CommandOutput> {
+                        assert_eq!(command, NativeCommand::Delegate);
+                        (self.0)(request);
+                        Ok(CommandOutput {
+                            cleanup_complete: true,
+                            output_complete: true,
+                            ..Default::default()
+                        })
+                    }
+                }
+                let root = std::env::temp_dir().join(format!(
+                    "oms-dispatch-operation-{}",
+                    crate::value::unique().unwrap()
+                ));
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&root)
+                    .unwrap();
+                struct Directory(PathBuf);
+                impl Drop for Directory {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_dir_all(&self.0);
+                    }
+                }
+                let directory = Directory(std::fs::canonicalize(root).unwrap());
+                let root = directory.0.clone();
+                // Removals first, then explicit values: the host spawner's order.
+                let spawn = |request: &ExecutionRequest| {
+                    let mut child = rerun("worker");
+                    for key in &request.remove_environment {
+                        child.env_remove(key);
+                    }
+                    finish(
+                        child
+                            .envs(request.environment.iter().cloned())
+                            .env(ROOT, &root),
+                    );
+                };
+                let mut request = sample_request("att_main_1");
+                request.dry_run = false;
+                request.execution_repo = root.clone();
+                request.route.role = "worker".into();
+                request.route.access = "read".into();
+                request.route.purpose = "explain".into();
+                request.verify = None;
+                request.scopes.clear();
+                request.room = None;
+                for _ in 0..2 {
+                    dispatch(&root, &request, &Host(&spawn), &AtomicBool::new(false)).unwrap();
+                }
+                let rows: Vec<Value> =
+                    std::fs::read_to_string(root.join(".oms/artifacts/index.jsonl"))
+                        .unwrap()
+                        .lines()
+                        .map(|line| serde_json::from_str(line).unwrap())
+                        .filter(|row: &Value| row["kind"] == "delegate")
+                        .collect();
+                let ids: Vec<&str> = rows
+                    .iter()
+                    .map(|row| row["operation_id"].as_str().unwrap())
+                    .collect();
+                assert_eq!(ids.len(), 2, "{rows:?}");
+                assert_ne!(ids[0], ids[1], "{rows:?}");
+                assert!(ids.iter().all(|id| *id != SENTINEL), "{rows:?}");
+            }
+            // Other index identity sources would mask the operation under test.
+            _ => finish(
+                rerun("parent")
+                    .env("OMS_OPERATION_ID", SENTINEL)
+                    .env_remove("OMS_INDEX_OPERATION_ID")
+                    .env_remove("OMS_HARNESS_CALL_ID")
+                    .env_remove("OMS_ARTIFACT_INDEX"),
+            ),
+        }
+    }
+
     #[test]
     fn dispatch_settlement_rechecks_the_admitted_identity_and_preserves_foreign_state() {
         use crate::services::{CommandOutput, PeerExecutor};
@@ -3065,6 +3254,15 @@ mod tests {
                     for name in ["OMS_PANEL_ALIAS", "OMS_PANEL_LABEL", "OMS_PANEL_CONTINUES"] {
                         assert!(request.remove_environment.iter().any(|key| key == name));
                     }
+                    // Each dispatch child mints its own operation; a Main's issued
+                    // OMS_OPERATION_ID would make every worker one replay key.
+                    assert_eq!(environment("OMS_OPERATION_ID"), None);
+                    assert!(
+                        request
+                            .remove_environment
+                            .iter()
+                            .any(|key| key == "OMS_OPERATION_ID")
+                    );
                 }
                 if self.mode.starts_with("label") {
                     let participant = request

@@ -4166,8 +4166,9 @@ mod tests {
     }
     #[test]
     fn tuple_enumeration_counts_quota_once_per_account_pool() {
+        use QuotaFreshness::{Fresh, Stale, Unavailable, Unverified};
         use TupleStatus::{Eligible, Excluded};
-        let now = crate::timestamp();
+        let now = 1_700_000_000;
         let policy = enum_policy(
             "routine",
             json!([
@@ -4221,7 +4222,7 @@ mod tests {
                 ("provider", 1, 1, 1, Some(10)),
             ]
         );
-        assert_eq!(result.pools[0].quota, QuotaFreshness::Fresh);
+        assert_eq!(result.pools[0].quota, Fresh);
         assert_eq!(
             result
                 .tuples
@@ -4243,12 +4244,105 @@ mod tests {
             Some("alpha-seat")
         );
 
+        let unpooled = result;
+
         // Different accounts in one declared pool share one reading: the most
         // used member, so the 95% account cannot hide behind the 20% one.
         request.pools = BTreeMap::from([
-            ("claude:alpha-seat".into(), "team".into()),
-            ("claude:beta-seat".into(), "team".into()),
+            ("claude:alpha-seat".into(), "codex".into()),
+            ("claude:beta-seat".into(), "codex".into()),
+            ("claude:retired-seat".into(), "codex".into()),
         ]);
+        inputs.status["claude"]["accounts"]["retired-seat"] = weekly(100);
+        let mut capped = request.clone();
+        capped.cap = 1;
+        let result = enumerate_tuples(&policy, &capped, &inputs).unwrap();
+        assert_eq!(
+            enum_rows(&result),
+            [("sonnet-medium", Excluded, Some("account_weekly_cap"), None)]
+        );
+        assert_eq!(
+            (
+                result.generated,
+                result.truncated,
+                result.first_truncated.as_deref()
+            ),
+            (1, 4, Some("sonnet-medium"))
+        );
+        assert_eq!(result.outcome, EnumerationOutcome::Unavailable);
+        let [pool] = result.pools.as_slice() else {
+            panic!("expected one emitted pool")
+        };
+        assert_eq!(
+            (
+                pool.scope,
+                pool.members,
+                pool.tuples,
+                pool.eligible,
+                pool.weekly_used,
+                pool.quota
+            ),
+            ("declared_pool", 2, 1, 0, Some(95), Fresh)
+        );
+        let trace = serde_json::to_string(&result).unwrap();
+        for private in ["alpha-seat", "beta-seat", "retired-seat", "codex"] {
+            assert!(!trace.contains(private));
+        }
+        let mut pinned = capped.clone();
+        pinned.pins.account = Some("alpha-seat".into());
+        let result = enumerate_tuples(&policy, &pinned, &inputs).unwrap();
+        assert_eq!(
+            enum_rows(&result),
+            [("sonnet-medium", Eligible, None, Some(1))]
+        );
+        assert_eq!((result.pin_filtered, result.truncated), (3, 1));
+        assert_eq!(result.pools[0].weekly_used, Some(95));
+
+        // With Codex emitted first, the hidden member can change quota order
+        // or leave too little evidence to break the policy-order tie.
+        let mut codex_first = policy.clone();
+        codex_first
+            .tiers
+            .get_mut("routine")
+            .unwrap()
+            .rotate_right(1);
+        let mut partial = inputs.clone();
+        partial.status["codex"] = weekly(55);
+        let mut two_rows = capped.clone();
+        two_rows.cap = 2;
+        for (beta, used, freshness, basis, first) in [
+            (weekly(25), 25, Fresh, "weekly_used", "sonnet-medium"),
+            (weekly(55), 55, Fresh, "policy_order", "terra"),
+            (
+                json!({"weekly_used":65}),
+                65,
+                Unverified,
+                "policy_order",
+                "terra",
+            ),
+            (Value::Null, 20, Unavailable, "policy_order", "terra"),
+            (
+                json!({"weekly_used":95, "resets_at":now}),
+                20,
+                Stale,
+                "policy_order",
+                "terra",
+            ),
+        ] {
+            partial.status["claude"]["accounts"]["beta-seat"] = beta;
+            let result = enumerate_tuples(&codex_first, &two_rows, &partial).unwrap();
+            let pool = &result.pools[1];
+            assert_eq!((pool.weekly_used, pool.quota), (Some(used), freshness));
+            assert_eq!(result.ranking_basis, basis);
+            assert_eq!(result.recommended().unwrap().entry_id, first);
+        }
+        partial.status["claude"]["accounts"] = json!({});
+        let result = enumerate_tuples(&policy, &capped, &partial).unwrap();
+        assert_eq!(
+            (result.pools[0].weekly_used, result.pools[0].quota),
+            (None, Unavailable)
+        );
+
         let result = enumerate_tuples(&policy, &request, &inputs).unwrap();
         assert_eq!(
             result
@@ -4262,6 +4356,28 @@ mod tests {
             ]
         );
         assert_eq!(result.recommended().unwrap().entry_id, "terra");
+        // A declared label can spell an unrelated account key, and two
+        // providers can use the same label without sharing evidence.
+        let mut separate = request.clone();
+        separate.pools = BTreeMap::from([
+            ("claude:alpha-seat".into(), "claude:beta-seat".into()),
+            ("codex".into(), "claude:beta-seat".into()),
+        ]);
+        let separate = enumerate_tuples(&policy, &separate, &inputs).unwrap();
+        assert_eq!(enum_rows(&separate), enum_rows(&unpooled));
+        assert_eq!(
+            separate
+                .pools
+                .iter()
+                .map(|p| (p.scope, p.weekly_used))
+                .collect::<Vec<_>>(),
+            [
+                ("declared_pool", Some(20)),
+                ("account", Some(95)),
+                ("declared_pool", Some(10))
+            ]
+        );
+
         // A member without a reading lifts neither the known member's cap nor
         // claims the pool value: the known maximum caps every pool tuple, and
         // an uncapped partial pool shows that lower bound marked unavailable.
@@ -4274,14 +4390,14 @@ mod tests {
         );
         assert_eq!(
             (result.pools[0].weekly_used, result.pools[0].quota),
-            (Some(95), QuotaFreshness::Unavailable)
+            (Some(95), Unavailable)
         );
         assert_eq!(result.recommended().unwrap().entry_id, "terra");
         inputs.status["claude"]["accounts"]["beta-seat"] = weekly(50);
         let result = enumerate_tuples(&policy, &request, &inputs).unwrap();
         assert_eq!(
             (result.pools[0].weekly_used, result.pools[0].quota),
-            (Some(50), QuotaFreshness::Unavailable)
+            (Some(50), Unavailable)
         );
         assert_eq!(result.ranking_basis, "policy_order");
         inputs.status["claude"]["accounts"]["alpha-seat"] = weekly(20);
@@ -4312,6 +4428,11 @@ mod tests {
             ]
         );
         provider_level.installed = Some(["claude".into(), "codex".into()].into());
+        let result = enumerate_tuples(&policy, &capped, &provider_level).unwrap();
+        assert_eq!(
+            enum_rows(&result),
+            [("sonnet-medium", Eligible, None, Some(1))]
+        );
         let result = enumerate_tuples(&policy, &request, &provider_level).unwrap();
         assert_eq!(
             enum_rows(&result),

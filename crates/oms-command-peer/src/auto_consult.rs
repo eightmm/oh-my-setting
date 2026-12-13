@@ -23,6 +23,10 @@ const MANAGED_PROMPT_BYTES: usize = 16 * 1024;
 /// requests may not use the prefix, so neither domain can replay the other.
 const MANAGED_KIND: &str = "managed-write-consult";
 const MANAGED_PREFIX: &str = "mwc_";
+const REFUSED_LAUNCH: &str = "consultation refused before provider launch";
+const STALE_LAUNCH: &str = "Plan changed before provider launch";
+const FAILED_EXIT: &str = "provider exited unsuccessfully";
+const UNUSABLE_ANSWER: &str = "provider completed without a shareable answer";
 
 /// Supplied by a native owner after it verifies the originating worker result.
 #[derive(Clone, Copy)]
@@ -67,11 +71,124 @@ struct Call {
     /// The checked base commit a managed call's read seat was pinned to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base: Option<String>,
+    /// New managed charges require publication evidence even after settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    charge_sha256: Option<String>,
+    /// A checked native answer published before the Plan-locked settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published: Option<Published>,
+    /// The published charge-and-answer digest, retained after managed settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result_sha256: Option<String>,
     result: Option<Settlement>,
 }
 
 #[derive(Serialize, Deserialize)]
+struct Published {
+    sha256: String,
+    answer: Settlement,
+}
+
+fn digest(value: &impl Serialize) -> Result<String> {
+    serde_json::to_vec(value)
+        .map(|bytes| storage::hash(&bytes))
+        .map_err(|_| Error::new(2, "cannot identify consultation evidence"))
+}
+
+impl Call {
+    /// Bind the private result to the immutable fields of its charged call.
+    fn charge_digest(&self, store: &str, grant: &str) -> Result<String> {
+        digest(&(
+            store,
+            grant,
+            &self.request_id,
+            &self.fingerprint,
+            &self.target,
+            &self.root_attempt_id,
+            &self.task_id,
+            &self.plan_id,
+            &self.task_sha256,
+            &self.operation_id,
+            &self.lease_id,
+            self.lease_epoch,
+            &self.kind,
+            &self.base,
+        ))
+    }
+
+    fn matches_lease(&self, lease: &str, epoch: u64, task: &serde_json::Value) -> bool {
+        let legacy =
+            self.result.is_some() && self.charge_sha256.is_none() && self.result_sha256.is_none();
+        match (self.lease_id.as_deref(), self.lease_epoch) {
+            (Some(id), Some(n)) => id == lease && n == epoch,
+            // Older settled calls can lack the dispatch binding. A review-only
+            // lease ID could also be stored without an epoch. In both cases
+            // the caller has already checked the full task revision.
+            (None, None) => legacy,
+            (Some(id), None) => {
+                legacy
+                    && id == lease
+                    && task["lease_id"] != lease
+                    && task["review_lease_id"] == lease
+            }
+            (None, Some(_)) => false,
+        }
+    }
+
+    fn settle_or_replay(&mut self, store: &str, grant: &str) -> Result<Output> {
+        self.settle(store, grant).map(render)
+    }
+
+    fn settle(&mut self, store: &str, grant: &str) -> Result<&Settlement> {
+        let charge = self.charge_digest(store, grant)?;
+        if self
+            .charge_sha256
+            .as_ref()
+            .is_some_and(|saved| *saved != charge)
+        {
+            return fail("consultation charge does not match its recorded identity");
+        }
+        let (answer, proof) = match (&self.published, &self.result, &self.result_sha256) {
+            (Some(published), None, None) => (&published.answer, Some(&published.sha256)),
+            (None, Some(result), proof) if self.charge_sha256.is_some() == proof.is_some() => {
+                (result, proof.as_ref())
+            }
+            (None, None, None) => return fail("consultation held pending a proven result"),
+            _ => return fail("consultation contains conflicting results"),
+        };
+        if let Some(proof) = proof
+            && *proof != digest(&(&charge, answer))?
+        {
+            return fail("published consultation result does not match its charge");
+        }
+        if (answer.refused_operation.is_some() || answer.text == REFUSED_LAUNCH && answer.code != 0)
+            && (self.charge_sha256.is_none()
+                || self.result_sha256.is_none()
+                || self.kind.as_deref() != Some(MANAGED_KIND))
+        {
+            return fail("prelaunch refusal lacks its managed charge and result proof");
+        }
+        // Older grants recorded terminal errors with different diagnostics.
+        if proof.is_some() || answer.code == 0 {
+            answer.validate_managed(self.operation_id.as_deref())?;
+        }
+        if let Some(published) = self.published.take() {
+            self.charge_sha256 = Some(charge);
+            self.result = Some(published.answer);
+            self.result_sha256 = Some(published.sha256);
+        }
+        self.result
+            .as_ref()
+            .ok_or_else(|| Error::new(2, "missing consultation settlement"))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct Settlement {
+    /// Before enrollment there is no attempt ID. The reservation still names
+    /// the exact operation whose synchronous setup returned the refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_operation: Option<String>,
     attempt_id: String,
     settled_at: u64,
     code: i32,
@@ -98,6 +215,47 @@ impl Settlement {
     // Replaying a recorded answer does not depend on its age.
     fn succeeded(&self) -> bool {
         self.code == 0 && !self.attempt_id.is_empty() && self.settled_at != 0
+    }
+
+    fn validate_answer(&self) -> Result<()> {
+        if !self.succeeded() || self.text.len() > ANSWER_BYTES || self.text.trim().is_empty() {
+            return fail("consultation has no usable answer");
+        }
+        safety::outbound(self.text.as_bytes())
+    }
+
+    fn validate_managed(&self, operation: Option<&str>) -> Result<()> {
+        if let Some(refused) = &self.refused_operation {
+            if operation != Some(refused.as_str())
+                || !refused
+                    .strip_prefix("op_")
+                    .is_some_and(|id| oms_command_plan::json::hex(id, 32))
+                || (!self.attempt_id.is_empty()
+                    && !self
+                        .attempt_id
+                        .strip_prefix("att_")
+                        .is_some_and(|id| oms_command_plan::json::hex(id, 32)))
+                || self.code != 2
+                || self.settled_at == 0
+                || self.text != REFUSED_LAUNCH
+            {
+                return fail("invalid managed prelaunch refusal");
+            }
+            return Ok(());
+        }
+        if self.code == 0 {
+            return self.validate_answer();
+        }
+        if self.settled_at == 0
+            || self.attempt_id.is_empty()
+            || !matches!(
+                self.text.as_str(),
+                STALE_LAUNCH | FAILED_EXIT | UNUSABLE_ANSWER
+            )
+        {
+            return fail("invalid managed consultation failure evidence");
+        }
+        Ok(())
     }
 
     // Only a fresh answer can admit a new helper or worker-return call.
@@ -265,6 +423,86 @@ impl State {
 }
 
 impl Grant {
+    fn managed_call(&mut self, request: &str, operation: &str) -> Result<&mut Call> {
+        let mut matching = self
+            .calls
+            .iter_mut()
+            .filter(|c| c.request_id == request || c.operation_id.as_deref() == Some(operation));
+        if operation
+            .strip_prefix("op_")
+            .is_some_and(|id| oms_command_plan::json::hex(id, 32))
+            && let Some(call) = matching.next()
+            && matching.next().is_none()
+            && call.request_id == request
+            && call.operation_id.as_deref() == Some(operation)
+        {
+            return Ok(call);
+        }
+        fail("consultation requires one matching request and physical operation")
+    }
+
+    /// A service may be interrupted after publication, or unable to deliver
+    /// under the Plan lock. Once the owner records the spend it will never
+    /// re-enter that request. Finish its accounting without delivering advice.
+    fn reconcile_spent(&mut self, repo: &Path, store: &str) -> Result<()> {
+        let Some(pending) = self.calls.iter().find(|c| c.result.is_none()) else {
+            return Ok(());
+        };
+        let unresolved = || Error::new(2, "an earlier consultation requires reconciliation");
+        if pending.kind.as_deref() != Some(MANAGED_KIND)
+            || pending.published.is_none()
+            || pending.charge_sha256.is_none()
+        {
+            return Err(unresolved());
+        }
+        let operation = pending.operation_id.clone().ok_or_else(unresolved)?;
+        let request = pending.request_id.clone();
+        let rows = jsonl(repo, ".oms/plan/progress.jsonl")?;
+        let owner_row = |kind: &str| {
+            let mut matches = rows.iter().filter(|row| {
+                row["kind"] == kind
+                    && row["request_id"] == request
+                    && row["grant_store"] == store
+                    && row["grant_id"] == self.id
+            });
+            let one = matches.next()?;
+            matches.next().is_none().then_some(one)
+        };
+        let spent = owner_row("autopilot-candidate-consult-settled").ok_or_else(unresolved)?;
+        let reserved = owner_row("autopilot-candidate-consult-reserved").ok_or_else(unresolved)?;
+        if spent["decision"] != "spent"
+            || spent
+                .get("peer_operation_id")
+                .is_none_or(|id| !id.is_null() && id != &operation)
+            || !reserved["owner_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("owner_"))
+            || ![
+                "owner_id",
+                "repair_operation_id",
+                "task_id",
+                "lease_id",
+                "lease_epoch",
+            ]
+            .iter()
+            .all(|key| reserved[key] == spent[key])
+            || reserved["task_id"] != pending.task_id
+            || reserved["lease_id"].as_str() != pending.lease_id.as_deref()
+            || reserved["lease_epoch"].as_u64() != pending.lease_epoch
+            || reserved["base_sha"].as_str() != pending.base.as_deref()
+            || reserved["plan_id"] != pending.plan_id
+        {
+            return Err(unresolved());
+        }
+        let grant_id = self.id.clone();
+        self.managed_call(&request, &operation)?
+            .settle(store, &grant_id)?;
+        if self.calls.iter().any(|c| c.result.is_none()) {
+            return Err(unresolved());
+        }
+        Ok(())
+    }
+
     // An accepted helper question reserves its return to the originating worker.
     // Both entries share the root attempt. A failed or expired helper releases
     // the extra slot; the actual attempted call stays charged.
@@ -378,6 +616,24 @@ fn plan_snapshot(
     repo: &Path,
     task_id: &str,
 ) -> Result<(String, String, Option<u64>, serde_json::Value)> {
+    let snapshot = stored_snapshot(repo, task_id)?;
+    if !task_id.is_empty() && !active_task(&snapshot.3) {
+        return fail("consultation requires an active Plan task");
+    }
+    Ok(snapshot)
+}
+
+fn active_task(task: &serde_json::Value) -> bool {
+    matches!(
+        task["state"].as_str(),
+        Some("claimed" | "ready" | "running" | "review" | "blocked" | "landing")
+    )
+}
+
+fn stored_snapshot(
+    repo: &Path,
+    task_id: &str,
+) -> Result<(String, String, Option<u64>, serde_json::Value)> {
     if task_id.is_empty() {
         return Ok((String::new(), String::new(), None, serde_json::Value::Null));
     }
@@ -398,12 +654,6 @@ fn plan_snapshot(
         })
         .ok_or_else(|| Error::new(2, "consultation requires a current Plan identity"))?;
     let task = &plan["tasks"][task_id];
-    if !matches!(
-        task["state"].as_str(),
-        Some("claimed" | "ready" | "running" | "review" | "blocked" | "landing")
-    ) {
-        return fail("consultation requires an active Plan task");
-    }
     if task["id"] != task_id {
         return fail("consultation task is absent from current Plan");
     }
@@ -604,12 +854,10 @@ fn seam(_point: &'static str) {
 /// which can never be the peer; the peer tuple comes only from that
 /// reservation, so `--to` is refused. Every outcome is typed on stdout:
 /// `declined` only when the last read of the pinned grant held no call for
-/// this request id and none was reserved after it, so none was spent; `held`
-/// when, under the dispatch lock or rechecked under the Plan writer and grant
-/// locks just before the charge, the task's revision, lease or epoch no longer
-/// matches what the capability authorized; `unknown` for a reserved call
-/// without a usable settlement, an unreadable or replaced grant, a changed
-/// payload under the same id, or any failure after reservation.
+/// this request id and none was reserved after it. A pre-charge task change
+/// returns `held`. An unresolved charge or an unreadable or replaced grant
+/// returns `unknown`. Terminal failures return `failed` without advice.
+/// A proven answer returns `answered` after Plan-locked settlement.
 fn managed(
     args: &Args,
     state: &State,
@@ -630,7 +878,7 @@ fn managed(
         return fail("managed consultation is an autopilot owner service");
     }
     let nonce = owner_nonce();
-    let authorized = owner_reservation(args, repo, &state.store(), &nonce)?;
+    let (authorized, current_at_entry) = owner_reservation(args, repo, &state.store(), &nonce)?;
     let pin = Managed {
         authorized,
         grant: args.required("expect-grant")?.to_owned(),
@@ -643,9 +891,16 @@ fn managed(
     // Read the grant before any validation, so a deterministic refusal of
     // this payload is a decline only when this request was never charged.
     let id = args.required("request-id")?;
-    let result = pin
-        .observe(id, state.read())
-        .and_then(|_| automatic(args, state, repo, context, None, None, Some(&pin)));
+    let observed = pin.observe(id, state.read());
+    if !current_at_entry && pin.unspent.get() {
+        return fail("managed consultation has no matching owner reservation");
+    }
+    let result = observed.and_then(|_| {
+        if !current_at_entry {
+            return fail("charged consultation's Plan or lease has changed");
+        }
+        automatic(args, state, repo, context, None, None, Some(&pin))
+    });
     let typed = |status: &str, text: &str| {
         out(format!(
             "{}\n",
@@ -677,7 +932,12 @@ fn managed(
 /// so a process replaying the arguments cannot start the call. Returns what
 /// the capability authorized, rechecked before any charge under the dispatch
 /// lock and again under the Plan writer lock.
-fn owner_reservation(args: &Args, repo: &Path, store: &str, nonce: &str) -> Result<Authorized> {
+fn owner_reservation(
+    args: &Args,
+    repo: &Path,
+    store: &str,
+    nonce: &str,
+) -> Result<(Authorized, bool)> {
     let refused = || Error::new(2, "managed consultation has no matching owner reservation");
     let receipt: serde_json::Value = serde_json::from_slice(
         &storage::read(repo, Path::new(".oms/plan/autopilot-run.json"), false)
@@ -720,25 +980,16 @@ fn owner_reservation(args: &Args, repo: &Path, store: &str, nonce: &str) -> Resu
         .filter(|row| row["kind"] == "autopilot-candidate-consult-settled")
         .any(|row| mine(&row));
     let task_id = args.required("task-id")?;
-    let (plan_id, revision) = plan_binding(repo, task_id).map_err(|_| refused())?;
-    let plan: serde_json::Value = serde_json::from_slice(
-        &storage::read(repo, Path::new(".oms/plan/tasks.json"), false).map_err(|_| refused())?,
-    )
-    .map_err(|_| refused())?;
-    let task = &plan["tasks"][task_id];
+    let (plan_id, revision, _, task) = stored_snapshot(repo, task_id).map_err(|_| refused())?;
     let lease = reserved["lease_id"].as_str().unwrap_or_default();
     let base = reserved["base_sha"].as_str().unwrap_or_default();
-    let same_lease = base.len() == 40
-        && base.bytes().all(|b| b.is_ascii_hexdigit())
-        && !lease.is_empty()
-        && (task["lease_id"] == lease || task["review_lease_id"] == lease)
-        && reserved["lease_epoch"].is_u64()
-        && task["lease_epoch"] == reserved["lease_epoch"];
     if settled
         || decision.is_none_or(|row| row["decision"] != "eligible")
-        || !same_lease
+        || base.len() != 40
+        || !base.bytes().all(|b| b.is_ascii_hexdigit())
+        || lease.is_empty()
+        || !reserved["lease_epoch"].is_u64()
         || reserved["grant_store"] != store
-        || reserved["plan_id"] != plan_id.as_str()
         || reserved["grant_id"] != args.required("expect-grant")?
         || reserved["writer_provider"] != args.required("exclude-provider")?
         || reserved["task_id"] != task_id
@@ -747,18 +998,22 @@ fn owner_reservation(args: &Args, repo: &Path, store: &str, nonce: &str) -> Resu
         return Err(refused());
     }
     consume_capability(repo, owner, id, &revision, reserved, nonce).map_err(|_| refused())?;
-    Ok(Authorized {
+    let authorized = Authorized {
+        plan: reserved["plan_id"].as_str().ok_or_else(refused)?.into(),
         base: base.to_owned(),
         revision,
         lease: lease.to_owned(),
         epoch: reserved["lease_epoch"].as_u64().ok_or_else(refused)?,
-    })
+    };
+    let current = active_task(&task) && authorized.current(&plan_id, &authorized.revision, &task);
+    Ok((authorized, current))
 }
 
 /// The binding one consumed capability authorized.
 struct Authorized {
     /// The candidate's checked base commit the read seat is pinned to.
     base: String,
+    plan: String,
     revision: String,
     lease: String,
     epoch: u64,
@@ -767,8 +1022,9 @@ struct Authorized {
 impl Authorized {
     /// The Plan task read under the dispatch lock still carries the revision,
     /// lease and epoch this capability authorized.
-    fn current(&self, revision: &str, task: &serde_json::Value) -> bool {
-        revision == self.revision
+    fn current(&self, plan: &str, revision: &str, task: &serde_json::Value) -> bool {
+        plan == self.plan
+            && revision == self.revision
             && (task["lease_id"] == self.lease.as_str()
                 || task["review_lease_id"] == self.lease.as_str())
             && task["lease_epoch"].as_u64() == Some(self.epoch)
@@ -893,14 +1149,18 @@ impl Managed {
     fn observe(&self, id: &str, grant: Result<Grant>) -> Result<Grant> {
         self.unspent.set(false);
         let grant = grant?;
-        let charged = grant.calls.iter().find(|c| c.request_id == id);
-        if let Some(call) = charged {
-            *self.operation.borrow_mut() = call.operation_id.clone();
-        }
-        // A replaced or revoked grant may hold this owner's spent call, so the
-        // outcome is unknown, never a decline.
-        if self.grant != grant.id || charged.is_some() {
+        if self.grant != grant.id {
             self.reserved.set(true);
+            return fail("automatic consultation grant has changed");
+        }
+        if let Some(call) = grant.calls.iter().find(|c| c.request_id == id) {
+            if self.reserved.get() && *self.operation.borrow() != call.operation_id {
+                return fail("previously observed consultation operation has changed");
+            }
+            *self.operation.borrow_mut() = call.operation_id.clone();
+            self.reserved.set(true);
+        } else if self.reserved.get() {
+            return fail("previously observed consultation charge is missing");
         } else {
             self.unspent.set(true);
         }
@@ -1014,7 +1274,7 @@ fn automatic(
         None => state.read()?,
     };
     let (plan_id, task_sha, lease_epoch, _) = match (snapshot, managed) {
-        (Ok(s), Some(m)) if !m.authorized.current(&s.1, &s.3) => None,
+        (Ok(s), Some(m)) if !m.authorized.current(&s.0, &s.1, &s.3) => None,
         (snapshot, _) => snapshot.ok(),
     }
     .ok_or_else(|| {
@@ -1073,7 +1333,39 @@ fn automatic(
         }
         .map_err(|_| Error::new(2, "cannot identify consultation"))?,
     );
+    let store = state.store();
+    let settle_managed = |m: &Managed| -> Result<Output> {
+        let _writer = plan_writer_lock(repo, context.interrupted)?;
+        state.update(context.interrupted, |current| {
+            if !current.enabled || current.id != m.grant || current.targets != grant.targets {
+                return fail("consultation grant changed before settlement");
+            }
+            let (plan, revision, _, task) = plan_snapshot(repo, task_id)?;
+            if !m.authorized.current(&plan, &revision, &task) {
+                return fail("consultation task changed before settlement");
+            }
+            let op = m.operation.borrow();
+            let call = current.managed_call(id, op.as_deref().unwrap_or_default())?;
+            if call.fingerprint != fingerprint
+                || (call.kind.as_deref(), call.base.as_deref()) != provenance.unzip()
+                || call.target != target
+                || call.plan_id != plan_id
+                || call.task_id != task_id
+                || call.task_sha256 != task_sha
+                || call.root_attempt_id.is_some()
+            {
+                return fail("request id already names a different consultation");
+            }
+            if !call.matches_lease(&m.authorized.lease, m.authorized.epoch, &task) {
+                return fail("consultation charge does not match the authorized lease");
+            }
+            call.settle_or_replay(&store, &m.grant)
+        })
+    };
     if let Some(call) = grant.calls.iter().find(|c| c.request_id == id) {
+        if let Some(m) = managed {
+            return settle_managed(m);
+        }
         // A recorded answer replays only into its own provenance and base.
         if call.fingerprint != fingerprint
             || (call.kind.as_deref(), call.base.as_deref()) != provenance.unzip()
@@ -1124,14 +1416,21 @@ fn automatic(
     let plan_writer = managed
         .map(|_| plan_writer_lock(repo, context.interrupted))
         .transpose()?;
-    state.update(context.interrupted, |current| {
-        if !current.enabled || current.id != grant.id {
+    let charge = state.update(context.interrupted, |current| {
+        if current.id != grant.id || current.targets != grant.targets {
+            if let Some(m) = managed {
+                m.unspent.set(false);
+            }
+            return fail("consultation grant has changed");
+        }
+        if !current.enabled {
             return fail("consultation grant revoked");
         }
-        if current.calls.iter().any(|c| c.request_id == id) {
+        if let Some(call) = current.calls.iter().find(|c| c.request_id == id) {
             // A concurrent reservation won; its outcome is not this call's.
             if let Some(m) = managed {
                 m.reserved.set(true);
+                *m.operation.borrow_mut() = call.operation_id.clone();
             }
             return fail("consultation already reserved; the outcome is unknown");
         }
@@ -1141,7 +1440,7 @@ fn automatic(
         // written.
         if let Some(m) = managed
             && !plan_snapshot(repo, task_id).is_ok_and(|(plan, revision, _, task)| {
-                plan == plan_id && revision == task_sha && m.authorized.current(&revision, &task)
+                m.authorized.current(&plan, &revision, &task)
             })
         {
             m.drifted.set(true);
@@ -1149,13 +1448,11 @@ fn automatic(
         }
         seam("charge-locked");
         current.admit(origin)?;
-        if current.calls.iter().any(|c| c.result.is_none()) {
-            return fail("an earlier consultation requires reconciliation");
-        }
-        current.calls.push(Call {
+        current.reconcile_spent(repo, &store)?;
+        let mut call = Call {
             request_id: id.into(),
             root_attempt_id: origin.map(|o| o.root_attempt_id.to_owned()),
-            fingerprint,
+            fingerprint: fingerprint.clone(),
             target: target.clone(),
             task_id: task_id.into(),
             plan_id: plan_id.clone(),
@@ -1163,20 +1460,34 @@ fn automatic(
             operation_id: physical
                 .clone()
                 .or_else(|| binding.as_ref().map(|(operation, _)| operation.clone())),
-            lease_id: binding.as_ref().map(|(_, lease)| lease.clone()),
-            lease_epoch,
+            lease_id: managed
+                .map(|m| m.authorized.lease.clone())
+                .or_else(|| binding.as_ref().map(|(_, lease)| lease.clone())),
+            lease_epoch: managed.map(|m| m.authorized.epoch).or(lease_epoch),
             kind: provenance.map(|(kind, _)| kind.to_owned()),
             base: provenance.map(|(_, base)| base.to_owned()),
+            charge_sha256: None,
+            published: None,
+            result_sha256: None,
             result: None,
-        });
+        };
+        let charge = managed
+            .map(|m| call.charge_digest(&store, &m.grant))
+            .transpose()?;
+        call.charge_sha256 = charge.clone();
+        current.calls.push(call);
         // From here a failed publication may still be durable.
         if let Some(m) = managed {
             m.reserved.set(true);
             *m.operation.borrow_mut() = physical.clone();
         }
-        Ok(())
+        Ok(charge)
     })?;
     drop(plan_writer);
+    if managed.is_some() {
+        seam("after-charge");
+        crate::check(context.interrupted)?;
+    }
     let mut dispatch = Args::default();
     dispatch.set_value("_consult-request-id", id);
     if let Some(operation) = &physical {
@@ -1198,9 +1509,54 @@ fn automatic(
     }
     dispatch.set_flag("output-json"); // Require native terminal evidence for a usable answer.
     dispatch.set_value("print-timeout", "90s");
-    let result = match invoke(&dispatch, repo, &target, question, context) {
+    let invoked = invoke(
+        &dispatch,
+        repo,
+        &target,
+        question,
+        context,
+        physical.as_deref(),
+    );
+    let settle = AtomicBool::new(false);
+    seam("before-settle");
+    if let (Some(m), Some(charge)) = (managed, charge) {
+        // Failures have no advice to deliver. Account for them under the grant
+        // lock even if the Plan has moved. Answers still need locked delivery.
+        let failed = state.update(&settle, |current| {
+            if !current.enabled || current.id != m.grant || current.targets != grant.targets {
+                return fail("consultation grant changed before result publication");
+            }
+            let call = current.managed_call(id, physical.as_deref().unwrap_or_default())?;
+            if call.result.is_some()
+                || call.published.is_some()
+                || call.result_sha256.is_some()
+                || call.charge_sha256.as_ref() != Some(&charge)
+                || call.charge_digest(&store, &m.grant)? != charge
+            {
+                return fail("consultation charge changed before result publication");
+            }
+            let answer =
+                invoked.map_err(|_| Error::new(2, "consultation held pending a proven result"))?;
+            answer.validate_managed(call.operation_id.as_deref())?;
+            let proof = digest(&(&charge, &answer))?;
+            if answer.code != 0 {
+                let output = render(&answer);
+                call.result = Some(answer);
+                call.result_sha256 = Some(proof);
+                return Ok(Some(output));
+            }
+            call.published = Some(Published {
+                sha256: proof,
+                answer,
+            });
+            Ok(None)
+        })?;
+        return failed.map_or_else(|| settle_managed(m), Ok);
+    }
+    let result = match invoked {
         Ok(settled) => settled,
         Err(error) => Settlement {
+            refused_operation: None,
             attempt_id: String::new(),
             settled_at: unix_seconds(),
             code: error.code,
@@ -1208,8 +1564,6 @@ fn automatic(
         },
     };
     let output = render(&result);
-    let settle = AtomicBool::new(false);
-    seam("before-settle");
     state.update(&settle, |current| {
         if current.id != grant.id {
             return fail("consultation grant changed before settlement");
@@ -1252,36 +1606,72 @@ fn invoke(
     target: &str,
     question: &str,
     context: &Context<'_>,
+    operation: Option<&str>,
 ) -> Result<Settlement> {
-    let target = Target::parse(target)?;
-    let dir = peer::directory(args, repo, "consult")?;
-    let prompt = peer::prompt("agent-call", args, repo, question, None, context)?;
-    let run = peer::run_id()?;
-    let seat = peer::call(
-        "agent-call",
-        args,
-        repo,
-        &dir,
-        &run,
-        &target,
-        &prompt,
-        0,
-        &mut Vec::new(),
-        context,
-    )?;
-    if !seat.complete
+    let mut observation = operation.map(|operation| peer::ConsultInvocation {
+        operation,
+        launch: peer::ConsultLaunch::Preparing,
+        attempt: None,
+    });
+    let seat = peer::consult_seat(args, repo, target, question, context, observation.as_mut());
+    if let Some(obs) = &observation {
+        let refused = match obs.launch {
+            peer::ConsultLaunch::Preparing => seat.is_err(),
+            peer::ConsultLaunch::RefusedBeforeLaunch => true,
+            _ => false,
+        };
+        if refused || matches!(obs.launch, peer::ConsultLaunch::StaleBeforeLaunch) {
+            crate::check(context.interrupted)?;
+            if seat.as_ref().is_err_and(|error| error.code == 130) {
+                return fail("consultation interrupted before settlement");
+            }
+            let (operation, reason) = if refused {
+                (Some(obs.operation.to_owned()), REFUSED_LAUNCH)
+            } else {
+                (None, STALE_LAUNCH)
+            };
+            return Ok(Settlement {
+                refused_operation: operation,
+                attempt_id: obs.attempt.clone().unwrap_or_default(),
+                settled_at: unix_seconds(),
+                code: 2,
+                text: reason.into(),
+            });
+        }
+    }
+    let seat = seat?;
+    let unusable = !seat.complete
         || seat.code != 0
         || seat.quality != "ok"
         || seat.answer_withheld
         || seat.redacted_lines != 0
-        || seat.shown_answer.len() > ANSWER_BYTES
-    {
+        || seat.shown_answer.len() > ANSWER_BYTES;
+    if let Some(obs) = observation {
+        let failed = match obs.launch {
+            peer::ConsultLaunch::Exited(code) if code != 0 => Some((code, FAILED_EXIT)),
+            peer::ConsultLaunch::Exited(0) if unusable => Some((1, UNUSABLE_ANSWER)),
+            peer::ConsultLaunch::Exited(0) if !unusable => None,
+            _ => return fail("consultation held pending a proven result"),
+        };
+        if let Some((code, reason)) = failed {
+            return Ok(Settlement {
+                refused_operation: None,
+                attempt_id: seat
+                    .attempt_id
+                    .ok_or_else(|| Error::new(2, "consultation has no recorded attempt"))?,
+                settled_at: unix_seconds(),
+                code,
+                text: reason.into(),
+            });
+        }
+    } else if unusable {
         return Err(Error::new(
             if seat.code == 0 { 1 } else { seat.code },
             "peer returned no usable answer",
         ));
     }
     Ok(Settlement {
+        refused_operation: None,
         attempt_id: seat
             .attempt_id
             .ok_or_else(|| Error::new(2, "consultation has no recorded attempt"))?,
@@ -1304,6 +1694,218 @@ mod tests {
     }
 
     #[test]
+    fn a_published_answer_only_settles_its_original_charge() {
+        let mut call: Call = serde_json::from_value(serde_json::json!({
+            "request_id":"mwc_x","fingerprint":"f","target":"claude:model=fixture",
+            "task_id":"task","plan_id":"p","task_sha256":"r","lease_id":"lease",
+            "lease_epoch":3,"operation_id":crate::id("op_").unwrap(),"kind":MANAGED_KIND,
+            "base":"a".repeat(40),"result":null
+        }))
+        .unwrap();
+        let answer = Settlement {
+            refused_operation: None,
+            attempt_id: crate::id("attempt_").unwrap(),
+            settled_at: unix_seconds(),
+            code: 0,
+            text: "Use the Plan lock.".into(),
+        };
+        assert!(call.settle_or_replay("store", "grant").is_err());
+        let charge = call.charge_digest("store", "grant").unwrap();
+        call.published = Some(Published {
+            sha256: digest(&(&charge, &answer)).unwrap(),
+            answer,
+        });
+        let published = serde_json::to_value(&call).unwrap();
+        for (path, value) in [
+            ("/request_id", "mwc_y".into()),
+            ("/operation_id", crate::id("op_").unwrap().into()),
+            ("/lease_epoch", 4.into()),
+            ("/published/answer/attempt_id", "other".into()),
+            ("/published/answer/text", "Other answer".into()),
+        ] {
+            let mut crossed = published.clone();
+            *crossed.pointer_mut(path).unwrap() = value;
+            let mut call: Call = serde_json::from_value(crossed).unwrap();
+            assert!(call.settle_or_replay("store", "grant").is_err(), "{path}");
+            assert!(call.result.is_none());
+        }
+        for (store, grant) in [("other", "grant"), ("store", "other")] {
+            let mut call: Call = serde_json::from_value(published.clone()).unwrap();
+            assert!(call.settle_or_replay(store, grant).is_err());
+        }
+        assert_eq!(
+            call.settle_or_replay("store", "grant").unwrap().1,
+            b"Use the Plan lock."
+        );
+        assert!(call.published.is_none());
+        let settled = serde_json::to_vec(&call).unwrap();
+        for (store, grant) in [("other", "grant"), ("store", "other")] {
+            assert!(call.settle_or_replay(store, grant).is_err());
+        }
+        assert_eq!(
+            call.settle_or_replay("store", "grant").unwrap().1,
+            b"Use the Plan lock."
+        );
+        assert_eq!(serde_json::to_vec(&call).unwrap(), settled);
+        call.result.as_mut().unwrap().text.push('!');
+        assert!(call.settle_or_replay("store", "grant").is_err());
+        // A terminal failure is replayable only with its original identity and
+        // bounded native reason, even if the result and its digest agree.
+        let mut failure: Call = serde_json::from_slice(&settled).unwrap();
+        for (reason, valid) in [
+            (FAILED_EXIT, true),
+            (STALE_LAUNCH, true),
+            (UNUSABLE_ANSWER, true),
+            ("untrusted provider diagnostic", false),
+        ] {
+            let result = failure.result.as_mut().unwrap();
+            result.code = 1;
+            result.text = reason.into();
+            failure.result_sha256 = Some(digest(&(&charge, result)).unwrap());
+            assert_eq!(failure.settle_or_replay("store", "grant").is_ok(), valid);
+        }
+        // A refused setup can precede attempt enrollment. Bind its evidence
+        // to the operation independently of the replay digest and reject a
+        // downgrade to the legacy result-only encoding.
+        let mut refused: Call = serde_json::from_slice(&settled).unwrap();
+        let stop = AtomicBool::new(false);
+        let context = Context {
+            cwd: Path::new("."),
+            source: Path::new("."),
+            interrupted: &stop,
+            executor: &NoLaunch,
+            heartbeat: None,
+        };
+        let invoke_refused = || {
+            invoke(
+                &Args::default(),
+                context.cwd,
+                "",
+                "Which lock?",
+                &context,
+                refused.operation_id.as_deref(),
+            )
+        };
+        let result = invoke_refused().unwrap();
+        assert_eq!(result.refused_operation, refused.operation_id);
+        assert!(result.attempt_id.is_empty());
+        stop.store(true, Ordering::Release);
+        assert!(invoke_refused().is_err());
+        refused.result_sha256 = Some(digest(&(&charge, &result)).unwrap());
+        refused.result = Some(result);
+        assert_eq!(refused.settle_or_replay("store", "grant").unwrap().0, 2);
+        let recorded = serde_json::to_value(&refused).unwrap();
+        for (field, value) in [
+            ("refused_operation", serde_json::Value::Null),
+            ("refused_operation", crate::id("op_").unwrap().into()),
+            ("attempt_id", "invented".into()),
+            ("code", 0.into()),
+            ("text", UNUSABLE_ANSWER.into()),
+            ("settled_at", 0.into()),
+        ] {
+            let mut altered = recorded.clone();
+            altered["result"][field] = value;
+            let mut bad: Call = serde_json::from_value(altered).unwrap();
+            bad.result_sha256 = Some(digest(&(&charge, bad.result.as_ref().unwrap())).unwrap());
+            assert!(bad.settle("store", "grant").is_err(), "{field}");
+        }
+        assert!(refused.settle("store", "other-grant").is_err());
+        refused.charge_sha256 = None;
+        refused.result_sha256 = None;
+        assert!(refused.settle("store", "grant").is_err());
+        let mut call: Call = serde_json::from_slice(&settled).unwrap();
+        let task = serde_json::json!({"lease_id":"lease","lease_epoch":3});
+        assert!(call.matches_lease("lease", 3, &task));
+        assert!(!call.matches_lease("other", 3, &task));
+        assert!(!call.matches_lease("lease", 4, &task));
+        call.lease_epoch = None;
+        assert!(!call.matches_lease("lease", 3, &task));
+        let review_task = serde_json::json!({"review_lease_id":"lease"});
+        assert!(!call.matches_lease("lease", 3, &review_task));
+        assert!(call.settle_or_replay("store", "grant").is_err());
+        call.charge_sha256 = None;
+        call.result_sha256 = None;
+        assert!(call.matches_lease("lease", 3, &review_task));
+        call.lease_id = None;
+        assert!(call.matches_lease("lease", 3, &task));
+        assert_eq!(
+            call.settle_or_replay("store", "grant").unwrap().1,
+            b"Use the Plan lock."
+        );
+        call.result.as_mut().unwrap().settled_at = 0;
+        assert!(call.settle_or_replay("store", "grant").is_err());
+        call.result.as_mut().unwrap().code = 1;
+        assert_eq!(call.settle_or_replay("store", "grant").unwrap().0, 1);
+    }
+
+    #[test]
+    fn only_an_owner_spend_with_published_proof_can_close_the_previous_charge() {
+        use serde_json::json;
+        let repo = scratch();
+        std::fs::create_dir_all(repo.join(".oms/plan")).unwrap();
+        let op = crate::id("op_").unwrap();
+        let mut call: Call = serde_json::from_value(json!({
+            "request_id":"mwc_x","fingerprint":"f","target":"claude","task_id":"task",
+            "plan_id":"plan","task_sha256":"r","lease_id":"lease","lease_epoch":3,
+            "operation_id":op,"kind":MANAGED_KIND,"base":"a".repeat(40)
+        }))
+        .unwrap();
+        let answer = Settlement {
+            refused_operation: None,
+            attempt_id: "att_fixture".into(),
+            code: 0,
+            settled_at: unix_seconds(),
+            text: "Original advice.".into(),
+        };
+        let charge = call.charge_digest("store", "grant").unwrap();
+        let proof = digest(&(&charge, &answer)).unwrap();
+        call.charge_sha256 = Some(charge);
+        call.published = Some(Published {
+            sha256: proof.clone(),
+            answer,
+        });
+        let saved = serde_json::to_value(&call).unwrap();
+        let mut reserved = json!({"kind":"autopilot-candidate-consult-reserved",
+            "owner_id":"owner_fixture","repair_operation_id":"repair","request_id":"mwc_x",
+            "grant_store":"store","grant_id":"grant","task_id":"task","plan_id":"plan",
+            "base_sha":call.base,"lease_id":"lease","lease_epoch":3});
+        let mut spent = reserved.clone();
+        spent["kind"] = "autopilot-candidate-consult-settled".into();
+        spent["decision"] = "spent".into();
+        let mut grant = Grant {
+            id: "grant".into(),
+            enabled: true,
+            max_calls: 2,
+            calls: vec![call],
+            ..Default::default()
+        };
+        let log = repo.join(".oms/plan/progress.jsonl");
+        for observed in [json!("op_other"), json!(op), serde_json::Value::Null] {
+            spent["peer_operation_id"] = observed.clone();
+            std::fs::write(&log, format!("{reserved}\n{spent}\n")).unwrap();
+            grant.calls[0] = serde_json::from_value(saved.clone()).unwrap();
+            let result = grant.reconcile_spent(&repo, "store");
+            if observed == "op_other" {
+                assert!(result.is_err());
+                assert_eq!(serde_json::to_value(&grant.calls[0]).unwrap(), saved);
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    grant.calls[0].result_sha256.as_deref(),
+                    Some(proof.as_str())
+                );
+                assert!(grant.calls[0].published.is_none());
+            }
+        }
+        grant.calls[0] = serde_json::from_value(saved.clone()).unwrap();
+        reserved["lease_epoch"] = 4.into();
+        std::fs::write(&log, format!("{reserved}\n{spent}\n")).unwrap();
+        assert!(grant.reconcile_spent(&repo, "store").is_err());
+        assert_eq!(serde_json::to_value(&grant.calls[0]).unwrap(), saved);
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn a_pending_peer_holds_its_workers_return_slot() {
         fn call(attempt: &str, root: Option<&str>) -> Call {
             Call {
@@ -1319,7 +1921,11 @@ mod tests {
                 lease_epoch: None,
                 kind: None,
                 base: None,
+                published: None,
+                charge_sha256: None,
+                result_sha256: None,
                 result: Some(Settlement {
+                    refused_operation: None,
                     attempt_id: attempt.into(),
                     settled_at: unix_seconds(),
                     code: 0,
@@ -1492,7 +2098,7 @@ mod tests {
         };
         std::fs::write(&plan, tasks("lease")).unwrap();
         let state = State::in_home(&home, &repo).unwrap();
-        let stop = AtomicBool::new(false);
+        let stop = std::rc::Rc::new(AtomicBool::new(false));
         state
             .update(&stop, |grant| {
                 *grant = Grant {
@@ -1509,6 +2115,7 @@ mod tests {
         let pin = || Managed {
             authorized: Authorized {
                 base: "a".repeat(40),
+                plan: format!("plan_{}", "a".repeat(32)),
                 revision: revision.clone(),
                 lease: "lease".into(),
                 epoch: 3,
@@ -1626,6 +2233,39 @@ mod tests {
             ("mwc_x", revision.as_str())
         );
         assert_eq!(std::fs::read(&plan).unwrap(), tasks("other"));
+
+        // Interrupt a separate fixture call immediately after its durable charge.
+        std::fs::write(&plan, tasks("lease")).unwrap();
+        state
+            .update(&stop, |grant| {
+                grant.calls.clear();
+                Ok(())
+            })
+            .unwrap();
+        let cancel = stop.clone();
+        at_seam("after-charge", move || {
+            cancel.store(true, Ordering::Release)
+        });
+        let interrupted = pin();
+        let result = automatic(
+            &args,
+            &state,
+            &repo,
+            &context,
+            None,
+            None,
+            Some(&interrupted),
+        );
+        assert_eq!(result.unwrap_err().code, 130);
+        stop.store(false, Ordering::Release);
+        let retry = pin();
+        assert!(automatic(&args, &state, &repo, &context, None, None, Some(&retry)).is_err());
+        assert_eq!(*interrupted.operation.borrow(), *retry.operation.borrow());
+        let grant = state.read().unwrap();
+        let [call] = grant.calls.as_slice() else {
+            panic!("one charge expected")
+        };
+        assert!(call.operation_id.is_some() && call.published.is_none() && call.result.is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

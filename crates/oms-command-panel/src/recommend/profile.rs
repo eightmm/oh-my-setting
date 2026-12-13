@@ -16,7 +16,7 @@ const SCHEMA: u8 = 1;
 /// Bump when code-only profile rules change: level precedence, risk combination,
 /// conflict detection, the path classifiers' matching logic, or diff endpoint
 /// resolution and patch normalization.
-const POLICY_REVISION: u8 = 3;
+const POLICY_REVISION: u8 = 4;
 const INPUT_LIMIT: usize = 4096;
 const PROTECTED: &[&str] = &[
     "Cargo.lock",
@@ -536,6 +536,20 @@ fn strip_hunk_context(patch: &[u8]) -> Vec<u8> {
     out
 }
 
+/// With renames disabled, Git puts the creation, deletion or unchanged mode
+/// immediately after each file header. A mode transition starts with `old mode`.
+fn only_regular_files(patch: &[u8]) -> bool {
+    let mut lines = patch.split(|&byte| byte == b'\n');
+    while lines.any(|line| line.starts_with(b"diff --git ")) {
+        match lines.next() {
+            Some(b"new file mode 100644" | b"deleted file mode 100644") => (),
+            Some(index) if index.starts_with(b"index ") && index.ends_with(b" 100644") => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn measure_diff(
     execution: &Path,
     range: &str,
@@ -573,9 +587,8 @@ fn measure_diff(
         return Err("diff_opaque");
     }
     let mut metrics = range_metrics(table, lines, &paths, patch, PROTECTED);
-    if paths.is_empty() {
-        // Legacy advice reads an empty range as low risk; a profile keeps the
-        // unmeasured floor because nothing was proven about the change.
+    // A low-risk profile needs a measured change to regular, non-executable files.
+    if metrics.risk == "low" && (paths.is_empty() || !only_regular_files(patch)) {
         metrics.risk = "medium";
     }
     Ok((metrics, digest(patch)))

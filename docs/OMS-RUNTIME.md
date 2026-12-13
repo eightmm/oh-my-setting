@@ -964,6 +964,52 @@ difference. The mean covers complete pairs only. Missing or failed measurements
 are listed by seed and arm. A partial mean leaves the existing experiment verdict
 subject to its full primary and no-regression coverage requirements.
 
+### Offline writer comparison (AE-08)
+
+The [AE-08 example](examples/ae-08-matched-experiment.json) retains the pilot's
+top-level consultation hypothesis. Its typed `matched_fixture` fixes consultation
+to `off` in both arms and compares `max_writers` 1 (baseline) with 2 (treatment)
+for seeds 0, 1 and 2. The historical counters lack seed, revision and review-floor
+bindings, and fixed-2 uses a scripted barrier. Those counters cannot supply
+observations for this contract. The [native shadow test](../crates/oms/tests/native_entry_contract.rs#L4647)
+produces one synthetic pair for its own contract using seed 0 and the fixture's
+measured controls.
+
+From the repository root, validate the example and, if you have observations for
+it, evaluate them. Replace `/path/to/observations.json` with an existing JSON
+file containing an `observations` array. Both commands are read-only.
+
+```bash
+contract=docs/examples/ae-08-matched-experiment.json
+oms runtime experiment validate "$contract"
+oms runtime experiment evaluate "$contract" /path/to/observations.json
+```
+
+Validation prints the normalized contract with digest
+`0c829454d6dcceca004f82b749fc3ffdfcaf4c01abe90ed52c9866e08a3bc461`.
+Each observation binds a `receipt` to its canonical `receipt_sha256`.
+Evaluation accepts at most one receipt per declared arm and integer seed. It
+checks the contract digest, arm's writer limit, exact controls and stop rule.
+Controls cover the task and scope digests, starting revision and tree,
+acceptance criteria, review floor, routes, effort, budgets and consultation.
+The receipt's `producer_evidence`
+names a source and includes the receipt without `producer_evidence` as its
+`record`, with a SHA-256 of that canonical record. These checks establish
+consistency. Verifying that the producer followed the declared controls requires
+independent evidence.
+
+Read `arms` for outcome counts. With `measurement_valid: true`, verified
+completion is 1 for `verified` and 0 for either `failed` or `held`, which the
+report counts separately. An absent receipt or invalid measurement counts as
+missing. For each metric, `n` counts complete seed pairs. Read the raw
+treatment-minus-baseline deltas and their mean alongside `missing_reasons`.
+An `all_role_tokens` pair requires the same nonempty usage basis, complete
+coverage, finite nonnegative totals for every routed role, no missing roles and
+zero unattributed calls in both arms. With no complete pairs, the mean is null.
+The deltas describe the supplied receipts only. Causal effects and paid-provider
+performance remain unknown (`live_results: "unknown"`). Neither command
+registers the contract, authorizes a run or promotes a writer policy.
+
 ### Remote experiment runs
 
 A registered experiment can use an approved target and an execution snapshot:

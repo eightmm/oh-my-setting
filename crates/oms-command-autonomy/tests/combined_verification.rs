@@ -106,12 +106,37 @@ fn no_scratch(repo: &Path) {
 fn textually_clean_merge_with_incompatible_combination_fails_verification() {
     let s = setup();
     let repo = &s.fixture.0;
+    let foreign = repo.join("tree");
+    git(repo, &["worktree", "add", "--detach", "tree", &s.base]);
+    fs::write(foreign.join("callee.txt"), "staged only\n").unwrap();
+    git(&foreign, &["add", "callee.txt"]);
+    let foreign_index =
+        PathBuf::from(git(&foreign, &["rev-parse", "--absolute-git-dir"])).join("index");
+    let staged = fs::read(&foreign_index).unwrap();
+    fs::remove_dir_all(&foreign).unwrap();
     let before = snapshot(repo);
+    let receipt = repo.join("verifier-paths");
     let check = argv(&[
         "sh",
         "-c",
-        "grep -q '^name=new' callee.txt && ! grep -q '^use=old' caller.txt",
+        "git rev-parse --show-toplevel --absolute-git-dir > \"$1\" && \
+         grep -q '^name=new' callee.txt && ! grep -q '^use=old' caller.txt",
+        "verify",
+        receipt.to_str().unwrap(),
     ]);
+    let assert_cleanup = || {
+        let paths = fs::read_to_string(&receipt).unwrap();
+        fs::remove_file(&receipt).unwrap();
+        let (checkout, admin) = paths.trim_end().split_once('\n').unwrap();
+        for owned in [checkout, admin] {
+            assert!(!Path::new(owned).try_exists().unwrap(), "{owned} remained");
+        }
+        assert_eq!(
+            fs::read(&foreign_index).expect("foreign index lost"),
+            staged
+        );
+        assert_eq!(snapshot(repo), before);
+    };
     let out = verify_combined(
         repo,
         "refs/heads/target",
@@ -125,8 +150,7 @@ fn textually_clean_merge_with_incompatible_combination_fails_verification() {
         matches!(&out, CombinedOutcome::VerificationFailed { code: 1, .. }),
         "{out:?}"
     );
-    assert_eq!(snapshot(repo), before);
-    no_scratch(repo);
+    assert_cleanup();
     // Each candidate alone is accepted by the same verifier shape: only the
     // combination is wrong.
     let alone = verify_combined(
@@ -142,6 +166,7 @@ fn textually_clean_merge_with_incompatible_combination_fails_verification() {
         matches!(alone, CombinedOutcome::Verified { .. }),
         "{alone:?}"
     );
+    assert_cleanup();
 }
 
 #[test]

@@ -305,6 +305,7 @@ fn native_state_views_use_fresh_canonical_runtime_evidence() {
         let output = f
             .public(&bin)
             .current_dir(&f.0)
+            .env_remove("OMS_STATE_REPO")
             .env("OMS_AGENT_TASK_TTL", "604800")
             .args(args)
             .output()
@@ -8101,6 +8102,7 @@ fn public_inline_main_uses_native_resource_admission_and_keeps_unknown_custody()
         let receipts = usage::load(&repo).unwrap();
         assert_eq!(receipts.calls.len(), 1);
         assert_eq!(receipts.calls[0].receipt.phase, usage::Phase::Pending);
+        assert_eq!(receipts.calls[0].receipt.identity, intent.identity);
         assert!(!repo.join(".oms/plan/tasks.json").exists());
         let lock = oms_lock::Lock::for_file(
             &repo.join(dispatch::REGISTRY),
@@ -10099,6 +10101,8 @@ fn panel_project_graph_mcp_end_to_end_unindexed_and_indexed() {
         .env_remove("OMS_PANEL_PROJECTS_FILE")
         .env_remove("OMS_HARNESS_CHILD")
         .env_remove("OMS_HARNESS_DELEGATE_DEPTH")
+        .env_remove("OMS_ROOM_ID")
+        .env_remove("OMS_ROOM_REPO")
         .env_remove("OMS_ROOM_PARTICIPANT")
         .env_remove("OMS_STATE_REPO")
         .stdin(Stdio::piped())
@@ -10351,6 +10355,9 @@ fn panel_capabilities_matches_native_oms_list_all_without_side_effects() {
             .arg(&fixture.0)
             .arg(revision)
             .arg("--")
+            .env_remove("OMS_ROOM_ID")
+            .env_remove("OMS_ROOM_REPO")
+            .env_remove("OMS_STATE_REPO")
             .current_dir(&fixture.0);
         cmd
     };

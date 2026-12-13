@@ -1038,47 +1038,62 @@ pub fn enumerate_tuples(
         }
     }
 
-    // Quota is read once per account or provider member and once per pool.
-    let mut member_reading: BTreeMap<(String, Option<String>), QuotaReading> = BTreeMap::new();
-    let mut provider_accounts: BTreeMap<&str, Value> = BTreeMap::new();
-    let mut pool_ids: Vec<(String, String)> = Vec::new();
-    let mut pool_members: Vec<BTreeSet<Option<String>>> = Vec::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PoolKey<'a> {
+        Provider,
+        Account(&'a str),
+        Declared(&'a str),
+    }
+
+    let mut pool_ids = Vec::new();
     for row in &mut rows {
-        let member = match &row.account {
-            Some(account) => format!("{}:{account}", row.provider),
-            None => row.provider.clone(),
+        let provider = row.provider.as_str();
+        let account = row.account.as_deref();
+        let member = account.map(|id| format!("{provider}:{id}"));
+        let pool = match request.pools.get(member.as_deref().unwrap_or(provider)) {
+            Some(label) => PoolKey::Declared(label),
+            None => account.map_or(PoolKey::Provider, PoolKey::Account),
         };
-        let key = (
-            row.provider.clone(),
-            request.pools.get(&member).cloned().unwrap_or(member),
-        );
-        row.pool = pool_ids.iter().position(|v| *v == key).unwrap_or_else(|| {
-            pool_ids.push(key);
-            pool_members.push(BTreeSet::new());
-            pool_ids.len() - 1
-        });
-        pool_members[row.pool].insert(row.account.clone());
-        member_reading
-            .entry((row.provider.clone(), row.account.clone()))
-            .or_insert_with(|| match (&row.account, &inputs.accounts) {
-                (Some(account), Some(accounts)) => {
-                    let readings = provider_accounts
-                        .entry(row.provider.as_str())
-                        .or_insert_with(|| {
-                            account_readings(&inputs.status, &row.provider, accounts, now)
-                        });
-                    account_weekly_reading(&readings[account.as_str()], now)
-                }
-                _ => provider_weekly_reading(&inputs.status, &row.provider, now),
+        let key = (provider, pool);
+        row.pool = pool_ids
+            .iter()
+            .position(|id| *id == key)
+            .unwrap_or_else(|| {
+                pool_ids.push(key);
+                pool_ids.len() - 1
             });
     }
+    let mut provider_accounts = BTreeMap::new();
     let mut pools: Vec<PoolRow> = pool_ids
-        .iter()
-        .zip(&pool_members)
-        .map(|((provider, label), members)| {
+        .into_iter()
+        .map(|(provider, pool)| {
+            // Pins and the row cap limit candidates. A declared pool still
+            // shares quota with its other registered accounts on this provider.
+            let registered = inputs.accounts.as_ref().and_then(|a| a.provider(provider));
+            let members = match (pool, registered) {
+                (PoolKey::Account(id), _) => BTreeSet::from([Some(id)]),
+                (PoolKey::Declared(label), Some(config)) => config
+                    .accounts
+                    .iter()
+                    .filter(|account| {
+                        let member = format!("{provider}:{}", account.id);
+                        request.pools.get(&member).is_some_and(|v| v == label)
+                    })
+                    .map(|account| Some(account.id.as_str()))
+                    .collect(),
+                _ => BTreeSet::from([None]),
+            };
             let readings: Vec<_> = members
-                .iter()
-                .map(|m| &member_reading[&(provider.clone(), m.clone())])
+                .into_iter()
+                .map(|member| match (member, &inputs.accounts) {
+                    (Some(account), Some(accounts)) => {
+                        let readings = provider_accounts.entry(provider).or_insert_with(|| {
+                            account_readings(&inputs.status, provider, accounts, now)
+                        });
+                        account_weekly_reading(&readings[account], now)
+                    }
+                    _ => provider_weekly_reading(&inputs.status, provider, now),
+                })
                 .collect();
             // Accounts in one pool share it: the most-used known reading. A
             // member without a reading leaves that a lower bound, which still
@@ -1098,15 +1113,13 @@ pub fn enumerate_tuples(
                     .unwrap_or(QuotaFreshness::Unavailable)
             };
             PoolRow {
-                provider: provider.clone(),
-                scope: if request.pools.values().any(|v| v == label) {
-                    "declared_pool"
-                } else if members.iter().any(Option::is_some) {
-                    "account"
-                } else {
-                    "provider"
+                provider: provider.into(),
+                scope: match pool {
+                    PoolKey::Provider => "provider",
+                    PoolKey::Account(_) => "account",
+                    PoolKey::Declared(_) => "declared_pool",
                 },
-                members: members.len(),
+                members: readings.len(),
                 tuples: 0,
                 eligible: 0,
                 weekly_used,
