@@ -2526,7 +2526,7 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
             assert_eq!(chat.text("provider"), "claude");
             assert!(again["purpose"].is_null());
 
-            let lead = |action, digest: &str, provider: &str, extra: &[&str]| {
+            let lead_args = |action, digest: &str, provider: &str, extra: &[&str]| {
                 let mut v = vec![
                     action,
                     "--id",
@@ -2537,7 +2537,15 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
                     provider,
                 ];
                 v.extend_from_slice(extra);
-                run(&repo, &v)
+                args(&v)
+            };
+            let lead = |action, digest: &str, provider: &str, extra: &[&str]| {
+                run_with_services(
+                    &lead_args(action, digest, provider, extra),
+                    &repo.0,
+                    &STOP,
+                    &EMPTY,
+                )
             };
             let before = fs::read(&log).unwrap();
             for (d, p, extra) in [
@@ -2551,15 +2559,7 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
             }
             assert_eq!(fs::read(&log).unwrap(), before);
             let closed_main = run_with_services(
-                &args(&[
-                    "desktop-lead-open",
-                    "--id",
-                    "ask-room",
-                    "--conversation-digest",
-                    &digest,
-                    "--provider",
-                    "codex",
-                ]),
+                &lead_args("desktop-lead-open", &digest, "codex", &[]),
                 &repo.0,
                 &STOP,
                 &FixtureServices(std::slice::from_ref(&terminal)),
@@ -2586,17 +2586,12 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
                 .set("panel_session_digest", digest.as_str());
             let native_lead =
                 |action, provider, extra: &[&str], attempts: &[oms_command_room::Attempt]| {
-                    let mut values = vec![
-                        action,
-                        "--id",
-                        "ask-room",
-                        "--conversation-digest",
-                        &digest,
-                        "--provider",
-                        provider,
-                    ];
-                    values.extend_from_slice(extra);
-                    run_with_services(&args(&values), &repo.0, &STOP, &FixtureServices(attempts))
+                    run_with_services(
+                        &lead_args(action, &digest, provider, extra),
+                        &repo.0,
+                        &STOP,
+                        &FixtureServices(attempts),
+                    )
                 };
             let current = std::slice::from_ref(&native_main);
             for action in ["desktop-lead-status", "desktop-lead-open"] {
@@ -2720,6 +2715,47 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
                 before,
                 "all role checks are read-only"
             );
+            type Probes = Vec<Result<(), oms_lock::Error>>;
+            struct LeadReads {
+                writer: oms_lock::Lock,
+                probes: std::sync::Mutex<Probes>,
+            }
+            struct LeadProof<'a> {
+                writer: &'a oms_lock::Lock,
+                probes: std::sync::MutexGuard<'a, Probes>,
+            }
+            impl oms_command_room::OperationsRead for LeadProof<'_> {
+                fn attempts(&self) -> &[oms_command_room::Attempt] {
+                    &[]
+                }
+                fn check(&self) -> oms_command_room::Result<()> {
+                    assert_eq!(
+                        self.probes.last(),
+                        Some(&self.writer.try_acquire().map(drop))
+                    );
+                    Ok(())
+                }
+            }
+            impl Services for LeadReads {
+                fn state_repository(&self, path: &Path) -> oms_command_room::Result<PathBuf> {
+                    LocalServices.state_repository(path)
+                }
+                fn canonical_provider(&self, provider: &str) -> oms_command_room::Result<String> {
+                    LocalServices.canonical_provider(provider)
+                }
+                fn operations<'a>(
+                    &'a self,
+                    _: &Path,
+                ) -> oms_command_room::Result<Box<dyn oms_command_room::OperationsRead + 'a>>
+                {
+                    let mut probes = self.probes.try_lock().expect("nested operations guard");
+                    probes.push(self.writer.try_acquire().map(drop));
+                    Ok(Box::new(LeadProof {
+                        writer: &self.writer,
+                        probes,
+                    }))
+                }
+            }
             let mut requests = std::collections::BTreeSet::new();
             for (provider, canonical, title) in [
                 ("codex", "codex", "OMS Lead · Codex"),
@@ -2745,6 +2781,39 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
                     (open(), other.join().unwrap())
                 });
                 assert_ne!(first.flag("fresh"), second.flag("fresh"));
+                let mut expected = first.clone();
+                expected.set("fresh", !first.flag("fresh"));
+                assert_eq!(second, expected);
+                let after = fs::read(&log).unwrap();
+                let appended = after.strip_prefix(before.as_slice()).unwrap();
+                assert_eq!(
+                    appended.iter().filter(|&&b| b == b'\n').count(),
+                    2,
+                    "one join and assignment"
+                );
+                // Probe a solo replay so a competing writer cannot mask an unlocked read.
+                let reads = LeadReads {
+                    writer: oms_lock::Lock::for_file(&log, oms_lock::Settings::from_env().unwrap())
+                        .unwrap(),
+                    probes: Default::default(),
+                };
+                let inspect = |action| {
+                    success(run_with_services(
+                        &lead_args(action, &digest, provider, &["--request", request]),
+                        &repo.0,
+                        &STOP,
+                        &reads,
+                    ))
+                };
+                assert_eq!(inspect("desktop-lead-status").text("status"), "assigned");
+                assert!(!inspect("desktop-lead-open").flag("fresh"));
+                let busy = Err(oms_lock::Error::Busy);
+                assert_eq!(
+                    reads.probes.into_inner().unwrap(),
+                    [Ok(()), busy, busy, Ok(())],
+                    "only open preflight and append hold the writer lock, never status or receipt"
+                );
+                assert_eq!(fs::read(&log).unwrap(), after);
                 assert_eq!(first.text("role"), "worker");
                 assert_eq!(first.text("purpose"), "provider-lead");
                 assert_eq!(first.text("title"), title);
