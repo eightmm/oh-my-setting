@@ -832,7 +832,7 @@ impl ToValue for PathBuf {
     }
 }
 macro_rules! numbers {($($ty:ty),*)=>{$(impl ToValue for $ty{fn to_value(&self)->Value{Value::Number(Number::parse(&self.to_string()))}}impl PartialEq<$ty> for Value{fn eq(&self,v:&$ty)->bool{self==&v.to_value()}})*};}
-numbers!(i32, i64, u32, u64, usize);
+numbers!(i32, i64, u16, u32, u64, usize);
 impl ToValue for f64 {
     fn to_value(&self) -> Value {
         Value::Number(Number {
@@ -891,4 +891,9 @@ pub fn from_str(raw: &str) -> Result<Value, &'static str> {
 }
 pub fn from_slice(raw: &[u8]) -> Result<Value, &'static str> {
     from_str(std::str::from_utf8(raw).map_err(|_| "invalid UTF-8 JSON")?)
+}
+
+#[test]
+fn u16_modes_encode_as_decimal_integers() {
+    assert_eq!(json!([0o600u16, [u16::MAX]]).to_string(), "[384,[65535]]");
 }
