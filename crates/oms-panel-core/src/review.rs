@@ -887,6 +887,7 @@ pub fn council_execute(
     });
     execution.remove_environment = crate::services::args(&[
         "OMS_ATTEMPT_ID",
+        "OMS_OPERATION_ID",
         "OMS_COUNCIL_LENSES",
         "OMS_PANEL_EXPLICIT_TARGET",
     ]);
