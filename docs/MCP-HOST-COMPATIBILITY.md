@@ -349,11 +349,20 @@ macOS host UI 결과도 별도 행으로 기록하며 Linux CI 성공을 그대�
 
 ```bash
 cargo +1.99.1 test --locked -p oms-mcp-server --lib
+cargo +1.99.1 test --locked -p oms-mcp-server --test native
 cargo +1.99.1 test --locked -p oms-mcp-server --test native -- --case request_cancellation
 cargo +1.99.1 test --locked -p oms-mcp-server --test native -- --case handoff_protocols
 node --test crates/oms-mcp-server/tests/conversation-panel.test.mjs crates/oms-mcp-server/tests/home-panel.test.mjs
 node crates/oms-command-graph/tests/offline_graph.cjs
 ```
+
+`native`는 `harness = false`로 자체 실행기를 쓴다. 실행기 인자 없이 `--test native`로
+전체 시나리오를 실행하고, `--test native -- --case NAME`으로 이름이 정확히 일치하는
+시나리오 하나만 실행한다. 실행기는 이름이나 옵션을 인식할 수 없거나 인자가 부족하거나
+남으면 오류로 종료한다. libtest의 위치 인자 필터, `--nocapture`, `--test-threads=...`도
+거부한다. Cargo의 종료 코드는 실행기의 종료 코드와 다를 수 있다.
+라이브러리 테스트를 필터링할 때는 Cargo에 `--lib`를 지정해 libtest 인자가
+`native` 실행기에 전달되지 않도록 한다.
 
 각 live 기록에는 `host / surface / host version / OS + architecture / transport /
 MCP revision / advertised capabilities / source commit SHA / installed build digest + source SHA /
