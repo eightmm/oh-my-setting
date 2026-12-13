@@ -436,6 +436,21 @@ impl Services for Fake {
         request: &ExecutionRequest,
         stop: &AtomicBool,
     ) -> Result<CommandOutput> {
+        if command == NativeCommand::PeerAsk {
+            // Council seats never inherit the launching Main's issued operation.
+            assert!(
+                request
+                    .environment
+                    .iter()
+                    .all(|(k, _)| k != "OMS_OPERATION_ID")
+            );
+            assert!(
+                request
+                    .remove_environment
+                    .iter()
+                    .any(|k| k == "OMS_OPERATION_ID")
+            );
+        }
         self.command(command, &request.cwd, &request.argv, stop)
     }
 }

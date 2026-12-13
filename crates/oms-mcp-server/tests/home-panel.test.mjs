@@ -383,8 +383,9 @@ test('renders provider-matched WebP character portraits with band moods and keep
   assert.equal(home.avatar('pi', 'busy', true, 'lg'), '<span class="mn lg p-pi main" aria-hidden="true">Pi</span>');
   assert.equal(home.avatar('grok', 'idle', false), '<span class="mn p-none" aria-hidden="true">?</span>');
   assert.equal(home.avatar(null, 'idle', false), '<span class="mn p-none" aria-hidden="true">?</span>');
+});
 
-  // Verify real DOM output of row, detail, and tag via a minimal DOM capture.
+function captureHome() {
   const nodes = [];
   function makeNode(tag) {
     const node = {
@@ -412,8 +413,11 @@ test('renders provider-matched WebP character portraits with band moods and keep
   ctx.window = ctx; ctx.parent = ctx;
   createContext(ctx);
   runInContext(script, ctx);
-  const domHome = ctx.OMSHome;
+  return ctx.OMSHome;
+}
 
+test('renders provider portraits in project rows, details and tags', () => {
+  const domHome = captureHome();
   const needCard = domHome.norm({
     alias: 'pay', state: 'fresh', attention: 2, main: 'agy',
     crew: [{ provider: 'claude', role: 'reviewer' }, { provider: 'pi', role: 'builder' }, { provider: 'unknown-x' }],
@@ -443,4 +447,24 @@ test('renders provider-matched WebP character portraits with band moods and keep
   assert.match(html, /\.mn img\{[^}]*object-fit:cover;object-position:50% 15%/);
   assert.match(html, /\.pt\{width:56px;height:76px/);
   assert.match(html, /\.pt img\{[^}]*object-fit:contain/);
+});
+
+test('home branch details distinguish unknown Git status from clean and dirty', () => {
+  const view = captureHome();
+  view.select('pay', false);
+  for (const [lang, unknown, clean, dirty] of [
+    ['en', 'unknown', 'clean', 'uncommitted changes'], ['ko', '모름', '깨끗함', '변경 있음'],
+  ]) {
+    view.setLang(lang);
+    for (const [fields, label] of [[{}, unknown], [{ dirty: null }, unknown], [{ dirty: 'false' }, unknown],
+      [{ dirty: 0 }, unknown], [{ dirty: false }, clean], [{ dirty: true }, dirty]]) {
+      const card = view.norm({ alias: 'pay', state: 'fresh', branch: 'feat/<x>', ...fields });
+      const [button, detail] = view.row(card, 'calm').children;
+      assert.equal(button.getAttribute('aria-expanded'), 'true');
+      assert.ok(button.innerHTML.includes('feat/&#60;x&#62;'));
+      assert.equal(button.innerHTML.includes(dirty), label === dirty);
+      const branch = detail.children[1].children[0].children[1];
+      assert.equal(branch.textContent, 'feat/<x> · ' + label);
+    }
+  }
 });
