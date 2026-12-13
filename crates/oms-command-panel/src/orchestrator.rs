@@ -13617,8 +13617,35 @@ pub(crate) mod tests {
             assert!(spy.mutating_calls().is_empty());
         }
 
+        fn rerun_without_repo_overrides(test: &str) -> bool {
+            if std::env::var_os("OMS_STATE_REPO").is_none()
+                && std::env::var_os("OMS_ROOM_REPO").is_none()
+            {
+                return false;
+            }
+            let test = format!("orchestrator::tests::account_tests::{test}");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env_remove("OMS_STATE_REPO")
+                .env_remove("OMS_ROOM_REPO")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{test}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            true
+        }
+
         #[test]
         fn ordinary_agy_task_reference_preserves_payload_and_fences_enter() {
+            if rerun_without_repo_overrides(
+                "ordinary_agy_task_reference_preserves_payload_and_fences_enter",
+            ) {
+                return;
+            }
             let tmp = TempDir::new("orch-agy-ticket");
             let repo = private_dir(&tmp.0.join("répo"));
             let set_mode = |mode| {
@@ -14325,6 +14352,9 @@ pub(crate) mod tests {
 
         #[test]
         fn non_codex_primary_task_keeps_full_startup_prompt() {
+            if rerun_without_repo_overrides("non_codex_primary_task_keeps_full_startup_prompt") {
+                return;
+            }
             let tmp = TempDir::new("orch-non-codex-task");
             let repo = private_dir(&tmp.0.join("repo"));
             let state = private_dir(&tmp.0.join("state"));

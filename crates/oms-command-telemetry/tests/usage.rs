@@ -1,6 +1,7 @@
 mod support;
 use oms_command_telemetry::store::budget::{
-    self, Limit, Operation, OperationState, PhysicalClaim, Policy,
+    self, Limit, Operation, OperationState, PhysicalClaim, Policy, Role, RoleLimits, ScopedClaim,
+    ScopedOperation, ScopedPolicy,
 };
 use oms_command_telemetry::store::usage::{
     self, AttributedCall, AttributedUsage, Cost, Cumulative, Identity, Phase, Receipt, Usage,
@@ -214,6 +215,507 @@ fn physical_candidates_replace_escrow_and_join_durable_receipts() {
         60,
         "an existing physical intent invalidates no-call refusal proof"
     );
+}
+
+fn scoped_operation(id: &str, role: Role) -> ScopedOperation<'_> {
+    ScopedOperation {
+        owner_id: "owner",
+        role,
+        operation: Operation {
+            id,
+            state: OperationState::Active,
+        },
+    }
+}
+fn scoped_claim<'a>(op: ScopedOperation<'a>, call_id: &'a str) -> ScopedClaim<'a> {
+    ScopedClaim {
+        owner_id: op.owner_id,
+        role: op.role,
+        claim: PhysicalClaim {
+            call_id,
+            operation_id: op.operation.id,
+        },
+    }
+}
+
+#[test]
+fn scoped_retries_compete_for_the_last_slot_and_preserve_final_review() {
+    let policy = ScopedPolicy {
+        owner_id: "owner",
+        spend: Policy {
+            tokens: Some(Limit {
+                max: 50,
+                per_call: 10,
+            }),
+            cost_microusd: None,
+        },
+        max_calls: 4,
+        final_review_seats: 1,
+        role_limits: [(
+            Role::Worker,
+            RoleLimits {
+                calls: Some(2),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    };
+    let worker = scoped_operation("work", Role::Worker);
+    let repair = scoped_operation("repair", Role::Repair);
+    let review = scoped_operation("review", Role::FinalReview);
+    let empty = usage::Projection::default();
+    let operations = [worker, repair];
+    let first = scoped_claim(worker, "first");
+    let retry = scoped_claim(worker, "retry");
+    let other = scoped_claim(repair, "other");
+    let competitor = scoped_claim(repair, "other_retry");
+    let admit = |claims: &[ScopedClaim<'_>], candidate| {
+        budget::admit_scoped_candidate(&policy, &empty, &operations, claims, candidate)
+    };
+    let logical = budget::project_scoped(&policy, &empty, &operations, &[]).unwrap();
+    let one = admit(&[], first).unwrap();
+    assert_eq!(one.by_role, logical.by_role);
+    assert_eq!(one.total.tokens.committed, 20);
+    let claims = [first, other];
+    let last = admit(&claims, retry).unwrap();
+    assert_eq!(last.by_role[&Role::Worker].calls, 2);
+    assert_eq!(last.by_role[&Role::Worker].tokens, 20);
+    assert_eq!(last.total.physical_calls, 3);
+    assert_eq!(admit(&[first, other, retry], retry).unwrap(), last);
+    assert!(admit(&claims, competitor).is_ok());
+    assert_eq!(
+        admit(&[first, other, retry], competitor),
+        Err(budget::Error::Exhausted("calls"))
+    );
+    assert_eq!(
+        admit(&[first, other, competitor], retry),
+        Err(budget::Error::Exhausted("calls"))
+    );
+    let reviewed = budget::admit_scoped_candidate(
+        &policy,
+        &empty,
+        &[worker, repair, review],
+        &[first, other, retry],
+        scoped_claim(review, "final"),
+    )
+    .unwrap();
+    assert_eq!(reviewed.total.tokens.committed, 40);
+    assert_eq!(reviewed.by_role[&Role::FinalReview].calls, 1);
+
+    let review_retry = scoped_claim(review, "final_retry");
+    let review_claims = [scoped_claim(review, "final"), review_retry];
+    let two_seats = ScopedPolicy {
+        final_review_seats: 2,
+        ..policy.clone()
+    };
+    assert_eq!(
+        budget::admit_scoped_candidate(
+            &two_seats,
+            &empty,
+            &[worker, review],
+            &review_claims,
+            first,
+        )
+        .unwrap()
+        .by_role[&Role::FinalReview]
+            .operations,
+        1
+    );
+    assert_eq!(
+        budget::admit_scoped_candidate(
+            &two_seats,
+            &empty,
+            &[worker, review],
+            &[first, review_claims[0], review_retry],
+            retry,
+        ),
+        Err(budget::Error::Exhausted("calls")),
+        "two attempts at the same review cannot consume another seat"
+    );
+    assert_eq!(
+        budget::admit_scoped_candidate(
+            &policy,
+            &empty,
+            &[worker],
+            &[first, retry],
+            scoped_claim(worker, "third"),
+        ),
+        Err(budget::Error::Exhausted("role calls")),
+    );
+    let bounded = Some(Limit {
+        max: 25,
+        per_call: 10,
+    });
+    for (tokens, cost_microusd, key) in
+        [(bounded, None, "tokens"), (None, bounded, "cost_microusd")]
+    {
+        let spend = Policy {
+            tokens,
+            cost_microusd,
+        };
+        let policy = ScopedPolicy {
+            spend,
+            ..policy.clone()
+        };
+        assert_eq!(
+            budget::admit_scoped_candidate(&policy, &empty, &[worker], &[first], retry),
+            Err(budget::Error::Exhausted(key)),
+            "remaining review must fit the spend cap even with a free call slot"
+        );
+    }
+    let overflow = ScopedPolicy {
+        spend: Policy {
+            tokens: Some(Limit {
+                max: u64::MAX,
+                per_call: u64::MAX,
+            }),
+            cost_microusd: None,
+        },
+        final_review_seats: 2,
+        ..policy
+    };
+    assert_eq!(
+        budget::admit_scoped_candidate(&overflow, &empty, &[worker], &[], first),
+        Err(budget::Error::Overflow),
+    );
+}
+
+#[test]
+fn scoped_policy_must_fund_required_review_seats_before_projecting_usage() {
+    let cap = Some(Limit {
+        max: 20,
+        per_call: 10,
+    });
+    let mut policy = ScopedPolicy {
+        owner_id: "owner",
+        spend: Policy {
+            tokens: cap,
+            cost_microusd: cap,
+        },
+        max_calls: 2,
+        final_review_seats: 1,
+        role_limits: Default::default(),
+    };
+    let empty = usage::Projection::default();
+    let project = |policy: &ScopedPolicy<'_>| budget::project_scoped(policy, &empty, &[], &[]);
+    for (seats, calls, tokens, cost_microusd) in [(1, 0, 10, 10), (2, 2, 19, 20), (2, 2, 20, 19)] {
+        policy.final_review_seats = seats;
+        policy.role_limits.insert(
+            Role::FinalReview,
+            RoleLimits {
+                calls: Some(calls),
+                tokens: Some(tokens),
+                cost_microusd: Some(cost_microusd),
+            },
+        );
+        assert!(matches!(project(&policy), Err(budget::Error::Invalid(_))));
+    }
+    policy.role_limits.clear();
+    let short = Some(Limit {
+        max: 19,
+        per_call: 10,
+    });
+    for (tokens, cost_microusd) in [(short, cap), (cap, short)] {
+        policy.spend = Policy {
+            tokens,
+            cost_microusd,
+        };
+        assert!(matches!(project(&policy), Err(budget::Error::Invalid(_))));
+    }
+    policy.spend = Policy {
+        tokens: cap,
+        cost_microusd: cap,
+    };
+    policy.role_limits.insert(
+        Role::FinalReview,
+        RoleLimits {
+            calls: Some(2),
+            tokens: Some(20),
+            cost_microusd: Some(20),
+        },
+    );
+    assert_eq!(project(&policy).unwrap(), budget::ScopedSummary::default());
+    policy.spend.cost_microusd = Some(Limit {
+        max: u64::MAX,
+        per_call: u64::MAX,
+    });
+    assert_eq!(project(&policy), Err(budget::Error::Overflow));
+}
+
+#[test]
+fn scoped_consultation_retries_use_their_own_role_limit() {
+    let policy = ScopedPolicy {
+        owner_id: "owner",
+        spend: Policy {
+            tokens: Some(Limit {
+                max: 100,
+                per_call: 10,
+            }),
+            cost_microusd: Some(Limit {
+                max: 50,
+                per_call: 5,
+            }),
+        },
+        max_calls: 10,
+        final_review_seats: 1,
+        role_limits: [
+            (
+                Role::Consultation,
+                RoleLimits {
+                    calls: Some(2),
+                    ..Default::default()
+                },
+            ),
+            (
+                Role::Council,
+                RoleLimits {
+                    calls: Some(1),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into(),
+    };
+    let usage = usage::Projection::default();
+    let consult = scoped_operation("consult", Role::Consultation);
+    let observation = ScopedOperation {
+        operation: Operation {
+            id: "no_invocation",
+            state: OperationState::RefusedBeforeInvocation,
+        },
+        ..consult
+    };
+    let observed = budget::project_scoped(&policy, &usage, &[observation], &[]).unwrap();
+    assert_eq!(observed.total, budget::Summary::default());
+    assert_eq!(
+        observed.by_role[&Role::Consultation],
+        budget::RoleCommitment::default()
+    );
+
+    let council = scoped_operation("council", Role::Council);
+    let operations = [consult, council, observation];
+    let first = scoped_claim(consult, "first");
+    let retry = scoped_claim(consult, "retry");
+    let seat = scoped_claim(council, "seat");
+    let admit = |claims: &[ScopedClaim<'_>], candidate| {
+        budget::admit_scoped_candidate(&policy, &usage, &operations, claims, candidate)
+    };
+    let after = admit(&[first], retry).unwrap();
+    assert_eq!(
+        after.by_role[&Role::Consultation],
+        budget::RoleCommitment {
+            operations: 1,
+            calls: 2,
+            tokens: 20,
+            cost_microusd: 10,
+        }
+    );
+    assert_eq!(admit(&[first, retry], retry).unwrap(), after);
+    let council_after = admit(&[first, retry], seat).unwrap();
+    assert_eq!(council_after.by_role, after.by_role);
+    assert_eq!(council_after.total.physical_calls, 3);
+    assert_eq!(council_after.by_role[&Role::Council].calls, 1);
+    assert_eq!(
+        admit(&[first, retry, seat], scoped_claim(consult, "third")),
+        Err(budget::Error::Exhausted("role calls"))
+    );
+    assert_eq!(
+        admit(&[first, seat], scoped_claim(council, "second_seat")),
+        Err(budget::Error::Exhausted("role calls"))
+    );
+    assert_eq!(
+        admit(&[first], scoped_claim(council, "first")),
+        Err(budget::Error::Conflict)
+    );
+}
+
+#[test]
+fn scoped_fallback_joins_receipts_and_retains_each_unknown_dimension() {
+    let root = Temp::new();
+    let stop = AtomicBool::new(false);
+    let cap = Some(Limit {
+        max: 100,
+        per_call: 10,
+    });
+    let mut policy = ScopedPolicy {
+        owner_id: "owner",
+        spend: Policy {
+            tokens: cap,
+            cost_microusd: cap,
+        },
+        max_calls: 10,
+        final_review_seats: 1,
+        role_limits: Default::default(),
+    };
+    let worker = scoped_operation("worker_op", Role::Worker);
+    let fallback = scoped_operation("fallback_op", Role::Fallback);
+    let operations = [worker, fallback];
+    let first = scoped_claim(fallback, "primary");
+    let alternate = scoped_claim(fallback, "alternate");
+    let orphan = scoped_claim(fallback, "missing_receipt");
+    let claims = [first, alternate, orphan];
+    for (call, provider, tokens, cost) in [
+        (first, "codex", None, Cost::Reported(4)),
+        (alternate, "claude", Some(3), Cost::Subscription),
+    ] {
+        let mut receipt = usage::begin(
+            &root.0,
+            Identity {
+                call_id: call.claim.call_id.into(),
+                operation_id: call.claim.operation_id.into(),
+                provider: provider.into(),
+                ..identity("unused")
+            },
+            None,
+            &stop,
+        )
+        .unwrap();
+        receipt.revision = 1;
+        receipt.phase = Phase::Final;
+        receipt.usage.total_tokens = tokens;
+        receipt.cost = cost;
+        usage::record(&root.0, &receipt, &stop).unwrap();
+    }
+    let usage = usage::load(&root.0).unwrap();
+    let settled = ScopedOperation {
+        operation: Operation {
+            state: OperationState::Settled,
+            ..fallback.operation
+        },
+        ..fallback
+    };
+    let after = budget::project_scoped(&policy, &usage, &[settled], &claims).unwrap();
+    assert_eq!(after.total.physical_calls, 3);
+    assert_eq!(after.total.intent_only_calls, 1);
+    assert_eq!(
+        after.by_role[&Role::Fallback],
+        budget::RoleCommitment {
+            operations: 1,
+            calls: 3,
+            tokens: 23,
+            cost_microusd: 24,
+        }
+    );
+    assert_eq!(after.total.tokens.unresolved_reserved, 23);
+    assert_eq!(after.total.cost_microusd.unresolved_reserved, 24);
+    assert_eq!(after.total.tokens.reports, 1);
+    assert_eq!(after.total.cost_microusd.reports, 1);
+    assert_eq!(
+        budget::project_scoped(
+            &policy,
+            &usage,
+            &[settled],
+            &[alternate, orphan, first, first]
+        ),
+        Ok(after),
+    );
+    let retry = scoped_claim(fallback, "new_retry");
+    for (cap, key) in [
+        (
+            RoleLimits {
+                tokens: Some(32),
+                ..Default::default()
+            },
+            "role tokens",
+        ),
+        (
+            RoleLimits {
+                cost_microusd: Some(33),
+                ..Default::default()
+            },
+            "role cost_microusd",
+        ),
+    ] {
+        policy.role_limits.insert(Role::Fallback, cap);
+        assert_eq!(
+            budget::admit_scoped_candidate(&policy, &usage, &operations, &claims, retry),
+            Err(budget::Error::Exhausted(key)),
+        );
+    }
+    for changed in [
+        ScopedClaim {
+            owner_id: "other",
+            ..first
+        },
+        ScopedClaim {
+            role: Role::Worker,
+            ..first
+        },
+        scoped_claim(worker, alternate.claim.call_id),
+        scoped_claim(worker, orphan.claim.call_id),
+    ] {
+        assert_eq!(
+            budget::admit_scoped_candidate(&policy, &usage, &operations, &claims, changed),
+            Err(budget::Error::Conflict),
+        );
+    }
+    assert_eq!(
+        budget::project_scoped(
+            &policy,
+            &usage,
+            &[ScopedOperation {
+                owner_id: "other",
+                ..fallback
+            }],
+            &claims
+        ),
+        Err(budget::Error::Conflict)
+    );
+    let ambiguous = ScopedOperation {
+        role: Role::FinalReview,
+        ..fallback
+    };
+    assert_eq!(
+        budget::project_scoped(&policy, &usage, &[fallback, ambiguous], &claims),
+        Err(budget::Error::Invalid(
+            "duplicate scoped operation identity"
+        )),
+    );
+    assert_eq!(
+        budget::project_scoped(&policy, &usage, &[worker], &claims),
+        Err(budget::Error::Invalid("claim operation is missing")),
+    );
+    let missing_claim = Err(budget::Error::Invalid(
+        "receipt lacks a scoped physical claim",
+    ));
+    assert_eq!(
+        budget::project_scoped(&policy, &usage, &operations, &[first]),
+        missing_claim
+    );
+    assert_eq!(
+        budget::admit_scoped_candidate(&policy, &usage, &operations, &[first], alternate),
+        missing_claim,
+    );
+    assert_eq!(
+        budget::admit_scoped_candidate(&policy, &usage, &[settled], &claims, retry),
+        Err(budget::Error::Invalid("candidate operation is not active")),
+    );
+    let review = scoped_operation("review", Role::FinalReview);
+    let admit_review = |policy: &ScopedPolicy<'_>| {
+        budget::admit_scoped_candidate(
+            policy,
+            &usage,
+            &[settled, review],
+            &claims,
+            scoped_claim(review, "final"),
+        )
+    };
+    for (limit, expected) in [
+        (23, Err(budget::Error::Exhausted("role cost_microusd"))),
+        (24, Ok(1)),
+    ] {
+        policy.role_limits.insert(
+            Role::Fallback,
+            RoleLimits {
+                cost_microusd: Some(limit),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            admit_review(&policy).map(|summary| summary.by_role[&Role::FinalReview].calls),
+            expected
+        );
+    }
 }
 
 #[test]

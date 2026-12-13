@@ -1101,7 +1101,7 @@ fn retry_projection() {
     let new = worker("new", "done", 2);
     prepare(&fake, &[old, new]);
     let first = patch(&repo, "old", b"", 1);
-    let second = patch(&repo, "new", b"", 0);
+    let second = patch(&repo, "new", b"diff --git a/product b/product\n--- a/product\n+++ b/product\n@@ -1 +1 @@\n-old\n+repaired\n", 0);
     index(&repo, &[first.clone(), second.clone()]);
     let request = results::ResultsRequest {
         task_id: Some("task-1".into()),
@@ -1157,6 +1157,531 @@ fn retry_projection() {
         results::results_page(&repo, &request, &fake, &STOP).unwrap()["rows"][0]["stages"]["review"]
             ["state"],
         "passed"
+    );
+    let bound = |candidate: &Value, run: &str, overall| {
+        let mut row = review(run, overall);
+        row["operation_id"] = run.into();
+        row["review"]["candidate"] =
+            json!({"event_id":candidate["event_id"],"patch_sha256":candidate["patch_sha256"]});
+        row
+    };
+    let project = |rows: &[Value]| {
+        index(&repo, rows);
+        results::results_page(&repo, &request, &fake, &STOP).unwrap()["rows"][0].clone()
+    };
+    prepare(&fake, &[worker("old", "done", 1), worker("new", "done", 2)]);
+    let original = patch(&repo, "old", b"", 0);
+    let run = "20260101T000000Z-11";
+    let fresh = bound(&second, run, 0);
+    let row = project(&[original.clone(), review("legacy", 0), second.clone()]);
+    assert_eq!(row["next_action"], "review current candidate");
+    for overall in [2, 1, 0] {
+        let stale = bound(&original, "20260101T000000Z-13", overall);
+        for rows in [
+            vec![original.clone(), stale.clone(), second.clone()],
+            vec![original.clone(), second.clone(), stale.clone()],
+        ] {
+            let row = project(&rows);
+            assert_eq!(row["stages"]["implement"]["attempt_id"], "new");
+            assert_eq!(row["stages"]["verify"]["attempt_id"], "new");
+            assert_eq!(row["stages"]["review"]["state"], "not_run");
+            assert_eq!(row["next_action"], "review current candidate");
+            assert_eq!(row["calls"][0]["event_id"], original["event_id"]);
+        }
+        let rows = [original.clone(), second.clone(), fresh.clone(), stale];
+        assert_eq!(project(&rows)["stages"]["review"]["state"], "passed");
+    }
+    for (overall, state) in [(1, "failed"), (2, "inconclusive")] {
+        let row = project(&[second.clone(), bound(&second, run, overall)]);
+        assert_eq!(row["stages"]["review"]["state"], state);
+        assert_eq!(row["next_action"], "retry review");
+    }
+    let seat = json!({"kind":"review","task_id":"task-1","attempt_id":"independent-seat",
+        "operation_id":"20260101T000000Z-12","exit":0});
+    let row = project(&[second.clone(), fresh.clone(), seat.clone()]);
+    assert_eq!(row["stages"]["review"]["state"], "inconclusive");
+    assert_eq!(row["next_action"], "await review outcome");
+    assert_eq!(row["calls"][1]["attempt_id"], "independent-seat");
+    let mut late = seat;
+    late["run"] = "old-review-operation".into();
+    late["operation_id"] = late["run"].clone();
+    let row = project(&[second.clone(), late.clone(), fresh.clone()]);
+    assert_eq!(row["next_action"], "await review outcome");
+    let old_review = bound(&original, "old-review-operation", 2);
+    let row = project(&[
+        original.clone(),
+        second.clone(),
+        fresh.clone(),
+        late,
+        old_review,
+    ]);
+    assert_eq!(row["stages"]["review"]["state"], "passed");
+    assert_eq!(row["calls"][2]["attempt_id"], "independent-seat");
+    let mut collision = original.clone();
+    collision["event_id"] = second["event_id"].clone();
+    let row = project(&[collision, second.clone(), fresh.clone()]);
+    assert_eq!(row["next_action"], "inspect review evidence");
+    let mut missing_proof = fresh.clone();
+    missing_proof["review"]["proof"] = json!({"path":"absent","sha256":"a".repeat(64)});
+    assert_eq!(
+        project(&[second.clone(), missing_proof])["next_action"],
+        "inspect review evidence"
+    );
+    for reference in [
+        Value::Null,
+        json!({"patch_sha256":second["patch_sha256"]}),
+        json!({"event_id":second["event_id"],"patch_sha256":"invalid"}),
+        json!({"event_id":second["event_id"],"patch_sha256":"f".repeat(64)}),
+    ] {
+        let mut invalid = fresh.clone();
+        invalid["review"]["candidate"] = reference;
+        let row = project(&[second.clone(), invalid]);
+        assert_ne!(row["stages"]["review"]["state"], "passed");
+        assert_ne!(row["next_action"], "record main decision");
+    }
+    // The Plan retains the canonical delegate index, even when another event
+    // for the task and lease advertises the same patch bytes.
+    plan(&repo);
+    let plan_path = repo.join(".oms/plan/tasks.json");
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    let mut repaired = second.clone();
+    repaired["state"] = "review".into();
+    repaired["verification"] = "passed".into();
+    repaired["base_sha"] = "a".repeat(40).into();
+    repaired["no_change"] = false.into();
+    repaired["plan_binding"] = json!({"schema":1,"task_id":"task-1","plan_id":stored["plan_id"],
+        "task_sha256":"c".repeat(64),"base_sha":repaired["base_sha"],
+        "lease_id":stored["tasks"]["task-1"]["lease_id"],"lease_epoch":2});
+    let document = |directory: &str, body: &Value| {
+        let raw = python_bytes(body);
+        let digest = oms_panel_core::digest(&raw);
+        let path = format!("{directory}/{digest}.json");
+        store_file(&repo, Path::new(&path), &raw);
+        json!({"path":path,"sha256":digest})
+    };
+    let retained = document(oms_command_plan::decision::CATALOG, &repaired);
+    let task = &mut stored["tasks"]["task-1"];
+    task["state"] = "review".into();
+    task["lease_epoch"] = 2.into();
+    task["review_lease_id"] = task["lease_id"].clone();
+    task["delegate_result"] = json!({"schema":1,"kind":"native-delegate-review",
+        "plan_id":repaired["plan_binding"]["plan_id"],"lease_id":task["lease_id"],
+        "index":retained,"patch":{"sha256":repaired["patch_sha256"]}});
+    store_file(
+        &repo,
+        Path::new(".oms/plan/tasks.json"),
+        &serde_json::to_vec(&stored).unwrap(),
+    );
+    assert_eq!(
+        project(&[repaired.clone(), fresh.clone()])["stages"]["review"]["state"],
+        "passed"
+    );
+    // Direct Plan delegates do not have a panel worker's Room scope.
+    let mut failed = first.clone();
+    failed["exit"] = 101.into();
+    failed["verify_exit"] = 101.into();
+    failed["state"] = "failed".into();
+    failed["verification"] = "failed".into();
+    failed["base_sha"] = repaired["base_sha"].clone();
+    failed["plan_binding"] = repaired["plan_binding"].clone();
+    failed["plan_binding"]["lease_epoch"] = 1.into();
+    failed["plan_binding"]["lease_id"] = format!("lease_{}", "3".repeat(32)).into();
+    let direct = |row: &Value, state: &str, second| {
+        let mut attempt = worker(row["attempt_id"].as_str().unwrap(), state, second);
+        attempt["terminal"] = (state == "failed").into();
+        attempt["refs"] = json!({"panel_role":"delegate","panel_alias":"codex-delegate",
+            "panel_room_id":"room-1","artifact":row["artifact"],"patch":row["patch"]});
+        if matches!(state, "failed" | "review") {
+            attempt["refs"]["result_event_id"] = row["event_id"].clone();
+            attempt["refs"]["patch_sha256"] = row["patch_sha256"].clone();
+            attempt["refs"]["artifact_sha256"] = row["artifact_sha256"].clone();
+        }
+        attempt
+    };
+    let prior_attempt = direct(&failed, "failed", 1);
+    let current_attempt = direct(&repaired, "review", 2);
+    prepare(&fake, &[prior_attempt.clone(), current_attempt.clone()]);
+    for (outcome, state, next) in [
+        (Some(fresh.clone()), "passed", "record main decision"),
+        (None, "not_run", "review current candidate"),
+    ] {
+        let mut rows = vec![failed.clone(), repaired.clone()];
+        rows.extend(outcome);
+        let row = project(&rows);
+        for stage in ["implement", "verify"] {
+            assert_eq!(
+                row["stages"][stage],
+                json!({"state":"passed","attempt_id":"new","exit":0})
+            );
+        }
+        assert_eq!(row["stages"]["review"]["state"], state);
+        assert_eq!(row["representative_state"], "pending");
+        assert_eq!(row["next_action"], next);
+        assert_eq!(row["calls"][0]["exit"], 101);
+        assert_eq!(row["calls"][0]["verify_exit"], 101);
+        assert_eq!(row["calls"][0]["event_id"], failed["event_id"]);
+    }
+    let rows = [repaired.clone(), fresh.clone(), failed.clone()];
+    prepare(&fake, &[current_attempt.clone(), prior_attempt.clone()]);
+    assert_eq!(project(&rows)["next_action"], "record main decision");
+    let mut legacy = prior_attempt.clone();
+    legacy["refs"] = json!({"result_event_id":failed["event_id"]});
+    prepare(&fake, &[legacy.clone(), worker("new", "done", 2)]);
+    assert_eq!(project(&rows)["next_action"], "record main decision");
+    prepare(&fake, &[prior_attempt.clone(), current_attempt.clone()]);
+    for (pointer, invalid) in [
+        (
+            "/plan_binding/plan_id",
+            json!(format!("plan_{}", "4".repeat(32))),
+        ),
+        ("/plan_binding/task_id", json!("other-task")),
+        (
+            "/plan_binding/lease_id",
+            repaired["plan_binding"]["lease_id"].clone(),
+        ),
+        ("/plan_binding/lease_epoch", json!(2)),
+        ("/plan_binding/lease_epoch", Value::Null),
+        ("/operation_id", repaired["operation_id"].clone()),
+        ("/attempt_id", Value::Null),
+        ("/event_id", repaired["event_id"].clone()),
+    ] {
+        let mut old = failed.clone();
+        *old.pointer_mut(pointer).unwrap() = invalid;
+        let row = project(&[old, repaired.clone(), fresh.clone()]);
+        assert_eq!(row["stages"]["implement"]["state"], "failed", "{pointer}");
+        assert_eq!(row["stages"]["implement"]["exit"], 101);
+        assert_eq!(row["next_action"], "retry implement");
+    }
+    let mut unknown = failed.clone();
+    unknown["provider_terminal"] = false.into();
+    unknown["verifier_custody"] = "unknown".into();
+    for rows in [
+        vec![unknown, repaired.clone(), fresh.clone()],
+        vec![
+            failed.clone(),
+            failed.clone(),
+            repaired.clone(),
+            fresh.clone(),
+        ],
+    ] {
+        assert_eq!(project(&rows)["next_action"], "retry implement");
+    }
+    prepare(
+        &fake,
+        &[worker("old", "failed", 1), worker("new", "done", 2)],
+    );
+    fake.room.borrow_mut()["participants"][2]["owns"] = json!(["unrelated"]);
+    assert_eq!(project(&rows)["next_action"], "retry implement");
+
+    let mut active = worker("new", "working", 2);
+    active["terminal"] = false.into();
+    prepare(&fake, &[legacy, active]);
+    assert_eq!(project(&rows)["next_action"], "await delegate result");
+    prepare(
+        &fake,
+        &[prior_attempt.clone(), direct(&repaired, "working", 2)],
+    );
+    assert_eq!(project(&rows)["next_action"], "await delegate result");
+    prepare(&fake, &[prior_attempt, current_attempt.clone()]);
+
+    let mut broken = repaired.clone();
+    broken["exit"] = 1.into();
+    broken["verify_exit"] = 101.into();
+    let row = project(&[failed.clone(), broken, fresh.clone()]);
+    assert_eq!(row["stages"]["verify"]["attempt_id"], "new");
+    assert_eq!(row["stages"]["verify"]["exit"], 101);
+    assert_eq!(row["next_action"], "retry implement");
+
+    let mut outcome = fresh.clone();
+    outcome["event_id"] = "review-new".into();
+    let tree = "b".repeat(40);
+    outcome["review"]["candidate"] = json!({"event_id":repaired["event_id"],
+        "patch":repaired["patch"],"patch_sha256":repaired["patch_sha256"],"base":repaired["base_sha"],"result_tree":tree});
+    let proof = json!({"schema":1,"kind":"candidate-review-proof","run":run,"outcome_event_id":outcome["event_id"],
+        "binding":{"event_id":repaired["event_id"],"task_id":"task-1","attempt_id":"new","operation_id":repaired["operation_id"],
+            "plan_id":stored["plan_id"],"lease_id":repaired["plan_binding"]["lease_id"],"lease_epoch":2,
+            "review_lease_id":repaired["plan_binding"]["lease_id"],"base_sha":repaired["base_sha"],"result_tree":tree,
+            "index_sha256":retained["sha256"],"patch":{"path":repaired["patch"],"sha256":repaired["patch_sha256"]}},
+        "verifier":{"exit":0,"complete":true,"cleanup_complete":true},"minimum_seats":1,
+        "required_seats":[{"provider":"agy","model":"gemini-3-pro","family":"google",
+            "execution":{"exit":0,"verdict":"pass","complete":true,"cleanup_complete":true}}],
+        "disposition":{"kind":"pass","reason":"verified-independent-pass"}});
+    let proof_dir = oms_command_plan::candidate_review::PROOF_DIRECTORY;
+    outcome["review"]["proof"] = document(proof_dir, &proof);
+    assert_eq!(
+        project(&[failed.clone(), repaired.clone(), outcome.clone()])["next_action"],
+        "record main decision"
+    );
+    for (pointer, invalid) in [
+        ("/binding/lease_epoch", json!(1)),
+        ("/required_seats", json!([])),
+    ] {
+        let mut malformed = proof.clone();
+        *malformed.pointer_mut(pointer).unwrap() = invalid;
+        outcome["review"]["proof"] = document(proof_dir, &malformed);
+        assert_eq!(
+            project(&[failed.clone(), repaired.clone(), outcome.clone()])["next_action"],
+            "inspect review evidence"
+        );
+    }
+    let mut predecessor = patch(&repo, "seed", b"diff --git a/product b/product\n--- a/product\n+++ b/product\n@@ -1 +1 @@\n-old\n+original\n", 0);
+    for key in [
+        "state",
+        "verification",
+        "no_change",
+        "base_sha",
+        "plan_binding",
+    ] {
+        predecessor[key] = repaired[key].clone();
+    }
+    let old_review = direct(&predecessor, "review", 1);
+    let save_plan = |value: &Value| {
+        store_file(
+            &repo,
+            Path::new(".oms/plan/tasks.json"),
+            &serde_json::to_vec(value).unwrap(),
+        );
+    };
+    let mut running = stored.clone();
+    let task = &mut running["tasks"]["task-1"];
+    task["state"] = "running".into();
+    task["delegate_result"]["index"] = document(oms_command_plan::decision::CATALOG, &predecessor);
+    task["delegate_result"]["patch"]["sha256"] = predecessor["patch_sha256"].clone();
+    save_plan(&running);
+    prepare(&fake, &[worker("new", "done", 2)]);
+    assert_eq!(
+        project(std::slice::from_ref(&second))["next_action"],
+        "record main decision"
+    );
+    for state in ["working", "verifying"] {
+        let active = direct(&repaired, state, 2);
+        prepare(&fake, &[old_review.clone(), active.clone()]);
+        assert_eq!(
+            project(std::slice::from_ref(&predecessor))["next_action"],
+            "await delegate result"
+        );
+        prepare(&fake, &[active]);
+        let mut initial = running.clone();
+        initial["tasks"]["task-1"]
+            .as_object_mut()
+            .unwrap()
+            .remove("delegate_result");
+        save_plan(&initial);
+        assert_eq!(project(&[])["next_action"], "await delegate result");
+        save_plan(&running);
+    }
+    let mut seeded = repaired.clone();
+    seeded["seed_event_id"] = predecessor["event_id"].clone();
+    seeded["seed_patch_sha256"] = predecessor["patch_sha256"].clone();
+    let captured = document(oms_command_plan::decision::CATALOG, &seeded);
+    let mut reviewed = stored.clone();
+    reviewed["tasks"]["task-1"]["delegate_result"]["index"] = captured.clone();
+    save_plan(&reviewed);
+    let mut stale = bound(&predecessor, "20260101T000000Z-10", 0);
+    stale["event_id"] = "review-seed".into();
+    let mut new_proof = proof.clone();
+    new_proof["binding"]["index_sha256"] = captured["sha256"].clone();
+    let mut new_outcome = outcome.clone();
+    new_outcome["review"]["proof"] = document(proof_dir, &new_proof);
+    let history = [predecessor.clone(), stale, seeded.clone(), new_outcome];
+    prepare(&fake, &[old_review.clone(), current_attempt.clone()]);
+    assert_eq!(
+        project(&history[..3])["next_action"],
+        "review current candidate"
+    );
+    assert_eq!(project(&history)["next_action"], "record main decision");
+    reviewed["tasks"]["task-1"]["candidate_review_requirement"] =
+        json!({"version":1,"mode":"gate","admission_contract_sha256":"d".repeat(64)});
+    save_plan(&reviewed);
+    let mut missing = history.clone();
+    missing[3]["review"]
+        .as_object_mut()
+        .unwrap()
+        .remove("proof");
+    assert_eq!(project(&missing)["next_action"], "inspect review evidence");
+    assert_eq!(project(&history)["next_action"], "record main decision");
+    for (pointer, invalid) in [
+        ("/plan_binding/lease_epoch", json!(1)),
+        ("/event_id", json!("foreign")),
+        ("/patch_sha256", json!("f".repeat(64))),
+        ("/operation_id", seeded["operation_id"].clone()),
+        ("/verify_exit", Value::Null),
+    ] {
+        let mut rows = history.clone();
+        *rows[0].pointer_mut(pointer).unwrap() = invalid;
+        let row = project(&rows);
+        assert_ne!(row["stages"]["review"]["state"], "passed", "{pointer}");
+        assert_ne!(row["next_action"], "record main decision", "{pointer}");
+    }
+    let mut younger = old_review.clone();
+    younger["created_at"] = "2026-01-01T00:00:03Z".into();
+    prepare(&fake, &[younger, current_attempt.clone()]);
+    assert_ne!(project(&history)["next_action"], "record main decision");
+    let mut wrong_event = old_review.clone();
+    wrong_event["refs"]["result_event_id"] = seeded["event_id"].clone();
+    prepare(&fake, &[wrong_event, current_attempt.clone()]);
+    assert_ne!(project(&history)["next_action"], "record main decision");
+    let mut unrelated = worker("other", "working", 3);
+    unrelated["terminal"] = false.into();
+    prepare(&fake, &[old_review, current_attempt.clone(), unrelated]);
+    assert_eq!(project(&history)["next_action"], "await delegate result");
+    let mut blocked = reviewed.clone();
+    blocked["tasks"]["task-1"]["state"] = "blocked".into();
+    blocked["tasks"]["task-1"]["reason"] = "PRIVATE_FIXTURE_REASON".into();
+    let mut released = blocked.clone();
+    let task = &mut released["tasks"]["task-1"];
+    task["provider"] = "".into();
+    task["lease_id"] = "".into();
+    task["lease_epoch"] = 1.into();
+    task["review_lease_id"] = "".into();
+    for key in [
+        "delegate_result",
+        "candidate_review_requirement",
+        "claimed_by_participant",
+    ] {
+        task.as_object_mut().unwrap().remove(key);
+    }
+    save_plan(&released);
+    let old = direct(&failed, "failed", 1);
+    prepare(&fake, std::slice::from_ref(&old));
+    let released_row = project(std::slice::from_ref(&failed));
+    let mut held = released.clone();
+    held["tasks"]["task-1"]["provider"] = failed["provider"].clone();
+    held["tasks"]["task-1"]["lease_id"] = failed["plan_binding"]["lease_id"].clone();
+    save_plan(&held);
+    assert_eq!(
+        project(std::slice::from_ref(&failed))["next_action"],
+        "inspect plan blocker"
+    );
+    for (pointer, invalid) in [
+        ("/plan_id", json!(format!("plan_{}", "4".repeat(32)))),
+        ("/tasks/task-1/id", json!("other-task")),
+        ("/tasks/task-1/lease_epoch", json!(2)),
+        (
+            "/tasks/task-1/lease_id",
+            repaired["plan_binding"]["lease_id"].clone(),
+        ),
+        ("/tasks/task-1/state", json!("ready")),
+    ] {
+        let mut other = released.clone();
+        *other.pointer_mut(pointer).unwrap() = invalid;
+        save_plan(&other);
+        assert_eq!(
+            project(std::slice::from_ref(&failed))["next_action"],
+            "retry implement",
+            "{pointer}"
+        );
+    }
+    save_plan(&released);
+    for (key, invalid) in [
+        ("verifier_custody", json!("unknown")),
+        ("plan_binding", Value::Null),
+        ("event_id", json!("another-event")),
+    ] {
+        let mut other = failed.clone();
+        other[key] = invalid;
+        assert_eq!(project(&[other])["next_action"], "retry implement", "{key}");
+    }
+    assert_eq!(
+        project(&[failed.clone(), failed.clone()])["next_action"],
+        "retry implement"
+    );
+    let mut scoped = old.clone();
+    scoped["refs"]["panel_role"] = "worker".into();
+    prepare(&fake, &[scoped]);
+    assert_eq!(
+        project(std::slice::from_ref(&failed))["next_action"],
+        "retry implement"
+    );
+    let attempts = [
+        old,
+        direct(&predecessor, "review", 2),
+        direct(&seeded, "review", 3),
+    ];
+    prepare(&fake, &attempts);
+    let mut blocked_history = vec![failed.clone()];
+    blocked_history.extend_from_slice(&history);
+    save_plan(&blocked);
+    let repaired_row = project(&blocked_history);
+    assert_eq!(
+        [&released_row["next_action"], &repaired_row["next_action"]],
+        ["inspect plan blocker"; 2]
+    );
+    for row in [&released_row, &repaired_row] {
+        assert_eq!(row["representative_state"], "blocked");
+        assert!(!row.to_string().contains("PRIVATE_FIXTURE_REASON"));
+        for stage in ["implement", "verify"] {
+            assert_eq!(
+                row["stages"][stage],
+                json!({"state":"failed","attempt_id":"old","exit":101})
+            );
+        }
+        assert_eq!(row["calls"][0]["exit"], 101);
+        assert_eq!(row["calls"][0]["verify_exit"], 101);
+    }
+    assert_eq!(repaired_row["calls"].as_array().unwrap().len(), 3);
+    assert_eq!(repaired_row["calls"][2]["event_id"], seeded["event_id"]);
+    assert_eq!(repaired_row["calls"][2]["verify_exit"], 0);
+    let mut ambiguous = blocked_history.clone();
+    ambiguous.push(predecessor.clone());
+    assert_ne!(project(&ambiguous)["next_action"], "inspect plan blocker");
+    let mut with_native = attempts.to_vec();
+    with_native.push(
+        json!({"task_id":"task-1","attempt_id":"native","tool":"panel-native-assignment",
+        "refs":{"native_assignment_schema":"1","native_transport":"intent"}}),
+    );
+    prepare(&fake, &with_native);
+    assert_ne!(project(&blocked_history)["representative_state"], "blocked");
+    prepare(&fake, &attempts);
+    for (key, invalid) in [
+        ("lease_id", failed["plan_binding"]["lease_id"].clone()),
+        ("lease_epoch", json!(1)),
+        ("delegate_result", Value::Null),
+    ] {
+        let mut other = blocked.clone();
+        other["tasks"]["task-1"][key] = invalid;
+        save_plan(&other);
+        assert_eq!(
+            project(&blocked_history)["next_action"],
+            "retry implement",
+            "{key}"
+        );
+    }
+    save_plan(&stored);
+    prepare(&fake, &[direct(&failed, "failed", 1), current_attempt]);
+    let summary = "Owner decision";
+    let result = json!({"schema":1,"kind":"oms-panel-result","task_id":"task-1",
+        "revision":"a".repeat(24),"summary":summary,"summary_sha256":oms_panel_core::digest(summary.as_bytes()),
+        "outcome":"rejected","main_attempt_id":"main-1"});
+    let reference = document(".oms/artifacts/panel-results", &result);
+    let final_row = json!({"kind":"panel-result","task_id":"task-1",
+        "artifact":reference["path"],"artifact_sha256":reference["sha256"]});
+    let row = project(&[failed.clone(), repaired.clone(), outcome, final_row.clone()]);
+    assert_eq!(row["representative_state"], "main_decision rejected");
+    assert_eq!(row["next_action"], "none");
+    save_plan(&blocked);
+    prepare(&fake, &attempts);
+    blocked_history.push(final_row);
+    let row = project(&blocked_history);
+    assert_eq!(row["representative_state"], "main_decision rejected");
+    assert_eq!(row["next_action"], "none");
+    save_plan(&stored);
+    prepare(
+        &fake,
+        &[direct(&failed, "failed", 1), direct(&repaired, "review", 2)],
+    );
+    let mut later = repaired.clone();
+    later["event_id"] = "different-event".into();
+    let row = project(&[repaired.clone(), later.clone(), bound(&later, run, 0)]);
+    assert_eq!(row["next_action"], "inspect review evidence");
+    store_file(&repo, Path::new(retained["path"].as_str().unwrap()), b"{}");
+    assert_eq!(
+        project(&[failed, repaired.clone(), fresh.clone()])["next_action"],
+        "retry implement"
+    );
+    assert_eq!(
+        project(&[repaired, fresh])["next_action"],
+        "inspect review evidence"
     );
     // Pagination is applied before off-page results are loaded.
     let mut other = patch(&repo, "other", b"", 0);
