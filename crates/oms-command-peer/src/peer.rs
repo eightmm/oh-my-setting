@@ -10,7 +10,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 pub(crate) const VALUES: &[&str] = &[
@@ -893,6 +893,146 @@ fn call_round(
     Ok(seats)
 }
 
+/// Process supervision and native answer decoding have different completion criteria.
+/// Keep the former for a managed charge before the decoder combines them.
+struct ConsultExecution<'a> {
+    executor: &'a dyn process::Executor,
+    operation: &'a str,
+    attempt: Option<&'a str>,
+    target: &'a Target,
+    task: &'a str,
+    admitted: AtomicBool,
+    observed: std::sync::Mutex<Option<ConsultLaunch>>,
+}
+
+impl process::Executor for ConsultExecution<'_> {
+    fn execute_provider(
+        &self,
+        request: process::Invocation,
+        identity: &oms_command_telemetry::store::usage::Identity,
+        direct: bool,
+        interrupted: &AtomicBool,
+    ) -> Result<process::Completed> {
+        let result = self
+            .executor
+            .execute_provider(request, identity, direct, interrupted);
+        let mut observed = self.observed.lock().unwrap();
+        // A later overflow attempt cannot prove what happened in an earlier
+        // unsupervised one under the same grant charge.
+        if !matches!(*observed, Some(ConsultLaunch::Unknown)) {
+            *observed = Some(
+                result
+                    .as_ref()
+                    .ok()
+                    .filter(|done| {
+                        identity.operation_id == self.operation
+                            && identity.provider == self.target.provider
+                            && identity.task_id.as_deref() == Some(self.task)
+                            && (self.target.account.is_empty()
+                                || identity.account.as_deref().unwrap_or("default")
+                                    == self.target.account)
+                            && self.attempt.is_some()
+                            && identity.attempt_id.as_deref() == self.attempt
+                            && !interrupted.load(Ordering::Acquire)
+                            && done.complete
+                            && done.stalled.is_none()
+                            && done.cleanup_complete == Some(true)
+                    })
+                    .map_or(ConsultLaunch::Unknown, |done| {
+                        ConsultLaunch::Exited(done.code)
+                    }),
+            );
+        }
+        result
+    }
+
+    fn execute(
+        &self,
+        request: process::Invocation,
+        interrupted: &AtomicBool,
+    ) -> Result<process::Completed> {
+        // Generic calls in this path are Git setup/probes. An alternate
+        // physical entry cannot certify non-entry or a bound terminal exit.
+        if request.physical_call.is_some() || request.argv.first().is_none_or(|a| a != "git") {
+            *self.observed.lock().unwrap() = Some(ConsultLaunch::Unknown);
+        }
+        self.executor.execute(request, interrupted)
+    }
+
+    fn with_physical_contract(
+        &self,
+        attempt: &process::PhysicalAttempt<'_>,
+        deadline: std::time::Instant,
+        interrupted: &AtomicBool,
+        register: process::RegisterPhysical<'_>,
+    ) -> Result<()> {
+        self.executor.with_physical_contract(
+            attempt,
+            deadline,
+            interrupted,
+            Box::new(|contract| {
+                let call = register(contract)?;
+                self.admitted.store(true, Ordering::Release);
+                Ok(call)
+            }),
+        )
+    }
+
+    fn group_resolver(&self) -> Option<oms_command_plan::services::GroupResolver> {
+        self.executor.group_resolver()
+    }
+
+    fn plan_delegate_services(&self) -> Option<&dyn oms_command_plan::Services> {
+        self.executor.plan_delegate_services()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ConsultLaunch {
+    Preparing,
+    RefusedBeforeLaunch,
+    Unknown,
+    StaleBeforeLaunch,
+    Exited(i32),
+}
+
+/// Lives only for the synchronous invocation of this reserved operation.
+pub(crate) struct ConsultInvocation<'a> {
+    pub operation: &'a str,
+    pub launch: ConsultLaunch,
+    pub attempt: Option<String>,
+}
+
+pub(crate) fn consult_seat(
+    args: &Args,
+    repo: &Path,
+    raw_target: &str,
+    question: &str,
+    context: &Context<'_>,
+    observation: Option<&mut ConsultInvocation<'_>>,
+) -> Result<Seat> {
+    let target = Target::parse(raw_target)?;
+    let dir = directory(args, repo, "consult")?;
+    let body = prompt("agent-call", args, repo, question, None, context)?;
+    let run = run_id()?;
+    let route = call_route("agent-call", args, repo, &target, context)?;
+    run_routed(
+        "agent-call",
+        args,
+        repo,
+        &dir,
+        &run,
+        &target,
+        &body,
+        0,
+        &mut Vec::new(),
+        context,
+        route,
+        None,
+        observation,
+    )
+}
+
 #[derive(Clone)]
 pub(crate) struct Seat {
     pub attempt_id: Option<String>,
@@ -1083,8 +1223,29 @@ pub(crate) fn call_routed(
     round: usize,
     warnings: &mut Vec<u8>,
     context: &Context<'_>,
+    route: providers::Route,
+    candidate: Option<(&Path, &providers::CandidateCall)>,
+) -> Result<Seat> {
+    run_routed(
+        tool, args, repo, dir, run, target, body, round, warnings, context, route, candidate, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_routed(
+    tool: &str,
+    args: &Args,
+    repo: &Path,
+    dir: &Path,
+    run: &str,
+    target: &Target,
+    body: &crate::request_context::Prompt,
+    round: usize,
+    warnings: &mut Vec<u8>,
+    context: &Context<'_>,
     mut route: providers::Route,
     candidate: Option<(&Path, &providers::CandidateCall)>,
+    mut consult: Option<&mut ConsultInvocation<'_>>,
 ) -> Result<Seat> {
     let candidate_checkout = candidate.map(|(checkout, _)| checkout);
     let (seat_kind, cmd_key) = seat_cmd(tool, &target.provider);
@@ -1230,7 +1391,11 @@ pub(crate) fn call_routed(
             &target.provider,
             context,
         );
-    let before = if lead_write || candidate_checkout.is_some() {
+    // A pinned consultation starts clean at its authorized commit even when
+    // the owner's checkout has unrelated tracked edits.
+    let before = if consult.is_some() {
+        Ok(Vec::new())
+    } else if lead_write || candidate_checkout.is_some() {
         Err(Error::new(1, "skipped for lead write"))
     } else {
         process::git(
@@ -1308,6 +1473,9 @@ pub(crate) fn call_routed(
         oms_command_operations::create_attempt(repo, &req, context.interrupted)
             .ok()
             .and_then(|id| {
+                if let Some(obs) = consult.as_deref_mut() {
+                    obs.attempt = Some(id.clone());
+                }
                 if crate::delegate::transition(repo, &id, "starting", obj([]), context).is_ok()
                     && crate::delegate::transition(repo, &id, "working", obj([]), context).is_ok()
                 {
@@ -1404,6 +1572,24 @@ pub(crate) fn call_routed(
         && !crate::auto_consult::plan_binding(repo, args.get("task-id")).is_ok_and(
             |(plan, sha)| plan == args.get("_consult-plan") && sha == args.get("_consult-task-sha"),
         );
+    let execution = consult.as_deref_mut().map(|obs| {
+        obs.launch = ConsultLaunch::Unknown;
+        ConsultExecution {
+            executor: live_context.executor,
+            operation: obs.operation,
+            attempt: live_attempt.as_deref(),
+            target,
+            task: args.get("task-id"),
+            admitted: AtomicBool::new(false),
+            observed: Default::default(),
+        }
+    });
+    let provider_context = Context {
+        executor: execution
+            .as_ref()
+            .map_or(live_context.executor, |observed| observed),
+        ..live_context
+    };
     let result = if stale_plan {
         Err(Error::new(
             2,
@@ -1430,9 +1616,28 @@ pub(crate) fn call_routed(
             } else {
                 output_mode(args)
             },
-            &live_context,
+            &provider_context,
         )
     };
+    let mut consult_launch = execution.map_or(ConsultLaunch::Unknown, |execution| {
+        if context.interrupted.load(Ordering::Acquire) {
+            return ConsultLaunch::Unknown;
+        }
+        if stale_plan {
+            return ConsultLaunch::StaleBeforeLaunch;
+        }
+        match (execution.observed.into_inner().unwrap(), &result) {
+            (Some(exit), Ok(_)) => exit,
+            // After physical registration, a fence or identity check can
+            // fail. Keep that operation held unless execution is confirmed.
+            (None, Err(error))
+                if error.code != 130 && !execution.admitted.load(Ordering::Acquire) =>
+            {
+                ConsultLaunch::RefusedBeforeLaunch
+            }
+            _ => ConsultLaunch::Unknown,
+        }
+    });
     drop(cargo_guard);
     let mut result = match result {
         Ok(r) => r,
@@ -1492,6 +1697,7 @@ pub(crate) fn call_routed(
             check_and_remove(context)
         };
         if let Some(msg) = guard_err {
+            consult_launch = ConsultLaunch::Unknown;
             result.code = 125;
             result.complete = false;
             result.stderr.extend_from_slice(msg);
@@ -1569,13 +1775,28 @@ pub(crate) fn call_routed(
             retry_transition(to_state)
         };
         if let Err(err) = outcome {
+            consult_launch = ConsultLaunch::Unknown;
             result.code = if result.code == 0 { 1 } else { result.code };
             result
                 .stderr
                 .extend_from_slice(format!("\nfailed finalizing attempt {id}: {err}\n").as_bytes());
         }
     }
-    let mut answer = String::from_utf8_lossy(&safety::redact(&result.stdout)?).into_owned();
+    if matches!(
+        consult_launch,
+        ConsultLaunch::RefusedBeforeLaunch | ConsultLaunch::StaleBeforeLaunch
+    ) && let Some(obs) = consult.as_deref_mut()
+    {
+        // A later failure writing diagnostics cannot undo a checked non-entry.
+        obs.launch = consult_launch;
+    }
+    let mut answer = match safety::redact(&result.stdout) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) if matches!(consult_launch, ConsultLaunch::Exited(_)) && shareable.is_err() => {
+            "[oms-redacted:withheld]".into()
+        }
+        Err(error) => return Err(error),
+    };
     if candidate_checkout.is_some() {
         use oms_command_plan::candidate_review::terminal_verdict;
         if terminal_verdict(&String::from_utf8_lossy(&result.stdout)) != terminal_verdict(&answer) {
@@ -1781,6 +2002,9 @@ pub(crate) fn call_routed(
         && let (Some(scope), Some(observation)) = (scope, observed.take())
     {
         scope.publish(&observation, &artifact, &artifact_sha256);
+    }
+    if let Some(obs) = consult {
+        obs.launch = consult_launch;
     }
     Ok(Seat {
         attempt_id: live_attempt,
@@ -2441,6 +2665,96 @@ fn agree(seats: &[Seat]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn managed_exit_requires_complete_supervision_of_the_bound_attempt() {
+        use super::{ConsultExecution, ConsultLaunch};
+        use crate::process::{self, Executor};
+        use std::sync::atomic::AtomicBool;
+        let stop = AtomicBool::new(false);
+        let identity = oms_command_telemetry::store::usage::Identity {
+            provider: "claude".into(),
+            task_id: Some("task".into()),
+            operation_id: "op_this".into(),
+            attempt_id: Some("att_this".into()),
+            ..Default::default()
+        };
+        let execute = |script: &str, timeout, attempt, target: &str| {
+            let target = super::Target::parse(target).unwrap();
+            let observation = ConsultExecution {
+                executor: &process::Native,
+                operation: &identity.operation_id,
+                attempt: Some(attempt),
+                target: &target,
+                task: "task",
+                admitted: AtomicBool::new(false),
+                observed: Default::default(),
+            };
+            let request = process::Invocation {
+                argv: ["/bin/sh", "-c", script].map(OsString::from).into(),
+                cwd: std::env::temp_dir(),
+                input: None,
+                environment: Vec::new(),
+                remove_environment: Vec::new(),
+                timeout,
+                stall: None,
+                max_bytes: 1024,
+                merge: false,
+                physical_call: None,
+                launch_fence: None,
+                heartbeat: None,
+                stream: None,
+            };
+            let done = observation
+                .execute_provider(request.clone(), &identity, true, &stop)
+                .unwrap();
+            assert_eq!(done.code, 124);
+            let launch = observation.observed.lock().unwrap().unwrap();
+            if matches!(launch, ConsultLaunch::Unknown) {
+                let mut retry = request;
+                retry.argv = ["/bin/sh", "-c", "exit 0"].map(OsString::from).into();
+                assert_eq!(
+                    observation
+                        .execute_provider(retry, &identity, true, &stop)
+                        .unwrap()
+                        .code,
+                    0
+                );
+                assert!(matches!(
+                    *observation.observed.lock().unwrap(),
+                    Some(ConsultLaunch::Unknown)
+                ));
+            }
+            launch
+        };
+        use std::time::Duration;
+        assert!(matches!(
+            execute(
+                "exit 124",
+                Duration::from_secs(5),
+                "att_this",
+                "claude:account=other"
+            ),
+            ConsultLaunch::Unknown
+        ));
+        assert!(matches!(
+            execute("exit 124", Duration::from_secs(5), "att_this", "claude"),
+            ConsultLaunch::Exited(124)
+        ));
+        assert!(matches!(
+            execute(
+                "exec sleep 10",
+                Duration::from_millis(100),
+                "att_this",
+                "claude"
+            ),
+            ConsultLaunch::Unknown
+        ));
+        assert!(matches!(
+            execute("exit 124", Duration::from_secs(5), "att_other", "claude"),
+            ConsultLaunch::Unknown
+        ));
+    }
+
     /// Abbreviated blob ids lengthen as the object store grows, so a patch
     /// captured now and recomputed later must both carry full ids.
     #[test]

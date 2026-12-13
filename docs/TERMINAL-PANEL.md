@@ -8,6 +8,7 @@ It covers startup, navigation, role routing, results, recovery and the contracts
 | I want to… | Jump to |
 |---|---|
 | Open or switch Main | [Quick start](#quick-start) · [Main switching](#swap-the-main) |
+| Choose a session action or retry | [Native session operations](#native-session-operations) |
 | Find a key or change focus | [Keys](#keys) · [Control menu](#control-menu-and-focus) |
 | Choose an account or dispatch work | [Provider accounts](#provider-accounts) · [Roles and tiers](#dispatch-roles-and-tiers) |
 | Review and accept a result | [Finalize an outcome](#finalize-an-outcome) · [Accept a patch](#accept-and-publish-a-patch) |
@@ -355,6 +356,39 @@ live-call locks and refuses tracked or staged edits and detached, ahead or
 diverged trees; untracked files may stay. A deferred or refused sync keeps the
 passed land's exit zero and prints `land: sync deferred|refused: reason`.
 Without this flag, handoff leaves the checkout untouched.
+
+### Native session operations
+
+Match the checkout, Room participant and lifecycle attempt before acting. The four Main harnesses are Codex, Claude, AGY (owner `antigravity`) and Pi (owner `codex` through the gateway).
+
+| Action | Owner and preconditions | Evidence and when to wait |
+| --- | --- | --- |
+| Read status | `oms panel --sessions --json` reads recorded attempts for all four harnesses. | Check the participant, attempt, raw state and stale flag. A stale or empty view cannot establish that a Main has exited. [Status fields](#capacity-and-display-recovery) |
+| Attach live | Choose **Continue current Main** in the tmux picker for any verified Main. | The panel matches the owned session, pane process, Room membership and live attempt. Opening the Board, focusing a pane or opening a chat supplies navigation only. Unverified inventory leaves native liveness and input receipt unknown. [Attach checks][panel-attach] |
+| Resume history | `oms panel --launch HARNESS --resume SESSION_ID` supports Codex and Claude. AGY and Pi refuse native resume. | A matching joined participant keeps its mail across a new attempt after its prior attempt ends. With no matching Room binding, prior membership is unproven. Conflicting bindings or incomplete ownership discovery block launch. [Resume and restart](#resume-and-restart) · [Harness support][panel-harnesses] |
+| Launch fresh | Use the startup picker or `oms panel --launch HARNESS` with an installed harness and a terminal. Outside workers, `--spawn-main HARNESS` can start any of the four in an existing managed tmux session. | The spawn receipt identifies the window, provider, owner and Room. Check the new attempt for activity. Another live Main or uncertain ownership blocks a fresh start. [Startup guards](#start-a-main-in-an-existing-panel) |
+| Send | `oms room send` addresses an enrolled participant of any provider. Outside a managed campaign, the Room’s current Main can use `oms panel --orchestrator PROVIDER --unbound --task TEXT` with a separate, verified idle tmux Lead (`codex`, `claude` or `antigravity`). | Match the Room message ID or the Lead turn and pane generation. A retained draft or cleared composer can leave delivery unknown. Inspect the original before another send. Main Lead reuse refuses task input. [Room commands](#room-commands) · [Lead input routing][panel-send] |
+| Queue next | A parent uses `oms input add --mode next` for a distinct sender and recipient in an open Room, across providers. | The item and stable message ID identify a local draft. Delivery waits for its place in order and the caller’s explicit `oms input deliver ID --apply --at-boundary`. [Input queue](INPUT-QUEUE.md#preview-and-deliver) |
+| Steer | `oms input add --mode steer` uses the same Room binding. The parent sends current-task guidance with `oms input deliver ID --apply`. | The delivery receipt confirms the Room append. The recipient can read it at a safe point or poll. Its effect on an active native turn remains unknown. For uncertain delivery use `oms input reconcile ID`, which reads the original receipt without resending. [Delivery and reconciliation][panel-queue] |
+| Interrupt | Use the interrupt control offered by the foreground native client. For a Linux supervised argv job, the parent can request `oms panel job interrupt ID --generation N`. | Check the turn in that session. OMS has no common native turn-interrupt receipt. For a job, the running generation and live supervisor must match. A pending control request blocks another. [Job controls][panel-job-control] |
+| Stop | Exit the native Main in its own chat. For an owned Linux job, `oms panel job stop ID --generation N` requests supervisor action. | Check the Main attempt’s confirmed native exit and exit code, or the job generation’s completion. Wait for confirmed exit before replacement. A peer cancellation request applies only to its supervised call. [Native exit recording][panel-exit] · [Settle stopped workers](#settle-stopped-workers) |
+| Hand off Main | Use `oms panel --swap-main HARNESS` or Board `s` for a managed, idle Codex Main. Assisted Claude exit requires the owning Board and readable Linux process metadata. AGY and Pi hand off manually and exit before the next picker launch. | The Room swap record links the retained participant to the successor attempt after confirmed exit. Unsettled contracts or uncertain exit hold the switch. [Swap the main](#swap-the-main) · [Caller checks][panel-swap] |
+
+A Room hook can surface a message at a safe point. The recipient records consumption with `oms room ack` for the exact message ID. Execution needs evidence from the addressed attempt, and provider completion needs its own result. If output is absent or truncated, inspect the retained attempt and result. Hold retries, Plan approval and publication until each has its required evidence. Main reviews the exact candidate under the Plan lease. Publication requires separate owner authority. [Hook and acknowledgment][panel-room-hook] · [Accept and publish a patch](#accept-and-publish-a-patch)
+
+After a canonical swap, follow the Results reader’s exact `--native-adopt` action for an ordinary Codex assignment. The successor may reuse the pane once the swap chain, outgoing wrapper and native process absence, and successor custody are proven. Adoption preserves the claim, attempt and round without sending input. For ordinary `--continue` across Main attempts or recovery with `--release-main`, wait until the prior host and native process are proven gone. [Continue after a Main swap](#continue-after-a-main-swap) · [Adoption proof][panel-adoption] · [Role lineage][panel-lineage] · [Release checks][panel-release]
+
+[panel-attach]: https://github.com/eightmm/oh-my-setting/blob/f47ab840de63e4545067857edbdaf983ca988ba5/crates/oms-command-panel/src/native_panel.rs#L1298-L1403
+[panel-harnesses]: https://github.com/eightmm/oh-my-setting/blob/f47ab840de63e4545067857edbdaf983ca988ba5/crates/oms-command-panel/src/native_panel.rs#L75-L148
+[panel-send]: https://github.com/eightmm/oh-my-setting/blob/f47ab840de63e4545067857edbdaf983ca988ba5/crates/oms-command-panel/src/orchestrator.rs#L6449-L6582
+[panel-queue]: https://github.com/eightmm/oh-my-setting/blob/f47ab840de63e4545067857edbdaf983ca988ba5/crates/oms-command-input/src/queue.rs#L493-L596
+[panel-job-control]: https://github.com/eightmm/oh-my-setting/blob/f47ab840de63e4545067857edbdaf983ca988ba5/crates/oms-panel-core/src/jobs.rs#L457-L488
+[panel-exit]: https://github.com/eightmm/oh-my-setting/blob/f47ab840de63e4545067857edbdaf983ca988ba5/crates/oms-command-panel/src/native_panel.rs#L4448-L4504
+[panel-swap]: https://github.com/eightmm/oh-my-setting/blob/f47ab840de63e4545067857edbdaf983ca988ba5/crates/oms-command-panel/src/native_panel.rs#L2603-L2646
+[panel-room-hook]: https://github.com/eightmm/oh-my-setting/blob/f47ab840de63e4545067857edbdaf983ca988ba5/crates/oms-command-hooks/src/routing.rs#L1038-L1065
+[panel-adoption]: https://github.com/eightmm/oh-my-setting/blob/f47ab840de63e4545067857edbdaf983ca988ba5/crates/oms-panel-core/src/native_succession.rs#L439-L469
+[panel-lineage]: https://github.com/eightmm/oh-my-setting/blob/f47ab840de63e4545067857edbdaf983ca988ba5/crates/oms-panel-core/src/control.rs#L143-L189
+[panel-release]: https://github.com/eightmm/oh-my-setting/blob/f47ab840de63e4545067857edbdaf983ca988ba5/crates/oms-panel-core/src/release.rs#L317-L348
 
 ### Start a main in an existing panel
 

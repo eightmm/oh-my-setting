@@ -4264,8 +4264,16 @@ fn run_native(
     };
     cmd.env("OMS_STATE_REPO", repo)
         .env("OMS_PROVIDER_CALL_ID", call.call_id())
-        .env("OMS_OPERATION_ID", call.operation_id())
         .env_remove("OMS_RESUME_SESSION");
+    // Admission can reuse a parent's operation for accounting. Only a checked
+    // campaign reservation lets the new Main inherit that replay key.
+    if std::env::var_os("OMS_CAMPAIGN_MANIFEST_SHA256").is_none()
+        && std::env::var("OMS_OPERATION_ID").as_deref() == Ok(call.operation_id())
+    {
+        cmd.env_remove("OMS_OPERATION_ID");
+    } else {
+        cmd.env("OMS_OPERATION_ID", call.operation_id());
+    }
     let mut child = match (|| -> Result<Child> {
         if let Some(expected) = &bound {
             require(
@@ -9199,16 +9207,20 @@ exec /bin/sleep 30
     fn native_main_launch_preserves_physical_custody_and_unknown_evidence() {
         const NAME: &str = "native_panel::native_lifecycle_contract::native_main_launch_preserves_physical_custody_and_unknown_evidence";
         const CASE: &str = "OMS_NATIVE_MAIN_TEST_CASE";
+        const NATIVE_MAIN_PARENT_OPERATION: &str = "op_native_main_parent_sentinel";
         if std::env::var_os("OMS_NATIVE_MAIN_TEST_ENTRY").is_some() {
             let repo = PathBuf::from(std::env::var_os("OMS_STATE_REPO").unwrap());
             let call_id = std::env::var("OMS_PROVIDER_CALL_ID").unwrap();
             let rows = usage_rows(&repo);
             let pending = rows.last().unwrap();
             assert_eq!(pending["call_id"], call_id);
-            assert_eq!(
-                pending["operation_id"],
-                std::env::var("OMS_OPERATION_ID").unwrap()
-            );
+            let operation = pending["operation_id"].as_str().unwrap();
+            if std::env::var(CASE).as_deref() == Ok("inherited-plain") {
+                assert_eq!(operation, NATIVE_MAIN_PARENT_OPERATION);
+                assert!(std::env::var_os("OMS_OPERATION_ID").is_none());
+            } else {
+                assert_eq!(std::env::var("OMS_OPERATION_ID").unwrap(), operation);
+            }
             assert_eq!(pending["phase"], "pending");
             assert_eq!(
                 pending["provider"],
@@ -9297,6 +9309,7 @@ exec /bin/sleep 30
         let Ok(case) = std::env::var(CASE) else {
             for case in [
                 "plain",
+                "inherited-plain",
                 "alias",
                 "wrong-state",
                 "invalid-binding",
@@ -9370,6 +9383,9 @@ exec /bin/sleep 30
                     }
                     "invalid-binding" => {
                         cmd.env("OMS_CAMPAIGN_MANIFEST_SHA256", "");
+                    }
+                    "inherited-plain" => {
+                        cmd.env("OMS_OPERATION_ID", NATIVE_MAIN_PARENT_OPERATION);
                     }
                     "fresh-codex" | "resume-codex" | "resume-bound" | "resume-unverified"
                     | "resume-ambiguous" => {

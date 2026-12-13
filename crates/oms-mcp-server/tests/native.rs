@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 const META: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const EXT: &str = "io.modelcontextprotocol/tasks";
+const PANEL_URI: &str = "ui://oms/conversation-panel/v49.html";
+const HOME_URI: &str = "ui://oms/home/v2.html";
+const GRAPH_URI: &str = "ui://oms/project-graph/v2.html";
 // A size budget, not a host limit: it began as 240 KiB when the server stripped indentation, and
 // now covers the verbatim panel with the #631 More sections and new-goal window.
 const PANEL_BUDGET: usize = 256 * 1024;
@@ -365,7 +368,7 @@ fn cross_host_project_reads() {
             json!([{"type":"aux_pane","title":"OMS"},{"type":"global","title":"OMS"}])
         );
         let uri = &opener["_meta"]["ui"]["resourceUri"];
-        assert_eq!(uri, "ui://oms/conversation-panel/v49.html");
+        assert_eq!(uri, PANEL_URI);
         assert_eq!(opener["_meta"]["openai/outputTemplate"], *uri);
         let view = c.call("resources/read", json!({"uri":uri}));
         let html = view["result"]["contents"][0]["text"].as_str().unwrap();
@@ -752,7 +755,6 @@ fn cross_host_project_reads() {
 fn home_panel_opener() {
     use std::os::unix::fs::PermissionsExt;
 
-    const HOME_URI: &str = "ui://oms/home/v2.html";
     let home_html = include_str!("../src/home-panel.html");
     assert!(
         home_html.len() <= 256 * 1024,
@@ -5225,7 +5227,7 @@ fn conversation_panel() {
         json!([{"type":"thread"}])
     );
     let uri = &tools[0]["_meta"]["ui"]["resourceUri"];
-    assert_eq!(uri, "ui://oms/conversation-panel/v49.html");
+    assert_eq!(uri, PANEL_URI);
     for name in [
         "oms_panel_usage",
         "oms_panel_project_graph",
@@ -5260,7 +5262,7 @@ fn conversation_panel() {
     let resources = c.call("resources/list", json!({}))["result"]["resources"].clone();
     assert_eq!(resources.as_array().unwrap().len(), 2);
     assert_eq!(resources[0]["uri"], *uri);
-    assert_eq!(resources[1]["uri"], "ui://oms/home/v2.html");
+    assert_eq!(resources[1]["uri"], HOME_URI);
     let read = |c: &mut Client, uri: &Value| {
         c.call("resources/read", json!({"uri":uri}))["result"]["contents"][0].clone()
     };
@@ -7883,12 +7885,9 @@ fn discovery_protocols() {
     }
     assert_eq!(
         c.call("resources/list", json!({}))["result"]["resources"][0]["uri"],
-        "ui://oms/project-graph/v2.html"
+        GRAPH_URI
     );
-    let resource = c.call(
-        "resources/read",
-        json!({"uri":"ui://oms/project-graph/v2.html","_meta":modern()}),
-    );
+    let resource = c.call("resources/read", json!({"uri":GRAPH_URI,"_meta":modern()}));
     let html = resource["result"]["contents"][0]["text"].as_str().unwrap();
     assert!(html.contains("Instruction draft") && html.contains("sendFollowUpMessage"));
     assert_eq!(resource["result"]["ttlMs"], 300000);
@@ -8252,9 +8251,8 @@ fn legacy_batches() {
     let snapshot_pid = record(&source)["pid"].clone();
     assert_eq!(panel.call("ping", json!({}))["result"], json!({}));
     assert_eq!(
-        panel.call("resources/read", json!({"uri":"ui://oms/home/v2.html"}))["result"]["contents"]
-            [0]["uri"],
-        "ui://oms/home/v2.html"
+        panel.call("resources/read", json!({"uri":HOME_URI}))["result"]["contents"][0]["uri"],
+        HOME_URI
     );
     for id in 9010..9018 {
         send(
@@ -8466,6 +8464,52 @@ fn handoff_protocols() {
         assert_eq!(
             server.handle(&json!([ping])).unwrap()[0]["result"].to_string(),
             "{}"
+        );
+        // A batch requires the resumed 2025-03-26 context. Each alias must
+        // preserve its requested URI while serving the current embedded bytes.
+        let mut read = |uri: &str| {
+            server
+                .handle(&json!([{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":uri}}]))
+                .unwrap()
+        };
+        let mut check = |current: &str, alias: &str, expected: &[u8]| {
+            for uri in [current, alias] {
+                let reply = read(uri);
+                let content = &reply[0]["result"]["contents"][0];
+                assert_eq!(content["uri"].as_str(), Some(uri), "{profile:?}");
+                assert!(
+                    content["text"].as_str().unwrap().as_bytes() == expected,
+                    "{profile:?} served unexpected bytes for {uri}"
+                );
+            }
+        };
+        let foreign = match profile {
+            ToolProfile::ChatGptPanel | ToolProfile::McpApp => {
+                check(
+                    PANEL_URI,
+                    "ui://oms/conversation-panel/v15.html",
+                    include_bytes!("../src/conversation-panel.html"),
+                );
+                check(
+                    HOME_URI,
+                    "ui://oms/home/v1.html",
+                    include_bytes!("../src/home-panel.html"),
+                );
+                GRAPH_URI
+            }
+            ToolProfile::Core | ToolProfile::Full => {
+                check(
+                    GRAPH_URI,
+                    "ui://oms/project-graph/v1.html",
+                    include_bytes!("../src/project-graph.html"),
+                );
+                PANEL_URI
+            }
+        };
+        assert_eq!(
+            read(foreign)[0]["error"]["code"].as_i64(),
+            Some(-32602),
+            "{profile:?} must reject {foreign}"
         );
         server.resume("2025-06-18");
         assert_eq!(
@@ -12292,15 +12336,18 @@ fn main() {
         ("start_forwards_resolved_oms", start_forwards_resolved_oms),
         ("path_resolution_runs_native", path_resolution_runs_native),
     ];
-    // In-process servers read the host's desktop project map when no project is
-    // pinned; a real map would redirect their calls away from the fixture. Rerun
-    // once with that configuration withheld instead of mutating this process.
+    // The host's project map can redirect fixture calls, and its Room and state
+    // repository bindings can reject temporary repos. Isolate routing only in
+    // the test subprocess, preserving worker and participant restrictions.
     if std::env::var_os("OMS_NATIVE_MCP_ISOLATED").is_none() {
         let status = Command::new(std::env::current_exe().unwrap())
             .args(&args[1..])
             .env("OMS_NATIVE_MCP_ISOLATED", "1")
             .env_remove("OMS_PANEL_PROJECTS")
             .env_remove("OMS_PANEL_PROJECTS_FILE")
+            .env_remove("OMS_ROOM_ID")
+            .env_remove("OMS_ROOM_REPO")
+            .env_remove("OMS_STATE_REPO")
             .env(
                 "XDG_CONFIG_HOME",
                 std::env::temp_dir().join(format!("oms-native-mcp-config-{}", std::process::id())),
