@@ -1779,6 +1779,8 @@ pub fn results_page(
     }
     let mut by_task: std::collections::HashMap<String, Vec<usize>> = Default::default();
     let mut by_attempt: std::collections::HashMap<String, Vec<usize>> = Default::default();
+    let mut by_event = std::collections::HashMap::new();
+    let mut delegate_ids = std::collections::HashMap::new();
     let mut result_at: std::collections::HashMap<String, usize> = Default::default();
     for (i, row) in indexed.iter().enumerate() {
         let task = text(row, "task_id");
@@ -1786,12 +1788,26 @@ pub fn results_page(
         if row["kind"] == "panel-result" {
             result_at.insert(task.clone(), i);
         }
+        if let Some(id) = row["event_id"].as_str() {
+            by_event
+                .entry(id)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(row));
+        }
+        if row["kind"] == "delegate" {
+            for key in ["attempt_id", "operation_id"] {
+                if let Some(id) = row[key].as_str() {
+                    *delegate_ids.entry((key, id)).or_insert(0usize) += 1;
+                }
+            }
+        }
         by_task.entry(task).or_default().push(i);
         by_attempt.entry(attempt).or_default().push(i);
     }
     let mut output = Vec::new();
     let mut passed = 0;
     let mut capped = false;
+    let mut review_plan = None;
     let mut native_remaining = MAX_NATIVE_RETURNS;
     let mut native_plan = None;
     let mut landings = None;
@@ -1860,9 +1876,13 @@ pub fn results_page(
         }
         positions.sort_unstable();
         positions.dedup();
-        let rows = positions
+        let task_rows = positions
             .into_iter()
             .map(|i| &indexed[i])
+            .collect::<Vec<_>>();
+        let rows = task_rows
+            .iter()
+            .copied()
             .filter(|v| {
                 request.room_participant.is_none() || linked.contains(&text(v, "attempt_id"))
             })
@@ -1972,6 +1992,94 @@ pub fn results_page(
                 call["superseded"] = true.into();
             }
         }
+        let delegate = |row: &&Value| {
+            row["kind"] == "delegate"
+                && row["task_id"] == task
+                && !superseded.contains(&text(row, "attempt_id"))
+        };
+        let latest = task_rows.iter().rposition(delegate);
+        let bound = task_rows.iter().any(|row| {
+            row["review"].get("candidate").is_some() || row["review"].get("proof").is_some()
+        }) || latest.is_some_and(|i| {
+            let row = task_rows[i];
+            row.get("seed_event_id").is_some() || row.get("seed_patch_sha256").is_some()
+        }) || latest.is_some_and(|i| {
+            task_rows[..i]
+                .iter()
+                .any(|row| row["kind"] == "review-outcome")
+        });
+        let plan_bound = latest.is_some_and(|i| task_rows[i].get("plan_binding").is_some());
+        let mut executing = matching.iter().copied().filter(|a| executing_delegate(a));
+        let plan = (bound || plan_bound || executing.clone().next().is_some()).then(|| {
+            review_plan
+                .get_or_insert_with(|| {
+                    store.json(Path::new(".oms/plan/tasks.json"), 4 * MAX_RESULT, true)
+                })
+                .as_ref()
+        });
+        let stored = plan.and_then(|p| p.ok()).and_then(Option::as_ref);
+        let plan_doc = stored.unwrap_or(&Value::Null);
+        let plan_task = &plan_doc["tasks"][&task];
+        let running_delegate = plan_task["state"] == "running"
+            && plan_task["id"] == task
+            && executing.any(|a| a["provider"] == plan_task["provider"])
+            && latest.is_none_or(|i| {
+                plan_coordinates(task_rows[i]).is_some_and(|binding| {
+                    binding["plan_id"] == plan_doc["plan_id"]
+                        && binding["lease_id"] == plan_task["lease_id"]
+                        && binding["lease_epoch"] == plan_task["lease_epoch"]
+                })
+            });
+        let plan_candidate = plan_task.get("delegate_result").is_some()
+            || plan_task.get("candidate_review_requirement").is_some();
+        let unique_delegate = |row: &Value| {
+            row["event_id"].as_str().and_then(|id| *by_event.get(id)?) == Some(row)
+                && ["attempt_id", "operation_id"].into_iter().all(|key| {
+                    row[key].as_str().is_some_and(|id| {
+                        crate::identifier(id).is_ok() && delegate_ids.get(&(key, id)) == Some(&1)
+                    })
+                })
+        };
+        let pinned_delegate = stored
+            .and_then(|plan| retained_review_delegate(&store, plan, plan_task, &by_event))
+            .filter(|row| unique_delegate(row));
+        let retained =
+            pinned_delegate.filter(|_| result.is_object() || plan_task["state"] == "review");
+        let mut historical = std::collections::HashSet::new();
+        if let Some(new) = retained {
+            for row in task_rows.iter().filter(|row| {
+                prior_plan_failure(row, new, array(&attempts)) && unique_delegate(row)
+            }) {
+                historical.insert(call_identity(row));
+            }
+        }
+        let current = task_rows
+            .iter()
+            .rposition(|row| delegate(row) && !historical.contains(&call_identity(row)));
+        let candidate = current.map(|i| task_rows[i]);
+        let bound = bound
+            || (plan_candidate && latest.is_some_and(|i| task_rows[..i].iter().any(delegate)))
+            || plan_task.get("candidate_review_requirement").is_some()
+            || plan.is_some_and(|p| p.is_err());
+        if candidate != retained {
+            historical.clear();
+        }
+        let seeded = candidate.is_some_and(|d| {
+            d.get("seed_event_id").is_some() || d.get("seed_patch_sha256").is_some()
+        });
+        let predecessor = candidate
+            .filter(|_| seeded && retained == candidate)
+            .and_then(|new| {
+                let seed = new["seed_event_id"].as_str()?;
+                let old = (*by_event.get(seed)?)?;
+                (unique_delegate(old) && prior_plan_review(&store, old, new, array(&attempts)))
+                    .then_some(old)
+            });
+        // Keep the original calls for history and Room ownership checks.
+        let active_calls = calls
+            .iter()
+            .filter(|call| !historical.contains(&call_identity(call)))
+            .collect::<Vec<_>>();
         let mut stages = serde_json::json!({});
         for (stage, kinds, exit_key) in [
             (
@@ -1981,8 +2089,9 @@ pub fn results_page(
             ),
             ("verify", &["delegate", "review"][..], "verify_exit"),
         ] {
-            let values = calls
+            let values = active_calls
                 .iter()
+                .copied()
                 .filter(|v| {
                     kinds.contains(&text(v, "kind").as_str())
                         && !v[exit_key].is_null()
@@ -1991,59 +2100,98 @@ pub fn results_page(
                             || !retired(repo, v, exit_key, &worker_rows, &calls, service, stop))
                 })
                 .collect::<Vec<_>>();
-            let failed = values.iter().any(|v| v[exit_key] != 0);
-            let last = values.last();
-            stages[stage] = serde_json::json!({"state":if failed {"failed"} else if values.is_empty() {"not_run"} else {"passed"},"attempt_id":last.map(|v| &v["attempt_id"]),"exit":last.map(|v| &v[exit_key])});
+            let failure = values.iter().rfind(|v| v[exit_key] != 0);
+            let last = failure.filter(|_| bound).or_else(|| values.last());
+            stages[stage] = serde_json::json!({"state":if failure.is_some() {"failed"} else if values.is_empty() {"not_run"} else {"passed"},"attempt_id":last.map(|v| &v["attempt_id"]),"exit":last.map(|v| &v[exit_key])});
         }
-        let review_rows = rows
-            .iter()
-            .filter(|v| {
-                ["review", "review-outcome"].contains(&text(v, "kind").as_str())
-                    && !superseded.contains(&text(v, "attempt_id"))
-            })
-            .copied()
-            .collect::<Vec<_>>();
-        let latest_run = review_rows
-            .iter()
-            .enumerate()
-            .max_by_key(|(i, v)| (review_run_order(&review_run(v)), *i))
-            .map(|(_, v)| review_run(v));
-        let review = review_rows.iter().rev().find(|v| {
-            v["kind"] == "review-outcome"
-                && latest_run.as_ref().is_some_and(|run| review_run(v) == *run)
+        let review_rows = task_rows.iter().copied().enumerate().filter(|(_, row)| {
+            matches!(row["kind"].as_str(), Some("review" | "review-outcome"))
+                && !superseded.contains(&text(row, "attempt_id"))
+                && (request.room_participant.is_none() || linked.contains(&text(row, "attempt_id")))
         });
-        let review_state = review
-            .map(|v| {
-                if v["review"]["overall"] == 2 {
-                    "inconclusive"
-                } else if v["exit"].as_i64().is_some_and(|n| n != 0)
+        let mut selected = select_review(review_rows, current, candidate, bound, &by_event);
+        let requires_retained =
+            plan_candidate || candidate.is_some_and(|d| d.get("plan_binding").is_some());
+        if (bound && requires_retained && (retained.is_none() || retained != candidate))
+            || (seeded && predecessor.is_none())
+        {
+            selected = Review::Unresolved;
+        } else if let Review::Outcome(row) = selected
+            && bound
+            && !candidate.is_some_and(|d| {
+                plan.is_some_and(|p| p.is_ok())
+                    && (retained == Some(d)
+                        || (row["review"].get("proof").is_none()
+                            && verified_patch(&store, d).is_ok()))
+                    && current_review_evidence(&store, plan_task, d, row)
+            })
+        {
+            selected = Review::Unresolved;
+        }
+        let review = match selected {
+            Review::Outcome(v) => Some(v),
+            _ => None,
+        };
+        let review_state = match selected {
+            Review::Missing => "not_run",
+            Review::Seats | Review::Unresolved => "inconclusive",
+            Review::Outcome(v) if v["review"]["overall"] == 2 => "inconclusive",
+            Review::Outcome(v)
+                if v["exit"].as_i64().is_some_and(|n| n != 0)
                     || v["review"]["gate_verify_exit"]
                         .as_i64()
                         .is_some_and(|n| n != 0)
-                    || v["review"]["overall"] == 1
-                {
-                    "failed"
-                } else if v["exit"] == 0 && v["review"]["overall"] == 0 {
-                    "passed"
-                } else {
-                    "inconclusive"
-                }
-            })
-            .unwrap_or_else(|| {
-                if !review_rows.is_empty() {
-                    "inconclusive"
-                } else {
-                    "not_run"
-                }
-            });
+                    || v["review"]["overall"] == 1 =>
+            {
+                "failed"
+            }
+            Review::Outcome(v)
+                if v["exit"] == 0
+                    && v["review"]["overall"] == 0
+                    && (!bound || v["review"]["gate_verify_exit"] == 0) =>
+            {
+                "passed"
+            }
+            Review::Outcome(_) => "inconclusive",
+        };
         stages["review"] = serde_json::json!({"state":review_state,"attempt_id":review.map(|v| &v["attempt_id"]),"exit":review.map(|v| &v["exit"])});
         let outcome = result["outcome"].as_str().unwrap_or("pending");
         stages["main_decision"] = serde_json::json!({"state":outcome});
         let failed = ["implement", "verify", "review", "main_decision"]
             .into_iter()
             .find(|stage| stages[*stage]["state"] == "failed");
-        let (mut representative, mut action) = if let Some(stage) = failed {
+        let (mut representative, mut action) = if running_delegate
+            && failed.is_none_or(|stage| stage == "review")
+        {
+            ("pending".into(), "await delegate result".into())
+        } else if let Some(stage) = failed {
             (format!("{stage} failed"), format!("retry {stage}"))
+        } else if bound
+            && candidate.is_some_and(|row| {
+                row["exit"].as_i64().is_none()
+                    || row["verify_exit"].as_i64().is_none()
+                    || matching.iter().any(|a| {
+                        a["tool"] == "peer-delegate"
+                            && a["terminal"] != true
+                            && !(a["state"] == "review"
+                                && (matches!(selected, Review::Unresolved)
+                                    || predecessor
+                                        .is_some_and(|old| a["attempt_id"] == old["attempt_id"])
+                                    || (a["attempt_id"] == row["attempt_id"]
+                                        && a["refs"]["result_event_id"] == row["event_id"])))
+                    })
+            })
+        {
+            ("pending".into(), "await delegate result".into())
+        } else if matches!(selected, Review::Unresolved) {
+            (
+                "review inconclusive".into(),
+                "inspect review evidence".into(),
+            )
+        } else if bound && matches!(selected, Review::Seats) {
+            ("review inconclusive".into(), "await review outcome".into())
+        } else if review_state == "not_run" && bound {
+            ("pending".into(), "review current candidate".into())
         } else if review_state == "inconclusive" {
             ("review inconclusive".into(), "retry review".into())
         } else {
@@ -2069,7 +2217,7 @@ pub fn results_page(
             } else {
                 "exit"
             };
-            if let Some(call) = calls
+            if let Some(call) = active_calls
                 .iter()
                 .find(|v| v["superseded"] != true && v[key].as_i64().is_some_and(|n| n != 0))
                 && let Some(ending) = call_ending(call)
@@ -2102,7 +2250,13 @@ pub fn results_page(
         if result.is_object() {
             representative = format!("main_decision {outcome}");
             action = "none".into();
-        } else if terminal_failure && failed.is_none() && review_state != "inconclusive" {
+        } else if terminal_failure
+            && failed.is_none()
+            && review_state != "inconclusive"
+            && !historical
+                .iter()
+                .any(|(_, id)| *id == last["attempt_id"].as_str())
+        {
             representative = termination_reason
                 .as_str()
                 .unwrap_or_else(|| last["state"].as_str().unwrap_or("unknown"))
@@ -2149,6 +2303,23 @@ pub fn results_page(
         });
         let typed = native.is_some_and(|v| v["refs"].get("native_return_schema").is_some());
         saw_typed |= typed;
+        if result_row.is_none()
+            && native.is_none()
+            && plan_task["state"] == "blocked"
+            && plan_task["id"] == task
+            && blocked_plan_delegate(
+                &store,
+                plan_doc,
+                plan_task,
+                &task_rows,
+                array(&attempts),
+                pinned_delegate,
+                unique_delegate,
+            )
+        {
+            projected["representative_state"] = "blocked".into();
+            projected["next_action"] = "inspect plan blocker".into();
+        }
         if request.task_id.is_some() || typed {
             // A retained owner report is separate from native input transport.
             // Neither proves consumption, completion or the Main's acceptance.
@@ -2367,8 +2538,470 @@ fn retired(
                     .is_ok_and(|new| scope.iter().all(|v| new.contains(v)))
         })
 }
+enum Review<'a> {
+    Missing,
+    Seats,
+    Outcome(&'a Value),
+    Unresolved,
+}
+
+/// Bind runs before ordering them. Independent seats normally acquire their
+/// candidate identity from the outcome, even if that outcome arrived late.
+fn select_review<'a>(
+    rows: impl Iterator<Item = (usize, &'a Value)>,
+    current: Option<usize>,
+    candidate: Option<&Value>,
+    bound: bool,
+    events: &std::collections::HashMap<&str, Option<&Value>>,
+) -> Review<'a> {
+    let mut runs = std::collections::BTreeMap::<String, Vec<(usize, &Value)>>::new();
+    for (i, row) in rows {
+        runs.entry(review_run(row)).or_default().push((i, row));
+    }
+    let mut eligible = Vec::new();
+    for (run, entries) in runs {
+        let (last, _) = entries[entries.len() - 1];
+        let mut outcomes = entries
+            .iter()
+            .rev()
+            .filter(|(_, v)| v["kind"] == "review-outcome");
+        let outcome = outcomes.next().map(|(_, row)| *row);
+        let mut selection = outcome.map_or(Review::Seats, Review::Outcome);
+        if bound {
+            // A run with conflicting bindings or outcomes cannot supply a verdict.
+            let mut references = entries
+                .iter()
+                .filter_map(|(_, row)| row["review"].get("candidate"));
+            if let Some(reference) = references.next() {
+                let delegate = reference["event_id"]
+                    .as_str()
+                    .filter(|id| crate::identifier(id).is_ok())
+                    .and_then(|id| *events.get(id)?)
+                    .filter(|row| {
+                        row["kind"] == "delegate"
+                            && reference["patch_sha256"].as_str().is_some_and(|sha| {
+                                crate::hex(sha, 64) && row["patch_sha256"] == sha
+                            })
+                    });
+                if delegate.is_none()
+                    || references.any(|other| other != reference)
+                    || outcomes.next().is_some()
+                    || outcome.is_some_and(|row| {
+                        row["review"].get("candidate") != Some(reference)
+                            || delegate.is_none_or(|d| d["task_id"] != row["task_id"])
+                            || row.get("event_id").is_some_and(|v| {
+                                v.as_str().is_none_or(|id| {
+                                    crate::identifier(id).is_err()
+                                        || events.get(id) != Some(&Some(row))
+                                })
+                            })
+                    })
+                {
+                    selection = Review::Unresolved;
+                } else if delegate != candidate {
+                    continue;
+                }
+            } else if current.is_some_and(|i| last < i) {
+                continue;
+            } else if outcome.is_some() {
+                selection = Review::Unresolved;
+            }
+        } else if current.is_some_and(|i| last < i) {
+            continue;
+        }
+        eligible.push((review_run_order(&run), entries[0].0, last, selection));
+    }
+    // Mixed or opaque run identifiers have no common clock. A late outcome
+    // cannot establish that it superseded an unfinished independent run.
+    let comparable = !bound || eligible.iter().all(|(order, ..)| !order.0.is_empty());
+    eligible
+        .into_iter()
+        .max_by(|a, b| {
+            if comparable {
+                (&a.0, a.2).cmp(&(&b.0, b.2))
+            } else {
+                let uncertain = |run: &Review| matches!(run, Review::Seats | Review::Unresolved);
+                (uncertain(&a.3), a.1).cmp(&(uncertain(&b.3), b.1))
+            }
+        })
+        .map_or(Review::Missing, |(_, _, _, review)| review)
+}
+
+fn review_document(store: &Store, directory: &str, reference: &Value) -> Option<Value> {
+    let digest = reference["sha256"].as_str().filter(|v| crate::hex(v, 64))?;
+    let path = format!("{directory}/{digest}.json");
+    if reference["path"] != path {
+        return None;
+    }
+    let bytes = store.read(Path::new(&path), MAX_RESULT * 4, false).ok()?;
+    if crate::digest(&bytes) != digest {
+        return None;
+    }
+    crate::decode(&bytes, MAX_RESULT * 4).ok()
+}
+
+fn call_identity(row: &Value) -> (Option<&str>, Option<&str>) {
+    (row["event_id"].as_str(), row["attempt_id"].as_str())
+}
+
+fn plan_coordinates(row: &Value) -> Option<&Value> {
+    let binding = row.get("plan_binding")?;
+    if ["schema", "task_sha256", "base_sha", "mixed"]
+        .iter()
+        .any(|key| binding.get(key).is_some())
+    {
+        let issued =
+            oms_command_plan::DelegateBinding::parse(&serde_json::to_vec(binding).ok()?).ok()?;
+        if row["base_sha"] != issued.base_sha() {
+            return None;
+        }
+    }
+    (binding["task_id"] == row["task_id"]
+        && row.get("plan_id").is_none_or(|v| v == &binding["plan_id"])
+        && ["task_id", "plan_id", "lease_id"].iter().all(|key| {
+            binding[key]
+                .as_str()
+                .is_some_and(|s| crate::identifier(s).is_ok())
+        })
+        && binding["lease_epoch"]
+            .as_u64()
+            .is_some_and(|epoch| epoch > 0))
+    .then_some(binding)
+}
+
+fn retained_review_delegate<'a>(
+    store: &Store,
+    plan: &Value,
+    task: &Value,
+    events: &std::collections::HashMap<&str, Option<&'a Value>>,
+) -> Option<&'a Value> {
+    let retained = task.get("delegate_result")?;
+    let index = review_document(
+        store,
+        oms_command_plan::decision::CATALOG,
+        &retained["index"],
+    )?;
+    let id = index["event_id"].as_str()?;
+    let row = (*events.get(id)?)?;
+    let binding = plan_coordinates(row)?;
+    (crate::identifier(id).is_ok()
+        && row == &index
+        && row["kind"] == "delegate"
+        && row["exit"] == 0
+        && row["verify_exit"] == 0
+        && retained["kind"] == "native-delegate-review"
+        && retained["schema"] == 1
+        && task["id"] == row["task_id"]
+        && task["provider"] == row["provider"]
+        && row.get("state").is_none_or(|v| v == "review")
+        && row.get("verification").is_none_or(|v| v == "passed")
+        && binding["plan_id"] == plan["plan_id"]
+        && binding["plan_id"] == retained["plan_id"]
+        && binding["lease_id"] == task["lease_id"]
+        && binding["lease_id"] == retained["lease_id"]
+        && retained["lease_id"] == task["review_lease_id"]
+        && binding["lease_epoch"] == task["lease_epoch"]
+        && retained["patch"]["sha256"] == row["patch_sha256"]
+        && verified_patch(store, row).is_ok())
+    .then_some(row)
+}
+
+fn direct_delegate(attempt: &Value) -> bool {
+    let refs = &attempt["refs"];
+    attempt["tool"] == "peer-delegate"
+        && refs["panel_role"] == "delegate"
+        && ["panel_access", "panel_room_participant", "panel_lease_id"]
+            .iter()
+            .all(|key| refs.get(key).is_none())
+}
+
+fn executing_delegate(attempt: &Value) -> bool {
+    direct_delegate(attempt)
+        && attempt["terminal"] == false
+        && attempt["state"].as_str().is_some_and(|state| {
+            oms_command_operations::ACTIVE_STATES.contains(&state)
+                || matches!(state, "waiting_input" | "waiting_approval")
+        })
+}
+
+fn delegate_attempt<'a>(row: &Value, attempts: &'a [Value]) -> Option<&'a Value> {
+    let mut owners = attempts
+        .iter()
+        .filter(|v| v["attempt_id"] == row["attempt_id"]);
+    let owner = owners.next()?;
+    (owners.next().is_none()
+        && owner["tool"] == "peer-delegate"
+        && owner["task_id"] == row["task_id"]
+        && owner["provider"] == row["provider"])
+        .then_some(owner)
+}
+
+fn settled_by(attempt: &Value, row: &Value) -> bool {
+    let refs = &attempt["refs"];
+    refs["result_event_id"] == row["event_id"]
+        && ["artifact", "patch", "artifact_sha256", "patch_sha256"]
+            .iter()
+            .all(|key| refs.get(key).is_none_or(|value| value == &row[key]))
+}
+
+fn reviewed_by(attempt: &Value, row: &Value) -> bool {
+    direct_delegate(attempt)
+        && attempt["terminal"] == false
+        && attempt["state"] == "review"
+        && settled_by(attempt, row)
+}
+
+/// Release clears the provider and lease but preserves the claim epoch. A
+/// blocked task that still holds a review lease keeps its exact delegate index.
+fn blocked_plan_delegate(
+    store: &Store,
+    plan: &Value,
+    task: &Value,
+    rows: &[&Value],
+    attempts: &[Value],
+    retained: Option<&Value>,
+    unique: impl Fn(&Value) -> bool,
+) -> bool {
+    let delegates = rows.iter().copied().filter(|row| row["kind"] == "delegate");
+    let count = delegates.clone().count();
+    if count == 0
+        || count
+            != attempts
+                .iter()
+                .filter(|a| a["task_id"] == task["id"] && a["tool"] == "peer-delegate")
+                .count()
+    {
+        return false;
+    }
+    let mut found_seed = false;
+    for row in delegates {
+        let Some(binding) = plan_coordinates(row) else {
+            return false;
+        };
+        let Some(owner) = delegate_attempt(row, attempts) else {
+            return false;
+        };
+        if row["schema"] != 1
+            || binding["schema"] != 1
+            || binding["plan_id"] != plan["plan_id"]
+            || row["task_id"] != task["id"]
+            || !unique(row)
+            || ["event_id", "provider"].iter().any(|key| {
+                row[key]
+                    .as_str()
+                    .is_none_or(|v| crate::identifier(v).is_err())
+            })
+            || has_repair_custody(row)
+            || !direct_delegate(owner)
+            || !settled_by(owner, row)
+        {
+            return false;
+        }
+        if let Some(current) = retained {
+            if row == current {
+                if !reviewed_by(owner, row) {
+                    return false;
+                }
+            } else if row["event_id"] == current["seed_event_id"]
+                && prior_plan_review(store, row, current, attempts)
+            {
+                found_seed = true;
+            } else if !prior_plan_failure(row, current, attempts) {
+                return false;
+            }
+        } else {
+            let released = task["provider"] == "" && task["lease_id"] == "";
+            let held =
+                task["provider"] == row["provider"] && task["lease_id"] == binding["lease_id"];
+            return count == 1
+                && task.get("delegate_result").is_none()
+                && (released || held)
+                && task["lease_epoch"] == binding["lease_epoch"]
+                && owner["terminal"] == true
+                && owner["state"] == "failed"
+                && row["state"] == "failed"
+                && row["verification"] == "failed"
+                && row["exit"].as_i64().is_some_and(|n| n != 0)
+                && row["verify_exit"].as_i64().is_some_and(|n| n != 0)
+                && ["seed_patch_sha256", "seed_event_id"]
+                    .iter()
+                    .all(|key| row.get(key).is_none());
+        }
+    }
+    retained.is_some_and(|row| {
+        found_seed == row.get("seed_event_id").is_some()
+            && found_seed == row.get("seed_patch_sha256").is_some()
+    })
+}
+
+fn has_repair_custody(row: &Value) -> bool {
+    ["provider_terminal", "verifier_custody", "outcome_round"]
+        .iter()
+        .any(|key| row.get(key).is_some())
+}
+
+/// A successful one-shot repair leaves both producer attempts in Review.
+fn prior_plan_review(store: &Store, old: &Value, new: &Value, attempts: &[Value]) -> bool {
+    let Some(prior) = plan_coordinates(old) else {
+        return false;
+    };
+    let reviewed = |row: &Value| delegate_attempt(row, attempts).filter(|v| reviewed_by(v, row));
+    let (Some(before), Some(after)) = (reviewed(old), reviewed(new)) else {
+        return false;
+    };
+    let created = |v: &Value| oms_command_operations::parse_ts(v["created_at"].as_str()?).ok();
+    old["kind"] == "delegate"
+        && old["state"] == "review"
+        && old["verification"] == "passed"
+        && old["exit"] == 0
+        && old["verify_exit"] == 0
+        && old["event_id"]
+            .as_str()
+            .is_some_and(|id| crate::identifier(id).is_ok())
+        && old["provider"] == new["provider"]
+        && old.get("no_change").is_none_or(|v| v == false)
+        && old["patch_sha256"] == new["seed_patch_sha256"]
+        && old["patch_sha256"] != new["patch_sha256"]
+        && ["task_id", "plan_id", "lease_id", "lease_epoch", "base_sha"]
+            .iter()
+            .all(|key| prior[key] == new["plan_binding"][key])
+        && created(before)
+            .zip(created(after))
+            .is_some_and(|(a, b)| a <= b)
+        && ["seed_event_id", "seed_patch_sha256"]
+            .iter()
+            .all(|key| old.get(key).is_none())
+        && !has_repair_custody(old)
+        && !has_repair_custody(new)
+        && verified_patch(store, old).is_ok()
+}
+
+fn prior_plan_failure(row: &Value, current: &Value, attempts: &[Value]) -> bool {
+    let Some(prior) = plan_coordinates(row) else {
+        return false;
+    };
+    let binding = &current["plan_binding"];
+    if row["kind"] != "delegate"
+        || !row["exit"].as_i64().is_some_and(|code| code != 0)
+        || row["task_id"] != current["task_id"]
+        || prior["plan_id"] != binding["plan_id"]
+        || prior["lease_epoch"].as_u64() >= binding["lease_epoch"].as_u64()
+        || prior["lease_id"] == binding["lease_id"]
+        || row["event_id"]
+            .as_str()
+            .is_none_or(|id| crate::identifier(id).is_err())
+        || row.get("state").is_some_and(|v| {
+            !matches!(
+                v.as_str(),
+                Some("failed" | "cancelled" | "stalled" | "timed_out")
+            )
+        })
+        // Seeded failures have a separate custody protocol.
+        || row.get("seed_patch_sha256").is_some()
+        || row.get("seed_event_id").is_some()
+        || has_repair_custody(row)
+    {
+        return false;
+    }
+    let Some(old) = delegate_attempt(row, attempts) else {
+        return false;
+    };
+    if old["terminal"] != true
+        || !settled_by(old, row)
+        || !matches!(
+            old["state"].as_str(),
+            Some("failed" | "cancelled" | "timed_out" | "abandoned")
+        )
+    {
+        return false;
+    }
+    old["refs"].get("panel_role").is_none()
+        || (direct_delegate(old)
+            && delegate_attempt(current, attempts)
+                .is_some_and(|next| executing_delegate(next) || reviewed_by(next, current)))
+}
+
+fn completed_review_pass(doc: &Value) -> bool {
+    let Some(minimum) = doc["minimum_seats"].as_u64().filter(|n| *n > 0) else {
+        return false;
+    };
+    let complete = |run: &Value| {
+        run["exit"] == 0 && run["complete"] == true && run["cleanup_complete"] == true
+    };
+    doc["disposition"]["kind"] == "pass"
+        && complete(&doc["verifier"])
+        && doc["required_seats"].as_array().is_some_and(|seats| {
+            seats.len() as u64 >= minimum
+                && seats.iter().all(|seat| {
+                    let execution = &seat["execution"];
+                    complete(execution) && execution["verdict"] == "pass"
+                })
+        })
+}
+
+fn current_review_evidence(store: &Store, task: &Value, delegate: &Value, outcome: &Value) -> bool {
+    let candidate = &outcome["review"]["candidate"];
+    let base = task["candidate_reapply"]
+        .get("base_sha")
+        .unwrap_or(&delegate["base_sha"]);
+    if candidate
+        .get("patch")
+        .is_some_and(|p| p != &delegate["patch"])
+        || candidate.get("base").is_some_and(|b| b != base)
+    {
+        return false;
+    }
+    if let Some(proof) = outcome["review"].get("proof") {
+        if let Some(accepted) = task.get("candidate_review_acceptance")
+            && (accepted["outcome_event_id"] != outcome["event_id"] || &accepted["proof"] != proof)
+        {
+            return false;
+        }
+        let Some(doc) = review_document(
+            store,
+            oms_command_plan::candidate_review::PROOF_DIRECTORY,
+            proof,
+        ) else {
+            return false;
+        };
+        let binding = &doc["binding"];
+        if doc["kind"] != "candidate-review-proof"
+            || doc["schema"] != 1
+            || !outcome["event_id"].is_string()
+            || doc["outcome_event_id"] != outcome["event_id"]
+            || !outcome["operation_id"].is_string()
+            || doc["run"] != outcome["operation_id"]
+            || binding["event_id"] != delegate["event_id"]
+            || ["plan_id", "lease_id", "lease_epoch"]
+                .iter()
+                .any(|key| binding[key] != delegate["plan_binding"][key])
+            || ["attempt_id", "operation_id", "task_id"]
+                .iter()
+                .any(|key| binding[key] != delegate[key])
+            || binding["review_lease_id"] != task["review_lease_id"]
+            || binding["patch"]["path"] != delegate["patch"]
+            || binding["patch"]["sha256"] != delegate["patch_sha256"]
+            || binding["base_sha"] != *base
+            || binding["result_tree"] != candidate["result_tree"]
+            || doc["verifier"]["exit"] != outcome["review"]["gate_verify_exit"]
+            || !crate::control::python_bytes(delegate)
+                .is_ok_and(|bytes| binding["index_sha256"] == crate::digest(&bytes))
+            || (outcome["review"]["overall"] == 0 && !completed_review_pass(&doc))
+        {
+            return false;
+        }
+    } else if task.get("candidate_review_requirement").is_some() {
+        return false;
+    }
+    true
+}
+
 fn review_run(row: &Value) -> String {
-    if let Some(run) = row["review"]["run"].as_str().filter(|v| !v.is_empty()) {
+    if let Some(run) = row["review"]["run"]
+        .as_str()
+        .or_else(|| row["run"].as_str())
+        .filter(|v| !v.is_empty())
+    {
         return run.into();
     }
     if let Ok(pattern) = regex::Regex::new(r"-(\d{8}T\d{6}Z-\d+)(?:-r\d+)?(?:\.md)?$")

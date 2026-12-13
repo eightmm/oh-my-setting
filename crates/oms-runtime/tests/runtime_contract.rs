@@ -2534,16 +2534,68 @@ fn experiment_matched_contract_refuses_legacy_entry_points() {
         assert!(!String::from_utf8_lossy(&response.stdout).contains("supported"));
     }
     assert_eq!(std::fs::read_to_string(ledger).unwrap(), original);
+
+    let mut explicit: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../docs/examples/ae-08-matched-experiment.json"
+    ))
+    .unwrap();
+    explicit["matched_fixture"]["arm_axis"] = json!("max_writers");
+    std::fs::write(f.0.join("explicit.json"), explicit.to_string()).unwrap();
+    for args in [
+        &[
+            "experiment",
+            "register",
+            "explicit.json",
+            "--id",
+            "explicit",
+        ][..],
+        &["experiment", "invariants", "explicit.json"],
+    ] {
+        let out = f.run(args, false);
+        assert_ne!(out.code, 0);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("offline experiment evaluate"));
+    }
+    assert!(
+        !f.0.join(".oms/experiments/contracts/explicit.json")
+            .exists()
+    );
+    assert!(!f.0.join(".oms/experiments/invariants.jsonl").exists());
+}
+
+fn matched_hash(value: &serde_json::Value) -> String {
+    use oms_runtime::value::{canonical, from_serde, sha};
+    sha(canonical(&from_serde(value).unwrap()).unwrap())
+}
+
+fn matched_observation(mut receipt: serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    let record = receipt.clone();
+    receipt["producer_evidence"] =
+        json!({"source":"offline test fixture", "sha256":matched_hash(&record), "record":record});
+    json!({"receipt_sha256":matched_hash(&receipt),"receipt":receipt})
 }
 
 #[test]
 fn matched_fixture_rejects_foreign_boolean_and_duplicate_cells() {
-    use oms_runtime::value::{from_serde, parse};
+    use oms_runtime::value::from_serde;
     use serde_json::json;
-    let contract = parse(include_bytes!(
+    let mut spec: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../../docs/examples/ae-08-matched-experiment.json"
     ))
     .unwrap();
+    let mut legacy = spec.clone();
+    legacy["matched_fixture"]["arms"]["note"] = json!("writer fixture");
+    legacy["matched_fixture"]["controls"]["max_writers"] = json!("per arm");
+    let empty = from_serde(&json!({"observations":[]})).unwrap();
+    let original =
+        oms_runtime::experiment::evaluate(&from_serde(&legacy).unwrap(), &empty).unwrap();
+    assert!(original.opt("arm_axis").is_none());
+    assert!(original.opt("arm_settings").is_none());
+    legacy["matched_fixture"]["arm_axis"] = json!("max_writers");
+    assert!(oms_runtime::experiment::validate(&from_serde(&legacy).unwrap()).is_err());
+
+    spec["matched_fixture"]["arm_axis"] = json!("max_writers");
+    let contract = from_serde(&spec).unwrap();
     let digest = oms_runtime::experiment::validate(&contract)
         .unwrap()
         .text("contract_digest")
@@ -2553,30 +2605,37 @@ fn matched_fixture_rejects_foreign_boolean_and_duplicate_cells() {
     )
     .unwrap();
     let receipt = json!({"contract_digest":digest,"arm":"baseline","seed":0,"controls":controls,"max_writers":1,"measurement_valid":true,"outcome":"failed","stop":"After final acceptance, failure or hold; stop after 100 physical entries","metrics":{}});
-    let row = |mut receipt: serde_json::Value| {
-        let record = receipt.clone();
-        let sha = oms_runtime::value::sha(
-            oms_runtime::value::canonical(&from_serde(&record).unwrap()).unwrap(),
-        );
-        receipt["producer_evidence"] = json!({"source":"synthetic", "sha256":sha, "record":record});
-        let value = from_serde(&receipt).unwrap();
-        json!({"receipt_sha256":oms_runtime::value::sha(oms_runtime::value::canonical(&value).unwrap()),"receipt":receipt})
-    };
-    let good = row(receipt.clone());
+    let good = matched_observation(receipt.clone());
     let evaluate = |v| {
         oms_runtime::experiment::evaluate(
             &contract,
             &from_serde(&json!({"observations":v})).unwrap(),
         )
     };
-    assert!(evaluate(json!([good.clone()])).is_ok());
+    let report = evaluate(json!([good.clone()])).unwrap();
+    assert_eq!(
+        report
+            .get("arms")
+            .get("baseline")
+            .get("cells")
+            .array()
+            .unwrap()[0]
+            .text("pair_hold"),
+        "unproven_outcome"
+    );
     assert!(evaluate(json!([good.clone(), good])).is_err());
     let mut foreign = receipt.clone();
     foreign["seed"] = json!(999);
-    assert!(evaluate(json!([row(foreign)])).is_err());
+    assert!(evaluate(json!([matched_observation(foreign)])).is_err());
+    let mut wrong_limit = receipt.clone();
+    wrong_limit["max_writers"] = json!(true);
+    assert!(evaluate(json!([matched_observation(wrong_limit)])).is_err());
+    let mut wrong_controls = receipt.clone();
+    wrong_controls["controls"]["budgets"]["physical_entries"] = json!(100.0);
+    assert!(evaluate(json!([matched_observation(wrong_controls)])).is_err());
     let mut boolean = receipt;
     boolean["seed"] = json!(false);
-    assert!(evaluate(json!([row(boolean)])).is_err());
+    assert!(evaluate(json!([matched_observation(boolean)])).is_err());
 }
 
 #[test]
@@ -2597,17 +2656,9 @@ fn matched_fixture_reports_failures_holds_and_unavailable_usage() {
     .unwrap();
     // AE-08 counts are illustrative here: the original counters have no seed or contract binding.
     let row = |arm: &str, seed, outcome, starts, acceptances| {
-        let mut receipt = json!({"contract_digest":digest,"arm":arm,"seed":seed,"controls":controls,"max_writers":if arm == "baseline" {1} else {2},"measurement_valid":true,"outcome":outcome,"stop":"After final acceptance, failure or hold; stop after 100 physical entries","metrics":{"physical_entries":starts,"logical_operations":acceptances},"usage":null});
-        let record = receipt.clone();
-        let sha = oms_runtime::value::sha(
-            oms_runtime::value::canonical(&from_serde(&record).unwrap()).unwrap(),
-        );
-        receipt["producer_evidence"] =
-            json!({"source":"synthetic test receipt", "sha256":sha, "record":record});
-        let digest = oms_runtime::value::sha(
-            oms_runtime::value::canonical(&from_serde(&receipt).unwrap()).unwrap(),
-        );
-        json!({"receipt":receipt,"receipt_sha256":digest})
+        matched_observation(
+            json!({"contract_digest":digest,"arm":arm,"seed":seed,"controls":controls,"max_writers":if arm == "baseline" {1} else {2},"measurement_valid":true,"outcome":outcome,"stop":"After final acceptance, failure or hold; stop after 100 physical entries","metrics":{"physical_entries":starts,"logical_operations":acceptances},"usage":null}),
+        )
     };
     let observations = json!([
         row("baseline", 0, "verified", 6, 4),
@@ -2659,6 +2710,1048 @@ fn matched_fixture_reports_failures_holds_and_unavailable_usage() {
         )
         .is_err()
     );
+}
+
+fn park_diagnostic(reason: &str) -> serde_json::Value {
+    serde_json::json!({"phase":"autopilot", "reason_code":reason, "reason":reason,
+        "semantic_verdict":"unknown", "evidence_path":""})
+}
+
+// Peer writes sorted pretty JSON followed by its file terminator. Autonomy
+// retains the parsed sources in a separately serialized, byte-addressed packet.
+fn peer_review_bytes(value: &serde_json::Value) -> Vec<u8> {
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    let mut bytes = serde_json::to_vec_pretty(&sorted).unwrap();
+    bytes.extend_from_slice(b"\n\n");
+    bytes
+}
+
+fn blocking_goal_review(checked: &serde_json::Value) -> serde_json::Value {
+    use oms_runtime::value::sha;
+    use serde_json::json;
+    let terminal = &checked["terminal"];
+    let acceptance = &checked["acceptance"];
+    let run = "20261212T120003Z-2100";
+    let directory = format!(".oms/artifacts/autopilot-review-{}", "d".repeat(32));
+    let head = &acceptance["base_sha"];
+    let base = &terminal["contract"]["base_sha"];
+    let command_sha = acceptance["accept_sha256_full"].as_str().unwrap();
+    let criterion = format!("criterion-plan-acceptance-{}", &command_sha[..10]);
+    let goal = "The implementation passes its acceptance check.";
+    let project_criterion = oms_contract_markdown::stable_criterion_id("project", goal);
+    let criteria = json!({"plan_id":format!("plan_{}", "7".repeat(32)), "active_task_id":"",
+        "criteria":[{"id":project_criterion,"text":goal,"source":"project","weight":2,
+            "criterion_digest":sha(format!("project\0{goal}"))},
+            {"id":criterion,"text":"The plan-level acceptance command passes on the final tree.",
+             "criterion_digest":sha(format!("plan\0{command_sha}")),"source":"plan","weight":3,
+             "command_digest":command_sha}],
+        "dependency_digests":{"PROJECT.md":terminal["spec_sha256"],
+            ".oms/plan/tasks.json":acceptance["plan_sha256"]}});
+    let scope = json!({"schema":1,"kind":"review-scope","base":base,"head":head,
+        "tracked_clean":true,"incremental":false,"since":"","diff_included":true,
+        "diff_sha256":sha("fixture diff"),"diff_bytes":123,"paths":["src/lib.rs"],
+        "criterion_context":criteria,"criteria_sha256":matched_hash(&criteria),
+        "covers":[project_criterion],"ts":"2026-12-12T12:00:03Z"});
+    let mut verify_scope = scope.clone();
+    verify_scope["ts"] = json!("2026-12-12T12:00:04Z");
+    let reviewer = terminal["providers"]["reviewer"].as_str().unwrap();
+    let verdict = json!({"run":run,"overall":1,"base":base,"head":head,
+        "seats":[{"provider":reviewer,"verdict":"fail","confidence":0.9,"round":0,
+        "elapsed_secs":1,"diff_bytes":123,"artifact":format!("{reviewer}-review-{run}.md")}]});
+    let check = json!({"schema":1,"kind":"review-verify","event_id":"evt_verifier",
+        "operation_id":run,"provider":"local","verified_head":head,"plan_id":criteria["plan_id"],
+        "active_task_id":"","dependency_digests":criteria["dependency_digests"],
+        "covers":[project_criterion,criterion],"ts":verify_scope["ts"],
+        "artifact_id":"art_verifier","artifact":format!("{directory}/_verify-{run}.md"),
+        "source":format!("{directory}/_verify-scope-{run}.json"),
+        "source_sha256":sha(peer_review_bytes(&verify_scope)),"exit":0});
+    let finding = json!({"schema":1,"kind":"review-finding","id":"f-0123456789ab",
+        "run":run,"seat":reviewer,"severity":"blocking","file":"src/lib.rs",
+        "line":8,"reported_line":8,"line_anchor_status":"verified","quote_found":true,
+        "source_sha256":sha("fn implemented() -> bool { false }\n"),"quote":"{ false }",
+        "scope":format!("_scope-{run}.json"),"diff_sha256":scope["diff_sha256"],
+        "summary":"The implementation always reports failure","ts":scope["ts"]});
+    let mut outcome_scope = scope.clone();
+    outcome_scope["run"] = json!(run);
+    outcome_scope["gate"] = json!(true);
+    let outcome = json!({"schema":1,"kind":"review-outcome","event_id":"evt_outcome",
+        "operation_id":run,"provider":"local","ts":verify_scope["ts"],"artifact_id":"art_outcome",
+        "exit":1,"review_scope":outcome_scope});
+    let mut finding_line = finding.clone();
+    finding_line.sort_all_objects();
+    json!({"schema":1,"kind":"autopilot-review-evidence","purpose":"goal",
+        "owner_id":terminal["owner_id"],"spec_sha256":terminal["spec_sha256"],"head":head,
+        "tree":"e".repeat(40),"plan_sha256":acceptance["plan_sha256"],"run":run,"scope":scope,
+        "scope_sha256":sha(peer_review_bytes(&scope)),"verdict":verdict,
+        "verdict_sha256":sha(peer_review_bytes(&verdict)),"findings_sha256":sha(format!("{finding_line}\n")),
+        "verification":check,"outcome_sha256":matched_hash(&outcome),"verify_sha256":command_sha,
+        "findings":[finding],"corrective":true,"directory":directory})
+}
+
+fn retain_goal_review(row: &mut serde_json::Value, packet: &serde_json::Value) {
+    use serde_json::json;
+    let raw = format!("{}\n", serde_json::to_string_pretty(packet).unwrap());
+    let digest = oms_runtime::value::sha(&raw);
+    let checked = &mut row["checked_outcome"];
+    checked["review_evidence"] = raw.into();
+    checked["terminal"]["adaptive"] = json!({"schema":1,"milestone_index":0,"completed_milestones":[],
+        "review":{"path":format!(".oms/plan/adaptive/{digest}.json"),"sha256":digest},
+        "recovery":null,"wait":null,"last_decision":null});
+}
+
+// Match the producer's compact sorted UTF-8 serialization independently of the evaluator.
+fn draft_contract_digest(terminal: &serde_json::Value) -> String {
+    let mut immutable = serde_json::json!({"schema":terminal["schema"], "kind":terminal["kind"], "repo":terminal["repo"],
+        "spec_sha256":terminal["spec_sha256"], "owner_id":terminal["owner_id"],
+        "providers":terminal["providers"], "routing":terminal["routing"], "contract":terminal["contract"]});
+    immutable.sort_all_objects();
+    oms_runtime::value::sha(serde_json::to_vec(&immutable).unwrap())
+}
+
+#[test]
+fn matched_policy_pairs_require_one_observed_arm_axis() {
+    use oms_runtime::experiment::{evaluate, validate};
+    use oms_runtime::value::{canonical, from_serde};
+    use serde_json::{Value, json};
+
+    for (axis, left, right, mixed) in [
+        ("max_writers", json!(1), json!(2), false),
+        ("model", json!("worker-a"), json!("worker-b"), false),
+        ("reasoning_effort", json!("medium"), json!("high"), false),
+        ("collaboration", json!("off"), json!("auto"), false),
+        ("council_rounds", json!(1), json!(2), false),
+        ("consultation", json!("off"), json!("auto"), false),
+        ("model", json!("worker-a"), json!("worker-b"), true),
+        ("reasoning_effort", json!("medium"), json!("high"), true),
+    ] {
+        let mut spec: Value = serde_json::from_slice(include_bytes!(
+            "../../../docs/examples/ae-08-matched-experiment.json"
+        ))
+        .unwrap();
+        let fixture = &mut spec["matched_fixture"];
+        fixture["arm_axis"] = json!(axis);
+        fixture["arms"] = json!({"baseline":{(axis):left}, "treatment":{(axis):right}});
+        let controls = &mut fixture["controls"];
+        controls["max_writers"] = json!(1);
+        let providers = json!({"planner":"codex","worker":"claude","reviewer":"codex"});
+        controls["routes"] = providers.clone();
+        controls["routes"]["peer"] = json!("codex");
+        controls["effort"] = json!("medium");
+        if axis == "max_writers" {
+            controls.as_object_mut().unwrap().remove("max_writers");
+        } else {
+            controls.as_object_mut().unwrap().remove("consultation");
+        }
+        controls["collaboration"] = json!(if axis == "council_rounds" {
+            "auto"
+        } else {
+            "off"
+        });
+        let route = json!({"model":"worker-a","reasoning_effort":"medium","fallback_model":"","timeout":""});
+        let mut policy = json!({
+            "spec_sha256":"a".repeat(64), "providers":providers,
+            "routing":{"provider_timeout":"","planner":route,"worker":route,"reviewer":route},
+            "contract":{"base":"main", "remote":"origin", "base_sha":controls["starting_revision"],
+                        "max_writers":1, "review_mode":"gate", "initial_tasks":2, "replan_tasks":1,
+                        "draft_pr":axis == "council_rounds", "auto_repair":false, "retry_known":false,
+                        "allowed":"src", "allow_verifier_change":false, "allow_floor_change":"",
+                        "max_cycles":7, "collaboration":controls["collaboration"]}
+        });
+        if axis == "model" && !mixed {
+            policy["contract"]["candidate_review_version"] =
+                json!(oms_command_plan::candidate_review::VERSION);
+            policy["contract"]["reapply_on_drift"] = json!(true);
+        }
+        if mixed {
+            let tuple = |provider, model, role| {
+                json!({"tuple_id":provider, "entry_id":provider, "provider":provider,
+                    "model":model, "selector":model, "role":role,
+                    "effort":if role == "worker" { "high" } else { "" },
+                    "access":if role == "worker" { "write" } else { "read" },
+                    "account":provider, "endpoint":provider, "destinations":[provider]})
+            };
+            let envelope = json!({"version":1, "kind":"oms-mixed-execution-policy", "budget_units":7,
+                "final_review_seats":1, "writers":[tuple("claude","claude-opus-5-5","worker"),
+                    tuple("antigravity","gemini-3-pro","worker")], "reviewer":tuple("codex","gpt-6-sol","reviewer")});
+            policy["contract"]["candidate_review_version"] =
+                json!(oms_command_plan::candidate_review::VERSION);
+            policy["contract"]["mixed_execution"] = json!({
+                "version":1, "policy":envelope, "policy_sha256":matched_hash(&envelope)
+            });
+        }
+        let council = oms_command_plan::discussion::CouncilComposition::default().value();
+        policy["contract"]["council"] =
+            serde_json::from_slice(&canonical(&council).unwrap()).unwrap();
+        let axis_field: &[&str] = match axis {
+            // Reproduce the spurious consultation pair inferred from planning mode.
+            "consultation" | "collaboration" => &["contract", "collaboration"],
+            "max_writers" => &["contract", "max_writers"],
+            "council_rounds" => &["contract", "council", "rounds"],
+            _ => &["routing", "worker", axis],
+        };
+        let (field, parents) = axis_field.split_last().unwrap();
+        let mut parent = &mut policy;
+        for key in parents {
+            parent = &mut parent[*key];
+        }
+        parent.as_object_mut().unwrap().remove(*field);
+        if axis == "reasoning_effort" {
+            controls.as_object_mut().unwrap().remove("effort");
+        }
+        if axis == "collaboration" {
+            controls.as_object_mut().unwrap().remove("collaboration");
+        }
+        // The AE-08 producer records each role's provider and route together.
+        controls["routes"]["worker"] =
+            json!({"provider":"claude", "routing":policy["routing"]["worker"]});
+        controls["policy_sha256"] = json!(matched_hash(&policy));
+        let controls = controls.clone();
+        let raw = from_serde(&spec).unwrap();
+        let normalized = validate(&raw).unwrap();
+        let receipt = |arm: &str, seed, value: &Value| {
+            let mut terminal = policy.clone();
+            terminal["schema"] = json!(1);
+            terminal["kind"] = json!("autopilot-run");
+            terminal["stage"] = json!(if arm == "baseline" { "parked" } else { "done" });
+            terminal["owner_id"] = json!(format!(
+                "owner_{:032x}",
+                2 * seed + i32::from(arm == "treatment")
+            ));
+            terminal["repo"] = json!("/fixture");
+            terminal["branch"] = json!("oms/autopilot-aaaaaaaaaaaa");
+            terminal["updated"] = json!("2026-12-12T12:01:00Z");
+            terminal["proposal"] =
+                json!({"path":"/fixture/.oms/plan/proposal.json","sha256":"b".repeat(64)});
+            if arm == "baseline" {
+                terminal["diagnostic"] = park_diagnostic("final-acceptance-failed");
+            }
+            let mut parent = &mut terminal;
+            for key in parents {
+                parent = &mut parent[*key];
+            }
+            parent[*field] = value.clone();
+            if terminal["contract"]["collaboration"] == "off" {
+                terminal["contract"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("council");
+            }
+            let command_sha = oms_runtime::value::sha("bash tests/check.sh");
+            let mut receipt = json!({"arm":arm, "seed":seed, (axis):value, "contract_digest":normalized.text("contract_digest"),
+                   "controls":controls, "stop":controls["stop"], "measurement_valid":true,
+                   "outcome":if arm == "baseline" {"failed"} else {"verified"},
+                   "checked_outcome":{"terminal":terminal, "acceptance":{"schema":1,"kind":"acceptance",
+                       "base_sha":"c".repeat(40), "git_ref":"refs/heads/oms/autopilot-aaaaaaaaaaaa",
+                       "ts":"2026-12-12T12:00:00Z", "duration_s":1,
+                       "plan_sha256":"1".repeat(64), "repo_snapshot_sha256":"2".repeat(64),
+                       "manifest_sha256":"3".repeat(64), "reuse_context_sha256":"",
+                       "accept_sha256":&command_sha[..16], "accept_sha256_full":command_sha,
+                       "output_sha256":"5".repeat(16), "output_sha256_full":"5".repeat(64),
+                       "status":if arm == "baseline" {"fail"} else {"pass"}, "exit":if arm == "baseline" {1} else {0},
+                       "reason":"", "output_limited":false, "timed_out":false}},
+                   "metrics":{"human_intervention":0,"human_relays":1,"elapsed_seconds":2,"logical_operations":1,"physical_entries":2,"rework":0},
+                   "usage":{"roles":{"planner":1,"worker":2,"reviewer":3,"peer":0},"basis":"fixture","coverage_complete":true,
+                            "missing_roles":[],"unattributed_calls":0}});
+            if arm == "treatment" && axis == "council_rounds" {
+                let acceptance = &mut receipt["checked_outcome"]["acceptance"];
+                acceptance["run_id"] = json!(format!("publication-accept-{seed}"));
+                let reference =
+                    json!({"run_id":acceptance["run_id"], "sha256":matched_hash(acceptance)});
+                let mut request = json!({"schema":1, "head_sha":acceptance["base_sha"], "plan_sha256":acceptance["plan_sha256"],
+                    "verify_sha256":acceptance["accept_sha256_full"], "acceptance":reference,
+                    "state":"/fixture", "tree_sha":"e".repeat(40), "destination":{"repo_slug":"example/project",
+                    "fetch_url":"https://github.com/example/project.git","push_url":"https://github.com/example/project.git","viewer_login":"fixture"}});
+                let terminal = &mut receipt["checked_outcome"]["terminal"];
+                for field in ["repo", "branch", "spec_sha256", "owner_id"] {
+                    request[field] = terminal[field].clone();
+                }
+                request["proposal_sha256"] = terminal["proposal"]["sha256"].clone();
+                for field in ["base", "base_sha", "remote"] {
+                    request[field] = terminal["contract"][field].clone();
+                }
+                request["contract_sha256"] = json!(draft_contract_digest(terminal));
+                let digest = "6".repeat(64);
+                request["review"] =
+                    json!({"path":format!(".oms/plan/adaptive/{digest}.json"),"sha256":digest});
+                terminal["adaptive"] = json!({"schema":1, "milestone_index":0,"completed_milestones":[],
+                    "review":request["review"],"recovery":null,"wait":null,"last_decision":null});
+                terminal["publication"] = json!({"request":request, "intent_sha256":"f".repeat(64),
+                    "pr":{"number":1, "url":"https://github.com/example/project/pull/1"}});
+            }
+            receipt
+        };
+        let good = receipt("treatment", 0, &right);
+        let run = |rows: Vec<Value>| -> Value {
+            let observations: Vec<_> = rows.into_iter().map(matched_observation).collect();
+            let results = from_serde(&json!({"observations":observations})).unwrap();
+            let report = evaluate(&raw, &results).unwrap();
+            serde_json::from_slice(&canonical(&report).unwrap()).unwrap()
+        };
+        if axis == "max_writers" {
+            let base = receipt("baseline", 0, &left);
+            for (field, value) in [
+                ("/contract/review_mode", json!("off")),
+                ("/routing/reviewer/model", json!("different")),
+                ("/contract/collaboration", json!("auto")),
+                ("/routing/worker/reasoning_effort", json!("low")),
+                ("/providers", Value::Null),
+                ("/routing", Value::Null),
+            ] {
+                let mut row = good.clone();
+                *row["checked_outcome"]["terminal"]
+                    .pointer_mut(field)
+                    .unwrap() = value;
+                let report = run(vec![base.clone(), row]);
+                assert!(
+                    report["metrics"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .all(|m| m["n"] == 0),
+                    "{field}"
+                );
+            }
+        }
+        if matches!(axis, "consultation" | "max_writers") || mixed {
+            let report = run(vec![receipt("baseline", 0, &left), good]);
+            let reason = if mixed {
+                "mixed_execution_route"
+            } else {
+                "unproven_consultation_policy"
+            };
+            for arm in ["baseline", "treatment"] {
+                assert_eq!(report["arms"][arm]["cells"][0]["pair_hold"], reason);
+            }
+            assert_eq!(report["arms"]["baseline"]["cells"][0]["outcome"], "held");
+            assert_eq!(
+                report["arms"]["baseline"]["cells"][0]["observed_outcome"],
+                "failed"
+            );
+            assert!(
+                report["metrics"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .all(|m| m["raw_deltas"].is_null())
+            );
+            assert_eq!(report["live_results"], "unknown");
+            continue;
+        }
+        if matches!(axis, "model" | "reasoning_effort") {
+            let mut repinned = spec.clone();
+            repinned["matched_fixture"]["controls"]["routes"]["worker"]["routing"][axis] =
+                left.clone();
+            assert!(validate(&from_serde(&repinned).unwrap()).is_err());
+        }
+        if axis == "reasoning_effort" {
+            for unpinned in [
+                json!("auto"),
+                json!("provider-default"),
+                json!(""),
+                Value::Null,
+            ] {
+                let mut invalid = spec.clone();
+                invalid["matched_fixture"]["controls"]["routes"]["worker"]["routing"]["model"] =
+                    unpinned;
+                assert!(validate(&from_serde(&invalid).unwrap()).is_err());
+            }
+        }
+        if axis == "model" {
+            let bad = receipt("baseline", 0, &left);
+            let completion_pair = |row| {
+                let report = run(vec![row, good.clone()]);
+                assert_eq!(report["planned_pairs"], 3);
+                for (arm, status) in [("baseline", "failed"), ("treatment", "verified")] {
+                    assert_eq!(report["arms"][arm][status], 1);
+                    let cell = &report["arms"][arm]["cells"][0];
+                    assert_eq!(cell["outcome"], status);
+                    assert_eq!(cell["observed_outcome"], status);
+                }
+                assert!(
+                    report["metrics"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .all(|m| m["n"] == 1)
+                );
+                assert_eq!(
+                    report["metrics"]["verified_completion"]["pairs"][0],
+                    json!({"seed":0,"baseline":0,"treatment":1,"treatment_minus_baseline":1})
+                );
+                assert_eq!(
+                    report["metrics"]["verified_completion"]["raw_deltas"],
+                    json!([1])
+                );
+            };
+            let mut semantic = bad.clone();
+            semantic["checked_outcome"]["acceptance"]["status"] = json!("pass");
+            semantic["checked_outcome"]["acceptance"]["exit"] = json!(0);
+            semantic["checked_outcome"]["terminal"]["diagnostic"] =
+                park_diagnostic("semantic-review-failed");
+            let packet = blocking_goal_review(&semantic["checked_outcome"]);
+            retain_goal_review(&mut semantic, &packet);
+            completion_pair(semantic.clone());
+
+            let cycle_run = format!("goal-{}", "9".repeat(32));
+            // A reusable drive pass and the final review have distinct run ids.
+            let mut reused = semantic.clone();
+            reused["checked_outcome"]["acceptance"]["run_id"] = json!(cycle_run);
+            reused["checked_outcome"]["acceptance"]["cycle"] = json!(2);
+            completion_pair(reused);
+
+            let cycle_park = |reason: &str| {
+                let mut row = bad.clone();
+                row["checked_outcome"]["terminal"]["diagnostic"] = park_diagnostic(reason);
+                let checked = &mut row["checked_outcome"];
+                checked["acceptance"]["run_id"] = json!(cycle_run);
+                checked["acceptance"]["cycle"] = json!(2);
+                row
+            };
+            for reason in [
+                "task-failed",
+                "candidate-second-blocking-fail",
+                "candidate-reapplied-blocking-fail",
+            ] {
+                let mut row = bad.clone();
+                row["checked_outcome"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("acceptance");
+                row["checked_outcome"]["terminal"]["diagnostic"] = park_diagnostic(reason);
+                completion_pair(row);
+            }
+
+            let held = |row: Value| {
+                let arm = row["arm"].as_str().unwrap().to_owned();
+                let reported = row["outcome"].clone();
+                let other = if arm == "baseline" {
+                    good.clone()
+                } else {
+                    bad.clone()
+                };
+                let report = run(vec![row, other]);
+                assert!(
+                    report["metrics"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .all(|m| m["n"] == 0
+                            && m["raw_deltas"].is_null()
+                            && m["missing_reasons"][0][&arm] == "unproven_outcome")
+                );
+                assert_eq!(report["planned_pairs"], 3);
+                assert_eq!(report["arms"][&arm]["held"], 1);
+                assert_eq!(report["live_results"], "unknown");
+                let cell = &report["arms"][arm]["cells"][0];
+                assert_eq!(cell["outcome"], "held");
+                assert_eq!(cell["observed_outcome"], reported);
+                assert_eq!(cell["pair_hold"], "unproven_outcome");
+            };
+            let check_cycle = |evidence: Value| {
+                completion_pair(evidence.clone());
+                for (field, value) in [
+                    (
+                        "run_id",
+                        json!(format!("publication-accept-{}", "9".repeat(32))),
+                    ),
+                    ("cycle", json!(true)),
+                    ("run_id", Value::Null),
+                    ("cycle", json!(0)),
+                    (
+                        "timed_out",
+                        json!(evidence["checked_outcome"]["acceptance"]["timed_out"] == false),
+                    ),
+                    ("git_ref", json!("refs/heads/foreign")),
+                ] {
+                    let mut row = evidence.clone();
+                    row["checked_outcome"]["acceptance"][field] = value;
+                    held(row);
+                }
+                for fields in [&["run_id"][..], &["cycle"], &["run_id", "cycle"]] {
+                    let mut row = evidence.clone();
+                    for field in fields {
+                        row["checked_outcome"]["acceptance"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove(*field);
+                    }
+                    held(row);
+                }
+                let mut publication = evidence.clone();
+                let acceptance = &mut publication["checked_outcome"]["acceptance"];
+                acceptance["run_id"] = json!(format!("publication-accept-{}", "9".repeat(32)));
+                acceptance.as_object_mut().unwrap().remove("cycle");
+                held(publication);
+                let mut row = evidence.clone();
+                row["checked_outcome"]["cycle"] = json!(3);
+                held(row);
+                let mut row = evidence.clone();
+                row["checked_outcome"]["run_id"] = json!(format!("goal-{}", "8".repeat(32)));
+                held(row);
+                let mut row = evidence.clone();
+                let pass = &good["checked_outcome"]["acceptance"];
+                for field in ["status", "reason", "exit", "timed_out", "output_limited"] {
+                    row["checked_outcome"]["acceptance"][field] = pass[field].clone();
+                }
+                held(row);
+            };
+            for reason in [
+                "task-failed",
+                "candidate-second-blocking-fail",
+                "candidate-reapplied-blocking-fail",
+                "tasks-exhausted",
+                "replan-budget-used",
+                "stuck",
+                "cycles-exhausted",
+            ] {
+                check_cycle(cycle_park(reason));
+            }
+            for (reason, timed_out, output_limited) in [
+                ("acceptance-timeout", true, false),
+                ("acceptance-output-limit", false, true),
+            ] {
+                let mut row = cycle_park("acceptance-command-error");
+                let acceptance = &mut row["checked_outcome"]["acceptance"];
+                acceptance["status"] = json!("error");
+                acceptance["exit"] = json!(124);
+                acceptance["reason"] = json!(reason);
+                acceptance["timed_out"] = json!(timed_out);
+                acceptance["output_limited"] = json!(output_limited);
+                check_cycle(row);
+            }
+            // The budget limits spent attempts. Cycle ordinals can be higher.
+            let mut exhausted = cycle_park("cycles-exhausted");
+            exhausted["checked_outcome"]["acceptance"]["cycle"] = json!(8);
+            completion_pair(exhausted);
+            for reason in [
+                "active-task-wait",
+                "capacity-full",
+                "review-backpressure",
+                "blocked-tasks",
+                "candidate-budget-exhausted",
+                "candidate-review-held",
+                "candidate-finding-unverified",
+                "independent-seats-unavailable",
+                "seat-launch-failed",
+                "seat-incomplete",
+                "verifier-incomplete",
+                "cleanup-unconfirmed",
+                "mixed-repair-unbooked",
+                "semantic-review-unknown",
+            ] {
+                held(cycle_park(reason));
+            }
+            for path in [
+                "/terminal/adaptive/review/path",
+                "/terminal/adaptive/review/sha256",
+                "/review_evidence",
+            ] {
+                let mut row = semantic.clone();
+                *row["checked_outcome"].pointer_mut(path).unwrap() = json!("missing");
+                held(row);
+            }
+            let mut missing = semantic.clone();
+            missing["checked_outcome"]
+                .as_object_mut()
+                .unwrap()
+                .remove("review_evidence");
+            held(missing);
+
+            let mut stale = semantic["checked_outcome"].clone();
+            stale["acceptance"]["base_sha"] = json!("8".repeat(40));
+            stale["acceptance"]["plan_sha256"] = json!("9".repeat(64));
+            let mut row = semantic.clone();
+            retain_goal_review(&mut row, &blocking_goal_review(&stale));
+            held(row);
+
+            // The native overall exit is 2 when the reviewer process times out,
+            // including when the separate mechanical verifier still succeeds.
+            let mut outage = packet.clone();
+            outage["verdict"]["overall"] = json!(2);
+            let seat = &mut outage["verdict"]["seats"][0];
+            seat["verdict"] = json!("timed_out");
+            seat["confidence"] = Value::Null;
+            seat["timeout_secs"] = json!(30);
+            seat["detail"] = json!("timed out after 30s");
+            outage["verdict_sha256"] = json!(oms_runtime::value::sha(peer_review_bytes(
+                &outage["verdict"]
+            )));
+            outage["findings"] = json!([]);
+            outage["corrective"] = json!(false);
+            outage["findings_sha256"] = json!(oms_runtime::value::sha(""));
+            let mut row = semantic.clone();
+            retain_goal_review(&mut row, &outage);
+            held(row);
+
+            // review_once can leave the old reference intact on replay when it
+            // records that the current invocation could not capture evidence.
+            let mut row = semantic.clone();
+            let message = "review verifier receipt is missing or ambiguous";
+            row["checked_outcome"]["cause"] = json!({"schema":1,"kind":"autopilot-failure",
+                "owner_id":packet["owner_id"],"run_id":"","cycle":null,"phase":"semantic-review",
+                "head":packet["head"],"ts":"2026-12-12T12:00:05Z",
+                "failure":{"code":"provider_timeout","recovery":"resize_task_or_budget",
+                "retryable":false,"fallback_allowed":false,"context_escalation_allowed":false,
+                "exit":2,"source_sha256":oms_runtime::value::sha(message),
+                "signature_sha256":oms_runtime::value::sha(message),"diagnostic":message}});
+            held(row);
+
+            let mut intent = json!({"schema":1,"kind":"autopilot-review-intent"});
+            for key in [
+                "owner_id",
+                "spec_sha256",
+                "head",
+                "plan_sha256",
+                "verify_sha256",
+                "directory",
+                "purpose",
+            ] {
+                intent[key] = packet[key].clone();
+            }
+            let mut row = semantic.clone();
+            retain_goal_review(&mut row, &intent);
+            held(row);
+
+            for (path, value) in [
+                ("/purpose", json!("milestone")),
+                (
+                    "/owner_id",
+                    good["checked_outcome"]["terminal"]["owner_id"].clone(),
+                ),
+                ("/spec_sha256", json!("d".repeat(64))),
+                ("/head", json!("a".repeat(40))),
+                ("/tree", Value::Null),
+                ("/plan_sha256", json!("b".repeat(64))),
+                ("/verify_sha256", controls["scope_digest"].clone()),
+                ("/scope/head", json!("b".repeat(40))),
+                ("/scope/base", json!("b".repeat(40))),
+                ("/scope/ts", json!("2026-12-12T12:00:05Z")),
+                ("/verification/ts", json!("2026-12-12T12:01:03Z")),
+                ("/scope/incremental", json!(true)),
+                ("/scope/tracked_clean", json!(1)),
+                ("/scope/diff_included", json!(false)),
+                ("/verdict/overall", json!(2)),
+                ("/verdict/run", json!("other-run")),
+                ("/verdict/head", json!("b".repeat(40))),
+                ("/verdict/base", json!("b".repeat(40))),
+                ("/verdict/seats", json!([])),
+                ("/verdict/seats/0/verdict", json!("pass")),
+                ("/verdict/seats/0/verdict", json!("timed_out")),
+                ("/verdict/seats/0/provider", json!("claude")),
+                ("/verification/operation_id", json!(cycle_run)),
+                ("/verification/verified_head", json!("b".repeat(40))),
+                ("/verification/exit", json!(1)),
+                ("/verification/plan_id", json!("other-plan")),
+                (
+                    "/verification/dependency_digests/PROJECT.md",
+                    json!("0".repeat(64)),
+                ),
+                ("/verification/covers", json!(["criterion-other"])),
+                ("/verification/source", json!("foreign")),
+                ("/verification/source_sha256", Value::Null),
+                ("/outcome_sha256", Value::Null),
+                ("/verdict_sha256", json!("0".repeat(64))),
+                ("/scope_sha256", json!("0".repeat(64))),
+                ("/corrective", json!(false)),
+                ("/findings/0/file", json!("outside.rs")),
+                ("/findings/0/source_sha256", Value::Null),
+                ("/findings/0/diff_sha256", json!("b".repeat(64))),
+            ] {
+                let mut changed = packet.clone();
+                *changed.pointer_mut(path).unwrap() = value;
+                // Rebind the native source and outer packet independently so
+                // stale identity checks cannot pass just by checking a hash.
+                for key in ["scope", "verdict"] {
+                    if path.starts_with(&format!("/{key}/")) {
+                        changed[format!("{key}_sha256")] =
+                            json!(oms_runtime::value::sha(peer_review_bytes(&changed[key])));
+                    }
+                }
+                let mut row = semantic.clone();
+                retain_goal_review(&mut row, &changed);
+                held(row);
+            }
+            for field in [
+                "schema",
+                "kind",
+                "status",
+                "exit",
+                "reason",
+                "timed_out",
+                "output_limited",
+                "accept_sha256_full",
+                "output_sha256_full",
+                "plan_sha256",
+                "repo_snapshot_sha256",
+                "manifest_sha256",
+                "base_sha",
+                "git_ref",
+                "ts",
+                "duration_s",
+                "reuse_context_sha256",
+            ] {
+                let mut row = good.clone();
+                row["checked_outcome"]["acceptance"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field);
+                held(row);
+            }
+            for (field, value) in [
+                ("schema", json!(true)),
+                ("exit", json!(false)),
+                ("timed_out", json!(0)),
+                ("output_limited", json!(true)),
+                ("reason", json!("acceptance-timeout")),
+                ("git_ref", json!("refs/heads/another")),
+                ("accept_sha256", json!("9".repeat(16))),
+                ("output_sha256_full", json!("8".repeat(64))),
+            ] {
+                let mut row = good.clone();
+                row["checked_outcome"]["acceptance"][field] = value;
+                held(row);
+            }
+            for absent in ["terminal", "acceptance"] {
+                let mut row = good.clone();
+                row["checked_outcome"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(absent);
+                held(row);
+            }
+            for acceptance in [
+                json!({"status":"pass"}),
+                json!([
+                    good["checked_outcome"]["acceptance"],
+                    good["checked_outcome"]["acceptance"]
+                ]),
+            ] {
+                let mut row = good.clone();
+                row["checked_outcome"]["acceptance"] = acceptance;
+                held(row);
+            }
+            for (field, claimed, observed) in [
+                ("run_id", json!("goal-one"), json!("goal-two")),
+                ("cycle", json!(1), json!(2)),
+                ("cycle", json!(1), json!(true)),
+                ("task_id", json!("task-a"), json!("task-b")),
+                (
+                    "task_digest",
+                    controls["task_digest"].clone(),
+                    json!("9".repeat(64)),
+                ),
+            ] {
+                let mut row = good.clone();
+                row[field] = claimed;
+                row["checked_outcome"]["acceptance"][field] = observed;
+                held(row);
+            }
+            for reason in [
+                "parent-stopped",
+                "semantic-review-unknown",
+                "arbitrary-park",
+            ] {
+                let mut row = bad.clone();
+                row["checked_outcome"]["terminal"]["diagnostic"] = park_diagnostic(reason);
+                held(row);
+            }
+            for reason in [
+                "parent-stopped",
+                "arbitrary-park",
+                "semantic-review-unknown",
+                "final-acceptance-failed",
+            ] {
+                let mut row = bad.clone();
+                row["outcome"] = json!("held");
+                row["checked_outcome"]["terminal"]["diagnostic"] = park_diagnostic(reason);
+                row["checked_outcome"]["acceptance"] = if reason == "final-acceptance-failed" {
+                    good["checked_outcome"]["acceptance"].clone()
+                } else {
+                    Value::Null
+                };
+                held(row);
+            }
+            for reason in [
+                "task-failed",
+                "candidate-second-blocking-fail",
+                "candidate-reapplied-blocking-fail",
+                "final-acceptance-failed",
+            ] {
+                let mut row = bad.clone();
+                row["checked_outcome"]["terminal"]["diagnostic"] = park_diagnostic(reason);
+                row["checked_outcome"]["acceptance"] =
+                    good["checked_outcome"]["acceptance"].clone();
+                held(row);
+            }
+            for (reason, key, value) in [
+                (
+                    "candidate-second-blocking-fail",
+                    "candidate_review_version",
+                    json!(true),
+                ),
+                (
+                    "candidate-second-blocking-fail",
+                    "review_mode",
+                    json!("shadow"),
+                ),
+                (
+                    "candidate-reapplied-blocking-fail",
+                    "reapply_on_drift",
+                    json!(1),
+                ),
+            ] {
+                let mut row = bad.clone();
+                row["checked_outcome"]["terminal"]["diagnostic"] = park_diagnostic(reason);
+                row["checked_outcome"]["terminal"]["contract"][key] = value;
+                row["checked_outcome"]["acceptance"] = Value::Null;
+                held(row);
+            }
+            for (mode, milestones) in [
+                ("shadow", false),
+                ("shadow", true),
+                ("gate", true),
+                ("off", false),
+            ] {
+                let mut row = bad.clone();
+                let terminal = &mut row["checked_outcome"]["terminal"];
+                terminal["diagnostic"] = park_diagnostic("semantic-review-failed");
+                terminal["contract"]["review_mode"] = json!(mode);
+                if milestones {
+                    terminal["contract"]["milestones"] =
+                        json!([{"id":"one","criteria":["C1"]},{"id":"two","criteria":["C2"]}]);
+                    terminal["adaptive"]["milestone_index"] = json!(0);
+                }
+                row["checked_outcome"]["acceptance"] =
+                    good["checked_outcome"]["acceptance"].clone();
+                held(row);
+            }
+            let mut wrong_diagnostic = bad.clone();
+            wrong_diagnostic["checked_outcome"]["terminal"]["diagnostic"]["reason"] =
+                json!("parent-stopped");
+            held(wrong_diagnostic);
+            let mut no_check = bad.clone();
+            no_check["checked_outcome"]["acceptance"] = Value::Null;
+            held(no_check);
+
+            let mut duplicate = good.clone();
+            duplicate["seed"] = json!(1);
+            let report = run(vec![
+                receipt("baseline", 0, &left),
+                receipt("baseline", 1, &left),
+                duplicate,
+                good.clone(),
+            ]);
+            assert_eq!(report["arms"]["treatment"]["held"], 2);
+            assert_eq!(report["metrics"]["verified_completion"]["n"], 0);
+            for i in 0..2 {
+                assert_eq!(
+                    report["arms"]["treatment"]["cells"][i]["pair_hold"],
+                    "duplicate_owner"
+                );
+            }
+
+            let mut invalid = bad.clone();
+            invalid["measurement_valid"] = json!(false);
+            invalid["consultation"] = json!("auto");
+            let report = run(vec![invalid]);
+            assert_eq!(report["arms"]["baseline"]["cells"][0]["outcome"], "missing");
+            assert_eq!(
+                report["arms"]["baseline"]["cells"][0]["pair_hold"],
+                "invalid_measurement"
+            );
+            assert!(report["metrics"].as_object().unwrap().values().all(|metric|
+                metric["missing_reasons"][0]["baseline"] == "invalid_measurement"));
+
+            for fixed in [
+                "effort",
+                "route effort",
+                "conflicting effort",
+                "reviewer model",
+            ] {
+                let mut invalid = spec.clone();
+                let controls = &mut invalid["matched_fixture"]["controls"];
+                if fixed == "effort" {
+                    controls["effort"] = json!("auto");
+                } else if fixed == "reviewer model" {
+                    controls["routes"]["reviewer"] = json!({"provider":"codex","routing":{"model":"provider-default","reasoning_effort":"medium"}});
+                } else {
+                    controls["routes"]["worker"]["routing"]["reasoning_effort"] =
+                        json!(if fixed == "conflicting effort" {
+                            "low"
+                        } else {
+                            "unsupported"
+                        });
+                }
+                assert!(validate(&from_serde(&invalid).unwrap()).is_err());
+            }
+        }
+        let mut drift = receipt("treatment", 1, &right);
+        drift["checked_outcome"]["terminal"]["routing"]["reviewer"]["timeout"] = json!("1m");
+        if axis == "council_rounds" {
+            let terminal = &mut drift["checked_outcome"]["terminal"];
+            terminal["publication"]["request"]["contract_sha256"] =
+                json!(draft_contract_digest(terminal));
+        }
+        let mut unproven = receipt("treatment", 2, &right);
+        unproven.as_object_mut().unwrap().remove("checked_outcome");
+        let report = run(vec![
+            receipt("baseline", 0, &left),
+            good.clone(),
+            receipt("baseline", 1, &left),
+            drift,
+            unproven,
+        ]);
+        assert_eq!(report["arm_axis"], axis);
+        assert_eq!(report["live_results"], "unknown");
+        assert_eq!(report["arms"]["baseline"]["failed"], 2);
+        assert_eq!(report["arms"]["baseline"]["missing"], 1);
+        let completion = &report["metrics"]["verified_completion"];
+        assert_eq!(completion["raw_deltas"], json!([1]), "{axis} {completion}");
+        assert_eq!(
+            completion["missing_reasons"][0]["treatment"],
+            "policy_controls_mismatch"
+        );
+        assert_eq!(
+            completion["missing_reasons"][1]["treatment"],
+            "unproven_outcome"
+        );
+        assert_eq!(
+            report["metrics"]["all_role_tokens"]["raw_deltas"],
+            json!([0])
+        );
+
+        for (stage, status) in [
+            (Value::Null, json!("pass")),
+            (json!("parked"), json!("pass")),
+            (json!("done"), Value::Null),
+            (json!("done"), json!("fail")),
+        ] {
+            let mut unsupported = good.clone();
+            let checked = &mut unsupported["checked_outcome"];
+            checked["terminal"]["stage"] = stage;
+            checked["acceptance"]["status"] = status;
+            let report = run(vec![receipt("baseline", 0, &left), unsupported]);
+            assert_eq!(report["arms"]["treatment"]["verified"], 0);
+            assert_eq!(report["arms"]["treatment"]["held"], 1);
+            assert_eq!(
+                report["arms"]["treatment"]["cells"][0]["pair_hold"],
+                "unproven_outcome"
+            );
+            assert!(
+                report["metrics"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .all(|m| m["raw_deltas"].is_null())
+            );
+        }
+        if axis == "council_rounds" {
+            for path in [
+                "/request/acceptance/run_id",
+                "/request/acceptance/sha256",
+                "/request/head_sha",
+                "/request/contract_sha256",
+                "/request/base",
+                "/request/base_sha",
+                "/request/remote",
+                "/request/review/sha256",
+                "/request/destination/repo_slug",
+                "/request/tree_sha",
+                "/request/verify_sha256",
+                "/request/plan_sha256",
+                "/request/owner_id",
+                "/pr/number",
+            ] {
+                let mut row = good.clone();
+                *row["checked_outcome"]["terminal"]["publication"]
+                    .pointer_mut(path)
+                    .unwrap() = json!("different");
+                assert_eq!(
+                    run(vec![row])["arms"]["treatment"]["cells"][0]["pair_hold"],
+                    "unproven_outcome",
+                    "{path}"
+                );
+            }
+            for land in [json!(false), json!(true)] {
+                let mut row = good.clone();
+                let terminal = &mut row["checked_outcome"]["terminal"];
+                terminal["contract"]["land"] = land;
+                terminal["publication"]["request"]["contract_sha256"] =
+                    json!(draft_contract_digest(terminal));
+                assert_eq!(
+                    run(vec![row])["arms"]["treatment"]["cells"][0]["pair_hold"],
+                    "unproven_outcome"
+                );
+            }
+            let mut delivery = good.clone();
+            delivery["checked_outcome"]["terminal"]["publication"]["delivery"] = json!({});
+            assert_eq!(
+                run(vec![delivery])["arms"]["treatment"]["cells"][0]["pair_hold"],
+                "unproven_outcome"
+            );
+            let mut parked = good.clone();
+            parked["outcome"] = json!("failed");
+            parked["checked_outcome"]["terminal"]["stage"] = json!("parked");
+            parked["checked_outcome"]["terminal"]["diagnostic"] = park_diagnostic("task-failed");
+            parked["checked_outcome"]["acceptance"] = Value::Null;
+            assert_eq!(
+                run(vec![parked])["arms"]["treatment"]["cells"][0]["pair_hold"],
+                "unproven_outcome"
+            );
+            let mut off = good.clone();
+            off["checked_outcome"]["terminal"]["contract"]["collaboration"] = json!("off");
+            off["checked_outcome"]["terminal"]["contract"]
+                .as_object_mut()
+                .unwrap()
+                .remove("council");
+            let report = run(vec![receipt("baseline", 0, &left), off]);
+            assert!(report["metrics"]["verified_completion"]["raw_deltas"].is_null());
+        }
+        let mut invalid_pass = good.clone();
+        invalid_pass["checked_outcome"]["acceptance"]["exit"] = json!(1);
+        assert_eq!(
+            run(vec![invalid_pass])["arms"]["treatment"]["cells"][0]["pair_hold"],
+            "unproven_outcome"
+        );
+        let mut consult_claim = good.clone();
+        consult_claim["consultation"] = json!("off");
+        assert_eq!(
+            run(vec![consult_claim])["arms"]["treatment"]["cells"][0]["pair_hold"],
+            "unproven_consultation_policy"
+        );
+        let mut wrong_arm = good.clone();
+        wrong_arm[axis] = left.clone();
+        assert_eq!(
+            run(vec![wrong_arm])["arms"]["treatment"]["cells"][0]["pair_hold"],
+            "arm_setting_mismatch"
+        );
+        let mut contradictory = good.clone();
+        contradictory["max_writers"] = json!(2);
+        assert_eq!(
+            run(vec![contradictory])["arms"]["treatment"]["cells"][0]["pair_hold"],
+            "policy_controls_mismatch"
+        );
+        for (key, value) in [
+            ("basis", json!("different")),
+            ("coverage_complete", json!(1)),
+            ("missing_roles", json!(["peer"])),
+            ("roles", json!({"planner":1,"worker":2,"reviewer":3})),
+            ("unattributed_calls", json!(1)),
+        ] {
+            let mut partial = good.clone();
+            partial["usage"][key] = value;
+            let report = run(vec![receipt("baseline", 0, &left), partial]);
+            assert!(
+                report["metrics"]["all_role_tokens"]["raw_deltas"].is_null(),
+                "{axis} {key}"
+            );
+            assert_eq!(report["metrics"]["verified_completion"]["n"], 1);
+        }
+
+        spec["matched_fixture"]["arms"]["baseline"]["extra"] = json!(1);
+        assert!(validate(&from_serde(&spec).unwrap()).is_err());
+    }
 }
 
 #[test]

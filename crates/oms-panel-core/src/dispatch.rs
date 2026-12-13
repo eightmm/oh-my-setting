@@ -2397,6 +2397,31 @@ pub fn continuation_defaults(
     Ok(None)
 }
 
+/// Run the exact fixture against its temporary repository when the caller has
+/// redirected Room or state storage. The child inherits the caller's role.
+#[cfg(test)]
+pub(crate) fn rerun_without_repo_overrides(test: &str) -> bool {
+    let overrides = ["OMS_ROOM_REPO", "OMS_STATE_REPO"];
+    if overrides.iter().all(|key| std::env::var_os(key).is_none()) {
+        return false;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    for key in overrides {
+        command.env_remove(key);
+    }
+    let output = command
+        .args(["--exact", test, "--nocapture"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed;"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2408,6 +2433,11 @@ mod tests {
     fn pending_room_result_survives_a_kill_and_notifies_main_once() {
         use crate::{CommandOutput, PeerExecutor};
         use std::os::unix::fs::DirBuilderExt;
+        if rerun_without_repo_overrides(
+            "dispatch::tests::pending_room_result_survives_a_kill_and_notifies_main_once",
+        ) {
+            return;
+        }
         struct Directory(PathBuf);
         impl Drop for Directory {
             fn drop(&mut self) {

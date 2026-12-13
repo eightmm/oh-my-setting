@@ -19,6 +19,12 @@ fn require_legacy_contract(contract: &Value) -> Result<()> {
         "matched fixture contracts require experiment evaluate",
     )
 }
+fn require_writable_contract(contract: &Value) -> Result<()> {
+    require(
+        contract.get("matched_fixture").opt("arm_axis").is_none(),
+        "explicit matched policy contracts require offline experiment evaluate",
+    )
+}
 pub fn validate(raw: &Value) -> Result<Value> {
     if raw
         .object()
@@ -55,6 +61,7 @@ pub fn load(rt: &Runtime<'_>, name: &str) -> Result<Value> {
 }
 pub fn register(rt: &Runtime<'_>, raw: &Value, name: &str) -> Result<Value> {
     let mut contract = validate(raw)?;
+    require_writable_contract(&contract)?;
     let default = format!("experiment-{}", &contract.text("contract_digest")[..16]);
     let name = if name.is_empty() { &default } else { name };
     id(name)?;
@@ -238,8 +245,55 @@ pub fn evaluate(raw: &Value, results: &Value) -> Result<Value> {
     Ok(out)
 }
 // Matched receipts are data only: this path never invokes a runtime service or provider.
+fn arm_axis(fixture: &Value) -> Result<&str> {
+    fixture
+        .opt("arm_axis")
+        .map(Value::str)
+        .unwrap_or(Ok("max_writers"))
+}
+
+fn positive_integer(value: &Value) -> bool {
+    matches!(value, Value::Number(v) if !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.bytes().any(|c| c != b'0'))
+}
+
+const POLICY_ROLES: [&str; 3] = ["planner", "worker", "reviewer"];
+
+fn pinned_model(value: &Value) -> bool {
+    value.str().is_ok_and(|name| {
+        !name.is_empty()
+            && name == name.trim()
+            && name.len() <= 160
+            && !matches!(name, "auto" | "provider-default")
+            && !name.chars().any(char::is_control)
+    })
+}
+
+fn fixed_fallback(value: &Value) -> bool {
+    value.str() == Ok("") || pinned_model(value)
+}
+
+fn pinned_effort(value: &Value) -> bool {
+    matches!(
+        text(value),
+        "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
+}
+
 fn validate_matched(raw: &Value) -> Result<()> {
     let fixture = raw.get("matched_fixture");
+    let axis = arm_axis(fixture)?;
+    require(
+        matches!(
+            axis,
+            "max_writers"
+                | "model"
+                | "reasoning_effort"
+                | "collaboration"
+                | "council_rounds"
+                | "consultation"
+        ),
+        "unsupported matched fixture arm_axis",
+    )?;
     let controls = fixture.get("controls");
     require(
         fixture.object().is_ok() && controls.object().is_ok(),
@@ -255,6 +309,9 @@ fn validate_matched(raw: &Value) -> Result<()> {
         "effort",
         "stop",
     ] {
+        if field == "effort" && axis == "reasoning_effort" {
+            continue;
+        }
         require(
             !controls.text(field).is_empty(),
             format!("matched fixture {field} required"),
@@ -266,10 +323,100 @@ fn validate_matched(raw: &Value) -> Result<()> {
             format!("matched fixture {field} must be SHA-256"),
         )?;
     }
-    require(
-        controls.text("consultation") == "off",
-        "matched fixture consultation must be off",
-    )?;
+    let explicit = fixture.opt("arm_axis").is_some();
+    if explicit {
+        require(
+            controls.opt(axis).is_none(),
+            "matched arm axis is also a fixed control",
+        )?;
+    }
+    if axis == "reasoning_effort" {
+        require(
+            controls.opt("effort").is_none(),
+            "matched reasoning effort is also a fixed control",
+        )?;
+    } else if axis != "max_writers" {
+        require(
+            pinned_effort(controls.get("effort"))
+                && controls
+                    .opt("reasoning_effort")
+                    .is_none_or(|v| v == controls.get("effort")),
+            "invalid fixed worker effort",
+        )?;
+    }
+    if axis == "max_writers" {
+        require(
+            controls.text("consultation") == "off",
+            "matched fixture consultation must be off",
+        )?;
+    } else {
+        if let Some(mode) = controls.opt("collaboration") {
+            require(
+                matches!(text(mode), "off" | "auto"),
+                "invalid fixed collaboration",
+            )?;
+        }
+        if axis == "council_rounds" {
+            require(
+                controls.text("collaboration") == "auto",
+                "council rounds require auto collaboration",
+            )?;
+        }
+        require(
+            positive_integer(controls.get("max_writers")),
+            "fixed max_writers required",
+        )?;
+        require(
+            is_sha256(controls.text("policy_sha256")),
+            "fixed autopilot policy digest required",
+        )?;
+    }
+    if explicit {
+        if let Some(model) = controls.opt("model") {
+            require(pinned_model(model), "invalid fixed worker model")?;
+        }
+        for role in POLICY_ROLES {
+            let route = controls.get("routes").get(role);
+            let provider = route.str().unwrap_or_else(|_| route.text("provider"));
+            require(
+                axis == "max_writers" || matches!(provider, "codex" | "claude" | "antigravity"),
+                "frozen autopilot provider required",
+            )?;
+            if route.object().is_ok() {
+                keys(route, &["provider", "routing"], &[])?;
+                require(
+                    route.get("routing").object().is_ok(),
+                    "frozen autopilot route required",
+                )?;
+                let routing = route.get("routing");
+                require(
+                    role != "worker"
+                        || !matches!(axis, "model" | "reasoning_effort")
+                        || routing.opt(axis).is_none(),
+                    "matched arm axis is pinned in the fixed worker route",
+                )?;
+                if role != "worker" || axis != "model" {
+                    let model = routing.get("model");
+                    require(
+                        pinned_model(model)
+                            && (role != "worker"
+                                || controls.opt("model").is_none_or(|m| m == model)),
+                        "invalid fixed route model",
+                    )?;
+                }
+                if let Some(model) = routing.opt("fallback_model") {
+                    require(fixed_fallback(model), "invalid fixed fallback model")?;
+                }
+                if let Some(effort) = routing.opt("reasoning_effort") {
+                    require(
+                        pinned_effort(effort)
+                            && (role != "worker" || effort == controls.get("effort")),
+                        "invalid fixed route effort",
+                    )?;
+                }
+            }
+        }
+    }
     for field in ["routes", "budgets"] {
         require(
             controls.get(field).object().is_ok_and(|v| !v.is_empty()),
@@ -281,30 +428,47 @@ fn validate_matched(raw: &Value) -> Result<()> {
         "matched fixture arm order must be baseline, treatment",
     )?;
     let arms = fixture.get("arms");
+    if explicit {
+        keys(arms, &["baseline", "treatment"], &[])?;
+    }
     for arm in ["baseline", "treatment"] {
-        let value = arms.get(arm);
-        require(
-            value.object().is_ok_and(|v| v.len() == 1),
-            "matched fixture arms may only specify max_writers",
-        )?;
-        let n = value.get("max_writers");
-        require(
-            matches!(n, Value::Number(v) if !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.bytes().any(|c| c != b'0')),
-            "max_writers must be a positive integer",
-        )?;
+        let entry = arms.get(arm);
+        if !explicit {
+            require(
+                entry.object().is_ok_and(|v| v.len() == 1),
+                "matched fixture arms may only specify max_writers",
+            )?;
+            require(
+                positive_integer(entry.get(axis)),
+                "max_writers must be a positive integer",
+            )?;
+            continue;
+        }
+        keys(entry, &[axis], &[])?;
+        let value = entry.get(axis);
+        let valid = match axis {
+            "max_writers" => positive_integer(value),
+            "model" => pinned_model(value),
+            "reasoning_effort" => pinned_effort(value),
+            "collaboration" | "consultation" => matches!(text(value), "off" | "auto"),
+            "council_rounds" => value.int().is_ok_and(|n| (0..=3).contains(&n)),
+            _ => false,
+        };
+        require(valid, format!("invalid matched arm {axis}"))?;
     }
     require(
         arms.get("baseline") != arms.get("treatment"),
-        "writer limits must differ",
+        if explicit {
+            "matched arm settings must differ"
+        } else {
+            "writer limits must differ"
+        },
     )?;
     Ok(())
 }
 
 fn is_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    hex(value, 64)
 }
 
 fn matched_seed(value: &Value) -> Result<String> {
@@ -316,8 +480,639 @@ fn matched_seed(value: &Value) -> Result<String> {
     Ok(if key == "-0" { "0".into() } else { key })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Acceptance {
+    Pass,
+    Fail,
+    Error,
+}
+
+// Plan records the command, output, plan bytes, repository snapshot and verifier
+// manifest separately. Only the short/full forms of the same digest must agree.
+fn acceptance_result(row: &Value, terminal: &Value) -> Option<Acceptance> {
+    let exit = i32::try_from(row.get("exit").int().ok()?).ok()?;
+    let Value::Bool(timed_out) = row.get("timed_out") else {
+        return None;
+    };
+    let Value::Bool(output_limited) = row.get("output_limited") else {
+        return None;
+    };
+    let reason = row.get("reason").str().ok()?;
+    if !row.get("schema").is_int(1)
+        || row.text("kind") != "acceptance"
+        || chrono::DateTime::parse_from_rfc3339(row.text("ts")).is_err()
+        || u64::try_from(row.get("duration_s").int().ok()?).is_err()
+        || !(hex(row.text("base_sha"), 40) || hex(row.text("base_sha"), 64))
+        || row.text("git_ref").strip_prefix("refs/heads/") != Some(terminal.text("branch"))
+        || !["plan_sha256", "repo_snapshot_sha256"]
+            .iter()
+            .all(|k| is_sha256(row.text(k)))
+        || !(row.text("manifest_sha256") == "legacy" || is_sha256(row.text("manifest_sha256")))
+        || !row
+            .get("reuse_context_sha256")
+            .str()
+            .is_ok_and(|s| s.is_empty() || is_sha256(s))
+        || ![
+            ("accept_sha256", "accept_sha256_full"),
+            ("output_sha256", "output_sha256_full"),
+        ]
+        .iter()
+        .all(|(short, full)| {
+            let digest = row.text(full);
+            is_sha256(digest) && row.text(short) == &digest[..16]
+        })
+    {
+        return None;
+    }
+    match (row.text("status"), reason) {
+        ("pass", "") if exit == 0 && !timed_out && !output_limited => Some(Acceptance::Pass),
+        ("fail", "") if exit != 0 && !timed_out && !output_limited => Some(Acceptance::Fail),
+        ("error", "acceptance-timeout") if *timed_out => Some(Acceptance::Error),
+        // Plan also emits this reason when the returned buffer exceeds its cap.
+        ("error", "acceptance-output-limit") if !timed_out => Some(Acceptance::Error),
+        _ => None,
+    }
+}
+
+// Local final acceptance need not carry a goal-drive run or cycle. Publication
+// retains an exact reference to its fresh check. The outer owner is a different
+// identity from either run.
+fn outcome_bindings(receipt: &Value, terminal: &Value, acceptance: &Value) -> Result<bool> {
+    let checked = receipt.get("checked_outcome");
+    for field in [
+        "owner_id",
+        "run_id",
+        "cycle",
+        "task_id",
+        "task_digest",
+        "scope_digest",
+        "task_sha256",
+        "plan_sha256",
+        "spec_sha256",
+    ] {
+        let control = matches!(field, "task_digest" | "scope_digest")
+            .then(|| receipt.get("controls").get(field));
+        let mut values = [receipt, checked, terminal, acceptance]
+            .into_iter()
+            .filter_map(|row| row.opt(field))
+            .chain(control);
+        if let Some(first) = values.next() {
+            let valid = match field {
+                "cycle" => first.int().is_ok_and(|n| n > 0),
+                "task_digest" | "scope_digest" | "task_sha256" | "plan_sha256" | "spec_sha256" => {
+                    is_sha256(text(first))
+                }
+                _ => id(text(first)).is_ok(),
+            };
+            if !valid
+                || values.any(|v| match field {
+                    "cycle" => v.int() != first.int(),
+                    _ => v.str() != first.str(),
+                })
+            {
+                return Ok(false);
+            }
+        }
+    }
+
+    let contract = terminal.get("contract");
+    if contract.opt("land").is_some() {
+        // The draft PR reference cannot attest to a completed delivery.
+        return Ok(false);
+    }
+    if terminal.opt("publication").is_none() {
+        return Ok(matches!(contract.get("draft_pr"), Value::Bool(draft)
+            if !draft || terminal.text("stage") != "done"));
+    }
+    // All supported failure diagnostics precede the publication intent.
+    if terminal.text("stage") != "done" || !matches!(contract.get("draft_pr"), Value::Bool(true)) {
+        return Ok(false);
+    }
+    draft_publication_matches(terminal, acceptance)
+}
+
+fn draft_publication_matches(terminal: &Value, acceptance: &Value) -> Result<bool> {
+    let contract = terminal.get("contract");
+    let publication = terminal.get("publication");
+    let request = publication.get("request");
+    let reference = request.get("acceptance");
+    let pr = publication.get("pr");
+    let destination = request.get("destination");
+    let review = request.get("review");
+    let Some(number) = pr
+        .get("number")
+        .int()
+        .ok()
+        .and_then(|n| u64::try_from(n).ok())
+    else {
+        return Ok(false);
+    };
+    // Same frozen fields as autonomy's immutable_view, including the owner.
+    let immutable = without(
+        terminal,
+        &[
+            "stage",
+            "updated",
+            "proposal",
+            "branch",
+            "diagnostic",
+            "issue",
+            "issue_source_sha256",
+            "blocked",
+            "adaptive",
+            "publication",
+        ],
+    );
+    let review_matches = match contract.text("review_mode") {
+        "off" => matches!(request.opt("review"), Some(Value::Null)),
+        "gate" | "shadow" => {
+            let digest = review.text("sha256");
+            keys(review, &["path", "sha256"], &[]).is_ok()
+                && is_sha256(digest)
+                && review.text("path") == format!(".oms/plan/adaptive/{digest}.json")
+                && review == terminal.get("adaptive").get("review")
+        }
+        _ => false,
+    };
+    Ok(
+        keys(publication, &["request", "intent_sha256", "pr"], &[]).is_ok()
+            && number > 0
+            && ["repo_slug", "fetch_url", "push_url", "viewer_login"]
+                .iter()
+                .all(|k| {
+                    let s = destination.text(k);
+                    !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+                })
+            && pr.text("url").eq_ignore_ascii_case(&format!(
+                "https://github.com/{}/pull/{number}",
+                destination.text("repo_slug")
+            ))
+            && is_sha256(publication.text("intent_sha256"))
+            && request.get("schema").is_int(1)
+            && Path::new(request.text("state")).is_absolute()
+            && (hex(request.text("tree_sha"), 40) || hex(request.text("tree_sha"), 64))
+            && request.text("contract_sha256") == sha(canonical(&immutable)?)
+            && ["repo", "owner_id", "spec_sha256", "branch"]
+                .iter()
+                .all(|k| request.get(k) == terminal.get(k))
+            && ["base", "base_sha", "remote"]
+                .iter()
+                .all(|k| !contract.text(k).is_empty() && request.get(k) == contract.get(k))
+            && request.get("proposal_sha256") == terminal.get("proposal").get("sha256")
+            && request.get("head_sha") == acceptance.get("base_sha")
+            && request.get("plan_sha256") == acceptance.get("plan_sha256")
+            && request.get("verify_sha256") == acceptance.get("accept_sha256_full")
+            && reference.text("run_id").starts_with("publication-accept-")
+            && reference.get("run_id") == acceptance.get("run_id")
+            && reference.text("sha256") == sha(canonical(acceptance)?)
+            && review_matches,
+    )
+}
+
+// peer::json appends a file terminator to OMS pretty JSON (already newline
+// terminated). Autonomy hashes those original files separately from its packet.
+fn peer_review_digest_matches(source: &Value, digest: &str) -> bool {
+    sorted_pretty(source).is_ok_and(|mut bytes| {
+        bytes.extend_from_slice(b"\n\n");
+        sha(bytes) == digest
+    })
+}
+
+fn goal_cycle_acceptance(row: &Value) -> bool {
+    row.text("run_id")
+        .strip_prefix("goal-")
+        .is_some_and(|id| hex(id, 32))
+        && row
+            .get("cycle")
+            .int()
+            .is_ok_and(|n| (1..=i128::from(u64::MAX)).contains(&n))
+}
+
+// The owner retains a byte-addressed reference. Carry the original packet as
+// UTF-8 in the observation so sorting the outer JSON cannot change its digest.
+fn blocking_goal_review(checked: &Value) -> bool {
+    let terminal = checked.get("terminal");
+    let acceptance = checked.get("acceptance");
+    let adaptive = terminal.get("adaptive");
+    let reference = adaptive.get("review");
+    let raw = checked.text("review_evidence");
+    let digest = reference.text("sha256");
+    if !adaptive.get("schema").is_int(1)
+        || raw.len() > 64 * 1024
+        || keys(reference, &["path", "sha256"], &[]).is_err()
+        || reference.text("path") != format!(".oms/plan/adaptive/{digest}.json")
+        || sha(raw) != digest
+    {
+        return false;
+    }
+    let Ok(packet) = oms_command_plan::json::parse(raw.as_bytes()) else {
+        return false;
+    };
+    let run = packet.text("run");
+    let directory = packet.text("directory");
+    let verifier = packet.get("verification");
+    let scope = packet.get("scope");
+    let verdict = packet.get("verdict");
+    let head = acceptance.text("base_sha");
+    let base = terminal.get("contract").text("base_sha");
+    let command = acceptance.text("accept_sha256_full");
+    let reviewer = terminal.get("providers").text("reviewer");
+    let criterion = format!("criterion-plan-acceptance-{}", &command[..10]);
+    if !packet.get("schema").is_int(1)
+        || packet.text("kind") != "autopilot-review-evidence"
+        || packet.text("purpose") != "goal"
+        || packet.text("owner_id") != terminal.text("owner_id")
+        || packet.text("spec_sha256") != terminal.text("spec_sha256")
+        || packet.text("head") != head
+        || !hex(packet.text("tree"), head.len())
+        || packet.text("plan_sha256") != acceptance.text("plan_sha256")
+        || packet.text("verify_sha256") != command
+        || id(run).is_err()
+        || !directory
+            .strip_prefix(".oms/artifacts/autopilot-review-")
+            .is_some_and(|s| hex(s, 32))
+        || !["findings_sha256", "outcome_sha256"]
+            .iter()
+            .all(|k| is_sha256(packet.text(k)))
+        || !peer_review_digest_matches(scope, packet.text("scope_sha256"))
+        || !peer_review_digest_matches(verdict, packet.text("verdict_sha256"))
+    {
+        return false;
+    }
+    let time = chrono::DateTime::parse_from_rfc3339;
+    let (Ok(accepted), Ok(started), Ok(verified), Ok(parked)) = (
+        time(acceptance.text("ts")),
+        time(scope.text("ts")),
+        time(verifier.text("ts")),
+        time(terminal.text("updated")),
+    ) else {
+        return false;
+    };
+    if accepted > parked || started > verified || verified > parked {
+        return false;
+    }
+    // On replay, capture can fail while the owner still references a prior
+    // packet. A retained capture failure on this snapshot supersedes that vote.
+    let cause = checked.get("cause");
+    if cause.text("phase") == "semantic-review"
+        && (cause.text("kind") != "autopilot-failure"
+            || cause.text("owner_id") != terminal.text("owner_id")
+            || cause.text("head") == head && !time(cause.text("ts")).is_ok_and(|t| t < verified))
+    {
+        return false;
+    }
+    // review_once pins one provider and requests no debate rounds.
+    let [seat] = rows(verdict.get("seats")) else {
+        return false;
+    };
+    if verdict.text("head") != head
+        || verdict.text("base") != base
+        || verdict.text("run") != run
+        || !verdict.get("overall").is_int(1)
+        || reviewer == terminal.get("providers").text("worker")
+        || seat.text("provider") != reviewer
+        || seat.text("verdict") != "fail"
+        || !seat.get("round").is_int(0)
+        || seat.opt("detail").is_some()
+        || !seat.text("artifact").starts_with(&format!("{reviewer}-"))
+        || !seat.text("artifact").ends_with(&format!("-{run}.md"))
+        || seat.text("artifact").contains('/')
+    {
+        return false;
+    }
+
+    let context = scope.get("criterion_context");
+    let dependencies = context.get("dependency_digests");
+    let Ok(mut covers) = scope.get("covers").strings() else {
+        return false;
+    };
+    if !covers.contains(&criterion.as_str()) {
+        covers.push(&criterion);
+    }
+    if !scope.get("schema").is_int(1)
+        || scope.text("kind") != "review-scope"
+        || scope.text("head") != head
+        || scope.text("base") != base
+        || !matches!(scope.get("tracked_clean"), Value::Bool(true))
+        || !matches!(scope.get("incremental"), Value::Bool(false))
+        || !matches!(scope.get("diff_included"), Value::Bool(true))
+        || !is_sha256(scope.text("diff_sha256"))
+        || context.object().is_err()
+        || hash(context).as_deref() != Ok(scope.text("criteria_sha256"))
+        || dependencies
+            .opt("PROJECT.md")
+            .is_some_and(|d| text(d) != packet.text("spec_sha256"))
+        || dependencies
+            .opt(".oms/plan/tasks.json")
+            .is_some_and(|d| text(d) != packet.text("plan_sha256"))
+        || !verifier.get("schema").is_int(1)
+        || verifier.text("kind") != "review-verify"
+        || verifier.text("provider") != "local"
+        || verifier.text("operation_id") != run
+        || verifier.text("verified_head") != head
+        || !verifier.get("exit").is_int(0)
+        || verifier.get("covers").strings() != Ok(covers)
+        || ["plan_id", "active_task_id", "dependency_digests"]
+            .iter()
+            .any(|key| verifier.opt(key).is_none() || verifier.get(key) != context.get(key))
+        || verifier.text("source") != format!("{directory}/_verify-scope-{run}.json")
+        || verifier.text("artifact") != format!("{directory}/_verify-{run}.md")
+        || !is_sha256(verifier.text("source_sha256"))
+    {
+        return false;
+    }
+    // A finished blocking vote and mechanical pass establish the gate result.
+    // The producer separately marks a verified blocking finding as corrective.
+    let Ok(findings) = packet.get("findings").array() else {
+        return false;
+    };
+    let Ok(allowed) =
+        oms_contract_markdown::scope::normalize_list(terminal.get("contract").text("allowed"))
+    else {
+        return false;
+    };
+    matches!(packet.get("corrective"), Value::Bool(v) if *v == !findings.is_empty())
+        && findings.len() <= 32
+        && findings.iter().all(|f| {
+            let file = f.text("file");
+            f.get("schema").is_int(1)
+                && f.text("kind") == "review-finding"
+                && oms_command_plan::decision::relative(file).is_ok()
+                && !file.starts_with(".oms/")
+                && !file.starts_with(".git/")
+                && allowed
+                    .iter()
+                    .any(|p| p == "." || Path::new(file).starts_with(p))
+                && f.text("scope") == format!("_scope-{run}.json")
+                && f.text("run") == run
+                && f.text("seat") == reviewer
+                && f.text("severity") == "blocking"
+                && matches!(f.get("quote_found"), Value::Bool(true))
+                && matches!(f.text("line_anchor_status"), "verified" | "relocated")
+                && f.text("diff_sha256") == scope.text("diff_sha256")
+                && is_sha256(f.text("source_sha256"))
+        })
+}
+
+fn supported_outcome(receipt: &Value) -> Result<bool> {
+    let checked = receipt.get("checked_outcome");
+    let terminal = checked.get("terminal");
+    let acceptance = checked.get("acceptance");
+    let proposal = terminal.get("proposal");
+    let spec = terminal.text("spec_sha256");
+    if !terminal.get("schema").is_int(1)
+        || terminal.text("kind") != "autopilot-run"
+        || !is_sha256(spec)
+        || !Path::new(terminal.text("repo")).is_absolute()
+        || chrono::DateTime::parse_from_rfc3339(terminal.text("updated")).is_err()
+        || !Path::new(proposal.text("path")).is_absolute()
+        || !is_sha256(proposal.text("sha256"))
+        || !terminal
+            .text("owner_id")
+            .strip_prefix("owner_")
+            .is_some_and(|s| hex(s, 32))
+        || !terminal
+            .text("branch")
+            .strip_prefix("oms/autopilot-")
+            .and_then(|s| s.strip_prefix(&spec[..12]))
+            .is_some_and(|suffix| {
+                suffix.is_empty()
+                    || suffix.strip_prefix("-r").is_some_and(|n| {
+                        !n.is_empty()
+                            && !n.starts_with('0')
+                            && n.bytes().all(|c| c.is_ascii_digit())
+                    })
+            })
+        || !outcome_bindings(receipt, terminal, acceptance)?
+    {
+        return Ok(false);
+    }
+    let result = acceptance_result(acceptance, terminal);
+    if terminal.text("stage") == "done" {
+        return Ok(receipt.text("outcome") == "verified"
+            && terminal.opt("diagnostic").is_none()
+            && result == Some(Acceptance::Pass));
+    }
+    let diagnostic = terminal.get("diagnostic");
+    let reason = diagnostic.text("reason_code");
+    if terminal.text("stage") != "parked"
+        || diagnostic.text("phase") != "autopilot"
+        || reason.is_empty()
+        || diagnostic.text("reason") != reason
+        || diagnostic.text("semantic_verdict") != "unknown"
+        || diagnostic.get("evidence_path").str() != Ok("")
+        || (!matches!(acceptance, Value::Null) && result.is_none())
+    {
+        return Ok(false);
+    }
+    // Goal-drive checks at cycle entry, before dispatch, candidate review and
+    // landing. AE-08 captures that last Plan row even if work then parks.
+    let cycle_result = result.filter(|_| goal_cycle_acceptance(acceptance));
+    let pre_landing = matches!(acceptance, Value::Null) || cycle_result == Some(Acceptance::Fail);
+    let contract = terminal.get("contract");
+    Ok(receipt.text("outcome") == "failed"
+        && match reason {
+            "final-acceptance-failed" | "post-review-acceptance-failed" => {
+                matches!(result, Some(Acceptance::Fail | Acceptance::Error))
+            }
+            "acceptance-command-error" => cycle_result == Some(Acceptance::Error),
+            "tasks-exhausted" | "replan-budget-used" | "stuck" | "cycles-exhausted" => {
+                cycle_result == Some(Acceptance::Fail)
+            }
+            "semantic-review-failed" => {
+                contract.text("review_mode") == "gate"
+                    // Earlier milestones use their own task checks and review.
+                    && contract.opt("milestones").is_none_or(|items| {
+                        items.array().is_ok_and(|items| !items.is_empty()
+                            && terminal.get("adaptive").get("milestone_index").is_int(items.len() as i128 - 1))
+                    })
+                    && result == Some(Acceptance::Pass)
+                    && ((acceptance.opt("run_id").is_none() && acceptance.opt("cycle").is_none())
+                        || goal_cycle_acceptance(acceptance))
+                    && blocking_goal_review(checked)
+            }
+            "task-failed" => pre_landing,
+            "candidate-second-blocking-fail" | "candidate-reapplied-blocking-fail" => {
+                pre_landing
+                    && contract.text("review_mode") == "gate"
+                    && contract
+                        .get("candidate_review_version")
+                        .is_int(oms_command_plan::candidate_review::VERSION.into())
+                    && (reason != "candidate-reapplied-blocking-fail"
+                        || matches!(contract.get("reapply_on_drift"), Value::Bool(true)))
+            }
+            _ => false,
+        })
+}
+
+// The existing AE-08 producer retains the autopilot receipt under checked_outcome.
+// This compares frozen policy choices. Its route cannot attest to served model,
+// applied compute, or the project's optional peer consultation policy.
+fn policy_hold(
+    axis: &str,
+    expected: &Value,
+    controls: &Value,
+    receipt: &Value,
+) -> Result<Option<&'static str>> {
+    let checked = receipt.get("checked_outcome");
+    let terminal = checked.get("terminal");
+    if !supported_outcome(receipt)? {
+        return Ok(Some("unproven_outcome"));
+    }
+    let contract = terminal.get("contract");
+    if contract.opt("mixed_execution").is_some() {
+        return Ok(Some("mixed_execution_route"));
+    }
+    if axis == "max_writers" {
+        if canonical(contract.get(axis))? != canonical(expected)? {
+            return Ok(Some("arm_setting_mismatch"));
+        }
+        if contract.get("base_sha") != controls.get("starting_revision") {
+            return Ok(Some("policy_controls_mismatch"));
+        }
+        // The legacy-shaped controls always declare consultation off. No
+        // retained writer receipt proves that project consultation setting.
+        return Ok(Some("unproven_consultation_policy"));
+    }
+    if axis == "consultation"
+        || controls.opt("consultation").is_some()
+        || receipt.opt("consultation").is_some()
+    {
+        return Ok(Some("unproven_consultation_policy"));
+    }
+    let routing = terminal.get("routing");
+    let worker = routing.get("worker");
+    if !matches!(contract.text("collaboration"), "off" | "auto")
+        || !contract
+            .get("max_writers")
+            .int()
+            .is_ok_and(|n| (1..=16).contains(&n))
+        || !(hex(contract.text("base_sha"), 40) || hex(contract.text("base_sha"), 64))
+        || contract.text("base").is_empty()
+        || contract.text("remote").is_empty()
+        || !contract
+            .get("initial_tasks")
+            .int()
+            .is_ok_and(|n| (1..=12).contains(&n))
+        || !contract
+            .get("replan_tasks")
+            .int()
+            .is_ok_and(|n| (1..=2).contains(&n))
+        || !matches!(contract.text("review_mode"), "shadow" | "gate" | "off")
+        || contract.text("allowed").is_empty()
+        || !["allow_verifier_change", "auto_repair", "retry_known"]
+            .iter()
+            .all(|k| matches!(contract.get(k), Value::Bool(_)))
+        || contract.get("allow_floor_change").str().is_err()
+        || !contract
+            .get("max_cycles")
+            .int()
+            .is_ok_and(|n| (1..=10).contains(&n))
+        || routing.get("provider_timeout").str().is_err()
+        || !POLICY_ROLES.iter().all(|role| {
+            let route = routing.get(role);
+            pinned_model(route.get("model"))
+                && pinned_effort(route.get("reasoning_effort"))
+                && fixed_fallback(route.get("fallback_model"))
+                && route.get("timeout").str().is_ok()
+        })
+    {
+        return Ok(Some("missing_policy_observation"));
+    }
+    if contract.get("base_sha") != controls.get("starting_revision")
+        || (axis != "reasoning_effort" && worker.get("reasoning_effort") != controls.get("effort"))
+        || receipt
+            .opt("effort")
+            .is_some_and(|e| e != worker.get("reasoning_effort"))
+    {
+        return Ok(Some("policy_controls_mismatch"));
+    }
+    // Digest the producer's entire contract and all role routes, masking only
+    // the declared setting. An off arm has no active council. Normalize it to
+    // the default for comparison with an explicitly recorded auto-arm council.
+    let Ok(council) = oms_command_plan::discussion::CouncilComposition::retained(contract) else {
+        return Ok(Some("invalid_council_observation"));
+    };
+    if (contract.text("collaboration") == "auto") != contract.opt("council").is_some() {
+        return Ok(Some("unproven_council_selection"));
+    }
+    let council = council.value();
+    for (field, actual) in [
+        ("max_writers", contract.get("max_writers")),
+        ("collaboration", contract.get("collaboration")),
+        ("council_rounds", council.get("rounds")),
+        ("model", worker.get("model")),
+        ("reasoning_effort", worker.get("reasoning_effort")),
+    ] {
+        if field != axis {
+            for declared in [controls.opt(field), receipt.opt(field)]
+                .into_iter()
+                .flatten()
+            {
+                if canonical(declared)? != canonical(actual)? {
+                    return Ok(Some("policy_controls_mismatch"));
+                }
+            }
+        }
+    }
+    let mut fixed_contract = contract.clone();
+    fixed_contract.set("council", council.clone())?;
+    let mut fixed_routing = routing.clone();
+    let observed = match axis {
+        "model" | "reasoning_effort" => {
+            fixed_routing.set("worker", without(worker, &[axis]))?;
+            worker.get(axis)
+        }
+        "collaboration" => {
+            fixed_contract = without(&fixed_contract, &["collaboration"]);
+            contract.get("collaboration")
+        }
+        "council_rounds" => {
+            fixed_contract.set("council", without(&council, &["rounds"]))?;
+            council.get("rounds")
+        }
+        _ => return Err(error("unsupported matched policy axis")),
+    };
+    if canonical(observed)? != canonical(expected)?
+        || canonical(receipt.get(axis))? != canonical(expected)?
+    {
+        return Ok(Some("arm_setting_mismatch"));
+    }
+    let providers = terminal.get("providers");
+    if keys(providers, &POLICY_ROLES, &[]).is_err()
+        || !POLICY_ROLES.iter().all(|role| {
+            let declared = controls.get("routes").get(role);
+            if declared.object().is_ok() {
+                declared.get("provider") == providers.get(role)
+                    && declared.get("routing") == fixed_routing.get(role)
+            } else {
+                declared == providers.get(role)
+            }
+        })
+    {
+        return Ok(Some("policy_controls_mismatch"));
+    }
+    let mut fixed_policy = pick(terminal, &["spec_sha256", "providers"]);
+    fixed_policy.set("contract", fixed_contract)?;
+    fixed_policy.set("routing", fixed_routing)?;
+    Ok(
+        (sha(canonical(&fixed_policy)?) != controls.text("policy_sha256"))
+            .then_some("policy_controls_mismatch"),
+    )
+}
+
 fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
     let fixture = contract.get("matched_fixture");
+    let axis = arm_axis(fixture)?;
+    let explicit = fixture.opt("arm_axis").is_some();
+    // Implicit writer fixtures retain the original JSON numeric equality.
+    let measured_true = |value: &Value| {
+        if explicit {
+            matches!(value, Value::Bool(true))
+        } else {
+            value == &b(true)
+        }
+    };
     let controls = fixture.get("controls");
     let seeds = rows(contract.get("seeds"));
     let registered = seeds
@@ -329,6 +1124,10 @@ fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
         .array()
         .map_err(|_| error("matched observations must be an array"))?;
     let mut cells: [BTreeMap<String, Value>; 2] = [BTreeMap::new(), BTreeMap::new()];
+    let controls_bytes = canonical(controls)?;
+    let mut holds: [BTreeMap<String, &str>; 2] = Default::default();
+    let mut seen_owners = BTreeSet::new();
+    let mut repeated_owners = BTreeSet::new();
     for observation in observations {
         let receipt = observation.get("receipt");
         require(receipt.object().is_ok(), "matched receipt required")?;
@@ -347,18 +1146,23 @@ fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
         };
         let seed = matched_seed(receipt.get("seed"))?;
         require(registered.contains(&seed), "foreign matched seed")?;
-        require(
-            receipt.get("controls") == controls,
-            "matched controls mismatch",
-        )?;
-        require(
-            receipt.get("max_writers")
-                == fixture
-                    .get("arms")
-                    .get(receipt.text("arm"))
-                    .get("max_writers"),
-            "matched writer limit mismatch",
-        )?;
+        let expected = fixture.get("arms").get(receipt.text("arm")).get(axis);
+        let same_controls = if explicit {
+            canonical(receipt.get("controls"))? == controls_bytes
+        } else {
+            receipt.get("controls") == controls
+        };
+        if axis == "max_writers" {
+            require(same_controls, "matched controls mismatch")?;
+            require(
+                if explicit {
+                    canonical(receipt.get(axis))? == canonical(expected)?
+                } else {
+                    receipt.get(axis) == expected
+                },
+                "matched writer limit mismatch",
+            )?;
+        }
         let evidence = receipt.get("producer_evidence");
         require(
             !evidence.text("source").is_empty()
@@ -379,14 +1183,41 @@ fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
             matches!(receipt.text("outcome"), "verified" | "failed" | "held"),
             "invalid matched outcome",
         )?;
-        require(
-            receipt.get("stop") == controls.get("stop"),
-            "matched stop mismatch",
-        )?;
+        let same_stop = receipt.get("stop") == controls.get("stop");
+        if axis == "max_writers" {
+            require(same_stop, "matched stop mismatch")?;
+        }
+        if explicit {
+            let owner = receipt
+                .get("checked_outcome")
+                .get("terminal")
+                .text("owner_id");
+            if !owner.is_empty() && !seen_owners.insert(owner) {
+                repeated_owners.insert(owner);
+            }
+            let reason = if !measured_true(receipt.get("measurement_valid")) {
+                Some("invalid_measurement")
+            } else if same_controls && same_stop {
+                policy_hold(axis, expected, controls, receipt)?
+            } else {
+                Some("matched_controls_mismatch")
+            };
+            if let Some(reason) = reason {
+                holds[arm].insert(seed.clone(), reason);
+            }
+        }
         require(
             cells[arm].insert(seed, receipt.clone()).is_none(),
             "duplicate matched cell",
         )?;
+    }
+    for (arm, rows) in cells.iter().enumerate() {
+        for (key, row) in rows {
+            if repeated_owners.contains(row.get("checked_outcome").get("terminal").text("owner_id"))
+            {
+                holds[arm].entry(key.clone()).or_insert("duplicate_owner");
+            }
+        }
     }
     let metrics = [
         "verified_completion",
@@ -406,10 +1237,12 @@ fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
         for seed in seeds {
             let key = matched_seed(seed)?;
             let row = cells[arm].get(&key);
-            let state = row
-                .filter(|r| r.get("measurement_valid") == &b(true))
-                .map(|r| r.text("outcome"))
-                .unwrap_or("missing");
+            let hold = holds[arm].get(&key);
+            let state = match row.filter(|r| measured_true(r.get("measurement_valid"))) {
+                Some(_) if hold.is_some() => "held",
+                Some(r) => r.text("outcome"),
+                None => "missing",
+            };
             counts[match state {
                 "verified" => 0,
                 "failed" => 1,
@@ -417,7 +1250,10 @@ fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
                 _ => 3,
             }] += 1;
             let mut values = empty();
-            if let Some(r) = row.filter(|r| r.get("measurement_valid") == &b(true)) {
+            if let Some(r) = row.filter(|_| {
+                hold.is_none()
+                    && (matches!(state, "verified" | "failed") || (!explicit && state == "held"))
+            }) {
                 values.set(
                     "verified_completion",
                     number(if state == "verified" { 1 } else { 0 }),
@@ -433,7 +1269,7 @@ fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
                 let routes = controls.get("routes").object()?;
                 let role_rows = role_values.object().unwrap_or(&[]);
                 if !usage.text("basis").is_empty()
-                    && usage.get("coverage_complete") == &b(true)
+                    && measured_true(usage.get("coverage_complete"))
                     && integer_zero(usage.get("unattributed_calls")) == Some(true)
                     && usage
                         .get("missing_roles")
@@ -453,7 +1289,14 @@ fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
                 }
                 paired_cells[arm].insert(key, object([("exit", number(0)), ("metrics", values)]));
             }
-            cell_reports.push(object([("seed", seed.clone()), ("outcome", string(state))]));
+            let mut cell = object([("seed", seed.clone()), ("outcome", string(state))]);
+            if explicit && let Some(r) = row {
+                cell.set("observed_outcome", r.get("outcome").clone())?;
+            }
+            if let Some(reason) = hold {
+                cell.set("pair_hold", string(reason))?;
+            }
+            cell_reports.push(cell);
         }
         arm_reports.set(
             name,
@@ -504,9 +1347,11 @@ fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
                     "missing_cell"
                 } else if cells[arm]
                     .get(&key)
-                    .is_some_and(|r| r.get("measurement_valid") != &b(true))
+                    .is_some_and(|r| !measured_true(r.get("measurement_valid")))
                 {
                     "invalid_measurement"
+                } else if let Some(reason) = holds[arm].get(&key) {
+                    reason
                 } else if metric == "all_role_tokens" {
                     "incomplete_or_incompatible_usage"
                 } else {
@@ -548,14 +1393,22 @@ fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
         report.set("missing_reasons", a(reasons))?;
         reports.set(metric, report)?;
     }
-    Ok(object([
+    let mut report = object([
         ("schema", number(1)),
         ("contract_digest", contract.get("contract_digest").clone()),
         ("live_results", string("unknown")),
         ("planned_pairs", number(seeds.len())),
         ("arms", arm_reports),
         ("metrics", reports),
-    ]))
+    ]);
+    if explicit {
+        report.set("arm_axis", string(axis))?;
+        report.set("arm_settings", fixture.get("arms").clone())?;
+        if axis != "max_writers" {
+            report.set("policy_basis", string("autopilot-run frozen policy"))?;
+        }
+    }
+    Ok(report)
 }
 
 pub fn budget_status(rt: &Runtime<'_>, contract: &Value, experiment_id: &str) -> Result<Value> {
@@ -1186,6 +2039,7 @@ pub fn summarize(rt: &Runtime<'_>, name: &str) -> Result<Value> {
 }
 pub fn invariants(rt: &Runtime<'_>, r: &Request, raw: &Value) -> Result<Value> {
     let c = validate(raw)?;
+    require_writable_contract(&c)?;
     let operation = random_id("invariant-run-")?;
     let mut results = vec![];
     for item in rows(c.get("invariant_pack")) {
