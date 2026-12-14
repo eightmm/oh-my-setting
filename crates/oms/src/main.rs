@@ -1350,9 +1350,10 @@ fn check_python_syntax_with_state(
 const MCP_HANDOFF_ENV: &str = "OMS_MCP_HANDOFF";
 
 /// Replace this MCP server with the installed build on the same pid and
-/// stdio, carrying the negotiated protocol. Returns only when it did not: no
-/// installed build owned by this checkout, the same build, an invalid payload
-/// or a failed exec; the caller then keeps serving.
+/// stdio, carrying the protocol negotiated through `initialize` (empty when
+/// none was, so the new build announces no list changes). Returns only when
+/// it did not: no installed build owned by this checkout, the same build, an
+/// invalid payload or a failed exec; the caller then keeps serving.
 fn mcp_handoff(source: &Path, protocol: &str) -> String {
     use std::os::unix::process::CommandExt;
     let Some(revision) = oms_command_lifecycle::installed_native_revision(source) else {
@@ -1908,7 +1909,7 @@ fn dispatch_owned(
                     server.resume(&protocol);
                 }
                 if std::mem::take(&mut announce) {
-                    oms_mcp_server::announce_list_changes(&mut writer)?;
+                    server.announce_list_changes(&mut writer)?;
                 }
                 server.serve_connection(&mut reader, &mut writer, Some(&handoff))
             });

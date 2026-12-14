@@ -7797,19 +7797,33 @@ fn discovery_protocols() {
     let d = c.call("server/discover", json!({"_meta":modern()}));
     assert_eq!(
         d["result"]["supportedVersions"],
-        json!(["2026-07-28", "2025-06-18", "2025-03-26"])
+        json!(["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"])
     );
     assert!(d["result"]["capabilities"]["extensions"].get(EXT).is_some());
+    // Modern list changes need subscriptions/listen, which is not served.
+    assert_eq!(d["result"]["capabilities"]["tools"], json!({}));
+    assert_eq!(
+        d["result"]["capabilities"]["resources"],
+        json!({"subscribe":false})
+    );
     assert!(
         c.call("ping", json!({}))["result"]
             .get("resultType")
             .is_none()
     );
-    for p in ["1900", "2025-03-26", "2026-07-28"] {
+    for p in ["1900", "2025-03-26", "2025-11-25", "2026-07-28"] {
         let r = c.call("initialize", json!({"protocolVersion":p,"capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}));
         assert_eq!(
             r["result"]["protocolVersion"],
-            if p == "2025-03-26" { p } else { "2025-06-18" }
+            if p.starts_with("2025") {
+                p
+            } else {
+                "2025-06-18"
+            }
+        );
+        assert_eq!(
+            r["result"]["capabilities"],
+            json!({"tools":{"listChanged":true},"resources":{"subscribe":false,"listChanged":true}})
         );
     }
     // An initialize handshake only establishes legacy context. A modern
@@ -7885,6 +7899,10 @@ fn discovery_protocols() {
         assert_eq!(c.call(method, json!([]))["error"]["code"], -32602);
     }
     assert_eq!(
+        c.call("resources/templates/list", json!({"_meta":modern()}))["result"],
+        json!({"resourceTemplates":[],"resultType":"complete","ttlMs":300000,"cacheScope":"private"})
+    );
+    assert_eq!(
         c.call("resources/list", json!({}))["result"]["resources"][0]["uri"],
         GRAPH_URI
     );
@@ -7913,7 +7931,7 @@ fn discovery_protocols() {
         c.call("resources/read", json!({"uri":"file:any"}))["error"]["code"],
         -32602
     );
-    for method in ["tasks/result", "resources/templates/list", "unknown"] {
+    for method in ["tasks/result", "unknown"] {
         assert_eq!(c.call(method, json!({}))["error"]["code"], -32601);
     }
     assert_eq!(
@@ -8518,15 +8536,26 @@ fn handoff_protocols() {
             Some(-32600)
         );
     }
-    let mut notices = Vec::new();
-    oms_mcp_server::announce_list_changes(&mut notices).unwrap();
-    let notices: Vec<Value> = String::from_utf8(notices)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    // Only a session that negotiated listChanged through initialize hears of
+    // a handoff; a modern-only client requested no notifications.
+    let fresh =
+        || Server::new(&source, &repo, &stop, pinned(&source, config(false, false))).unwrap();
+    let announced = |hint: &str| {
+        let mut server = fresh();
+        server.resume(hint);
+        let mut notices = Vec::new();
+        server.announce_list_changes(&mut notices).unwrap();
+        String::from_utf8(notices)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect::<Vec<Value>>()
+    };
+    for hint in ["", "2026-07-28", "unknown"] {
+        assert!(announced(hint).is_empty(), "{hint}");
+    }
     assert_eq!(
-        notices,
+        announced("2025-06-18"),
         vec![
             json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
             json!({"jsonrpc":"2.0","method":"notifications/resources/list_changed"})
@@ -8618,6 +8647,26 @@ fn handoff_protocols() {
     assert_eq!(payload(&responses[2][0])["dashboard"]["project"], "demo");
     assert_eq!(responses[2].as_array().unwrap().len(), 2);
     assert_eq!(responses[2][1], json!({"jsonrpc":"2.0","id":5,"result":{}}));
+    // The handoff value records only an initialize negotiation, and a skipped
+    // handoff that rebuilds the server from it keeps that record.
+    let hand_off = |hint: &str, request: &Value| {
+        let reached = AtomicBool::new(false);
+        let handoff = AtomicBool::new(true);
+        let bytes = format!("{request}\n");
+        let mut input = Boundary {
+            remaining: bytes.as_bytes(),
+            reached: &reached,
+        };
+        let mut server = fresh();
+        server.resume(hint);
+        server
+            .serve_connection(&mut input, &mut Vec::new(), Some(&handoff))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(hand_off("", &modern), "");
+    let ping = json!({"jsonrpc":"2.0","id":6,"method":"ping"});
+    assert_eq!(hand_off("2025-03-26", &ping), "2025-03-26");
 }
 
 fn raw_peer_paths() {
@@ -9722,6 +9771,45 @@ fn peer_status_tasks() {
         c.call("tasks/update", json!({"taskId":op,"_meta":modern()}))["error"]["code"],
         -32602
     );
+    for responses in [json!([]), json!("x")] {
+        assert_eq!(
+            c.call(
+                "tasks/update",
+                json!({"taskId":op,"inputResponses":responses,"_meta":modern()})
+            )["error"]["code"],
+            -32602
+        );
+    }
+    // No inputRequests are ever issued, so every response key is ignored.
+    assert_eq!(
+        c.call(
+            "tasks/update",
+            json!({"taskId":op,"inputResponses":{"never-issued":{}},"_meta":modern()})
+        )["result"],
+        json!({"resultType":"complete"})
+    );
+    assert_eq!(
+        c.call("tasks/update", json!({"taskId":"consult-20200101T000000Z-0000beef","inputResponses":{},"_meta":modern()}))["error"]["code"],
+        -32602
+    );
+    // Unsupervised cancellation is acknowledged without a receipt.
+    let unsupervised = "consult-20200101T000000Z-0000cafe";
+    let other = run_dir(&repo, unsupervised, json!({}), None);
+    assert_eq!(
+        c.call(
+            "tasks/cancel",
+            json!({"taskId":unsupervised,"_meta":modern()})
+        )["result"],
+        json!({"resultType":"complete"})
+    );
+    assert!(!other.join("cancel-request.json").exists());
+    let unchanged = c.call("tasks/get", json!({"taskId":unsupervised,"_meta":modern()}));
+    assert_eq!(unchanged["result"]["status"], "working");
+    assert_eq!(
+        unchanged["result"]["cancellation"],
+        json!({"requested_at":Value::Null,"state":"none"})
+    );
+    std::fs::remove_dir_all(other).unwrap();
     let cancel = c.call("tasks/cancel", json!({"taskId":op,"_meta":modern()}));
     assert_eq!(
         cancel["result"],
@@ -9905,6 +9993,19 @@ fn peer_status_tasks() {
             format!("Peer consultation completed with exit {expected_exit}.")
         );
     }
+    // A terminal task acknowledges cancellation without a late receipt.
+    assert_eq!(
+        c.call("tasks/cancel", json!({"taskId":op,"_meta":modern()}))["result"],
+        json!({"resultType":"complete"})
+    );
+    assert!(!dir.join("cancel-request.json").exists());
+    assert_eq!(
+        c.call(
+            "tasks/update",
+            json!({"taskId":op,"inputResponses":{},"_meta":modern()})
+        )["result"],
+        json!({"resultType":"complete"})
+    );
     std::fs::remove_file(dir.join("status")).unwrap();
     std::fs::write(dir.join("cancel-request.json"), &pinned_bytes).unwrap();
     let stalled_req = c.call("tasks/get", json!({"taskId":op,"_meta":modern()}))["result"].clone();
@@ -9995,8 +10096,8 @@ fn peer_status_tasks() {
         json!({"requested_at":pinned_at,"state":"requested"})
     );
     assert_eq!(
-        c.call("tasks/cancel", json!({"taskId":op,"_meta":modern()}))["error"]["code"],
-        -32602
+        c.call("tasks/cancel", json!({"taskId":op,"_meta":modern()}))["result"],
+        json!({"resultType":"complete"})
     );
     assert_eq!(
         std::fs::read(dir.join("cancel-request.json")).unwrap(),
