@@ -1027,9 +1027,14 @@ Protocol v1 stdio session (`agy acp --stdio --sandbox --disable-telemetry`)
 owned by the native reactor: one new session, one text prompt, offered
 `reject_once` for every permission request, and success only on `end_turn`.
 Write, resume, model or effort overrides, typed native output and Team
-channels are refused before launch, as is any other provider in the list.
-ACP v1 reports no invocation usage, so the receipt stays `unknown`. Unset, the
-CLI route is unchanged.
+channels are refused before launch, as is any other provider in the list; a
+non-v1 agent is stopped at `initialize`, before any session or prompt. The
+disposable read worktree is the read-only guarantee; as defense in depth a
+session not in agy's asking mode `default` is switched back with
+`session/set_mode` before the prompt, or gets no prompt. Diagnostics record
+the protocol version, capability names, ACP session id and mode. ACP v1
+reports no invocation usage, so the receipt stays `unknown`. Unset, the CLI
+route is unchanged.
 
 The [terminal panel](TERMINAL-PANEL.md#additional-clis-and-adapters) reuses this
 registry for its read-only CLI inventory and explicit `--dispatch --to` routes.

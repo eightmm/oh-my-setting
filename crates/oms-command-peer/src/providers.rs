@@ -3332,8 +3332,9 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
                 .as_ref()
                 .is_some_and(|home| home.sha256.is_some());
         // ACP v1 `PromptResponse` carries only `stopReason`; `usage_update`
-        // reports context-window size, not invocation usage. Agent text must
-        // never be parsed as a print-mode usage envelope.
+        // reports context-window size and an optional cumulative session cost,
+        // not per-invocation token usage. Agent text must never be parsed as a
+        // print-mode usage envelope.
         let accounting = if home_changed || acp {
             crate::usage::finish_unobserved(
                 &usage_repo,

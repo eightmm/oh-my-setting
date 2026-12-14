@@ -106,11 +106,25 @@ SDK 채널을 쓸 경우 producer가 consumer보다 빨라도 모든 내부 queu
 --disable-telemetry` stdio session 하나와 text prompt 하나로 실행된다
 ([acp.rs](../crates/oms-command-peer/src/acp.rs) 순수 상태 기계,
 [services_acp.rs](../crates/oms/src/services_acp.rs) host driver, Team request와 같은
-supervisor duplex loop). Permission은 offered `reject_once`만 고르고 없으면 turn을
-취소한다. `end_turn`만 성공이며, PromptResponse에 usage가 없으므로 receipt는
-`unknown`이다. Write, session resume, model·effort 선택(ACP `configOptions` 값과 OMS
-selector의 대응이 미검증), typed native 출력, Team channel, v2, HTTP와 다른 provider는
-실행 전에 거절한다. 설치된 agy의 실제 종료·응답 동작은 별도 live smoke가 판정한다.
+supervisor duplex loop). Read-only의 1차 보장은 launch 경로가 요구하는 disposable
+worktree(read isolation)이고, session mode 검사는 심층 방어다. `session/new`가 `modes`를
+광고하고 현재 mode가 agy 1.5.30의 asking mode `default`("Ask before edits and commands")가
+아니면 `session/set_mode`로 `default`를 요청하고 그 성공 뒤에만 prompt를 보낸다. `default`를
+제공하지 않거나 set_mode가 실패하면 prompt를 보내지 않는다. Turn 중 agent가
+`current_mode_update`로 asking mode를 벗어나면 turn을 취소한다. Permission은 offered
+`reject_once`만 고르고 없으면 turn을 취소한다. `end_turn`만 성공이다.
+
+협상 증거(1·6항)로 `protocolVersion`, 광고된 capability 이름 요약(값·`_meta` 제외),
+ACP `sessionId`, mode를 bounded 진단 cue에 남기며 성공한 답의 Diagnostics에도 기록된다.
+PromptResponse에 usage가 없으므로 receipt는 `unknown`이다. Receipt에는 이 session을 담을
+자리가 없다. 유일한 session 필드 `cumulative.session_id`는 cumulative usage snapshot의
+차분 키이고 ACP v1은 그런 usage를 보고하지 않으므로 sessionId를 연결하지 않는다.
+
+Write, session resume, model·effort 선택(ACP `configOptions` 값과 OMS selector의 대응이
+미검증), typed native 출력, Team channel과 다른 provider는 실행 전에 거절한다. v2는 실행
+전이 아니라 자식이 뜬 뒤 `initialize` 응답에서 감지하며 session과 prompt를 보내지 않는다.
+HTTP transport는 구현하지 않았다(stdio만 있다). 설치된 agy의 실제 종료·응답 동작은 별도
+live smoke가 판정한다.
 
 ### 제안 계약
 

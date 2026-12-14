@@ -215,9 +215,19 @@ answers every permission request with the offered `reject_once` option (or
 cancels the turn), and accepts the answer only on `stopReason: end_turn`.
 Write, `OMS_RESUME_SESSION`, model or effort selection (tiered roles resolve a
 model, so pass `--model provider-default`), `--fallback-model`, `--output-json`
-and Team channels are refused before launch; naming another provider in the
-list is refused too.
-The usage receipt stays `unknown` because ACP v1 reports no invocation usage.
+and Team channels are refused before launch, and so is launching any listed
+provider other than `antigravity`. An agent that does not agree to protocol version 1 is
+detected at `initialize`, after the child starts, and gets no session or
+prompt; there is no HTTP transport.
+
+Read-only rests on the disposable worktree every Antigravity read call
+requires. As defense in depth, a session whose advertised mode is not agy's
+asking mode `default` is switched with `session/set_mode` before the prompt;
+no prompt is sent when `default` is not offered or the switch fails, and
+leaving that mode mid-turn cancels the turn. The answer's diagnostics record
+the negotiated protocol version, advertised capability names, ACP session id
+and mode. The usage receipt stays `unknown` because ACP v1 reports no
+invocation usage, and it has no slot for the ACP session id.
 
 If a provider is absent or an adapter violates this contract, preserve the
 typed failure. Do not silently route to another provider; choosing a different

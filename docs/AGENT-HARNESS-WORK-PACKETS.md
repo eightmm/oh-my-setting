@@ -157,8 +157,12 @@ adapter golden contract는 수정 없이 통과한다.
 **구현 상태 (2026-12-14):** 대상은 Antigravity(agy 1.5.30 `initialize` 응답 기준)이고
 workflow는 opt-in `OMS_PROVIDER_ACP`의 read-only `peer-ask` 호출이다. 새 session 하나,
 prompt 하나, Team request와 같은 Reactor duplex 경로로 구현했고 SDK crate는 쓰지 않았다.
-agy가 `sessionCapabilities.resume`을 광고하지만 재개, write, model·effort 선택, v2,
-HTTP는 범위 밖으로 남겨 실행 전에 거절한다. AH-01 등급 승격은 하지 않았다.
+agy가 `sessionCapabilities.resume`을 광고하지만 재개, write, model·effort 선택은 범위
+밖으로 남겨 실행 전에 거절한다. v2는 실행 전이 아니라 `initialize` 응답에서 감지해
+session과 prompt 없이 끝내고, HTTP transport는 구현하지 않았다. Read-only의 1차 보장은
+disposable worktree이고, 광고된 session mode가 agy의 asking mode `default`가 아니면
+`session/set_mode`로 되돌린 뒤에만 prompt를 보내는 검사는 심층 방어다(RF-02 구현 상태).
+AH-01 등급 승격은 하지 않았다.
 
 - 대상은 현재 `exec-only`이면서 ACP agent 표면을 제공하는 CLI 하나로 정한다.
   선정 근거는 설치된 version의 `initialize` 응답이며 online 목록이 아니다.
