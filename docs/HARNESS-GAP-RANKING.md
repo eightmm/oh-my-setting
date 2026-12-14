@@ -147,7 +147,7 @@ Source baseline: `76ff19f`(재검증 기준). 2026-11-22의 순위 1–7(현재 
 |---|---|
 | 양방향 원격 승인(Slack·Telegram) | web·mobile 제어는 MVP 전제에서 제외. 단방향 `OMS_PANEL_ATTENTION_CMD`는 있음 |
 | 로컬 web 보드 | 상주 HTTP 서버는 비범위. 오프라인 artifact view는 있음 |
-| OpenTelemetry export | `otel-export`는 쓰이지 않아 제거됨. 이름 대응표는 남아 있음 |
+| OpenTelemetry export | `otel-export`는 쓰이지 않아 제거됨. GenAI 이름 대응표도 10233043a에서 제거됨 |
 | AI 감독 에이전트 | Mayor/Deacon/Witness 계층은 비범위 |
 | 팀·다중 사용자 설정과 RBAC | 1인 로컬 전제 |
 | native Windows | 지원 종료 |
