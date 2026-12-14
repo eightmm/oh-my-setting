@@ -36,13 +36,12 @@
 - Keep commands, paths, data versions, seeds, configs, metrics, and required
   checks in `PROJECT.md`; keep data, outputs, checkpoints, and secrets out of git.
 
-Use `oms run manifest create --policy …` for registered split/leakage checks,
-`oms run capsule --config FILE --data NAME` for run provenance, a
-`metric-contract.json` beside the run ledger, `oms run ledger top --by-group`
-to compare seed groups, and
-`oms runtime experiment launch` for pre-registered claims; use the raw run ledger for
-mechanical runs. Queue workstation jobs with `oms run queue` and digest long
-logs with `oms run digest`. Cluster-specific guidance (snapshots, job
+Register splits with `oms run manifest create --name NAME --split LABEL=FILE`.
+Capture provenance with `oms run capsule run --config FILE --data NAME -- COMMAND...`.
+Keep `metric-contract.json` beside the ledger and compare seed groups with
+`oms run ledger top --metric KEY --by-group`. Use `oms runtime experiment launch`
+for pre-registered claims. Queue workstation jobs with `oms run queue enqueue`
+and inspect logs with `oms run digest`. Cluster-specific guidance (snapshots, job
 reconciliation) lives in the Slurm overlay, applied only where Slurm exists.
 
 Use `scripts/check.sh fast` as the default project verification contract when

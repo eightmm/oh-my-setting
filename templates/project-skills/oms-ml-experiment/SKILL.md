@@ -20,11 +20,11 @@ Do not launch a run merely because this skill was loaded.
 4. **Keep provenance**: link the existing command, environment, data and model
    identities. Use `oms run capsule` when a portable capture is needed;
    do not create another artifact if the run already has this evidence.
-   `oms run capsule --config PATH` fingerprints a config (a small JSON/YAML one
+   `oms run capsule run --config PATH -- COMMAND...` fingerprints a config (a small JSON/YAML one
    is also stored by key) and `--data NAME` links a registered data manifest
    (fingerprint and row counts, never data); `oms run diff A B` then names what
    changed between two runs. `--data` does not re-read split files: re-run
-   `oms run manifest check`.
+   `oms run manifest check --name NAME`.
 5. **Record the outcome**: metrics into the ledger row, the conclusion into
    the task packet (`oms agent-task update --decision/--result`) so the Work
    Journal daily carries it.
