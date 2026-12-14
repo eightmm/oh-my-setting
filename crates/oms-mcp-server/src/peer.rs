@@ -535,6 +535,60 @@ fn grant_args(kind: &str, args: &Value) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
+// A grant generation and request ID identify a durable call. Neither grants
+// authority. The native consult handler rechecks ambient custody on every read.
+fn grant_id(grant: &str, request: &str) -> Option<String> {
+    (matches("grant_[0-9a-f]{32}", grant) && request.len() <= 96 && thread_id(request))
+        .then(|| format!("{grant}:{request}"))
+}
+
+pub(crate) fn grant_submission(args: &Value, raw: &[u8]) -> Option<Value> {
+    let receipt = crate::value::parse_wire(raw, crate::MAX_REQUEST_BYTES).ok()?;
+    let id = grant_id(receipt["grant_id"].as_str()?, args["request_id"].as_str()?)?;
+    consultation_task(&receipt, &id, false)
+}
+
+fn consultation_task(receipt: &Value, id: &str, deliver: bool) -> Option<Value> {
+    if receipt["task_eligible"] != true
+        || grant_id(
+            receipt["grant_id"].as_str()?,
+            receipt["request_id"].as_str()?,
+        )? != id
+    {
+        return None;
+    }
+    let created = receipt["created_at"].as_str()?;
+    let updated = receipt["updated_at"].as_str().unwrap_or(created);
+    let state = receipt["status"].as_str()?;
+    let mut task = json!({"taskId":id, "createdAt":created, "lastUpdatedAt":updated,
+        "ttlMs":null, "pollIntervalMs":5000, "statusMessage":state,
+        "resultType":if deliver {"complete"} else {"task"}});
+    match state {
+        "queued" | "running" | "cancelling" => task["status"] = json!("working"),
+        "cancelled" => task["status"] = json!("cancelled"),
+        // A provider failure is a tool result. The extension reserves failed
+        // for JSON-RPC errors, including loss of the execution receipt.
+        "done" | "failed" | "timed_out" => {
+            task["status"] = json!("completed");
+            if deliver {
+                let text = if state == "done" {
+                    receipt["text"].as_str()?
+                } else {
+                    state
+                };
+                task["result"] = json!({"resultType":"complete", "isError":state != "done",
+                    "content":[{"type":"text","text":text}]});
+            }
+        }
+        "unknown" | "unsettled" => {
+            task["status"] = json!("failed");
+            task["error"] = json!({"code":-32603,"message":"Consultation has no verified execution outcome. No automatic retry."});
+        }
+        _ => return None,
+    }
+    Some(task)
+}
+
 impl Server<'_> {
     fn peer_repo(&self, args: &Value) -> Result<(PathBuf, OsString), crate::ToolError> {
         let raw = text(args, "repo", 4096)?;
@@ -1461,6 +1515,44 @@ impl Server<'_> {
         let out = result_response(payload, after)?;
         if bad { Err(out.into()) } else { Ok(out) }
     }
+    fn grant_task(&self, method: &str, id: &str) -> Result<Value, (i32, String)> {
+        let denied = || {
+            (
+                -32602,
+                "unknown consultation task for this session".to_owned(),
+            )
+        };
+        let (grant, request) = id.split_once(':').ok_or_else(denied)?;
+        if delegated() || grant_id(grant, request).is_none() {
+            return Err(denied());
+        }
+        let mut argv = vec![
+            "consult".to_owned(),
+            format!("--mcp-task={grant}"),
+            format!("--request-id={request}"),
+        ];
+        match method {
+            "tasks/get" => argv.push("--result".into()),
+            "tasks/cancel" => argv.push("--cancel".into()),
+            _ => (),
+        }
+        let output = self
+            .command(&argv, &self.caller_cwd, Duration::from_secs(30))
+            .map_err(|_| denied())?;
+        if output.code != 0 {
+            return Err(denied());
+        }
+        let invalid = || (-32603, "invalid consultation receipt".to_owned());
+        let receipt = crate::value::parse_wire(output.stdout.as_bytes(), crate::MAX_REQUEST_BYTES)
+            .map_err(|_| invalid())?;
+        let task = consultation_task(&receipt, id, method == "tasks/get").ok_or_else(invalid)?;
+        Ok(if method == "tasks/get" {
+            task
+        } else {
+            json!({"resultType":"complete"})
+        })
+    }
+
     pub(crate) fn task_dir(&self, id: &Value) -> Result<PathBuf, String> {
         let id = id
             .as_str()
@@ -1565,17 +1657,23 @@ impl Server<'_> {
         Ok(value)
     }
     pub(crate) fn task_method(&self, method: &str, params: &Value) -> Result<Value, (i32, String)> {
+        // No peer execution issues inputRequests. Unknown response keys
+        // are ignored after checking the object and the task's ownership.
+        if method == "tasks/update" && !params["inputResponses"].is_object() {
+            return Err((-32602, "inputResponses must be an object".into()));
+        }
+        if let Some(id) = params["taskId"]
+            .as_str()
+            .filter(|s| s.starts_with("grant_"))
+        {
+            return self.grant_task(method, id);
+        }
         let dir = self.task_dir(&params["taskId"]).map_err(|e| (-32602, e))?;
         if method == "tasks/get" {
             return self.task_snapshot(&dir).map_err(|e| (-32602, e));
         }
         let ack = json!({"resultType":"complete"});
         if method == "tasks/update" {
-            // Peer tasks never issue inputRequests, so every response key is
-            // one the extension says to ignore.
-            if !params["inputResponses"].is_object() {
-                return Err((-32602, "inputResponses must be an object".into()));
-            }
             return Ok(ack);
         }
         // Cancellation is cooperative: a terminal or unsupervised task is
@@ -2241,6 +2339,37 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn grant_task_classifies_delivery_without_inventing_a_provider_result() {
+        let grant = "grant_0123456789abcdef0123456789abcdef";
+        let id = grant_id(grant, "first").unwrap();
+        let mut receipt = json!({"grant_id":grant,"request_id":"first","task_eligible":true,
+            "created_at":"2026-01-01T00:00:00Z"});
+        for (state, status) in [
+            ("queued", "working"),
+            ("running", "working"),
+            ("cancelling", "working"),
+            ("cancelled", "cancelled"),
+            ("unknown", "failed"),
+            ("unsettled", "failed"),
+            ("failed", "completed"),
+            ("timed_out", "completed"),
+        ] {
+            receipt["status"] = json!(state);
+            let task = consultation_task(&receipt, &id, true).unwrap();
+            assert_eq!(task["status"], status);
+            assert_eq!(task.get("error").is_some(), status == "failed");
+            assert_eq!(task.get("result").is_some(), status == "completed");
+            if status == "completed" {
+                assert_eq!(task["result"]["isError"], true);
+            }
+        }
+        receipt["status"] = json!("done");
+        assert!(consultation_task(&receipt, &id, true).is_none());
+        receipt["task_eligible"] = json!(false);
+        assert!(consultation_task(&receipt, &id, false).is_none());
     }
 
     struct Temp(PathBuf);

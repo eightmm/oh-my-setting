@@ -16,6 +16,8 @@ struct State {
     // Only a bounded event name and command hash cross a busy turn boundary.
     #[serde(default)]
     deferred: Option<(String, String)>,
+    #[serde(default)]
+    deferred_boundary: bool,
     last_opportunity: String,
     last_nudge: Option<u64>,
     announced: Vec<String>,
@@ -219,7 +221,7 @@ impl State {
         }
     }
 
-    fn record(&mut self, v: &Value) -> bool {
+    fn record(&mut self, v: &Value, evidence_only: bool) -> bool {
         let Some(kind) = self.tool(v) else {
             return false;
         };
@@ -230,6 +232,7 @@ impl State {
             hash(text(&v["tool_input"], "command").trim())
         };
         self.deferred = Some((kind.into(), digest));
+        self.deferred_boundary = evidence_only;
         true
     }
 
@@ -242,8 +245,9 @@ impl State {
         // Process evidence before choosing which single notice to deliver.
         let active = projection["enabled"] == true
             && projection["available"].as_u64().is_some_and(|n| n > 0);
-        let observed =
-            active && matches!(event(v), "PostToolUseFailure" | "PostToolUse") && self.record(v);
+        let observed = active
+            && matches!(event(v), "PostToolUseFailure" | "PostToolUse")
+            && self.record(v, false);
         let pending = projection["sessionPending"].as_u64().unwrap_or_default();
         let ready: Vec<_> = [("ready", "consult"), ("delegated", "peer-delegate")]
             .into_iter()
@@ -262,7 +266,8 @@ impl State {
                             verb,
                             id,
                             if verb == "consult" {
-                                hash(id)
+                                // Request IDs can be reused after grant replacement.
+                                hash(format!("{}:{id}", text(projection, "noticeScope")))
                             } else {
                                 hash(format!("delegate:{id}"))
                             },
@@ -334,6 +339,7 @@ impl State {
             return None;
         }
         let (deferred, _) = self.deferred.take()?;
+        self.deferred_boundary = false;
         let (kind, reason) = match deferred.as_str() {
             "repeated_failure" => (
                 "repeated_failure",
@@ -406,7 +412,7 @@ fn process(v: &Value, repo: &Path, ctx: &Context<'_>, deliver: bool) -> String {
     if projection["enabled"] != true && projection["delegated"].is_null() {
         return String::new();
     }
-    if off("OMS_COLLABORATION_AWARENESS") {
+    if projection["awareness"] == false {
         projection["enabled"] = json!(false);
     }
     let inbox = deliver
@@ -434,7 +440,7 @@ fn process(v: &Value, repo: &Path, ctx: &Context<'_>, deliver: bool) -> String {
         let result = if deliver {
             state.observe(v, &projection, ctx.snapshot.seconds() as u64)
         } else {
-            state.record(v);
+            state.record(v, true);
             None
         };
         Ok((
@@ -561,6 +567,26 @@ mod tests {
             "repeated_failure"
         );
         assert!(state.observe(&compact, &policy(), 900).is_none());
+    }
+
+    #[test]
+    fn evidence_only_callbacks_wait_for_a_supported_boundary_across_compaction() {
+        let mut state = State::default();
+        for id in 1..=3 {
+            assert_eq!(state.record(&failure(id), true), id == 3);
+        }
+        assert!(state.deferred_boundary && state.last_nudge.is_none());
+        let saved = serde_json::to_vec(&state).unwrap();
+        for event in ["PiContext", "PreInvocation", "UserPromptSubmit"] {
+            let mut recovered: State = serde_json::from_slice(&saved).unwrap();
+            let boundary = json!({"hook_event_name":event});
+            assert_eq!(
+                recovered.observe(&boundary, &policy(), 7).unwrap().0,
+                "repeated_failure"
+            );
+            assert!(!recovered.deferred_boundary);
+            assert!(recovered.observe(&boundary, &policy(), 7000).is_none());
+        }
     }
 
     #[test]
@@ -702,6 +728,9 @@ mod tests {
                 .contains("req_42")
         );
         assert!(state.observe(&resume, &inbox, 8).is_none());
+        inbox["noticeScope"] = json!("replacement");
+        assert_eq!(state.observe(&prompt, &inbox, 9).unwrap().0, "peer_result");
+        assert!(state.observe(&prompt, &inbox, 10).is_none());
         assert_eq!(inbox["ready"][1], "req_42");
     }
 }

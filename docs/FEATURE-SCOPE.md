@@ -45,7 +45,8 @@ Only the user can enable or replace a grant from their terminal with
 `oms consult --allow-auto --share-project --to PROVIDER:model=MODEL --max-calls N`.
 The approved model can read tracked files and their local edits. User defaults
 for timeouts, concurrency, depth and advisory cooldown apply to future grants.
-A checkout grant can override them. `--auto-status` shows the available calls.
+A checkout grant can override them. Use `--expires-at` to bound new calls.
+[`--auto-status`](GRANT-STATUS.md) shows available calls, restrictions and unread results.
 Failures and cancellations consume reservations. A call limit cannot guarantee
 a provider-side billing ceiling.
 

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 const META: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const EXT: &str = "io.modelcontextprotocol/tasks";
-const PANEL_URI: &str = "ui://oms/conversation-panel/v50.html";
+const PANEL_URI: &str = "ui://oms/conversation-panel/v51.html";
 const HOME_URI: &str = "ui://oms/home/v2.html";
 const GRAPH_URI: &str = "ui://oms/project-graph/v2.html";
 // A size budget, not a host limit: it began as 240 KiB when the server stripped indentation, and
@@ -5280,69 +5280,31 @@ fn conversation_panel() {
     assert!(html.contains("ui/request-display-mode"));
     assert!(html.contains("availableDisplayModes:['inline','fullscreen','pip']"));
     assert_eq!(current["mimeType"], "text/html;profile=mcp-app");
-    for historical_uri in [
-        json!("ui://oms/conversation-panel/v1.html"),
-        json!("ui://oms/conversation-panel/v2.html"),
-        json!("ui://oms/conversation-panel/v3.html"),
-        json!("ui://oms/conversation-panel/v4.html"),
-        json!("ui://oms/conversation-panel/v5.html"),
-        json!("ui://oms/conversation-panel/v6.html"),
-        json!("ui://oms/conversation-panel/v7.html"),
-        json!("ui://oms/conversation-panel/v8.html"),
-        json!("ui://oms/conversation-panel/v9.html"),
-        json!("ui://oms/conversation-panel/v10.html"),
-        json!("ui://oms/conversation-panel/v11.html"),
-        json!("ui://oms/conversation-panel/v12.html"),
-        json!("ui://oms/conversation-panel/v13.html"),
-        json!("ui://oms/conversation-panel/v14.html"),
-        json!("ui://oms/conversation-panel/v15.html"),
-        json!("ui://oms/conversation-panel/v16.html"),
-        json!("ui://oms/conversation-panel/v17.html"),
-        json!("ui://oms/conversation-panel/v18.html"),
-        json!("ui://oms/conversation-panel/v19.html"),
-        json!("ui://oms/conversation-panel/v20.html"),
-        json!("ui://oms/conversation-panel/v21.html"),
-        json!("ui://oms/conversation-panel/v22.html"),
-        json!("ui://oms/conversation-panel/v23.html"),
-        json!("ui://oms/conversation-panel/v24.html"),
-        json!("ui://oms/conversation-panel/v26.html"),
-        json!("ui://oms/conversation-panel/v25.html"),
-        json!("ui://oms/conversation-panel/v27.html"),
-        json!("ui://oms/conversation-panel/v28.html"),
-        json!("ui://oms/conversation-panel/v29.html"),
-        json!("ui://oms/conversation-panel/v30.html"),
-        json!("ui://oms/conversation-panel/v31.html"),
-        json!("ui://oms/conversation-panel/v32.html"),
-        json!("ui://oms/conversation-panel/v33.html"),
-        json!("ui://oms/conversation-panel/v34.html"),
-        json!("ui://oms/conversation-panel/v35.html"),
-        json!("ui://oms/conversation-panel/v36.html"),
-        json!("ui://oms/conversation-panel/v37.html"),
-        json!("ui://oms/conversation-panel/v38.html"),
-        json!("ui://oms/conversation-panel/v39.html"),
-        json!("ui://oms/conversation-panel/v40.html"),
-        json!("ui://oms/conversation-panel/v41.html"),
-        json!("ui://oms/conversation-panel/v42.html"),
-        json!("ui://oms/conversation-panel/v43.html"),
-        json!("ui://oms/conversation-panel/v44.html"),
-        json!("ui://oms/conversation-panel/v45.html"),
-        json!("ui://oms/conversation-panel/v46.html"),
-        json!("ui://oms/conversation-panel/v47.html"),
-        json!("ui://oms/conversation-panel/v49.html"),
-        json!("ui://oms/conversation-panel/v48.html"),
-    ] {
+    for v in 1..51 {
+        let historical_uri = json!(format!("ui://oms/conversation-panel/v{v}.html"));
         let historical = read(&mut c, &historical_uri);
         assert_eq!(historical["uri"], historical_uri);
         assert_eq!(historical["text"], current["text"]);
         assert_eq!(historical["mimeType"], current["mimeType"]);
     }
-    assert_eq!(
-        c.call(
-            "resources/read",
-            json!({"uri":"ui://oms/conversation-panel/unrecognized.html"})
-        )["error"]["code"],
-        -32602
-    );
+    for bad in [
+        "unrecognized",
+        "v0",
+        "v01",
+        "v+2",
+        "v52",
+        "v65536",
+        "v1.html?q",
+        "v1/..",
+    ] {
+        assert_eq!(
+            c.call(
+                "resources/read",
+                json!({"uri":format!("ui://oms/conversation-panel/{bad}.html")})
+            )["error"]["code"],
+            -32602
+        );
+    }
     let unbound_open = c.tool("oms_open_panel", json!({}));
     good(&unbound_open);
     assert!(unbound_open["result"]["_meta"].get("dashboard").is_none());
@@ -11144,7 +11106,11 @@ fn executor_injection() {
     }
     let op = "ask-20261126T020000Z-abcdef12";
     std::fs::create_dir_all(repo.join(".oms/artifacts/mcp").join(op)).unwrap();
-    let text = json!({"operation":op}).to_string();
+    let grant = "grant_0123456789abcdef0123456789abcdef";
+    let text = json!({"operation":op,"grant_id":grant,"request_id":"answer",
+        "task_eligible":true,"status":"done","created_at":"2026-01-01T00:00:00Z",
+        "text":"untrusted peer text"})
+    .to_string();
     let mut server = Server::with_executor(
         &source,
         &repo,
@@ -11163,6 +11129,38 @@ fn executor_injection() {
         reply["result"]["content"][0]["text"].as_str(),
         Some(text.as_str())
     );
+    let id = format!("{grant}:answer");
+    let before = |request_id: &str, meta: Value| {
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "_meta":meta,"name":"oms_peer_start","arguments":{
+                    "kind":"auto","request_id":request_id,"prompt":"Check the result."
+                }
+            }
+        })
+    };
+    // An eligible auto submission cannot opt the host in or substitute another ID.
+    for params in [
+        before("answer", json!({META:"2026-07-28",CAPS:{}})),
+        before("other", modern()),
+    ] {
+        assert_eq!(
+            server.handle(&params).unwrap()["result"]["resultType"],
+            "complete"
+        );
+    }
+    let issued = server.handle(&before("answer", modern())).unwrap();
+    assert_eq!(issued["result"]["taskId"], id.as_str());
+    assert!(issued["result"].get("result").is_none());
+    let result = server
+        .handle(&json!({"jsonrpc":"2.0","id":3,"method":"tasks/get",
+        "params":{"_meta":modern(),"taskId":id}}))
+        .unwrap();
+    assert_eq!(
+        result["result"]["result"]["content"][0]["text"],
+        "untrusted peer text"
+    );
+    assert!(result["result"].get("operation").is_none());
 }
 fn clear_python(c: &mut Command) -> &mut Command {
     c.env_remove("PYTHONUTF8").env_remove("PYTHONIOENCODING")

@@ -218,6 +218,7 @@ fn native_command_launchers_preserve_route_and_refusal_boundaries() {
         strict.replace("\"$@\"", "\"$1\""),
         strict.replace("\"strict\"", "\"recover\""),
         strict.replace("exit 2", "exit 0"),
+        strict.replace("oms_native_launch", "oms_native_route"),
         strict.replace("pwd -P", "pwd"),
         strict.replace("#!/usr/bin/env bash", "#!/usr/bin/env node"),
         "#!/usr/bin/env bash\n# Native OMS entrypoint for run.\nnode runtime.js\n".into(),

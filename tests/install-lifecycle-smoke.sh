@@ -218,6 +218,11 @@ EOF
     corrupt_rc=0
     "$HOME/.local/bin/oms" list >/dev/null 2>&1 || corrupt_rc=$?
     [ "$corrupt_rc" -eq 2 ] || fail "corrupted oms list did not fail with exit 2 (got $corrupt_rc)"
+    for launcher in run doctor uninstall; do
+      corrupt_rc=0
+      bash "$case_dir/checkout/scripts/$launcher.sh" --help >/dev/null 2>&1 || corrupt_rc=$?
+      [ "$corrupt_rc" -eq 2 ] || fail "direct $launcher accepted a corrupt payload ($mode, got $corrupt_rc)"
+    done
 
     # Put a fast cargo shim on PATH only during repair so cargo builds instantly by copying build_dir.
     cat > "$case_dir/bin/cargo" <<EOF

@@ -359,8 +359,11 @@ impl Ledger {
             };
             (field, crate::projection::identity(row.get(field)))
         };
-        for row in history {
-            previous.insert(key(row), row.clone());
+        let single = rows.len() == 1;
+        if !single {
+            for row in history {
+                previous.insert(key(row), row);
+            }
         }
         let mut bytes = Vec::new();
         if length > 0 {
@@ -375,10 +378,34 @@ impl Ledger {
         }
         for row in rows {
             let identity = key(row);
-            attach_trace(row, previous.get(&identity))?;
+            let source = if row.get("event_type").text() == Some("attempt.created") {
+                let parent = row.get("parent_attempt_id");
+                let scope = row.get("refs").get("trace_scope");
+                // Only a local ledger row supplies the parent. Scope is correlation, never custody.
+                if parent.truth() {
+                    history.iter().rev().find(|v| v.get("attempt_id") == parent)
+                } else if scope.truth() {
+                    history.iter().find(|v| {
+                        v.get("event_type").text() == Some("attempt.created")
+                            && !v.get("parent_attempt_id").truth()
+                            && v.get("refs").get("trace_scope") == scope
+                            && trace_valid(v)
+                    })
+                } else {
+                    None
+                }
+            } else if single {
+                history
+                    .iter()
+                    .rev()
+                    .find(|v| v.get(identity.0) == row.get(identity.0))
+            } else {
+                previous.get(&identity).copied()
+            };
+            attach_trace(row, source)?;
             bytes.extend_from_slice(&row.json(false)?);
             bytes.push(b'\n');
-            previous.insert(identity, row.clone());
+            previous.insert(identity, &*row);
         }
         self.check()?;
         self.file
@@ -578,6 +605,9 @@ fn attach_trace(row: &mut V, previous: Option<&V>) -> Result<()> {
             previous.get("span_id").clone(),
             previous.default("trace_flags", "00"),
         ))
+    } else if row.get("refs").get("trace_scope").truth() {
+        // Ambient headers cannot join separate native sessions or projects.
+        None
     } else {
         let raw = std::env::var("OMS_TRACEPARENT").unwrap_or_default();
         oms_context::trace::parse_traceparent(&raw)
@@ -588,6 +618,10 @@ fn attach_trace(row: &mut V, previous: Option<&V>) -> Result<()> {
         row.set("span_id", random_hex(8)?);
         row.set("parent_span_id", parent);
         row.set("trace_flags", flags);
+    } else if row.get("event_type").text() == Some("attempt.created") {
+        row.set("trace_id", random_hex(16)?);
+        row.set("span_id", random_hex(8)?);
+        row.set("trace_flags", "00");
     }
     Ok(())
 }

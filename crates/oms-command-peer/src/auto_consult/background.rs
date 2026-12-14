@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Limits {
+    // Admission closes at this Unix second. Existing results remain readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
     pub timeout_seconds: usize,
     pub max_concurrent: usize,
     pub max_depth: usize,
@@ -18,6 +21,7 @@ pub(super) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            expires_at: None,
             timeout_seconds: 90,
             max_concurrent: 1,
             max_depth: 2,
@@ -28,8 +32,31 @@ impl Default for Limits {
     }
 }
 impl Limits {
+    pub(super) fn expired(self) -> bool {
+        self.expires_at
+            .is_some_and(|deadline| crate::seconds() >= deadline)
+    }
+    pub(super) fn dispatch(self, args: &mut Args) {
+        args.set_value("print-timeout", format!("{}s", self.timeout_seconds));
+        if let Some(end) = self.expires_at {
+            args.set_value("_consult-expires-at", end.to_string());
+        }
+    }
     pub fn overrides(self, args: &Args) -> Result<Self> {
         Ok(Self {
+            expires_at: if args.has("expires-at") {
+                Some(
+                    chrono::DateTime::parse_from_rfc3339(args.required("expires-at")?)
+                        .ok()
+                        .and_then(|date| u64::try_from(date.timestamp()).ok())
+                        .filter(|seconds| *seconds > crate::seconds())
+                        .ok_or_else(|| {
+                            Error::new(2, "--expires-at requires a future RFC3339 timestamp")
+                        })?,
+                )
+            } else {
+                None
+            },
             committed_only: args.has("committed-only"),
             allow_api: args.has("allow-api"),
             timeout_seconds: args.limit("timeout-seconds", self.timeout_seconds, 1, 3600)?,
@@ -82,7 +109,9 @@ pub(super) fn set_defaults(state: &State, args: &Args, ctx: &Context<'_>) -> Res
 #[derive(Serialize, Deserialize)]
 pub(super) struct Delivery {
     caller: String,
-    session: String,
+    #[serde(default)]
+    created_at: u64,
+    pub(super) session: String,
     parent: Option<String>,
     pub background: bool,
     queued: Option<String>,
@@ -117,7 +146,7 @@ fn address(id: &str) -> String {
     storage::hash(id.as_bytes())
 }
 
-pub(crate) fn session(args: &Args) -> Result<String> {
+fn session_id(args: &Args) -> Result<String> {
     let pi = std::env::var("OMS_AGENT").as_deref() == Ok("pi")
         || std::env::var("OMS_AGENT").as_deref() == Ok("codex")
             && std::env::var_os("OMS_CODEX_HARNESS_URL").is_some_and(|url| !url.is_empty());
@@ -149,7 +178,11 @@ pub(crate) fn session(args: &Args) -> Result<String> {
     if id.len() > 512 || id.chars().any(char::is_control) {
         return fail("invalid session id");
     }
-    Ok(address(id))
+    Ok(id.to_owned())
+}
+
+pub(crate) fn session(args: &Args) -> Result<String> {
+    Ok(address(&session_id(args)?))
 }
 impl Delivery {
     pub fn new(
@@ -170,6 +203,7 @@ impl Delivery {
         }
         Ok(Self {
             caller: caller.into(),
+            created_at: crate::seconds(),
             session,
             parent: origin
                 .and_then(|o| {
@@ -310,29 +344,212 @@ fn status(call: &Call) -> &'static str {
         None => "unsettled",
     }
 }
-pub(super) fn receipt(call: &Call) -> Output {
-    out(format!(
-        "{}\n",
-        json!({"request_id":call.request_id,"target":call.target,"status":status(call)})
-    ))
+// MCP Tasks can expose only ambient, session-bound background roots. An
+// explicit CLI label alone cannot confer custody on a stateless MCP host.
+fn task_eligible(call: &Call) -> bool {
+    call.root_attempt_id.is_none()
+        && call.kind.is_none()
+        && call.delivery.as_ref().is_some_and(|d| {
+            d.background
+                && d.created_at > 0
+                && d.session != storage::hash(b"")
+                && session(&Args::default()).is_ok_and(|s| s == d.session)
+        })
+}
+
+fn receipt_value(grant: &str, call: &Call) -> Value {
+    let time = |seconds: u64| {
+        chrono::DateTime::from_timestamp(seconds.try_into().ok()?, 0)
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    };
+    let created = call
+        .delivery
+        .as_ref()
+        .filter(|d| d.created_at > 0)
+        .and_then(|d| time(d.created_at));
+    let updated = call
+        .result
+        .as_ref()
+        .filter(|r| r.settled_at > 0)
+        .and_then(|r| time(r.settled_at));
+    json!({"request_id":call.request_id,"target":call.target,"status":status(call),
+        "grant_id":grant, "created_at":created, "updated_at":updated, "task_eligible":task_eligible(call)})
+}
+pub(super) fn receipt(grant: &str, call: &Call) -> Output {
+    out(format!("{}\n", receipt_value(grant, call)))
 }
 pub(super) fn project(grant: &Grant, session: &str) -> Value {
+    let awareness = !matches!(
+        std::env::var("OMS_COLLABORATION_AWARENESS").as_deref(),
+        Ok("0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF")
+    );
     let mut ready = Vec::new();
+    let mut unread = 0;
     let hash = address(session);
-    let calls = grant.calls.iter().map(|c| {
+    let held = grant.held_returns().len();
+    let remaining = if grant.enabled && !grant.limits.expired() {
+        grant.max_calls.saturating_sub(grant.calls.len() + held)
+    } else {
+        0
+    };
+    let calls = grant.calls.iter().filter(|c| {
+        session.is_empty() || c.delivery.as_ref().is_some_and(|d| d.session == hash)
+    }).map(|c| {
         let d = c.delivery.as_ref();
-        if grant.enabled && !session.is_empty() && c.result.is_some()
-            && d.is_some_and(|d| d.background && !d.acknowledged && !d.dismissed && d.session == hash) {
-            ready.push(&c.request_id);
+        if grant.enabled && c.result.is_some()
+            && let Some(d) = d.filter(|d| d.background && !d.acknowledged) {
+            if status(c) == "done" {
+                unread += 1;
+            }
+            if !session.is_empty() && !d.dismissed {
+                ready.push(&c.request_id);
+            }
         }
         json!({"request_id":c.request_id,"caller":d.map(|d|&d.caller),"target":c.target,
           "parent":d.and_then(|d|d.parent.as_ref()),"status":status(c),"background":d.is_some_and(|d|d.background),"acknowledged":d.is_some_and(|d|d.acknowledged),"dismissed":d.is_some_and(|d|d.dismissed)})
     }).collect::<Vec<_>>();
-    json!({"enabled":grant.enabled,"available":if grant.enabled{grant.max_calls.saturating_sub(grant.calls.len()+grant.held_returns().len())}else{0},
+    json!({"enabled":grant.enabled,"available":remaining,"remaining":remaining,"heldReturns":held,"unread":unread,
+        "noticeScope":storage::hash(grant.id.as_bytes()), "awareness":awareness,
         "pending":pending(grant),"sessionPending":if session.is_empty(){0}else{pending_for(grant,Some(&hash))},
         "calls":calls,"ready":ready,
         "cooldownSeconds":grant.limits.cooldown_seconds,"limits":grant.limits})
 }
+// Status has no authority. Local capability checks and hook memory reads
+// belong on explicit status / panel reads, never the hot tool callback path.
+pub(super) fn report(repo: &Path, grant: &Grant, args: Option<&Args>) -> Value {
+    // Panel reads request the checkout graph. A conflicting identity must
+    // never widen a requested session view to that aggregate.
+    let sid = args.map_or_else(|| Ok(String::new()), session_id);
+    let mut reasons = Vec::new();
+    let mismatch = sid.is_err();
+    let sid = sid.unwrap_or_default();
+    let mut view = project(grant, &sid);
+    if mismatch {
+        reasons.push("session_identity_mismatch");
+        view["calls"] = json!([]);
+        view["unread"] = Value::Null;
+        view["sessionPending"] = Value::Null;
+        view["inboxScope"] = json!("unavailable");
+    } else {
+        view["inboxScope"] = json!(if sid.is_empty() {
+            "checkout"
+        } else {
+            "session"
+        });
+    }
+    if !grant.enabled {
+        reasons.push(if grant.id.is_empty() {
+            "grant_not_configured"
+        } else {
+            "grant_revoked"
+        });
+    } else {
+        if grant.limits.expired() {
+            reasons.push("grant_expired");
+        } else if view["remaining"] == 0 {
+            reasons.push(if grant.calls.len() >= grant.max_calls {
+                "budget_exhausted"
+            } else {
+                "budget_reserved_for_returns"
+            });
+        }
+        if view["pending"]
+            .as_u64()
+            .is_some_and(|n| n >= grant.limits.max_concurrent as u64)
+        {
+            reasons.push("concurrency_limit_reached");
+        }
+        if grant.calls.iter().any(interrupted) {
+            reasons.push("outcome_unknown");
+        }
+        // Lost runners still reserve checkout capacity. There is no
+        // evidence that their answer is coming.
+        if view["calls"].as_array().is_some_and(|calls| {
+            calls.iter().any(|call| {
+                matches!(
+                    call["status"].as_str(),
+                    Some("queued" | "running" | "cancelling" | "unsettled")
+                )
+            })
+        }) {
+            reasons.push("result_pending");
+        }
+        if view["unread"].as_u64().is_some_and(|n| n > 0) {
+            reasons.push("result_ready_unread");
+        }
+        let caller = peer::detect_caller();
+        let health = crate::providers::consultation_health(repo);
+        let mut eligible = 0;
+        let mut routes = Vec::new();
+        for raw in &grant.targets {
+            let (usable, reason) = if caller.is_err() {
+                (false, Some("requester_unavailable"))
+            } else if caller
+                .as_ref()
+                .is_ok_and(|name| name.as_deref() == raw.split(':').next())
+            {
+                (false, Some("same_provider"))
+            } else if let Some(code) = refusal(grant.limits, raw) {
+                (false, Some(code))
+            } else {
+                health(raw)
+            };
+            eligible += usize::from(usable);
+            routes.push(reason);
+        }
+        if eligible == 0 {
+            reasons.push("no_eligible_peer");
+        }
+        for reason in routes.iter().flatten() {
+            if !reasons.contains(reason) && (*reason != "same_provider" || eligible == 0) {
+                reasons.push(reason);
+            }
+        }
+        view["eligibleTargets"] = json!(eligible);
+        view["targetReasons"] = json!(routes);
+        if view["awareness"] == false {
+            reasons.push("awareness_disabled");
+        } else if !sid.is_empty() {
+            let path = Path::new(".oms/hooks/sessions").join(format!(
+                "{}.collaboration.json",
+                &storage::hash(sid.as_bytes())[..32]
+            ));
+            let memory = storage::root(repo).ok().and_then(|r| {
+                r.read_no_follow_retrying(
+                    &path,
+                    oms_safe_fs::ByteReadOptions {
+                        missing_ok: true,
+                        max_bytes: 8192,
+                    },
+                )
+                .ok()
+            });
+            match memory.as_deref() {
+                Some([]) => reasons.push("no_opportunity_observed"),
+                Some(bytes) if let Ok(state) = serde_json::from_slice::<Value>(bytes) => {
+                    if state["last_opportunity"] == "" {
+                        reasons.push("no_opportunity_observed");
+                    }
+                    if state["deferred_boundary"] == true && !state["deferred"].is_null() {
+                        reasons.push("unsupported_host_event");
+                    }
+                    if let Some(last) = state["last_nudge"].as_u64() {
+                        let remaining = (grant.limits.cooldown_seconds as u64)
+                            .saturating_sub(crate::seconds().saturating_sub(last));
+                        view["cooldownRemainingSeconds"] = json!(remaining);
+                        if remaining > 0 {
+                            reasons.push("cooldown_active");
+                        }
+                    }
+                }
+                _ => reasons.push("awareness_unknown"),
+            }
+        }
+    }
+    view["reasons"] = json!(reasons);
+    view
+}
+
 fn relay_path(digest: &str) -> PathBuf {
     Path::new(".oms/hooks/relay").join(format!("delegate-{digest}.json"))
 }
@@ -398,6 +615,7 @@ fn delegated(repo: &Path, session: &str) -> Vec<String> {
 /// Empty session IDs never receive notices. No prompt or result bytes escape.
 pub fn collaboration(repo: &Path, session: &str) -> Value {
     let mut projection = match State::for_repo(repo).and_then(|s| s.read()) {
+        Ok(grant) if session.is_empty() => report(repo, &grant, None),
         Ok(grant) => project(&grant, session),
         Err(_) => Value::Null,
     };
@@ -450,36 +668,37 @@ pub(super) fn prior<'a>(
 
 // An explicit native account is not consent to switch to an API credential.
 // Local CLI configuration and billing remain under the operator's control.
+fn refusal(limits: Limits, target: &str) -> Option<&'static str> {
+    let provider = target.split(':').next().unwrap_or_default();
+    // A grant requires an exact pin and a typed response, unavailable on ACP.
+    if !matches!(crate::providers::acp_selected(provider), Ok(false)) {
+        return Some("model_or_effort_unsupported");
+    }
+    match provider {
+        "codex" | "claude" | "antigravity" => (!limits.allow_api
+            && oms_scrub::provider_env::billing_overrides(provider)
+                .iter()
+                .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty() && v != "0")))
+        .then_some("billing_not_authorized"),
+        "pi" => (!limits.allow_api).then_some("billing_not_authorized"),
+        _ => Some("provider_unavailable"),
+    }
+}
+
 pub(super) fn preflight(limits: Limits, target: &str) -> Result<()> {
-    // Grants require an exact model and a typed result, both unavailable
-    // on ACP. Check before charging and again before claiming a queued call.
-    let provider = target.split(':').next();
-    if crate::providers::acp_selected(provider.unwrap_or_default())? {
-        return fail("automatic consultation requires a model pin unavailable over ACP");
+    if limits.expired() {
+        return fail("automatic consultation grant expired");
     }
-    let keys: &[&str] = match provider {
-        Some("codex") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
-        Some("claude") => &[
-            "ANTHROPIC_API_KEY",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
-        ],
-        Some("antigravity") => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-        Some("pi") if limits.allow_api => &[],
-        Some("pi") => {
-            return fail("automatic Pi consultation requires operator consent for API billing");
+    match refusal(limits, target) {
+        None => Ok(()),
+        Some("billing_not_authorized") => {
+            fail("automatic consultation with API billing requires operator consent")
         }
-        _ => return fail("unknown consultation provider"),
-    };
-    if !limits.allow_api
-        && keys
-            .iter()
-            .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty() && v != "0"))
-    {
-        return fail("automatic consultation with API billing requires operator consent");
+        Some("model_or_effort_unsupported") => {
+            fail("automatic consultation requires a model pin unavailable over ACP")
+        }
+        Some(_) => fail("unknown consultation provider"),
     }
-    Ok(())
 }
 
 fn recent_target<'a>(grant: &'a Grant, session: &str, task: &str) -> Option<&'a str> {
@@ -521,13 +740,11 @@ pub(super) fn select(
                 .is_none_or(|r| Target::parse(raw).is_ok_and(|t| t.matches_selection(r)))
             && pinned.is_none_or(|c| c.target == **raw)
     });
-    let target = if let Some(args) = request.filter(|_| pinned.is_none()) {
+    let target = if let Some(args) = request {
         let mut eligible: Vec<_> = candidates
             .filter(|raw| preflight(grant.limits, raw).is_ok())
             .collect();
-        if eligible.len() < 2 {
-            eligible.first().copied()
-        } else {
+        if eligible.len() > 1 {
             // Break equal health/quota ties without loading transcripts or
             // inferring a task type from prose. Grant order is the final tie.
             let prefer = std::env::var("OMS_CONSULT_PROVIDER").ok();
@@ -539,8 +756,8 @@ pub(super) fn select(
                     prior != Some(t.as_str()),
                 )
             });
-            crate::providers::preferred_consultation(repo, &eligible)
         }
+        crate::providers::preferred_consultation(repo, &eligible)
     } else {
         candidates.into_iter().next()
     };
@@ -553,7 +770,7 @@ fn cancelled() -> Settlement {
     Settlement {
         refused_operation: None,
         attempt_id: String::new(),
-        settled_at: unix_seconds(),
+        settled_at: crate::seconds(),
         code: 130,
         text: "consultation cancelled".into(),
     }
@@ -565,7 +782,27 @@ pub(super) fn receive(
     context: &Context<'_>,
 ) -> Result<Output> {
     let id = args.required("request-id")?;
-    let snapshot = state.read()?;
+    let task = args.has("mcp-task");
+    let status_only = task && !args.has("cancel") && !args.has("result");
+    let snapshot = if task && !args.has("cancel") {
+        inspect(state)?
+    } else {
+        state.read()?
+    };
+    if task {
+        let pin = args.required("mcp-task")?;
+        let call = snapshot
+            .calls
+            .iter()
+            .find(|c| snapshot.id == pin && c.request_id == id && task_eligible(c))
+            .ok_or_else(|| Error::new(2, "no matching consultation task for this session"))?;
+        if status_only
+            || args.has("result")
+                && (call.result.is_none() || !snapshot.enabled && status(call) != "done")
+        {
+            return Ok(receipt(pin, call));
+        }
+    }
     let bound = !args.has("cancel")
         && snapshot
             .calls
@@ -585,8 +822,8 @@ pub(super) fn receive(
             .find(|c| c.request_id == id && c.delivery.as_ref().is_some_and(|d| d.background))
             .ok_or_else(|| Error::new(2, "no matching background request"))?;
         recipient(call, args)?;
-        if interrupted(call) {
-            return Ok(receipt(call));
+        if interrupted(call) || task && args.has("cancel") && call.result.is_some() {
+            return Ok(receipt(&grant.id, call));
         }
         let d = call.delivery.as_mut().unwrap();
         if args.has("cancel") {
@@ -597,13 +834,13 @@ pub(super) fn receive(
                     call.result = Some(cancelled());
                 }
             }
-            return Ok(receipt(call));
+            return Ok(receipt(&grant.id, call));
         }
         if !grant.enabled {
             return fail("consultation grant disabled");
         }
         let Some(result) = call.result.as_ref() else {
-            return Ok(receipt(call));
+            return Ok(receipt(&grant.id, call));
         };
         if result.code == 0 {
             result.validate_answer()?;
@@ -617,6 +854,13 @@ pub(super) fn receive(
             }
         }
         d.acknowledged = true;
+        if task {
+            let mut payload = receipt_value(&grant.id, call);
+            if result.code == 0 {
+                payload["text"] = json!(result.text);
+            }
+            return Ok(out(format!("{payload}\n")));
+        }
         Ok(render(result))
     })
 }
@@ -655,6 +899,7 @@ pub(super) fn resume(
             safety::outbound_prompt(question.as_bytes())?;
             let mut dispatch = Args::default();
             dispatch.set_value("_consult-request-id", id);
+            dispatch.set_value("_consult-scope", &d.session);
             if grant.limits.committed_only {
                 let commit = d
                     .commit
@@ -670,10 +915,7 @@ pub(super) fn resume(
                 dispatch.set_value("_consult-plan", &call.plan_id);
                 dispatch.set_value("_consult-task-sha", &call.task_sha256);
             }
-            dispatch.set_value(
-                "print-timeout",
-                format!("{}s", grant.limits.timeout_seconds),
-            );
+            grant.limits.dispatch(&mut dispatch);
             Ok((
                 call.target.clone(),
                 question,
@@ -788,13 +1030,13 @@ pub(super) fn resume(
                 invoked.unwrap_or_else(|error| Settlement {
                     refused_operation: None,
                     attempt_id: String::new(),
-                    settled_at: unix_seconds(),
+                    settled_at: crate::seconds(),
                     code: error.code,
                     text: "peer returned no usable answer".into(),
                 })
             },
         );
-        Ok(receipt(call))
+        Ok(receipt(&grant.id, call))
     })
 }
 
@@ -841,7 +1083,7 @@ mod tests {
                 "claude",
                 Some(query),
                 pin,
-                Some(&Args::default()),
+                None, // Match the grant shape independently of installed accounts.
             )
         };
         assert_eq!(find("codex:account=work", None).unwrap(), grant.targets[1]);
@@ -881,7 +1123,7 @@ mod tests {
                 "claude",
                 None,
                 None,
-                Some(&Args::default())
+                None
             )
             .unwrap(),
             grant.targets[2]
@@ -907,6 +1149,19 @@ mod tests {
             max_calls: 1,
             ..Default::default()
         };
+        let mut expiry = Args::default();
+        expiry.set_value("expires-at", "2000-01-01T00:00:00Z");
+        assert!(grant.limits.overrides(&expiry).is_err());
+        expiry.set_value("expires-at", "2300-01-01T00:00:00Z");
+        grant.limits = grant.limits.overrides(&expiry).unwrap();
+        assert!(grant.admit(None).is_ok());
+        grant.limits.expires_at = Some(crate::seconds());
+        assert!(grant.admit(None).is_err());
+        assert!(preflight(grant.limits, "claude").is_err());
+        let view = report(&repo, &grant, None);
+        assert_eq!(view["remaining"], 0);
+        assert_eq!(view["reasons"][0], "grant_expired");
+        grant.limits = Limits::default();
         let mut call: Call = serde_json::from_value(json!({
             "request_id":id, "fingerprint":"f", "target":"codex",
             "task_id":"", "plan_id":"", "task_sha256":""
@@ -931,6 +1186,10 @@ mod tests {
         grant.calls[0].delivery.as_mut().unwrap().queued.take();
         observe_interrupted(&state, &mut grant);
         assert_eq!(status(&grant.calls[0]), "running");
+        grant.calls[0].delivery.as_mut().unwrap().cancelled = true;
+        assert_eq!(status(&grant.calls[0]), "cancelling");
+        assert!(active(&grant.calls[0]));
+        grant.calls[0].delivery.as_mut().unwrap().cancelled = false;
         state
             .update(&stop, |g| {
                 *g = grant;
@@ -944,6 +1203,11 @@ mod tests {
         assert!(!interrupted(&state.read().unwrap().calls[0]));
         observe_interrupted(&state, &mut grant);
         assert_eq!(status(&grant.calls[0]), "unknown");
+        let view = report(&repo, &grant, None);
+        assert_eq!(view["pending"], 1);
+        let reasons = view["reasons"].as_array().unwrap();
+        assert!(reasons.iter().any(|r| r == "outcome_unknown"));
+        assert!(!reasons.iter().any(|r| r == "result_pending"));
         assert!(!queued(&grant.calls[0]));
         assert!(grant.admit(None).is_err());
         revoke(&state, &mut grant);

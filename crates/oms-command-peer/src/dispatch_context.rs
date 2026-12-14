@@ -86,9 +86,24 @@ impl DispatchContext {
         values
     }
 
+    // Use the same opaque session address as the durable inbox, including
+    // detached calls, without putting session IDs or goal text in the ledger.
+    pub(crate) fn trace_scope(&self, refs: &mut V, address: &str) {
+        if !address.is_empty() && address != crate::storage::hash(b"") {
+            let goal = read("OMS_GOAL_ID").unwrap_or_else(|| self.task_id.clone());
+            refs.set(
+                "trace_scope",
+                crate::storage::hash(format!("{address}\0{goal}").as_bytes()),
+            );
+        }
+    }
+
     fn selected_refs(&self, refs: &mut V, route: &providers::Route) {
         if let Ok(Some(caller)) = crate::peer::detect_caller() {
             refs.set("caller_provider", caller);
+        }
+        if let Ok(address) = crate::auto_consult::background::session(&Default::default()) {
+            self.trace_scope(refs, &address);
         }
         refs.set("panel_model", route.model.as_str());
         if let Some(room) = &self.room_id {

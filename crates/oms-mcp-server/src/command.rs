@@ -161,6 +161,7 @@ impl CommandRequest<'_> {
     pub fn is_consultation_action(&self) -> bool {
         matches!(self.args, [verb, action, rest @ ..]
             if verb == "consult" && (matches!(action.to_str(), Some("--auto-status" | "--result" | "--cancel"))
+                || action.to_str().is_some_and(|s| s.starts_with("--mcp-task="))
                 || action == "--auto" && rest.iter().any(|arg|arg=="--async")))
     }
 }

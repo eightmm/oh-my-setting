@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-pub(crate) const HELP: &str = "Usage: oms run capsule run [--note TEXT] [--config PATH]... [--output PATH]... [--seed N]... [--data NAME]... [--metrics PATH] [--no-ledger] [--ledger PATH] -- COMMAND...\n       oms run capsule list [N] [--json]\n       oms run capsule show ID [--ro-crate]\n       oms run capsule reproduce|verify ID\n       oms run capsule whence FILE\nCapsules are local provenance, never reproduction evidence. Commands execute once.\n--ro-crate prints RO-Crate 1.3 metadata (Process Run Crate 0.6 when the executable and exit code are recorded). Save it as ro-crate-metadata.json in the bundle directory (.oms/runs/ID/ by default).\n";
+pub(crate) const HELP: &str = "Usage: oms run capsule run [--note TEXT] [--config PATH]... [--output PATH]... [--seed N]... [--data NAME]... [--metrics PATH] [--no-ledger] [--ledger PATH] -- COMMAND...\n       oms run capsule list [N] [--json]\n       oms run capsule show ID [--ro-crate]\n       oms run capsule reproduce|verify ID\n       oms run capsule whence FILE\nCapsules are local provenance, never reproduction evidence. Commands execute once.\n--ro-crate prints RO-Crate 1.3 metadata (Process Run Crate 0.6 when the executable and outcome are known and successful outputs have recorded hashes). Save it as ro-crate-metadata.json in the bundle directory (.oms/runs/ID/ by default).\n";
 
 pub(crate) fn directory(ctx: &Context<'_>) -> std::path::PathBuf {
     std::env::var_os("OMS_RUNS_DIR")
@@ -1112,7 +1112,11 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
         parts.push(name.to_owned());
         entities.push(file);
     }
-    let mut inputs = Vec::new();
+    let mut inputs = parts
+        .iter()
+        .filter(|id| id.starts_with("env.") || *id == "uncommitted.diff")
+        .cloned()
+        .collect::<Vec<_>>();
     for (i, row) in cap.get("configs").array().unwrap_or(&[]).iter().enumerate() {
         if row.text("path").is_empty() {
             continue;
@@ -1142,8 +1146,12 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
         .filter(|p| *p == "output.log")
         .cloned()
         .collect();
+    let mut complete = cap.get("outputs").array().is_ok();
     for (i, row) in cap.get("outputs").array().unwrap_or(&[]).iter().enumerate() {
+        complete &=
+            matches!(row.get("hashed"), Value::Bool(true)) && json::hex(row.text("sha256"), 64);
         if !matches!(row.get("exists"), Value::Bool(true)) || row.text("path").is_empty() {
+            complete = false;
             continue;
         }
         let mut file = local_file(&format!("#output-{i}"), row.text("path"));
@@ -1213,7 +1221,18 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
         let argv = command.into_iter().map(quote).collect::<Vec<_>>();
         action.set("description", string(argv.join(" ")))?;
     }
-    if exit.is_some() && action.opt("instrument").is_some() {
+    // Successful exit alone does not establish that the declared outputs were captured.
+    if let Some(code) = exit {
+        entities.push(object([
+            ("@id", string("#exit")),
+            ("@type", string("PropertyValue")),
+            ("name", string("exit status")),
+            ("value", number(code)),
+        ]));
+        outputs.push("#exit".into());
+    }
+    let outcome = exit.filter(|c| *c != 0 || complete);
+    if outcome.is_some() && action.opt("instrument").is_some() {
         root.set("conformsTo", reference(PROCESS_RUN_CRATE))?;
         entities.push(object([
             ("@id", string(PROCESS_RUN_CRATE)),
@@ -1226,6 +1245,7 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
     // or the working tree had uncommitted changes.
     let commit = cap.get("git").text("commit_full");
     if json::hex(commit, 40) || json::hex(commit, 64) {
+        inputs.push("#source".into());
         root.set(
             "mentions",
             Value::Array(vec![reference(&action_id), reference("#source")]),
@@ -1246,7 +1266,7 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
     if let Some(value) = references(&outputs) {
         action.set("result", value)?;
     }
-    if let Some(code) = exit {
+    if let Some(code) = outcome {
         let status = if code == 0 { "Completed" } else { "Failed" };
         action.set(
             "actionStatus",
@@ -1364,10 +1384,7 @@ mod tests {
         assert_eq!(root.text("description"), "baseline sweep");
         assert_eq!(root.text("datePublished"), "2026-12-14T01:02:03Z");
         assert!(!root.text("name").is_empty() && !root.text("license").is_empty());
-        assert_eq!(
-            root.get("conformsTo"),
-            &reference("https://w3id.org/ro/wfrun/process/0.6")
-        );
+        assert!(root.opt("conformsTo").is_none());
         assert_eq!(
             root.get("hasPart"),
             &refs(&[
@@ -1381,7 +1398,25 @@ mod tests {
             root.get("mentions"),
             &refs(&["#capsule-20261214T010203Z-0123456789ab", "#source"])
         );
-        let profile = at("https://w3id.org/ro/wfrun/process/0.6");
+        let mut captured = full();
+        captured
+            .set(
+                "outputs",
+                Value::Array(vec![captured.get("outputs").array().unwrap()[0].clone()]),
+            )
+            .unwrap();
+        let success = ro_crate(&captured, &capsule_sha, &FILES).unwrap();
+        assert_eq!(
+            entity(&success, "./").unwrap().get("conformsTo"),
+            &reference(PROCESS_RUN_CRATE)
+        );
+        assert_eq!(
+            entity(&success, "#capsule-20261214T010203Z-0123456789ab")
+                .unwrap()
+                .get("actionStatus"),
+            &reference("http://schema.org/CompletedActionStatus")
+        );
+        let profile = entity(&success, PROCESS_RUN_CRATE).unwrap();
         assert_eq!(
             profile.get("@type").strings().unwrap(),
             ["CreativeWork", "Profile"]
@@ -1432,16 +1467,23 @@ mod tests {
         assert_eq!(source.text("@type"), "SoftwareSourceCode");
         assert_eq!(source.text("version"), "b".repeat(40));
         assert!(action.opt("agent").is_none() && entity(&out, "#agent").is_none());
-        assert_eq!(action.get("object"), &refs(&["#config-0", "#seed-0"]));
+        assert_eq!(
+            action.get("object"),
+            &refs(&[
+                "uncommitted.diff",
+                "env.freeze.txt",
+                "#config-0",
+                "#seed-0",
+                "#source"
+            ])
+        );
         assert_eq!(at("#seed-0").text("value"), "7");
         assert_eq!(
             action.get("result"),
-            &refs(&["output.log", "#output-0", "#output-2"])
+            &refs(&["output.log", "#output-0", "#output-2", "#exit"])
         );
-        assert_eq!(
-            action.get("actionStatus"),
-            &reference("http://schema.org/CompletedActionStatus")
-        );
+        assert!(action.opt("actionStatus").is_none());
+        assert!(at("#exit").get("value").is_int(0));
         assert!(action.opt("error").is_none());
 
         let text = text_of(&out);
@@ -1462,7 +1504,7 @@ mod tests {
         assert_eq!(root.get("hasPart"), &reference("capsule.json"));
         assert!(!root.text("description").is_empty());
         let action = entity(&out, "#capsule-x1").unwrap();
-        for key in ["endTime", "object", "result", "description", "instrument"] {
+        for key in ["endTime", "object", "description", "instrument"] {
             assert!(action.opt(key).is_none(), "unrecorded {key} was emitted");
         }
         assert_eq!(
@@ -1496,6 +1538,27 @@ mod tests {
                 .is_none()
         );
         assert_eq!(entity(&out, "#program").unwrap().text("name"), "/bin/bash");
+
+        external
+            .set("result", parse(serde_json::json!({"exit": 0})))
+            .unwrap();
+        for inventoried in [false, true] {
+            if inventoried {
+                external.set("outputs", Value::Array(vec![])).unwrap();
+            }
+            let out = ro_crate(&external, "", &[]).unwrap();
+            assert_eq!(
+                entity(&out, "./").unwrap().opt("conformsTo").is_some(),
+                inventoried
+            );
+            assert_eq!(
+                entity(&out, "#capsule-x1")
+                    .unwrap()
+                    .opt("actionStatus")
+                    .is_some(),
+                inventoried
+            );
+        }
 
         let mut undated = sparse.clone();
         undated.remove("ts");

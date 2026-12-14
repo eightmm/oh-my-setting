@@ -3398,6 +3398,9 @@ fn frame_with_capacity(
     let mut optional = Vec::new();
     if !stale && report["collection"]["pending"] != true && goal_first {
         let view = &report["collaboration"];
+        if let Some(status) = view["statusLine"].as_str() {
+            optional.push(clip(status, columns));
+        }
         let calls = rows(&view["calls"])
             .iter()
             .map(|v| (v, "target", "status", "consult"));
@@ -9465,6 +9468,7 @@ mod tests {
     #[test]
     fn repository_peer_graph_needs_no_room_or_plan_and_never_paints_stale_rows() {
         let mut report = json!({"collection":{"ok":true},"collaboration":{
+           "statusLine":"Peer · 0 left · 1 unread · budget exhausted",
            "calls":[{"caller":"codex","target":"claude","status":"running","label":"private"},
                 {"caller":"codex","target":"claude","status":"done","parent":"link","acknowledged":true}],
            "sessions":[{"id":"source","provider":"codex","harness":"codex","model":"sample","state":"working"}],
@@ -9480,7 +9484,8 @@ mod tests {
             "{shown}"
         );
         assert!(
-            shown.contains("verification · delivered")
+            shown.contains("Peer · 0 left · 1 unread · budget exhausted")
+                && shown.contains("verification · delivered")
                 && !shown.contains("private")
                 && shown.contains("Session · Codex · working · launch sample")
                 && shown.contains("done · received · follow-up"),

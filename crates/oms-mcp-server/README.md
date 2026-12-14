@@ -155,6 +155,14 @@ or cancellation grants. No latency, physical-disk or HPC performance claim is ma
 | `tasks/update` | Empty acknowledgement for a known task with an `inputResponses` object; no input is ever requested, so every key is ignored |
 | `tasks/cancel` | Capability and task ancestry checks; an idempotent durable receipt for a supervised working task; a terminal or unsupervised task is acknowledged without one; same handle branch and 1829–1854 |
 
+With `OMS_MCP_TASKS_EXTENSION=1`, a modern client advertising the extension
+on its request may receive a task for a same-checkout `oms_peer_start` with
+`kind=auto`. The native host binds the checkout grant and request ID to the
+originating session. A delivery label alone cannot enable this path.
+A terminal `tasks/get` delivers and acknowledges the answer. Cancellation
+acknowledges the request and leaves terminal notices intact. See the
+[protocol contract](../../docs/NATIVE-PROTOCOLS.md) for state mapping and fallback.
+
 `tasks/result` returns method-not-found; task results are in `tasks/get.result`.
 2026-07-28 needs no handshake and per-request metadata wins over the session;
 2025-11-25, 2025-06-18 and 2025-03-26 retain their result shapes. Unknown named revisions

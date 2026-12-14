@@ -269,6 +269,13 @@ pub(crate) fn run(argv: &[OsString], ctx: &Context<'_>) -> Result<Output> {
     if crate::providers::acp_selected(&target.provider)? {
         return fail("ACP transport is read-only");
     }
+    // Keep legacy unbound receipts readable, but never create a shared
+    // anonymous inbox for a new background write.
+    if owner == storage::hash(b"") {
+        return fail(
+            "set OMS_SESSION_ID before submitting a background delegation without a native session ID",
+        );
+    }
     let meta = json!({"schema":1,"operation":op,"kind":"delegate","targets":[target.provider],
         "started_at":now(),"session":owner,"digest":pin,"answer_storage":"operation","cancellation_supported":true});
     let submitter = format!("{}\n", std::process::id()).into_bytes();

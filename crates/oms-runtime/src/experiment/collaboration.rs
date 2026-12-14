@@ -7,7 +7,27 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const AXIS: &str = "native_collaboration";
 const ARMS: [&str; 4] = ["A", "B", "C", "D"];
+// Provider counters overlap (e.g. cached input). Sum a dimension across
+// providers only with complete coverage, never add dimensions to infer a bill.
+const COUNTERS: [&str; 6] = [
+    "physical_ms",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+];
+const OBSERVED: [&str; 5] = [
+    "collaboration_reinstructions",
+    "duplicate_executions",
+    "runtime_overhead_ms",
+    "peer_submit_ms",
+    "peer_result_ms",
+];
 const METRICS: &[&str] = &[
+    "verified_task_success",
+    "result_utilization_rate",
+    "useful_evidence_rate",
     "task_success",
     "verification",
     "regression",
@@ -30,6 +50,8 @@ const METRICS: &[&str] = &[
     "opportunity_applied_rate",
     "after_30m_task_success",
     "after_2h_task_success",
+    "after_30m_verified_task_success",
+    "after_2h_verified_task_success",
 ];
 
 fn count(value: &Value) -> Result<u64> {
@@ -59,6 +81,18 @@ pub(super) fn validate_fixture(raw: &Value) -> Result<()> {
         "invalid native collaboration fixture",
     )?;
     let c = f.get("controls");
+    if let Some(phase) = c.opt("phase") {
+        require(
+            matches!(phase.str()?, "smoke" | "held_out"),
+            "invalid study phase",
+        )?;
+        if phase.str()? == "held_out" {
+            require(
+                hex(c.text("smoke_report_digest"), 64),
+                "held-out runs require a smoke report digest",
+            )?;
+        }
+    }
     for name in [
         "task_digest",
         "scope_digest",
@@ -88,6 +122,9 @@ pub(super) fn validate_fixture(raw: &Value) -> Result<()> {
         require(count(caps.get(key))? > 0, format!("invalid cap {key}"))?;
     }
     amount(caps.get("cost_usd"))?;
+    if let Some(cap) = caps.opt("physical_ms") {
+        require(count(cap)? > 0, "invalid physical time cap")?;
+    }
     Ok(())
 }
 
@@ -103,6 +140,7 @@ struct Window {
     called: usize,
     applied: usize,
     external: usize,
+    peers: usize,
 }
 
 fn peer_metrics(
@@ -148,10 +186,15 @@ fn peer_metrics(
     };
     let mut providers_known = true;
     let mut timing_known = true;
+    let mut starts_known = true;
     let mut useful = 0;
     let mut unnecessary = 0;
+    let mut evidence = 0;
+    let mut used = 0;
+    let mut usage_known = true;
     let mut resolved = 0u128;
-    let mut latest_starts = Vec::with_capacity(calls.len());
+    let mut usable = Vec::new();
+    let mut unused = Vec::new();
     for call in calls {
         match call.text("quality") {
             "useful" => useful += 1,
@@ -159,7 +202,25 @@ fn peer_metrics(
             "unknown" => (),
             _ => return Err(error("invalid peer assessment")),
         }
-        resolved += u128::from(count(call.get("resolved_blockers"))?);
+        let blockers = count(call.get("resolved_blockers"))?;
+        resolved += u128::from(blockers);
+        match call.get("result_used") {
+            Value::Bool(applied) => used += usize::from(*applied),
+            Value::Null => usage_known = false,
+            _ => return Err(error("invalid result utilization")),
+        }
+        if call.opt("evidence_sha256").is_some() || call.opt("basis").is_some() {
+            require(
+                hex(call.text("evidence_sha256"), 64)
+                    && match call.text("basis") {
+                        "blocker" => blockers > 0,
+                        "verification" | "hypothesis" | "completion" => true,
+                        _ => false,
+                    },
+                "invalid peer evidence",
+            )?;
+            evidence += usize::from(call.text("quality") == "useful");
+        }
         // A delayed peer request can start in a different window from the
         // opportunity that prompted it. Never substitute the opportunity time.
         let second = match call.get("second") {
@@ -169,7 +230,17 @@ fn peer_metrics(
         require(second.is_none_or(|t| t <= end), "peer call outside session")?;
         // An unknown start could follow any opportunity in this run. Never
         // assign it to a measured time window.
-        latest_starts.push(second.unwrap_or(end));
+        if matches!(call.get("result_used"), Value::Bool(false)) {
+            unused.push(second.unwrap_or(end));
+        } else {
+            usable.push(second.unwrap_or(end));
+        }
+        if let Some(t) = second {
+            for (window, hit) in windows.iter_mut().zip(include(t)) {
+                window.peers += usize::from(hit);
+            }
+        }
+        starts_known &= second.is_some();
         if call.get("provider") == &Value::Null {
             providers_known = false;
             continue;
@@ -201,7 +272,11 @@ fn peer_metrics(
     if providers_known {
         out.set("external_calls", number(all.external))?;
     }
+    if usage_known {
+        out.set("result_utilization_rate", rate(used, calls.len()))?;
+    }
     if useful + unnecessary == calls.len() {
+        out.set("useful_evidence_rate", rate(evidence, useful))?;
         out.set("useful_rate", rate(useful, calls.len()))?;
         out.set("unnecessary_rate", rate(unnecessary, calls.len()))?;
     }
@@ -216,7 +291,7 @@ fn peer_metrics(
             "invalid opportunity state",
         )?;
         if state != "local" {
-            triggered.push(t);
+            triggered.push((t, state == "applied"));
         }
         for (window, _) in std::iter::once((&mut all, true))
             .chain(windows.iter_mut().zip(include(t)))
@@ -227,19 +302,22 @@ fn peer_metrics(
             window.applied += usize::from(state == "applied");
         }
     }
-    // Match the latest opportunities first. This establishes that distinct
-    // calls at or after each event are possible without inferring attribution.
-    latest_starts.sort_unstable();
+    // Check feasibility without inferring attribution. Latest opportunities have
+    // the fewest candidates. Preserve usable results for applied opportunities
+    // whenever a call known to be unused can satisfy a plain call instead.
+    usable.sort_unstable();
+    unused.sort_unstable();
     triggered.sort_unstable();
-    require(
-        triggered.len() <= latest_starts.len()
-            && triggered
-                .iter()
-                .rev()
-                .zip(latest_starts.iter().rev())
-                .all(|(event, start)| event <= start),
-        "opportunity without a peer call at or after the event",
-    )?;
+    for (event, applied) in triggered.into_iter().rev() {
+        if !applied && unused.last().is_some_and(|t| *t >= event) {
+            unused.pop();
+        } else {
+            require(
+                usable.pop().is_some_and(|t| t >= event),
+                "opportunity without a compatible peer call at or after the event",
+            )?;
+        }
+    }
     out.set("opportunities", number(all.opportunities))?;
     out.set("opportunity_call_rate", rate(all.called, all.opportunities))?;
     out.set(
@@ -261,14 +339,18 @@ fn peer_metrics(
         )?;
         if observed {
             out.set(&format!("{name}_opportunities"), number(w.opportunities))?;
+            if starts_known {
+                out.set(&format!("{name}_peer_calls"), number(w.peers))?;
+            }
             if providers_known && timing_known {
                 out.set(&format!("{name}_external_calls"), number(w.external))?;
             }
             if name.starts_with("after_") {
-                out.set(
-                    &format!("{name}_task_success"),
-                    out.get("task_success").clone(),
-                )?;
+                for metric in ["task_success", "verified_task_success"] {
+                    if let Some(value) = out.opt(metric) {
+                        out.set(&format!("{name}_{metric}"), value.clone())?;
+                    }
+                }
             }
         }
     }
@@ -287,6 +369,16 @@ fn measurements(row: &Value, enabled: bool, caps: &Value) -> Result<Option<Value
             Value::Null => (),
             _ => return Err(error("expected boolean or unknown outcome")),
         }
+    }
+    if let (Value::Bool(verified), Value::Bool(regression)) =
+        (m.get("verification"), m.get("regression"))
+    {
+        out.set(
+            "verified_task_success",
+            number(u8::from(
+                row.text("outcome") == "verified" && *verified && !*regression,
+            )),
+        )?;
     }
     for name in ["elapsed_seconds", "human_interventions"] {
         out.set(name, number(count(m.get(name))?))?;
@@ -310,24 +402,25 @@ fn measurements(row: &Value, enabled: bool, caps: &Value) -> Result<Option<Value
     let providers = m.get("providers").object()?;
     require(!providers.is_empty(), "provider coverage required")?;
     let mut usage_counts = BTreeMap::new();
+    let dimensions = [&COUNTERS[..], &["quota_used_percent"]].concat();
     let mut calls = 0u64;
-    let mut units = 0u128;
     let mut cost = 0.0;
-    let mut units_complete = true;
     let mut cost_complete = true;
     for (provider, usage) in providers {
         let name = std::str::from_utf8(provider).map_err(error)?;
         id(name)?;
-        keys(usage, &["calls", "tokens", "cost_usd"], &[])?;
+        keys(usage, &["calls", "tokens", "cost_usd"], &dimensions)?;
+        if usage.get("quota_used_percent") != &Value::Null {
+            require(
+                amount(usage.get("quota_used_percent"))? <= 100.,
+                "invalid provider quota percentage",
+            )?;
+        }
         let physical = count(usage.get("calls"))?;
         usage_counts.insert(name, physical);
         calls = calls
             .checked_add(physical)
             .ok_or_else(|| error("call count overflow"))?;
-        match usage.get("tokens") {
-            Value::Null => units_complete = false,
-            v => units += u128::from(count(v)?),
-        }
         match usage.get("cost_usd") {
             Value::Null => cost_complete = false,
             v => cost += amount(v)?,
@@ -335,17 +428,46 @@ fn measurements(row: &Value, enabled: bool, caps: &Value) -> Result<Option<Value
     }
     require(calls > 0 && cost.is_finite(), "invalid provider totals")?;
     out.set("calls", number(calls))?;
-    peer_metrics(m, &mut out, enabled, usage_counts)?;
     // A partial sum can disprove a cap. Only complete totals can support a delta.
-    if count(m.get("elapsed_seconds"))? > count(caps.get("wall_seconds"))?
+    let mut over_cap = false;
+    for key in std::iter::once("tokens").chain(COUNTERS) {
+        let (mut total, mut complete) = (0u128, true);
+        for (_, usage) in providers {
+            match usage.get(key) {
+                Value::Null => complete = false,
+                value => total += u128::from(count(value)?),
+            }
+        }
+        if matches!(key, "tokens" | "physical_ms")
+            && let Some(cap) = caps.opt(key)
+        {
+            over_cap |= total > u128::from(count(cap)?);
+        }
+        if complete {
+            out.set(key, number(total))?;
+        }
+    }
+    for key in OBSERVED {
+        if m.get(key) != &Value::Null {
+            let value = count(m.get(key))?;
+            require(
+                match key {
+                    "collaboration_reinstructions" => value <= count(m.get("human_interventions"))?,
+                    "duplicate_executions" => value <= calls,
+                    _ => true,
+                },
+                "inconsistent observed counts",
+            )?;
+            out.set(key, number(value))?;
+        }
+    }
+    peer_metrics(m, &mut out, enabled, usage_counts)?;
+    if over_cap
+        || count(m.get("elapsed_seconds"))? > count(caps.get("wall_seconds"))?
         || calls > count(caps.get("calls"))?
-        || units > u128::from(count(caps.get("tokens"))?)
         || cost > amount(caps.get("cost_usd"))?
     {
         return Ok(None);
-    }
-    if units_complete {
-        out.set("tokens", number(units))?;
     }
     if cost_complete {
         out.set("cost_usd", number(cost))?;
@@ -412,13 +534,20 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
         }
         cells[arm].insert(key, cell);
     }
-    let mut metrics: Vec<_> = METRICS.iter().copied().map(String::from).collect();
+    let mut metrics: Vec<_> = METRICS
+        .iter()
+        .copied()
+        .chain(COUNTERS)
+        .chain(OBSERVED)
+        .map(String::from)
+        .collect();
     for name in WINDOWS {
         for suffix in [
             "opportunities",
             "call_rate",
             "applied_rate",
             "external_calls",
+            "peer_calls",
         ] {
             metrics.push(format!("{name}_{suffix}"));
         }

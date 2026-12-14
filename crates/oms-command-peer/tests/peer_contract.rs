@@ -15536,8 +15536,10 @@ fn managed_write_leaf_cannot_launch_its_own_consultation() {
 
 #[test]
 fn delegate_without_a_staged_launcher_is_terminal_and_never_replays() {
-    isolated(
+    provider_isolated_with_env(
         "delegate_without_a_staged_launcher_is_terminal_and_never_replays",
+        "private",
+        &[("OMS_SESSION_ID", "delegate-without-launcher")],
         || {
             let repo = provider_repo();
             let probe = ProviderProbe::default();

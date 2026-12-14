@@ -87,8 +87,8 @@ The additive entrypoint is:
 oms runtime ...
 ```
 
-The underlying script is `scripts/runtime.sh`. Additional intent aliases
-can compile to the same entrypoint without creating more state writers.
+The [native runtime](../crates/oms-runtime) handles this command.
+`scripts/runtime.sh` is a compatibility launcher.
 
 ## Effective TaskEnvelope
 
@@ -966,6 +966,9 @@ subject to its full primary and no-regression coverage requirements.
 
 ### Native collaboration benchmark
 
+See the [evaluation procedure](NATIVE-BENCHMARK.md) for the four smoke tasks,
+held-out controls, resource counters and evidence behind peer utility.
+
 The [example contract](examples/native-collaboration.json) defines one ordinary
 development request. Pass only its prompt to the agent. Keep the acceptance
 checks and treatment labels outside the session. Match repetitions by seed
@@ -1363,12 +1366,14 @@ they are not current runtime behavior.
 ## Optional interoperability adapters
 
 The stdio MCP server keeps its established tools and operations. MCP Tasks is
-a feature-flagged projection over the existing peer-operation directory, not a
-runtime task authority. It is advertised only for protocol `2026-07-28`, and
+an opt-in view of existing peer operations and session-bound asynchronous
+consultations. [Grant-backed tasks](NATIVE-PROTOCOLS.md) use the same reservation,
+cancellation and result acknowledgment as the CLI. It is advertised only for protocol `2026-07-28`, and
 only an individual request declaring `io.modelcontextprotocol/tasks` receives
 a task handle. There is intentionally no unscoped task listing.
 
-Provider work uses the CLI transport; the optional OMS app-server read adapter
+Provider work uses the CLI by default. Antigravity also has an opt-in,
+read-only ACP path without model pinning. The OMS app-server read adapter
 is retired. Its legacy opt-in fails explicitly, never silently falling back.
 Native model discovery and MCP graph presentation are unaffected.
 
