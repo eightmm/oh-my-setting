@@ -57,8 +57,8 @@ Choose an OMS guide by task. Follow the linked sections for detailed contracts a
 | [Control-plane references](CONTROL-PLANE-REFERENCES.md) | Reference projects, adoption boundaries and evidence requirements |
 | [Harness gap ranking](HARNESS-GAP-RANKING.md) | Ranked candidate gaps against other harnesses, orchestrators and collaboration tools, with their relation to existing scope decisions |
 | [Open standards](OPEN-STANDARDS.md) | Korean: compatibility matrix for agent protocols and adjacent standards, code mapping, duplicates and roadmap over existing owners |
-| [Research follow-ups](RESEARCH-FOLLOWUPS.md) | Design-only contracts for bounded ACP supervision, live observations and paired context evaluation |
-| [Agent harness work packets](AGENT-HARNESS-WORK-PACKETS.md) | Design-only AH-01–13: capability tiers, session adapter contract, conformance tests, guard and sandbox coverage, council seats and collaboration surfaces for arbitrary agents |
+| [Research follow-ups](RESEARCH-FOLLOWUPS.md) | Read-only Antigravity ACP transport and proposals for live observation and paired context evaluation |
+| [Agent harness work packets](AGENT-HARNESS-WORK-PACKETS.md) | AH-01–13 and the initial ACP implementation cover capability tiers, session adapter contract, conformance tests, guard and sandbox coverage, council seats and collaboration surfaces for arbitrary agents |
 | [Control and session contract](CONTROL-SESSION-CONTRACT.md) | Source-mapped identity, authority and per-operation capability contract for the four Main harnesses (issue #432) |
 | [Resident project implementation](RESIDENT-PROJECT-IMPLEMENTATION.md) | Design-only single-project resident flow: headless Main, typed contracts, recovery, adapter boundaries and PR-sized acceptance mapped to #619 |
 | [Host portfolio implementation](HOST-PORTFOLIO-IMPLEMENTATION.md) | Design handoff for one computer's independent project Mains: existing catalog reuse, aggregate reads, importance, shared UI, typed controls and staged admission tracked in #668 |

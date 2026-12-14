@@ -1,6 +1,6 @@
 # 개방형 표준 방향: 호환성, 코드 매핑, 로드맵
 
-**상태: 조사·설계 문서와 이번 라운드 구현 기록.** 표의 기준 상태는 `3ca60e143`이다. **R** 항목(§6 R1–R6)은 미병합 라운드 브랜치에 구현됐고 검증 결과는 `TBD`다. 그 밖의 로드맵은 계획이다. 다른 문서는 [문서 지도](README.md)에서 찾는다.
+**상태: 조사·설계 문서와 이번 라운드 구현 기록.** 표의 기준 상태는 `3ca60e143`이다. **R** 항목(§6 R1–R6)은 [네이티브 협업 전환](NATIVE-COLLABORATION.md) 이후의 `6ef038d31`을 기반으로 작업했다. 그 밖의 로드맵은 계획이다. 다른 문서는 [문서 지도](README.md)에서 찾는다.
 
 ## 1. 목적과 판단 기준
 
@@ -28,14 +28,13 @@ OMS는 native-first, protocol-agnostic, 사용자 소유 runtime이다.
 ## 2. 기준선과 증거 등급
 
 - **기준:** `3ca60e143`(PR #957 merge), 2026-12-14. 모든 `file:line`은 이 commit에
-  고정된다. 이번 라운드 PR이 줄 번호를 옮길 수 있다.
-- **출처:** 8개 영역 코드 감사와 독립 반박 검토(보정값 채택), 공식 사양 조사와 fact-check(반박값은 보정값 사용).
+  고정된다. 현재 소스에서는 줄 번호가 다를 수 있다.
+- **출처**는 기존 8개 영역 코드 감사와 표준 조사 기록이다. 버전, 출시일과 수동 관측은 당시 기록이며 모든 외부 항목을 통합 시점에 재확인하지 않았다.
   A2A 1.0.0과 ACP `protocolVersion` 1은 2026-12-14에 공식 페이지를 다시 읽었고, ACP v1 initialization·schema·transports 페이지는 probe 리뷰어가 따로 읽었다. 그 밖의 A2A·ACP 사실은 독립 2차 확인이 없다.
 - **OMS 지원:** Implemented(기준 commit에 표준 wire·형식을 내보내거나 소비하는 코드),
   Partially implemented(일부이거나 이름·의미가 어긋남), Planned(설계 문서만),
   Unsupported(코드·계획 없음; 유사 기능은 §4), Superseded(있었다가 제거, 다른 경로가 남음),
-  Not applicable(1인 로컬 runtime 범위 밖), Unverified(판정할 증거 없음). 칸 안의 `→ R:` 뒤는 미병합
-  라운드 브랜치의 구현이며 기준 commit 상태가 아니다.
+  Not applicable(1인 로컬 runtime 범위 밖), Unverified(판정할 증거 없음). 표에서 `→ R:` 뒤는 §6의 구현을 가리킨다.
 - **증거 등급:** code(코드만), protocol-contract(OMS가 쓴 wire golden),
   regression-test(동작 회귀 시험), conformance-test(외부 공식 자료로 검증; RFC 4231
   vector와 vendored Agent Plugins 1.0.0 schema 두 곳뿐), live-integration(실제 host·provider
@@ -45,7 +44,7 @@ OMS는 native-first, protocol-agnostic, 사용자 소유 runtime이다.
   A2A TCK, Open Responses compliance)는 한 번도 실행하지 않았다.
 - **약어:** Cx=Codex CLI 0.177.4, CC=Claude Code 2.1.346, agy=Antigravity 1.5.30,
   Pi=1.5.2. 미확인=조사하지 않았거나 공식 근거 없음. P0(정합·보안, 즉시), P1(다음, 소비자 있음),
-  P2(전제 충족 뒤), P3(소비자가 생길 때까지 보류). **R**=이번 라운드 PR.
+  P2(전제 충족 뒤), P3(소비자가 생길 때까지 보류). **R**=통합 변경.
 - **ACP**는 Agent Client Protocol만 뜻한다. IBM Agent Communication Protocol과
   Agentic Commerce Protocol(OpenAI·Stripe)은 전체 이름으로 쓴다.
 
@@ -176,7 +175,7 @@ OMS는 native-first, protocol-agnostic, 사용자 소유 runtime이다.
 | Open Responses (P1) | wire 시험, 오류 event 보존, chunked 요청, state | 없음 | 없음 · compliance 17개 중 stateless 부분, quota를 쓰지 않는 fake Backend | `oms harness pi·claude` 회귀 방지 |
 | RFC 6750·로컬 자격 격리 (P1) | gateway 403 시험, override env 단일 표 | override env 목록 7곳 | 없음 · 해당 없음 | 자식 agent로 다른 계정 자격이 새지 않음 |
 
-agy ACP 증거(2026-12-14, agy 1.5.30 수동 관측): `agy acp --stdio`가 initialize에 `protocolVersion` 1, `loadSession` true, sessionCapabilities
+이전 agy ACP 조사 기록(2026-12-14, agy 1.5.30 수동 관측): `agy acp --stdio`가 initialize에 `protocolVersion` 1, `loadSession` true, sessionCapabilities
 (resume, close, load, list, additionalDirectories, fork), `mcpCapabilities.http` true, authMethods 3개로 응답했다(R4 probe가 재현). 기존 login으로
 `session/new`가 됐고, 답은 `agent_message_chunk`로 흘렀으며, `session/prompt` 응답에 `stopReason`과 `usage` 객체가 있었다(`usage`는 v1
 schema 밖). 기본 mode에서 파일 읽기는 permission을 묻지 않았다. Mode는 default, accept-edits, auto, plan이 있다.
@@ -261,7 +260,7 @@ schema 밖). 기본 mode에서 파일 읽기는 permission을 묻지 않았다. 
 
 | 표준 개념 | OMS owner | 판정 |
 |---|---|---|
-| Process Run Crate `CreateAction`·File | run capsule `.oms/runs/<id>/` [`capsule.rs:13, 68-122, 432-468`](../crates/oms-command-state/src/capsule.rs) | 개념 일치. **R** `--ro-crate`가 `CreateAction`(instrument `#source`)과 bundle File을 냄; agent label은 내보내지 않음 |
+| Process Run Crate `CreateAction`·File | run capsule `.oms/runs/<id>/` [`capsule.rs:13, 68-122, 432-468`](../crates/oms-command-state/src/capsule.rs) | 개념 일치. **R** `--ro-crate`가 `CreateAction`(instrument `#program`)과 bundle File을 냄; agent label은 내보내지 않음 |
 | PROV wasGeneratedBy 조회 | `run capsule whence` [`capsule.rs:656-700`](../crates/oms-command-state/src/capsule.rs) | 개념 일치 |
 | PROV Activity used | run ledger·input_identity [`ledger.rs:584-605`](../crates/oms-command-runs/src/ledger.rs) | digest의 digest |
 | SoftwareSourceCode·in-toto material | exec-snapshot [`exec_snapshot.rs:210-224`](../crates/oms-runtime/src/exec_snapshot.rs) | 내용 주소 기반, 재사용 가능 |
@@ -283,11 +282,11 @@ schema 밖). 기본 mode에서 파일 읽기는 permission을 묻지 않았다. 
 | Bounded curl HTTPS client 2개: [`transport.rs:720-741`](../crates/oms-command-intake/src/transport.rs), [`https.rs:190-213`](../crates/oms-command-providers-skills/src/https.rs) | 공유 curl-config transport | 보류(P2): 응답 처리(JSON·SSE)가 다름. R2는 TLS 하한만 맞춤 |
 | Credential-override env 목록 7곳 표류(`account_binding.rs:18-36`, `providers.rs:703-707`, `connect.rs:2088-2100`, `claude_lead_usage.rs:12-20`, `harness.rs:349-360`, `broker.rs:9-16`, `statusline.rs:810-816`) | 기존 crate의 공유 상수 표 | 보류(P1 다음 PR): 4개 crate의 launch env를 바꾸므로 coverage 시험부터 |
 | `skills.manifest.json`의 `triggers`·`reason` | SKILL.md description 기반 native 활성화 | 보류(P2): `reason`은 읽는 코드 없음, `triggers`는 기본 꺼진 `OMS_SKILL_HINTS`만 사용. fingerprint가 한 번 바뀜 |
-| conversation ui:// alias 48개(v1-v48) | 현재 URI 하나와 version parse | 보류(P2): native-first stack이 v50으로 올리므로 그 뒤. 과거 URI 읽기 시험 유지 |
+| conversation ui:// alias 48개(v1-v48) | 현재 URI 하나와 version parse | 보류(P2): 과거 URI 읽기 시험을 유지하고 범위 확인 후 정리 |
 | vendor `_meta` 중복(`openai/*`, `com.google.antigravity/ui`, `window.openai` fallback) | MCP Apps `_meta.ui.resourceUri` | 유지: host live 검증 NOT_RUN |
 | state projection pipeline 2개 [`state_projection.rs:1919`](../crates/oms-command-state/src/state_projection.rs)·[`state.rs:672`](../crates/oms-panel-core/src/state.rs) | canonical projection 하나 | 보류(P2): 교차 surface parity 시험부터, AG-UI의 전제 |
 | test 전용 JSON Schema subset | 2020-12 validator crate | 보류: dependency 승인 필요. 그 전에 미지원 keyword를 실패로(P2) |
-| native-first `auto_*` kind | MCP Tasks 의미 | 보류: 그 stack을 land하기 전에 Tasks 의미로 정렬(§7) |
+| native-first `auto_*` kind | MCP Tasks 의미 | 세션 귀속을 확인할 수 있는 방식이 마련될 때까지 별도 계약 유지(§7) |
 | 선언 전용 `isolated`·`remote` profile | Apptainer, ssh-adapter | 보류(P2): producer 없음, readiness 항상 false |
 
 ## 6. 로드맵
@@ -295,7 +294,7 @@ schema 밖). 기본 mode에서 파일 읽기는 permission을 묻지 않았다. 
 각 PR은 최신 main 기준 한 단계이고 `scripts/check.sh --affected`와 `./verify`를 통과해야
 한다. 모의 시험은 fake peer·stub·fixture, 실제 provider 시험은 계정·비용 권한이 있는 별도
 integration이다. 따로 적지 않으면 이행 없음, 저장 형식 불변, 단일 PR revert로 롤백한다.
-R 항목은 라운드 브랜치에 구현된 내용이며 검증은 `TBD`로 두고 편집자가 결과로 바꾼다. 아래 우선순위는 최종 결정이며 요청의 초기 우선순위와 다를 수 있다.
+R1–R6은 한 통합 PR에서 검토한 구현 단위다. 아래 검증은 통합본의 회귀 시험 범위를 기록한다. N 항목은 후속 제안이다.
 
 ### P0 (이번 라운드)
 
@@ -304,20 +303,20 @@ R 항목은 라운드 브랜치에 구현된 내용이며 검증은 `TBD`로 두
   Core `resources/templates/list`는 빈 목록. 2026-07-28 capabilities는 `{"tools":{},"resources":{"subscribe":false}}`(`subscriptions/listen`
   미제공이라 listChanged 없음), legacy initialize는 `listChanged:true` 유지. Tasks는 opt-in 유지: tasks/update는 알려진 task와 object
   `inputResponses`에 ack, tasks/cancel은 terminal이거나 supervised cancel이 없는 task에 receipt 없이 ack(ext-tasks는 중단 의무 없이 ack만 요구).
-- Handoff: 리뷰 후속으로 `list_changed` 알림을 `initialize`(legacy 개정)를 거친 세션에만 보낸다(`announce_list_changes`가 server
-  method, [`main.rs`](../crates/oms/src/main.rs)는 협상 개정이 없으면 빈 값을 넘김). Modern 전용 client는 요청하지 않은 알림을 받지 않는다.
-- 파일: `crates/oms-mcp-server/`의 `src/lib.rs`, `src/peer.rs`, `tests/native.rs`, `tests/protocol-cases.json`, [README](../crates/oms-mcp-server/README.md),
+- Handoff: 리뷰 후속으로 `list_changed` 알림을 `initialize`(legacy 개정)를 거친 사실이 확인된 세션에만 보낸다(`announce_list_changes`가 server
+  method, [`main.rs`](../crates/oms/src/main.rs)는 협상 개정이 없으면 빈 값을 넘김). Modern 전용 client는 요청하지 않은 알림을 받지 않는다. 구버전이 보낸 기본값 `2025-06-18`만으로 초기화를 확인할 수 없으면 버전은 유지하되 알림은 생략한다.
+- 파일: `crates/oms-mcp-server/`의 `src/lib.rs`, `src/peer.rs`, [native.rs](../crates/oms-mcp-server/tests/native.rs), [protocol-cases.json](../crates/oms-mcp-server/tests/protocol-cases.json), [README](../crates/oms-mcp-server/README.md),
   `main.rs`와 관련 문서. 시험: discovery·`peer_status_tasks`·`handoff_protocols` scenario와 golden 갱신. 호환: 2025-06-18 경로 불변, 2025-11-25 host만 응답 개정이 바뀜.
-- 검증: TBD(mcp-conformance)
+- 회귀 시험 범위는 발견, 협상, Tasks, 인계, 프로토콜 응답 fixture이다.
 
 **R2 intake curl TLS 하한** (`oms/fix/intake-curl-tls`)
 - 구현: `post_json_bearer`가 scheme별 인자 뒤에 `--tlsv1.2`를 넣는다(TLS 연결에만 적용, Ubuntu 20.04 curl 7.68도 하한으로 해석; 추론).
-  Loopback http는 `--noproxy '*'`도 받아 ambient proxy가 cleartext bearer를 밖으로 보내지 않는다. https는 proxy env를 그대로 따른다.
+  Loopback HTTP는 `--noproxy`로 프록시를 건너뛴다. `localhost`를 지정하면 `--resolve`로 같은 포트의 IPv4·IPv6 루프백 주소에 고정한다. HTTPS는 기존 프록시 설정을 유지한다.
   전제 일부는 낡았다: `--proto`는 이미 URL scheme별(`=https`, loopback만 `=http`, 7a4e74516 #659)이었다.
 - 파일: [`transport.rs`](../crates/oms-command-intake/src/transport.rs), [`intake_contract.rs`](../crates/oms-command-intake/tests/intake_contract.rs)(모든 curl
   호출에 scheme과 맞는 `--proto` 하나, `--tlsv1.2`, loopback에만 `--noproxy`; https 직접 호출, loopback 위장 URL 거부), [INTAKE](INTAKE.md).
 - 하지 않은 것: `/usr/bin/curl` 고정(PATH 앞 test spy를 우회), env 비우기(https의 proxy·CA env 필요).
-- 검증: TBD(intake-tls)
+- 회귀 시험 범위는 curl 인자, 로컬 전송 및 HTTP 주소 검증이다.
 
 ### P1
 
@@ -327,37 +326,37 @@ R 항목은 라운드 브랜치에 구현된 내용이며 검증은 `TBD`로 두
   env parser 3곳과 저장 행 validator 전부가 쓴다. 저장 필드 이름·모양 불변.
 - 동작 변경: 상위 version(01–fe) 뒤의 `-…` 필드를 받는다(§3.2.4, W3C 시험 `0xcc`와 일치). Version 00의 추가 필드, `ff`, 대문자, all-zero
   id는 계속 거부. Traceparent를 내보내는 코드는 아직 없다. 시험: §3.2.3 예시·경계 vector, `ref_and_trace_edges`·telemetry validator 확장.
-- 검증: TBD(single-source)
+- 회귀 시험 범위는 Trace Context 경계값과 기존 ledger 전이 시험이다.
 
 **R4 `oms doctor` ACP initialize probe** (`oms/feat/acp-initialize-probe`, 이번 라운드)
 - 구현: `oms doctor --acp-probe antigravity|gemini`(`agy`도 받음)가 `agy acp --stdio --disable-telemetry` 또는 `gemini --acp`를 비공개 scratch dir에서 20초
   deadline으로 띄워 `initialize`(version 1, fs·terminal false) 하나만 보내고 `protocolVersion`, `agentCapabilities`, `authMethods`, `agentInfo`를
-  JSON(`kind` `oms-doctor-acp-probe`, canonical `provider`, agent 값은 `reported` 아래 그대로)으로 낸다. Version 1이 아니면 실패. Env는 HOME, PATH, LANG, LC_ALL, TMPDIR,
+  JSON(`kind` `oms-doctor-acp-probe`, canonical `provider`)으로 낸다. `reported`에는 확장 메타데이터를 뺀 기능 정보와 인증 방식 및 에이전트의 식별 필드만 표시한다. JSON-RPC 2.0 및 ACP 1을 확인한다. Env는 HOME, PATH, LANG, LC_ALL, TMPDIR,
   `XDG_{CONFIG,DATA,STATE,CACHE}_HOME`만 넘긴다. codex·claude·pi는 native ACP server가 없어 거부.
 - 파일: [`mcp_probe.rs`](../crates/oms-command-lifecycle/src/mcp_probe.rs)(공유 `Session::start`, peer 요청에 -32601, MCP `ping`만 빈 결과), [`doctor.rs`](../crates/oms-command-lifecycle/src/doctor.rs),
-  [`cli.rs`](../crates/oms-command-lifecycle/src/cli.rs), [COMPONENTS](COMPONENTS.md). 시험: fake agent 단위 시험. 실제 agy 1.5.30은 exit 0, gemini는 이 host에 없음.
-- 검증: TBD(acp-probe)
+  [`cli.rs`](../crates/oms-command-lifecycle/src/cli.rs), [COMPONENTS](COMPONENTS.md). 시험: fake agent 단위 시험. 이전 조사에서는 agy 1.5.30의 종료 코드 0을 기록했다. 통합 검증은 모의 에이전트를 사용한다.
+- 회귀 시험 범위는 모의 initialize, 버전 오류, 요청 거절과 시간 제한이다.
 
 **R5 RO-Crate·Process Run Crate export** (`oms/feat/capsule-ro-crate`, 이번 라운드)
 - 구현: `oms run capsule show ID --ro-crate`가 bundle을 root(`./`)로 한 RO-Crate 1.3 JSON-LD를 stdout에 내고 파일은 쓰지 않는다. Root
   `conformsTo`는 Process Run Crate 0.6이다. 0.6은 1.3을, 0.5는 1.1을 확장하므로 1.2 crate는 0.6을 실을 수 없다. 내보내는 term 31개는
-  1.2·1.3 context에서 IRI가 같다. Bundle 파일은 File(`contentSize`), 입력·출력은 `#config-N`·`#output-N`(`localPath`), 실행은
-  `CreateAction`(instrument `#source` SoftwareSourceCode, 시간, Completed·Failed). 64-hex만 `sha256`, 16·32-hex prefix는 `PropertyValue`
-  identifier. Agent label, cwd, host는 내보내지 않고 license는 text다.
+  1.2·1.3 context에서 IRI가 같다. Bundle 파일은 File(`contentSize`), 입력·출력은 `#config-N`·`#output-N`(`alternateName`), 실행은
+  `CreateAction`(instrument `#program` SoftwareApplication, 시간, Completed·Failed). 64-hex만 `sha256`, 16·32-hex prefix는 `PropertyValue`
+  identifier. 실행 파일은 argv[0]에서 가져오고, 누락되면 instrument를 생략한다. 도구나 종료 코드가 없으면 Process Run 프로필을 선언하지 않는다. 확인된 커밋은 별도 `#source`에 둔다. Agent label, cwd, host는 내보내지 않고 license는 text다.
 - 파일: [`capsule.rs`](../crates/oms-command-state/src/capsule.rs), [COMPONENTS](COMPONENTS.md), [`bsd-portability-smoke.sh`](../tests/bsd-portability-smoke.sh). 시험: 단위 3개, smoke 확장.
-- 검증: TBD(capsule-ro-crate)
+- 회귀 시험 범위는 기록된 도구와 커밋 분리, 해시 길이, symlink 제외와 CLI 출력이다.
 
 **R6 opt-in 읽기 전용 agy ACP v1 transport** (`oms/feat/agy-acp-transport`, 이번 라운드)
 - 구현: `OMS_PROVIDER_ACP=antigravity`일 때만 agy launch를 `agy acp --stdio --sandbox --disable-telemetry --add-dir <cwd>`로 옮긴다. Session
-  하나, text prompt 하나. `session/request_permission`에는 `reject_once`를 고르고 그 option이 없으면 turn을 cancel하며 allow 계열은 고르지
-  않는다. 답은 `agent_message_chunk` text만, 성공은 `stopReason` `end_turn`만이다. 쓰기, resume, model·effort 지정, typed output, Team
-  request channel, 검증된 agent가 없는 provider는 launch 전에 거부한다(process·usage receipt 없음). 기본 `agy --print` 경로는 그대로다.
+  하나, text prompt 하나. `session/request_permission`에는 고유한 ID의 `reject_once`를 고르고, 없거나 모호하면 turn을 cancel하며 allow 계열은 고르지
+  않는다. 답은 `agent_message_chunk` text만, 성공에는 `stopReason` `end_turn`, 입력 전송, 출력 EOF와 정리 완료가 필요하다. 쓰기, resume, model·effort 지정, 다른 fallback 모델, typed output, Team
+  request channel, 검증된 agent가 없는 provider는 launch 전에 거부한다(process·usage receipt 없음). 기본 `agy --print` 경로는 그대로다. 모델을 고정하는 자동 자문에서는 ACP 경로를 차감 전에 제외한다. 비동기 쓰기도 요청 ID 예약 전에 거절한다.
 - 파일: `crates/oms-command-peer/src/acp.rs`(process 없는 상태 기계), [`providers.rs`](../crates/oms-command-peer/src/providers.rs)(선택·범위 검사·argv),
   [`process.rs`](../crates/oms-command-peer/src/process.rs)(`execute_acp`), `crates/oms/src/services_acp.rs`와 [`services_collab.rs`](../crates/oms/src/services_collab.rs)
   (Team request와 같은 duplex loop, cancel 5초·exit 3초 grace). Usage receipt는 미관측으로 정산한다.
 - 시험: 상태 기계 단위 시험(버전 불일치, 남의 session, permission 선택, 비 end_turn, EOF, cancel 경쟁)과 native host fake agent 시험.
   실제 agy는 계정·비용 권한이 있는 integration만. 롤백: env 해제. 소비자: [AH-04](AGENT-HARNESS-WORK-PACKETS.md#6-ah-04--acp-v1-client-하나-조건부-rf-02-활성화).
-- 검증: TBD(acp-transport)
+- 회귀 시험 범위는 모의 호스트에서 거절, 취소, 응답 순서, 입력과 출력 완료, 모델 고정과 쓰기 거절이다.
 
 **N1 trace 전파와 caller parent.** peer 호출 자식에 attempt span 기반 `OMS_TRACEPARENT`, caller
 `OMS_ATTEMPT_ID`를 `parent_attempt_id`로(panel·consult 우선 유지). R3 helper 재사용. 시험: 모의
@@ -370,14 +369,14 @@ strip·refuse 집합이 표를 덮는지 단위 시험, 지금 빠진 key 포함
 `response.completed` 전달, `response.failed`, 잘못된 bearer·Origin·Host의 403, chunked 413을 확인한다.
 Quota를 쓰지 않는다. 이 시험 전에는 Open Responses compliance를 주장하지 않는다.
 
-**N4 native-first `auto_*`의 Tasks 정렬.** §7의 결정을 그 stack의 land 조건으로 둔다.
+**N4 자문 요청과 Tasks의 연동.** §7의 세션 구분과 신뢰 조건을 충족할 때만 시도한다.
 
 ### P2
 
 | 단위 | 범위·재사용 | 시험(모의 / 실제) | 호환·롤백 | Gate |
 |---|---|---|---|---|
 | MCP outputSchema | structuredContent를 이미 내는 panel·snapshot 도구에 선언 | golden 확장 / 없음 | 추가만 | — |
-| ui:// alias 정리 | 접두사·version parse 하나 | 과거 URI loop, v0·미래 version 음성 / 없음 | 모든 과거 URI 읽기 유지 | native-first stack land 뒤 |
+| ui:// alias 정리 | 접두사·version parse 하나 | 과거 URI loop, v0·미래 version 음성 / 없음 | 모든 과거 URI 읽기 유지 | 이전 URI 호환성 검증 |
 | MCP Apps 협상·vendor `_meta` | `io.modelcontextprotocol/ui` 읽기 | fake host / host live | vendor key 유지가 기본 | host별 live 증거 |
 | Canonical projection → AG-UI | parity 시험 확장, 파생 필드를 하나씩 옮김, 이후 stdout JSONL projector | parity·golden / 없음 | 기존 JSON 유지 | 단일 projection |
 | OTel GenAI projection | §4.5 읽기 전용 대응 | golden / 없음 | 저장 불변 | 명명된 소비자 |
@@ -402,28 +401,21 @@ Quota를 쓰지 않는다. 이 시험 전에는 Open Responses compliance를 주
 - **MCP Streamable HTTP·OAuth, MCP Registry 게시, Skills over MCP, A2UI:** listener·게시 승인과 소비자 필요.
 - **SPDX·CycloneDX·SLSA 서명, CloudEvents·AsyncAPI·OpenAPI·gRPC, 공유 HTTP parser, identity 표준, commerce:** 감시만.
 
-## 7. Native-first 전환 계획과의 통합
+## 7. Native-first 전환과의 통합
 
-다른 세션의 native-first stack(`oms/test/native-collaboration`, tip `a6d5f95be`)은 main에
-없고 검토 전이다. 이 stack은 `oms_peer_start`에 `kind`(auto, auto_status, auto_result,
-auto_cancel)와 `request_id`, observer hook, grant 한도(max_depth, max_concurrent, timeout,
-cooldown, committed_only, allow_api)를 더하고, 필수 위임 guard(Main write guard)를 없앤다.
+[PR #958](https://github.com/eightmm/oh-my-setting/pull/958)이 기본 실행과
+[세션 단위 협업](NATIVE-COLLABORATION.md)을 도입했다. 역할별 편집 제한과 위임
+의무를 제거했고, 격리·승인·게시 권한은 기존 검사를 유지한다.
 
-- **네 번째 task surface 금지.** Land 전에 `auto`를 task 결과를 내는 tools/call로,
-  `auto_status`·`auto_result`를 tasks/get 의미로, `auto_cancel`을 tasks/cancel 의미(요청과
-  완료 구분, ack)로 맞춘다. `request_id`는 taskId 역할을 한다. 상태는 §4.2 mapping을 통하고
-  새 어휘(queued, running, cancelling, done, dismissed 등)를 canonical로 두지 않는다.
-  세션별 전달·dismiss·charged reservation은 Tasks에 대응물이 없으므로 이름공간을 둔 metadata로 둔다.
-- **Tasks는 opt-in 유지.** CC 세션 전환 custody 위험은 task를 세션 주소(stack의 hash된
-  `--session`)에 묶은 뒤 다시 평가한다. 그때 기본 활성화는 응답 모양만 바꾸는 projection 변경이 된다.
-- **Adaptive Collaboration은 가벼운 선택형 observer로 남는다.** 로컬 hook과 advisory state뿐이며
-  A2A와 분리한다. Network·원격 agent 교환을 끌어들이지 않는다.
-- **Grant는 RAR 모양의 로컬 권한이다.** `{type, targets, actions, limits}`를
-  `authorization_details` 모양 JSON으로 private 파일에 둔다. Wire 형식과 OAuth server는 만들지 않는다.
-- **프로토콜마다 canonical state를 새로 만들지 않는다.** MCP Tasks, ACP transport(R6, 기존 attempt·usage receipt 사용), 향후 A2A·AG-UI는
-  attempt ledger, Plan, Room, receipt 위의 projection이다.
-- Main write guard 제거는 OMS 측 강제를 줄인다. [AH-05](AGENT-HARNESS-WORK-PACKETS.md#7-ah-05--transport별-guard-coverage)의
-  "command guard 축소 금지"와의 관계를 그 stack 검토에서 따로 판정한다.
+- `oms_peer_start` 중 `ask`, `consult`, `advise`가 시작한 동일 저장소의 작업만
+  협상에 따라 MCP Task로 내보낸다. `tasks/cancel`의 응답은 요청을 받았다는 뜻이다.
+  중단 여부는 `tasks/get`에서 확인한다.
+- `auto`, `auto_status`, `auto_result`, `auto_cancel`은 기존 grant와 세션에 귀속한다.
+  `request_id`만으로 다른 세션에서 결과를 읽거나 취소할 수 없다. 동료의 JSON 답변을
+  실행 영수증이나 MCP Task로 해석하지 않는다. 이 경로의 Tasks 연동에는 원래 요청자,
+  예약 차감, 수신 확인과 알림 닫기를 구분하는 검증이 필요하다.
+- 협업 관찰은 로컬 hook으로 수행한다. 제안이 승인 범위를 변경하거나 모델을 실행하지
+  않는다. ACP는 기존 실행기와 사용량 기록을 공유한다. 별도 권한 저장소를 만들지 않는다.
 
 ## 8. 미검증 항목과 남은 불확실성
 
@@ -445,5 +437,3 @@ cooldown, committed_only, allow_api)를 더하고, 필수 위임 guard(Main writ
 - 여러 GitHub release 날짜(MCP 2026-07-28 태그, Registry v1.8.30, OASF, SLIM, in-toto)는 연도를 추론했다.
   OTel GenAI 규약은 대부분 Development이고 MCP metric 안정성은 미확인이다.
 - Native provider 칸 대부분은 조사하지 않았다. AGENTS.md 우선순위와 host별 skill 로드도 미확인이다.
-- Native-first stack은 build·시험되지 않았고 guard 제거 영향은 평가하지 않았다.
-- 이번 라운드 PR(R1–R6)의 검증 결과는 아직 없다. §6의 `TBD(...)` 자리에 채운다.
