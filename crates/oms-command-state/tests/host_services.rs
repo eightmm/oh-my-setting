@@ -3,7 +3,8 @@
 use oms_command_state::{HostServices, NoHostServices, json, run_with_host, run_with_runtime_host};
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,23 +13,30 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct TempRepo(PathBuf);
 impl TempRepo {
-    fn new() -> Self {
+    fn empty() -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "oms-host-services-{}-{}",
+            "oms-host-services-{}-{}-{}",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
         ));
-        fs::create_dir_all(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
-        fs::set_permissions(&dir, Permissions::from_mode(0o750)).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Self(dir.canonicalize().unwrap())
+    }
+    fn new() -> Self {
+        let repo = Self::empty();
+        fs::set_permissions(repo.path(), Permissions::from_mode(0o750)).unwrap();
         let ok = Command::new("git")
             .args(["init", "-q"])
-            .current_dir(&dir)
+            .current_dir(repo.path())
             .status()
             .unwrap()
             .success();
         assert!(ok);
-        Self(dir)
+        repo
     }
     fn path(&self) -> &Path {
         &self.0
@@ -38,6 +46,79 @@ impl Drop for TempRepo {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+// Context::new resolves ambient state even for commands with an explicit --repo.
+// Only redirect synthetic fixtures. Never change process globals or child authority.
+const REDIRECTS: &[&str] = &[
+    "OMS_STATE_REPO",
+    "OMS_FAIL_LEDGER",
+    "OMS_RUN_INDEX",
+    "OMS_RUNS_DIR",
+    "OMS_LOCK_DIR",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+fn exact(command: &mut Command) {
+    let thread = std::thread::current();
+    let name = thread.name().unwrap();
+    // Legacy locks fall back to both locations when OMS_LOCK_DIR is absent.
+    let scratch = TempRepo::empty();
+    let output = command
+        .env("HOME", scratch.path())
+        .env("TMPDIR", scratch.path())
+        .args(["--exact", name, "--format", "pretty", "--color", "never"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout
+                .lines()
+                .any(|line| line == format!("test {name} ... ok"))
+            && stdout.contains("test result: ok. 1 passed;"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn fixture() -> Option<TempRepo> {
+    fixture_with_ledger(None)
+}
+
+fn contention_fixture() -> Option<TempRepo> {
+    if std::env::var_os("OMS_LOCK_TIMEOUT").as_deref() != Some("1".as_ref()) {
+        exact(Command::new(std::env::current_exe().unwrap()).env("OMS_LOCK_TIMEOUT", "1"));
+        return None;
+    }
+    fixture()
+}
+
+fn fixture_with_ledger(ledger: Option<&str>) -> Option<TempRepo> {
+    if REDIRECTS.iter().any(|&key| {
+        let expected = if key == "OMS_FAIL_LEDGER" {
+            ledger
+        } else {
+            None
+        };
+        std::env::var_os(key).as_deref() != expected.map(std::ffi::OsStr::new)
+    }) {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        for key in REDIRECTS {
+            command.env_remove(key);
+        }
+        if let Some(path) = ledger {
+            command.env("OMS_FAIL_LEDGER", path);
+        }
+        exact(&mut command);
+        return None;
+    }
+    Some(TempRepo::new())
 }
 
 fn own_group(uid: u32) -> oms_command_plan::Result<oms_command_plan::services::GroupMembership> {
@@ -119,7 +200,7 @@ fn unbounded_execution_does_not_resolve_rlimit_helper() {
             panic!("unbounded execution must not resolve the helper")
         }
     }
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     let interrupted = AtomicBool::new(false);
     let result = oms_command_state::helpers::bounded(
         &["/bin/true".into()],
@@ -158,7 +239,7 @@ fn view_collections_enter_and_release_host_scope() {
             None
         }
     }
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     let host = CountingHost(AtomicU64::new(0), AtomicU64::new(0));
     for (tool, extra, expected) in [
         ("state", vec!["--json"], 1),
@@ -212,7 +293,7 @@ fn verify_findings(repo: &Path, host: &dyn HostServices) -> Vec<String> {
 
 #[test]
 fn state_uses_host_plan_services_and_task_status() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     let default = state(repo.path(), &NoHostServices);
     assert!(!default.get("plan").get("healthy").truth());
@@ -227,7 +308,7 @@ fn state_uses_host_plan_services_and_task_status() {
 
 #[test]
 fn state_and_run_list_project_spine_in_first_seen_order() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     let spine = repo.path().join(".oms/runs/spine.jsonl");
     fs::create_dir_all(spine.parent().unwrap()).unwrap();
     let rows = br#"{"run_id":"run-z","ts":"2026-01-03T00:00:00Z","tool":"oms-run","event":"new"}
@@ -293,7 +374,7 @@ fn state_and_run_list_project_spine_in_first_seen_order() {
 
 #[test]
 fn state_verify_retirement_check_uses_host_plan_services() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     fs::write(repo.path().join(".oms/plan/retirements.jsonl"), b"").unwrap();
     let default = verify_findings(repo.path(), &NoHostServices);
@@ -382,7 +463,7 @@ fn gc(repo: &Path, host: &dyn HostServices) -> (i32, String, String) {
 
 #[test]
 fn gc_bridges_plan_services_group_resolver_to_completion_and_orphan_paths() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed_gc(repo.path());
     let (code, out, err) = gc(repo.path(), &NoHostServices);
     assert_eq!(code, 2, "{out}");
@@ -404,7 +485,7 @@ fn gc_bridges_plan_services_group_resolver_to_completion_and_orphan_paths() {
 
 #[test]
 fn runtime_host_entry_threads_host_services() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     let runtime = json::parse(br#"{"schema":2}"#).unwrap();
     let flag = AtomicBool::new(false);
@@ -489,7 +570,7 @@ fn read_only_views_and_zero_repair_snapshot() {
             Some((0, br#"{"schema":1,"present":false}"#.to_vec(), vec![]))
         }
     }
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     let stop = AtomicBool::new(false);
     let host = CountingHost(AtomicU64::new(0));
     for tool in ["state", "inbox", "dashboard"] {
@@ -526,7 +607,7 @@ fn read_only_views_and_zero_repair_snapshot() {
 fn lease_append_preserves_descriptor_bytes_and_concurrent_batches() {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     let call = |words: &[&str]| {
         let (code, _, err) = run_with_host(
             "lease",
@@ -570,23 +651,12 @@ fn lease_append_preserves_descriptor_bytes_and_concurrent_batches() {
 
 #[test]
 fn state_git_projection_uses_one_status() {
-    if let Some(path) = std::env::var_os("OMS_STATE_GIT_FIXTURE") {
-        let repo = Path::new(&path);
-        let _ = state(repo, &CustomHost { plan: GroupPlan });
-        let trace = fs::read_to_string(repo.join("git-calls")).unwrap();
-        assert_eq!(
-            trace
-                .lines()
-                .filter(|l| l.contains("status --porcelain=v2 --branch"))
-                .count(),
-            1,
-            "{trace}"
-        );
-        assert!(!trace.contains("rev-list --count"), "{trace}");
-        assert!(!trace.contains("--abbrev-ref @{upstream}"), "{trace}");
+    const TRACE_CHILD: &str = "oms-state-git-trace-child";
+    let Some(repo) = fixture() else { return };
+    if std::env::args_os().next().as_deref() == Some(TRACE_CHILD.as_ref()) {
+        let _ = state(repo.path(), &CustomHost { plan: GroupPlan });
         return;
     }
-    let repo = TempRepo::new();
     let original = std::env::var_os("PATH").unwrap();
     let git = std::env::split_paths(&original)
         .map(|p| p.join("git"))
@@ -598,30 +668,30 @@ fn state_git_projection_uses_one_status() {
     fs::set_permissions(bin.join("git"), Permissions::from_mode(0o700)).unwrap();
     let path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&original))).unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "state_git_projection_uses_one_status",
-            "--nocapture",
-        ])
-        .env("PATH", path)
-        .env("OMS_STATE_GIT_FIXTURE", repo.path())
-        .env("OMS_GIT_REAL", git)
-        .env("OMS_GIT_TRACE_FILE", repo.path().join("git-calls"))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    exact(
+        Command::new(std::env::current_exe().unwrap())
+            .arg0(TRACE_CHILD)
+            .env("PATH", path)
+            .env("OMS_GIT_REAL", git)
+            .env("OMS_GIT_TRACE_FILE", repo.path().join("git-calls")),
     );
+    let trace = fs::read_to_string(repo.path().join("git-calls")).unwrap();
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|l| l.contains("status --porcelain=v2 --branch"))
+            .count(),
+        1,
+        "{trace}"
+    );
+    assert!(!trace.contains("rev-list --count"), "{trace}");
+    assert!(!trace.contains("--abbrev-ref @{upstream}"), "{trace}");
 }
 
 #[test]
 fn artifact_resolution_projection_preserves_invalid_row_accounting() {
     use serde_json::{Value, json};
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     let path = repo.path().join(".oms/artifacts/index.jsonl");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let target = json!({
@@ -741,7 +811,7 @@ fn dashboard_artifacts_share_the_state_observation_for_one_request() {
         }
     }
 
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     let path = repo.path().join(".oms/artifacts/index.jsonl");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut rows = (0..10)
@@ -812,7 +882,7 @@ fn dashboard_artifacts_share_the_state_observation_for_one_request() {
 #[test]
 fn artifact_repairs_preserve_inode_and_first_later_success() {
     use std::os::unix::fs::MetadataExt;
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     let path = repo.path().join(".oms/artifacts/index.jsonl");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut bytes = Vec::new();
@@ -927,7 +997,7 @@ fn blocked_attempt(id: &str, provider: &str, tool: &str, reason: &str, ts: &str)
 
 #[test]
 fn inbox_defers_week_old_expired_agent_attempts_and_counts_only_p1_p2() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     let day = |days: i64| {
         (oms_command_journal::tz::current_utc_now() - chrono::Duration::days(days))
@@ -997,7 +1067,7 @@ fn inbox_recommends_sealing_only_eligible_live_journal_rows() {
     use oms_command_journal::store::JournalStore;
     use oms_command_journal::tz::current_utc_now;
 
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     let now = current_utc_now();
     let store = JournalStore::open_for_write(repo.path(), None).unwrap();
@@ -1029,7 +1099,7 @@ fn inbox_recommends_sealing_only_eligible_live_journal_rows() {
 
 #[test]
 fn inbox_defers_week_old_automatic_memory_proposals() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     let flag = AtomicBool::new(false);
     let shared = repo.path().join(".oms/memory/shared.md");
@@ -1068,7 +1138,7 @@ fn inbox_defers_week_old_automatic_memory_proposals() {
 
 #[test]
 fn inbox_projects_pending_memory_review_without_accepting_or_copying_notes() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     let flag = AtomicBool::new(false);
     let (code, id, error) = oms_command_memory::append_project_note(
@@ -1319,7 +1389,7 @@ fn seed_fleet(repo: &Path) {
 
 #[test]
 fn fleet_sections_default_clean_and_reads_write_nothing() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     let before = tree(repo.path());
     let state = view_json("state", repo.path());
@@ -1364,7 +1434,7 @@ fn fleet_sections_default_clean_and_reads_write_nothing() {
 
 #[test]
 fn fleet_valid_records_project_across_every_view_without_leaking() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed_fleet(repo.path());
     let before = tree(repo.path());
     let state = view_json("state", repo.path());
@@ -1522,7 +1592,7 @@ fn serde_like(value: &json::Value) -> String {
 
 #[test]
 fn fleet_corruption_is_isolated_into_degraded_sections_and_findings() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed_fleet(repo.path());
     let root = repo.path();
     put(
@@ -1616,7 +1686,7 @@ fn fleet_corruption_is_isolated_into_degraded_sections_and_findings() {
 
 #[test]
 fn fleet_scan_bound_degrades_one_section_without_failing_views() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     let dir = repo.path().join(".oms/runtime/snapshots");
     fs::create_dir_all(&dir).unwrap();
@@ -1637,7 +1707,7 @@ fn fleet_scan_bound_degrades_one_section_without_failing_views() {
 
 #[test]
 fn state_verify_survives_more_than_fifty_thousand_nonjsonl_artifacts() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     let dir = repo.path().join(".oms/artifacts/blobs");
     fs::create_dir_all(&dir).unwrap();
@@ -1658,7 +1728,7 @@ fn state_verify_survives_more_than_fifty_thousand_nonjsonl_artifacts() {
 
 #[test]
 fn failure_ledger_list_warns_when_invalid_rows_are_skipped() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     let valid = "{\"schema\":2,\"event\":\"fail\",\"ts\":\"2026-01-01T00:00:00Z\",\"agent\":\"a\",\"fingerprint\":\"okfp\",\"kind\":\"cmd\",\"cmd\":\"run-it\",\"exit\":1}\n";
     let bad = "not json\n";
@@ -1697,8 +1767,443 @@ fn failure_ledger_list_warns_when_invalid_rows_are_skipped() {
 }
 
 #[test]
+fn applying_gc_does_not_create_an_absent_failure_store() {
+    const LEDGER: &str = "foreign/.oms/failures.jsonl";
+    let Some(repo) = fixture_with_ledger(Some(LEDGER)) else {
+        return;
+    };
+    let root = repo.path();
+    fs::create_dir(root.join(".oms")).unwrap();
+    let apply = || view("gc", root, &["--apply", "--json"]);
+    let foreign = root.join("foreign");
+    for parent in [&foreign, &foreign.join(".oms")] {
+        let (code, _, err) = apply();
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            fs::symlink_metadata(parent).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        );
+        fs::create_dir(parent).unwrap();
+    }
+    let (code, _, err) = apply();
+    assert_eq!(code, 0, "{err}");
+    assert!(tree(&foreign.join(".oms")).is_empty());
+
+    put(root, LEDGER, "malformed\n", 0o600);
+    let (code, _, err) = apply();
+    assert_ne!(code, 0);
+    assert!(err.contains("malformed failure ledger"), "{err}");
+    assert_eq!(fs::read(root.join(LEDGER)).unwrap(), b"malformed\n");
+
+    fs::rename(&foreign, root.join("saved")).unwrap();
+    fs::create_dir(root.join("empty")).unwrap();
+    std::os::unix::fs::symlink("empty", &foreign).unwrap();
+    assert_ne!(apply().0, 0);
+    assert!(tree(&root.join("empty")).is_empty());
+}
+
+#[test]
+fn failure_writers_share_peer_store_lock_across_launch_environments() {
+    let record = [
+        "record",
+        "--cmd",
+        "synthetic",
+        "--exit",
+        "1",
+        "--fingerprint",
+        "a",
+    ];
+    let resolve = ["resolve", "--fingerprint", "a"];
+    let Some(fixture) = contention_fixture() else {
+        return;
+    };
+    let repo = fixture.path();
+    let dir = repo.join(".oms");
+    let path = dir.join("failures.jsonl");
+    assert_ne!(view("fail-ledger", repo, &resolve).0, 0);
+    assert!(!dir.exists());
+    assert_eq!(
+        view("fail-ledger", repo, &["record", "--cmd", "synthetic"]).0,
+        2
+    );
+    assert!(!dir.exists());
+    let (code, _, err) = view("fail-ledger", repo, &record);
+    assert_eq!(code, 0, "{err}");
+    let original = fs::read(&path).unwrap();
+    let key = format!("file-{}", json::sha(b"failures.jsonl"));
+    assert!(dir.join(".oms-locks").join(&key).is_file());
+    let other = repo.join("other-locks");
+    let settings = oms_lock::Settings::from_env().unwrap();
+    let current = oms_lock::Lock::for_file(&path, settings.clone()).unwrap();
+    let peer = oms_lock::Lock::for_file(
+        &path,
+        oms_lock::Settings {
+            lock_dir: Some(other.clone()),
+            ..settings
+        },
+    )
+    .unwrap();
+    assert_ne!(current.path(), peer.path());
+    let legacy = peer.try_acquire().unwrap();
+    let store = oms_lock::Lock::for_store(&dir, &key, oms_lock::Mode::Flock)
+        .unwrap()
+        .try_acquire()
+        .unwrap();
+    for (tool, args) in [
+        ("fail-ledger", &record[..]),
+        ("fail-ledger", &resolve[..]),
+        ("gc", &["--apply", "--json"][..]),
+    ] {
+        let (code, _, err) = view(tool, repo, args);
+        assert_eq!(code, 75, "{tool}: {err}");
+        assert!(err.contains("Busy"), "{err}");
+    }
+    assert!(other.is_dir());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    drop((store, legacy));
+    assert_eq!(view("fail-ledger", repo, &resolve).0, 0);
+    let moved = repo.join("moved");
+    fs::rename(&dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &dir).unwrap();
+    let saved = fs::read(&path).unwrap();
+    assert_ne!(view("fail-ledger", repo, &record).0, 0);
+    assert_eq!(fs::read(&path).unwrap(), saved);
+}
+
+#[test]
+fn quarantine_rejects_foreign_state_and_child_authority() {
+    use std::os::unix::ffi::OsStringExt;
+    if let Ok(key) = std::env::var("OMS_TEST_RECOVERY_AUTHORITY") {
+        assert!(matches!(
+            key.as_str(),
+            "OMS_STATE_REPO"
+                | "OMS_FAIL_LEDGER"
+                | "OMS_HARNESS_CHILD"
+                | "OMS_HARNESS_DELEGATE_DEPTH"
+        ));
+        // No test flag may introduce a path outside the new fixture.
+        for &name in REDIRECTS {
+            if name == key && matches!(name, "OMS_STATE_REPO" | "OMS_FAIL_LEDGER") {
+                assert_eq!(std::env::var_os(name).unwrap(), "foreign");
+            } else {
+                assert!(std::env::var_os(name).is_none());
+            }
+        }
+        let repo = TempRepo::new();
+        if key == "OMS_STATE_REPO" {
+            assert!(
+                Command::new("git")
+                    .args(["init", "-q", "foreign"])
+                    .current_dir(repo.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let before = tree(repo.path());
+        let hash = json::sha(b"synthetic");
+        let (code, out, err) = view(
+            "fail-ledger",
+            repo.path(),
+            &[
+                "quarantine",
+                "--line",
+                "2",
+                "--json",
+                "--apply",
+                "--expected-ledger-sha256",
+                &hash,
+                "--expected-row-sha256",
+                &hash,
+            ],
+        );
+        assert_eq!(code, 2);
+        assert!(
+            out.is_empty() && err.contains("requires parent authority"),
+            "{err}"
+        );
+        assert!(!repo.path().join(".oms").exists());
+        assert_eq!(tree(repo.path()), before);
+        return;
+    }
+    let Some(repo) = fixture() else { return };
+    for (key, value) in [
+        ("OMS_HARNESS_CHILD", OsString::from_vec(vec![0xff])),
+        ("OMS_HARNESS_DELEGATE_DEPTH", OsString::from_vec(vec![0xff])),
+        ("OMS_HARNESS_CHILD", "1".into()),
+        ("OMS_HARNESS_DELEGATE_DEPTH", "1".into()),
+        ("OMS_STATE_REPO", "foreign".into()),
+        ("OMS_FAIL_LEDGER", "foreign".into()),
+    ] {
+        exact(
+            Command::new(std::env::current_exe().unwrap())
+                .env("OMS_TEST_RECOVERY_AUTHORITY", key)
+                .env(key, value),
+        );
+    }
+    assert!(!repo.path().join(".oms").exists());
+}
+
+#[test]
+fn quarantine_replaces_only_the_bound_row_and_remains_open() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(repo) = contention_fixture() else {
+        return;
+    };
+    let dir = repo.path().join(".oms");
+    let path = dir.join("failures.jsonl");
+    let prefix = " { \"event\":\"fail\",\"fingerprint\":\"old\",\"cmd\":\"private-command\" }\r\n";
+    let bad = "{\"summary\":\"private-fragment\n";
+    let suffix = "{\"event\":\"resolved\",\"fingerprint\":\"old\",\"how\":\"private-note\"}\n";
+    let original = format!("{prefix}{bad}{suffix}");
+    put(repo.path(), ".gitignore", ".oms/\n", 0o600);
+    put(repo.path(), ".oms/failures.jsonl", &original, 0o600);
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+    let call = |extra: &[&str]| {
+        let mut argv = vec!["quarantine", "--line", "2", "--json"];
+        argv.extend_from_slice(extra);
+        let (code, out, err) = view("fail-ledger", repo.path(), &argv);
+        assert!(!out.contains("private-") && !err.contains("private-"));
+        (code, out, err)
+    };
+    let before = tree(repo.path());
+    for extra in [
+        &["--json"][..],
+        &["--line=2"],
+        &["--repo", "."],
+        &["--apply"],
+        &["--expected-row-sha256", &json::sha(bad)],
+        &["--restore"],
+        &["--limit=0"],
+        &["--cmd", "private-command"],
+        &["--private-option"],
+        &["--"],
+        &["--help"],
+    ] {
+        let (code, _, err) = call(extra);
+        assert_eq!(code, 2);
+        assert!(
+            err.contains("invalid fail-ledger quarantine controls"),
+            "{err}"
+        );
+    }
+    let (_, _, err) = view("fail-ledger", repo.path(), &["quarantine", "--line", "2"]);
+    assert!(err.contains("invalid fail-ledger quarantine controls"));
+    let ledger = json::sha(&original);
+    let row_hash = json::sha(bad);
+    let apply = [
+        "--apply",
+        "--expected-ledger-sha256",
+        &ledger,
+        "--expected-row-sha256",
+        &row_hash,
+    ];
+    for i in [2, 4] {
+        let mut duplicate = apply.to_vec();
+        duplicate.extend_from_slice(&apply[i - 1..=i]);
+        assert!(
+            call(&duplicate)
+                .2
+                .contains("invalid fail-ledger quarantine controls")
+        );
+    }
+    assert_ne!(call(&[&apply[..], &["--apply"]].concat()).0, 0);
+    let (code, out, err) = call(&[]);
+    if ["OMS_HARNESS_CHILD", "OMS_HARNESS_DELEGATE_DEPTH"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty() && v != "0"))
+    {
+        assert_eq!(code, 2);
+        assert!(err.contains("requires parent authority"));
+        assert!(call(&apply).2.contains("requires parent authority"));
+        assert_eq!(tree(repo.path()), before);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        return;
+    }
+    if ![0, rustix::process::getuid().as_raw()].contains(&fs::metadata("/").unwrap().uid()) {
+        assert_eq!(code, 2);
+        assert!(err.contains("unsafe or changed quarantine workspace"));
+        assert_eq!(tree(repo.path()), before);
+        eprintln!("Unmapped root owner. Verified refusal instead of publication.");
+        return;
+    }
+    assert_eq!(code, 0, "{err}");
+    let preview = json::parse(out.as_bytes()).unwrap();
+    assert_eq!(preview.text("outcome"), "preview");
+    assert_eq!(preview.text("ledger_sha256"), json::sha(&original));
+    assert_eq!(preview.text("row_sha256"), json::sha(bad));
+    assert_eq!(tree(repo.path()), before);
+    let backup = repo.path().join(preview.text("backup"));
+    assert!(!backup.exists());
+    let key = format!("file-{}", json::sha(b"failures.jsonl"));
+    let writer = oms_lock::Lock::for_store(&dir, &key, oms_lock::Mode::Flock)
+        .unwrap()
+        .try_acquire()
+        .unwrap();
+    let (code, out, err) = call(&apply);
+    assert_eq!(code, 75, "{err}");
+    assert!(out.is_empty() && err.contains("Busy"), "{err}");
+    assert!(fs::symlink_metadata(&backup).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    drop(writer);
+    for i in [2, 4] {
+        let mut mismatch = apply;
+        mismatch[i] = if i == 2 { &row_hash } else { &ledger };
+        assert!(call(&mismatch).2.contains("proof mismatch"));
+    }
+    let appended = format!("{original}{suffix}");
+    fs::write(&path, &appended).unwrap();
+    assert!(call(&apply).2.contains("proof mismatch"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), appended);
+    fs::write(&path, &original).unwrap();
+    fs::write(repo.path().join(".gitignore"), "").unwrap();
+    assert!(call(&apply).2.contains("ignored by Git"));
+    fs::write(repo.path().join(".gitignore"), ".oms/\n").unwrap();
+    assert!(!backup.exists());
+    for tracked in [&path, &backup] {
+        if tracked == &backup {
+            put(repo.path(), preview.text("backup"), &original, 0o600);
+        }
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .current_dir(repo.path())
+                    .args(args)
+                    .arg(tracked)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["add", "-f", "-N", "--"]);
+        assert!(call(&[]).2.contains("ignored by Git"));
+        assert!(call(&apply).2.contains("ignored by Git"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        git(&["update-index", "--force-remove", "--"]);
+        if tracked == &backup {
+            assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+            fs::remove_file(&backup).unwrap();
+        } else {
+            assert!(!backup.exists());
+        }
+    }
+    for file in [&path, &backup] {
+        let saved = dir.join("saved");
+        fs::rename(&path, &saved).unwrap();
+        if file == &backup {
+            put(repo.path(), ".oms/failures.jsonl", &original, 0o600);
+        }
+        std::os::unix::fs::symlink(&saved, file).unwrap();
+        assert_ne!(call(&apply).0, 0);
+        fs::remove_file(file).unwrap();
+        fs::hard_link(&saved, file).unwrap();
+        assert_ne!(call(&apply).0, 0);
+        fs::remove_file(file).unwrap();
+        fs::write(file, &original).unwrap();
+        fs::set_permissions(file, Permissions::from_mode(0o640)).unwrap();
+        assert_ne!(call(&apply).0, 0);
+        fs::remove_file(file).unwrap();
+        fs::rename(&saved, &path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+    fs::set_permissions(&dir, Permissions::from_mode(0o750)).unwrap();
+    assert_ne!(call(&apply).0, 0);
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+    put(repo.path(), preview.text("backup"), "private-stale", 0o600);
+    assert!(call(&apply).2.contains("conflicting quarantine snapshot"));
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "private-stale");
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    fs::remove_file(&backup).unwrap();
+    let (code, out, err) = call(&apply);
+    assert_eq!(code, 0, "{err}");
+    let result = json::parse(out.as_bytes()).unwrap();
+    assert_eq!(result.text("outcome"), "applied");
+    let after = fs::read_to_string(&path).unwrap();
+    assert_eq!(result.text("published_sha256"), json::sha(&after));
+    assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+    for file in [&path, &backup] {
+        let meta = file.metadata().unwrap();
+        assert_eq!((meta.mode() & 0o7777, meta.nlink()), (0o600, 1));
+    }
+    let marker = after
+        .strip_prefix(prefix)
+        .unwrap()
+        .strip_suffix(suffix)
+        .unwrap();
+    assert_eq!(marker.lines().count(), 1);
+    assert!(marker.ends_with('\n') && !marker.contains("private-"));
+    let row = json::parse(marker.as_bytes()).unwrap();
+    assert_eq!(row.get("schema").int().unwrap(), 2);
+    assert_eq!(row.text("event"), "fail");
+    assert_eq!(row.text("kind"), "recovery");
+    assert_eq!(row.get("resolved"), &json::Value::Bool(false));
+    assert_eq!(row.get("line").int().unwrap(), 2);
+    for key in ["ledger_sha256", "row_sha256", "fingerprint"] {
+        assert_eq!(row.text(key), preview.text(key));
+    }
+    let (code, out, err) = view(
+        "fail-ledger",
+        repo.path(),
+        &["list", "--unresolved", "--json"],
+    );
+    assert_eq!((code, err.as_str()), (0, ""));
+    let report = json::parse(out.as_bytes()).unwrap();
+    assert_eq!(report.get("invalid_rows").int().unwrap(), 0);
+    let open = report.get("failures").array().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].text("fingerprint"), row.text("fingerprint"));
+    assert_eq!(open[0].text("attention"), "actionable");
+    assert_eq!(
+        view_json("state", repo.path())
+            .get("failures")
+            .get("open_total")
+            .int()
+            .unwrap(),
+        1
+    );
+    let inode = path.metadata().unwrap().ino();
+    assert_ne!(call(&apply).0, 0);
+    assert_eq!(path.metadata().unwrap().ino(), inode);
+    assert_eq!(fs::read_to_string(&path).unwrap(), after);
+    assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+
+    // Reuse a durable, identical snapshot left by an interrupted staging step.
+    let retry = TempRepo::new();
+    put(retry.path(), ".gitignore", ".oms/\n", 0o600);
+    put(retry.path(), ".oms/failures.jsonl", &original, 0o600);
+    put(retry.path(), preview.text("backup"), &original, 0o600);
+    let retry_dir = retry.path().join(".oms");
+    fs::set_permissions(&retry_dir, Permissions::from_mode(0o700)).unwrap();
+    let staged = retry.path().join(preview.text("backup"));
+    let inode = staged.metadata().unwrap().ino();
+    fs::set_permissions(retry.path(), Permissions::from_mode(0o775)).unwrap();
+    let mut argv = vec!["quarantine", "--line", "2", "--json"];
+    argv.extend_from_slice(&apply);
+    let invoke = |host: &dyn HostServices| {
+        run_with_host(
+            "fail-ledger",
+            &args(&argv),
+            retry.path(),
+            &AtomicBool::new(false),
+            &mut Dummy,
+            host,
+        )
+    };
+    assert_ne!(invoke(&NoHostServices).0, 0);
+    let fixture_gid = retry.path().metadata().unwrap().gid();
+    if oms_safe_fs::Root::open_private_workspace(&retry_dir, |gid| gid == fixture_gid).is_err() {
+        // Filesystems without mode-only group proof must fail closed.
+        assert_ne!(invoke(&CustomHost { plan: GroupPlan }).0, 0);
+        fs::set_permissions(retry.path(), Permissions::from_mode(0o750)).unwrap();
+    }
+    let (code, _, err) = invoke(&CustomHost { plan: GroupPlan });
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert_eq!(staged.metadata().unwrap().ino(), inode);
+    assert_eq!(fs::read_to_string(&staged).unwrap(), original);
+}
+
+#[test]
 fn inbox_warns_on_recent_failure_repeat_without_command_text() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     let fail = |fp: &str| {
         format!(
@@ -1873,7 +2378,13 @@ fn inbox_warns_on_recent_failure_repeat_without_command_text() {
 fn conversation_snapshot_binds_exact_native_harness_without_changing_owner() {
     use oms_command_operations::{append_lifecycle, new_event, value::obj};
     use sha2::{Digest, Sha256};
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
+    // Lifecycle locks use HOME even for repositories under TMPDIR.
+    const CHILD: &str = "oms-state-lifecycle-child";
+    if std::env::args_os().next().as_deref() != Some(CHILD.as_ref()) {
+        exact(Command::new(std::env::current_exe().unwrap()).arg0(CHILD));
+        return;
+    }
     let stop = AtomicBool::new(false);
     let room = oms_command_room::Room::open(
         repo.path(),
@@ -2066,7 +2577,7 @@ fn conversation_snapshot_binds_exact_native_harness_without_changing_owner() {
 
 #[test]
 fn dashboard_and_panel_snapshot_share_observation_revision_across_cli_json_and_foreign_scopes() {
-    let repo_a = TempRepo::new();
+    let Some(repo_a) = fixture() else { return };
     let repo_b = TempRepo::new();
     seed(repo_a.path());
     seed(repo_b.path());
@@ -2230,7 +2741,7 @@ fn state_projects_stale_task_packet_and_bounded_dated_plan() {
             .to_string()
     };
 
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     seed(repo.path());
     let plan_updated = stamp(1800);
     let mut task_entries = Vec::new();
@@ -2856,23 +3367,8 @@ fn state_projects_stale_task_packet_and_bounded_dated_plan() {
 
 #[test]
 fn state_honors_task_ttl_above_72h_as_dormant_not_stale() {
-    if std::env::var_os("OMS_STATE_TTL_ISOLATED").is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "state_honors_task_ttl_above_72h_as_dormant_not_stale",
-                "--nocapture",
-            ])
-            .env("OMS_STATE_TTL_ISOLATED", "1")
-            .env("OMS_AGENT_TASK_TTL", "864000")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if std::env::var_os("OMS_AGENT_TASK_TTL").as_deref() != Some("864000".as_ref()) {
+        exact(Command::new(std::env::current_exe().unwrap()).env("OMS_AGENT_TASK_TTL", "864000"));
         return;
     }
 
@@ -2891,7 +3387,7 @@ fn state_honors_task_ttl_above_72h_as_dormant_not_stale() {
         .unwrap()
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     let packet_path = repo.path().join(".oms/task/current.md");
     fs::create_dir_all(packet_path.parent().unwrap()).unwrap();
     fs::write(
@@ -2933,7 +3429,14 @@ fn state_honors_task_ttl_above_72h_as_dormant_not_stale() {
 
 #[test]
 fn partial_receipts_survive_compaction_until_the_fingerprint_retires() {
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
+    put(repo.path(), ".oms/failures.jsonl", "", 0o600);
+    let before = tree(repo.path());
+    for flags in [&["--json"][..], &["--dry-run", "--json"]] {
+        let (code, _, err) = view("gc", repo.path(), flags);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(tree(repo.path()), before);
+    }
     seed_gc(repo.path());
     let digest = "a".repeat(64);
     let evidence = |result: &str| {
@@ -2975,9 +3478,11 @@ fn partial_receipts_survive_compaction_until_the_fingerprint_retires() {
         1
     );
     assert_ne!(gc(repo.path(), &CustomHost { plan: GroupPlan }).0, 0);
+    assert!(!repo.path().join(".oms/.oms-locks").exists());
     put(repo.path(), ".oms/failures.jsonl", &ledger, 0o600);
     assert_eq!(open(repo.path()), 1);
     let (code, out, err) = gc(repo.path(), &CustomHost { plan: GroupPlan });
+    assert!(!repo.path().join(".oms/.oms-locks").exists());
     assert_eq!(code, 0, "{err}");
     let report = json::parse(out.as_bytes()).unwrap();
     let dropped: Vec<_> = report
@@ -3029,7 +3534,7 @@ fn bounded_execution_propagates_helper_verification_error() {
             Err(oms_command_runs::Error::usage("helper verification failed"))
         }
     }
-    let repo = TempRepo::new();
+    let Some(repo) = fixture() else { return };
     let stop = AtomicBool::new(false);
     let policy = oms_command_runs::process::ProcessPolicy {
         rlimit_as: Some(1024),

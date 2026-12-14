@@ -165,7 +165,7 @@ pub fn run_with_host(
         match tool {
             "lease" => lease::run(args, &context),
             "run-checkpoints" => checkpoints::run(args, &context),
-            "fail-ledger" => failures::run(args, &context),
+            "fail-ledger" => failures::run(args, &context, host),
             "deps" => deps::run(args, &context),
             "state" | "state-verify" | "inbox" | "dashboard" => {
                 state::run(tool, args, &context, host)

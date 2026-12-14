@@ -332,6 +332,55 @@ fn compact(
 
     Ok(removed)
 }
+fn compact_failures(ctx: &Context<'_>, cutoff: i64, apply: bool) -> Result<usize> {
+    let failures_path = std::env::var_os("OMS_FAIL_LEDGER")
+        .map(|p| helpers::absolute(&ctx.cwd, p))
+        .unwrap_or(ctx.repo.join(failures::STORE));
+    if apply
+        && failures_path.ends_with(failures::STORE)
+        && !storage::failure_ledger_present(&ctx.repo, &failures_path)?
+    {
+        return Ok(0);
+    }
+    let guard = if apply {
+        storage::failure_lock(&failures_path, ctx.interrupted)?
+    } else {
+        // Acquiring the store lock would create entries in the ledger directory.
+        storage::FailureLock::legacy(&failures_path)?
+    };
+    let (rows, bad) = storage::rows(&ctx.repo, &failures_path)?;
+    require(
+        bad == 0 && rows.iter().all(failures::valid_row),
+        "malformed failure ledger; compaction refused",
+    )?;
+    let projected = failures::project(&rows, 0, "", epoch())?;
+    let retired: BTreeSet<_> = projected
+        .get("failures")
+        .array()?
+        .iter()
+        .filter(|r| r.get("resolved").truth() || r.get("expired").truth())
+        .map(|r| r.text("fingerprint"))
+        .collect();
+    let retained = rows
+        .iter()
+        .filter(|r| {
+            !retired.contains(failures::row_fingerprint(r))
+                || parse_timestamp(r.text("ts")).is_none_or(|t| t >= cutoff)
+        })
+        .collect::<Vec<_>>();
+    let removed = rows.len() - retained.len();
+    if apply && removed > 0 {
+        let mut bytes = Vec::new();
+        for row in retained {
+            bytes.extend(json::encoded(row)?);
+        }
+        crate::checkpoint(ctx.interrupted)?;
+        guard.check()?;
+        storage::replace_locked(&ctx.repo, &failures_path, &bytes)?;
+        guard.check()?;
+    }
+    Ok(removed)
+}
 fn candidate(
     ctx: &Context<'_>,
     items: &mut Vec<Value>,
@@ -801,45 +850,13 @@ pub(crate) fn run(args: &[OsString], ctx: &Context<'_>, host: &dyn HostServices)
     }
     drop(_figures);
     drop(_claims);
-    let failures_path = std::env::var_os("OMS_FAIL_LEDGER")
-        .map(|p| helpers::absolute(&ctx.cwd, p))
-        .unwrap_or(ctx.repo.join(".oms/failures.jsonl"));
-    let _guard = storage::lock(&failures_path)?;
-    let (rows, bad) = storage::rows(&ctx.repo, &failures_path)?;
-    require(
-        bad == 0 && rows.iter().all(failures::valid_row),
-        "malformed failure ledger; compaction refused",
-    )?;
-    let projected = failures::project(&rows, 0, "", epoch())?;
-    let retired: BTreeSet<_> = projected
-        .get("failures")
-        .array()?
-        .iter()
-        .filter(|r| r.get("resolved").truth() || r.get("expired").truth())
-        .map(|r| r.text("fingerprint"))
-        .collect();
-    let retained = rows
-        .iter()
-        .filter(|r| {
-            !retired.contains(failures::row_fingerprint(r))
-                || parse_timestamp(r.text("ts")).is_none_or(|t| t >= cutoff)
-        })
-        .collect::<Vec<_>>();
-    let removed = rows.len() - retained.len();
+    let removed = compact_failures(&ctx, cutoff, apply)?;
     if removed > 0 {
-        if apply {
-            let mut bytes = Vec::new();
-            for row in retained {
-                bytes.extend(json::encoded(row)?);
-            }
-            storage::replace_locked(&ctx.repo, &failures_path, &bytes)?;
-        }
         items.push(object([
             ("kind", string("failures")),
             ("rows", number(removed)),
         ]));
     }
-    drop(_guard);
     let guard = ctx.repo.join(".oms/guards/change-guard.tsv");
     if guard.is_file() {
         let _guard = storage::lock(&guard)?;

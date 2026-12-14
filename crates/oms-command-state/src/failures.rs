@@ -10,10 +10,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-const STORE: &str = ".oms/failures.jsonl";
+mod quarantine;
+
+pub(crate) const STORE: &str = ".oms/failures.jsonl";
 const MAX_PRIOR_FAILURES: usize = 128;
 const STALE_AGE_SECS: i64 = 14 * 86400;
-pub(crate) const HELP: &str = "Usage: oms fail-ledger [--repo PATH] record --cmd CMD --exit N [--kind K] [--summary TEXT] [--next TEXT]\n       oms fail-ledger [--repo PATH] check --cmd CMD [--ignore-state]\n       oms fail-ledger [--repo PATH] resolve (--fingerprint FP | --cmd CMD) [--how TEXT]\n       oms fail-ledger [--repo PATH] list [--unresolved] [--json] [--limit N]\n       oms fail-ledger [--repo PATH] list --stalls [--json]\n       oms fail-ledger [--repo PATH] show --fingerprint FP [--json]\n\nAppend-only failure memory; unchanged retries exit 3. Hook failures expire on\nread after OMS_HOOK_FAIL_TTL (default 86400s). Reads count invalid rows.\n";
+pub(crate) const HELP: &str = "Usage: oms fail-ledger [--repo PATH] record --cmd CMD --exit N [--kind K] [--summary TEXT] [--next TEXT]\n       oms fail-ledger [--repo PATH] check --cmd CMD [--ignore-state]\n       oms fail-ledger [--repo PATH] resolve (--fingerprint FP | --cmd CMD) [--how TEXT]\n       oms fail-ledger [--repo PATH] list [--unresolved] [--json] [--limit N]\n       oms fail-ledger [--repo PATH] list --stalls [--json]\n       oms fail-ledger [--repo PATH] show --fingerprint FP [--json]\n       oms fail-ledger quarantine --line N --json [--apply --expected-ledger-sha256 SHA --expected-row-sha256 SHA]\n\nQuarantine previews one interior malformed row (1-based, row hash includes LF).\nApply offline with all other writers stopped. Reconcile uncertain writes before retry.\n\nAppend-only failure memory; unchanged retries exit 3. Hook failures expire on\nread after OMS_HOOK_FAIL_TTL (default 86400s). Reads count invalid rows.\n";
 
 pub fn fingerprint(command: &str) -> String {
     let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -461,7 +463,19 @@ pub fn project(rows: &[Value], invalid: usize, head: &str, now: i64) -> Result<V
     ]))
 }
 
-pub(crate) fn run(args: &[OsString], ctx: &Context<'_>) -> Result<Output> {
+pub(crate) fn run(
+    args: &[OsString],
+    ctx: &Context<'_>,
+    host: &dyn crate::HostServices,
+) -> Result<Output> {
+    let action = match args {
+        [key, _, rest @ ..] if key == "--repo" => rest.first(),
+        [key, rest @ ..] if key.as_encoded_bytes().starts_with(b"--repo=") => rest.first(),
+        _ => args.first(),
+    };
+    if action.is_some_and(|a| a == "quarantine") {
+        return quarantine::run(args, ctx, host);
+    }
     run_observed(args, ctx, None)
 }
 
@@ -527,12 +541,6 @@ fn run_observed(
     } else {
         opts.get("fingerprint").to_owned()
     };
-    let _guard = if ["record", "resolve"].contains(&action) {
-        Some(storage::lock(&path)?)
-    } else {
-        None
-    };
-    let (rows, bad) = storage::rows(state, &path)?;
     if let Some(evidence) = evidence {
         require(
             oms_command_task::command_hash(opts.get("cmd").as_bytes()) == evidence.command_sha256()
@@ -540,18 +548,14 @@ fn run_observed(
             "verification evidence does not match this observation",
         )?;
     }
-    let pending = evidence
-        .filter(|_| bad == 0 && rows.iter().all(complete_row))
-        .map(|_| open_failures(&rows, &fp))
-        .transpose()?;
-    let evidence = evidence
-        .map(|evidence| observed_evidence(evidence, pending.as_ref()))
-        .transpose()?
-        .flatten();
-    let now = epoch();
-    let head = oms_command_operations::storage::git_head(&repo);
-    let mut report = project(&rows, bad, &head, now)?;
-    if action == "record" {
+    if action == "resolve" {
+        require(
+            !opts.get("fingerprint").is_empty() || !cmd.is_empty(),
+            "resolve requires --fingerprint or --cmd",
+        )?;
+    }
+    // Validate before a first writer could create .oms through its store lock.
+    let record = if action == "record" {
         require(!cmd.trim().is_empty(), "record requires nonblank --cmd")?;
         let exit: u64 = opts
             .get("exit")
@@ -587,6 +591,36 @@ fn run_observed(
                 ));
             }
         }
+        Some((exit, kind, summary, next))
+    } else {
+        None
+    };
+    let guard = if ["record", "resolve"].contains(&action) {
+        // A failed resolve must not initialize .oms via the store lock.
+        if action == "resolve"
+            && path.ends_with(STORE)
+            && std::fs::symlink_metadata(path.parent().expect("ledger parent"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(error(2, "unknown fingerprint"));
+        }
+        Some(storage::failure_lock(&path, ctx.interrupted)?)
+    } else {
+        None
+    };
+    let (rows, bad) = storage::rows(state, &path)?;
+    let pending = evidence
+        .filter(|_| bad == 0 && rows.iter().all(complete_row))
+        .map(|_| open_failures(&rows, &fp))
+        .transpose()?;
+    let evidence = evidence
+        .map(|evidence| observed_evidence(evidence, pending.as_ref()))
+        .transpose()?
+        .flatten();
+    let now = epoch();
+    let head = oms_command_operations::storage::git_head(&repo);
+    let mut report = project(&rows, bad, &head, now)?;
+    if let Some((exit, kind, summary, next)) = record {
         // Rules match failure output; a command's own words (`timeout 60 …`,
         // `grep cas`) say nothing about why it failed.
         let classification =
@@ -618,7 +652,11 @@ fn run_observed(
         if let Some(evidence) = evidence {
             row.set("verification", evidence)?;
         }
+        let guard = guard.as_ref().expect("writer lock");
+        crate::checkpoint(ctx.interrupted)?;
+        guard.check()?;
         storage::append_locked(state, &path, &row)?;
+        guard.check()?;
         return Ok((
             0,
             Vec::new(),
@@ -626,10 +664,6 @@ fn run_observed(
         ));
     }
     if action == "resolve" {
-        require(
-            !opts.get("fingerprint").is_empty() || !cmd.is_empty(),
-            "resolve requires --fingerprint or --cmd",
-        )?;
         require(
             rows.iter().any(|r| r.text("fingerprint") == fp),
             "unknown fingerprint",
@@ -671,7 +705,11 @@ fn run_observed(
         if let Some(evidence) = evidence {
             row.set("verification", evidence)?;
         }
+        let guard = guard.as_ref().expect("writer lock");
+        crate::checkpoint(ctx.interrupted)?;
+        guard.check()?;
         storage::append_locked(state, &path, &row)?;
+        guard.check()?;
         return Ok((
             0,
             Vec::new(),
