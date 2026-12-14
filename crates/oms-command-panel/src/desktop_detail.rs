@@ -406,7 +406,7 @@ pub(super) fn worker_output(
         )
         .map_err(Error::new)?;
         let proof = worker_scope(events, &main, &id, &lead, &worker)
-            .ok_or_else(|| Error::new("worker output outside the bound hierarchy"))?;
+            .ok_or_else(|| Error::new("output outside the recorded session and task scope"))?;
         Ok::<_, Error>((
             main["participant"].clone(),
             proof.0.clone(),
@@ -539,7 +539,7 @@ fn worker_scope<'a>(
     let role = lead["refs"].get("panel_role");
     let main_lead = lead["tool"] == "panel-main"
         && active_owner == Some(lead_id)
-        && crate::native_panel::main_lead_provider(lead) == Some(provider)
+        && crate::native_panel::session_provider(lead) == Some(provider)
         && participant(lead)?.or_else(|| lead["attempt_id"].as_str()) == Some(owner)
         && parent(lead)?.is_none();
     let lead_member_id = if main_lead {

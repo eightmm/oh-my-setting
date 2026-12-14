@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), allow(dead_code))]
 
-use crate::native_children::{TASK_PREFIX, chat_tail};
+#[cfg(test)]
+use crate::native_children::TASK_PREFIX;
+use crate::native_children::{chat_tail, has_task_marker, request_turn};
 use crate::text;
 use oms_panel_core::{Value, decode, digest};
 use serde_json::Map;
@@ -506,23 +508,15 @@ fn classify_lead_turn(row: &Value) -> Stage<Option<&str>> {
         let (req, sfx) = body
             .split_once("\n</USER_REQUEST>")
             .ok_or("lead-authority")?;
-        let clean = !sfx.contains("<USER_REQUEST>") && !sfx.contains(TASK_PREFIX);
+        let clean = !sfx.contains("<USER_REQUEST>") && !has_task_marker(sfx);
         gate(
             clean && !req.contains("<CONTEXT_SUMMARY>") && !sfx.contains("<CONTEXT_SUMMARY>"),
             "lead-authority",
         )?;
-        if !req.contains(TASK_PREFIX) {
+        if !has_task_marker(req) {
             return Ok(None);
         }
-        let rest = req
-            .strip_prefix(TASK_PREFIX)
-            .and_then(|s| s.strip_prefix(" Turn "))
-            .ok_or("malformed-turn")?;
-        let (turn, tail) = rest.split_at_checked(20).ok_or("malformed-turn")?;
-        let ok = is_turn(turn)
-            && tail.starts_with(". You own this provider's work.")
-            && !tail.contains(TASK_PREFIX);
-        gate(ok, "malformed-turn")?;
+        let turn = request_turn(req).ok_or("malformed-turn")?;
         return Ok(Some(turn));
     }
     if (src, kind, st) == ("SYSTEM", "SYSTEM_MESSAGE", "DONE") {
@@ -1296,7 +1290,7 @@ mod tests {
 
     fn turn_req(turn: &str) -> String {
         format!(
-            "<USER_REQUEST>\n{TASK_PREFIX} Turn {turn}. You own this provider's work. Extra instructions\n</USER_REQUEST>"
+            "<USER_REQUEST>\n{TASK_PREFIX} Turn {turn}. Preserve existing permissions. Extra instructions\n</USER_REQUEST>"
         )
     }
 
@@ -1617,19 +1611,19 @@ mod tests {
 
         for bad_req in [
             format!(
-                "<USER_REQUEST>\n> {TASK_PREFIX} Turn {TURN_CUR}. You own this provider's work.\n</USER_REQUEST>"
+                "<USER_REQUEST>\n> {TASK_PREFIX} Turn {TURN_CUR}. Preserve existing permissions.\n</USER_REQUEST>"
             ),
             format!(
-                "<USER_REQUEST>\n  {TASK_PREFIX} Turn {TURN_CUR}. You own this provider's work.\n</USER_REQUEST>"
+                "<USER_REQUEST>\n  {TASK_PREFIX} Turn {TURN_CUR}. Preserve existing permissions.\n</USER_REQUEST>"
             ),
             format!(
-                "<USER_REQUEST>\nhello\n{TASK_PREFIX} Turn {TURN_CUR}. You own this provider's work.\n</USER_REQUEST>"
+                "<USER_REQUEST>\nhello\n{TASK_PREFIX} Turn {TURN_CUR}. Preserve existing permissions.\n</USER_REQUEST>"
             ),
             format!(
-                "<USER_REQUEST>\n{TASK_PREFIX} Turn 1234567890ABCDEF1234. You own this provider's work.\n</USER_REQUEST>"
+                "<USER_REQUEST>\n{TASK_PREFIX} Turn 1234567890ABCDEF1234. Preserve existing permissions.\n</USER_REQUEST>"
             ),
             format!(
-                "<USER_REQUEST>\n{TASK_PREFIX} Turn {TURN_CUR}. You own this provider's work. {TASK_PREFIX}\n</USER_REQUEST>"
+                "<USER_REQUEST>\n{TASK_PREFIX} Turn {TURN_CUR}. Preserve existing permissions. {TASK_PREFIX}\n</USER_REQUEST>"
             ),
         ] {
             assert_eq!(
@@ -1646,14 +1640,14 @@ mod tests {
         }
         for bad_env in [
             format!(
-                "<USER_REQUEST>\nhi\n</USER_REQUEST>\n{TASK_PREFIX} Turn {TURN_CUR}. You own this provider's work."
+                "<USER_REQUEST>\nhi\n</USER_REQUEST>\n{TASK_PREFIX} Turn {TURN_CUR}. Preserve existing permissions."
             ),
             "<USER_REQUEST>\n<CONTEXT_SUMMARY>x</CONTEXT_SUMMARY>\n</USER_REQUEST>".to_owned(),
             format!(
-                "<USER_REQUEST>\n{TASK_PREFIX} Turn {TURN_CUR}. You own this provider's work.\n</USER_REQUEST>\n<CONTEXT_SUMMARY>x</CONTEXT_SUMMARY>"
+                "<USER_REQUEST>\n{TASK_PREFIX} Turn {TURN_CUR}. Preserve existing permissions.\n</USER_REQUEST>\n<CONTEXT_SUMMARY>x</CONTEXT_SUMMARY>"
             ),
             format!(
-                "<USER_REQUEST>\nhi\n</USER_REQUEST>\n<USER_REQUEST>\n{TASK_PREFIX} Turn {TURN_CUR}. You own this provider's work.\n</USER_REQUEST>"
+                "<USER_REQUEST>\nhi\n</USER_REQUEST>\n<USER_REQUEST>\n{TASK_PREFIX} Turn {TURN_CUR}. Preserve existing permissions.\n</USER_REQUEST>"
             ),
         ] {
             assert_eq!(

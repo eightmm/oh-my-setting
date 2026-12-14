@@ -1998,7 +1998,7 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
         } else {
             row.get("provider")
         };
-        let main_lead = main_lead_provider(row);
+        let native = native_session_provider(row);
         object([
             ("id", label(row.get("attempt_id"), 128)),
             ("provider", label(provider, 64)),
@@ -2006,15 +2006,15 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
             ("role", label(refs.get("panel_role"), 64)),
             (
                 "coordination",
-                if main_lead.is_some() {
-                    string("lead-main")
+                if native.is_some() {
+                    string(refs.text("panel_coordination"))
                 } else {
                     Value::Null
                 },
             ),
             (
                 "mainLeadProvider",
-                main_lead.map(string).unwrap_or(Value::Null),
+                native.map(string).unwrap_or(Value::Null),
             ),
             (
                 "participant",
@@ -3477,25 +3477,26 @@ mod panel_snapshot_tests {
     }
 
     #[test]
-    fn main_lead_snapshot_preserves_canonical_authority_and_native_harness() {
-        for (harness, provider) in [
-            ("codex", "codex"),
-            ("claude", "claude"),
-            ("agy", "antigravity"),
+    fn native_session_and_retained_records_preserve_custody() {
+        for (harness, provider, marker) in [
+            ("codex", "codex", "native-session"),
+            ("claude", "claude", "native-session"),
+            ("agy", "antigravity", "native-session"),
+            ("codex", "codex", "lead-main"),
         ] {
             let raw = format!(
-                r#"{{"attempts":{{"available":true,"active":1,"active_recent":[{{"tool":"panel-main","attempt_id":"owner","provider":"{provider}","state":"working","terminal":false,"refs":{{"panel_harness":"{harness}","panel_owner":"{provider}","panel_role":"main","panel_coordination":"lead-main","panel_main_lead_provider":"{provider}","panel_room_id":"here"}}}}]}}}}"#
+                r#"{{"attempts":{{"available":true,"active":1,"active_recent":[{{"tool":"panel-main","attempt_id":"owner","provider":"{provider}","state":"working","terminal":false,"refs":{{"panel_harness":"{harness}","panel_owner":"{provider}","panel_role":"main","panel_coordination":"{marker}","panel_main_lead_provider":"{provider}","panel_room_id":"here"}}}}]}}}}"#
             );
             let report = json::parse(raw.as_bytes()).unwrap();
             let snapshot = panel_snapshot(&report, &Value::Null);
             let main = snapshot.get("dashboard").get("main");
             assert_eq!(main.text("role"), "main");
             assert_eq!(main.text("provider"), harness);
-            assert_eq!(main.text("coordination"), "lead-main");
+            assert_eq!(main.text("coordination"), marker);
             assert_eq!(main.text("mainLeadProvider"), provider);
             for (from, to) in [
-                ("lead-main", "dedicated"),
-                ("lead-main", ""),
+                (marker, "dedicated"),
+                (marker, ""),
                 ("\"terminal\":false", "\"terminal\":true"),
             ] {
                 let altered = json::parse(raw.replace(from, to).as_bytes()).unwrap();

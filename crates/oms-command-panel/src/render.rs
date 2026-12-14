@@ -3416,12 +3416,49 @@ fn frame_with_capacity(
                 "" => "?",
                 id => provider_label(id),
             };
+            let receipt = match (text(row, state), row["acknowledged"].as_bool()) {
+                ("done", Some(true)) => " · received",
+                ("done", Some(false)) => " · unread",
+                _ => "",
+            };
+            let reply = if row["parent"].is_string() {
+                " · follow-up"
+            } else {
+                ""
+            };
             optional.push(clip(
                 &format!(
-                    "Project · {tool} · {} → {} · {}",
+                    "Project · {tool} · {} → {} · {}{receipt}{reply}",
                     name("caller"),
                     name(target),
                     text(row, state)
+                ),
+                columns,
+            ));
+        }
+        let pinned_id = pinned
+            .map(|main| text(main, "attempt"))
+            .or_else(|| board_main.map(|main| text(main, "panel_main_attempt")))
+            .filter(|attempt| !attempt.is_empty())
+            .map(|attempt| oms_panel_core::digest(attempt.as_bytes()));
+        for session in rows(&view["sessions"])
+            .iter()
+            .filter(|session| {
+                pinned_id
+                    .as_ref()
+                    .is_none_or(|id| session["id"] != id[..16])
+            })
+            .take(3)
+        {
+            let model = session["model"]
+                .as_str()
+                .map(|m| format!(" · launch {m}"))
+                .unwrap_or_default();
+            optional.push(clip(
+                &format!(
+                    "Session · {} · {}{model}",
+                    provider_label(text(session, "harness")),
+                    text(session, "state")
                 ),
                 columns,
             ));
@@ -5336,10 +5373,7 @@ pub(crate) fn native_dock_bar(
             Span::literal(return_label, Some(SGR_TEXT)),
             Span::literal("  │  ", Some(SGR_MUTED)),
             Span::raw(
-                format!(
-                    "▼ {} Orchestrator",
-                    crate::orchestrator::provider_name(provider)
-                ),
+                format!("▼ {} session", crate::orchestrator::provider_name(provider)),
                 columns,
                 Some(provider_style(group)),
             ),
@@ -9439,7 +9473,9 @@ mod tests {
     #[test]
     fn repository_peer_graph_needs_no_room_or_plan_and_never_paints_stale_rows() {
         let mut report = json!({"collection":{"ok":true},"collaboration":{
-           "calls":[{"caller":"codex","target":"claude","status":"running","label":"private"}],
+           "calls":[{"caller":"codex","target":"claude","status":"running","label":"private"},
+                {"caller":"codex","target":"claude","status":"done","parent":"link","acknowledged":true}],
+           "sessions":[{"id":"source","provider":"codex","harness":"codex","model":"sample","state":"working"}],
            "edges":[{"caller":"claude","provider":"antigravity","tool":"peer-review","state":"done"}],
            "opportunities":[{"kind":"verification","status":"delivered"}]
         }});
@@ -9452,7 +9488,10 @@ mod tests {
             "{shown}"
         );
         assert!(
-            shown.contains("verification · delivered") && !shown.contains("private"),
+            shown.contains("verification · delivered")
+                && !shown.contains("private")
+                && shown.contains("Session · Codex · working · launch sample")
+                && shown.contains("done · received · follow-up"),
             "{shown}"
         );
         report["collection"]["pending"] = json!(true);

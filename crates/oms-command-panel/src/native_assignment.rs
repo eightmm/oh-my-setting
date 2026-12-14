@@ -54,7 +54,7 @@ impl<'a> PrimaryTicket<'a> {
             .to_str()
             .ok_or_else(|| Error::new("repository cannot be represented in a task reference"))?;
         let prompt = format!(
-            "{} Turn {turn}. You own this provider's work. Read {} for the assignment; stop if unavailable.",
+            "{} Turn {turn}. Preserve existing permissions. Read {} for the assignment; stop if unavailable.",
             crate::native_children::TASK_PREFIX,
             assignment_shell_word(absolute),
         );
@@ -162,7 +162,7 @@ fn assignment_prompt(
         .ok_or_else(|| Error::new("repository cannot be represented in a Room locator"))?;
     // One shell variable keeps the state repository pinned without repeating it.
     let fixed = format!(
-        "{} Turn {turn}. You own this provider's work. {ASSIGNMENT_SCOPE} `R={}; oms agent-plan --repo \"$R\" evidence-snapshot --id {}; oms panel --repo \"$R\" --results --task-id {} --json`. plan {}, lease {}, Room {room} message {message}; fill return template; model/unknown; report!=accept. Task: ",
+        "{} Turn {turn}. Preserve existing permissions. {ASSIGNMENT_SCOPE} `R={}; oms agent-plan --repo \"$R\" evidence-snapshot --id {}; oms panel --repo \"$R\" --results --task-id {} --json`. plan {}, lease {}, Room {room} message {message}; fill return template; model/unknown; report!=accept. Task: ",
         crate::native_children::TASK_PREFIX,
         assignment_shell_word(repo),
         assignment_shell_word(text(task, "id")),
@@ -1467,7 +1467,7 @@ mod tests {
         let prompt = build(&repo, brief).unwrap();
         assert!(prompt.chars().count() <= CODEX_VISIBLE_PASTE_CHARS);
         assert!(prompt.starts_with(&format!(
-            "{} Turn {}. You own this provider's work. {ASSIGNMENT_SCOPE} ",
+            "{} Turn {}. Preserve existing permissions. {ASSIGNMENT_SCOPE} ",
             crate::native_children::TASK_PREFIX,
             "c".repeat(20)
         )));

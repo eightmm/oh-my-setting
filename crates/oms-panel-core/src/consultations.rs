@@ -121,6 +121,8 @@ fn opportunities(bytes: &[u8], truncated: bool) -> Value {
                         | "verification"
                         | "verification_failed"
                         | "task_blocked"
+                        | "task_review"
+                        | "task_discovered"
                         | "peer_result"
                         | "peer_pending"
                 )
@@ -160,13 +162,63 @@ pub fn snapshot(repo: &std::path::Path, attempts: &Value) -> Value {
     display(&summary, attempts, events)
 }
 
+// Keep request labels, native session IDs, account names and prompts local.
+fn link(id: &Value) -> Option<String> {
+    id.as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::digest(s.as_bytes())[..16].to_string())
+}
+
+fn sessions(attempts: &Value) -> Vec<Value> {
+    let mut seen = std::collections::BTreeSet::new();
+    // The compact dashboard has a separate session window so busy task
+    // traffic cannot displace the current session from the graph.
+    let active = attempts
+        .get("active_mains")
+        .filter(|v| v.is_array())
+        .unwrap_or(&attempts["active"]);
+    crate::value::array(active)
+        .iter()
+        .filter_map(|row| {
+            let refs = &row["refs"];
+            let harness = refs["panel_harness"].as_str()?;
+            let owner = match harness {
+                "codex" | "pi" => "codex",
+                "claude" => "claude",
+                "agy" | "antigravity" => "antigravity",
+                _ => return None,
+            };
+            let id = row["attempt_id"].as_str().filter(|v| identifier(v))?;
+            if row["tool"] != "panel-main"
+                || row["terminal"] != false
+                || !LIVE_STATES.contains(&row["state"].as_str()?)
+                || refs["panel_role"] != "main"
+                || refs["panel_owner"] != owner
+                || row["provider"] != owner
+                || !seen.insert(id)
+            {
+                return None;
+            }
+            // This is launch intent. A CLI may change models after launch.
+            let model = refs["panel_model"].as_str().filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 160
+                    && v.as_bytes()[0].is_ascii_alphanumeric()
+                    && !v.contains("..")
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+                    && crate::redact(v.as_bytes()).is_ok_and(|shown| shown == *v)
+            });
+            Some(json!({
+                "id": link(&row["attempt_id"]), "provider":owner, "harness":harness,
+                "model":model, "modelSource":model.map(|_|"launch"), "state":row["state"]
+            }))
+        })
+        .take(8)
+        .collect()
+}
+
 fn display(summary: &Value, attempts: &Value, events: Value) -> Value {
-    // IDs are user-chosen. Preserve lineage without exporting request labels.
-    let link = |id: &Value| {
-        id.as_str()
-            .filter(|s| !s.is_empty())
-            .map(|s| crate::digest(s.as_bytes())[..16].to_string())
-    };
     let raw = crate::value::array(&summary["calls"]);
     let mut latest = raw.iter().rev().collect::<Vec<_>>();
     latest.sort_by_key(|v| {
@@ -175,15 +227,28 @@ fn display(summary: &Value, attempts: &Value, events: Value) -> Value {
             Some("done" | "failed" | "cancelled" | "timed_out")
         )
     });
-    let calls=latest.into_iter().take(8).map(|v|{
-        let target = v["target"].as_str().and_then(|t|t.split(':').next()).filter(|v| provider(v));
-        let caller = v["caller"].as_str().filter(|v|provider(v));
-        json!({"request_id":link(&v["request_id"]), "parent":link(&v["parent"]),
-               "caller":caller, "target":target, "status":v["status"],"acknowledged":v["acknowledged"]})
-    }).collect::<Vec<_>>();
-    json!({"enabled":summary["enabled"],"available":summary["available"],"pending":summary["pending"],
-        "cooldownSeconds":summary["cooldownSeconds"],"calls":calls,"callsOmitted":raw.len().saturating_sub(calls.len()),
-        "edges":edges(attempts,&summary["calls"]),"opportunities":events})
+    let calls = latest
+        .into_iter()
+        .take(8)
+        .map(|v| {
+            let target = v["target"]
+                .as_str()
+                .and_then(|t| t.split(':').next())
+                .filter(|v| provider(v));
+            let caller = v["caller"].as_str().filter(|v| provider(v));
+            json!({
+                "request_id":link(&v["request_id"]), "parent":link(&v["parent"]),
+                "caller":caller, "target":target, "status":v["status"],
+                "acknowledged":v["acknowledged"]
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "enabled":summary["enabled"], "available":summary["available"], "pending":summary["pending"],
+        "cooldownSeconds":summary["cooldownSeconds"], "sessions":sessions(attempts),
+        "calls":calls, "callsOmitted":raw.len().saturating_sub(calls.len()),
+        "edges":edges(attempts,&summary["calls"]), "opportunities":events
+    })
 }
 
 const RECENT_PER_TASK: usize = 3;
@@ -252,6 +317,35 @@ impl<'a> History<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_sessions_show_only_known_harness_and_model_evidence() {
+        let session = json!({"attempt_id":"private-owner","provider":"codex","tool":"panel-main","terminal":false,
+            "state":"working", "refs":{"panel_role":"main","panel_owner":"codex","panel_harness":"pi",
+            "panel_model":"selected-model","native_session":"private","panel_label":"private"}});
+        let mut bad = session.clone();
+        bad["attempt_id"] = "second".into();
+        bad["refs"]["panel_owner"] = "claude".into();
+        let mut ended = session.clone();
+        ended["attempt_id"] = "third".into();
+        ended["terminal"] = true.into();
+        let mut unknown = session.clone();
+        unknown["attempt_id"] = "fourth".into();
+        unknown["refs"]["panel_harness"] = "codex".into();
+        unknown["refs"]["panel_model"] = "/private/credentials".into();
+        let view = display(
+            &Value::Null,
+            &json!({"active":[session,session,bad,ended,unknown]}),
+            json!([]),
+        );
+        let rows = view["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["provider"], "codex");
+        assert_eq!(rows[0]["harness"], "pi");
+        assert_eq!(rows[0]["model"], "selected-model");
+        assert!(rows[1]["model"].is_null());
+        assert!(!view.to_string().contains("private"));
+    }
+
     #[test]
     fn repository_graph_requires_observed_endpoints_and_hides_private_data() {
         let direct = json!({"attempt_id":"ask1","tool":"peer-review","state":"working","provider":"codex",

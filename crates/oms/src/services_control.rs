@@ -2668,7 +2668,11 @@ impl oms_command_state::HostServices for ControlServices<'_> {
             )
             .ok()
         };
-        let rows = serde_json::json!({"active":load("active_recent"),"recent":load("recent")});
+        let rows = serde_json::json!({
+            "active":load("active_recent"),
+            "recent":load("recent"),
+            "active_mains":load("active_mains")
+        });
         let display = oms_panel_core::consultations::snapshot(repo, &rows);
         oms_command_state::json::parse(&serde_json::to_vec(&display).ok()?).ok()
     }

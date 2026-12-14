@@ -4855,7 +4855,7 @@ mod tests {
         );
         assert_eq!(frame.lines.len(), 36);
         assert!(frame.lines[35].starts_with(super::CLOSE_NATIVE));
-        assert!(frame.lines[35].contains("Claude Orchestrator"));
+        assert!(frame.lines[35].contains("Claude session"));
         assert!(
             !frame
                 .lines
@@ -10832,12 +10832,12 @@ mod tests {
             .unwrap();
 
         let prompt_line = format!(
-            "{} Turn {turn}. You own this provider's work. Check workspace",
+            "{} Turn {turn}. Preserve existing permissions. Check workspace",
             crate::native_children::TASK_PREFIX
         );
         let next_turn = crate::orchestrator::codex_chat_fixture::NEW_TURN;
         let next_prompt_line = format!(
-            "{} Turn {next_turn}. You own this provider's work. Next",
+            "{} Turn {next_turn}. Preserve existing permissions. Next",
             crate::native_children::TASK_PREFIX
         );
         let prompt_file = tmp.0.join("fake-prompt.txt");

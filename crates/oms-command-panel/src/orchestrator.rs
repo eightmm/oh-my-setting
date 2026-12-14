@@ -17,7 +17,7 @@ use account_binding::{
     AccountHost, AccountSelectionReceipt, AccountVerification, AlternateLeadScope, BindingAnchor,
     CodexChatHome, PersistedAccountBinding, SelectionTarget, SystemAccountHost,
 };
-use oms_command_peer::native_model::{self, AGY_FIXED_EFFORT_MODELS};
+use oms_command_peer::native_model;
 use oms_panel_core::native::reference::process::Owner;
 use oms_panel_core::services::ExecutionRequest;
 use oms_panel_core::{NativeCommand, Store, Transaction, Value, state::AttemptCache, terminals};
@@ -62,8 +62,11 @@ struct LeadLaunch<'a> {
 
 impl<'a> LeadLaunch<'a> {
     fn model(self, provider: &str) -> Result<&'a str> {
-        let default = orchestrator_default_model(provider)?;
-        let requested = self.model.unwrap_or(default);
+        require(
+            PROVIDERS.contains(&provider),
+            "unsupported provider session",
+        )?;
+        let requested = self.model.unwrap_or("provider-default");
         if provider == "antigravity"
             && let Some(fixed) = agy_fixed_effort_model(requested)
         {
@@ -97,15 +100,6 @@ pub(crate) fn agy_fixed_effort_model(raw: &str) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn orchestrator_default_model(provider: &str) -> Result<&'static str> {
-    match provider {
-        "codex" => Ok("gpt-6.2-sol"),
-        "claude" => Ok("opus"),
-        "antigravity" => Ok(AGY_FIXED_EFFORT_MODELS[0]),
-        _ => Err(Error::new("unsupported provider orchestrator")),
-    }
-}
-
 fn orchestrator_command(
     provider: &str,
     model: &str,
@@ -120,7 +114,10 @@ fn orchestrator_command(
     };
     native_model::validate_effort(provider, model, effort.unwrap_or_default())
         .map_err(Error::new)?;
-    let mut command = commands::strings(&[program, "--model", model]);
+    let mut command = commands::strings(&[program]);
+    if model != "provider-default" {
+        command.extend(commands::strings(&["--model", model]));
+    }
     if permissions == MainPermissions::Full {
         command.push(permission_flag.into());
     }
@@ -1009,7 +1006,7 @@ impl<'a> Panel<'a> {
         json!(self.leads.keys().collect::<Vec<_>>())
     }
 
-    fn main_lead_attempt(&self, provider: &str) -> Result<Option<Value>> {
+    fn own_session_attempt(&self, provider: &str) -> Result<Option<Value>> {
         // Retained native assignments and legacy peers keep their original
         // transport and evidence. Never turn a child pane into the Main pane.
         if provider != self.owner
@@ -1025,31 +1022,20 @@ impl<'a> Panel<'a> {
             &["show", "--attempt", &self.attempt, "--json"],
             self.stop,
         )?;
-        match main["refs"].get("panel_coordination") {
-            None => {
-                require(
-                    main["refs"].get("panel_main_lead_provider").is_none(),
-                    "Session coordination marker is incomplete",
-                )?;
-                Ok(None)
-            }
-            Some(Value::String(mode)) if mode == "dedicated" => {
-                require(
-                    main["refs"].get("panel_main_lead_provider").is_none(),
-                    "dedicated Main has a conflicting Lead marker",
-                )?;
-                Ok(None)
-            }
-            Some(Value::String(mode)) if mode == "lead-main" => {
-                require(
-                    self.is_live_main(&main)
-                        && crate::native_panel::main_lead_provider(&main) == Some(provider),
-                    "Session identity is stale or does not match its native harness",
-                )?;
-                Ok(Some(main))
-            }
-            _ => Err(Error::new("Main coordination mode is unrecognized")),
+        let refs = &main["refs"];
+        if refs.get("panel_coordination").is_none() || refs["panel_coordination"] == "dedicated" {
+            require(
+                refs.get("panel_main_lead_provider").is_none(),
+                "Session coordination marker is incomplete",
+            )?;
+            return Ok(None);
         }
+        require(
+            self.is_live_main(&main)
+                && crate::native_panel::session_provider(&main) == Some(provider),
+            "Session identity is stale or does not match its native harness",
+        )?;
+        Ok(Some(main))
     }
 
     fn binding_with_birth(
@@ -1296,25 +1282,6 @@ impl<'a> Panel<'a> {
             commands::take_codex_quota_receipt(self.repo, self.room, &self.attempt, report);
         let now = oms_panel_core::timestamp() as f64;
         report["provider_sessions"] = self.connected();
-        report["coordination"] = if self.has_live_report_scope(report) {
-            let main = &report["room_attempts"][&self.attempt];
-            let main_lead = crate::native_panel::main_lead_provider(main);
-            let refs = &main["refs"];
-            let dedicated = refs.get("panel_main_lead_provider").is_none()
-                && (refs.get("panel_coordination").is_none()
-                    || refs["panel_coordination"] == "dedicated");
-            json!({
-                "mode": if main_lead.is_some() { "lead-main" } else if dedicated { "dedicated" } else { "unknown" },
-                "main_lead": main_lead.map(|provider| json!({
-                    "provider": provider, "harness": main["refs"]["panel_harness"],
-                    "attempt": self.attempt, "participant": self.participant,
-                })),
-                "legacy_same_provider_lead": main_lead.is_some()
-                    && self.leads.contains_key(&self.owner),
-            })
-        } else {
-            json!({"mode": "unknown", "main_lead": null})
-        };
         report["provider_models"] = json!({});
         report["provider_activity"] = json!({});
         report["provider_accounts"] = json!({});
@@ -2308,7 +2275,7 @@ impl<'a> Panel<'a> {
         let lead = self
             .leads
             .get(provider)
-            .ok_or_else(|| Error::new("provider lead is unavailable"))?;
+            .ok_or_else(|| Error::new("provider session is unavailable"))?;
         let owned = matches!(provider, "codex" | "antigravity");
         let main = PaneIdentity::sample_with_host(&self.main, host, owned)?;
         let lead_id = PaneIdentity::sample_with_host(lead, host, owned)?;
@@ -2831,7 +2798,7 @@ impl<'a> Panel<'a> {
         Ok(())
     }
 
-    fn reuse_main_lead(
+    fn reuse_own_session(
         &self,
         provider: &str,
         options: &Options,
@@ -2875,7 +2842,7 @@ impl<'a> Panel<'a> {
             "Session generation changed; refresh before selecting it again",
         )?;
         fresh.require_membership()?;
-        let main = fresh.main_lead_attempt(provider)?.ok_or_else(|| {
+        let main = fresh.own_session_attempt(provider)?.ok_or_else(|| {
             Error::new("Session identity changed; refresh before selecting it again")
         })?;
         let refs = &main["refs"];
@@ -2905,7 +2872,7 @@ impl<'a> Panel<'a> {
         let (account, account_pinned, account_verification) = binding_summary(binding.as_ref());
         Ok(json!({
             "status": if focus { "focused" } else { "connected" },
-            "provider": provider, "role": "main", "coordination": "lead-main",
+            "provider": provider, "role": "main", "coordination": refs["panel_coordination"],
             "room": self.room, "main_attempt": self.attempt, "participant": self.participant,
             "reused": true, "account": account, "account_pinned": account_pinned,
             "account_verification": account_verification,
@@ -3083,7 +3050,7 @@ impl<'a> Panel<'a> {
                 "-s",
                 &pane.id,
                 "-n",
-                &format!("{} Orchestrator", provider_name(current)),
+                &format!("{} session", provider_name(current)),
                 ";",
                 "set-option",
                 "-pqu",
@@ -3366,7 +3333,7 @@ impl<'a> Panel<'a> {
             alternate.require_distinct(receipt.account_id.as_deref(), &home)?;
         }
         let created = self.spawn_provider_window(
-            &format!("{} Orchestrator", provider_name(provider)),
+            &format!("{} session", provider_name(provider)),
             PROVIDER_SPAWN_FORMAT,
             command,
             &env_lines,
@@ -4253,7 +4220,7 @@ impl<'a> Panel<'a> {
             attempts,
             transaction,
         } = execution;
-        let model = orchestrator_default_model(provider)?;
+        let model = launch.model(provider)?;
         if let Some(task) = task {
             require(
                 !launch.explicit(),
@@ -4342,7 +4309,7 @@ impl<'a> Panel<'a> {
                     .map(|proof| assignment_locator(&proof.repo, self.room))
                     .transpose()?
                     .unwrap_or_default();
-                let prompt = native_lead_prompt(turn, STARTUP_PROMPT.trim(), &locator, task);
+                let prompt = peer_prompt(turn, STARTUP_PROMPT.trim(), &locator, task);
                 if provider == "codex" {
                     self.send_checked(
                         provider,
@@ -4632,9 +4599,9 @@ impl<'a> Panel<'a> {
     }
 }
 
-fn native_lead_prompt(turn: &str, role_contract: &str, locator: &str, task: &str) -> String {
+fn peer_prompt(turn: &str, instructions: &str, locator: &str, task: &str) -> String {
     format!(
-        "{} Turn {turn}. You own this provider's work. {role_contract}{locator} Task: {task}",
+        "{} Turn {turn}. Preserve existing permissions. {instructions}{locator} Task: {task}",
         crate::native_children::TASK_PREFIX,
     )
 }
@@ -5839,6 +5806,7 @@ fn inherited_authority(key: &str) -> bool {
         .iter()
         .any(|prefix| key.starts_with(prefix))
             || [
+                "AGY_SESSION",
                 "CLAUDECODE",
                 "CLAUDE_SESSION_ID",
                 "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
@@ -6459,8 +6427,8 @@ fn run_with_host(
     // Top-level native reconcile/adopt reach here as "codex" without --orchestrator;
     // they settle retained assignments and must not be read as a Main Lead request.
     let native = options.has("native-reconcile") || options.has("native-adopt");
-    if !options.has("lead") && !native && panel.main_lead_attempt(provider)?.is_some() {
-        let value = panel.reuse_main_lead(provider, options, host, &tx)?;
+    if !options.has("lead") && !native && panel.own_session_attempt(provider)?.is_some() {
+        let value = panel.reuse_own_session(provider, options, host, &tx)?;
         return Ok((0, json(&value)?, vec![]));
     }
     let mut launch = LeadLaunch {
@@ -7175,7 +7143,7 @@ pub(crate) mod codex_chat_fixture {
                 {
                     self.capture_count.set(self.capture_count.get() + 1);
                     format!(
-                        "› Task from Overall Main. Work within this task and report the result here. Turn {}. You own this provider's work.",
+                        "› OMS peer request. Stay within the agreed scope and report the result here. Turn {}. Preserve existing permissions.",
                         self.turn.get()
                     )
                 }
@@ -7263,7 +7231,7 @@ pub(crate) mod tests {
     /// A submitted Codex user message whose turn turn_id wraps onto a second row.
     fn user_message(turn_id: &str) -> String {
         format!(
-            "\x1b[1;2m› \x1b[0m\x1b[48;5;236mTask from Overall Main. Work here. Turn\n  {turn_id}. You own this provider's work.\x1b[0m\n\n• Working (0s)"
+            "\x1b[1;2m› \x1b[0m\x1b[48;5;236mOMS peer request. Work here. Turn\n  {turn_id}. Preserve existing permissions.\x1b[0m\n\n• Working (0s)"
         )
     }
 
@@ -7727,14 +7695,14 @@ pub(crate) mod tests {
         prove_user_turn: impl Fn(&str) -> bool,
     ) {
         use super::lead_delivery::Delivery;
-        let full_prompt = super::native_lead_prompt(
+        let full_prompt = super::peer_prompt(
             turn,
             STARTUP_PROMPT.trim(),
             "",
             &"Verify the assigned geometry fixture and report the evidence. ".repeat(18),
         );
         let header = format!(
-            "{} Turn {turn}. You own this provider's work.",
+            "{} Turn {turn}. Preserve existing permissions.",
             crate::native_children::TASK_PREFIX
         );
         let reference = format!("{header} Read '/fixture/task.json'; stop if unavailable.");
@@ -7843,7 +7811,7 @@ pub(crate) mod tests {
 
         let user = |mark, turn| {
             format!(
-                "{mark} {TASK_PREFIX} Turn {turn}. You own this provider's work. Task: inspect the fixture"
+                "{mark} {TASK_PREFIX} Turn {turn}. Preserve existing permissions. Task: inspect the fixture"
             )
         };
         let agy = user('>', TURN_ID);
@@ -7966,6 +7934,8 @@ pub(crate) mod tests {
             } else {
                 (&agy_draft, &agy)
             };
+            // This fixture models an unwrapped draft with a cursor after its last cell.
+            let columns = crate::render::width(row) + 1;
             let before_row = before.lines().count() - 1;
             let role_reads = Cell::new(0);
             let mut fences = 0;
@@ -7996,7 +7966,7 @@ pub(crate) mod tests {
                         } else {
                             body
                         };
-                        Ok(lead_frame("%7", body, x, y, 160))
+                        Ok(lead_frame("%7", body, x, y, columns))
                     }
                     ["paste-buffer", ..] => {
                         pastes.set(pastes.get() + 1);
@@ -8071,7 +8041,7 @@ pub(crate) mod tests {
         use super::lead_delivery::Delivery;
 
         let header = format!(
-            "{} Turn {TURN_ID}. You own this provider's work.",
+            "{} Turn {TURN_ID}. Preserve existing permissions.",
             crate::native_children::TASK_PREFIX
         );
         let expected = format!("{header} Task: inspect");
@@ -8198,7 +8168,7 @@ pub(crate) mod tests {
     fn turn_in_the_editable_prompt_row_is_not_a_submission() {
         let mut fake = FakePane::new(&[CODEX_DRAFT, CODEX_DRAFT, CODEX_DRAFT, CODEX_EMPTY]);
         fake.history = user_message(OLD_TURN_ID);
-        fake.prompt_row = Some("› Task from Overall Main. Turn bfa1177f8c289615d17e. Task: x");
+        fake.prompt_row = Some("› OMS peer request. Turn bfa1177f8c289615d17e. Task: x");
         let result = task(&mut fake).0;
         assert_unconfirmed(&fake, result);
 
@@ -8291,7 +8261,7 @@ pub(crate) mod tests {
         }
 
         let visible_long = format!(
-            "\x1b[1m›\x1b[0m Task from Overall Main. [Pasted Content 1560 chars] {}\n",
+            "\x1b[1m›\x1b[0m OMS peer request. [Pasted Content 1560 chars] {}\n",
             "x".repeat(1500)
         );
         let mut fake = FakePane::new(&[&visible_long, &visible_long, &visible_long, CODEX_EMPTY]);
@@ -8384,7 +8354,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn provider_commands_apply_model_permissions_and_startup_role() {
+    fn peer_launch_inherits_native_settings_and_validates_explicit_overrides() {
         use super::MainPermissions;
 
         for model in ["gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"] {
@@ -8400,49 +8370,17 @@ pub(crate) mod tests {
         assert!(
             orchestrator_command("claude", "opus", Some("ultra"), MainPermissions::Full).is_err()
         );
-        for (provider, program, model, permission_flag, prompt_option) in [
+        for (provider, program, permission_flag) in [
             (
                 "codex",
                 "codex",
-                "gpt-6.2-sol",
                 "--dangerously-bypass-approvals-and-sandbox",
-                "--",
             ),
-            (
-                "claude",
-                "claude",
-                "opus",
-                "--dangerously-skip-permissions",
-                "--append-system-prompt",
-            ),
-            (
-                "antigravity",
-                "agy",
-                "gemini-pro-orchestrator",
-                "--dangerously-skip-permissions",
-                "--prompt-interactive",
-            ),
+            ("claude", "claude", "--dangerously-skip-permissions"),
+            ("antigravity", "agy", "--dangerously-skip-permissions"),
         ] {
-            let mut expected = vec![program, "--model", model, permission_flag];
-            if provider == "claude" {
-                expected.extend(["--name", "OMS Peer · Claude", prompt_option, STARTUP_PROMPT]);
-            }
-            assert_eq!(
-                orchestrator_command(
-                    provider,
-                    LeadLaunch::default().model(provider).unwrap(),
-                    None,
-                    MainPermissions::Full,
-                )
-                .unwrap(),
-                expected,
-            );
-            expected.remove(3);
-            assert_eq!(
-                orchestrator_command(provider, model, None, MainPermissions::Native).unwrap(),
-                expected,
-            );
             for (request, effort) in [
+                (None, None),
                 (Some("fixture/model-x"), None),
                 (Some("fixture/model-x"), Some("xhigh")),
                 (None, Some("high")),
@@ -8453,36 +8391,36 @@ pub(crate) mod tests {
                     ..Default::default()
                 };
                 let chosen = launch.model(provider).unwrap();
-                let command = orchestrator_command(provider, chosen, effort, MainPermissions::Full);
-                if provider == "antigravity" && request.is_none() {
-                    assert!(command.is_err());
-                    continue;
-                }
-                let mut expected = vec![
-                    program,
-                    "--model",
-                    request.unwrap_or(model),
-                    permission_flag,
-                ];
-                let config;
-                if let Some(effort) = effort {
-                    if provider == "codex" {
-                        config = format!("model_reasoning_effort=\"{effort}\"");
-                        expected.extend(["-c", config.as_str()]);
-                    } else {
-                        expected.extend(["--effort", effort]);
+                for permissions in [MainPermissions::Native, MainPermissions::Full] {
+                    let mut expected = vec![program];
+                    if let Some(model) = request {
+                        expected.extend(["--model", model]);
                     }
+                    if permissions == MainPermissions::Full {
+                        expected.push(permission_flag);
+                    }
+                    let config;
+                    if let Some(effort) = effort {
+                        if provider == "codex" {
+                            config = format!("model_reasoning_effort=\"{effort}\"");
+                            expected.extend(["-c", config.as_str()]);
+                        } else {
+                            expected.extend(["--effort", effort]);
+                        }
+                    }
+                    if provider == "claude" {
+                        expected.extend([
+                            "--name",
+                            "OMS Peer · Claude",
+                            "--append-system-prompt",
+                            STARTUP_PROMPT,
+                        ]);
+                    }
+                    assert_eq!(
+                        orchestrator_command(provider, chosen, effort, permissions).unwrap(),
+                        expected
+                    );
                 }
-                if provider == "claude" {
-                    expected.extend(["--name", "OMS Peer · Claude", prompt_option, STARTUP_PROMPT]);
-                }
-                assert_eq!(command.unwrap(), expected);
-                expected.remove(3);
-                assert_eq!(
-                    orchestrator_command(provider, chosen, effort, MainPermissions::Native)
-                        .unwrap(),
-                    expected,
-                );
             }
         }
         for (request, canonical) in [
@@ -8565,11 +8503,11 @@ pub(crate) mod tests {
         .unwrap();
         let task = "Implement the bounded change and run targeted unit checks.";
         let alternate_prompt = format!(
-            "Task from Overall Main. Work within this task and report the result here. Turn {TURN_ID}. {}{locator} Task: {task}",
+            "OMS peer request. Stay within the agreed scope and report the result here. Turn {TURN_ID}. {}{locator} Task: {task}",
             STARTUP_PROMPT.trim(),
         );
         let primary_prompt = format!(
-            "Task from Overall Main. Work within this task and report the result here. Turn {TURN_ID}. You own this provider's work. {}{locator} Task: {task}",
+            "OMS peer request. Stay within the agreed scope and report the result here. Turn {TURN_ID}. Preserve existing permissions. {}{locator} Task: {task}",
             STARTUP_PROMPT.trim(),
         );
         assert!(alternate_prompt.chars().count() <= super::CODEX_VISIBLE_PASTE_CHARS);
@@ -10504,7 +10442,7 @@ pub(crate) mod tests {
                 let main = json!({"attempt_id":MAIN,"tool":"panel-main","provider":provider,
                 "terminal":false,"state":"working","refs":{
                     "panel_role":"main","panel_room_id":ROOM,"panel_harness":harness,"panel_owner":provider,
-                    "panel_native_scheduling":"unmanaged","panel_coordination":"lead-main",
+                    "panel_native_scheduling":"unmanaged","panel_coordination":"native-session",
                     "panel_main_lead_provider":provider,"panel_pane_id":"%1",
                     "panel_wrapper_pid":spy.main_pid.to_string(),"panel_wrapper_identity":"main-lead",
                     "panel_tmux_server_pid":session.server_pid.to_string(),
@@ -10534,6 +10472,7 @@ pub(crate) mod tests {
                 assert_eq!(value["main_attempt"], MAIN);
                 assert_eq!(value["provider"], provider);
                 assert_eq!(value["reused"], true);
+                assert_eq!(value["coordination"], "native-session");
                 assert!(spy.mutating_calls().is_empty());
                 if caller == "%2" {
                     assert_eq!(
@@ -10649,7 +10588,7 @@ pub(crate) mod tests {
                     active: false,
                     provider: provider.into(),
                 });
-                assert!(spy.load().main_lead_attempt(provider).unwrap().is_none());
+                assert!(spy.load().own_session_attempt(provider).unwrap().is_none());
                 spy.leads.borrow_mut().clear();
                 let mut legacy = main.clone();
                 legacy["refs"]
@@ -10657,13 +10596,13 @@ pub(crate) mod tests {
                     .unwrap()
                     .remove("panel_coordination");
                 spy.event_projection.replace(Some(json!([legacy])));
-                assert!(spy.load().main_lead_attempt(provider).is_err());
+                assert!(spy.load().own_session_attempt(provider).is_err());
                 legacy["refs"]
                     .as_object_mut()
                     .unwrap()
                     .remove("panel_main_lead_provider");
                 spy.event_projection.replace(Some(json!([legacy])));
-                assert!(spy.load().main_lead_attempt(provider).unwrap().is_none());
+                assert!(spy.load().own_session_attempt(provider).unwrap().is_none());
             }
         }
 
@@ -11957,6 +11896,13 @@ pub(crate) mod tests {
 
             let spy = SpyPanel::new(repo.clone());
 
+            spy.session_env.borrow_mut().extend([
+                "AGY_SESSION=old-agy".into(),
+                "CODEX_THREAD_ID=old-thread".into(),
+                "CLAUDE_CODE_SESSION_ID=old-claude".into(),
+                "OMS_SESSION_ID=old-session".into(),
+            ]);
+
             // 1. Pinned Codex launch
             let res_codex = spy
                 .load()
@@ -11985,6 +11931,19 @@ pub(crate) mod tests {
             let windows = spy.calls_named("new-window");
             assert_eq!(windows.len(), 2);
 
+            for window in &windows {
+                for key in [
+                    "AGY_SESSION",
+                    "CODEX_THREAD_ID",
+                    "CLAUDE_CODE_SESSION_ID",
+                    "OMS_SESSION_ID",
+                ] {
+                    assert!(
+                        window.windows(2).any(|args| args == ["-u", key]),
+                        "inherited {key}"
+                    );
+                }
+            }
             let codex_cmd = &windows[0];
             assert!(
                 codex_cmd
@@ -11993,6 +11952,7 @@ pub(crate) mod tests {
             );
             assert!(codex_cmd.windows(2).any(|w| w == ["-u", "CODEX_HOME"]));
             assert!(codex_cmd.contains(&format!("CODEX_HOME={}", codex_a.display())));
+            assert!(!codex_cmd.iter().any(|arg| arg == "--model"));
             assert!(codex_cmd.contains(&"OMS_HARNESS_CHILD=1".to_owned()));
             assert!(codex_cmd.contains(&"OMS_HARNESS_DELEGATE_DEPTH=1".to_owned()));
 
@@ -12207,7 +12167,7 @@ pub(crate) mod tests {
                 let writes = spy.mutating_calls();
                 assert_eq!(writes.len(), 3, "{writes:?}");
                 let prompt = &writes[0][5];
-                assert!(prompt.starts_with("Task from Overall Main."));
+                assert!(prompt.starts_with(crate::native_children::TASK_PREFIX));
                 assert!(prompt.contains("work directly"));
                 assert!(!prompt.contains("Delegate substantive work"));
                 assert!(prompt.contains(&assignment_locator(&spy.repo, ROOM).unwrap()));
@@ -12912,7 +12872,6 @@ pub(crate) mod tests {
                 ("codex", "unknown"),
                 ("codex", "default"),
                 ("codex", "bad-mode"),
-                ("codex", "acct-a"), // models_cache only has gpt-6.1-sol
                 ("antigravity", "acct-a"),
             ] {
                 assert!(
@@ -12923,6 +12882,27 @@ pub(crate) mod tests {
                 );
                 assert!(spy.mutating_calls().is_empty(), "{provider}/{acct}");
             }
+
+            // Explicitly pinned models still require account-specific catalog evidence.
+            assert!(
+                spy.load()
+                    .execute_with_host_cached(
+                        "codex",
+                        Some("acct-a"),
+                        None,
+                        LeadLaunch {
+                            model: Some("gpt-6.2-sol"),
+                            ..Default::default()
+                        },
+                        LeadExecution {
+                            host: &host,
+                            attempts: &AttemptCache::default(),
+                            transaction: None
+                        }
+                    )
+                    .is_err()
+            );
+            assert!(spy.mutating_calls().is_empty());
 
             // Invalid --account takes priority over "open the provider session before sending a task".
             let err = spy
@@ -13260,7 +13240,7 @@ pub(crate) mod tests {
             assert_eq!(submitted["account_verification"], "verified");
             let buffers = spy.calls_named("set-buffer");
             assert_eq!(buffers.len(), 1);
-            assert!(buffers[0][5].contains(". You own this provider's work. "));
+            assert!(buffers[0][5].contains(". Preserve existing permissions. "));
             assert!(buffers[0][5].contains(STARTUP_PROMPT.trim()));
             assert!(buffers[0][5].chars().count() <= CODEX_VISIBLE_PASTE_CHARS);
             assert!(buffers[0][5].contains(&format!(
@@ -13543,7 +13523,7 @@ pub(crate) mod tests {
             assert_eq!(
                 prompt,
                 &format!(
-                    "Task from Overall Main. Work within this task and report the result here. Turn {turn}. You own this provider's work. {}{locator} Task: {task}",
+                    "OMS peer request. Stay within the agreed scope and report the result here. Turn {turn}. Preserve existing permissions. {}{locator} Task: {task}",
                     STARTUP_PROMPT.trim()
                 )
             );
@@ -13728,7 +13708,7 @@ pub(crate) mod tests {
                 assert_eq!(packet["scope"]["member"], MAIN);
                 assert_eq!(packet["scope"]["provider"], "antigravity");
                 assert_eq!(packet["scope"]["lead"]["birth"], "lead-birth");
-                let payload = native_lead_prompt(turn, STARTUP_PROMPT.trim(), "", task);
+                let payload = peer_prompt(turn, STARTUP_PROMPT.trim(), "", task);
                 assert_eq!(packet["payload"], payload);
                 assert_eq!(
                     packet["payload_sha256"],
@@ -14047,7 +14027,7 @@ pub(crate) mod tests {
             assert_eq!(packet["account"]["account_id"], "acct-a");
             let locator = assignment_locator(&spy.repo, ROOM).unwrap();
             let full = format!(
-                "{} Turn {turn}. You own this provider's work. {}{locator} Task: {brief}",
+                "{} Turn {turn}. Preserve existing permissions. {}{locator} Task: {brief}",
                 crate::native_children::TASK_PREFIX,
                 STARTUP_PROMPT.trim(),
             );
@@ -14170,7 +14150,7 @@ pub(crate) mod tests {
             let (_tmp, spy, host, _codex_a) = primary_codex_fixture("orch-primary-codex-cap");
             let locator = assignment_locator(&spy.repo, ROOM).unwrap();
             let base_len = format!(
-                "Task from Overall Main. Work within this task and report the result here. Turn {}. You own this provider's work. {}{locator} Task: ",
+                "OMS peer request. Stay within the agreed scope and report the result here. Turn {}. Preserve existing permissions. {}{locator} Task: ",
                 "0".repeat(20), STARTUP_PROMPT.trim()
             )
             .chars()
@@ -14465,7 +14445,7 @@ pub(crate) mod tests {
                 assert!(prompt.contains(STARTUP_PROMPT.trim()));
                 assert!(prompt.chars().count() <= CODEX_VISIBLE_PASTE_CHARS);
                 assert!(!prompt.contains("Read-only Room locator"));
-                assert!(prompt.contains(". You own this provider's work. "));
+                assert!(prompt.contains(". Preserve existing permissions. "));
                 assert!(prompt.ends_with(&format!("Task: {task_text}")));
             }
         }
@@ -18088,7 +18068,7 @@ pub(crate) mod tests {
                 assert!(marked < admitted);
                 spy.allow_board_queries.set(true);
                 let prompt =
-                    |turn| format!("› {TASK_PREFIX} Turn {turn}. You own this provider's work.");
+                    |turn| format!("› {TASK_PREFIX} Turn {turn}. Preserve existing permissions.");
                 spy.recent_screens
                     .borrow_mut()
                     .insert(lead.clone(), prompt(TURN));
@@ -18906,8 +18886,9 @@ pub(crate) mod tests {
                 .parse()
                 .unwrap();
 
-            let prompt_line =
-                format!("{TASK_PREFIX} Turn {turn}. You own this provider's work. Check workspace");
+            let prompt_line = format!(
+                "{TASK_PREFIX} Turn {turn}. Preserve existing permissions. Check workspace"
+            );
             let req = format!("<USER_REQUEST>\n{prompt_line}\n</USER_REQUEST>");
             let ws_uri = format!("file://{}", repo.display());
             let wt_uri = format!("file://{}", wt.display());
@@ -19194,7 +19175,7 @@ pub(crate) mod tests {
             );
             let stale_turn = "abcdef1234567890abcd";
             let stale_prompt_line =
-                format!("{TASK_PREFIX} Turn {stale_turn}. You own this provider's work. Earlier");
+                format!("{TASK_PREFIX} Turn {stale_turn}. Preserve existing permissions. Earlier");
             let claude_agent_evicted = "0001020304050607";
             let claude_agent_earlier = "1122334455667788";
             let claude_agent_a = "a1b2c3d4e5f60718";
@@ -19657,7 +19638,7 @@ pub(crate) mod tests {
 
             let new_turn = super::super::codex_chat_fixture::NEW_TURN;
             *spy.next_recent.borrow_mut() = Some(format!(
-                "> {TASK_PREFIX} Turn {new_turn}. You own this provider's work. Next\n"
+                "> {TASK_PREFIX} Turn {new_turn}. Preserve existing permissions. Next\n"
             ));
             crate::agy_child_chat::reset_all_agy_counters();
             assert!(!open_panel.recheck_open_agy_chat(&binding, &locator, None, &attempts));
@@ -19668,7 +19649,7 @@ pub(crate) mod tests {
                 .insert("%4".into(), format!("> {prompt_line}\n"));
 
             *spy.next_recent.borrow_mut() = Some(format!(
-                "> {TASK_PREFIX} Turn {new_turn}. You own this provider's work. Next\n"
+                "> {TASK_PREFIX} Turn {new_turn}. Preserve existing permissions. Next\n"
             ));
             assert!(matches!(
                 open_panel.open_agy_chat(&binding, None, &attempts),

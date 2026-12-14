@@ -68,7 +68,7 @@ const AGY_FILE_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOCTTY);
 pub(crate) const TASK_PREFIX: &str =
-    "Task from Overall Main. Work within this task and report the result here.";
+    "OMS peer request. Stay within the agreed scope and report the result here.";
 
 #[derive(Default)]
 pub(crate) struct ObservedChildren {
@@ -569,13 +569,30 @@ pub(crate) fn observe_claude_wake(
     Some(ClaudeWake { source })
 }
 
-fn codex_turn(prompt: &str) -> Option<&str> {
-    let assignment = prompt.strip_prefix(TASK_PREFIX)?.strip_prefix(" Turn ")?;
-    let (turn, rest) = assignment.split_at_checked(20)?;
+// Older transcripts retain an exact turn signature. Accept only matching
+// pairs, never a new header spliced onto an old or repeated signature.
+const RETAINED_PREFIX: &str =
+    "Task from Overall Main. Work within this task and report the result here.";
+
+pub(crate) fn has_task_marker(s: &str) -> bool {
+    s.contains(TASK_PREFIX) || s.contains(RETAINED_PREFIX)
+}
+
+pub(crate) fn request_turn(prompt: &str) -> Option<&str> {
+    let (body, suffix) = if let Some(body) = prompt.strip_prefix(TASK_PREFIX) {
+        (body, ". Preserve existing permissions.")
+    } else {
+        (
+            prompt.strip_prefix(RETAINED_PREFIX)?,
+            ". You own this provider's work.",
+        )
+    };
+    let (turn, rest) = body.strip_prefix(" Turn ")?.split_at_checked(20)?;
     (turn
         .bytes()
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && rest.starts_with(". You own this provider's work."))
+        && rest.starts_with(suffix)
+        && !has_task_marker(rest))
     .then_some(turn)
 }
 
@@ -584,8 +601,8 @@ fn codex_current_turn(terminal: &str) -> Option<&str> {
         .lines()
         .rev()
         .filter_map(|line| line.trim_start().strip_prefix("› "))
-        .find(|line| line.starts_with(TASK_PREFIX))?;
-    codex_turn(prompt)
+        .find(|line| line.starts_with(TASK_PREFIX) || line.starts_with(RETAINED_PREFIX))?;
+    request_turn(prompt)
 }
 
 pub(crate) fn agy_current_turn(terminal: &str) -> Option<&str> {
@@ -593,8 +610,8 @@ pub(crate) fn agy_current_turn(terminal: &str) -> Option<&str> {
         .lines()
         .rev()
         .filter_map(|line| line.trim_start().strip_prefix("> "))
-        .find(|line| line.starts_with(TASK_PREFIX))?;
-    codex_turn(prompt.trim_end())
+        .find(|line| line.starts_with(TASK_PREFIX) || line.starts_with(RETAINED_PREFIX))?;
+    request_turn(prompt.trim_end())
 }
 
 fn codex_today() -> Option<chrono::NaiveDate> {
@@ -990,7 +1007,7 @@ fn codex_assignment(event: &Value, session: &str, turn: &str) -> bool {
     codex_user_message(event, session)
         && crate::rows(&event["payload"]["item"]["content"])
             .iter()
-            .any(|block| block["type"] == "text" && codex_turn(text(block, "text")) == Some(turn))
+            .any(|block| block["type"] == "text" && request_turn(text(block, "text")) == Some(turn))
 }
 
 fn codex_complete_records(body: &[u8], recent_only: bool) -> impl Iterator<Item = &[u8]> {
@@ -2359,7 +2376,7 @@ pub(crate) fn agy_submitted_user_turn(
         .is_some_and(|(rows, start)| {
             // agy_recent_turn first validates the latest explicit user row and its wrapper.
             agy_user_request(&rows[start - 1]).is_some_and(|(body, _)| {
-                body == expected && body.lines().next().and_then(codex_turn) == Some(turn)
+                body == expected && body.lines().next().and_then(request_turn) == Some(turn)
             })
         })
 }
@@ -2419,15 +2436,14 @@ fn agy_recent_turn(
     let input = &rows[current];
     let (body, suffix) = agy_user_request(input)?;
     let first = body.lines().next()?;
-    let turn = codex_turn(first)?;
+    let turn = request_turn(body)?;
     if input["type"] != "USER_INPUT"
         || input["source"] != "USER_EXPLICIT"
         || input["status"] != "DONE"
         || input.get("truncated_fields").is_some()
         || body.contains("<USER_REQUEST>")
         || suffix.contains("<USER_REQUEST>")
-        || body[TASK_PREFIX.len()..].contains(TASK_PREFIX)
-        || suffix.contains(TASK_PREFIX)
+        || has_task_marker(suffix)
         || anchor.is_some_and(|anchor| !first.starts_with(anchor))
         || (derived && (!agy_display_request_suffix(suffix) || body.contains("<CONTEXT_SUMMARY>")))
     {
@@ -2435,7 +2451,7 @@ fn agy_recent_turn(
     }
     let mut turns = BTreeSet::new();
     for prior in rows.iter().filter(|row| user(row)) {
-        for observed in text(prior, "content").lines().filter_map(codex_turn) {
+        for observed in text(prior, "content").lines().filter_map(request_turn) {
             if (derived || observed == turn) && !turns.insert(observed) {
                 return None;
             }
@@ -2470,10 +2486,8 @@ fn agy_display_anchor(terminal: &str) -> Option<Option<&str>> {
         return Some(None);
     };
     let prompt = latest.strip_prefix("> ")?;
-    let turn = codex_turn(prompt)?;
-    if prompts.any(|prior| codex_turn(prior[1..].trim_start()) == Some(turn))
-        || prompt[TASK_PREFIX.len()..].contains(TASK_PREFIX)
-    {
+    let turn = request_turn(prompt)?;
+    if prompts.any(|prior| request_turn(prior[1..].trim_start()) == Some(turn)) {
         return None;
     }
     let end = prompt
@@ -4020,14 +4034,14 @@ mod tests {
             })
         };
         let lead_rows = [
-            json!({"type": "user", "sessionId": session, "message": {"role": "user", "content": format!("{TASK_PREFIX} Turn {STALE_TURN}. You own this provider's work. Earlier")}}),
+            json!({"type": "user", "sessionId": session, "message": {"role": "user", "content": format!("{TASK_PREFIX} Turn {STALE_TURN}. Preserve existing permissions. Earlier")}}),
             json!({"type": "assistant", "sessionId": session, "message": {"role": "assistant", "content": [
                 {"type": "tool_use", "name": "Agent", "id": "toolu_0", "input": {"prompt": "p0"}},
                 {"type": "tool_use", "name": "Agent", "id": "toolu_1", "input": {"prompt": "p1"}}
             ]}}),
             spawned_entry("toolu_0", evicted, "Evicted"),
             spawned_entry("toolu_1", earlier_handback, "Earlier Handback"),
-            json!({"type": "user", "sessionId": session, "message": {"role": "user", "content": format!("{TASK_PREFIX} Turn {TURN}. You own this provider's work. Current")}}),
+            json!({"type": "user", "sessionId": session, "message": {"role": "user", "content": format!("{TASK_PREFIX} Turn {TURN}. Preserve existing permissions. Current")}}),
             json!({"type": "assistant", "sessionId": session, "message": {"role": "assistant", "content": [
                 {"type": "tool_use", "name": "Agent", "id": "toolu_2", "input": {"prompt": "p2"}},
                 {"type": "tool_use", "name": "Agent", "id": "toolu_3", "input": {"prompt": "p3"}}
@@ -4189,8 +4203,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn session_turns_accept_exact_retained_markers_and_reject_mixed_evidence() {
+        let old = format!(
+            "Task from Overall Main. Work within this task and report the result here. Turn {TURN}. You own this provider's work."
+        );
+        assert_eq!(request_turn(&old), Some(TURN));
+        let new = codex_prompt(TURN);
+        assert!(new.starts_with("OMS peer request."));
+        assert_eq!(request_turn(&new), Some(TURN));
+        assert_eq!(request_turn(&format!("{new} {old}")), None);
+        assert_eq!(request_turn(&format!("{old} {new}")), None);
+    }
+
     fn codex_prompt(turn: &str) -> String {
-        format!("{TASK_PREFIX} Turn {turn}. You own this provider's work. Unused task body")
+        format!("{TASK_PREFIX} Turn {turn}. Preserve existing permissions. Unused task body")
     }
 
     fn codex_meta(id: &str, repo: &Path, source: Value) -> Value {
@@ -5797,8 +5824,8 @@ mod tests {
             ],
         );
         assert!(fixture.observe(TURN).is_none());
-        assert_eq!(codex_turn(&codex_prompt(TURN)), Some(TURN));
-        assert_eq!(codex_turn(&codex_prompt("ABCDEF1234567890abcd")), None);
+        assert_eq!(request_turn(&codex_prompt(TURN)), Some(TURN));
+        assert_eq!(request_turn(&codex_prompt("ABCDEF1234567890abcd")), None);
     }
 
     const NOW_MS: u64 = 1_800_000_000_000;
@@ -7611,11 +7638,11 @@ mod tests {
         let older = "0123456789abcdef0123";
         let newer = "fedcba9876543210fedc";
         let screen = format!(
-            "> {TASK_PREFIX} Turn {older}. You own this provider's work.\n  output\n  > {TASK_PREFIX} Turn {newer}. You own this provider's work.   \n"
+            "> {TASK_PREFIX} Turn {older}. Preserve existing permissions.\n  output\n  > {TASK_PREFIX} Turn {newer}. Preserve existing permissions.   \n"
         );
         assert_eq!(agy_current_turn(&screen), Some(newer));
         let bad_last = format!(
-            "> {TASK_PREFIX} Turn {older}. You own this provider's work.\n> {TASK_PREFIX} malformed\n"
+            "> {TASK_PREFIX} Turn {older}. Preserve existing permissions.\n> {TASK_PREFIX} malformed\n"
         );
         assert_eq!(agy_current_turn(&bad_last), None);
         assert_eq!(agy_current_turn("no prompt here"), None);
@@ -7855,7 +7882,7 @@ mod tests {
                 &prompt_line
             ));
 
-            let header_only = format!("{TASK_PREFIX} Turn {TURN}. You own this provider's work.");
+            let header_only = format!("{TASK_PREFIX} Turn {TURN}. Preserve existing permissions.");
             quoted[1] = json!({"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT",
                 "status":"DONE","content":format!("<USER_REQUEST>\n{header_only}\n</USER_REQUEST>")});
             let short_request = quoted
@@ -8862,7 +8889,8 @@ mod tests {
         h_out.read_line(&mut ready).unwrap();
         let lead_pid = ready.trim().strip_prefix("READY:").unwrap().to_owned();
 
-        let prompt_line = format!("{TASK_PREFIX} Turn {TURN}. You own this provider's work. Extra");
+        let prompt_line =
+            format!("{TASK_PREFIX} Turn {TURN}. Preserve existing permissions. Extra");
         let preamble = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n";
         let del_body = json!({"conversationId": del_id, "workspaceUris": [uri(&repo)]});
         let leg_body = json!({"conversationId": leg_id, "workspaceUris": [uri(&wt)]});

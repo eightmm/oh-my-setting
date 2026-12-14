@@ -2833,7 +2833,7 @@ fn desktop_lead_conversations() {
     assert_eq!(key.len(), 64);
     // A Main Lead reuses the current owner; neither status nor opening starts a peer.
     let main_receipt = json!({"status":"main","request":null,"room":"lead-room","participant":"owner",
-        "attempt":"main-attempt","provider":"codex","harness":"codex","coordination":"lead-main","role":"main"});
+        "attempt":"main-attempt","provider":"codex","harness":"codex","coordination":"native-session","role":"main"});
     fixture_settings(
         &source,
         json!({"leadRoom":true,"mainLeadReceipt":main_receipt}),

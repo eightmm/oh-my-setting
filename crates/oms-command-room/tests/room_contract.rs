@@ -2593,6 +2593,19 @@ fn desktop_assignment_is_owner_proofed_idempotent_and_unforgeable() {
                         &FixtureServices(attempts),
                     )
                 };
+            let mut direct = native_main.clone();
+            direct.refs.set("panel_coordination", "native-session");
+            for action in ["desktop-lead-status", "desktop-lead-open"] {
+                let snapshot = success(native_lead(
+                    action,
+                    "codex",
+                    &[],
+                    std::slice::from_ref(&direct),
+                ));
+                assert_eq!(snapshot.text("coordination"), "native-session");
+                assert!(snapshot["request"].is_null());
+                assert_eq!(fs::read(&log).unwrap(), before);
+            }
             let current = std::slice::from_ref(&native_main);
             for action in ["desktop-lead-status", "desktop-lead-open"] {
                 let main = success(native_lead(action, "codex", &[], current));

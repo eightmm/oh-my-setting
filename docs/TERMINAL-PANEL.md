@@ -111,11 +111,17 @@ prefix is selected by role (for example, `B` for builder and `W` for worker).
 
 ## Starting the sole main
 
-Panel mains carry the assigned goal through worker recovery, result inspection,
-integration, required checks and owner finalization. A worker's exit or review
-handoff is an intermediate step. The main continues actionable work within the
-user's scope, or records a concrete blocker and the next action. Publication
-still requires the user's authority; a local result can be completed first.
+Main is the session connected to the user and the Room. You can work there
+directly, including while a peer is busy. Only the selected CLI starts.
+OMS keeps a single Room owner for approvals, existing leases and recovery.
+Opening or switching sessions grants no additional publication rights.
+
+The Board and MCP App share a bounded view of recorded native sessions, recent
+peer calls and collaboration opportunities. Session models labeled `launch`
+describe the requested model. Provider-reported activity needs separate
+evidence. The Board shows recent calls and other sessions when space permits.
+See [native collaboration](NATIVE-COLLABORATION.md) to submit a background
+question and read the result from the originating session without a Plan.
 
 ### Provider orchestrator launch selection
 
@@ -137,8 +143,9 @@ the explicit [checked swap](#swap-the-main), with no automatic election.
 
 Use `--orchestrator` to open a separate Codex, Claude or Antigravity session.
 For a new provider session, `--model MODEL` requests a native model ID or alias,
-and `--reasoning-effort EFFORT` requests an effort token. A new `--orchestrator`
-pane uses its provider preset if the model is omitted.
+and `--reasoning-effort EFFORT` requests an effort token. Omit either to inherit
+the corresponding CLI setting. A pinned account still requires admission for
+any explicitly requested model.
 
 ```bash
 # From a Claude or AGY session
@@ -197,7 +204,7 @@ from the previous attempt.
 
 The replacement keeps the same Room participant, so ordinary Room worker
 results remain available in the [Results reader](#results-reader).
-Existing provider lead sessions stay open under their original Main attempt.
+Existing peer sessions keep their original attempt and ownership records.
 
 #### Quota and switching
 
@@ -409,9 +416,8 @@ Fresh Claude mains receive a panel-generated UUID via `--session-id`, retained a
 attempt's `native_session` reference. Resumed Claude mains keep `--resume` and that
 reference, so restarting keeps the same room participant and unread mail. Resumed Claude
 mains pass `--system-prompt-snapshot off` so they rebuild their appended prompt instead
-of reusing the stored one; this needs Claude Code 2.1.257 or later. When supported by
-the installed Claude CLI, panel Claude mains also use `--autocompact 300000`. When
-supported, they pass `--disallowedTools=Agent` to route delegation through the panel.
+of reusing the stored one. This needs Claude Code 2.1.257 or later. Claude
+controls compaction and native subagents within its own permissions.
 
 After `/clear`, restart and explicit resume follow the participant's current bound
 session; the original join boundary and mailbox remain intact. Codex starts with its
@@ -623,15 +629,15 @@ scope and unknown values. A socket error does not stop the native sibling.
 ### Layout modes and resizing
 
 In a managed landscape tmux window, Main session fills the right side. The
-board fills the left side, with the selected orchestrator below it when
+board fills the left side, with the selected peer below it when
 docked. A side-by-side dock needs at least 81 columns and 26 rows. The
-board and orchestrator share at least 40 columns with 17 and 8 rows
+board and peer share at least 40 columns with 17 and 8 rows
 respectively, and Main keeps at least 40 columns. Without a dock the
 board uses the entire left side and can be as narrow as 20 columns.
 
 A portrait window has at least two rows for every three columns, about
 4:3 tall with the usual 1:2 terminal cell. It stacks the board, docked
-orchestrator and Main session in that order, each at full width.
+peer and Main session in that order, each at full width.
 A 140x130 window starts with a 36-row board. The same stack is used if
 there is room vertically and the side-by-side split does not fit. The
 three-pane stack needs at least 40 columns and 39 rows, including 17
@@ -639,7 +645,7 @@ for the board, 8 for the dock, 12 for Main and two dividers. The board
 starts with about 28 percent of the height when those floors fit.
 
 In a smaller window the board and Main can stack in two panes. The
-orchestrator remains available in its own window until there is space
+peer remains available in its own window until there is space
 to dock it. If an already docked window shrinks below both layouts'
 minimums, the existing sessions and pane placement are kept until the
 window grows or the dock is closed. Reflow also preserves manual pane
@@ -1041,8 +1047,8 @@ current native fixtures cannot establish support. An unknown entry does not remo
 its implementation or its provider registration.
 
 The private tmux fixture checks the ordered Main picker with a peer-only Gemini
-stand-in on PATH. It exercises Pi's Codex gateway argv and owner binding, automatic
-Codex orchestrator startup, and a fresh Antigravity alias launch with the exact
+stand-in on PATH. It exercises Pi's Codex gateway argv and owner binding,
+single-session startup and a fresh Antigravity alias launch with the exact
 task argument. Claude launch fixtures exercise the native argv, Room and Main
 binding, and managed account selection at launch. Live authentication, effective
 permissions and compatibility with the installed provider CLIs remain unverified

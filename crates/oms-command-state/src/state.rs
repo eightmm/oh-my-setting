@@ -88,7 +88,7 @@ fn attempt_room(row: &Value) -> AttemptRoom<'_> {
     AttemptRoom::from_tags(tag("panel_room_id"), tag("panel_room"))
 }
 
-fn main_lead_provider(row: &Value) -> Option<&'static str> {
+fn native_session_provider(row: &Value) -> Option<&'static str> {
     let refs = row.get("refs");
     let provider = match refs.text("panel_harness") {
         "codex" => "codex",
@@ -98,7 +98,7 @@ fn main_lead_provider(row: &Value) -> Option<&'static str> {
     };
     (row.text("tool") == "panel-main"
         && refs.text("panel_role") == "main"
-        && refs.text("panel_coordination") == "lead-main"
+        && matches!(refs.text("panel_coordination"), "native-session" | "lead-main")
         && refs.text("panel_main_lead_provider") == provider
         && refs.text("panel_owner") == provider
         && row.text("provider") == provider
@@ -169,8 +169,8 @@ fn annotate_conversation_main(
     };
     let refs = attempt.get("refs");
     binding["conversationMain"].set("harness", refs.text("panel_harness"));
-    if main_lead_provider(attempt) == Some("codex") {
-        binding["conversationMain"].set("coordination", "lead-main");
+    if native_session_provider(attempt) == Some("codex") {
+        binding["conversationMain"].set("coordination", refs.text("panel_coordination"));
         binding["conversationMain"].set("mainLeadProvider", "codex");
         binding["conversationMain"].set("attempt", attempt.text("attempt_id"));
     }
@@ -182,7 +182,7 @@ fn panel_room_attempts(rows: &[Value], room: &str) -> (Vec<Value>, usize) {
     let lead = |row: &Value| {
         row.get("refs").text("panel_role") == "lead"
             || row.text("tool") == "panel-native-assignment"
-            || main_lead_provider(row).is_some()
+            || native_session_provider(row).is_some()
     };
     let leads: std::collections::BTreeSet<_> = rows
         .iter()

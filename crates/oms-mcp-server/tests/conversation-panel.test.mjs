@@ -592,14 +592,14 @@ function leadStatus(args,status='not_started',projectKey='b'.repeat(64)){
 }
 function mainLeadDashboard() {
   const direct={room:main.room,participant:'direct-child',parent:main.participant,role:'worker',provider:'claude',joined:true,label:'Direct checks'};
-  return {...dashboard,conversationMain:{...main,coordination:'lead-main',mainLeadProvider:'codex',attempt:'m',participants:[lead,direct]},
-    conversationAttempts:[...dashboard.conversationAttempts.map(r=>r.id==='m'?{...r,tool:'panel-main',coordination:'lead-main',mainLeadProvider:'codex'}:{...r}),
+  return {...dashboard,conversationMain:{...main,coordination:'native-session',mainLeadProvider:'codex',attempt:'m',participants:[lead,direct]},
+    conversationAttempts:[...dashboard.conversationAttempts.map(r=>r.id==='m'?{...r,tool:'panel-main',coordination:'native-session',mainLeadProvider:'codex'}:{...r}),
       {id:'direct-run',room:main.room,participant:direct.participant,parentAttempt:'m',role:'worker',provider:'claude',state:'working',taskTitle:'Direct checks'}]};
 }
 function mainLeadStatus(args,status='not_started') {
   const value=leadStatus(args,status);
   value.leads=value.leads.map(row=>row.provider==='codex'?{provider:'codex',status:'main',requestId:null,latestTurn:null,
-    participant:main.participant,attempt:'m',harness:'codex',coordination:'lead-main',role:'main'}:row);
+    participant:main.participant,attempt:'m',harness:'codex',coordination:'native-session',role:'main'}:row);
   return value;
 }
 function descendants(node) { return [node,...(node.children||[]).filter(c=>c&&typeof c==='object').flatMap(descendants)]; }
@@ -3744,12 +3744,13 @@ test('v46 Lead session workspace renders session bar, copies CLI resume, toggles
 
 test('peer history includes observed calls without Plan items',async()=>{
   const p=await panel(['one'],{...dashboard,collaboration:{
-    calls:[{caller:'claude',target:'codex',status:'done'}],
+    sessions:[{harness:'codex',model:'my-model',state:'working'}],
+    calls:[{caller:'claude',target:'codex',status:'done',parent:'abcdef1234567890'}],
     edges:[{caller:'codex',provider:'antigravity',state:'running'}],
     opportunities:[{kind:'verification',status:'delivered'}]
   }},{locale:'en'});
   await p.open('input',{arguments:{project:'one'}});await settle();
   const info=p.run('inspectPeers({schema:1,items:[],availability:"unavailable"})');
-  assert.equal(info.count,3);assert.equal(info.unavailable,false);
-  assert.match(p.get('inspect-content').textContent,/Claude → Codex.*Codex → AGY.*verification/);
+  assert.equal(info.count,4);assert.equal(info.unavailable,false);
+  assert.match(p.get('inspect-content').textContent,/Codex · my-model.*Claude → Codex.*abcdef.*Codex → AGY.*verification/);
 });

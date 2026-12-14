@@ -146,7 +146,7 @@ mod linux {
         DIR, FILE, config_root, environ, open_dir, start_time, unchanged,
     };
     use crate::native_children::{
-        CLAUDE_ROSTER_LIMIT, TASK_PREFIX, chat_tail, claude_completion, claude_project_key,
+        CLAUDE_ROSTER_LIMIT, chat_tail, claude_completion, claude_project_key,
     };
     use crate::{rows, text};
     use oms_panel_core::{Value, digest, terminals};
@@ -590,13 +590,7 @@ mod linux {
             }
             prompt = rest.trim_start();
         }
-        let assignment = prompt.strip_prefix(TASK_PREFIX)?.strip_prefix(" Turn ")?;
-        let (turn, rest) = assignment.split_at_checked(20)?;
-        (turn
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            && rest.starts_with(". You own this provider's work."))
-        .then_some(turn)
+        crate::native_children::request_turn(prompt)
     }
 
     /// A key seen twice (a reused tool id, a doubly bound agent) binds nothing.
@@ -1179,7 +1173,7 @@ mod tests {
     const OWN: &str = "first reply\n\nsecond reply\n\nhandback note";
 
     fn turn_prompt(turn: &str) -> String {
-        format!("{TASK_PREFIX} Turn {turn}. You own this provider's work. Fixture body")
+        format!("{TASK_PREFIX} Turn {turn}. Preserve existing permissions. Fixture body")
     }
 
     fn typed(content: &str) -> Value {

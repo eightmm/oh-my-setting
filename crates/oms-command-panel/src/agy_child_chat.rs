@@ -1432,7 +1432,7 @@ mod tests {
 
     fn turn_req(turn: &str) -> String {
         format!(
-            "<USER_REQUEST>\n{TASK_PREFIX} Turn {turn}. You own this provider's work. Extra task\n</USER_REQUEST>"
+            "<USER_REQUEST>\n{TASK_PREFIX} Turn {turn}. Preserve existing permissions. Extra task\n</USER_REQUEST>"
         )
     }
 

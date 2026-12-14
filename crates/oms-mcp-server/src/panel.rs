@@ -3314,7 +3314,10 @@ impl Server<'_> {
                 if prior["room"] != room
                     || prior["provider"] != canonical
                     || !(prior["harness"] == harness || prior["harness"] == canonical)
-                    || prior["coordination"] != "lead-main"
+                    || !matches!(
+                        prior["coordination"].as_str(),
+                        Some("lead-main" | "native-session")
+                    )
                     || prior["role"] != "main"
                     || prior.get("request") != Some(&Value::Null)
                     || !identity("participant")
@@ -3866,20 +3869,22 @@ impl Server<'_> {
                 .map_err(|_| "The current Main could not be verified.")?;
             let found = ["main", "conversationMain"].iter().find_map(|k| {
                 let m = &d[*k];
-                (m["coordination"] == "lead-main"
-                    && m["state"].as_str().is_none_or(|s| {
-                        matches!(
-                            s,
-                            "starting"
-                                | "working"
-                                | "running"
-                                | "verifying"
-                                | "waiting_input"
-                                | "waiting_approval"
-                                | "blocked"
-                                | "review"
-                        )
-                    }))
+                (matches!(
+                    m["coordination"].as_str(),
+                    Some("lead-main" | "native-session")
+                ) && m["state"].as_str().is_none_or(|s| {
+                    matches!(
+                        s,
+                        "starting"
+                            | "working"
+                            | "running"
+                            | "verifying"
+                            | "waiting_input"
+                            | "waiting_approval"
+                            | "blocked"
+                            | "review"
+                    )
+                }))
                 .then(|| m["mainLeadProvider"].as_str().map(str::to_owned))
                 .flatten()
             });
