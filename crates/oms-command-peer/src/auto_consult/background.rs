@@ -86,14 +86,19 @@ pub(super) struct Delivery {
     parent: Option<String>,
     pub background: bool,
     queued: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper: Option<String>,
+    // The typed question is an origin receipt, never the answer to deliver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial: Option<Settlement>,
     #[serde(default)]
     pub commit: Option<String>,
-    cancelled: bool,
+    pub cancelled: bool,
     acknowledged: bool,
     #[serde(default)]
     dismissed: bool,
     #[serde(default)]
-    interrupted: bool,
+    pub interrupted: bool,
 }
 // These are local delivery addresses within one operator's checkout grant,
 // never proof of ownership or a way to mint additional permissions. The
@@ -151,7 +156,12 @@ impl Delivery {
         origin: Option<WorkerConsultOrigin<'_>>,
         grant: &Grant,
     ) -> Result<Self> {
-        let session = session(args)?;
+        // The detached host may have no native ID. Nested turns always
+        // belong to the original outbox, even with an explicit session label.
+        let session = match origin.and_then(|o| root(grant, o.root_attempt_id)) {
+            Some(d) => d.session.clone(),
+            None => session(args)?,
+        };
         if args.has("async") && session == storage::hash(b"") {
             return fail("supply --session when the host has no session ID");
         }
@@ -161,8 +171,7 @@ impl Delivery {
             parent: origin
                 .and_then(|o| {
                     grant.calls.iter().find(|c| {
-                        c.result
-                            .as_ref()
+                        c.origin_result()
                             .is_some_and(|r| r.attempt_id == o.attempt_id)
                     })
                 })
@@ -171,6 +180,10 @@ impl Delivery {
             background: args.has("async"),
             commit: None,
             queued: args.has("async").then(|| question.to_owned()),
+            helper: args
+                .has("peer-if-needed")
+                .then(|| args.get("peer-if-needed").to_owned()),
+            initial: None,
             cancelled: false,
             acknowledged: false,
             dismissed: false,
@@ -181,6 +194,29 @@ impl Delivery {
 pub(super) fn active(call: &Call) -> bool {
     call.result.is_none() && call.delivery.as_ref().is_some_and(|d| d.background)
 }
+pub(super) fn root<'a>(grant: &'a Grant, attempt: &str) -> Option<&'a Delivery> {
+    grant
+        .calls
+        .iter()
+        .filter(|c| active(c))
+        .filter_map(|c| c.delivery.as_ref())
+        .find(|d| d.initial.as_ref().is_some_and(|r| r.attempt_id == attempt))
+}
+
+pub(super) fn pending(grant: &Grant) -> usize {
+    grant
+        .calls
+        .iter()
+        .filter(|c| {
+            c.result.is_none()
+                && !c
+                    .root_attempt_id
+                    .as_deref()
+                    .is_some_and(|id| root(grant, id).is_some())
+        })
+        .count()
+}
+
 pub(super) fn queued(call: &Call) -> bool {
     active(call) && call.delivery.as_ref().is_some_and(|d| d.queued.is_some())
 }
@@ -258,10 +294,10 @@ pub(super) fn project(grant: &Grant, session: &str) -> Value {
             ready.push(&c.request_id);
         }
         json!({"request_id":c.request_id,"caller":d.map(|d|&d.caller),"target":c.target,
-          "parent":d.and_then(|d|d.parent.as_ref()),"status":status(c),"acknowledged":d.is_some_and(|d|d.acknowledged),"dismissed":d.is_some_and(|d|d.dismissed)})
+          "parent":d.and_then(|d|d.parent.as_ref()),"status":status(c),"acknowledged":d.filter(|d|d.background && !d.dismissed).map(|d|d.acknowledged),"dismissed":d.is_some_and(|d|d.dismissed)})
     }).collect::<Vec<_>>();
     json!({"enabled":grant.enabled,"available":if grant.enabled{grant.max_calls.saturating_sub(grant.calls.len()+grant.held_returns().len())}else{0},
-        "pending":grant.calls.iter().filter(|c|c.result.is_none()).count(),"calls":calls,"ready":ready,
+        "pending":pending(grant),"calls":calls,"ready":ready,
         "cooldownSeconds":grant.limits.cooldown_seconds,"limits":grant.limits})
 }
 /// Read-only session projection for lifecycle hooks and both panel transports.
@@ -296,6 +332,7 @@ pub(super) fn prior<'a>(
         .iter()
         .find(|c| {
             c.request_id == id
+                && c.root_attempt_id.is_none()
                 && c.task_id == task
                 && c.plan_id == plan
                 && c.task_sha256 == revision
@@ -337,24 +374,23 @@ pub(super) fn billing(limits: Limits, target: &str) -> Result<()> {
 pub(super) fn select(
     grant: &Grant,
     repo: &Path,
-    id: &str,
+    exclude: Option<&str>,
     caller: &str,
     requested: Option<&str>,
-    prior: Option<(&Call, &Settlement)>,
+    pinned: Option<&Call>,
     managed: bool,
 ) -> Result<String> {
-    let previous = grant
-        .calls
-        .iter()
-        .find(|c| c.request_id == id)
-        .or_else(|| prior.map(|(c, _)| c));
+    let selection = requested.map(Target::parse).transpose()?;
     let candidates = grant.targets.iter().filter(|raw| {
         let provider = raw.split(':').next().unwrap_or("");
         provider != caller
-            && requested.is_none_or(|r| r == provider)
-            && previous.is_none_or(|c| c.target == **raw)
+            && Some(provider) != exclude
+            && selection
+                .as_ref()
+                .is_none_or(|r| Target::parse(raw).is_ok_and(|t| t.matches_selection(r)))
+            && pinned.is_none_or(|c| c.target == **raw)
     });
-    let target = if managed || previous.is_some() || requested.is_some() {
+    let target = if managed || pinned.is_some() {
         candidates.into_iter().next()
     } else {
         let eligible: Vec<_> = candidates
@@ -452,50 +488,57 @@ pub(super) fn resume(
     let id = args.required("request-id")?;
     let grant_id = args.required("grant-id")?;
     let _guard = state.lock(&request_lock(id), context.interrupted)?;
-    let (target, question, mut dispatch) = state.update(context.interrupted, |grant| {
-        if !grant.enabled || grant.id != grant_id {
-            return fail("automatic consultation grant changed");
-        }
-        let call = grant
-            .calls
-            .iter_mut()
-            .find(|c| {
-                c.request_id == id
-                    && active(c)
-                    && c.kind.is_none()
-                    && grant.targets.contains(&c.target)
-            })
-            .ok_or_else(|| Error::new(2, "no pending consultation"))?;
-        billing(grant.limits, &call.target)?;
-        let d = call.delivery.as_mut().unwrap();
-        let question = d
-            .queued
-            .take()
-            .ok_or_else(|| Error::new(2, "already claimed, outcome unknown"))?;
-        safety::outbound_prompt(question.as_bytes())?;
-        let mut dispatch = Args::default();
-        dispatch.set_value("_consult-request-id", id);
-        if grant.limits.committed_only {
-            let commit = d
-                .commit
-                .as_deref()
-                .ok_or_else(|| Error::new(2, "missing checked revision"))?;
-            dispatch.set_value("_consult-base", commit);
-        }
-        if !d.caller.is_empty() {
-            dispatch.set_value("_consult-requester", &d.caller);
-        }
-        if !call.task_id.is_empty() {
-            dispatch.set_value("task-id", &call.task_id);
-            dispatch.set_value("_consult-plan", &call.plan_id);
-            dispatch.set_value("_consult-task-sha", &call.task_sha256);
-        }
-        dispatch.set_value(
-            "print-timeout",
-            format!("{}s", grant.limits.timeout_seconds),
-        );
-        Ok((call.target.clone(), question, dispatch))
-    })?;
+    let (target, question, helper, task, mut dispatch) =
+        state.update(context.interrupted, |grant| {
+            if !grant.enabled || grant.id != grant_id {
+                return fail("automatic consultation grant changed");
+            }
+            let call = grant
+                .calls
+                .iter_mut()
+                .find(|c| {
+                    c.request_id == id
+                        && active(c)
+                        && c.kind.is_none()
+                        && grant.targets.contains(&c.target)
+                })
+                .ok_or_else(|| Error::new(2, "no pending consultation"))?;
+            billing(grant.limits, &call.target)?;
+            let d = call.delivery.as_mut().unwrap();
+            let question = d
+                .queued
+                .take()
+                .ok_or_else(|| Error::new(2, "already claimed, outcome unknown"))?;
+            safety::outbound_prompt(question.as_bytes())?;
+            let mut dispatch = Args::default();
+            dispatch.set_value("_consult-request-id", id);
+            if grant.limits.committed_only {
+                let commit = d
+                    .commit
+                    .as_deref()
+                    .ok_or_else(|| Error::new(2, "missing checked revision"))?;
+                dispatch.set_value("_consult-base", commit);
+            }
+            if !d.caller.is_empty() {
+                dispatch.set_value("_consult-requester", &d.caller);
+            }
+            if !call.task_id.is_empty() {
+                dispatch.set_value("task-id", &call.task_id);
+                dispatch.set_value("_consult-plan", &call.plan_id);
+                dispatch.set_value("_consult-task-sha", &call.task_sha256);
+            }
+            dispatch.set_value(
+                "print-timeout",
+                format!("{}s", grant.limits.timeout_seconds),
+            );
+            Ok((
+                call.target.clone(),
+                question,
+                d.helper.clone(),
+                call.task_id.clone(),
+                dispatch,
+            ))
+        })?;
     dispatch.set_flag("output-json");
     // Only an active call observes revocation. Signal the existing supervisor
     // and let it drain its owned process group before publishing a terminal state.
@@ -528,17 +571,58 @@ pub(super) fn resume(
                 }
             }
         });
+        let ctx = Context {
+            cwd: repo,
+            interrupted: stop,
+            ..*context
+        };
+        let brief = helper
+            .as_deref()
+            .map(|p| crate::worker_peer::assignment(p, &question));
         let result = invoke(
             &dispatch,
             repo,
             &target,
-            &question,
-            &Context {
-                interrupted: stop,
-                ..*context
-            },
+            brief.as_deref().unwrap_or(&question),
+            &ctx,
             None,
-        );
+        )
+        .and_then(|answer| {
+            let Some(helper) = helper.as_deref() else {
+                return Ok(answer);
+            };
+            let Some(inquiry) = crate::worker_peer::question(&answer.text)? else {
+                return Ok(answer);
+            };
+            state.update(stop, |g| {
+                let call = g
+                    .calls
+                    .iter_mut()
+                    .find(|c| c.request_id == id && active(c))
+                    .ok_or_else(|| Error::new(2, "reservation lost"))?;
+                let d = call.delivery.as_mut().unwrap();
+                if !g.enabled || g.id != grant_id || d.cancelled || d.initial.is_some() {
+                    return fail("origin no longer active");
+                }
+                d.initial = Some(answer);
+                Ok(())
+            })?;
+            let (code, _, _) = crate::worker_peer::continue_background(
+                &ctx, id, &task, helper, &question, inquiry,
+            )?;
+            if code != 0 {
+                return Err(Error::new(code, "peer exchange failed"));
+            }
+            // Deliver the exact checked final turn with its own attempt ID.
+            let last = crate::worker_peer::stage_id(&format!("async:{id}"), "resume");
+            state
+                .read()?
+                .calls
+                .into_iter()
+                .find(|c| c.request_id == last)
+                .and_then(|c| c.result)
+                .ok_or_else(|| Error::new(2, "missing final response"))
+        });
         drop(done);
         result
     });
@@ -574,6 +658,63 @@ pub(super) fn resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_cannot_widen_a_pin_or_change_the_account_on_return() {
+        let mut args = Args::default();
+        args.set_value("to", "codex:model=gpt-6.2-sol");
+        assert_eq!(
+            grant_targets(&args).unwrap(),
+            ["codex:model=gpt-6.2-sol:account=default"]
+        );
+        let grant = Grant {
+            targets: vec![
+                "codex:model=gpt-6.2-sol:account=default".into(),
+                "codex:effort=high:model=gpt-6.2-sol:account=work".into(),
+            ],
+            limits: Limits {
+                allow_api: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let find = |query, pin| {
+            select(
+                &grant,
+                Path::new("."),
+                None,
+                "claude",
+                Some(query),
+                pin,
+                false,
+            )
+        };
+        assert_eq!(find("codex:account=work", None).unwrap(), grant.targets[1]);
+        assert!(find("codex:account=unknown", None).is_err());
+        assert!(find("codex:effort=low:model=gpt-6.2-sol", None).is_err());
+        assert!(find("codex:model=other", None).is_err());
+        let root: Call =
+            serde_json::from_value(json!({"request_id":"q1","target":grant.targets[1],
+            "fingerprint":"f","task_id":"","plan_id":"","task_sha256":""}))
+            .unwrap();
+        assert_eq!(find("codex", Some(&root)).unwrap(), grant.targets[1]);
+        assert!(find("codex:account=default", Some(&root)).is_err());
+        let mut grant = grant;
+        grant.targets.push("antigravity:model=fixture".into());
+        assert_eq!(
+            select(
+                &grant,
+                Path::new("."),
+                Some("codex"),
+                "claude",
+                None,
+                None,
+                false
+            )
+            .unwrap(),
+            grant.targets[2]
+        );
+    }
 
     #[test]
     fn orphaned_request_stays_charged_and_only_an_unclaimed_request_can_resume() {

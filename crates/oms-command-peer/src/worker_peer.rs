@@ -10,18 +10,19 @@ use std::ffi::OsString;
 
 const QUESTION_KEY: &str = "\"oms_peer_question_v1\"";
 const MAX_QUESTION: usize = 2048;
-const MAX_GOAL: usize = 3072;
+pub(crate) const MAX_GOAL: usize = 3072;
 
 pub(crate) fn requested(argv: &[OsString]) -> bool {
-    argv.iter().any(|arg| {
-        arg == "--peer-if-needed"
-            || arg
-                .to_str()
-                .is_some_and(|s| s.starts_with("--peer-if-needed="))
-    })
+    !argv.iter().any(|arg| arg == "--async")
+        && argv.iter().any(|arg| {
+            arg == "--peer-if-needed"
+                || arg
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("--peer-if-needed="))
+        })
 }
 
-fn question(answer: &str) -> Result<Option<String>> {
+pub(crate) fn question(answer: &str) -> Result<Option<String>> {
     let Some(field) = answer
         .trim()
         .strip_prefix('{')
@@ -63,6 +64,54 @@ struct Workflow<'a> {
 
 pub(crate) fn stage_id(id: &str, stage: &str) -> String {
     format!("wp-{}-{stage}", &storage::hash(id.as_bytes())[..32])
+}
+
+pub(crate) fn assignment(peer: &str, goal: &str) -> String {
+    format!(
+        "Complete the assigned read-only task. If an independent answer from {} would \
+             materially help, return ONLY the JSON object {{\"oms_peer_question_v1\":\"one concise, \
+             self-contained question\"}}. Otherwise return your final answer directly.\n\nAssigned task:\n{}",
+        if peer == "auto" {
+            "another approved peer"
+        } else {
+            peer
+        },
+        goal
+    )
+}
+
+pub(crate) fn continue_background(
+    ctx: &Context<'_>,
+    request: &str,
+    task: &str,
+    helper: &str,
+    goal: &str,
+    inquiry: String,
+) -> Result<Output> {
+    // ':' is excluded from user-supplied workflow IDs.
+    let id = format!("async:{request}");
+    let worker = auto_consult::completed_origin(ctx.cwd, request, task, ctx)?;
+    if question(&worker.answer)?.as_ref() != Some(&inquiry) {
+        return fail("requested question does not match the recorded response");
+    }
+    let automatic = helper == "auto";
+    let selected;
+    let peer = if automatic {
+        selected = auto_consult::helper_provider(ctx.cwd, &worker.provider, &id, "ask", None)?;
+        &selected
+    } else {
+        helper
+    };
+    let provider = worker.provider.clone();
+    Workflow {
+        id: &id,
+        task,
+        worker: &provider,
+        peer,
+        goal,
+        automatic,
+    }
+    .finish(ctx, worker, inquiry)
 }
 
 impl Workflow<'_> {
@@ -118,17 +167,7 @@ impl Workflow<'_> {
     }
 
     fn run(&self, ctx: &Context<'_>) -> Result<Output> {
-        let assignment = format!(
-            "Complete the assigned read-only task. If an independent answer from {} would \
-             materially help, return ONLY the JSON object {{\"oms_peer_question_v1\":\"one concise, \
-             self-contained question\"}}. Otherwise return your final answer directly.\n\nAssigned task:\n{}",
-            if self.automatic {
-                "another approved peer"
-            } else {
-                self.peer
-            },
-            self.goal
-        );
+        let assignment = assignment(if self.automatic { "auto" } else { self.peer }, self.goal);
         let first = self.call(ctx, "start", self.worker, assignment, None)?;
         if first.0 != 0 {
             return Ok(first);
@@ -138,6 +177,15 @@ impl Workflow<'_> {
             return Ok(first);
         };
 
+        self.finish(ctx, worker, peer_question)
+    }
+
+    fn finish(
+        &self,
+        ctx: &Context<'_>,
+        worker: auto_consult::ConsultOriginReceipt,
+        peer_question: String,
+    ) -> Result<Output> {
         // JSON string encoding gives the exact, untrusted text its own field.
         // Deterministic framing keeps the payload identical for durable replay.
         let peer_input = serde_json::json!({"question": peer_question});
@@ -232,13 +280,19 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
         args.required("to")?
     } else {
         let caller = crate::peer::detect_caller()?.unwrap_or_default();
-        selected = auto_consult::helper_provider(&repo, &caller, id, "start")?;
+        selected = auto_consult::helper_provider(
+            &repo,
+            &caller,
+            id,
+            "start",
+            Some(args.required("peer-if-needed")?),
+        )?;
         &selected
     };
     let chosen;
     let peer = match args.required("peer-if-needed")? {
         "auto" => {
-            chosen = auto_consult::helper_provider(&repo, worker, id, "ask")?;
+            chosen = auto_consult::helper_provider(&repo, worker, id, "ask", None)?;
             &chosen
         }
         provider => provider,

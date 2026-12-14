@@ -5,7 +5,7 @@ use crate::{
     providers::{self, Target},
     safety, storage, thread,
 };
-use oms_command_plan::discussion;
+use oms_command_plan::{candidate_review::model_family, discussion};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -1123,8 +1123,14 @@ pub(crate) fn call_route(
             args.get("role")
         } else if tool == "peer-review" {
             "reviewer"
-        } else {
+        } else if matches!(tool, "advise" | "_synthesis")
+            || args.has("synthesis-json")
+            || args.has("workload")
+            || providers::panel_bound_tuple().is_some()
+        {
             "advisor"
+        } else {
+            ""
         },
     )?;
     apply_target_explicitness(&mut route, args);
@@ -1925,7 +1931,9 @@ fn run_routed(
         ("model", route.model.clone().into()),
         (
             "model_family",
-            providers::family(&route.provider, &route.model).into(),
+            model_family(&route.provider, &route.model)
+                .unwrap_or("unknown")
+                .into(),
         ),
         ("artifact", artifact.to_string_lossy().into_owned().into()),
         ("exit", V::Num(result.code.to_string())),
@@ -2595,19 +2603,23 @@ pub(crate) fn council(tool: &str, args: &Args, context: &Context<'_>) -> Result<
         result.2.extend_from_slice(&warnings);
         return Ok(result);
     }
-    let usable = seats
+    let mut usable = 0;
+    let mut families = BTreeSet::new();
+    let mut unknown = 0;
+    for seat in seats
         .iter()
         .filter(|s| s.complete && s.code == 0 && s.quality == "ok")
-        .count();
-    let families = seats
-        .iter()
-        .filter(|s| s.complete && s.code == 0 && s.quality == "ok")
-        .map(|s| providers::family(&s.route.provider, &s.route.model))
-        .collect::<BTreeSet<_>>()
-        .len();
+    {
+        usable += 1;
+        if let Some(family) = model_family(&seat.route.provider, &seat.route.model) {
+            families.insert(family);
+        } else {
+            unknown += 1;
+        }
+    }
     output.push_str(&format!(
-        "{tool}: {usable}/{} target(s) answered, {families} independent model family(ies)\n",
-        seats.len()
+        "{tool}: {usable}/{} target(s) answered, {} distinct requested model family(ies), {unknown} unknown\n",
+        seats.len(), families.len()
     ));
     if tool == "agent-call" {
         // Native references follow all untrusted prose. Existing autonomy

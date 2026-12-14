@@ -1450,7 +1450,17 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     if args.has("strict-brief") && !brief_issues.is_empty() {
         return fail(format!("brief lacks {}", brief_issues.join(", ")));
     }
-    let role = if read { "researcher" } else { "worker" };
+    // Read/write access alone does not select a model. Preserve the route
+    // used by existing bindings and explicitly requested delegation presets.
+    let role = if plan.is_some()
+        || args.has("role")
+        || args.has("workload")
+        || providers::panel_bound_tuple().is_some()
+    {
+        if read { "researcher" } else { "worker" }
+    } else {
+        ""
+    };
     let mut route = providers::route(
         context,
         &target,
@@ -2637,9 +2647,7 @@ fn plan_replay(repo: &Path, args: &Args, row: V, context: &Context<'_>) -> Resul
 /// the provider layer would refuse it, so the run records a typed setup
 /// failure instead of a provider outcome.
 fn bound_tuple_refusal(route: &providers::Route, write: bool) -> Option<String> {
-    let bound = (std::env::var_os("OMS_PANEL_DISPATCH").as_deref() == Some(OsStr::new("1")))
-        .then(|| std::env::var(providers::BOUND_TUPLE_ENV).ok())
-        .flatten()?;
+    let bound = providers::panel_bound_tuple()?;
     let actual = providers::bound_tuple_sha256(
         &route.provider,
         &route.model,

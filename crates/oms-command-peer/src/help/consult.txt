@@ -2,7 +2,7 @@ Usage: consult.sh (--prompt TEXT | --prompt-file PATH) [options]
        consult.sh "question text" [options]
        oms consult --allow-auto --share-project --to PROVIDER:model=MODEL [--to ...] --max-calls N
        oms consult --auto [--to PROVIDER] --request-id ID [--task-id TASK] --prompt TEXT
-       oms consult --auto --async --request-id ID [--session SESSION] [--follow-up ID] --prompt TEXT
+       oms consult --auto --async --request-id ID [--peer-if-needed P] [--session SESSION] [--follow-up ID] --prompt TEXT
        oms consult (--result | --cancel) --request-id ID [--session SESSION]
        oms consult --auto-status | --disable-auto
        oms consult --set-defaults [limits]
@@ -35,7 +35,9 @@ Automatic consultation:
   without enabling any project. Override on --allow-auto with the same limits:
     --timeout-seconds 1..3600 (90)    --max-concurrent 1..4 (1, async)
     --cooldown-seconds 60..86400 (600, advisory)    --max-depth 1..2 (2)
-  Automatic calls use only granted native models and pinned accounts.
+  Grant up to 16 exact routes, including multiple models or accounts from
+  one provider. Use --to PROVIDER[:effort=E:model=M][:account=ID] to narrow
+  the choice. A follow-up stays on the original model, effort and account.
   --async returns a receipt. Supply --session when no native session ID
   is available. Reuse the same session and ID for --result (read and mark
   received) or --cancel. Cancelling a settled call dismisses its notice
@@ -66,7 +68,7 @@ Options:
   --account ID         Run on a registered codex, claude or pi account (also
                        PROVIDER:account=ID); requires exactly one provider.
   --reasoning-effort E auto, low, medium, high, xhigh, max, or ultra.
-  --peer-if-needed P   With --auto, a read-only peer (optional --to) can ask P
+  --peer-if-needed P   With --auto (including --async), the responder can ask P
                        one question before finishing. P may be auto. Optionally
                        bind --task-id. Set --request-id and a --prompt (up to
                        3072 bytes). Grant both providers and their exact models

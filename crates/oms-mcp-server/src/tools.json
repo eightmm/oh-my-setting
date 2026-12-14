@@ -321,6 +321,10 @@
         "type": "string",
         "description": "Earlier request to continue in this session."
       },
+      "peer_if_needed": {
+        "type": "string",
+        "description": "For auto only. Allow one optional question to another granted provider (auto or a provider name). The full exchange consumes three calls."
+      },
       "prompt": {
         "type": "string",
         "description": "The question. Include the decision, the evidence, and the alternatives — the peer sees no conversation but this."

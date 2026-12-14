@@ -26,10 +26,11 @@ Options:
                        as separate artifacts get ignored; embedded ones get
                        addressed.
   --repo PATH          Git repo to work on. Default: current directory.
-  --model MODEL        Exact provider model; disables implicit fallback.
-  --workload CLASS     standard (default) or routine. Routine selects the lowest
-                       seeded routable rank for a well-specified bounded task.
-                       --model wins over the routine preset.
+  --model MODEL        Pin the provider model. Ordinary calls without a model,
+                       role, workload or bound route use the native CLI default.
+  --workload CLASS     Explicit delegation preset (standard or routine). Both
+                       retain the existing write or read-only routing preset.
+                       An exact --model takes precedence.
   --interactive        Claude/Antigravity conversation in one isolated worktree.
                        stdout is NDJSON; stdin accepts {"prompt":"..."} or
                        {"finish":true}. Every turn returns an unverified answer;
@@ -57,10 +58,6 @@ Options:
                        sandbox). An audit or review role produces a report,
                        never a patch; the role's prose mandate gains the
                        matching authority.
-                       When the check fails, an `escalate:` line prints the same
-                       command with --reasoning-effort one step higher (then
-                       --workload standard from routine at the top). It is
-                       printed with its reason, never run.
   --no-verify          Skip the default scripts/check.sh verification.
   --allow-no-change    Treat an empty write patch as an allowed no_change result.
                        Otherwise a panel dispatch or plan task whose write

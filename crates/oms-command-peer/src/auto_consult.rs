@@ -112,6 +112,13 @@ fn digest(value: &impl Serialize) -> Result<String> {
 }
 
 impl Call {
+    fn origin_result(&self) -> Option<&Settlement> {
+        self.delivery
+            .as_ref()
+            .and_then(|d| d.initial.as_ref())
+            .or(self.result.as_ref())
+    }
+
     /// Bind the private result to the immutable fields of its charged call.
     fn charge_digest(&self, store: &str, grant: &str) -> Result<String> {
         digest(&(
@@ -525,8 +532,12 @@ impl Grant {
     fn held_returns(&self) -> BTreeSet<&str> {
         self.calls
             .iter()
-            .filter(|root| root.root_attempt_id.is_none())
-            .filter_map(|root| root.result.as_ref().filter(|r| r.usable_origin()))
+            .filter(|root| {
+                root.root_attempt_id.is_none()
+                    && !(root.result.is_some()
+                        && root.delivery.as_ref().is_some_and(|d| d.background))
+            })
+            .filter_map(|root| root.origin_result().filter(|r| r.usable_origin()))
             .filter_map(|root| {
                 let mut children = self
                     .calls
@@ -572,7 +583,7 @@ impl Grant {
 
 fn status(grant: &Grant, store: &str) -> Output {
     let held = grant.held_returns().len();
-    let pending = grant.calls.iter().filter(|c| c.result.is_none()).count();
+    let pending = background::pending(grant);
     // `store` names the grant file this checkout resolves; `requests` lets an
     // owner prove a request id was never charged before it declines a replay.
     let requests: Vec<&str> = grant.calls.iter().map(|c| c.request_id.as_str()).collect();
@@ -582,13 +593,13 @@ fn status(grant: &Grant, store: &str) -> Output {
             "collaboration":background::project(grant,""),
             "grant":grant.id, "store":store, "enabled":grant.enabled, "targets":grant.targets, "maxCalls":grant.max_calls,
             "charged":grant.calls.len(), "pending":pending, "heldReturns":held, "requests":requests,
-            "available":grant.max_calls.saturating_sub(grant.calls.len() + held)
+            "available":if grant.enabled {grant.max_calls.saturating_sub(grant.calls.len() + held)}else{0}
         })
     ))
 }
 
 fn grant_targets(args: &Args) -> Result<Vec<String>> {
-    let mut providers = BTreeSet::new();
+    let mut pins: Vec<Target> = Vec::new();
     let mut targets = Vec::new();
     for raw in args.all("to") {
         let t = Target::parse(&raw)?;
@@ -597,17 +608,26 @@ fn grant_targets(args: &Args) -> Result<Vec<String>> {
             || t.optional
             || t.model.is_empty()
             || t.model == "provider-default"
-            || !providers.insert(t.provider.clone())
+            || targets.len() >= 16
             || (t.provider == "antigravity" && !t.account.is_empty())
         {
-            return fail("grant one exact native model per provider");
+            return fail("grant up to 16 exact native targets");
         }
         // No account overflow or implicit switching on a bounded dispatch.
-        targets.push(if t.account.is_empty() && t.provider != "antigravity" {
+        let pin = if t.account.is_empty() && t.provider != "antigravity" {
             format!("{raw}:account=default")
         } else {
             raw
-        });
+        };
+        let target = Target::parse(&pin)?;
+        if pins
+            .iter()
+            .any(|p| p.matches_selection(&target) && target.matches_selection(p))
+        {
+            return fail("duplicate consultation target");
+        }
+        pins.push(target);
+        targets.push(pin);
     }
     if targets.is_empty() {
         return fail("at least one --to PROVIDER:model=MODEL is required");
@@ -713,6 +733,7 @@ pub(crate) fn run(
             "exclude-provider",
             "session",
             "follow-up",
+            "peer-if-needed",
             "grant-id",
             "timeout-seconds",
             "max-concurrent",
@@ -748,6 +769,7 @@ pub(crate) fn run(
         "exclude-provider",
         "session",
         "follow-up",
+        "peer-if-needed",
         "grant-id",
         "timeout-seconds",
         "max-concurrent",
@@ -767,7 +789,8 @@ pub(crate) fn run(
             || args.has("auto")
                 && !args.has("expect-grant")
                 && !args.has("exclude-provider")
-                && matches!(key, "async" | "session" | "follow-up")
+                && (matches!(key, "async" | "session" | "follow-up")
+                    || key == "peer-if-needed" && args.has("async"))
             || args.has("auto")
                 && matches!(
                     key,
@@ -1242,18 +1265,25 @@ impl Managed {
     }
 }
 
-pub(crate) fn helper_provider(repo: &Path, worker: &str, id: &str, stage: &str) -> Result<String> {
+pub(crate) fn helper_provider(
+    repo: &Path,
+    worker: &str,
+    id: &str,
+    stage: &str,
+    exclude: Option<&str>,
+) -> Result<String> {
     let grant = State::for_repo(repo)?.read()?;
     if !grant.enabled {
         return fail("automatic consultation disabled");
     }
+    let request = crate::worker_peer::stage_id(id, stage);
     let target = background::select(
         &grant,
         repo,
-        &crate::worker_peer::stage_id(id, stage),
+        exclude,
         worker,
         None,
-        None,
+        grant.calls.iter().find(|c| c.request_id == request),
         false,
     )?;
     Ok(Target::parse(&target)?.provider)
@@ -1271,7 +1301,7 @@ pub(crate) fn completed_origin(
         .iter()
         .find(|c| c.request_id == request_id && c.task_id == task_id);
     let Some((call, result)) = receipt
-        .and_then(|c| c.result.as_ref().map(|r| (c, r)))
+        .and_then(|c| c.origin_result().map(|r| (c, r)))
         .filter(|(_, r)| grant.enabled && r.succeeded())
     else {
         return fail("no completed consultation in the active grant");
@@ -1311,7 +1341,13 @@ fn automatic(
 ) -> Result<Output> {
     let id = args.required("request-id")?;
     let question = args.required("prompt")?;
-    let limit = if origin.is_some() {
+    let helper = args
+        .has("peer-if-needed")
+        .then(|| args.required("peer-if-needed"))
+        .transpose()?;
+    let limit = if helper.is_some() {
+        crate::worker_peer::MAX_GOAL
+    } else if origin.is_some() {
         64 * 1024
     } else if managed.is_some() {
         MANAGED_PROMPT_BYTES
@@ -1393,7 +1429,9 @@ fn automatic(
     {
         return fail("automatic consultation is disabled or its grant has changed");
     }
-    if (origin.is_some() || required_peer.is_some()) && grant.limits.max_depth < 2 {
+    if (origin.is_some() || required_peer.is_some() || helper.is_some())
+        && grant.limits.max_depth < 2
+    {
         return fail("peer question exceeds the grant depth");
     }
     if required_peer.is_some_and(|peer| {
@@ -1415,15 +1453,35 @@ fn automatic(
         caller
     };
     let prior = background::prior(&grant, args, task_id, &plan_id, &task_sha)?;
+    // A return turn must keep the original account, model and effort even
+    // when a different pin now has better quota or the same provider name.
+    let returning = origin
+        .filter(|o| o.root_attempt_id != o.attempt_id)
+        .and_then(|o| {
+            grant.calls.iter().find(|c| {
+                c.origin_result()
+                    .is_some_and(|r| r.attempt_id == o.root_attempt_id)
+            })
+        });
     let target = background::select(
         &grant,
         repo,
-        id,
+        helper,
         &caller,
         requested_target,
-        prior,
+        existing.or(returning).or_else(|| prior.map(|(c, _)| c)),
         managed.is_some(),
     )?;
+    if let Some(helper) = helper {
+        let responder = target.split(':').next().unwrap_or_default();
+        if !grant.targets.iter().any(|t| {
+            t.split(':')
+                .next()
+                .is_some_and(|p| p != responder && (helper == "auto" || p == helper))
+        }) {
+            return fail("select a different helper in the project grant");
+        }
+    }
     let framed;
     let question = if let Some((call, answer)) = prior {
         let evidence =
@@ -1492,7 +1550,9 @@ fn automatic(
         {
             return fail("request id already names a different consultation");
         }
-        if args.has("async") != call.delivery.as_ref().is_some_and(|d| d.background) {
+        if args.has("async") != call.delivery.as_ref().is_some_and(|d| d.background)
+            || call.delivery.as_ref().and_then(|d| d.helper.as_deref()) != helper
+        {
             return fail("request id already names a different delivery mode");
         }
         if !args.has("async") && call.delivery.is_some() {
@@ -1517,7 +1577,15 @@ fn automatic(
         return fail("this consultation already has a request id");
     }
     background::billing(grant.limits, &target)?;
-    let commit = if grant.limits.committed_only && managed.is_none() {
+    let parent = origin.and_then(|o| background::root(&grant, o.root_attempt_id));
+    let commit = if let Some(parent) = parent.filter(|_| grant.limits.committed_only) {
+        Some(
+            parent
+                .commit
+                .clone()
+                .ok_or_else(|| Error::new(2, "missing checked revision"))?,
+        )
+    } else if grant.limits.committed_only && managed.is_none() {
         let head = crate::process::git(context, repo, &["rev-parse", "HEAD"])?;
         let head = String::from_utf8_lossy(&head);
         let sha = head.trim();
@@ -1535,8 +1603,7 @@ fn automatic(
         };
         let fresh_attempt = |id: &str| {
             grant.calls.iter().filter(|c| same_task(c)).find(|call| {
-                call.result
-                    .as_ref()
+                call.origin_result()
                     .is_some_and(|r| r.usable_origin() && r.attempt_id == id)
             })
         };
@@ -1595,20 +1662,30 @@ fn automatic(
         }
         seam("charge-locked");
         current.admit(origin)?;
-        if args.has("async")
+        if parent.is_some()
+            && !origin
+                .and_then(|o| background::root(current, o.root_attempt_id))
+                .is_some_and(|d| !d.cancelled && !d.interrupted)
+        {
+            return fail("request cancelled before peer admission");
+        }
+        if (args.has("async") || parent.is_some())
             && current
                 .calls
                 .iter()
                 .filter(|c| c.result.is_none())
-                .all(background::active)
+                .all(|c| {
+                    background::active(c)
+                        || c.root_attempt_id
+                            .as_deref()
+                            .is_some_and(|id| background::root(current, id).is_some())
+                })
         {
             background::observe_interrupted(state, current);
             if current.calls.iter().any(background::interrupted) {
                 return fail("an earlier consultation requires reconciliation");
             }
-            if current.calls.iter().filter(|c| c.result.is_none()).count()
-                >= current.limits.max_concurrent
-            {
+            if args.has("async") && background::pending(current) >= current.limits.max_concurrent {
                 return fail("concurrent consultation limit reached");
             }
         } else {
@@ -1652,6 +1729,10 @@ fn automatic(
         Ok(charge)
     })?;
     drop(plan_writer);
+    if parent.is_some() {
+        // The active root still holds its request lock and one concurrency slot.
+        drop(_dispatch);
+    }
     if args.has("async") {
         context.executor.detach_consultation(repo, &grant.id, id)?;
         return Ok(background::receipt(

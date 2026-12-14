@@ -507,15 +507,22 @@ fn grant_args(kind: &str, args: &Value) -> Result<Vec<String>, String> {
         }
     }
     if kind == "auto" {
-        fields.extend(["prompt", "providers", "follow_up"]);
+        fields.extend(["prompt", "providers", "follow_up", "peer_if_needed"]);
         let prompt = text(args, "prompt", 4096)?;
         if prompt.trim().is_empty() {
             return Err("error: prompt is required".into());
         }
         argv.extend(["--async".into(), format!("--prompt={prompt}")]);
-        for (key, flag) in [("providers", "to"), ("follow_up", "follow-up")] {
+        for (key, flag) in [
+            ("providers", "to"),
+            ("follow_up", "follow-up"),
+            ("peer_if_needed", "peer-if-needed"),
+        ] {
             if args.get(key).is_some() {
-                argv.push(format!("--{flag}={}", text(args, key, 96)?));
+                argv.push(format!(
+                    "--{flag}={}",
+                    text(args, key, if key == "providers" { 512 } else { 96 })?
+                ));
             }
         }
     }
@@ -706,7 +713,7 @@ impl Server<'_> {
             let argv = grant_args(kind, args)?;
             return self.run_argv(&json!({}), &argv, &repo);
         }
-        if ["request_id", "session", "follow_up"]
+        if ["request_id", "session", "follow_up", "peer_if_needed"]
             .iter()
             .any(|key| args.get(key).is_some())
         {
@@ -2197,7 +2204,7 @@ mod tests {
 
     #[test]
     fn checkout_grant_operations_are_fixed_and_keep_arguments_as_data() {
-        let request = json!({"request_id":"case-7","session":"session","prompt":"--allow-auto","follow_up":"first","providers":"claude"});
+        let request = json!({"request_id":"case-7","session":"session","prompt":"--allow-auto","follow_up":"first","providers":"claude","peer_if_needed":"auto"});
         assert_eq!(
             grant_args("auto", &request).unwrap(),
             [
@@ -2208,7 +2215,8 @@ mod tests {
                 "--async",
                 "--prompt=--allow-auto",
                 "--to=claude",
-                "--follow-up=first"
+                "--follow-up=first",
+                "--peer-if-needed=auto"
             ]
         );
         for (action, flag) in [("auto_result", "--result"), ("auto_cancel", "--cancel")] {

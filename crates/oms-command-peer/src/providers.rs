@@ -29,6 +29,16 @@ pub struct Target {
     effort: Option<&'static str>,
 }
 impl Target {
+    pub(crate) fn matches_selection(&self, selection: &Self) -> bool {
+        !selection.optional
+            && self.provider == selection.provider
+            && (selection.account.is_empty() || self.account == selection.account)
+            && (selection.model.is_empty() || self.model == selection.model)
+            && selection
+                .effort
+                .is_none_or(|e| e == self.effort.unwrap_or("auto"))
+    }
+
     pub fn parse(raw: &str) -> Result<Self> {
         let (raw, optional) = raw
             .strip_suffix(":optional")
@@ -275,6 +285,8 @@ pub(crate) fn route(
 ) -> Result<Route> {
     route_with_source(context.source, target, model, effort, role)
 }
+/// An empty role leaves the provider's default model and effort in effect
+/// unless a caller or target explicitly supplied them.
 pub fn resolve_route(
     source: &Path,
     provider: &str,
@@ -310,7 +322,7 @@ fn route_with_source(
         requested
     };
     let mut resolved = effort.to_owned();
-    if selected.is_empty() {
+    if selected.is_empty() && !role.is_empty() {
         let policy = config_from(source, "panel-routing.json")?;
         let tier = policy
             .get("roles")
@@ -329,9 +341,10 @@ fn route_with_source(
             if resolved.is_empty() {
                 resolved = text(row, "effort").into();
             }
-        } else {
-            selected = "provider-default".into();
         }
+    }
+    if selected.is_empty() {
+        selected = "provider-default".into();
     }
     model_name(&selected)?;
     crate::native_model::validate_effort(&target.provider, &selected, &resolved)
@@ -3452,7 +3465,7 @@ pub const BOUND_TUPLE_ENV: &str = "OMS_PANEL_BOUND_TUPLE";
 /// strict binding recorded; set exactly when the bound tuple pins an account.
 pub const BOUND_ACCOUNT_ENV: &str = "OMS_PANEL_BOUND_ACCOUNT";
 
-fn panel_bound_tuple() -> Option<String> {
+pub(crate) fn panel_bound_tuple() -> Option<String> {
     // Accepted residual: a same-uid caller can set both markers itself (same-uid trust model).
     (std::env::var_os("OMS_PANEL_DISPATCH").as_deref() == Some(OsStr::new("1")))
         .then(|| std::env::var(BOUND_TUPLE_ENV).ok())
@@ -5758,6 +5771,20 @@ mod bridge_route_tests {
         isolated_transport("route_uses_policy_and_target", "normal", |_, _| {
             let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
             let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            // A native call can run without any installed role or tier policy.
+            for provider in ["codex", "claude", "agy", "pi"] {
+                let native = resolve_route(&home, provider, "", "auto", "").unwrap();
+                assert_eq!(native.model, "provider-default");
+                assert!(!native.explicit);
+                assert_eq!(physical_model_argument(&native), None);
+                assert_eq!(physical_effort_argument(&native), None);
+            }
+            let effort_only = resolve_route(&home, "claude", "", "low", "").unwrap();
+            assert_eq!(physical_model_argument(&effort_only), None);
+            assert_eq!(
+                physical_effort_argument(&effort_only).as_deref(),
+                Some("low")
+            );
             let tier_agy = resolve_route(source, "agy", "", "", "reviewer").unwrap();
             assert_eq!(tier_agy.provider, "antigravity");
             // The route keeps the base model; only the CLI argument is the exact selector.

@@ -3035,6 +3035,82 @@ fn provider_native_transports_match_shell_contract() {
         "override",
         || {
             let repo = provider_repo();
+            for (tool, extra, expected_model, expected_effort) in [
+                ("agent-call", &[][..], None, None),
+                ("consult", &[], None, None),
+                ("peer-ask", &[], None, None),
+                ("peer-delegate", &[], None, None),
+                ("peer-delegate", &["--read-only"], None, None),
+                (
+                    "peer-delegate",
+                    &["--workload", "routine"],
+                    Some("sonnet"),
+                    Some("medium"),
+                ),
+                (
+                    "agent-call",
+                    &["--reasoning-effort", "low"],
+                    None,
+                    Some("low"),
+                ),
+                (
+                    "agent-call",
+                    &["--role", "reviewer"],
+                    Some("opus"),
+                    Some("high"),
+                ),
+            ] {
+                let selector = if tool == "peer-ask" {
+                    "--providers"
+                } else {
+                    "--to"
+                };
+                let mut values = args(&[
+                    selector,
+                    "claude",
+                    "--prompt",
+                    "Inspect tracked.txt",
+                    "--no-task",
+                    "--no-memory",
+                    "--no-verify",
+                    "--allow-no-change",
+                ]);
+                values.extend(args(extra));
+                let probe = ProviderProbe::default();
+                let output = oms_command_peer::run_with_executor(
+                    tool,
+                    &values,
+                    &repo.0,
+                    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                    &STOP,
+                    &probe,
+                );
+                assert_eq!(output.0, 0, "{tool} {extra:?}: {}", message(&output));
+                if tool == "agent-call" {
+                    let index =
+                        fs::read_to_string(repo.0.join(".oms/artifacts/index.jsonl")).unwrap();
+                    let last = V::parse(index.lines().last().unwrap().as_bytes()).unwrap();
+                    let (family, summary) = if expected_model.is_some() {
+                        ("anthropic", "1 distinct requested model family")
+                    } else {
+                        ("unknown", "1 unknown")
+                    };
+                    assert_eq!(last.get("model_family").text(), Some(family));
+                    assert!(message(&output).contains(summary), "{}", message(&output));
+                }
+                let calls = probe.calls.lock().unwrap();
+                assert_eq!(calls.len(), 1, "{tool} {extra:?}");
+                let request = &calls[0].request;
+                assert_ne!(request.cwd, repo.0);
+                for (flag, expected) in [("--model", expected_model), ("--effort", expected_effort)]
+                {
+                    assert_eq!(
+                        option_value(&request.argv, flag).and_then(|v| v.to_str()),
+                        expected,
+                        "{tool} {extra:?} {flag}"
+                    );
+                }
+            }
             // Frozen argv from scripts/lib/peer-common.sh; placeholders are invocation-private paths.
             let cases = [
                 (
@@ -14788,6 +14864,15 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             advance_plan_in_worktree_add: AtomicBool,
         }
         impl Executor for WorkerFixture {
+            fn detach_consultation(
+                &self,
+                repo: &Path,
+                _: &str,
+                _: &str,
+            ) -> oms_command_peer::Result<()> {
+                assert_eq!(repo, self.repo);
+                Ok(()) // The test drives the runner after the submitter has returned.
+            }
             fn execute(
                 &self,
                 req: Invocation,
@@ -15207,6 +15292,85 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         assert_eq!(snapshot["available"], 6);
         assert_eq!(snapshot["calls"][1]["caller"], "claude");
         assert!(!snapshot.to_string().contains(ANSWER));
+        let run = |opts: &[&str]| {
+            oms_command_peer::run_with_executor(
+                "consult",
+                &args(opts),
+                &repo.0,
+                source,
+                &STOP,
+                &fixture,
+            )
+        };
+        let submit = |helper: &str| {
+            run(&[
+                "--auto",
+                "--async",
+                "--peer-if-needed",
+                helper,
+                "--request-id",
+                "async-flow",
+                "--prompt",
+                "Check the recovery path.",
+            ])
+        };
+        assert_ne!(submit("claude").0, 0);
+        assert_ne!(submit("antigravity").0, 0);
+        assert!(checked(submit("auto")).contains("queued"));
+        assert_ne!(
+            submit("codex").0,
+            0,
+            "changed helper policy must not replay"
+        );
+        let status = || {
+            serde_json::from_str::<serde_json::Value>(&checked(run(&["--auto-status"]))).unwrap()
+        };
+        let grant = status();
+        assert_eq!(grant["pending"], 1);
+        assert_eq!(grant["charged"], 4);
+        let resume = || {
+            run(&[
+                "--resume-request",
+                "--grant-id",
+                grant["grant"].as_str().unwrap(),
+                "--request-id",
+                "async-flow",
+            ])
+        };
+        fixture.answers.lock().unwrap().extend([
+            ("claude", QUESTION, 0),
+            ("codex", ANSWER, 0),
+            ("claude", FINAL, 0),
+        ]);
+        assert!(checked(resume()).contains("done"), "{}", status());
+        assert_ne!(resume().0, 0);
+        assert!(checked(submit("auto")).contains("done"));
+        let state = oms_command_peer::collaboration(&repo.0, "fixture-session");
+        assert_eq!(state["available"], 3);
+        assert_eq!(state["pending"], 0);
+        assert_eq!(state["ready"], serde_json::json!(["async-flow"]));
+        assert_eq!(state["calls"][4]["parent"], "async-flow");
+        assert_eq!(state["calls"][5]["parent"], state["calls"][4]["request_id"]);
+        assert_eq!(
+            checked(run(&["--result", "--request-id", "async-flow"])).trim(),
+            FINAL
+        );
+        assert!(fixture.answers.lock().unwrap().is_empty());
+        for internal in &state["calls"].as_array().unwrap()[4..] {
+            let refused = run(&[
+                "--auto",
+                "--follow-up",
+                internal["request_id"].as_str().unwrap(),
+                "--request-id",
+                "bad-child",
+                "--prompt",
+                "Do not continue hidden stages.",
+            ]);
+            assert_ne!(refused.0, 0);
+            assert!(String::from_utf8_lossy(&refused.2).contains("missing follow-up origin"));
+        }
+        assert_eq!(status()["charged"], 6);
+        assert_eq!(status()["heldReturns"], 0);
     });
 }
 
