@@ -3373,6 +3373,23 @@ records nothing. Limits: the server is not sandboxed and may use the network its
 a changed server binary that lists identical tools is not detected.
 [Native MCP probe](../crates/oms-command-lifecycle/src/mcp_probe.rs).
 
+`oms doctor --acp-probe antigravity|gemini [--json]` (`agy` is accepted for
+`antigravity`) starts that CLI's own Agent Client Protocol stdio server
+(`agy acp --stdio --disable-telemetry`, `gemini --acp`) and sends one ACP v1
+`initialize`. It prints JSON (`kind: oms-doctor-acp-probe`) with the canonical
+`provider`, the negotiated `protocolVersion`, and under `reported` the
+`agentCapabilities`, `authMethods` and `agentInfo` exactly as the agent sent them;
+`null` means not reported, and ACP schema defaults are not filled in. It never sends
+`session/new`, `session/prompt` or `authenticate`, and it answers any agent request
+with JSON-RPC `-32601` (ACP defines no `ping`). The agent runs from private scratch
+with a 20-second deadline. Its environment keeps only `HOME`, `PATH`, `LANG`,
+`LC_ALL`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and
+`XDG_CACHE_HOME`, each only when set, so no `OMS_*` variable reaches it. Its stderr
+is discarded and its process group is always terminated. A failure exits nonzero
+with a short message. `gemini --acp` is documented by Gemini CLI but not yet
+verified by OMS. Codex, Claude Code and Pi ship no native ACP server, and
+third-party adapters are never launched.
+
 `oms doctor --providers [--json]` is a standalone read-only matrix of what OMS supports
 per provider and per function (launch a main, worker call, observe, resume, send,
 stop, approval relay, usage, handoff), read from `config/provider-capabilities.json`.
