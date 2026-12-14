@@ -1,4 +1,4 @@
-Usage: peer-ask.sh [options] --prompt TEXT
+Usage: oms peer-ask [options] --prompt TEXT
 
 Ask the same question to a provider council, then persist each answer as an
 artifact. The default council is Codex, Claude Code, and Antigravity. Default

@@ -1,5 +1,5 @@
-Usage: output-digest.sh [options] -- COMMAND [ARG...]
-       output-digest.sh [options] --file PATH [--exit-code N]
+Usage: oms output-digest [options] -- COMMAND [ARG...]
+       oms output-digest [options] --file PATH [--exit-code N]
 
 Run COMMAND, keep its whole output (stdout and stderr, in order) in a local
 file, and print a bounded digest: exit code, line and byte counts, the raw

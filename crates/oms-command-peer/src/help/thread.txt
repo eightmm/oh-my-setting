@@ -1,16 +1,16 @@
-Usage: thread.sh new     [--id ID] [--topic TEXT] [--live [--no-current]] [--repo PATH]
-       thread.sh append  [--id ID] --role ROLE (--text TEXT | --text-file F)
+Usage: oms thread new     [--id ID] [--topic TEXT] [--live [--no-current]] [--repo PATH]
+       oms thread append  [--id ID] --role ROLE (--text TEXT | --text-file F)
                                [--provider P] [--model M] [--artifact PATH]
-       thread.sh context [--id ID] [--max-bytes N] [--turns N] [--notes-only] [--require-open]
-       thread.sh context --id ID --closed-witness
-       thread.sh show    [--id ID] [--json]
-       thread.sh list    [--all] [--stale] [--stale-ttl SECONDS] [--json]
-       thread.sh stats   [--stale-ttl SECONDS] [--json]
-       thread.sh current
-       thread.sh close   [--id ID] [--summary TEXT]
-       thread.sh close   --stale [--stale-ttl SECONDS] [--apply] [--summary TEXT]
-       thread.sh updates [--id ID] [--after CURSOR] [--wait 0..30] [--json]
-       thread.sh ack     [--id ID] --after CURSOR --consumer SESSION
+       oms thread context [--id ID] [--max-bytes N] [--turns N] [--notes-only] [--require-open]
+       oms thread context --id ID --closed-witness
+       oms thread show    [--id ID] [--json]
+       oms thread list    [--all] [--stale] [--stale-ttl SECONDS] [--json]
+       oms thread stats   [--stale-ttl SECONDS] [--json]
+       oms thread current
+       oms thread close   [--id ID] [--summary TEXT]
+       oms thread close   --stale [--stale-ttl SECONDS] [--apply] [--summary TEXT]
+       oms thread updates [--id ID] [--after CURSOR] [--wait 0..30] [--json]
+       oms thread ack     [--id ID] --after CURSOR --consumer SESSION
 
 A shared conversation any agent CLI can join. Turns live in
 .oms/threads/<id>.jsonl (append-only); `context` renders the recent turns for

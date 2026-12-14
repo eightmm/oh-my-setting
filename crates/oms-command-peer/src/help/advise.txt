@@ -1,18 +1,18 @@
-Usage: advise.sh (--prompt TEXT | --prompt-file PATH) [options]
+Usage: oms advise (--prompt TEXT | --prompt-file PATH) [options]
 
 Consult an advisor agent at a decision point: before an irreversible or
 high-risk decision, after repeated failures, or at a release go/no-go. Sends an
 adversarial-review prompt to one other local agent CLI (read-only pass via
-agent-call.sh) and prints its verdict. Include in the prompt: the decision,
+oms agent-call) and prints its verdict. Include in the prompt: the decision,
 the evidence, the alternatives considered, and the planned next action.
 
 Options:
   --prompt TEXT        Decision context to review.
   --prompt-file PATH   Decision context from a file.
   --thread ID          Record the advice in a cross-agent thread and give the
-                       advisor the conversation so far (thread.sh).
+                       advisor the conversation so far (oms thread).
   --session            Attach a mechanical digest of the calling agent's
-                       current session (session-handoff.sh), so the advisor
+                       current session (oms session-handoff), so the advisor
                        reads the history behind the decision instead of only
                        the caller's summary of it. Default: the newest
                        session matching --repo; when two live sessions share

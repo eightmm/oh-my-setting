@@ -10,8 +10,8 @@ never touches the main tree and never commits or pushes.
 
 Background writes use an explicit provider and scope, independently of read-only
 consultation grants. Submit once, continue locally, then read --result by ID
-from the same session. For a CLI without a native ID, set OMS_SESSION_ID
-before submission to receive a notice on the next supported hook.
+from the same session. A CLI without a native or panel session ID must set
+OMS_SESSION_ID before submission and reuse it when retrieving the result.
 An identical submission returns the same operation. A changed request or HEAD
 requires a fresh ID. The JSON result points to the normal artifact and patch.
 A lost owner has unknown status and never triggers an automatic retry.
@@ -28,7 +28,7 @@ Options:
   --to PROVIDER        Registered write-capable agent transport. Required;
                        inspect `oms models` for detected agents.
   --prompt TEXT        Short task brief.
-  --role NAME          Prepend a reusable strategy profile (agent-role.sh:
+  --role NAME          Prepend a reusable strategy profile (oms agent-role:
                        repo, global, then bundled fallback) to the worker brief.
                        A bound Plan delegation preserves its frozen role.
                        A bundled role the
@@ -114,8 +114,8 @@ Options:
   --no-task            Disable task context.
   --no-ml-context      Disable --ml-context (compatibility).
   --thread ID          Join a cross-agent thread: prior turns go into the
-                       worker brief and the outcome is appended (thread.sh).
-  --task-id ID         Plan/task id (agent-plan.sh) to stamp on this run's
+                       worker brief and the outcome is appended (oms thread).
+  --task-id ID         Plan/task id (oms agent-plan) to stamp on this run's
                        artifact-index rows for lineage. [A-Za-z0-9._-]+.
   --plan-task ID --plan-binding JSON
                        Native plan-run supplies schema-1 issued plan/task

@@ -326,3 +326,12 @@ oms_native_route() {
   [ "$policy" = strict ] && return "$status"
   return 0
 }
+
+# Direct launchers have no fallback. A declined selector must never make a
+# command look successful. A selected command replaces the process in route.
+oms_native_launch() {  # oms_native_launch POLICY ROOT VERB [ARG...]
+  oms_bash_enter
+  oms_native_route "$@" || return $?
+  echo "error: native payload unavailable for $3 (${OMS_NATIVE_OUTCOME:-unknown}); stage with cargo or run oms doctor --repair" >&2
+  return 2
+}

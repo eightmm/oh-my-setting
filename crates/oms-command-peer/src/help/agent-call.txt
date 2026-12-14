@@ -1,7 +1,7 @@
-Usage: agent-call.sh --to PROVIDER (--prompt TEXT | --prompt-file PATH) [options]
+Usage: oms agent-call --to PROVIDER (--prompt TEXT | --prompt-file PATH) [options]
 
 Call one local agent CLI for a read-only independent pass. For write tasks, use
-peer-delegate.sh so edits happen in an isolated worktree.
+oms peer-delegate so edits happen in an isolated worktree.
 
 Options:
   --to PROVIDER        Registered agent transport; inspect `oms models`.
@@ -19,7 +19,7 @@ Options:
   --task               Attach the active task handoff packet.
   --ml-context         Attach the compact ML context digest.
   --thread ID          Join a cross-agent thread: prior turns are injected and
-                       this exchange is appended (thread.sh).
+                       this exchange is appended (oms thread).
   --operation NAME     Record the work phase in artifacts; it does not select a model.
   --output-json        Emit schema-1 oms-agent-output for exactly one completed
                        required target. Binds the question, run, requested model,

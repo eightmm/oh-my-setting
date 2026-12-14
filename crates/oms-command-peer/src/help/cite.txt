@@ -1,7 +1,7 @@
-Usage: cite.sh add --id ID [--title T] [--year Y] [--claim C] [--locator L]
-       cite.sh list [--json]
-       cite.sh verify [--id ID] [--online]
-       cite.sh export --bibtex
+Usage: oms cite add --id ID [--title T] [--year Y] [--claim C] [--locator L]
+       oms cite list [--json]
+       oms cite verify [--id ID] [--online]
+       oms cite export --bibtex
 
 ID is a DOI (10.x/y, doi:..., https://doi.org/...) or an arXiv id (2101.00001,
 arxiv:..., hep-th/9901001). Notes go to .oms/literature.jsonl (append-only; the

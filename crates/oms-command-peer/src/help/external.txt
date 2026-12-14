@@ -1,7 +1,7 @@
-Usage: external.sh add --kind skill|mcp|model|dataset|tool --name NAME [options]
-       external.sh list [--json]
-       external.sh show ID
-       external.sh check [ID]
+Usage: oms external add --kind skill|mcp|model|dataset|tool --name NAME [options]
+       oms external list [--json]
+       oms external show ID
+       oms external check [ID]
 
 add options:
   --version V       Version or commit.

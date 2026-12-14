@@ -1,15 +1,15 @@
-Usage: peer-review.sh [options] --prompt TEXT
-       peer-review.sh verdicts [--json] [artifact-dir]
-       peer-review.sh findings list [--status STATE] [--json]
-       peer-review.sh findings show ID
-       peer-review.sh findings fix ID [--commit SHA] [--note TEXT]
-       peer-review.sh findings verify ID --run VERIFY_ARTIFACT
-       peer-review.sh findings dismiss ID --reason TEXT
-       peer-review.sh findings out-of-scope ID --reason TEXT
-       peer-review.sh findings reopen ID --reason TEXT
-       peer-review.sh findings suggest-rules
-       peer-review.sh findings rules [--json] [--min-samples N]
-       peer-review.sh advise [--json] [--repo PATH] [--base REF] [--red-check CMD [--red-timeout SEC]]
+Usage: oms peer-review [options] --prompt TEXT
+       oms peer-review verdicts [--json] [artifact-dir]
+       oms peer-review findings list [--status STATE] [--json]
+       oms peer-review findings show ID
+       oms peer-review findings fix ID [--commit SHA] [--note TEXT]
+       oms peer-review findings verify ID --run VERIFY_ARTIFACT
+       oms peer-review findings dismiss ID --reason TEXT
+       oms peer-review findings out-of-scope ID --reason TEXT
+       oms peer-review findings reopen ID --reason TEXT
+       oms peer-review findings suggest-rules
+       oms peer-review findings rules [--json] [--min-samples N]
+       oms peer-review advise [--json] [--repo PATH] [--base REF] [--red-check CMD [--red-timeout SEC]]
 
 Review an existing diff with an independent provider council. The default
 council is Codex, Claude Code, and Antigravity.
