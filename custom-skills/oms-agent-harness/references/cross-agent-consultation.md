@@ -37,17 +37,21 @@ oms consult --result --request-id parser-order
   This passes one prior answer as untrusted evidence to the same target for
   the same task revision. Omit `--async` for a synchronous answer.
 - Only the user can enable or replace a grant from their terminal. The grant
-  pins approved Codex, Claude or Antigravity routes and a
-  shared call limit. Codex and Claude support a pinned account. Failures and
+  pins approved routes and a shared call limit. Codex, Claude and Pi can
+  pin an account. Pi requires explicit API billing consent and a backend/model
+  selector. Antigravity has no account selector. Failures and
   cancellations count. `oms consult --disable-auto` revokes new automatic
   calls and requests cancellation of background calls.
 
-For one optional second opinion within a call, use
+For optional follow-up questions within a call, use
 `oms consult --auto --async --peer-if-needed auto --request-id ID --prompt GOAL`
 with two distinct granted providers and depth 2. Optional `--to PROVIDER`
 selects the first responder. A direct answer uses one call. A question to the
 second peer uses two more calls including a reserved return turn on the first
-model. The goal is limited to 3072 bytes. This path also accepts `--task-id`
+model. With depth 3 and a third eligible provider, the second responder
+can ask one further question. This costs two more calls, including its own
+return. No provider can be revisited except on a reserved return.
+The goal is limited to 3072 bytes. This path also accepts `--task-id`
 when the work belongs to a Plan. Only the final outcome generates a notice.
 MCP exposes the same request through `oms_peer_start` with `kind=auto` and
 `peer_if_needed=auto`.

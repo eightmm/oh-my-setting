@@ -158,9 +158,10 @@ explicit capability limits and a native fixture that exercises the claimed
 behavior. Prefer the existing explicit custom-adapter boundary for experiments.
 Do not remove a transport merely because repository-wide usage data is absent.
 
-For automatic advice the grant pins one model per approved Codex, Claude or
-Antigravity provider. Codex and Claude use `:account=default` unless the grant
-pins another registered account. Antigravity grants omit the account selector.
+Automatic advice supports up to sixteen approved routes. Each pins an exact
+model and optionally an effort. Codex, Claude and Pi use `:account=default`
+unless the grant pins a registered account. Pi requires an exact backend/model
+and explicit API billing consent. Antigravity has no account selector.
 An unpinned [automatic call](../crates/oms-command-peer/src/auto_consult/background.rs)
 excludes the known caller and ranks eligible targets by discovery, cooldown and
 recorded seat health. A follow-up stays with the earlier target. Actual model

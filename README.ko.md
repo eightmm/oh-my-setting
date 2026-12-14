@@ -124,7 +124,7 @@ tmux를 쓸 수 있는 터미널에서 `oms`를 실행하고 설치된 CLI를 �
 
 ## 동작 방식
 
-<p align="center"><img src="docs/assets/panel-graph.svg" alt="주간 쿼터, Main 세션, attention 항목, 연결된 빌더·리뷰어·검증기 작업 기록를 보여 주는 OMS 패널 관계 화면" width="100%"></p>
+<p align="center"><img src="docs/assets/panel-graph.svg" alt="주간 쿼터, Main 세션, attention 항목, 연결된 빌더·리뷰어·검증기 작업 기록을 보여 주는 OMS 패널 관계 화면" width="100%"></p>
 
 1. **목표를 합의합니다.** 새 프로젝트는 에이전트와 짧게 요구 사항을 확인할 수 있습니다. 기존 저장소에서는 프로젝트 정책, 코드, 남겨 둔 상태를 먼저 읽습니다. 합의한 제약과 완료 검사는 `PROJECT.md`에 남깁니다.
 2. **네이티브 CLI에서 작업합니다.** 직접 조사하고 편집하고 검사합니다. 병렬 작업이 유용하면 수정 경로가 겹치지 않도록 범위를 정합니다. `oms peer-delegate`는 기본적으로 `${XDG_CACHE_HOME:-$HOME/.cache}/oh-my-setting/worktrees` 아래 격리된 Git worktree를 씁니다.

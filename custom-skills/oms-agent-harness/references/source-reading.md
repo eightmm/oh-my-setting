@@ -10,8 +10,8 @@ For a targeted question, read relevant definitions, callers, constraints and
 exceptions, and name the scope inspected; a narrow lookup need not read every
 line of a large source. Read applicable instructions and skills fully.
 
-An authorized main or Provider Lead can use a scoped read-only subagent when
-parallel or noisy reading justifies it. Leaf Workers read locally. Use an
+Use a scoped read-only subagent when parallel or noisy reading justifies it
+and the current assignment permits delegation. Choose an
 available native route or the existing OMS `researcher` route within authorized
 provider, spending and source-access limits. If no
 permitted route is available, read locally; do not install, log in, switch

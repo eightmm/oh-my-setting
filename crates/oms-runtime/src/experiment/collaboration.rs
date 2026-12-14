@@ -151,6 +151,7 @@ fn peer_metrics(
     let mut useful = 0;
     let mut unnecessary = 0;
     let mut resolved = 0u128;
+    let mut latest_starts = Vec::with_capacity(calls.len());
     for call in calls {
         match call.text("quality") {
             "useful" => useful += 1,
@@ -166,6 +167,9 @@ fn peer_metrics(
             v => Some(count(v)?),
         };
         require(second.is_none_or(|t| t <= end), "peer call outside session")?;
+        // An unknown start could follow any opportunity in this run. Never
+        // assign it to a measured time window.
+        latest_starts.push(second.unwrap_or(end));
         if call.get("provider") == &Value::Null {
             providers_known = false;
             continue;
@@ -202,6 +206,7 @@ fn peer_metrics(
         out.set("unnecessary_rate", rate(unnecessary, calls.len()))?;
     }
 
+    let mut triggered = Vec::new();
     for event in m.get("opportunities").array()? {
         let t = count(event.get("second"))?;
         require(t <= end, "opportunity outside session")?;
@@ -210,6 +215,9 @@ fn peer_metrics(
             matches!(state, "local" | "called" | "applied"),
             "invalid opportunity state",
         )?;
+        if state != "local" {
+            triggered.push(t);
+        }
         for (window, _) in std::iter::once((&mut all, true))
             .chain(windows.iter_mut().zip(include(t)))
             .filter(|(_, hit)| *hit)
@@ -219,7 +227,19 @@ fn peer_metrics(
             window.applied += usize::from(state == "applied");
         }
     }
-    require(all.called <= calls.len(), "opportunity without peer call")?;
+    // Match the latest opportunities first. This establishes that distinct
+    // calls at or after each event are possible without inferring attribution.
+    latest_starts.sort_unstable();
+    triggered.sort_unstable();
+    require(
+        triggered.len() <= latest_starts.len()
+            && triggered
+                .iter()
+                .rev()
+                .zip(latest_starts.iter().rev())
+                .all(|(event, start)| event <= start),
+        "opportunity without a peer call at or after the event",
+    )?;
     out.set("opportunities", number(all.opportunities))?;
     out.set("opportunity_call_rate", rate(all.called, all.opportunities))?;
     out.set(

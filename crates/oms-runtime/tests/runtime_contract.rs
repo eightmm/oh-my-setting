@@ -2721,6 +2721,17 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
             &from_serde(&json!({"observations":observations})).unwrap(),
         )
     };
+    // Two late opportunities cannot both claim the one late call. With an
+    // unknown start on the other call a valid match is possible again.
+    let mut late = records
+        .iter()
+        .find(|r| r["run_id"] == "mock-C-1")
+        .unwrap()
+        .clone();
+    late["metrics"]["opportunities"][0]["second"] = json!(7199);
+    assert!(evaluate(json!([seal(&late)])).is_err());
+    late["metrics"]["peer_calls"][0]["second"] = json!(null);
+    assert!(evaluate(json!([seal(&late)])).is_ok());
     let mut legacy = mock("D", 0);
     legacy["metrics"]
         .as_object_mut()
@@ -2770,6 +2781,7 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
         ("/metrics/recovered", json!(2)),
         ("/metrics/recovered", json!(null)),
         ("/metrics/peer_calls/0/second", json!(7209)),
+        ("/metrics/peer_calls/0/second", json!(5)),
         ("/metrics/peer_calls/0/provider", json!("unmetered")),
         ("/metrics/primary_provider", json!("unmetered")),
         ("/metrics/providers/mock-peer/calls", json!(0)),

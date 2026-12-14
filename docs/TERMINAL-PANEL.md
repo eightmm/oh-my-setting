@@ -1829,7 +1829,7 @@ without silently selecting another model.
 The current session can use [peer tools](COMPONENTS.md#asking-other-agents)
 without a Plan or Room assignment. Existing assignments retain their
 lease, file scope and independent admission checks. See the
-[panel command reference](../custom-skills/oms-agent-harness/references/delegation-artifacts.md#panel-main-command-reference).
+[panel command reference](../custom-skills/oms-agent-harness/references/delegation-artifacts.md#optional-panel-dispatch).
 
 #### Process results as they arrive
 
@@ -1950,52 +1950,29 @@ The default `plan-run` stops at review.
 
 #### Continue a write task
 
-Continue reviewed work with `--continue TASK_ID`: `oms panel --repo . --dispatch
-refactorer --owner claude --continue TASK_ID --access write --brief-file next.md
---verify COMMAND` takes the same role, workload and access checks; any write-capable
-role may continue (a builder session can become a refactorer), while reviewer, verifier,
-security-auditor, critic and the other read-only roles never resume. The short form `oms
-panel --repo . --owner claude --continue TASK_ID --brief-file next.md` takes the role,
-`--access write`, workload, every `--scope` and `--verify` from the task's newest
-recorded write dispatch in this main's lineage. Explicit flags override their
-recorded values. Supply repeatable `--scope` flags to replace the inherited
-scope.
+To continue an earlier write, supply the original task ID and a new brief.
 
-A recorded explicit model also inherits its provider and model; a recorded explicit
-reasoning effort is inherited independently. Historical records without these markers
-keep tier selection. `--workload` forces tier selection instead of inheriting the model.
-Stderr identifies an inherited route and its attempt; an inherited model is an explicit
-target and does not fall back to another provider. A task with no recoverable write
-dispatch is refused with a message to pass `--dispatch ROLE`. It finds the latest worker
-of that task owned by this main, and starts a new run in a new worktree at the current
-HEAD that resumes the worker's native session (recorded as `refs.native_session` in the
-attempt, never in room text).
+```bash
+oms panel --repo . --owner claude --continue TASK_ID --brief-file next.md
+```
 
-A continuation transfers native conversation history only when that provider session is
-still available. A write continuation materializes its verified patch in a new worktree
-at the recorded base; a fresh session can also receive a bounded recorded summary.
-Stderr names what actually transferred. Stopped writes with a recorded worktree must
-first go through `oms panel --salvage TASK_ID --attempt ATTEMPT_ID`. Inspect the recovery,
-then use `--continue TASK_ID --access write` to carry the newest verified salvage patch
-at its recorded base. The kept worktree must still match that capture, or have been
-removed. If it changed, including being reset to its recorded base, salvage it again
-before continuing; older complete captures remain recorded and do not prevent using
-the new capture. Salvaged patches are never embedded inline in a prompt; continuation
-without write materialization refuses.
+OMS checks the latest write dispatch for that task in the owning session's
+lineage. It reuses write access, role, scopes, verifier and recorded route.
+Conflicting flags are refused, including a different `--dispatch` role or
+replacement `--scope` paths. Older records may lack some route details.
+If the provider is missing, supply `--to PROVIDER`. Current policy still
+applies. A read-only call or a missing predecessor cannot be continued.
 
-Cache advisory (no behavior change): the continuation note also shows the native session's age
-(`session last active 4m12s ago`, from the session file mtime or the attempt's `updated_at`; `unknown`
-when neither exists) so the parent can choose resume or a fresh dispatch. When a resumed session is
-inside the warm window (`OMS_CACHE_WARM_SECONDS`, default 300, `0` disables) and the route's model or
-effort differs from the recorded one, a `note:` line says the provider
-prompt-cache prefix will be rebuilt. The continuation still proceeds.
+Inspect the prior result before continuing. If a stopped write left a
+worktree, use `oms panel --salvage TASK_ID --attempt ATTEMPT_ID` and inspect
+the capture. If that worktree changes, salvage it again. A live or uncertain
+predecessor must be reconciled before another write can start.
 
-A timed-out write result card advises salvage first; a timed-out read keeps the
-`--continue` hint. Salvage of an attempt with nothing to recover reports
-`nothing_to_recover` and exits 0. A continued implementation needs `--access write` (the
-default is read-only); later rounds of one task show "round N". Unless the environment
-sets them, write calls get a 40m wall (60m at high effort) and any call with `--verify`
-gets a 20m verify wall, enough for the repository smoke suites.
+The next worker starts in a fresh worktree. OMS checks the previous patch
+against its recorded digest, scope and the current checkout. If the patch
+is already in HEAD, the new worker starts from that state. Otherwise OMS
+carries the verified patch into the new worktree. This path does not resume
+the previous worker's native chat.
 
 Give each dispatched subtask a descriptive task ID and short `--label`; reuse
 the exact reviewed plan task ID where one exists. Labels are optional for direct

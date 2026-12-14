@@ -62,8 +62,8 @@ The parent admits the result and verifies behavior; uncertainty, permission,
 quota, or repeated failure returns control instead of causing an unbounded
 provider switch. Existing routing recovery and frozen routes remain unchanged.
 
-Workers use the standard seeded preset; `--workload routine` selects the lowest
-seeded routable rank. Other calls keep the provider default. Use `oms models` to inspect cached provider catalogs,
+Ordinary writes keep the native default. An explicit `--workload standard`
+or `--workload routine` selects a preset. Use `oms models` to inspect cached provider catalogs,
 `--model` for an exact model, and `--fallback-model` for an explicit backup.
 Only a recognized capacity error may use that backup, at most once; a write
 attempt that changed its worktree is never retried, including changes to
@@ -245,93 +245,38 @@ a clean result as "no repository surface moved", not as "the worker was safe".
 
 ## Optional panel dispatch
 
-- Read judgment: `oms consult --to PROVIDER --repo . --prompt TEXT`.
-  Bounded implementation: `oms peer-delegate --to PROVIDER --repo .
-  --brief-file PATH --verify COMMAND`. Review: `oms peer-review --providers
-  PROVIDER --repo . --prompt TEXT --gate --verify COMMAND`.
-- Panel roles: `oms panel --dispatch ROLE --owner OWNER --repo . --prompt TEXT`;
-  write roles add `--access write --brief-file PATH --verify COMMAND`.
-  Plain workers choose `--purpose explain|investigate|implement`.
-  See [roles.md](roles.md) for write-capable roles, triggers and independence.
-- Every subtask gets a descriptive `--task-id ID --label TITLE`; reuse the exact
-  reviewed plan ID. Calls record main, role, model, task and execution location.
-  Continue reviewed work with `--continue TASK_ID --brief-file F`: role, scopes,
-  verifier and workload default to the original write dispatch. First salvage
-  stopped write work with `--salvage TASK_ID`.
-  A Room-joined read or write dispatch settling at `awaiting` publishes a
-  `call-result` best effort, retried while `room_result_pending` is set; a
-  dispatch settling at `unknown` publishes none. Review explicitly with `oms peer-review --gate` or
-  `oms panel --dispatch reviewer`; `oms autopilot` is the unattended loop.
-  Dispatch blocks until its worker ends; start each independent ready task in a
-  separate concurrent/background call before waiting, then review and refill
-  as each completes without a wave barrier. A new write dispatch is refused
-  at the WIP limit 6 (running+awaiting) per main; finalize or `--continue` to drain.
-- Graph lookup syntax is in [graphs.md](graphs.md); use `oms inbox`,
-  `oms panel --results` and `oms room updates` for current state. Resume with
-  `oms session-handoff` and `oms agent-memory recall`.
+Use a role preset when you want a recorded panel call. Ordinary native work
+and [peer questions](cross-agent-consultation.md) need no Plan or panel.
 
-For a PROJECT.md goal, `oms plan-from-spec` proposes tasks; review the bytes,
-then apply with `--apply --expected-proposal-sha256 DIGEST`. Applied tasks use
-the ordinary shared plan. `oms agent-plan add` is for bounded gaps only.
-In GitHub project mode both paths refuse a task without an issue (`--issue N`).
-Claim ready tasks in dependency order; dispatch with `--task-id` moves a task
-to running. After verification, inspection, integration and required checks,
-run `oms agent-plan review` after acceptance and record the owner result.
-For plan-bound writes use `oms panel --accept TASK`, then after authorized land
-`oms panel --finalize --landed-commit SHA`; alternatively review and land with
-`oms patch-land --plan-task ID`. For patches admitted and committed as a batch,
-`--finalize --landed-commit SHA --verify COMMAND` also works without `panel_accept`:
-the latest candidate must match the current task lease, its explicit review gate
-must pass for that exact `patch_sha256`, and the land receipt's pushed range must
-introduce an exact replay on all touched paths, retained in the final landed tree.
-Patches already present at the push base or changed later in the range do not count.
-Other tasks' paths may share the commit. Admission evidence, the indexed candidate,
-land receipt, remote-target reachability, allowed paths and verifier must pass before
-the task moves through review/finish, including for `completed --landed-commit`.
-Refused preconditions preserve the plan task state; review/done tasks must already
-record the candidate's artifact and patch paths. Missing
-review proof or an edited integration patch refuses with the missing proof and
-allows `completed` without `--landed-commit`, leaving plan acceptance pending.
-Eligible verified local research uses
-`oms agent-plan accept-main-research`. Finalization alone does not mark a plan
-task done or release its dependencies without publication proof; outcome or summary
-alone never grants acceptance. Campaign precedence and exact reviewed
-re-entry are in [autonomy-loop.md](autonomy-loop.md).
+```bash
+oms panel --dispatch researcher --owner OWNER --prompt TEXT
+oms panel --dispatch builder --owner OWNER --access write --task-id ID \
+  --brief-file FILE --scope PATH --verify COMMAND
+oms panel --results --task-id ID --json
+```
 
-Without an active shared-plan goal, register a supplied objective with
-`oms agent-plan init --goal TEXT`; without a supplied task, wait for one.
-Use the shared `OMS_ROOM_REPO` for plan and result records from scratch worktrees.
-Before shared-file edits, `oms room scope --owns PATH` declares scope; write
-dispatches take `--scope PATH`. Write dispatches refuse scopes overlapping another main or any call’s writer until its result is delivered or read by its parent; omitted scope uses plan paths or the repository, and a continuation waits for room result delivery. File scopes do
-not isolate public contracts: name consumers in the brief, test the public
-entry point and order consumer tasks with `--depends`. For an ad-hoc edit
-outside any plan task, `oms lease add PATH` / `oms lease check PATH` give advisory, expiring intent.
+Repeat `--scope PATH` for each authorized path. Omitting scope on a new
+write covers the whole repository. Keep concurrent writes disjoint. The
+default limit for new writes is 10 per owner, counting active writes and
+results awaiting a decision. `OMS_PANEL_WIP_LIMIT` accepts 1 through 24.
 
-For an authorized landing, `oms scratch-worktree add --repo .` starts detached;
-create a local nontracking branch with `git checkout --no-track -b oms/<task>`,
-admit patches there and rebase on the remote target. No upstream is needed.
-After verification and authorized commit, `oms land` publishes the verified SHA:
-a GitHub PR that merges only with `--merge`, else a direct push.
-Run land in the background. A non-panel session receives the relay notice on its next prompt for every outcome, including failure; Panel Main and resumed sessions run `oms land status --repo PATH` once. The lock probe (`active: true`) is the activity evidence. A concurrent land exits 75 after `OMS_LOCK_TIMEOUT` (default 300s);
-retry after the active land finishes. The shared-checkout campaign exception
-does not authorize the main to commit there itself or publish without authority.
-Authorized campaign publication uses a Draft PR or `oms land` from its work branch.
+A dispatch waits for its result. Inspect the patch and verifier evidence.
+For a stopped write with retained work, use
+`oms panel --salvage ID --attempt ATTEMPT` and review the capture first.
+`oms panel --continue ID --brief-file FILE` uses the recorded write role,
+scope, verifier and route. It starts a fresh worker with any verified patch
+that still needs to be applied. Reconcile unknown exits before retrying.
 
-Record the owner decision with `oms panel --finalize --owner OWNER --task-id ID
---summary-file PATH --outcome completed|accepted|failed|rejected`.
-`accepted` requires `--verify`, matching landed patches for that task's write
-workers and current-main writes without a task ID, and a passing explicit
-review gate for that candidate patch. Missing review or verdict means `completed`, with the reason.
-Local completion uses `--finalize --outcome completed --verify COMMAND`, retaining
-pending acceptance. `--evidence` supplies relative proof references and is
-optional when every landed patch has one admission report.
-Inspect `oms panel --results` before reporting completion. Use `--notify` per
-finalized product unless `OMS_CODEX_NOTIFY` is 0. Delivery failure preserves the
-work outcome; retry explicitly with `oms panel --retry-delivery --task-id ID`
-rather than blindly resending.
+`oms panel --dispatch ROLE --task-id ID` labels a call and leaves Plan
+claims unchanged.
+For a Plan task, select a ready ID with `oms agent-plan ready` and let
+`oms plan-run --to PROVIDER --id ID` claim it. If you chose to generate a
+proposal from `PROJECT.md`, review it before applying the exact bytes with
+`oms plan-from-spec --apply FILE --expected-proposal-sha256 DIGEST`.
+See [automatic runs](autonomy-loop.md) for retained contracts and recovery.
 
-For an authorized debate use `oms panel --council --owner OWNER --task-id ID
---label TITLE --prompt TEXT`; workload selection is in [model-routing.md](model-routing.md).
-Role routes serve bounded work within the supplied task without making the user
-choose a model for each call; they grant no unrelated work or authority.
-Claude Code is the preferred main harness; Pi is an explicit alternative.
+A local owner summary uses `oms panel --finalize --owner OWNER --task-id ID
+--summary-file FILE --outcome completed`. Acceptance requires its own
+verification, review and landing evidence. Keep patch admission, commit
+and publication within the user's authority. Check the recorded result
+before retrying a failed notification with `oms panel --retry-delivery --task-id ID`.

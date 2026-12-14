@@ -498,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_pi_extension_calls_native_oms_without_python() {
+    fn embedded_pi_extension_delivers_observed_activity_on_native_turns() {
         use std::os::unix::fs::PermissionsExt;
         let body = EXTENSIONS[1].1;
         assert!(
