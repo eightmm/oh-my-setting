@@ -807,7 +807,7 @@ fn account(args: &Args, ctx: &Context<'_>) -> Result<Output> {
             })
             .ok_or_else(|| error(format!("{label} account is not registered")))?;
         if claude {
-            for var in oms_scrub::provider_env::CLAUDE_CREDENTIALS {
+            for var in oms_scrub::provider_env::CLAUDE_AUTH_NAMES {
                 if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
                     return Err(error(
                         "credential environment overrides the selected Claude account",

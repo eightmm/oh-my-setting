@@ -892,7 +892,7 @@ fn bind(spec: &Isolated, home: &Path, id: &str, location: PathBuf) -> Result<Bou
     let alternate = canonical(&location) != canonical(&home.join(spec.home_sub));
     if spec.name == "claude"
         && alternate
-        && oms_scrub::provider_env::CLAUDE_CREDENTIALS
+        && oms_scrub::provider_env::CLAUDE_AUTH_NAMES
             .iter()
             .any(|name| nonempty_env(name).is_some())
     {
@@ -1099,7 +1099,7 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
                 return bind(spec, &home, &entry.id, entry.home.clone());
             }
             if spec.name == "claude"
-                && oms_scrub::provider_env::CLAUDE_CREDENTIALS
+                && oms_scrub::provider_env::CLAUDE_AUTH_NAMES
                     .iter()
                     .any(|name| nonempty_env(name).is_some())
             {
@@ -1177,7 +1177,7 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
     let overridden = |entry_home: &Path| {
         !pinned
             && spec.name == "claude"
-            && oms_scrub::provider_env::CLAUDE_CREDENTIALS
+            && oms_scrub::provider_env::CLAUDE_AUTH_NAMES
                 .iter()
                 .any(|name| nonempty_env(name).is_some())
             && canonical(entry_home) != canonical(&home.join(spec.home_sub))

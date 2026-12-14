@@ -20,7 +20,7 @@ pub const CODEX: &[&str] = &[
     OPENAI_API,
     OPENAI_URL,
 ];
-pub const CLAUDE_CREDENTIALS: &[&str] = &[CLAUDE_API, CLAUDE_AUTH, CLAUDE_OAUTH];
+pub const CLAUDE_AUTH_NAMES: &[&str] = &[CLAUDE_API, CLAUDE_AUTH, CLAUDE_OAUTH];
 pub const CLAUDE: &[&str] = &[
     CLAUDE_API,
     CLAUDE_AUTH,
@@ -93,7 +93,7 @@ mod tests {
             assert!(foreign(provider).all(|key| !own.contains(&key)));
             assert_eq!(foreign(provider).count() + own.len(), 15);
         }
-        assert!(CLAUDE_CREDENTIALS.iter().all(|key| CLAUDE.contains(key)));
+        assert!(CLAUDE_AUTH_NAMES.iter().all(|key| CLAUDE.contains(key)));
         assert!(!billing_overrides("claude").contains(&CLAUDE_OAUTH));
     }
 }

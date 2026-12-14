@@ -5,7 +5,7 @@ use crate::cli::valid_account_id;
 use crate::{Error, Result, require};
 use oms_panel_core::native::reference::process::Owner;
 use oms_panel_core::{Store, Value, metrics, routing, terminals};
-use oms_scrub::provider_env::{CLAUDE, CLAUDE_CREDENTIALS, CODEX};
+use oms_scrub::provider_env::{CLAUDE, CLAUDE_AUTH_NAMES, CODEX};
 use rustix::fd::OwnedFd;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -348,7 +348,7 @@ fn check_claude_credentials(
     if default_canon.as_deref() == Some(canon_home) {
         return Ok(());
     }
-    for key in CLAUDE_CREDENTIALS {
+    for key in CLAUDE_AUTH_NAMES {
         let in_host = host.env_nonempty(key);
         let in_tmux = tmux_env_lines.iter().any(|line| {
             line.split_once('=')
@@ -1635,7 +1635,7 @@ mod tests {
         for key in [
             "CLAUDE_CONFIG_DIR",
             "CLAUDE_CODE_USE_VERTEX",
-            CLAUDE_CREDENTIALS[0],
+            CLAUDE_AUTH_NAMES[0],
         ] {
             host.env_set.insert(key.into());
             ambient(select(&host, &[]).unwrap());
@@ -1696,7 +1696,7 @@ mod tests {
         for (provider, key) in [
             ("codex", CODEX[0]),
             ("codex", concat!("CODEX_ACCESS_", "TOKEN")),
-            ("claude", CLAUDE_CREDENTIALS[0]),
+            ("claude", CLAUDE_AUTH_NAMES[0]),
             ("claude", oms_scrub::provider_env::CLAUDE_URL),
         ] {
             assert!(
@@ -1926,7 +1926,7 @@ mod tests {
         );
 
         // Claude non-default credential overrides in host env and tmux env lines.
-        for key in CLAUDE_CREDENTIALS {
+        for key in CLAUDE_AUTH_NAMES {
             host.env_set.insert((*key).into());
             assert!(
                 resolve_selection(
