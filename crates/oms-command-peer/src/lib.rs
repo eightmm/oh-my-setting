@@ -11,6 +11,7 @@ macro_rules! cached_regex {
 }
 
 mod auto_consult;
+pub use auto_consult::collaboration;
 mod board;
 pub mod cli;
 mod compiled_context;

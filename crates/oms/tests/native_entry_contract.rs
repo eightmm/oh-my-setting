@@ -10891,3 +10891,290 @@ fn target_status_preserves_control_master_under_linux_whole_tree_scope() {
         "reused master connection must count no new connection"
     );
 }
+
+#[test]
+fn detached_peer_replays_only_to_requesting_session_and_cancels() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let f = Landing::new();
+    add_companions(&f.f, &["oms-mcp-peer-owner"]);
+    f.provider_config();
+    let home = f.f.0.join("home");
+    let account = home.join(".claude");
+    std::fs::create_dir(&account).unwrap();
+    for dir in [&f.f.0, &home, &account] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(f.repo.join("a.txt"), "local edits\n").unwrap();
+    let provider = f.tools.join("claude");
+    std::fs::write(&provider, r#"#!/bin/sh
+set -eu
+[ "$(cat a.txt)" = a ] || exit 41
+cat > "$0.prompt"
+echo "$$" >> "$0.starts"
+i=0
+while [ ! -e "$0.release" ]; do
+    i=$((i+1))
+    [ "$i" -lt 600 ] || exit 42
+    /bin/sleep 0.1
+done
+printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message":{"content":[{"type":"text","text":"Compare the two parsers."}]}}' '{"type":"result","subtype":"success","is_error":false,"result":"Compare the two parsers."}'
+"#).unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let operator = |args: &[&str]| {
+        let mut command = f.f.private(&f.tools, "--oms-dispatch");
+        f.env(&mut command);
+        let result = command
+            .current_dir(&f.repo)
+            .arg("consult")
+            .args(args)
+            .stdin(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/ptmx")
+                    .unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    operator(&[
+        "--set-defaults",
+        "--timeout-seconds",
+        "1",
+        "--cooldown-seconds",
+        "777",
+    ]);
+    let json = |args: &[&str]| serde_json::from_str::<serde_json::Value>(&f.ok(args)).unwrap();
+    let status = || json(&["consult", "--auto-status"]);
+    assert_eq!(status()["enabled"], false);
+    let grant = [
+        "--allow-auto",
+        "--share-project",
+        "--committed-only",
+        "--max-calls",
+        "5",
+        "--to",
+        "claude:model=fixture-model",
+    ];
+    operator(&[grant.as_slice(), &["--timeout-seconds", "90"]].concat());
+    assert_eq!(status()["collaboration"]["limits"]["timeout_seconds"], 90);
+    assert_eq!(status()["collaboration"]["cooldownSeconds"], 777);
+    let starts = || {
+        std::fs::read_to_string(provider.with_extension("starts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let wait = |check: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !check() {
+            assert!(Instant::now() < deadline, "{}", status());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let ask = |id: &'static str, question: &'static str| {
+        [
+            "consult",
+            "--auto",
+            "--async",
+            "--session",
+            "s1",
+            "--request-id",
+            id,
+            "--prompt",
+            question,
+        ]
+    };
+    let request = ask("first", "Which parser failed?");
+    let refused = f.oms_env(&request, &[("ANTHROPIC_API_KEY", "fixture")]);
+    assert_ne!(refused.0, 0);
+    assert_eq!(status()["charged"], 0);
+    // The submitting MCP host exits before the provider can finish. A CLI
+    // replay must still find exactly the same request and the live runner.
+    let rpc = |args: serde_json::Value| {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut command = f.f.private(&f.tools, "--oms-dispatch");
+        f.env(&mut command);
+        let mut child = command
+            .current_dir(&f.repo)
+            .arg("mcp-server")
+            .env("OMS_MCP_TOOL_PROFILE", "full")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oms_peer_start","arguments":args}});
+        writeln!(child.stdin.take().unwrap(), "{input}").unwrap();
+        let answer = child.wait_with_output().unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&answer.stdout).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let submitted = rpc(
+        serde_json::json!({"kind":"auto","session":"s1","request_id":"first","prompt":"Which parser failed?"}),
+    );
+    let receipt: serde_json::Value = serde_json::from_str(&submitted).unwrap();
+    assert!(matches!(
+        receipt["status"].as_str(),
+        Some("running" | "queued")
+    ));
+    wait(&|| starts() == 1);
+    assert_eq!(status()["pending"], 1);
+    assert_eq!(json(&request)["status"], "running");
+    assert_ne!(f.oms(&ask("overlap", "Check the other module.")).0, 0);
+    let release = provider.with_extension("release");
+    std::fs::write(&release, "").unwrap();
+    wait(&|| status()["pending"] == 0);
+    let result = |session: &'static str| {
+        [
+            "consult",
+            "--result",
+            "--request-id",
+            "first",
+            "--session",
+            session,
+        ]
+    };
+    assert_ne!(f.oms(&result("s2")).0, 0);
+    assert_ne!(f.oms_env(&result("s1"), &[("CODEX_THREAD_ID", "s2")]).0, 0);
+    assert_eq!(status()["collaboration"]["calls"][0]["acknowledged"], false);
+    assert_eq!(
+        rpc(serde_json::json!({"kind":"auto_result","request_id":"first","session":"s1"})),
+        "Compare the two parsers."
+    );
+    assert_eq!(status()["collaboration"]["calls"][0]["acknowledged"], true);
+    assert_eq!(json(&request)["status"], "done");
+    assert_eq!(f.ok(&result("s1")).trim(), "Compare the two parsers.");
+    assert_eq!(starts(), 1);
+    assert_eq!(status()["charged"], 1);
+    std::fs::remove_file(&release).unwrap();
+    let second = [
+        ask("second", "Check the alternative.").as_slice(),
+        &["--follow-up", "first"],
+    ]
+    .concat();
+    f.ok(&second);
+    wait(&|| starts() == 2);
+    let prompt = std::fs::read_to_string(provider.with_extension("prompt")).unwrap();
+    assert!(
+        prompt.contains("Compare the two parsers.") && prompt.contains("Check the alternative.")
+    );
+    assert_eq!(
+        json(&[
+            "consult",
+            "--cancel",
+            "--request-id",
+            "second",
+            "--session",
+            "s1"
+        ])["status"],
+        "cancelling"
+    );
+    wait(&|| status()["pending"] == 0);
+    let final_state = status();
+    assert_eq!(final_state["collaboration"]["calls"][1]["parent"], "first");
+    assert_eq!(
+        final_state["collaboration"]["calls"][1]["status"],
+        "cancelled"
+    );
+    assert_eq!(final_state["charged"], 2);
+    assert_eq!(starts(), 2);
+
+    // A checked panel swap keeps the same Room participant while the
+    // provider, native session and attempt all change.
+    std::fs::write(&release, "").unwrap();
+    let panel = |owner, member, session, attempt| {
+        [
+            ("OMS_ROOM_ID", "room-a"),
+            ("OMS_ROOM_PARTICIPANT", member),
+            ("OMS_AGENT", owner),
+            ("OMS_PANEL_MAIN_ATTEMPT", attempt),
+            ("OMS_SESSION_ID", session),
+        ]
+    };
+    let send = [
+        "consult",
+        "--auto",
+        "--async",
+        "--prompt",
+        "Check the cache.",
+        "--request-id",
+        "third",
+    ];
+    let read = ["consult", "--result", "--request-id", "third"];
+    let submitted = f.oms_env(&send, &panel("codex", "participant-a", "prior", "one"));
+    assert_eq!(submitted.0, 0, "{}", submitted.2);
+    wait(&|| status()["pending"] == 0);
+    assert_ne!(
+        f.oms_env(&read, &panel("antigravity", "participant-b", "next", "two"))
+            .0,
+        0
+    );
+    let replay = f.oms_env(&send, &panel("claude", "participant-a", "next", "two"));
+    assert_eq!(replay.0, 0, "{}", replay.2);
+    assert!(replay.1.contains("done"));
+    let answer = f.oms_env(&read, &panel("antigravity", "participant-a", "next", "two"));
+    assert_eq!(answer.0, 0, "{}", answer.2);
+    assert_eq!(answer.1.trim(), "Compare the two parsers.");
+    assert_eq!(starts(), 3);
+
+    let plan = f.repo.join(".oms/plan");
+    std::fs::create_dir_all(&plan).unwrap();
+    let revision = |n| {
+        let doc = serde_json::json!({"plan_id":format!("plan_{}", "a".repeat(32)), "tasks":{
+            "parse":{"id":"parse","title":"Check the input","state":"ready","revision":n}
+        }});
+        std::fs::write(plan.join("tasks.json"), doc.to_string()).unwrap();
+    };
+    revision(1);
+    f.ok(&[
+        ask("bound", "Check duplicate input.").as_slice(),
+        &["--task-id", "parse"],
+    ]
+    .concat());
+    wait(&|| status()["pending"] == 0);
+    assert_eq!(status()["collaboration"]["calls"][3]["status"], "done");
+    revision(2);
+    let receive = [
+        "consult",
+        "--result",
+        "--request-id",
+        "bound",
+        "--session",
+        "s1",
+    ];
+    assert!(f.oms(&receive).2.contains("earlier task revision"));
+    let mut dismiss = receive;
+    dismiss[1] = "--cancel";
+    f.ok(&dismiss);
+    assert_eq!(status()["collaboration"]["calls"][3]["dismissed"], true);
+    assert_eq!(status()["collaboration"]["calls"][3]["acknowledged"], false);
+    assert_ne!(f.oms(&receive).0, 0);
+    assert_eq!(starts(), 4);
+
+    std::fs::remove_file(&release).unwrap();
+    f.ok(&ask("revoke", "Check pending changes."));
+    wait(&|| starts() == 5);
+    f.ok(&["consult", "--disable-auto"]);
+    wait(&|| status()["pending"] == 0);
+    assert_eq!(status()["collaboration"]["calls"][4]["status"], "cancelled");
+    assert_ne!(f.oms(&request).0, 0);
+    operator(&grant);
+    assert_eq!(status()["collaboration"]["limits"]["timeout_seconds"], 1);
+    f.ok(&ask("timeout", "Check timeout recovery."));
+    wait(&|| status()["pending"] == 0);
+    assert_eq!(status()["collaboration"]["calls"][0]["status"], "timed_out");
+    assert_eq!(status()["charged"], 1);
+}

@@ -1217,6 +1217,40 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
         None => Err(Error::new(2, format!("no eligible {} account", spec.name))),
     }
 }
+/// Rank only exact, operator-pinned consultation targets. Keep replay and
+/// explicit choices outside this path. Missing measurements remain unknown.
+pub(crate) fn preferred_consultation<'a>(
+    repo: &Path,
+    targets: &[&'a String],
+) -> Option<&'a String> {
+    let health = load_seat_health(repo);
+    let now = crate::seconds();
+    targets
+        .iter()
+        .copied()
+        .filter_map(|raw| {
+            let target = Target::parse(raw).ok()?;
+            // Exact targets never load a role preset or a project routing file.
+            if target.model.is_empty() {
+                return None;
+            }
+            let route = route_with_source(repo, &target, "", "auto", "").ok()?;
+            let bound = account_environment(&route, &BTreeSet::new(), repo).ok()?;
+            let used = isolated(&target.provider)
+                .and_then(|s| s.quota)
+                .and_then(|read| bound.home.as_deref().and_then(read));
+            let seat = health.get(&seat_key(&target.provider, &target.account));
+            let key = (
+                !discovered(&target.provider),
+                seat.is_some_and(|s| s.cooldown_until > now) || used.is_some_and(|u| u >= 90.0),
+                penalty(seat, now),
+            );
+            Some((key, raw))
+        })
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, raw)| raw)
+}
+
 /// Binds the account before an attempt is recorded so its `panel_account` ref
 /// reflects the home that will run. Unconfigured providers stay unbound.
 pub(crate) fn bind_account(route: &mut Route, repo: &Path) -> Result<()> {

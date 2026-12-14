@@ -155,6 +155,15 @@ pub struct CommandRequest<'a> {
     /// Set by the embedding process; executors must stop promptly when true.
     pub interrupted: &'a AtomicBool,
 }
+impl CommandRequest<'_> {
+    /// Private grant actions execute inside the native host. No brief or
+    /// delivery label may be forwarded to a generic subprocess executor.
+    pub fn is_consultation_action(&self) -> bool {
+        matches!(self.args, [verb, action, rest @ ..]
+            if verb == "consult" && (matches!(action.to_str(), Some("--auto-status" | "--result" | "--cancel"))
+                || action == "--auto" && rest.iter().any(|arg|arg=="--async")))
+    }
+}
 /// Host boundary for every MCP tool that runs an OMS verb. The `oms` front door
 /// can supply an in-process router; the default spawns the native `oms` binary.
 pub trait CommandExecutor: Send + Sync {
@@ -242,6 +251,9 @@ fn drain(reader: &mut impl Read, stream: &mut Stream) -> io::Result<bool> {
 }
 impl CommandExecutor for SubprocessExecutor {
     fn execute(&self, request: &CommandRequest<'_>) -> Result<Captured, String> {
+        if request.is_consultation_action() {
+            return Err("error: checkout grant calls require the native MCP host".into());
+        }
         let (cwd, timeout) = (request.cwd, request.timeout);
         let mut child = Command::new(&self.program)
             .args(request.args)

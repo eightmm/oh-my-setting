@@ -10316,6 +10316,19 @@ fn peer_start_threads() {
     let repo = t.repo();
     let mut c = Client::new(&source, &repo, false, true, false);
     for (args, message) in [
+        (json!({"kind":"auto","prompt":"q"}), "request_id"),
+        (
+            json!({"kind":"auto","request_id":"test","prompt":"q","include_memory":true}),
+            "unsupported argument",
+        ),
+        (
+            json!({"kind":"auto_cancel","request_id":"test","prompt":"q"}),
+            "unsupported argument",
+        ),
+        (
+            json!({"kind":"consult","request_id":"test","prompt":"q"}),
+            "auto action",
+        ),
         (json!({"kind":"consult","prompt":" "}), "prompt is required"),
         (
             json!({"kind":"consult","prompt":"q","providers":"--help"}),

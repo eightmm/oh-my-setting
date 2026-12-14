@@ -1149,6 +1149,30 @@ impl PeerExecutor for CollabServices<'_> {
 }
 
 impl PeerProcessExecutor for CollabServices<'_> {
+    fn detach_consultation(
+        &self,
+        repo: &Path,
+        grant: &str,
+        request: &str,
+    ) -> oms_command_peer::Result<()> {
+        let host = HookHost {
+            native: self.native.clone(),
+            detach_worker: self.detach_worker.clone(),
+        };
+        host.detach_command(
+            "consult",
+            &[
+                "--resume-request".into(),
+                "--request-id".into(),
+                request.into(),
+                "--grant-id".into(),
+                grant.into(),
+            ],
+            repo,
+        )
+        .map_err(|message| oms_command_peer::Error::new(2, message))
+    }
+
     fn graph_helper(&self) -> oms_command_peer::Result<Option<PathBuf>> {
         crate::verified_companion("oms-graph-python-helper")
             .map_err(|e| oms_command_peer::Error::new(2, e))
@@ -3489,9 +3513,20 @@ impl CollabServices<'_> {
 }
 
 impl CommandExecutor for CollabServices<'_> {
-    /// Every verb runs in the staged native binary under supervision, so the
-    /// timeout and cancellation are enforced on a real process group.
     fn execute(&self, request: &CommandRequest<'_>) -> Result<Captured, String> {
+        // Keep private briefs out of process arguments. The durable runner
+        // owns its provider group independently of this short-lived RPC.
+        if request.is_consultation_action() {
+            let (code, out, err) = oms_command_peer::run_with_executor(
+                "consult",
+                &request.args[1..],
+                request.cwd,
+                &self.source,
+                request.interrupted,
+                self,
+            );
+            return Ok(Captured::from_output(code, &out, &err));
+        }
         let mut argv: Vec<OsString> = vec!["oms".into()];
         argv.extend(request.args.iter().cloned());
         let argv = self.resolve_argv(argv).map_err(|e| format!("error: {e}"))?;

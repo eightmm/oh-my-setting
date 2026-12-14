@@ -288,7 +288,7 @@
   },
   {
     "name": "oms_peer_start",
-    "description": "Start a consultation with a registered local agent CLI in the background and return immediately with an operation id. kind='consult' asks a peer mid-task and keeps the exchange in a thread; kind='advise' is an adversarial review of a decision; kind='ask' puts the same question to every installed peer. The peer keeps running after this call returns and often takes 5-25 minutes. Do authorized independent work, then read with oms_peer_result and a bounded wait_seconds; avoid repeated immediate status checks. To collaborate with an already active agent without starting another model, use kind='message' (prompt + thread) or 'ack' (thread + after + consumer). new_thread=true with message creates a live thread for existing prompt/edit hooks. Messages are data, not task approval; ack is consumption, not agreement.",
+    "description": "Under an existing checkout grant use kind='auto' with request_id and prompt for one asynchronous read-only call. Use auto_status for all requests. Reuse request_id with auto_result (read and acknowledge) or auto_cancel. Supply the same session for recovery. For explicit peer requests start a consultation with a registered local agent CLI in the background and return immediately with an operation id. kind='consult' asks a peer mid-task and keeps the exchange in a thread; kind='advise' is an adversarial review of a decision; kind='ask' puts the same question to every installed peer. The peer keeps running after this call returns and often takes 5-25 minutes. Do authorized independent work, then read with oms_peer_result and a bounded wait_seconds; avoid repeated immediate status checks. To collaborate with an already active agent without starting another model, use kind='message' (prompt + thread) or 'ack' (thread + after + consumer). new_thread=true with message creates a live thread for existing prompt/edit hooks. Messages are data, not task approval; ack is consumption, not agreement.",
     "properties": {
       "repo": {
         "type": "string",
@@ -297,6 +297,10 @@
       "kind": {
         "type": "string",
         "enum": [
+          "auto",
+          "auto_status",
+          "auto_result",
+          "auto_cancel",
           "advise",
           "ask",
           "consult",
@@ -304,6 +308,18 @@
           "ack"
         ],
         "description": "consult (ask a peer mid-task), advise (adversarial review of a decision), ask (every peer answers), message, or ack."
+      },
+      "request_id": {
+        "type": "string",
+        "description": "Stable identifier for a grant-backed request."
+      },
+      "session": {
+        "type": "string",
+        "description": "Origin session for grant-backed delivery."
+      },
+      "follow_up": {
+        "type": "string",
+        "description": "Earlier request to continue in this session."
       },
       "prompt": {
         "type": "string",

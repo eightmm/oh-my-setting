@@ -1,4 +1,4 @@
-//! A native read-only responder can ask one preselected peer. Every turn goes
+//! A native read-only responder can ask one eligible peer. Every turn goes
 //! through the owner's normal grant and durable request reservation. Only the
 //! completed, recorded first answer can request a question; logs and files are
 //! never interpreted as provider requests.
@@ -57,12 +57,17 @@ struct Workflow<'a> {
     task: &'a str,
     worker: &'a str,
     peer: &'a str,
+    automatic: bool,
     goal: &'a str,
+}
+
+pub(crate) fn stage_id(id: &str, stage: &str) -> String {
+    format!("wp-{}-{stage}", &storage::hash(id.as_bytes())[..32])
 }
 
 impl Workflow<'_> {
     fn stage_id(&self, stage: &str) -> String {
-        format!("wp-{}-{stage}", &storage::hash(self.id.as_bytes())[..32])
+        stage_id(self.id, stage)
     }
 
     fn call(
@@ -74,18 +79,20 @@ impl Workflow<'_> {
         origin: Option<WorkerConsultOrigin<'_>>,
     ) -> Result<Output> {
         check(ctx.interrupted)?;
-        let args = [
+        let mut args = [
             "--auto",
             "--to",
             provider,
-            "--task-id",
-            self.task,
             "--request-id",
             &self.stage_id(stage),
             "--prompt",
             &prompt,
         ]
-        .map(OsString::from);
+        .map(OsString::from)
+        .to_vec();
+        if !self.task.is_empty() {
+            args.extend(["--task-id", self.task].map(OsString::from));
+        }
         auto_consult::run(&args, ctx, origin, (stage == "start").then_some(self.peer))
     }
 
@@ -102,8 +109,8 @@ impl Workflow<'_> {
             || receipt.answer.as_bytes() != answer
             || receipt.model.is_empty()
             || receipt.attempt_id.is_empty()
-            || receipt.plan_id.is_empty()
-            || receipt.task_sha256.is_empty()
+            || !self.task.is_empty()
+                && (receipt.plan_id.is_empty() || receipt.task_sha256.is_empty())
         {
             return fail("automatic consultation receipt does not match the assigned worker task");
         }
@@ -115,7 +122,12 @@ impl Workflow<'_> {
             "Complete the assigned read-only task. If an independent answer from {} would \
              materially help, return ONLY the JSON object {{\"oms_peer_question_v1\":\"one concise, \
              self-contained question\"}}. Otherwise return your final answer directly.\n\nAssigned task:\n{}",
-            self.peer, self.goal
+            if self.automatic {
+                "another approved peer"
+            } else {
+                self.peer
+            },
+            self.goal
         );
         let first = self.call(ctx, "start", self.worker, assignment, None)?;
         if first.0 != 0 {
@@ -213,11 +225,34 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
     if !args.has("auto") || keys.iter().any(|k| args.all(k).len() > 1) {
         return fail("--peer-if-needed requires --auto with one value per option");
     }
+    let repo = storage::checkout(context, &args.path("repo", context.cwd))?;
+    let id = args.required("request-id")?;
+    let selected;
+    let worker = if args.has("to") {
+        args.required("to")?
+    } else {
+        let caller = crate::peer::detect_caller()?.unwrap_or_default();
+        selected = auto_consult::helper_provider(&repo, &caller, id, "start")?;
+        &selected
+    };
+    let chosen;
+    let peer = match args.required("peer-if-needed")? {
+        "auto" => {
+            chosen = auto_consult::helper_provider(&repo, worker, id, "ask")?;
+            &chosen
+        }
+        provider => provider,
+    };
     let flow = Workflow {
-        id: args.required("request-id")?,
-        task: args.required("task-id")?,
-        worker: args.required("to")?,
-        peer: args.required("peer-if-needed")?,
+        id,
+        automatic: args.get("peer-if-needed") == "auto",
+        task: if args.has("task-id") {
+            args.required("task-id")?
+        } else {
+            ""
+        },
+        worker,
+        peer,
         goal: args.required("prompt")?,
     };
     let native = |s| matches!(s, "codex" | "claude" | "antigravity");
@@ -225,14 +260,13 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
         return fail("select two different automatic consultation providers");
     }
     if !storage::identifier(flow.id)
-        || !storage::identifier(flow.task)
+        || !flow.task.is_empty() && !storage::identifier(flow.task)
         || flow.goal.len() > MAX_GOAL
         || flow.goal.trim().is_empty()
     {
         return fail("a bounded task, request identifier and nonempty goal are required");
     }
     safety::outbound_prompt(flow.goal.as_bytes())?;
-    let repo = storage::checkout(context, &args.path("repo", context.cwd))?;
     flow.run(&Context {
         cwd: &repo,
         ..*context

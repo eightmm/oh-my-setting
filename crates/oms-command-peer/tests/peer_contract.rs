@@ -15170,6 +15170,43 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             .any(|entry| entry.path().join("tree").exists());
         assert!(!leftover, "the refused call left its read worktree");
         assert!(fixture.answers.lock().unwrap().is_empty());
+        success(run_with_source(
+            "consult",
+            &args(&["--disable-auto"]),
+            &repo.0,
+            source,
+            &STOP,
+        ));
+        provision();
+        fixture.answers.lock().unwrap().extend([
+            ("claude", QUESTION, 0),
+            ("codex", ANSWER, 0),
+            ("claude", FINAL, 0),
+        ]);
+        let independent = || {
+            oms_command_peer::run_with_executor(
+                "consult",
+                &args(&[
+                    "--auto",
+                    "--peer-if-needed",
+                    "auto",
+                    "--request-id",
+                    "solo",
+                    "--prompt",
+                    "Check this without a Plan.",
+                ]),
+                &repo.0,
+                source,
+                &STOP,
+                &fixture,
+            )
+        };
+        assert_eq!(checked(independent()).trim(), FINAL);
+        assert_eq!(checked(independent()).trim(), FINAL);
+        let snapshot = oms_command_peer::collaboration(&repo.0, "fixture-session");
+        assert_eq!(snapshot["available"], 6);
+        assert_eq!(snapshot["calls"][1]["caller"], "claude");
+        assert!(!snapshot.to_string().contains(ANSWER));
     });
 }
 

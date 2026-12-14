@@ -2,7 +2,10 @@ Usage: consult.sh (--prompt TEXT | --prompt-file PATH) [options]
        consult.sh "question text" [options]
        oms consult --allow-auto --share-project --to PROVIDER:model=MODEL [--to ...] --max-calls N
        oms consult --auto [--to PROVIDER] --request-id ID [--task-id TASK] --prompt TEXT
+       oms consult --auto --async --request-id ID [--session SESSION] [--follow-up ID] --prompt TEXT
+       oms consult (--result | --cancel) --request-id ID [--session SESSION]
        oms consult --auto-status | --disable-auto
+       oms consult --set-defaults [limits]
 
 Ask another agent mid-task and keep the exchange. Picks a peer that is not the
 caller, attaches the active task and the current conversation thread, records
@@ -20,16 +23,29 @@ Observe a routing choice locally before enabling automatic consultation:
 Automatic consultation:
   Enable once in your own terminal for this checkout. --share-project lets
   the chosen read-only native peer inspect tracked files and local tracked
-  edits in a disposable worktree. The prompt includes only the brief, up to
+  edits in a disposable worktree. Add --committed-only to use the commit
+  at reservation without copying tracked edits. Known API billing variables
+  require explicit --allow-api at grant creation. Check native account billing
+  separately. The initial prompt includes only the brief, up to
   4096 bytes. Supported targets are codex, claude and antigravity; codex and
   claude use :account=default unless you pin a registered account explicitly.
   --max-calls 1..16 limits reservations across sessions. Each reserves one
-  call before launch, with a 90-second provider deadline. Failures are charged.
-  Reuse the request ID for the same question to replay its result. One call
-  runs at a time. --auto-status reports charged calls, slots held for worker
-  returns, and available capacity. --disable-auto stops new admissions.
-  For an unknown outcome, inspect the attempt and artifact before explicitly
-  disabling and replacing the grant from your own terminal.
+  call before launch. Failures and cancellations stay charged. No Plan is
+  required. User-terminal --set-defaults replaces defaults for future grants
+  without enabling any project. Override on --allow-auto with the same limits:
+    --timeout-seconds 1..3600 (90)    --max-concurrent 1..4 (1, async)
+    --cooldown-seconds 60..86400 (600, advisory)    --max-depth 1..2 (2)
+  Automatic calls use only granted native models and pinned accounts.
+  --async returns a receipt. Supply --session when no native session ID
+  is available. Reuse the same session and ID for --result (read and mark
+  received) or --cancel. Cancelling a settled call dismisses its notice
+  without acknowledging its answer. --auto-status shows reservations and remaining
+  capacity. --disable-auto stops admissions and cancels background calls.
+  An identical submission can recover a queued request. A lost runner after
+  dispatch has unknown outcome and cannot be replayed. Reconcile the attempt
+  before replacing a grant. --follow-up ID with a new request includes one
+  previous answer as untrusted evidence for the same target and task.
+  Set OMS_COLLABORATION_AWARENESS=0 to suppress optional suggestions.
 
 Options:
   --prompt TEXT        The question. A bare argument works too.
@@ -50,15 +66,15 @@ Options:
   --account ID         Run on a registered codex, claude or pi account (also
                        PROVIDER:account=ID); requires exactly one provider.
   --reasoning-effort E auto, low, medium, high, xhigh, max, or ultra.
-  --peer-if-needed P   With --auto, a read-only worker named by --to can ask P
-                       one question before finishing. Supply a current Plan
-                       --task-id, a stable --request-id and a --prompt (up to
+  --peer-if-needed P   With --auto, a read-only peer (optional --to) can ask P
+                       one question before finishing. P may be auto. Optionally
+                       bind --task-id. Set --request-id and a --prompt (up to
                        3072 bytes). Grant both providers and their exact models
                        first. A direct answer uses one call; consultation uses
                        three, including a fresh final turn on the original
                        model with the task, question and recorded peer answer.
-                       Select a worker different from the calling Main. P can
-                       be the Main provider in a separate read-only session.
+                       Select a responder different from the caller. P can
+                       be the caller’s provider in a separate read-only session.
                        Peer and follow-up calls require the original worker
                        receipt to be at most one hour old. Starting the peer
                        reserves one call for the worker's final turn.

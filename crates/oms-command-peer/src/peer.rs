@@ -1393,7 +1393,7 @@ fn run_routed(
         );
     // A pinned consultation starts clean at its authorized commit even when
     // the owner's checkout has unrelated tracked edits.
-    let before = if consult.is_some() {
+    let before = if args.has("_consult-base") {
         Ok(Vec::new())
     } else if lead_write || candidate_checkout.is_some() {
         Err(Error::new(1, "skipped for lead write"))

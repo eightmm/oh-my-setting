@@ -482,6 +482,52 @@ fn result_response(mut payload: Value, after: &str) -> ToolResult {
     payload["cursor"] = json!(cursor);
     Ok(pretty(&payload))
 }
+// Fixed operations only. MCP never provisions a grant, chooses a binary,
+// or reconstructs argv from the continuation payload.
+fn grant_args(kind: &str, args: &Value) -> Result<Vec<String>, String> {
+    let mut argv = vec!["consult".into()];
+    let mut fields = vec!["repo", "kind"];
+    let action = match kind {
+        "auto" => "--auto",
+        "auto_result" => "--result",
+        "auto_cancel" => "--cancel",
+        "auto_status" => "--auto-status",
+        _ => return Err("error: unknown grant operation".into()),
+    };
+    argv.push(action.into());
+    if kind != "auto_status" {
+        fields.extend(["request_id", "session"]);
+        let id = text(args, "request_id", 96)?;
+        if !thread_id(id) {
+            return Err("error: a valid request_id is required".into());
+        }
+        argv.push(format!("--request-id={id}"));
+        if args.get("session").is_some() {
+            argv.push(format!("--session={}", text(args, "session", 512)?));
+        }
+    }
+    if kind == "auto" {
+        fields.extend(["prompt", "providers", "follow_up"]);
+        let prompt = text(args, "prompt", 4096)?;
+        if prompt.trim().is_empty() {
+            return Err("error: prompt is required".into());
+        }
+        argv.extend(["--async".into(), format!("--prompt={prompt}")]);
+        for (key, flag) in [("providers", "to"), ("follow_up", "follow-up")] {
+            if args.get(key).is_some() {
+                argv.push(format!("--{flag}={}", text(args, key, 96)?));
+            }
+        }
+    }
+    if args.as_object().is_none_or(|obj| {
+        obj.keys()
+            .any(|k| !fields.contains(&k.as_str().unwrap_or_default()))
+    }) {
+        return Err("error: unsupported argument for this grant operation".into());
+    }
+    Ok(argv)
+}
+
 impl Server<'_> {
     fn peer_repo(&self, args: &Value) -> Result<(PathBuf, OsString), crate::ToolError> {
         let raw = text(args, "repo", 4096)?;
@@ -651,6 +697,21 @@ impl Server<'_> {
         }
     }
     pub(crate) fn start_peer(&self, args: &Value) -> ToolResult {
+        let kind = text(args, "kind", 64)?;
+        if matches!(kind, "auto" | "auto_status" | "auto_result" | "auto_cancel") {
+            if delegated() {
+                return Err("error: a delegated worker cannot use checkout grants".into());
+            }
+            let repo = self.repo(args)?;
+            let argv = grant_args(kind, args)?;
+            return self.run_argv(&json!({}), &argv, &repo);
+        }
+        if ["request_id", "session", "follow_up"]
+            .iter()
+            .any(|key| args.get(key).is_some())
+        {
+            return Err("error: grant options require an auto action".into());
+        }
         self.start_bound_peer(args, None, false)
     }
 
@@ -2133,6 +2194,42 @@ mod tests {
     use super::*;
     use oms_command_operations::peer_operations::status_with;
     use rustix::process::Pid;
+
+    #[test]
+    fn checkout_grant_operations_are_fixed_and_keep_arguments_as_data() {
+        let request = json!({"request_id":"case-7","session":"session","prompt":"--allow-auto","follow_up":"first","providers":"claude"});
+        assert_eq!(
+            grant_args("auto", &request).unwrap(),
+            [
+                "consult",
+                "--auto",
+                "--request-id=case-7",
+                "--session=session",
+                "--async",
+                "--prompt=--allow-auto",
+                "--to=claude",
+                "--follow-up=first"
+            ]
+        );
+        for (action, flag) in [("auto_result", "--result"), ("auto_cancel", "--cancel")] {
+            assert_eq!(
+                grant_args(action, &json!({"request_id":"r"})).unwrap(),
+                ["consult", flag, "--request-id=r"]
+            );
+            assert!(grant_args(action, &request).is_err());
+        }
+        assert_eq!(
+            grant_args("auto_status", &json!({})).unwrap(),
+            ["consult", "--auto-status"]
+        );
+        assert!(
+            grant_args(
+                "auto",
+                &json!({"request_id":"r","prompt":"hello","allow_api":true})
+            )
+            .is_err()
+        );
+    }
 
     struct Temp(PathBuf);
     impl Drop for Temp {

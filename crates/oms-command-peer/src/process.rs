@@ -625,6 +625,14 @@ impl TeamLaunchBinding<'_> {
     }
 }
 pub trait Executor: Sync {
+    /// Only a staged native host can resume a precharged, read-only request.
+    fn detach_consultation(&self, _repo: &Path, _grant: &str, _request: &str) -> Result<()> {
+        Err(Error::new(
+            2,
+            "background consultation requires a staged OMS host",
+        ))
+    }
+
     fn graph_helper(&self) -> Result<Option<PathBuf>> {
         Ok(None)
     }
