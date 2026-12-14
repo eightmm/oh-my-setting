@@ -2043,6 +2043,7 @@ pub fn results_page(
         let pinned_delegate = stored
             .and_then(|plan| retained_review_delegate(&store, plan, plan_task, &by_event))
             .filter(|row| unique_delegate(row));
+        let verify_seed = |row: &Value| verified_patch(&store, row).is_ok();
         let retained =
             pinned_delegate.filter(|_| result.is_object() || plan_task["state"] == "review");
         let mut historical = std::collections::HashSet::new();
@@ -2072,7 +2073,7 @@ pub fn results_page(
             .and_then(|new| {
                 let seed = new["seed_event_id"].as_str()?;
                 let old = (*by_event.get(seed)?)?;
-                (unique_delegate(old) && prior_plan_review(&store, old, new, array(&attempts)))
+                (unique_delegate(old) && prior_plan_review(verify_seed, old, new, array(&attempts)))
                     .then_some(old)
             });
         // Keep the original calls for history and Room ownership checks.
@@ -2308,7 +2309,7 @@ pub fn results_page(
             && plan_task["state"] == "blocked"
             && plan_task["id"] == task
             && blocked_plan_delegate(
-                &store,
+                verify_seed,
                 plan_doc,
                 plan_task,
                 &task_rows,
@@ -2319,6 +2320,39 @@ pub fn results_page(
         {
             projected["representative_state"] = "blocked".into();
             projected["next_action"] = "inspect plan blocker".into();
+        } else if request.task_id.is_some()
+            && request.room_participant.is_none()
+            && result_row.is_none()
+            && native.is_none()
+            && matches!(action.as_str(), "retry implement" | "retry verify")
+            && plan_task["state"] == "done"
+            && plan_task["id"] == task
+            && let Some(finished) = pinned_delegate
+            && candidate == Some(finished)
+            && stages["implement"]["attempt_id"] == stages["verify"]["attempt_id"]
+            && let Some(scope) = delegate_scope(plan_task)
+            && finished_plan_retry(
+                store.repo(),
+                plan_task,
+                &task_rows,
+                &metadata_attempts,
+                finished,
+                &by_event,
+            )
+            && blocked_plan_delegate(
+                |seed| scoped_patch(&calls, seed, &scope),
+                plan_doc,
+                plan_task,
+                &task_rows,
+                array(&attempts),
+                Some(finished),
+                |row| unique_delegate(row) && scoped_patch(&calls, row, &scope),
+            )
+        {
+            // Closing a lease changes the advice only. The failed attempts
+            // remain evidence, and Plan completion is not a Main decision.
+            projected["next_action"] =
+                "inspect finished Plan history (read-only, do not replay)".into();
         }
         if request.task_id.is_some() || typed {
             // A retained owner report is separate from native input transport.
@@ -2751,10 +2785,232 @@ fn reviewed_by(attempt: &Value, row: &Value) -> bool {
         && settled_by(attempt, row)
 }
 
+fn delegate_scope(task: &Value) -> Option<std::collections::BTreeSet<&str>> {
+    use oms_contract_markdown::scope::{self, Rule, RuleKind};
+    // A directory prefix or pattern cannot establish an exact file match.
+    let allowed = task["allowed_paths"].as_array()?;
+    if allowed.is_empty()
+        || allowed.len() > scope::MAX_RULES
+        || !task["forbidden_paths"].as_array()?.is_empty()
+    {
+        return None;
+    }
+    let mut rules = Vec::new();
+    for path in allowed {
+        let path = path.as_str()?;
+        if path == "." || scope::has_glob(path) || scope::normalize(path).ok()? != path {
+            return None;
+        }
+        rules.push(Rule {
+            kind: RuleKind::Allow,
+            path,
+        });
+    }
+    scope::validate_rules(&rules).ok()?;
+    Some(rules.into_iter().map(|rule| rule.path).collect())
+}
+
+// Reuse the digest-checked patch inventory. Missing or truncated calls leave
+// the original advice intact without opening more files for a seeded repair.
+fn scoped_patch(calls: &[Value], row: &Value, scope: &std::collections::BTreeSet<&str>) -> bool {
+    let Some(call) = calls
+        .iter()
+        .find(|call| call_identity(call) == call_identity(row))
+    else {
+        return false;
+    };
+    let Some(files) = call["changes"]["files"].as_array() else {
+        return false;
+    };
+    // Only the successful indexed_answer branch records answer_truncated.
+    call["superseded"] != true
+        && call["answer_truncated"] == false
+        && (row["state"] == "failed" || !files.is_empty())
+        && files.iter().all(|file| {
+            file["path"].as_str().is_some_and(|path| {
+                !matches!(path.split('/').next(), Some(".oms" | ".git")) && scope.contains(path)
+            })
+        })
+}
+
+fn direct_review_seat(seat: &Value, row: &Value) -> bool {
+    let refs = &seat["refs"];
+    seat["tool"] == "peer-review"
+        && seat["terminal"] == true
+        && seat["state"]
+            .as_str()
+            .is_some_and(|state| oms_command_operations::TERMINAL_STATES.contains(&state))
+        && seat["provider"] == row["provider"]
+        && row["provider"]
+            .as_str()
+            .is_some_and(|id| crate::identifier(id).is_ok())
+        && row["schema"] == 1
+        && row.get("task_id").is_none_or(|id| id == &seat["task_id"])
+        && row["artifact"]
+            .as_str()
+            .is_some_and(|path| !path.is_empty())
+        && refs["artifact"] == row["artifact"]
+        && refs["panel_role"] == "reviewer"
+        && [
+            "panel_access",
+            "panel_room_participant",
+            "panel_lease_id",
+            "result_event_id",
+        ]
+        .iter()
+        .all(|key| refs.get(key).is_none())
+}
+
+fn finished_plan_retry(
+    repo: &Path,
+    task: &Value,
+    rows: &[&Value],
+    attempts: &[&Value],
+    finished: &Value,
+    events: &std::collections::HashMap<&str, Option<&Value>>,
+) -> bool {
+    // Results reads raw Plan storage, before Plan verifies completion references.
+    if [
+        "candidate_review_requirement",
+        "candidate_review_acceptance",
+        "candidate_review_completion_sha256",
+        "candidate_reapply",
+        "completion_kind",
+        "completion_receipt",
+        "completion_verified",
+        "stored_state",
+        "landed_commit",
+        "landing",
+        "panel_accept",
+        "mixed_admission",
+        "mixed_operation_id",
+        "mixed_route",
+        "mixed_launch",
+    ]
+    .iter()
+    .any(|key| task.get(key).is_some())
+        || task.get("assignment").is_some_and(|a| {
+            !a.as_object()
+                .is_some_and(|v| v.is_empty() || a["provider"] == task["provider"])
+        })
+        || finished["state"] != "review"
+        || finished["verification"] != "passed"
+        || finished["no_change"] != false
+    {
+        return false;
+    }
+    let Some((&land, history)) = rows.split_last() else {
+        return false;
+    };
+    if land["kind"] != "patch-land" || land.get("panel_composition").is_some() {
+        return false;
+    }
+    // Every task attempt must account for exactly one producer or reviewer
+    // before the final landing. Review verdicts do not enter this decision.
+    let mut owners = std::collections::HashMap::new();
+    for &attempt in attempts {
+        let Some(id) = attempt["attempt_id"].as_str() else {
+            return false;
+        };
+        if crate::identifier(id).is_err() || owners.insert(id, attempt).is_some() {
+            return false;
+        }
+    }
+    let mut last_failure = 0;
+    let mut candidate = None;
+    for &row in history {
+        if !row["event_id"]
+            .as_str()
+            .is_some_and(|id| crate::identifier(id).is_ok() && events.get(id) == Some(&Some(row)))
+            || row
+                .get("plan_id")
+                .is_some_and(|id| id != &finished["plan_binding"]["plan_id"])
+        {
+            return false;
+        }
+        match row["kind"].as_str() {
+            Some("delegate")
+                if candidate != Some(finished) && row["provider"] == task["provider"] =>
+            {
+                let Some(owner) = row["attempt_id"].as_str().and_then(|id| owners.remove(id))
+                else {
+                    return false;
+                };
+                if row["plan_binding"].get("mixed").is_some()
+                    || owner["state"] != row["state"]
+                    || ["artifact", "artifact_sha256", "patch", "patch_sha256"]
+                        .iter()
+                        .any(|key| !owner["refs"][key].is_string())
+                {
+                    return false;
+                }
+                if row == finished
+                    || (row["event_id"] == finished["seed_event_id"] && row["no_change"] == false)
+                {
+                    candidate = Some(row);
+                } else if candidate.is_none()
+                    && row["state"] == "failed"
+                    && row["verification"] == "failed"
+                    && row["verify_exit"].as_i64().is_some_and(|code| code != 0)
+                    && let Some(epoch) = row["plan_binding"]["lease_epoch"].as_u64()
+                    && epoch > last_failure
+                {
+                    last_failure = epoch;
+                } else {
+                    return false;
+                }
+            }
+            Some("review") if candidate.is_some() => {
+                let Some(seat) = row["attempt_id"].as_str().and_then(|id| owners.remove(id)) else {
+                    return false;
+                };
+                if !direct_review_seat(seat, row) {
+                    return false;
+                }
+            }
+            Some("review-outcome")
+                if candidate.is_some_and(|delegate| {
+                    let reviewed = &row["review"]["candidate"];
+                    row["task_id"] == task["id"]
+                        && reviewed["event_id"] == delegate["event_id"]
+                        && reviewed["patch_sha256"] == delegate["patch_sha256"]
+                }) => {}
+            _ => return false,
+        }
+    }
+    let Some(id) = land["landing_id"]
+        .as_str()
+        .filter(|id| oms_reference::capture::landing_id(id))
+    else {
+        return false;
+    };
+    let patch = format!(".oms/landing-patches/{id}.patch");
+    last_failure > 0
+        && candidate == Some(finished)
+        && owners.is_empty()
+        && land["schema"] == 1
+        && land["exit"] == 0
+        && land["event_id"].as_str().is_some_and(|event| {
+            event
+                .strip_prefix("art_")
+                .is_some_and(|id| crate::hex(id, 32))
+                && events.get(event) == Some(&Some(land))
+        })
+        && land["operation_id"] == id
+        && land["provider"] == "local"
+        && land["task_id"] == task["id"]
+        && land["plan_id"] == finished["plan_binding"]["plan_id"]
+        && land["base"] == finished["base_sha"]
+        && land["artifact_id"] == format!("sha256:{}", text(finished, "patch_sha256"))
+        && land["patch_sha256"] == finished["patch_sha256"]
+        && land["patch"] == patch
+        && task["patch"] == repo.join(patch).to_string_lossy().as_ref()
+}
+
 /// Release clears the provider and lease but preserves the claim epoch. A
 /// blocked task that still holds a review lease keeps its exact delegate index.
 fn blocked_plan_delegate(
-    store: &Store,
+    verify_seed: impl Fn(&Value) -> bool,
     plan: &Value,
     task: &Value,
     rows: &[&Value],
@@ -2803,7 +3059,7 @@ fn blocked_plan_delegate(
                     return false;
                 }
             } else if row["event_id"] == current["seed_event_id"]
-                && prior_plan_review(store, row, current, attempts)
+                && prior_plan_review(&verify_seed, row, current, attempts)
             {
                 found_seed = true;
             } else if !prior_plan_failure(row, current, attempts) {
@@ -2841,7 +3097,12 @@ fn has_repair_custody(row: &Value) -> bool {
 }
 
 /// A successful one-shot repair leaves both producer attempts in Review.
-fn prior_plan_review(store: &Store, old: &Value, new: &Value, attempts: &[Value]) -> bool {
+fn prior_plan_review(
+    verify_seed: impl FnOnce(&Value) -> bool,
+    old: &Value,
+    new: &Value,
+    attempts: &[Value],
+) -> bool {
     let Some(prior) = plan_coordinates(old) else {
         return false;
     };
@@ -2873,7 +3134,7 @@ fn prior_plan_review(store: &Store, old: &Value, new: &Value, attempts: &[Value]
             .all(|key| old.get(key).is_none())
         && !has_repair_custody(old)
         && !has_repair_custody(new)
-        && verified_patch(store, old).is_ok()
+        && verify_seed(old)
 }
 
 fn prior_plan_failure(row: &Value, current: &Value, attempts: &[Value]) -> bool {

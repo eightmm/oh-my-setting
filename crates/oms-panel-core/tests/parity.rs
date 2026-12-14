@@ -1662,6 +1662,314 @@ fn retry_projection() {
             "{key}"
         );
     }
+    let land = json!({"schema":1,"kind":"patch-land","exit":0,"provider":"local",
+        "event_id":format!("art_{}", "6".repeat(32)),"landing_id":"land-finished",
+        "operation_id":"land-finished","patch":".oms/landing-patches/land-finished.patch",
+        "artifact_id":format!("sha256:{}", repaired["patch_sha256"].as_str().unwrap()),
+        "task_id":"task-1","plan_id":stored["plan_id"],"base":repaired["base_sha"],
+        "patch_sha256":repaired["patch_sha256"]});
+    let inspect = "inspect finished Plan history (read-only, do not replay)";
+    for (plan, rows, owners) in [
+        (
+            &stored,
+            vec![failed.clone(), repaired.clone(), land.clone()],
+            vec![attempts[0].clone(), current_attempt.clone()],
+        ),
+        (
+            &reviewed,
+            [blocked_history.clone(), vec![land.clone()]].concat(),
+            attempts.to_vec(),
+        ),
+    ] {
+        prepare(&fake, &owners);
+        let mut done = plan.clone();
+        let task = &mut done["tasks"]["task-1"];
+        task.as_object_mut()
+            .unwrap()
+            .remove("candidate_review_requirement");
+        task["patch"] = json!(repo.join(land["patch"].as_str().unwrap()));
+        task["state"] = "landing".into();
+        save_plan(&done);
+        let mut expected = project(&rows);
+        assert_eq!(expected["next_action"], "retry implement");
+        assert_eq!(expected["representative_state"], "implement failed");
+        assert_eq!(
+            expected["stages"],
+            json!({
+                "implement":{"state":"failed","attempt_id":"old","exit":101},
+                "verify":{"state":"failed","attempt_id":"old","exit":101},
+                "review":{"state":"inconclusive","attempt_id":null,"exit":null},
+                "main_decision":{"state":"pending"}
+            })
+        );
+        assert_eq!(
+            expected["calls"].as_array().unwrap().len(),
+            owners.len() + 1
+        );
+        assert_eq!(expected["calls"][0]["event_id"], failed["event_id"]);
+        assert_eq!(expected["calls"][owners.len() - 1]["verify_exit"], 0);
+        assert_eq!(expected["missing_result"], true);
+        assert_eq!(expected["acceptance"], false);
+        assert!(expected["issue"].is_null());
+        done["tasks"]["task-1"]["state"] = "done".into();
+        save_plan(&done);
+        expected["next_action"] = inspect.into();
+        let row = project(&rows);
+        assert_eq!(row["next_action"], inspect);
+        assert_eq!(row, expected);
+        let list = results::results_page(&repo, &Default::default(), &fake, &STOP).unwrap();
+        assert_eq!(list["rows"][0]["next_action"], "retry implement");
+        let mut reviewed_rows = rows.clone();
+        let last = rows.len() - 1;
+        let mut independent = bound(&repaired, "independent", 1);
+        independent["event_id"] = "independent-review".into();
+        reviewed_rows.insert(last, independent);
+        assert_eq!(project(&reviewed_rows), expected);
+        reviewed_rows.swap(last, last + 1);
+        assert_eq!(project(&reviewed_rows)["next_action"], "retry implement");
+        reviewed_rows[last] = json!({"kind":"patch-admit","task_id":"task-1","exit":0,
+            "event_id":"admission-event","patch_sha256":repaired["patch_sha256"]});
+        reviewed_rows[last + 1] = land.clone();
+        assert_eq!(project(&reviewed_rows)["next_action"], "retry implement");
+        let mut seat = worker("seat", "done", 4);
+        seat["tool"] = "peer-review".into();
+        seat["provider"] = "claude".into();
+        seat["refs"] = json!({"panel_role":"reviewer","artifact":"seat.md"});
+        let mut seats = owners.clone();
+        seats.push(seat);
+        prepare(&fake, &seats);
+        assert_eq!(project(&rows)["next_action"], "retry implement");
+        let mut seated = rows.clone();
+        seated.insert(
+            last,
+            json!({"kind":"review","schema":1,"event_id":"seat-event",
+            "attempt_id":"seat","provider":"claude","artifact":"seat.md","exit":0}),
+        );
+        let seated_row = project(&seated);
+        assert_eq!(seated_row["next_action"], inspect);
+        assert_eq!(seated_row["stages"], expected["stages"]);
+        for (pointer, invalid) in [
+            ("/provider", json!("codex")),
+            ("/terminal", json!(false)),
+            ("/state", json!("working")),
+            ("/refs/panel_role", json!("worker")),
+            ("/refs/artifact", Value::Null),
+        ] {
+            let mut other = seats.clone();
+            *other.last_mut().unwrap().pointer_mut(pointer).unwrap() = invalid;
+            prepare(&fake, &other);
+            assert_eq!(
+                project(&seated)["next_action"],
+                "retry implement",
+                "{pointer}"
+            );
+        }
+        for key in [
+            "panel_access",
+            "panel_room_participant",
+            "panel_lease_id",
+            "result_event_id",
+        ] {
+            let mut other = seats.clone();
+            other.last_mut().unwrap()["refs"][key] = "mixed".into();
+            prepare(&fake, &other);
+            assert_eq!(project(&seated)["next_action"], "retry implement", "{key}");
+        }
+        prepare(&fake, &owners[1..]);
+        assert_eq!(
+            project(&rows[1..])["next_action"],
+            if owners.len() == 2 {
+                "record main decision"
+            } else {
+                "inspect review evidence"
+            }
+        );
+        prepare(&fake, &owners);
+
+        let mut verify = rows.clone();
+        verify[0]["reason_code"] = "verification_failed".into();
+        let row = project(&verify);
+        assert_eq!(row["next_action"], inspect);
+        assert_eq!(row["representative_state"], "verify failed");
+        assert_eq!(row["stages"], expected["stages"]);
+        let mut guard = rows.clone();
+        guard[0]["guard"] = true.into();
+        assert_eq!(
+            project(&guard)["next_action"],
+            "inspect guard stop and salvage partial work"
+        );
+
+        for (key, invalid) in [
+            ("id", json!("other-task")),
+            ("provider", json!("claude")),
+            ("lease_epoch", json!(1)),
+            (
+                "review_lease_id",
+                failed["plan_binding"]["lease_id"].clone(),
+            ),
+            ("delegate_result", Value::Null),
+            (
+                "candidate_review_requirement",
+                reviewed["tasks"]["task-1"]["candidate_review_requirement"].clone(),
+            ),
+            ("candidate_review_requirement", Value::Null),
+            ("candidate_review_acceptance", json!({})),
+            ("candidate_review_completion_sha256", json!("e".repeat(64))),
+            ("candidate_reapply", json!({})),
+            ("completion_verified", json!(true)),
+            ("completion_verified", json!(false)),
+            ("stored_state", json!("done")),
+            ("completion_kind", json!("manual")),
+            ("completion_receipt", json!({})),
+            ("landed_commit", json!("a".repeat(40))),
+            ("landing", json!({})),
+            ("assignment", json!({"provider":"claude"})),
+            ("mixed_admission", json!({})),
+            ("panel_accept", json!({})),
+            ("allowed_paths", json!(["other"])),
+            ("allowed_paths", json!(["product", "../other"])),
+            ("allowed_paths", json!(["product", "./other"])),
+            ("allowed_paths", json!(["."])),
+            ("allowed_paths", json!(["prod*"])),
+            ("allowed_paths", Value::Null),
+            ("forbidden_paths", json!(["other"])),
+            ("forbidden_paths", Value::Null),
+            ("forbidden_paths", json!(["product"])),
+            ("patch", json!("other.patch")),
+        ] {
+            let mut other = done.clone();
+            other["tasks"]["task-1"][key] = invalid;
+            save_plan(&other);
+            assert_eq!(project(&rows)["next_action"], "retry implement", "{key}");
+            assert_eq!(project(&verify)["next_action"], "retry verify", "{key}");
+        }
+        save_plan(&done);
+        assert_eq!(project(&rows[..last])["next_action"], "retry implement");
+        for (i, key, invalid) in [
+            (0, "plan_binding", Value::Null),
+            (0, "operation_id", repaired["operation_id"].clone()),
+            (0, "provider", json!("claude")),
+            (last, "exit", json!(1)),
+            (last, "plan_id", json!("foreign")),
+            (last, "task_id", json!("other-task")),
+            (last, "base", json!("b".repeat(40))),
+            (last, "patch_sha256", failed["patch_sha256"].clone()),
+            (last, "event_id", repaired["event_id"].clone()),
+            (last, "artifact_id", Value::Null),
+            (last, "panel_composition", json!({})),
+            (last, "operation_id", json!("land-other")),
+            (last, "landing_id", json!("land-other")),
+        ] {
+            let mut other = rows.clone();
+            other[i][key] = invalid;
+            assert_eq!(project(&other)["next_action"], "retry implement", "{key}");
+        }
+        let mut newer = rows.clone();
+        newer[0]["plan_binding"]["lease_epoch"] = 3.into();
+        assert_eq!(project(&newer)["next_action"], "retry implement");
+        let mut reordered = rows.clone();
+        reordered.swap(0, last - 1);
+        assert_eq!(project(&reordered)["next_action"], "retry implement");
+        if owners.len() == 3 {
+            let mut reordered = rows.clone();
+            reordered.swap(0, 1);
+            assert_eq!(project(&reordered)["next_action"], "retry implement");
+        }
+        for path in ["product", ".oms/private", ".git/config", "product/child"] {
+            let body = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n"
+            );
+            let mut other = rows.clone();
+            let change = patch(&repo, "old-scope", body.as_bytes(), 101);
+            for key in ["patch", "patch_sha256"] {
+                other[0][key] = change[key].clone();
+            }
+            let mut scoped = done.clone();
+            if path.starts_with('.') {
+                scoped["tasks"]["task-1"]["allowed_paths"] = json!(["product", path]);
+            }
+            save_plan(&scoped);
+            let mut changed = owners.clone();
+            changed[0] = direct(&other[0], "failed", 1);
+            prepare(&fake, &changed);
+            assert_eq!(
+                project(&other)["next_action"],
+                if path == "product" {
+                    inspect
+                } else {
+                    "retry implement"
+                },
+                "{path}"
+            );
+        }
+        save_plan(&done);
+        prepare(&fake, &owners);
+        for extra in [
+            land.clone(),
+            json!({"kind":"call","task_id":"task-1","exit":1}),
+            json!({"kind":"review","task_id":"task-1","attempt_id":"seat","verify_exit":1}),
+            json!({"kind":"panel-result","task_id":"task-1","artifact":"missing"}),
+        ] {
+            let mut other = rows.clone();
+            other.push(extra);
+            assert_eq!(project(&other)["next_action"], "retry implement");
+        }
+        if owners.len() == 3 {
+            let mut missing = rows.clone();
+            missing[1]["patch"] = ".oms/artifacts/delegate/missing.patch".into();
+            prepare(
+                &fake,
+                &[
+                    owners[0].clone(),
+                    direct(&missing[1], "review", 2),
+                    owners[2].clone(),
+                ],
+            );
+            assert_eq!(project(&missing)["next_action"], "retry implement");
+        }
+        for i in 0..owners.len() {
+            for key in [
+                "panel_role",
+                "panel_access",
+                "panel_room_participant",
+                "panel_lease_id",
+                "result_event_id",
+            ] {
+                let mut other = owners.clone();
+                other[i]["refs"][key] = "worker".into();
+                prepare(&fake, &other);
+                assert_eq!(
+                    project(&rows)["next_action"],
+                    "retry implement",
+                    "{i} {key}"
+                );
+            }
+            for key in [
+                "artifact",
+                "artifact_sha256",
+                "patch",
+                "patch_sha256",
+                "result_event_id",
+            ] {
+                let mut other = owners.clone();
+                other[i]["refs"].as_object_mut().unwrap().remove(key);
+                prepare(&fake, &other);
+                assert_eq!(
+                    project(&rows)["next_action"],
+                    "retry implement",
+                    "{i} {key}"
+                );
+            }
+        }
+        let mut active = direct(&repaired, "working", 4);
+        active["attempt_id"] = "active".into();
+        for extra in [active, with_native.last().unwrap().clone()] {
+            let mut other = owners.clone();
+            other.push(extra);
+            prepare(&fake, &other);
+            assert_eq!(project(&rows)["next_action"], "retry implement");
+        }
+    }
     save_plan(&stored);
     prepare(&fake, &[direct(&failed, "failed", 1), current_attempt]);
     let summary = "Owner decision";
