@@ -389,9 +389,14 @@ fn surface_rows_are_native_and_legacy_rows_migrate_to_them() {
     assert_eq!(owned("oms resume-hook").as_deref(), Some("resume-hook.sh"));
     assert_eq!(owned("oms resume-hook --x"), None);
     assert_eq!(owned("oms unknown-hook"), None);
+    let guard =
+        serde_json::json!({"type":"command","command":"oms main-write-guard-hook","timeout":5});
+    let mut custom = guard.clone();
+    custom["timeout"] = serde_json::json!(9);
     let mut hooks = serde_json::json!({"SessionStart":[{"hooks":[{"type":"command","command":legacy}]}],
-            "PreToolUse":[{"hooks":[{"type":"command","command":"oms main-write-guard-hook"},
-                {"type":"command","command":"oms main-write-guard-hook --custom"}]}]});
+            "PreToolUse":[{"matcher":"Edit|Write|MultiEdit|NotebookEdit","hooks":[guard,custom,
+                {"type":"command","command":"oms main-write-guard-hook --custom"}]},
+                {"matcher":"Edit","hooks":[guard]}]});
     let surfaces_cfg = [
         serde_json::json!({"event":"SessionStart","script":"resume-hook.sh","matcher":null,"timeout":null}),
     ];
@@ -404,9 +409,13 @@ fn surface_rows_are_native_and_legacy_rows_migrate_to_them() {
     assert_eq!(
         hooks["PreToolUse"][0]["hooks"],
         serde_json::json!([
-            {"type":"command","command":"oms main-write-guard-hook --custom"}
+            custom, {"type":"command","command":"oms main-write-guard-hook --custom"}
         ])
     );
+    assert_eq!(hooks["PreToolUse"][1]["hooks"][0], guard);
+    let retained = hooks["PreToolUse"].clone();
+    surfaces::remove(&mut hooks, &roots);
+    assert_eq!(hooks["PreToolUse"], retained);
 }
 
 #[test]
@@ -2117,6 +2126,12 @@ fn panel_safe_point_reads_activity_once_and_keeps_noop_hook_parity() {
     assert_eq!(harness(&tmp, "panel-hook", &stopped), (0, String::new()));
     let row: serde_json::Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
     assert_eq!(row["state"], "idle");
+    let context = serde_json::json!({"hook_event_name":"PiContext","cwd":repo,"session_id":"s1"});
+    assert_eq!(harness(&tmp, "panel-hook", &context), (0, String::new()));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&state).unwrap()).unwrap(),
+        row
+    );
     for raw in [
         b"".as_slice(),
         b"null",
@@ -2655,6 +2670,50 @@ fn adaptive_hook_replays_only_real_events_and_addresses_the_originating_session(
             }
         }
     }
+    // Tool callbacks cannot deliver context in either adapter. Preserve evidence
+    // for a natural model call, without advancing mail or claiming a result.
+    let agy = |payload: Value| {
+        let (code, out, err) = hook(&tmp, "skill-router", &[], payload.to_string().as_bytes());
+        assert_eq!((code, err), (0, String::new()));
+        out
+    };
+    let next = || {
+        agy(
+            json!({"hook_event_name":"PreInvocation","session_id":"ag-1","cwd":repo,"invocationNum":2}),
+        )
+    };
+    let context = || {
+        harness(
+            &tmp,
+            "panel-hook",
+            &json!({"hook_event_name":"PiContext","session_id":"pi-9","cwd":repo}),
+        )
+        .1
+    };
+    for i in [1, 2, 2, 3] {
+        assert_eq!(
+            harness(&tmp, "panel-hook", &signal("pi-9", i)),
+            (0, String::new())
+        );
+        assert!(
+            agy(
+                json!({"hook_event_name":"PostToolUseFailure","tool_name":"run_workflow",
+            "session_id":"ag-1","cwd":repo,"tool_use_id":format!("ag-{i}"),
+            "operation_sha256":"a".repeat(64)})
+            )
+            .is_empty()
+        );
+        if i < 3 {
+            assert!(next().is_empty() && context().is_empty());
+        }
+    }
+    for notice in [next(), context()] {
+        assert!(
+            notice.contains("continue locally") && !notice.contains("sensitive-name"),
+            "{notice}"
+        );
+    }
+    assert!(next().is_empty() && prompt(&tmp).is_empty());
     grant["calls"] = json!([{"request_id":"req-42","fingerprint":"","target":"claude","task_id":"","plan_id":"","task_sha256":"",
         "delivery":{"session":format!("{:x}",Sha256::digest("codex")),"caller":"codex","background":true,"cancelled":false,"acknowledged":false},
         "result":{"attempt_id":"a","code":0,"settled_at":1,"text":"untrusted response"}}]);
@@ -2670,15 +2729,25 @@ fn adaptive_hook_replays_only_real_events_and_addresses_the_originating_session(
     );
     assert!(!resume("codex").contains("req-42"));
     assert_eq!(fs::read_to_string(&path).unwrap(), grant.to_string());
+    grant["calls"][0]["delivery"]["session"] = json!(format!("{:x}", Sha256::digest("ag-1")));
+    fs::write(&path, grant.to_string()).unwrap();
+    assert!(next().contains("req-42"));
+    assert!(next().is_empty() && context().is_empty());
     grant["calls"][0]["delivery"]["session"] = json!(format!("{:x}", Sha256::digest("pi-9")));
     fs::write(&path, grant.to_string()).unwrap();
+    assert_eq!(
+        harness(&tmp, "panel-hook", &signal("pi-9", 4)),
+        (0, String::new())
+    );
+    assert!(context().contains("req-42"));
+    assert!(context().is_empty());
     let start =
         json!({"hook_event_name":"SessionStart","session_id":"pi-9","cwd":repo,"source":"compact"});
     assert_eq!(harness(&tmp, "relay-hint", &start), (0, String::new()));
     assert!(prompt(&tmp).contains("req-42"));
     assert!(prompt(&tmp).is_empty());
     let events = fs::read_to_string(repo.join(".oms/hooks/events.jsonl")).unwrap();
-    assert_eq!(events.matches("collaboration_opportunity").count(), 4);
+    assert_eq!(events.matches("collaboration_opportunity").count(), 8);
     for item in ["req-42", "sensitive-name", "untrusted response"] {
         assert!(!events.contains(item));
     }

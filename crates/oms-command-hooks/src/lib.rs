@@ -234,13 +234,21 @@ fn reject_input(name: &str, trace: Option<trace::Trace>, reason: trace::Rejectio
     common::input_error(name)
 }
 
-/// Pi extension safe points. Pi enrolls as Codex; tool events only refresh
-/// presence so mail output is never discarded before the agent sees it.
+/// Pi tool events can refresh presence and record evidence. Only a prompt
+/// reads room mail. A natural inference boundary can carry a peer notice.
 fn pi_hook(tool: &str, stdin: &[u8], ctx: &common::Context<'_>) -> Output {
     let Some(v) = common::document(stdin) else {
         return common::empty();
     };
-    if tool == "panel-hook" && !common::panel() {
+    let panel = common::panel();
+    if tool == "panel-hook"
+        && !panel
+        && (common::child()
+            || common::env("OMS_AGENT") != "pi"
+            || !common::env("OMS_PANEL_MAIN_ATTEMPT").is_empty()
+            || common::session(&v).is_empty()
+            || common::env("OMS_SESSION_ID") != common::session(&v))
+    {
         return common::empty();
     }
     let Some(repo) = common::repo(&v, ctx) else {
@@ -257,12 +265,20 @@ fn pi_hook(tool: &str, stdin: &[u8], ctx: &common::Context<'_>) -> Output {
     let mut text = String::new();
     match tool {
         "panel-hook" => {
+            let event = common::event(&v);
             lifecycle::activity(&v, &repo, ctx);
-            if common::event(&v) == "UserPromptSubmit" {
-                // Pi discards session-start output. Its next prompt is the first
-                // boundary that can actually carry unread results.
+            if event == "PostToolUse" {
+                observer::record(&v, &repo, ctx);
+            } else if matches!(event, "PiContext" | "SessionStart") {
+                text = observer::hint(&v, &repo, ctx);
+            } else if panel && event == "UserPromptSubmit" {
+                // A session-start callback cannot carry context itself. Preserve
+                // a recovery path for hosts that skip the context callback.
                 let resumed = common::load(&common::state_path(&repo, &v, ".resume"));
-                let trigger = if resumed["schema"] == 1 && resumed["delivered"] != true {
+                let trigger = if resumed["schema"] == 1
+                    && resumed["delivered"] != true
+                    && matches!(common::text(&resumed, "source"), "compact" | "resume")
+                {
                     serde_json::json!({"hook_event_name":"SessionStart","source":resumed["source"],"session_id":common::session(&v)})
                 } else {
                     serde_json::Value::Null

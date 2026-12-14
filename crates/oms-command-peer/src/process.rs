@@ -625,6 +625,14 @@ impl TeamLaunchBinding<'_> {
     }
 }
 pub trait Executor: Sync {
+    /// Explicit scoped writes retain their own operation identity. A consultation
+    /// grant never authorizes this launch.
+    fn detach_delegation(&self, _repo: &Path, _operation: &str, _args: &[OsString]) -> Result<()> {
+        Err(Error::new(
+            2,
+            "background delegation requires a staged OMS host",
+        ))
+    }
     /// Only a staged native host can resume a precharged, read-only request.
     fn detach_consultation(&self, _repo: &Path, _grant: &str, _request: &str) -> Result<()> {
         Err(Error::new(

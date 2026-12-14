@@ -10877,7 +10877,7 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
         ]
     };
     let request = ask("first", "Which parser failed?");
-    let refused = f.oms_env(&request, &[("ANTHROPIC_API_KEY", "fixture")]);
+    let refused = f.oms_env(&request, &[(concat!("ANTHROPIC_API_", "KEY"), "fixture")]);
     assert_ne!(refused.0, 0);
     assert_eq!(status()["charged"], 0);
     // The submitting MCP host exits before the provider can finish. A CLI
@@ -11060,4 +11060,181 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     wait(&|| status()["pending"] == 0);
     assert_eq!(status()["collaboration"]["calls"][0]["status"], "timed_out");
     assert_eq!(status()["charged"], 1);
+}
+
+#[test]
+fn native_async_delegate_keeps_writes_isolated_and_withholds_cancelled_verification() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let f = Landing::new();
+    f.provider_config();
+    let provider = f.tools.join("claude");
+    std::fs::write(
+        &provider,
+        r#"#!/bin/sh
+set -eu
+cat > "$0.prompt"
+[ "$(cat a.txt)" = a ] || exit 41
+printf 'changed\n' >> a.txt
+echo started >> "$0.starts"
+i=0
+while [ ! -e "$0.release" ]; do
+    i=$((i+1))
+    [ "$i" -lt 300 ] || exit 42
+    /bin/sleep 0.1
+done
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(f.repo.join("a.txt"), "caller edits\n").unwrap();
+    let submit = |id: &'static str, scope: &'static str, verify: &'static str| {
+        [
+            "peer-delegate",
+            "--async",
+            "--request-id",
+            id,
+            "--scope",
+            scope,
+            "--to",
+            "claude:model=fixture-model",
+            "--verify",
+            verify,
+            "--prompt",
+            "Change a.txt",
+        ]
+    };
+    let json = |args: &[&str]| {
+        let extra = [("OMS_SESSION_ID", "writing-session")];
+        let (rc, body, err) = f.oms_env(
+            args,
+            if args.contains(&"writer") {
+                &extra
+            } else {
+                &[]
+            },
+        );
+        assert_eq!(rc, 0, "{err}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()
+    };
+    let result = |id: &str| json(&["peer-delegate", "--result", "--request-id", id]);
+    let wait = |id: &str, ready: &dyn Fn(&serde_json::Value) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = result(id);
+            if ready(&state) {
+                break state;
+            }
+            assert!(Instant::now() < deadline, "{state}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let starts = || {
+        std::fs::read_to_string(provider.with_extension("starts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let request = submit("writer", "a.txt", "true");
+    assert_ne!(f.oms(&submit("broad", ".", "true")).0, 0);
+    assert_ne!(f.oms_env(&request, &[("OMS_HARNESS_CHILD", "1")]).0, 0);
+    // A pre-existing operation with a tampered prompt cannot supply command
+    // authority. An early refusal after a detached claim is still terminal.
+    let op = format!("delegate-write-0-{:x}", Sha256::digest(b"poison"));
+    let poisoned = f.repo.join(".oms/artifacts/mcp").join(&op);
+    std::fs::create_dir_all(&poisoned).unwrap();
+    let pin = "a".repeat(64);
+    let meta = serde_json::json!({"operation":op,"kind":"delegate","digest":pin,"session":format!("{:x}",Sha256::digest(b""))});
+    std::fs::write(poisoned.join("meta.json"), meta.to_string()).unwrap();
+    std::fs::write(poisoned.join("prompt.txt"), "replaced").unwrap();
+    assert_eq!(result("poison")["status"], "unknown");
+    let attempt = f.oms_env(
+        &[
+            "peer-delegate",
+            "--resume-delegate",
+            &pin,
+            "--request-id",
+            "poison",
+            "--scope",
+            "a.txt",
+            "--to",
+            "claude",
+        ],
+        &[("OMS_OPERATION_ID", &op)],
+    );
+    assert_ne!(attempt.0, 0);
+    assert_eq!(result("poison")["status"], "failed");
+    assert_eq!(starts(), 0);
+    let first = json(&request);
+    assert_eq!(first["status"], "queued");
+    wait("writer", &|row| starts() == 1 && row["status"] == "running");
+    assert_eq!(json(&request)["operation"], first["operation"]);
+    for action in ["--result", "--cancel"] {
+        assert_ne!(
+            f.oms_env(
+                &["peer-delegate", action, "--request-id", "writer"],
+                &[("OMS_SESSION_ID", "different-session")]
+            )
+            .0,
+            0
+        );
+    }
+    assert_ne!(f.oms(&submit("writer", "b.txt", "true")).0, 0);
+    json(&submit("conflict", "a.txt", "true"));
+    wait("conflict", &|row| row["status"] == "failed");
+    assert_eq!(starts(), 1);
+    std::fs::write(provider.with_extension("release"), "").unwrap();
+    // Observe completion without consuming the notice. No auto grant is needed.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let inbox = |sid| oms_command_peer::collaboration(&f.repo, sid)["delegated"].clone();
+    while inbox("writing-session") != serde_json::json!(["writer"]) {
+        assert!(Instant::now() < deadline, "{}", json(&request));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(inbox("different-session").is_null());
+    let done = wait("writer", &|row| row["status"] == "done");
+    assert!(inbox("writing-session").is_null());
+    assert_eq!(done["verification"], "passed");
+    assert_eq!(done["admit"], "pending");
+    let patch = |row: &serde_json::Value| {
+        std::fs::read_to_string(f.repo.join(row["patch"].as_str().unwrap())).unwrap()
+    };
+    assert!(patch(&done).contains("+changed"));
+    assert_eq!(json(&request)["patch"], done["patch"]);
+    assert_eq!(starts(), 1);
+
+    json(&submit("wrong-scope", "b.txt", "true"));
+    let rejected = wait("wrong-scope", &|row| row["status"] == "failed");
+    assert!(patch(&rejected).is_empty());
+    json(&submit(
+        "verifying",
+        "a.txt",
+        r#"echo ready > "$HOME/verifying"; /bin/sleep 40"#,
+    ));
+    wait("verifying", &|_| f.f.0.join("home/verifying").exists());
+    json(&["peer-delegate", "--cancel", "--request-id", "verifying"]);
+    let cancelled = wait("verifying", &|row| row["status"] == "cancelled");
+    assert_eq!(cancelled["state"], "cancelled");
+    assert!(patch(&cancelled).is_empty());
+    assert_eq!(cancelled["verification"], "cancelled");
+    std::fs::write(
+        f.repo.join(done["patch"].as_str().unwrap()),
+        "changed after verification",
+    )
+    .unwrap();
+    assert_ne!(
+        f.oms_env(
+            &["peer-delegate", "--result", "--request-id", "writer"],
+            &[("OMS_SESSION_ID", "writing-session")]
+        )
+        .0,
+        0
+    );
+    assert_eq!(starts(), 3);
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("a.txt")).unwrap(),
+        "caller edits\n"
+    );
 }

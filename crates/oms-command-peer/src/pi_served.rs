@@ -1,8 +1,8 @@
 //! Strict reading of one `pi --mode json` turn for mixed served evidence:
 //! the backend/model pair the stream itself reported. Pi is a harness, so its
 //! writer family comes from the served backend and model, never the request.
-//! Delivery is the ordinary decoder's; this reading can only withhold
-//! evidence.
+//! Automatic consultation also requires a settled final answer. Ordinary Pi
+//! delivery keeps its existing decoder.
 
 use oms_json::Value;
 
@@ -14,6 +14,7 @@ fn text(row: &Value, key: &str) -> Option<String> {
 type Served = (String, String, String);
 
 struct Turn {
+    answer: String,
     /// The final reply's own adapter/backend/model, never inherited.
     reply: Option<Served>,
     pairs: Vec<(Option<String>, Option<String>, Option<String>)>,
@@ -123,12 +124,13 @@ fn turn(raw: &[u8]) -> Option<Turn> {
     {
         return None;
     }
-    reply
+    let answer = reply
         .get("content")?
         .as_array()?
         .iter()
         .filter(|part| text(part, "type").as_deref() == Some("text"))
-        .try_for_each(|part| text(part, "text").map(drop))?;
+        .map(|part| text(part, "text"))
+        .collect::<Option<String>>()?;
     let reported_reply_model = text(reply, "responseModel")
         .filter(|model| !model.is_empty())
         .is_some_and(|model| Some(model) == text(reply, "model"));
@@ -145,12 +147,27 @@ fn turn(raw: &[u8]) -> Option<Turn> {
         _ => None,
     };
     Some(Turn {
+        answer,
         reply,
         pairs,
         settled,
         fallback,
         reported_reply_model,
     })
+}
+
+/// Admit only the final settled reply from the selected backend route.
+pub(crate) fn consultation(raw: &[u8], selector: &str) -> Option<String> {
+    let turn = turn(raw)?;
+    let (_, provider, model) = turn.reply?;
+    (turn.settled
+        && !turn.fallback
+        && !turn.answer.trim().is_empty()
+        && selector == format!("{provider}/{model}")
+        && turn.pairs.iter().all(|(_, p, m)| {
+            p.as_ref().is_none_or(|p| p == &provider) && m.as_ref().is_none_or(|m| m == &model)
+        }))
+    .then_some(turn.answer)
 }
 
 /// The served `(api, provider, model)` only for a settled completed turn
@@ -634,5 +651,25 @@ mod tests {
             assert!(turn(raw.as_bytes()).is_none(), "{name}");
             assert_eq!(served_pair(raw.as_bytes()), None, "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod consultation_tests {
+    use super::*;
+
+    #[test]
+    fn settled_reply_must_match_granted_backend_and_model() {
+        let stream = concat!(
+            "{\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Answer\"}],\"api\":\"adapter\",\"provider\":\"backend\",\"model\":\"exact\",\"stopReason\":\"stop\"}]}\n",
+            "{\"type\":\"agent_settled\",\"aborted\":false}\n",
+        );
+        let read = |s: &str| consultation(s.as_bytes(), "backend/exact");
+        assert_eq!(read(stream).as_deref(), Some("Answer"));
+        assert!(read(stream.lines().next().unwrap()).is_none());
+        assert!(read(&stream.replace("false", "true")).is_none());
+        assert!(read(&stream.replace("backend", "different")).is_none());
+        assert!(read(&stream.replace("exact", "different")).is_none());
+        assert!(read(&stream.replace("\"model\":", "\"fallback_used\":true,\"model\":")).is_none());
     }
 }

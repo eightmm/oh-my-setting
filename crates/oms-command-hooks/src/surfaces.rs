@@ -105,6 +105,12 @@ pub fn owned_script(hook: &Value, roots: &[PathBuf]) -> Option<String> {
     }
     (is_oms_root(root, roots) || dead(command, root, roots)).then(|| parts[0].into())
 }
+fn removable_script(event: &str, entry: &Value, hook: &Value, roots: &[PathBuf]) -> Option<String> {
+    owned_script(hook, roots).filter(|name| {
+        name != "main-write-guard-hook.sh"
+            || oms_command_lifecycle::retired_guard_defaults(event, &entry["matcher"], hook)
+    })
+}
 fn matcher_ok(entry: &Value, matcher: &Value) -> bool {
     if matcher.is_null() {
         entry.get("matcher").is_none_or(|m| m.is_null() || m == "")
@@ -152,7 +158,7 @@ pub fn converge(hooks: &mut Value, surfaces: &[Value], roots: &[PathBuf]) -> Res
             for hook in rows {
                 let mut matcher = None;
                 let mut item = hook.clone();
-                if let Some(script) = owned_script(hook, roots) {
+                if let Some(script) = removable_script(&event, entry, hook, roots) {
                     let key = (event.clone(), script);
                     let Some(surface) = want.get(&key).filter(|_| !seen.contains(&key)) else {
                         changed = true;
@@ -232,7 +238,7 @@ pub fn remove(hooks: &mut Value, roots: &[PathBuf]) {
             };
             let rows_after: Vec<_> = rows
                 .iter()
-                .filter(|h| owned_script(h, roots).is_none())
+                .filter(|h| removable_script(&event, entry, h, roots).is_none())
                 .cloned()
                 .collect();
             if rows_after.len() == rows.len() {

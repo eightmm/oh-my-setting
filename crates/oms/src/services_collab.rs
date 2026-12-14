@@ -1149,6 +1149,29 @@ impl PeerExecutor for CollabServices<'_> {
 }
 
 impl PeerProcessExecutor for CollabServices<'_> {
+    fn detach_delegation(
+        &self,
+        repo: &Path,
+        operation: &str,
+        args: &[OsString],
+    ) -> oms_command_peer::Result<()> {
+        if self.native.is_empty() {
+            return Err(oms_command_peer::Error::new(2, NO_LAUNCHER));
+        }
+        let mut argv = self.native.clone();
+        argv.push("peer-delegate".into());
+        argv.extend_from_slice(args);
+        spawn_detached(
+            &self.detach_worker,
+            argv,
+            repo,
+            &[("OMS_OPERATION_ID", operation)],
+            std::process::Stdio::null(),
+        )
+        .map(|_| ())
+        .map_err(|e| oms_command_peer::Error::new(2, e))
+    }
+
     fn detach_consultation(
         &self,
         repo: &Path,

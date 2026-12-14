@@ -34,7 +34,7 @@ impl Limits {
             allow_api: args.has("allow-api"),
             timeout_seconds: args.limit("timeout-seconds", self.timeout_seconds, 1, 3600)?,
             max_concurrent: args.limit("max-concurrent", self.max_concurrent, 1, 4)?,
-            max_depth: args.limit("max-depth", self.max_depth, 1, 2)?,
+            max_depth: args.limit("max-depth", self.max_depth, 1, 3)?,
             cooldown_seconds: args.limit("cooldown-seconds", self.cooldown_seconds, 60, 86400)?,
         })
     }
@@ -117,8 +117,11 @@ fn address(id: &str) -> String {
     storage::hash(id.as_bytes())
 }
 
-fn session(args: &Args) -> Result<String> {
-    let host = if std::env::var("OMS_AGENT").as_deref() == Ok("pi")
+pub(crate) fn session(args: &Args) -> Result<String> {
+    let pi = std::env::var("OMS_AGENT").as_deref() == Ok("pi")
+        || std::env::var("OMS_AGENT").as_deref() == Ok("codex")
+            && std::env::var_os("OMS_CODEX_HARNESS_URL").is_some_and(|url| !url.is_empty());
+    let host = if pi
         && let Ok(id) = std::env::var("OMS_PANEL_MAIN_ATTEMPT")
         && !id.is_empty()
     {
@@ -204,11 +207,16 @@ pub(super) fn root<'a>(grant: &'a Grant, attempt: &str) -> Option<&'a Delivery> 
 }
 
 pub(super) fn pending(grant: &Grant) -> usize {
+    pending_for(grant, None)
+}
+
+fn pending_for(grant: &Grant, session: Option<&str>) -> usize {
     grant
         .calls
         .iter()
         .filter(|c| {
             c.result.is_none()
+                && session.is_none_or(|s| c.delivery.as_ref().is_some_and(|d| d.session == s))
                 && !c
                     .root_attempt_id
                     .as_deref()
@@ -229,7 +237,7 @@ fn request_lock(id: &str) -> String {
 
 // A claimed brief has no safe replay. Only a proven free owner lock
 // distinguishes a lost runner from a slow or silent provider. Probe only
-// inside a grant mutation. Read-only projections never acquire locks. The
+// inside a grant mutation or an explicit status check. Hook and panel projections never acquire locks. The
 // request guard is taken first by runners, so this reverse check cannot wait.
 pub(super) fn observe_interrupted(state: &State, grant: &mut Grant) {
     for c in grant.calls.iter_mut().filter(|c| active(c) && !queued(c)) {
@@ -245,6 +253,30 @@ pub(super) fn observe_interrupted(state: &State, grant: &mut Grant) {
         }
     }
 }
+// Probe the owner only on explicit request. If a runner finished between
+// the snapshot and the lock probe, show its settlement instead of a false loss.
+pub(super) fn inspect(state: &State) -> Result<Grant> {
+    let mut snapshot = state.read()?;
+    observe_interrupted(state, &mut snapshot);
+    if snapshot.calls.iter().any(interrupted) {
+        let mut current = state.read()?;
+        if current.id == snapshot.id {
+            for c in current.calls.iter_mut().filter(|c| active(c) && !queued(c)) {
+                if snapshot
+                    .calls
+                    .iter()
+                    .any(|old| old.request_id == c.request_id && interrupted(old))
+                    && let Some(d) = c.delivery.as_mut()
+                {
+                    d.interrupted = true;
+                }
+            }
+        }
+        return Ok(current);
+    }
+    Ok(snapshot)
+}
+
 pub(super) fn revoke(state: &State, grant: &mut Grant) {
     observe_interrupted(state, grant);
     for c in grant.calls.iter_mut().filter(|c| active(c)) {
@@ -297,16 +329,85 @@ pub(super) fn project(grant: &Grant, session: &str) -> Value {
           "parent":d.and_then(|d|d.parent.as_ref()),"status":status(c),"background":d.is_some_and(|d|d.background),"acknowledged":d.is_some_and(|d|d.acknowledged),"dismissed":d.is_some_and(|d|d.dismissed)})
     }).collect::<Vec<_>>();
     json!({"enabled":grant.enabled,"available":if grant.enabled{grant.max_calls.saturating_sub(grant.calls.len()+grant.held_returns().len())}else{0},
-        "pending":pending(grant),"calls":calls,"ready":ready,
+        "pending":pending(grant),"sessionPending":if session.is_empty(){0}else{pending_for(grant,Some(&hash))},
+        "calls":calls,"ready":ready,
         "cooldownSeconds":grant.limits.cooldown_seconds,"limits":grant.limits})
 }
+fn relay_path(digest: &str) -> PathBuf {
+    Path::new(".oms/hooks/relay").join(format!("delegate-{digest}.json"))
+}
+
+// Best-effort notifications only. The operation remains the durable result.
+// The relay cannot authorize work or supply a prompt, command or file path.
+pub(crate) fn delegate_notice(repo: &Path, id: &str, ready: bool, ctx: &Context<'_>) {
+    if let Ok(digest) = session(&Args::default())
+        && digest != storage::hash(b"")
+        && storage::identifier(id)
+        && !id.starts_with('-')
+    {
+        let _ = storage::transaction(repo, &relay_path(&digest), ctx.interrupted, |bytes| {
+            let mut ids = relay_ids(bytes);
+            ids.retain(|i| i != id);
+            if ready {
+                ids.insert(0, id.to_owned());
+            }
+            ids.truncate(16);
+            Ok((json!(ids).to_string().into_bytes(), ()))
+        });
+    }
+}
+
+fn relay_ids(bytes: &[u8]) -> Vec<String> {
+    if bytes.len() > 4096 {
+        return vec![];
+    }
+    serde_json::from_slice::<Vec<String>>(bytes)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| storage::identifier(id) && !id.starts_with('-'))
+        .take(16)
+        .collect()
+}
+
+fn delegated(repo: &Path, session: &str) -> Vec<String> {
+    use oms_command_operations::peer_operations as ops;
+    let path = relay_path(&address(session));
+    let Some(bytes) = storage::root(repo).ok().and_then(|r| {
+        r.read_no_follow_retrying(
+            &path,
+            oms_safe_fs::ByteReadOptions {
+                missing_ok: true,
+                max_bytes: 4096,
+            },
+        )
+        .ok()
+    }) else {
+        return vec![];
+    };
+    relay_ids(&bytes)
+        .into_iter()
+        .filter(|id| {
+            let op = crate::delegate::background::operation(id);
+            let dir = repo.join(ops::RUN_ROOT).join(op);
+            ops::status(&dir).0 == "done"
+        })
+        .collect()
+}
+
 /// Read-only session projection for lifecycle hooks and both panel transports.
 /// Empty session IDs never receive notices. No prompt or result bytes escape.
 pub fn collaboration(repo: &Path, session: &str) -> Value {
-    match State::for_repo(repo).and_then(|s| s.read()) {
+    let mut projection = match State::for_repo(repo).and_then(|s| s.read()) {
         Ok(grant) => project(&grant, session),
         Err(_) => Value::Null,
+    };
+    if !session.is_empty() {
+        let ids = delegated(repo, session);
+        if !ids.is_empty() {
+            projection["delegated"] = json!(ids);
+        }
     }
+    projection
 }
 pub(super) fn recipient<'a>(call: &'a Call, args: &Args) -> Result<&'a str> {
     let hash = session(args)?;
@@ -359,6 +460,10 @@ pub(super) fn billing(limits: Limits, target: &str) -> Result<()> {
             "CLAUDE_CODE_USE_FOUNDRY",
         ],
         Some("antigravity") => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        Some("pi") if limits.allow_api => &[],
+        Some("pi") => {
+            return fail("automatic Pi consultation requires operator consent for API billing");
+        }
         _ => return fail("unknown consultation provider"),
     };
     if !limits.allow_api
@@ -371,6 +476,26 @@ pub(super) fn billing(limits: Limits, target: &str) -> Result<()> {
     Ok(())
 }
 
+fn recent_target<'a>(grant: &'a Grant, session: &str, task: &str) -> Option<&'a str> {
+    if session == storage::hash(b"") {
+        return None;
+    }
+    grant
+        .calls
+        .iter()
+        .rev()
+        .find(|call| {
+            call.kind.is_none()
+                && call.root_attempt_id.is_none()
+                && call.task_id == task
+                && call.delivery.as_ref().is_some_and(|d| {
+                    d.session == session && !d.dismissed && (!d.background || d.acknowledged)
+                })
+                && call.result.as_ref().is_some_and(Settlement::succeeded)
+        })
+        .map(|call| call.target.as_str())
+}
+
 pub(super) fn select(
     grant: &Grant,
     repo: &Path,
@@ -378,7 +503,7 @@ pub(super) fn select(
     caller: &str,
     requested: Option<&str>,
     pinned: Option<&Call>,
-    managed: bool,
+    request: Option<&Args>,
 ) -> Result<String> {
     let selection = requested.map(Target::parse).transpose()?;
     let candidates = grant.targets.iter().filter(|raw| {
@@ -390,17 +515,28 @@ pub(super) fn select(
                 .is_none_or(|r| Target::parse(raw).is_ok_and(|t| t.matches_selection(r)))
             && pinned.is_none_or(|c| c.target == **raw)
     });
-    let target = if managed || pinned.is_some() {
-        candidates.into_iter().next()
-    } else {
-        let eligible: Vec<_> = candidates
+    let target = if let Some(args) = request.filter(|_| pinned.is_none()) {
+        let mut eligible: Vec<_> = candidates
             .filter(|raw| billing(grant.limits, raw).is_ok())
             .collect();
         if eligible.len() < 2 {
             eligible.first().copied()
         } else {
+            // Break equal health/quota ties without loading transcripts or
+            // inferring a task type from prose. Grant order is the final tie.
+            let prefer = std::env::var("OMS_CONSULT_PROVIDER").ok();
+            let session = session(args)?;
+            let prior = recent_target(grant, &session, args.get("task-id"));
+            eligible.sort_by_key(|t| {
+                (
+                    prefer.as_deref() != t.split(':').next(),
+                    prior != Some(t.as_str()),
+                )
+            });
             crate::providers::preferred_consultation(repo, &eligible)
         }
+    } else {
+        candidates.into_iter().next()
     };
     target
         .cloned()
@@ -487,6 +623,7 @@ pub(super) fn resume(
 ) -> Result<Output> {
     let id = args.required("request-id")?;
     let grant_id = args.required("grant-id")?;
+    fresh_session()?;
     let _guard = state.lock(&request_lock(id), context.interrupted)?;
     let (target, question, helper, task, mut dispatch) =
         state.update(context.interrupted, |grant| {
@@ -667,6 +804,18 @@ mod tests {
             grant_targets(&args).unwrap(),
             ["codex:model=gpt-6.2-sol:account=default"]
         );
+        let mut pi = Args::default();
+        pi.set_value("to", "pi:model=anthropic/claude-sonnet-5-5");
+        assert!(grant_targets(&pi).is_err());
+        pi.set_flag("allow-api");
+        let targets = grant_targets(&pi).unwrap();
+        assert_eq!(
+            targets,
+            ["pi:model=anthropic/claude-sonnet-5-5:account=default"]
+        );
+        assert!(billing(Limits::default(), &targets[0]).is_err());
+        pi.set_value("to", "pi:model=ambiguous");
+        assert!(grant_targets(&pi).is_err());
         let grant = Grant {
             targets: vec![
                 "codex:model=gpt-6.2-sol:account=default".into(),
@@ -686,20 +835,37 @@ mod tests {
                 "claude",
                 Some(query),
                 pin,
-                false,
+                Some(&Args::default()),
             )
         };
         assert_eq!(find("codex:account=work", None).unwrap(), grant.targets[1]);
         assert!(find("codex:account=unknown", None).is_err());
         assert!(find("codex:effort=low:model=gpt-6.2-sol", None).is_err());
         assert!(find("codex:model=other", None).is_err());
-        let root: Call =
+        let mut root: Call =
             serde_json::from_value(json!({"request_id":"q1","target":grant.targets[1],
             "fingerprint":"f","task_id":"","plan_id":"","task_sha256":""}))
             .unwrap();
         assert_eq!(find("codex", Some(&root)).unwrap(), grant.targets[1]);
         assert!(find("codex:account=default", Some(&root)).is_err());
         let mut grant = grant;
+        root.result = Some(Settlement {
+            code: 0,
+            text: "ok".into(),
+            attempt_id: "attempt1".into(),
+            ..cancelled()
+        });
+        let mut delivery =
+            Delivery::new(&Args::default(), "claude", "question", None, &grant).unwrap();
+        delivery.session = "first".into();
+        root.delivery = Some(delivery);
+        grant.calls.push(root);
+        assert_eq!(
+            recent_target(&grant, "first", ""),
+            Some(grant.targets[1].as_str())
+        );
+        assert_eq!(recent_target(&grant, "second", ""), None);
+        assert_eq!(recent_target(&grant, "first", "other-task"), None);
         grant.targets.push("antigravity:model=fixture".into());
         assert_eq!(
             select(
@@ -709,7 +875,7 @@ mod tests {
                 "claude",
                 None,
                 None,
-                false
+                Some(&Args::default())
             )
             .unwrap(),
             grant.targets[2]
@@ -747,13 +913,29 @@ mod tests {
         args.set_flag("async");
         call.delivery = Some(Delivery::new(&args, "claude", "brief", None, &grant).unwrap());
         grant.calls.push(call);
+        grant.calls[0].delivery.as_mut().unwrap().session = address("a");
+        assert_eq!(project(&grant, "a")["sessionPending"], 1);
+        assert_eq!(project(&grant, "")["sessionPending"], 0);
+        grant.calls[0].delivery.as_mut().unwrap().session = storage::hash(b"unrelated");
+        assert_eq!(project(&grant, "a")["sessionPending"], 0);
+        assert_eq!(project(&grant, "a")["pending"], 1);
         observe_interrupted(&state, &mut grant);
         assert_eq!(status(&grant.calls[0]), "queued");
         let owner = state.lock(&request_lock(id), &stop).unwrap();
         grant.calls[0].delivery.as_mut().unwrap().queued.take();
         observe_interrupted(&state, &mut grant);
         assert_eq!(status(&grant.calls[0]), "running");
+        state
+            .update(&stop, |g| {
+                *g = grant;
+                Ok(())
+            })
+            .unwrap();
+        let mut grant = inspect(&state).unwrap();
+        assert_eq!(status(&grant.calls[0]), "running");
         drop(owner);
+        assert_eq!(status(&inspect(&state).unwrap().calls[0]), "unknown");
+        assert!(!interrupted(&state.read().unwrap().calls[0]));
         observe_interrupted(&state, &mut grant);
         assert_eq!(status(&grant.calls[0]), "unknown");
         assert!(!queued(&grant.calls[0]));

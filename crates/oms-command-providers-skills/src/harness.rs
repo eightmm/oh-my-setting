@@ -529,7 +529,24 @@ mod tests {
         std::fs::write(
             &driver,
             format!(
-                "import ext from {url};\nconst h = {{}};\next({{ on: (n, f) => (h[n] = f) }});\nconst ctx = {{ cwd: '.' }};\nawait h.session_start({{ reason: 'new' }}, ctx);\nconst r = await h.before_agent_start({{ prompt: 'hi' }}, ctx);\nawait h.agent_settled({{}}, ctx);\nconsole.log(JSON.stringify(r));\n",
+                r#"import ext from {url};
+const h = {{}};
+ext({{ on: (n, f) => (h[n] = f) }});
+const ctx = {{ cwd: '.' }};
+await h.session_start({{ reason: 'new' }}, ctx);
+const r = await h.before_agent_start({{ prompt: 'hi' }}, ctx);
+const tool = {{ toolName:'bash', toolCallId:'a', isError:true, input:{{command:'cargo test'}}, structuredContent:{{exit_code:1,output:'private'}} }};
+h.tool_result({{...tool, parentToolCallId:'nested'}}, ctx);
+h.tool_result({{...tool, structuredContent:undefined}}, ctx);
+h.tool_result({{...tool, toolName:'edit', toolCallId:'b', isError:false}}, ctx);
+h.tool_result(tool, ctx);
+h.tool_execution_end(tool, ctx);
+const before = [{{role:'user'}}];
+const c = await h.context({{messages:before}}, ctx);
+if (before.length !== 1 || await h.context({{messages:before}}, ctx)) throw Error('duplicate or destructive context');
+await h.agent_settled({{}}, ctx);
+console.log(JSON.stringify([r,c]));
+"#,
                 url = serde_json::to_string(&format!("file://{}", dir.join(EXTENSIONS[1].0).display())).unwrap()
             ),
         )
@@ -559,6 +576,28 @@ mod tests {
         }
         assert!(calls.contains("\"session_id\":\"oms-pi-t1\""), "{calls}");
         assert!(calls.contains("\"prompt\":\"hi\""), "{calls}");
+        assert!(stdout.contains("\"role\":\"custom\""), "{stdout}");
+        assert_eq!(calls.matches("PostToolUse").count(), 2, "{calls}");
+        assert_eq!(calls.matches("PiContext").count(), 1, "{calls}");
+        assert!(calls.contains("\"exit_code\":1") && calls.contains("\"tool_name\":\"Edit\""));
+        assert!(!calls.contains("private"));
+        std::fs::write(&log, "").unwrap();
+        let standalone = Command::new("node")
+            .arg(&driver)
+            .env("OMS_BIN", &fake)
+            .env("OMS_AGENT", "pi")
+            .env("OMS_SESSION_ID", "pi-solo")
+            .env_remove("OMS_PANEL_MAIN_ATTEMPT")
+            .env_remove("OMS_HARNESS_CHILD")
+            .output()
+            .unwrap();
+        assert!(standalone.status.success());
+        let solo = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            solo.contains("\"session_id\":\"pi-solo\"") && solo.contains("PiContext"),
+            "{solo}"
+        );
+        assert!(!solo.contains("relay") && !solo.contains("prompt") && !solo.contains("private"));
         // relay exits non-zero in the stub: the extension degrades instead of failing Pi.
         // A missing or failing binary yields no injected context.
         for bin in [root.join("absent"), root.join("cache")] {

@@ -323,7 +323,7 @@
       },
       "peer_if_needed": {
         "type": "string",
-        "description": "For auto only. Allow one optional question to another granted provider (auto or a provider name). The full exchange consumes three calls."
+        "description": "For auto only. Choose auto or one granted provider for an optional question. A return costs one call. With auto and depth 3, a third distinct provider can participate. Total cost is one, three or five calls."
       },
       "prompt": {
         "type": "string",

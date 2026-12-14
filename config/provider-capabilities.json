@@ -162,7 +162,12 @@
         "test": ["crates/oms-command-peer/src/providers.rs::native_write_transports", "crates/oms-command-peer/tests/peer_contract.rs::provider_native_transports_match_shell_contract", "crates/oms-command-peer/tests/peer_contract.rs::provider_private_prompt_cleanup_and_read_boundaries"],
         "note": "Read calls require a disposable detached worktree; fixture isolation checks do not establish live provider containment."
       },
-      "observe": {"status": "unknown", "verified": "fixture", "note": "Hook delivery depends on the installed provider surfaces; current native panel fixtures do not establish Antigravity activity delivery."},
+      "observe": {
+        "status": "partial", "verified": "fixture",
+        "impl": ["crates/oms-command-lifecycle/src/agy_hook.rs::run", "crates/oms-command-hooks/src/routing.rs::run"],
+        "test": ["crates/oms-command-lifecycle/tests/native_lifecycle.rs::agy_preinvocation_forwards_session_without_user_prompt_or_intake", "crates/oms-command-hooks/tests/host_adapter.rs::adaptive_hook_replays_only_real_events_and_addresses_the_originating_session"],
+        "limit": "PreInvocation fixtures surface session notices even on later invocations. Only explicit errors from the registered subagent and workflow tools can establish a repeated failure. Tool callbacks depend on host support and registration. Shell activity, compaction, live delivery and wakeup remain unverified."
+      },
       "resume": {"status": "unsupported", "verified": "fixture", "note": "Native panel launch refuses Antigravity resume without a verified session binding."},
       "send_message": {"status": "unknown", "verified": "fixture", "note": "No current native fixture establishes Antigravity idle activity or prompt delivery for the shared wake path."},
       "stop": {
@@ -197,8 +202,8 @@
       "observe": {
         "status": "partial", "verified": "fixture",
         "impl": ["crates/oms-command-hooks/src/lib.rs::pi_hook", "crates/oms-command-hooks/src/lifecycle.rs::activity"],
-        "test": ["crates/oms-command-hooks/tests/host_adapter.rs::harness_hook_pi_relay_records_idle_and_relay_hint_shows_the_other_agents_card", "crates/oms-command-hooks/tests/host_adapter.rs::panel_safe_point_reads_activity_once_and_keeps_noop_hook_parity"],
-        "limit": "Fixture Pi hook payloads update busy/idle activity; no waiting state, native transcript reader or live extension delivery is established."
+        "test": ["crates/oms-command-hooks/tests/host_adapter.rs::harness_hook_pi_relay_records_idle_and_relay_hint_shows_the_other_agents_card", "crates/oms-command-hooks/tests/host_adapter.rs::panel_safe_point_reads_activity_once_and_keeps_noop_hook_parity", "crates/oms-command-providers-skills/src/harness.rs::embedded_pi_extension_calls_native_oms_without_python", "crates/oms-command-hooks/tests/host_adapter.rs::adaptive_hook_replays_only_real_events_and_addresses_the_originating_session"],
+        "limit": "Pi extension fixtures cover busy and idle activity, successful edits, explicit shell exit codes and notices at a natural context or prompt boundary. Standalone delivery requires an explicit OMS_SESSION_ID. Waiting state, native transcript reading, live callback delivery and wakeup remain unverified."
       },
       "resume": {"status": "unknown", "verified": "fixture", "note": "Panel launch refuses Pi resume without a verified binding. Standalone native session resume code exists with an installed-help check, but current fixtures do not establish that path."},
       "send_message": {"status": "unknown", "verified": "fixture", "note": "Pi hook payloads can supply an idle record, but no current native fixture drives a wake into a Pi main."},

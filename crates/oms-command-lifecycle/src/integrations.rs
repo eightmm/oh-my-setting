@@ -157,7 +157,27 @@ fn owned_entry(command: &str, executable: &str, script: &str, paths: &Paths) -> 
         || root.join(".agents/plugins/marketplace.json").is_file()
             && root.join("scripts/install-claude-hooks.sh").is_file())
 }
+/// Shape of the Claude callback installed by schema 13. Callers must also
+/// verify command ownership before retiring it.
+pub fn retired_guard_defaults(event: &str, matcher: &Value, row: &Value) -> bool {
+    event == "PreToolUse"
+        && matcher == "Edit|Write|MultiEdit|NotebookEdit"
+        && row["type"] == "command"
+        && row["timeout"] == 5
+        && row.as_object().is_some_and(|obj| obj.len() == 3)
+}
+
 pub(crate) fn owned_hook(command: &str, paths: &Paths, expected: &Value) -> Result<bool> {
+    // Account removal separately verifies the stored receipt against the exact row.
+    owned_setting(command, paths, expected, true)
+}
+
+fn owned_setting(
+    command: &str,
+    paths: &Paths,
+    expected: &Value,
+    retire_guard: bool,
+) -> Result<bool> {
     for row in expected["surfaces"].as_array().unwrap() {
         let verb = row["script"].as_str().unwrap();
         if owned_native(command, verb, paths)
@@ -167,16 +187,14 @@ pub(crate) fn owned_hook(command: &str, paths: &Paths, expected: &Value) -> Resu
         }
     }
     // Older installers used both the PATH command and the owned absolute entry point.
-    if command == "oms main-write-guard-hook"
-        || owned_native(command, "main-write-guard-hook", paths)
+    if retire_guard
+        && (command == "oms main-write-guard-hook"
+            || owned_native(command, "main-write-guard-hook", paths)
+            || owned_entry(command, "bash", "main-write-guard-hook.sh", paths)?)
     {
         return Ok(true);
     }
-    for retired in [
-        "tier-guard-hook.sh",
-        "panel-direct-work-hook.sh",
-        "main-write-guard-hook.sh",
-    ] {
+    for retired in ["tier-guard-hook.sh", "panel-direct-work-hook.sh"] {
         if owned_entry(command, "bash", retired, paths)? {
             return Ok(true);
         }
@@ -275,6 +293,7 @@ fn hooks(paths: &Paths, options: &Options, tx: &mut Transaction, _flag: &AtomicB
             .as_array_mut()
             .ok_or_else(|| r::Error(2, "hook event must be an array".into()))?;
         for group in groups.iter_mut() {
+            let matcher = group["matcher"].clone();
             let rows = group
                 .get_mut("hooks")
                 .and_then(Value::as_array_mut)
@@ -283,7 +302,14 @@ fn hooks(paths: &Paths, options: &Options, tx: &mut Transaction, _flag: &AtomicB
             for row in rows.drain(..) {
                 let ours = row["command"]
                     .as_str()
-                    .map(|s| owned_hook(s, paths, &expected))
+                    .map(|s| {
+                        owned_setting(
+                            s,
+                            paths,
+                            &expected,
+                            retired_guard_defaults(event, &matcher, &row),
+                        )
+                    })
                     .transpose()?
                     .unwrap_or(false);
                 if ours

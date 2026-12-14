@@ -579,18 +579,22 @@ pub(crate) fn prompt(
     frozen_diff: Option<&[u8]>,
     context: &Context<'_>,
 ) -> Result<crate::request_context::Prompt> {
+    let workspace = tool == "peer-ask" && args.has("_lead-write");
     let mut body = crate::request_context::Prompt::framing(if tool == "peer-review" {
-        "You are an independent reviewer. Review the diff and report concrete bugs with source evidence. Do not modify files.\n"
+        "Review the diff independently. Report concrete bugs with source evidence. Do not modify files.\n"
     } else if tool == "advise" {
-        "You are an adversarial decision advisor. Examine the decision, evidence, alternatives, risks and next action. Do not modify files.\n"
-    } else if tool == "peer-ask" && args.has("_lead-write") {
+        "Examine the decision, evidence, alternatives, risks and next action. Do not modify files.\n"
+    } else if workspace {
         if args.has("_lead-resumed") {
             ""
         } else {
-            "You are the project's OMS Lead working directly in this repository with workspace write access. Follow the user's instructions, run relevant verification when editing code, and report concise results with file paths.\n"
+            "Keep changes within the authorized workspace and scope. Publication requires separate authorization.\n"
         }
-    } else {
+    } else if args.has("synthesis-json") {
+        // Plan checks the exact discussion prompt when admitting a synthesis.
         discussion::COUNCIL_INITIAL_ROLE
+    } else {
+        "Read-only request. Do not modify files or run git commit or git push.\n"
     });
     if tool == "peer-review" && args.has("_review-incremental-note") {
         body.untrusted(
@@ -603,7 +607,7 @@ pub(crate) fn prompt(
     if tool == "peer-review" && args.has("adaptive") {
         body.push_str("Use one concise review pass. Focus on concrete correctness, regressions, unsafe behavior and unmet acceptance criteria; inspect relevant security boundaries when touched. Ignore style preferences, speculative redesign and requests for another general review. Report only actionable findings with source evidence; say when evidence is missing.\n");
     }
-    if !(tool == "peer-ask" && args.has("_lead-write")) {
+    if !workspace || !args.has("_lead-resumed") {
         body.push_str(discussion::COUNCIL_INITIAL_PRECEDENCE);
     }
     if args.has("hypothesis") {
@@ -695,7 +699,7 @@ pub(crate) fn prompt(
                 digest.as_bytes(),
             )?;
         }
-    } else if tool == "peer-ask" && args.has("_lead-write") && args.has("_lead-resumed") {
+    } else if workspace && args.has("_lead-resumed") {
         body.push_layer("task", question);
         return Ok(body);
     } else {
@@ -761,8 +765,8 @@ pub(crate) fn prompt(
         body.push_str(crate::review::GATE_INSTRUCTION);
     } else if tool == "peer-review" && args.has("adaptive") {
         body.push_str(crate::review::ADAPTIVE_FINDINGS_INSTRUCTION);
-    } else {
-        body.push_str("\nAnswer:\nTradeoffs:\nEvidence:\nRisks:\nRecommendation:\nVerification:\n");
+    } else if args.has("until-agreement") {
+        body.push_str("\nStart with a single Answer: line so agreement can be compared.\n");
     }
     safety::outbound_prompt(body.as_bytes())?;
     Ok(body)
@@ -1100,7 +1104,9 @@ fn apply_target_explicitness(route: &mut providers::Route, args: &Args) {
 }
 
 fn output_mode(args: &Args) -> providers::OutputMode<'static> {
-    if args.has("output-json") || args.has("synthesis-json") {
+    if args.has("_consult-request-id") {
+        providers::OutputMode::Consultation
+    } else if args.has("output-json") || args.has("synthesis-json") {
         providers::OutputMode::Native
     } else {
         providers::OutputMode::Legacy
@@ -2829,6 +2835,42 @@ mod tests {
     };
     use std::ffi::OsString;
     use std::path::Path;
+
+    #[test]
+    fn peer_prompts_keep_access_limits_and_only_requested_output_contracts() {
+        use super::discussion;
+        let repo = Path::new(".");
+        let ctx = crate::Context {
+            cwd: repo,
+            source: repo,
+            interrupted: &std::sync::atomic::AtomicBool::new(false),
+            executor: &crate::process::Native,
+            heartbeat: None,
+        };
+        let make = |tool: &str, args: &super::Args| {
+            super::prompt(tool, args, repo, "Inspect parser", None, &ctx)
+                .unwrap()
+                .to_string()
+        };
+        let mut args = super::Args::default();
+        for tool in ["peer-ask", "agent-call", "consult"] {
+            let ordinary = make(tool, &args);
+            assert!(ordinary.contains("Read-only") && ordinary.contains("Do not modify files"));
+            assert!(ordinary.contains("Inspect parser"));
+            assert!(!ordinary.contains("advisor") && !ordinary.contains("Tradeoffs:"));
+        }
+        args.set_flag("synthesis-json");
+        let council = make("peer-ask", &args);
+        assert!(council.starts_with(discussion::COUNCIL_INITIAL_ROLE));
+        assert!(council.ends_with(discussion::COUNCIL_INITIAL_SECTIONS));
+        args.remove("synthesis-json");
+        args.set_flag("_lead-write");
+        let workspace = make("peer-ask", &args);
+        assert!(workspace.contains("workspace") && !workspace.contains("OMS Lead"));
+        assert!(!workspace.contains("Read-only") && !workspace.contains("Tradeoffs:"));
+        args.set_flag("_lead-resumed");
+        assert_eq!(make("peer-ask", &args), "Inspect parser");
+    }
 
     #[test]
     fn route_timeouts_distinguish_streaming_and_non_streaming_providers() {

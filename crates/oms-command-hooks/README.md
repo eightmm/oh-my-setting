@@ -43,7 +43,7 @@ command, task ID and successful transition output. Checks require explicit
 success or failure evidence.
 Tool IDs deduplicate callbacks. The observer counts up to four interleaved
 commands by digest. A successful rerun clears its failure count. During a
-cooldown or while peer work is pending or unread, one recent opportunity
+cooldown or while this session has pending work or unread results, one recent opportunity
 can wait for the next prompt, resume or compaction. A matching success or
 new edit clears stale advice. Elapsed time and token usage never trigger advice.
 `OMS_COLLABORATION_AWARENESS=0` turns suggestions off. The grant controls
@@ -52,10 +52,15 @@ the cooldown (600 seconds by default). No hook launches a peer or wakes a host.
 The existing private grant exposes ready request IDs only for the originating
 session. Notices include a retrieval command, never an answer. Delivery of
 the hint leaves the result unacknowledged. SessionStart after compaction or
-resume can restore an unread notice or a count of pending project calls.
-Antigravity's first PreInvocation and Pi's next panel prompt can
-surface ready results. Provider configuration and callback fixtures do not
-establish live delivery.
+resume can restore an unread notice or a count of pending calls for this session.
+
+Antigravity can surface results on PreInvocation. Later invocations within
+a turn check only for peer notices. Registered subagent and workflow tools
+contribute evidence only for explicit errors with matching digests. Pi records
+successful edits and shell results with structured exit codes. A natural
+context callback after tools or the next prompt can surface a notice.
+Standalone Pi requires an explicit `OMS_SESSION_ID` shared with its peer CLI.
+Provider configuration and callback fixtures do not establish live delivery.
 
 The observer uses `.oms/hooks/sessions/*.collaboration.json` for bounded
 digests, counters and notice history. Hook events record

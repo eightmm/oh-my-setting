@@ -59,6 +59,21 @@ pub fn run(raw: &[u8], ctx: &Context<'_>) -> Output {
     let Some(repo) = repo(&v, ctx) else {
         return empty();
     };
+    // Antigravity may call PreInvocation repeatedly within a turn. Only the
+    // first boundary runs prompt-level work. Tool callbacks are evidence only.
+    if event(&v) == "PostToolUseFailure" && v.get("operation_sha256").is_some() {
+        if env("OMS_SKILL_ROUTER_OFF") != "1" {
+            crate::observer::record(&v, &repo, ctx);
+        }
+        return empty();
+    }
+    if event(&v) == "PreInvocation" && v["invocationNum"].as_u64().is_some_and(|n| n > 1) {
+        return if env("OMS_SKILL_ROUTER_OFF") == "1" {
+            empty()
+        } else {
+            out(crate::observer::hint(&v, &repo, ctx))
+        };
+    }
     let is_adopted = adopted(&repo);
     let mut output = String::from_utf8_lossy(&lifecycle::journal(&repo, true, ctx)).into_owned();
     if env("OMS_LESSON_CAPTURE") == "1" && is_adopted {

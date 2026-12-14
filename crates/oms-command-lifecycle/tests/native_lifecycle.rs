@@ -4186,17 +4186,24 @@ esac
             source.join("scripts").join(script).display()
         )
     };
+    let guard = |command: &str| json!({"type":"command","command":command,"timeout":5});
+    let old = format!(
+        "'{}' main-write-guard-hook",
+        home.join(".local/bin/oms").display()
+    );
+    let matcher = "Edit|Write|MultiEdit|NotebookEdit";
+    let mut custom_timeout = guard(&old);
+    custom_timeout["timeout"] = json!(9);
+    let custom_matcher = json!({"matcher":"Edit","hooks":[guard(&old)]});
     write(
         &settings,
         &json!({"custom":true,"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
         {"type":"command","command":legacy("command-guard-hook.sh"),"onFailure":"block"},
-        {"type":"command","command":format!("'{}' main-write-guard-hook",home.join(".local/bin/oms").display())},
-        {"type":"command","command":legacy("main-write-guard-hook.sh")},
-        {"type":"command","command":"oms main-write-guard-hook"},
-        {"type":"command","command":"oms main-write-guard-hook --custom"},
-        {"type":"command","command":"custom main-write-guard-hook"},
         {"type":"command","command":"custom-hook"}
-    ]}]},"statusLine":{"type":"command","command":format!("python3 '{}'",source.join("scripts/claude-statusline.py").display())}}),
+    ]},{"matcher":matcher,"hooks":[
+        guard(&old),guard(&legacy("main-write-guard-hook.sh")),guard("oms main-write-guard-hook"),
+        guard("oms main-write-guard-hook --custom"),guard("custom main-write-guard-hook"),custom_timeout
+    ]},custom_matcher]},"statusLine":{"type":"command","command":format!("python3 '{}'",source.join("scripts/claude-statusline.py").display())}}),
     );
     success(call("install-claude-hooks", &[], &source, &host));
     let installed = read(&settings);
@@ -4208,8 +4215,16 @@ esac
             .to_string()
             .matches("main-write-guard-hook")
             .count(),
-        2
+        4
     );
+    let check_custom = |settings: &Value| {
+        assert_eq!(
+            settings["hooks"]["PreToolUse"][1]["hooks"][2],
+            custom_timeout
+        );
+        assert_eq!(settings["hooks"]["PreToolUse"][2], custom_matcher);
+    };
+    check_custom(&installed);
     assert!(
         installed
             .to_string()
@@ -4229,6 +4244,7 @@ esac
     doctor_hook_evidence(&source, &root, &host, &cache, &payload);
     success(call("install-claude-hooks", &["--remove"], &source, &host));
     let removed = read(&settings);
+    check_custom(&removed);
     assert!(removed.to_string().contains("custom-hook"));
     assert!(
         removed
@@ -6477,6 +6493,10 @@ fn agy_preinvocation_forwards_session_without_user_prompt_or_intake() {
             }
             *self.1.borrow_mut() = Some(input.to_vec());
             let v: Value = serde_json::from_slice(input).expect("adapted json");
+            if v["hook_event_name"] == "PostToolUseFailure" {
+                assert_eq!(v["operation_sha256"].as_str().unwrap().len(), 64);
+                return (0, b"never inject tool output".to_vec(), Vec::new());
+            }
             assert_eq!(
                 (&v["hook_event_name"], &v["prompt"]),
                 (&json!("PreInvocation"), &json!(""))
@@ -6593,8 +6613,38 @@ fn agy_preinvocation_forwards_session_without_user_prompt_or_intake() {
     let (later, fwd, _) = invoke("preinvocation", pre("conv-1", 2, Some("이어서")), &[]);
     assert_eq!((later, fwd), (json!({}), None));
 
-    // Delegated sessions retain AGY tracking.
     fs::create_dir_all(root.join(".oms")).unwrap();
+    let (later, forwarded, hooks) = invoke("preinvocation", pre("conv-1", 2, Some("이어서")), &[]);
+    assert_eq!(hooks, "skill-router");
+    assert_eq!(forwarded.unwrap()["invocationNum"], 2);
+    assert_eq!(
+        later["injectSteps"][0]["systemMessage"]["systemMessage"],
+        "peer ready"
+    );
+    let failure = json!({"workspacePaths":[root],"conversationId":"conv-1",
+        "toolCall":{"name":"run_workflow","id":"ag-1","args":{"Description":"private"}},
+        "error":"sensitive"});
+    let (post, fwd, _) = invoke("posttooluse", failure.clone(), &[]);
+    let forwarded = fwd.unwrap();
+    assert_eq!(post, json!({}));
+    assert_eq!(forwarded["tool_use_id"], "ag-1");
+    for text in ["private", "sensitive"] {
+        assert!(!forwarded.to_string().contains(text));
+    }
+    for (key, replacement) in [
+        ("/toolCall/name", "other"),
+        ("/error", ""),
+        ("/toolCall/id", ""),
+    ] {
+        let mut ignored = failure.clone();
+        *ignored.pointer_mut(key).unwrap() = json!(replacement);
+        assert_eq!(
+            invoke("posttooluse", ignored, &[]),
+            (json!({}), None, String::new())
+        );
+    }
+
+    // Delegated sessions retain AGY tracking.
     let flag = AtomicBool::new(false);
     let main = create_attempt(
         &root,

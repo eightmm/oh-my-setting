@@ -1378,6 +1378,7 @@ pub(crate) enum OutputMode<'a> {
         Option<&'a crate::process::StreamTap>,
     ),
     Native,
+    Consultation,
     /// Exact read route and terminal native answer for an indexed candidate.
     Candidate(&'a CandidateCall),
     /// Legacy rendering plus the provider's own terminal answer field, kept
@@ -1397,7 +1398,7 @@ impl OutputMode<'_> {
     fn native(self) -> bool {
         matches!(
             self,
-            Self::Native | Self::Candidate(_) | Self::BoundReview(_)
+            Self::Native | Self::Consultation | Self::Candidate(_) | Self::BoundReview(_)
         )
     }
 }
@@ -2736,7 +2737,9 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
     }
     prompt.validate()?;
     crate::safety::outbound_prompt(prompt.bytes())?;
-    if output_mode.native() {
+    let pi_consult =
+        matches!(output_mode, OutputMode::Consultation) && route.provider == "pi" && !write;
+    if output_mode.native() && !pi_consult {
         require_native_output(&route.provider)?;
     } else if !discovered(&route.provider) {
         return Err(Error::new(127, "provider command not found"));
@@ -3201,7 +3204,12 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
                 result.complete,
             )
         } else if output_mode.native() {
-            match decode_native_output(&route.provider, &result.stdout) {
+            let answer = if pi_consult {
+                crate::pi_served::consultation(&result.stdout, &route.model)
+            } else {
+                decode_native_output(&route.provider, &result.stdout)
+            };
+            match answer {
                 Some(answer) if family_confirmed => (answer, result.code == 0),
                 Some(_) => {
                     result.stderr.extend_from_slice(

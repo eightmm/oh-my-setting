@@ -11031,6 +11031,37 @@ fn executor_injection() {
         assert_eq!(seen.1, repo.canonicalize().unwrap());
     }
     assert_eq!(rec.0.lock().unwrap().len(), rows.as_array().unwrap().len());
+
+    // A completed grant answer can mention a real operation without becoming
+    // its task snapshot, even on a client that negotiated the tasks extension.
+    struct Answer(String);
+    impl CommandExecutor for Answer {
+        fn execute(&self, request: &CommandRequest<'_>) -> Result<Captured, String> {
+            assert!(request.is_consultation_action());
+            Ok(Captured::from_output(0, self.0.as_bytes(), b""))
+        }
+    }
+    let op = "ask-20261126T020000Z-abcdef12";
+    std::fs::create_dir_all(repo.join(".oms/artifacts/mcp").join(op)).unwrap();
+    let text = json!({"operation":op}).to_string();
+    let mut server = Server::with_executor(
+        &source,
+        &repo,
+        &flag,
+        config(true, true),
+        std::sync::Arc::new(Answer(text.clone())),
+    )
+    .unwrap();
+    let reply = server.handle(&json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "_meta":modern(),"name":"oms_peer_start","arguments":{"kind":"auto_result","request_id":"answer"}
+        }
+    })).unwrap();
+    assert_eq!(reply["result"]["resultType"], "complete");
+    assert_eq!(
+        reply["result"]["content"][0]["text"].as_str(),
+        Some(text.as_str())
+    );
 }
 fn clear_python(c: &mut Command) -> &mut Command {
     c.env_remove("PYTHONUTF8").env_remove("PYTHONIOENCODING")

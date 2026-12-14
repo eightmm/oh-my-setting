@@ -127,8 +127,20 @@ impl State {
             || v["success"] == false
             || exit.is_some_and(|n| n != 0);
         let mut task = None;
-        if tool == "Bash" && !command.is_empty() {
-            let digest = hash(command);
+        let operation = text(v, "operation_sha256");
+        let native_error = event(v) == "PostToolUseFailure"
+            && matches!(
+                tool,
+                "invoke_subagent" | "swarm" | "run_workflow" | "manage_subagents"
+            )
+            && operation.len() == 64
+            && operation.bytes().all(|b| b.is_ascii_hexdigit());
+        if native_error || tool == "Bash" && !command.is_empty() {
+            let digest = if native_error {
+                format!("agy:{operation}")
+            } else {
+                hash(command)
+            };
             if failed {
                 if self
                     .deferred
@@ -207,6 +219,20 @@ impl State {
         }
     }
 
+    fn record(&mut self, v: &Value) -> bool {
+        let Some(kind) = self.tool(v) else {
+            return false;
+        };
+        self.last_opportunity = kind.into();
+        let digest = if kind == "repeated_failure" {
+            self.failed_command.clone()
+        } else {
+            hash(text(&v["tool_input"], "command").trim())
+        };
+        self.deferred = Some((kind.into(), digest));
+        true
+    }
+
     fn observe(
         &mut self,
         v: &Value,
@@ -216,23 +242,33 @@ impl State {
         // Process evidence before choosing which single notice to deliver.
         let active = projection["enabled"] == true
             && projection["available"].as_u64().is_some_and(|n| n > 0);
-        let observation = if active && matches!(event(v), "PostToolUseFailure" | "PostToolUse") {
-            self.tool(v)
-        } else {
-            None
-        };
-        if let Some(kind) = observation {
-            self.last_opportunity = kind.into();
-            self.deferred = Some((kind.into(), hash(text(&v["tool_input"], "command").trim())));
-        }
-        let pending = projection["pending"].as_u64().unwrap_or_default();
-        let ready: Vec<_> = projection["ready"]
-            .as_array()
+        let observed =
+            active && matches!(event(v), "PostToolUseFailure" | "PostToolUse") && self.record(v);
+        let pending = projection["sessionPending"].as_u64().unwrap_or_default();
+        let ready: Vec<_> = [("ready", "consult"), ("delegated", "peer-delegate")]
             .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|id| identifier(id, 160) && !id.starts_with(['-', '.']) && !id.contains(':'))
-            .take(64)
+            .flat_map(|(key, verb)| {
+                projection[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|id| {
+                        identifier(id, 160) && !id.starts_with(['-', '.']) && !id.contains(':')
+                    })
+                    .take(16)
+                    .map(move |id| {
+                        (
+                            verb,
+                            id,
+                            if verb == "consult" {
+                                hash(id)
+                            } else {
+                                hash(format!("delegate:{id}"))
+                            },
+                        )
+                    })
+            })
             .collect();
         let restoring = event(v) == "SessionStart"
             && matches!(text(v, "source"), "resume" | "compact")
@@ -240,20 +276,13 @@ impl State {
                 .last_restore
                 .is_none_or(|last| now.saturating_sub(last) >= 30);
         self.announced
-            .retain(|digest| ready.iter().any(|id| &hash(id) == digest));
-        let fresh = ready
-            .iter()
-            .copied()
-            .find(|id| !self.announced.contains(&hash(id)));
-        if let Some(request) = fresh.or_else(|| {
-            if restoring {
-                ready.first().copied()
-            } else {
-                None
-            }
-        }) {
+            .retain(|digest| ready.iter().any(|(_, _, d)| d == digest));
+        let fresh = ready.iter().find(|(_, _, d)| !self.announced.contains(d));
+        if let Some(&(verb, request, ref digest)) =
+            fresh.or_else(|| if restoring { ready.first() } else { None })
+        {
             if fresh.is_some() {
-                self.announced.push(hash(request));
+                self.announced.push(digest.clone());
             }
             if restoring {
                 self.last_restore = Some(now);
@@ -262,14 +291,15 @@ impl State {
             if safe_text(request, 160) != request {
                 return Some((
                     "peer_result",
-                    "[oms] A peer result is ready. Status available via oms consult --auto-status."
-                        .into(),
+                    format!(
+                        "[oms] A result from oms {verb} is ready. Check your saved request ID."
+                    ),
                 ));
             }
             return Some((
                 "peer_result",
                 format!(
-                    "[oms] {} peer result(s) ready. Read with `oms consult --result --request-id {request}`.",
+                    "[oms] {} peer result(s) ready. Read with `oms {verb} --result --request-id {request}`.",
                     ready.len()
                 ),
             ));
@@ -279,16 +309,20 @@ impl State {
             return Some((
                 "peer_pending",
                 format!(
-                    "[oms] {pending} project peer request(s) pending. Status available via oms consult --auto-status."
+                    "[oms] {pending} peer request(s) pending in this session. Status available via oms consult --auto-status."
                 ),
             ));
         }
         if !active
             || pending != 0
+            || projection["pending"]
+                .as_u64()
+                .zip(projection["limits"]["max_concurrent"].as_u64())
+                .is_some_and(|(total, limit)| total >= limit)
             || !ready.is_empty()
-            || !(observation.is_some()
+            || !(observed
                 || restoring
-                || matches!(event(v), "UserPromptSubmit" | "PreInvocation"))
+                || matches!(event(v), "UserPromptSubmit" | "PreInvocation" | "PiContext"))
         {
             return None;
         }
@@ -303,7 +337,7 @@ impl State {
         let (kind, reason) = match deferred.as_str() {
             "repeated_failure" => (
                 "repeated_failure",
-                "The same command failed three times. An independent diagnosis may help.",
+                "The same operation failed three times. An independent diagnosis may help.",
             ),
             "task_discovered" => (
                 "task_discovered",
@@ -337,6 +371,20 @@ impl State {
 }
 
 pub(crate) fn hint(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
+    process(v, repo, ctx, true)
+}
+
+// Some callbacks cannot return additional context. They must never advance
+// notice history, even if a peer result is already waiting.
+pub(crate) fn record(v: &Value, repo: &Path, ctx: &Context<'_>) {
+    if !text(v, "tool_use_id").is_empty()
+        && matches!(event(v), "PostToolUse" | "PostToolUseFailure")
+    {
+        process(v, repo, ctx, false);
+    }
+}
+
+fn process(v: &Value, repo: &Path, ctx: &Context<'_>, deliver: bool) -> String {
     let sid = session(v);
     if child()
         || sid.is_empty()
@@ -348,24 +396,28 @@ pub(crate) fn hint(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
                 | "PostToolUseFailure"
                 | "UserPromptSubmit"
                 | "PreInvocation"
+                | "PiContext"
                 | "SessionStart"
         )
     {
         return String::new();
     }
     let mut projection = oms_command_peer::collaboration(repo, sid);
-    if projection["enabled"] != true {
+    if projection["enabled"] != true && projection["delegated"].is_null() {
         return String::new();
     }
     if off("OMS_COLLABORATION_AWARENESS") {
         projection["enabled"] = json!(false);
     }
-    let inbox = projection["ready"]
-        .as_array()
-        .is_some_and(|rows| !rows.is_empty());
+    let inbox = deliver
+        && ["ready", "delegated"].iter().any(|key| {
+            projection[*key]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        });
     let restoring = event(v) == "SessionStart"
         && matches!(text(v, "source"), "resume" | "compact")
-        && projection["pending"].as_u64().is_some_and(|n| n > 0);
+        && projection["sessionPending"].as_u64().is_some_and(|n| n > 0);
     let path = state_path(repo, v, ".collaboration");
     let observe = projection["enabled"] == true
         && projection["available"].as_u64().is_some_and(|n| n > 0)
@@ -379,7 +431,12 @@ pub(crate) fn hint(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
         } else {
             serde_json::from_slice(raw).map_err(|_| "invalid collaboration hint state")?
         };
-        let result = state.observe(v, &projection, ctx.snapshot.seconds() as u64);
+        let result = if deliver {
+            state.observe(v, &projection, ctx.snapshot.seconds() as u64)
+        } else {
+            state.record(v);
+            None
+        };
         Ok((
             serde_json::to_vec(&state).map_err(|_| "invalid hint")?,
             result,
@@ -418,13 +475,36 @@ mod tests {
     use super::*;
 
     fn policy() -> Value {
-        json!({"enabled":true,"available":2,"pending":0,"ready":[],"cooldownSeconds":600})
+        json!({"enabled":true,"available":2,"pending":3,"sessionPending":0,"ready":[],"cooldownSeconds":600})
     }
 
     fn failure(id: usize) -> Value {
         json!({"hook_event_name":"PostToolUseFailure","session_id":"s","tool_name":"Bash",
                "tool_input":{"command":"cargo test private_test"},"tool_use_id":format!("private{id}"),
                "error":"Exit code 1\nprivate message"})
+    }
+
+    #[test]
+    fn a_completed_write_has_a_distinct_notice_even_without_a_read_grant() {
+        let v = json!({"hook_event_name":"UserPromptSubmit"});
+        let mut state = State::default();
+        let mut view = json!({"enabled":false,"delegated":["writer"]});
+        assert!(
+            state
+                .observe(&v, &view, 1)
+                .unwrap()
+                .1
+                .contains("oms peer-delegate --result --request-id writer")
+        );
+        assert!(state.observe(&v, &view, 2).is_none());
+        view["ready"] = json!(["writer"]);
+        assert!(
+            state
+                .observe(&v, &view, 3)
+                .unwrap()
+                .1
+                .contains("oms consult --result --request-id writer")
+        );
     }
 
     #[test]
@@ -458,7 +538,11 @@ mod tests {
     fn interleaved_failures_wait_for_the_inbox_and_survive_compaction_once() {
         let mut state = State::default();
         let mut busy = policy();
-        busy["pending"] = json!(1);
+        busy["sessionPending"] = json!(1);
+        let resume = json!({"hook_event_name":"SessionStart","source":"resume"});
+        let (_, hint) = State::default().observe(&resume, &busy, 0).unwrap();
+        assert!(hint.contains("1 peer request(s) pending"));
+        assert!(State::default().observe(&resume, &policy(), 0).is_none());
         for id in 1..=5 {
             let mut v = failure(id);
             if id % 2 == 0 {
