@@ -1491,12 +1491,16 @@ fn run_routed(
     }
     let workdir = candidate_checkout
         .unwrap_or_else(|| private.as_ref().map_or(repo, |tree| tree.path.as_path()));
+    let mut trace = None;
     let live_attempt = if repo.join(".oms").is_dir() && tool != "_synthesis" {
         let mut refs = obj([("artifact", artifact.to_string_lossy().into_owned().into())]);
         if let Some(mcp_op) = mcp_operation_id(repo, dir) {
             refs.set("mcp_operation", mcp_op);
         }
         dispatch.peer_refs(&mut refs, &route, tool);
+        if args.has("_consult-scope") {
+            dispatch.trace_scope(&mut refs, args.get("_consult-scope"));
+        }
         if args.has("_consult-request-id") {
             refs.set("consultation_kind", "automatic");
             for (flag, key) in [
@@ -1525,8 +1529,10 @@ fn run_routed(
                     obs.attempt = Some(id.clone());
                 }
                 if crate::delegate::transition(repo, &id, "starting", obj([]), context).is_ok()
-                    && crate::delegate::transition(repo, &id, "working", obj([]), context).is_ok()
+                    && let Ok(row) =
+                        crate::delegate::transition(repo, &id, "working", obj([]), context)
                 {
+                    trace = crate::delegate::provider_trace(&row);
                     Some(id)
                 } else {
                     let _ = crate::delegate::transition(repo, &id, "failed", obj([]), context);
@@ -1562,6 +1568,7 @@ fn run_routed(
             })
         });
     let mut usage_env = crate::usage::operation_env(candidate_operation.as_slice())?;
+    usage_env.extend(trace);
     let cargo_guard = private
         .as_ref()
         .map(|tree| tree.cargo_env(&route.provider, &mut usage_env));
@@ -1638,7 +1645,14 @@ fn run_routed(
             .map_or(live_context.executor, |observed| observed),
         ..live_context
     };
-    let result = if stale_plan {
+    let result = if args.has("_consult-expires-at")
+        && !args
+            .get("_consult-expires-at")
+            .parse::<u64>()
+            .is_ok_and(|end| crate::seconds() < end)
+    {
+        Err(Error::new(2, "consultation grant expired before launch"))
+    } else if stale_plan {
         Err(Error::new(
             2,
             "consultation Plan revision changed before launch; no provider call was made",
@@ -1799,7 +1813,7 @@ fn run_routed(
                     crate::delegate::transition(repo, id, state, refs, context)
                 };
                 match transitioned {
-                    Ok(()) => return Ok(()),
+                    Ok(_) => return Ok(()),
                     Err(err) => {
                         last_err = Some(err);
                         if attempt_idx < 2 {

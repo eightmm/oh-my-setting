@@ -425,6 +425,25 @@ pub struct SeatHealth {
     pub latency_ms: u64,
     pub cooldown_until: u64,
     pub last_error_ts: u64,
+    pub diagnostic: Option<&'static str>,
+}
+
+impl SeatHealth {
+    fn advisory(&self, now: u64) -> Option<&'static str> {
+        match self.diagnostic {
+            Some("authentication_failure" | "recent_authentication_signal")
+                if self.last_error_ts > 0
+                    && now
+                        .checked_sub(self.last_error_ts)
+                        .is_some_and(|age| age <= ERROR_DECAY_SECS) =>
+            {
+                self.diagnostic
+            }
+            Some("quota_unavailable") if self.cooldown_until > now => self.diagnostic,
+            _ if self.cooldown_until > now => Some("capacity_cooldown"),
+            _ => None,
+        }
+    }
 }
 
 /// Directory entries one session walk may visit across every root it scans.
@@ -518,6 +537,12 @@ fn load_seat_health(repo: &Path) -> std::collections::BTreeMap<String, SeatHealt
                     latency_ms: number(val.get("latency_ms")).map_or(0, |n| n.max(0.0) as u64),
                     cooldown_until: number(val.get("cooldown_until"))
                         .map_or(0, |n| n.max(0.0) as u64),
+                    diagnostic: match text(val, "diagnostic") {
+                        "authentication_failure" => Some("authentication_failure"),
+                        "recent_authentication_signal" => Some("recent_authentication_signal"),
+                        "quota_unavailable" => Some("quota_unavailable"),
+                        _ => None,
+                    },
                     last_error_ts: number(val.get("last_error_ts"))
                         .map_or(0, |n| n.max(0.0) as u64),
                 },
@@ -532,17 +557,24 @@ fn record_seat_health(
     seat: &str,
     ok: bool,
     latency_ms: u64,
-    capacity_hit: bool,
-    provider_fault: bool,
+    fault: Option<ProviderFault>,
+    diagnostic: Option<&'static str>,
     interrupted: &std::sync::atomic::AtomicBool,
 ) {
-    if seat.is_empty() || !repo.join(".oms").is_dir() || (!ok && !provider_fault) {
+    if seat.is_empty() || !repo.join(".oms").is_dir() || (!ok && fault.is_none()) {
         return;
     }
     let rel = Path::new(".oms/seat-health.json");
     let guard = storage::lock(repo, rel, interrupted).ok();
     let mut map = load_seat_health(repo);
     let entry = map.entry(seat.to_owned()).or_default();
+    entry.diagnostic = match fault {
+        Some(ProviderFault::Authentication) => {
+            Some(diagnostic.unwrap_or("recent_authentication_signal"))
+        }
+        Some(ProviderFault::Capacity) if diagnostic == Some("quota_unavailable") => diagnostic,
+        _ => None,
+    };
     if ok {
         entry.ok = entry.ok.saturating_add(1);
         entry.cooldown_until = 0;
@@ -554,7 +586,7 @@ fn record_seat_health(
     } else {
         entry.err = entry.err.saturating_add(1);
         entry.last_error_ts = crate::seconds();
-        if capacity_hit {
+        if matches!(fault, Some(ProviderFault::Capacity)) {
             entry.cooldown_until = crate::seconds().saturating_add(300);
         }
     }
@@ -570,6 +602,7 @@ fn record_seat_health(
                     ("latency_ms", V::Num(h.latency_ms.to_string())),
                     ("cooldown_until", V::Num(h.cooldown_until.to_string())),
                     ("last_error_ts", V::Num(h.last_error_ts.to_string())),
+                    ("diagnostic", h.diagnostic.map_or(V::Null, V::from)),
                 ]),
             )
         })
@@ -1156,6 +1189,9 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
             {
                 return bind(spec, &home, id, location);
             }
+            Some(location) if pinned && owned_private(&location) => {
+                return fail("model_effort_unavailable");
+            }
             _ if pinned => return fail("requested provider account is unavailable"),
             _ => {}
         }
@@ -1233,32 +1269,70 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
         None => Err(Error::new(2, format!("no eligible {} account", spec.name))),
     }
 }
-/// Rank only exact, operator-pinned consultation targets. Keep replay and
-/// explicit choices outside this path. Missing measurements remain unknown.
+// Read the same local pin, model catalog and account binding for status and
+// dispatch. Never fall back to a role preset or an unapproved account.
+fn consultation_binding(
+    repo: &Path,
+    raw: &str,
+) -> std::result::Result<(Target, Bound), &'static str> {
+    let target = Target::parse(raw).map_err(|_| "model_or_effort_unsupported")?;
+    if target.model.is_empty() || target.model == "provider-default" {
+        return Err("model_or_effort_unsupported");
+    }
+    if !discovered(&target.provider) {
+        return Err("provider_unavailable");
+    }
+    let route = route_with_source(repo, &target, "", "auto", "")
+        .map_err(|_| "model_or_effort_unsupported")?;
+    let bound = account_environment(&route, &BTreeSet::new(), repo).map_err(|e| {
+        if e.message == "model_effort_unavailable" {
+            "model_or_effort_unsupported"
+        } else {
+            "account_unavailable"
+        }
+    })?;
+    Ok((target, bound))
+}
+
+/// Recent seat evidence is advisory. Do not scan native transcripts or
+/// contact an account to populate a dashboard.
+pub(crate) fn consultation_health(
+    repo: &Path,
+) -> impl Fn(&str) -> (bool, Option<&'static str>) + '_ {
+    let health = load_seat_health(repo);
+    let now = crate::seconds();
+    move |raw| {
+        let target = match consultation_binding(repo, raw) {
+            Ok((target, _)) => target,
+            Err(reason) => return (false, Some(reason)),
+        };
+        let seat = health.get(&seat_key(&target.provider, &target.account));
+        (true, seat.and_then(|s| s.advisory(now)))
+    }
+}
+
+/// Rank exact, operator-pinned consultation targets. A single choice needs
+/// the same pre-charge validation, but no comparative quota scan.
 pub(crate) fn preferred_consultation<'a>(
     repo: &Path,
     targets: &[&'a String],
 ) -> Option<&'a String> {
+    if let [only] = targets {
+        return consultation_binding(repo, only).ok().map(|_| *only);
+    }
     let health = load_seat_health(repo);
     let now = crate::seconds();
     targets
         .iter()
         .copied()
         .filter_map(|raw| {
-            let target = Target::parse(raw).ok()?;
-            // Exact targets never load a role preset or a project routing file.
-            if target.model.is_empty() {
-                return None;
-            }
-            let route = route_with_source(repo, &target, "", "auto", "").ok()?;
-            let bound = account_environment(&route, &BTreeSet::new(), repo).ok()?;
+            let (target, bound) = consultation_binding(repo, raw).ok()?;
             let used = isolated(&target.provider)
                 .and_then(|s| s.quota)
                 .and_then(|read| bound.home.as_deref().and_then(read));
             let seat = health.get(&seat_key(&target.provider, &target.account));
             let key = (
-                !discovered(&target.provider),
-                seat.is_some_and(|s| s.cooldown_until > now) || used.is_some_and(|u| u >= 90.0),
+                seat.is_some_and(|s| s.advisory(now).is_some()) || used.is_some_and(|u| u >= 90.0),
                 penalty(seat, now),
             );
             Some((key, raw))
@@ -3284,6 +3358,8 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
                     &result.stdout,
                 );
         }
+        // Capture provider stderr before appending decoded model text.
+        let diagnostic = provider_diagnostic(&result);
         let (decoded, terminal) = if team_protocol.is_some() || acp {
             (
                 String::from_utf8_lossy(&result.stdout).into_owned(),
@@ -3418,8 +3494,8 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
             &seat_key(&route.provider, account.as_deref().unwrap_or_default()),
             result.code == 0 && result.complete && !cap_hit,
             elapsed_ms,
-            cap_hit,
             provider_fault(&result, cap_hit),
+            diagnostic,
             context.interrupted,
         );
         // One same-provider retry on another account when the worktree stays untouched.
@@ -3729,13 +3805,45 @@ pub(crate) fn capacity(result: &Completed) -> bool {
         .any(|word| body.contains(word))
 }
 
-/// Provider/transport failure, as opposed to an ordinary worker task exit.
-fn provider_fault(result: &Completed, capacity_hit: bool) -> bool {
-    if capacity_hit || !result.complete || result.code == 124 {
-        return true;
+// The retry heuristic also sees task text. Only an explicit, standalone
+// diagnostic from the failing process supports a specific status reason.
+fn provider_diagnostic(result: &Completed) -> Option<&'static str> {
+    if result.code == 0 || result.stderr.len() > 512 {
+        return None;
     }
-    if result.code == 0 {
-        return false;
+    let error = std::str::from_utf8(&result.stderr)
+        .ok()?
+        .trim()
+        .to_ascii_lowercase();
+    let reason = error
+        .strip_prefix("error: ")
+        .or_else(|| error.strip_prefix("fatal: "))?;
+    match reason {
+        "authentication failed"
+        | "authentication required"
+        | "invalid api key"
+        | "not authenticated"
+        | "not logged in" => Some("authentication_failure"),
+        "quota exceeded" | "quota exhausted" | "insufficient quota" | "usage limit reached" => {
+            Some("quota_unavailable")
+        }
+        _ => None,
+    }
+}
+
+/// Provider/transport failure, as opposed to an ordinary worker task exit.
+enum ProviderFault {
+    Capacity,
+    Authentication,
+    Other,
+}
+
+fn provider_fault(result: &Completed, capacity_hit: bool) -> Option<ProviderFault> {
+    if capacity_hit {
+        return Some(ProviderFault::Capacity);
+    }
+    if result.code == 0 && result.complete {
+        return None;
     }
     let body = format!(
         "{}\n{}",
@@ -3743,16 +3851,34 @@ fn provider_fault(result: &Completed, capacity_hit: bool) -> bool {
         String::from_utf8_lossy(&result.stderr)
     )
     .to_lowercase();
-    [
-        "429",
-        "too many requests",
-        "overloaded",
-        "unavailable",
+    if [
         "unauthorized",
-        "authentication",
+        "authentication failed",
+        "authentication required",
+        "not authenticated",
+        "not logged in",
+        "invalid api key",
     ]
     .iter()
     .any(|word| body.contains(word))
+    {
+        Some(ProviderFault::Authentication)
+    } else if !result.complete
+        || result.code == 124
+        || [
+            "429",
+            "too many requests",
+            "overloaded",
+            "unavailable",
+            "authentication",
+        ]
+        .iter()
+        .any(|word| body.contains(word))
+    {
+        Some(ProviderFault::Other)
+    } else {
+        None
+    }
 }
 
 fn configured_model(route: &Route, profile: Option<&std::ffi::OsStr>) -> Option<String> {
@@ -3853,6 +3979,35 @@ mod bridge_route_tests {
         assert!(capacity(&stop(0, false, cap)));
         assert!(capacity(&stop(1, true, cap)));
         assert!(!capacity(&stop(0, true, cap)));
+        let auth = "authentication failed";
+        assert!(matches!(
+            provider_fault(&stop(1, true, auth), false),
+            Some(ProviderFault::Authentication)
+        ));
+        assert!(provider_fault(&stop(0, true, auth), false).is_none());
+        for (message, reason) in [
+            (
+                "error: authentication failed",
+                Some("authentication_failure"),
+            ),
+            ("Error: quota exceeded", Some("quota_unavailable")),
+            ("error: quota exceeded in fixture test", None),
+            ("test: unauthorized request", None),
+            ("insufficient buffer capacity", None),
+        ] {
+            let mut failed = stop(1, false, message);
+            assert_eq!(provider_diagnostic(&failed), None, "untrusted stdout");
+            std::mem::swap(&mut failed.stdout, &mut failed.stderr);
+            assert_eq!(provider_diagnostic(&failed), reason);
+            failed.code = 0;
+            assert_eq!(provider_diagnostic(&failed), None);
+        }
+        let legacy = SeatHealth {
+            cooldown_until: 123,
+            ..Default::default()
+        };
+        assert_eq!(legacy.advisory(122), Some("capacity_cooldown"));
+        assert_eq!(legacy.advisory(123), None);
     }
     use crate::process::Executor;
     use std::{

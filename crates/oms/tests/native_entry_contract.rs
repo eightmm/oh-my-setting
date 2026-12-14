@@ -10838,6 +10838,22 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     let json = |args: &[&str]| serde_json::from_str::<serde_json::Value>(&f.ok(args)).unwrap();
     let status = || json(&["consult", "--auto-status"]);
     assert_eq!(status()["enabled"], false);
+    let scoped = |id: &str, env: &[(&str, &str)]| {
+        let (rc, output, err) = f.oms_env(&["consult", "--auto-status", "--session", id], env);
+        assert_eq!(rc, 0, "{err}");
+        serde_json::from_str::<serde_json::Value>(&output).unwrap()
+    };
+    let reasons = |env: &[(&str, &str)]| {
+        scoped("s1", env)["collaboration"]["reasons"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let reason = |env: &[(&str, &str)], code: &str| {
+        let rows = reasons(env);
+        assert!(rows.iter().any(|v| v == code), "{code} absent in {rows:?}");
+    };
+    reason(&[], "grant_not_configured");
     let grant = [
         "--allow-auto",
         "--share-project",
@@ -10852,6 +10868,10 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     let mut acp_grant = grant;
     acp_grant[6] = "antigravity:model=fixture-model";
     operator(&acp_grant);
+    reason(
+        &[("OMS_PROVIDER_ACP", "agy")],
+        "model_or_effort_unsupported",
+    );
     let rejected = f.oms_env(
         &[
             "consult",
@@ -10873,9 +10893,63 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     );
     assert_eq!(status()["charged"], 0);
     f.ok(&["consult", "--disable-auto"]);
-    operator(&[grant.as_slice(), &["--timeout-seconds", "90"]].concat());
+    operator(
+        &[
+            grant.as_slice(),
+            &[
+                "--timeout-seconds",
+                "90",
+                "--expires-at",
+                "2300-01-01T00:00:00Z",
+            ],
+        ]
+        .concat(),
+    );
     assert_eq!(status()["collaboration"]["limits"]["timeout_seconds"], 90);
     assert_eq!(status()["collaboration"]["cooldownSeconds"], 777);
+    reason(&[], "no_opportunity_observed");
+    reason(
+        &[("OMS_COLLABORATION_AWARENESS", "off")],
+        "awareness_disabled",
+    );
+    reason(&[("OMS_SESSION_ID", "s2")], "session_identity_mismatch");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let hook_dir = f.repo.join(".oms/hooks/sessions");
+    std::fs::create_dir_all(&hook_dir).unwrap();
+    let sid = format!("{:x}", Sha256::digest(b"s1"));
+    let memory = hook_dir.join(format!("{}.collaboration.json", &sid[..32]));
+    let observed = serde_json::json!({"last_nudge":now,"last_opportunity":"repeated_failure",
+        "deferred":["repeated_failure","digest"],"deferred_boundary":true});
+    std::fs::write(&memory, observed.to_string()).unwrap();
+    reason(&[], "cooldown_active");
+    reason(&[], "unsupported_host_event");
+    let health = f.repo.join(".oms/seat-health.json");
+    for (seat, code) in [
+        (
+            serde_json::json!({"diagnostic":"authentication_failure","last_error_ts":now}),
+            "authentication_failure",
+        ),
+        (
+            serde_json::json!({"diagnostic":"quota_unavailable","cooldown_until":now+60}),
+            "quota_unavailable",
+        ),
+        (
+            serde_json::json!({"diagnostic":"recent_authentication_signal","last_error_ts":now}),
+            "recent_authentication_signal",
+        ),
+        (
+            serde_json::json!({"cooldown_until":now+60}),
+            "capacity_cooldown",
+        ),
+    ] {
+        let evidence = serde_json::json!({"accounts":{"claude:default":seat}});
+        std::fs::write(&health, evidence.to_string()).unwrap();
+        reason(&[], code);
+    }
+    std::fs::remove_file(&health).unwrap();
     let starts = || {
         std::fs::read_to_string(provider.with_extension("starts"))
             .unwrap_or_default()
@@ -10903,44 +10977,123 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
         ]
     };
     let request = ask("first", "Which parser failed?");
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o644)).unwrap();
+    reason(&[], "provider_unavailable");
+    assert_ne!(f.oms(&request).0, 0);
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(status()["charged"], 0);
+    reason(
+        &[(concat!("ANTHROPIC_API_", "KEY"), "fixture")],
+        "billing_not_authorized",
+    );
     let refused = f.oms_env(&request, &[(concat!("ANTHROPIC_API_", "KEY"), "fixture")]);
     assert_ne!(refused.0, 0);
     assert_eq!(status()["charged"], 0);
     // The submitting MCP host exits before the provider can finish. A CLI
     // replay must still find exactly the same request and the live runner.
-    let rpc = |args: serde_json::Value| {
+    let wire = |session: &str, method: &str, mut params: serde_json::Value| {
         use std::io::Write;
         use std::process::Stdio;
         let mut command = f.f.private(&f.tools, "--oms-dispatch");
         f.env(&mut command);
+        if !session.is_empty() {
+            params["_meta"] = serde_json::json!({
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}
+            });
+        }
         let mut child = command
             .current_dir(&f.repo)
             .arg("mcp-server")
             .env("OMS_MCP_TOOL_PROFILE", "full")
+            .env("OMS_MCP_TASKS_EXTENSION", "1")
+            .env("OMS_SESSION_ID", session)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let input = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oms_peer_start","arguments":args}});
+        let input = serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         writeln!(child.stdin.take().unwrap(), "{input}").unwrap();
         let answer = child.wait_with_output().unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&answer.stdout).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&answer.stdout).unwrap()
+    };
+    let start =
+        |args: serde_json::Value| serde_json::json!({"name":"oms_peer_start","arguments":args});
+    let rpc = |args: serde_json::Value| {
+        let reply = wire("", "tools/call", start(args));
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         reply["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .to_owned()
     };
-    let submitted = rpc(
-        serde_json::json!({"kind":"auto","session":"s1","request_id":"first","prompt":"Which parser failed?"}),
-    );
+    let first = serde_json::json!({"kind":"auto","session":"s1","request_id":"first","prompt":"Which parser failed?"});
+    let created = wire("s1", "tools/call", start(first.clone()));
+    assert_eq!(created["result"]["resultType"], "task", "{created}");
+    let wire_id = &created["result"]["taskId"];
+    let submitted = rpc(first);
     let receipt: serde_json::Value = serde_json::from_str(&submitted).unwrap();
     assert!(matches!(
         receipt["status"].as_str(),
         Some("running" | "queued")
     ));
+    assert_eq!(
+        wire_id.as_str().unwrap(),
+        format!("{}:first", receipt["grant_id"].as_str().unwrap())
+    );
+    let get = |session: &str, id: &serde_json::Value| {
+        wire(session, "tasks/get", serde_json::json!({"taskId":id}))
+    };
+    let wire_cancel = |session: &str, id: &serde_json::Value| {
+        wire(session, "tasks/cancel", serde_json::json!({"taskId":id}))
+    };
+    assert_eq!(get("s1", wire_id)["result"]["status"], "working");
+    assert_eq!(wire_cancel("s2", wire_id)["error"]["code"], -32602);
+    assert_eq!(
+        get(
+            "s1",
+            &serde_json::json!("grant_00000000000000000000000000000000:first")
+        )["error"]["code"],
+        -32602
+    );
     wait(&|| starts() == 1);
     assert_eq!(status()["pending"], 1);
+    reason(&[], "concurrency_limit_reached");
+    reason(&[], "result_pending");
+    assert_eq!(status()["collaboration"]["inboxScope"], "checkout");
+    let other_inboxes = || {
+        let foreign = scoped("s2", &[]);
+        assert_eq!(foreign["requests"], serde_json::json!([]));
+        assert_eq!(foreign["collaboration"]["inboxScope"], "session");
+        let conflict = scoped("s1", &[("OMS_SESSION_ID", "s2")]);
+        assert!(conflict["requests"].is_null());
+        assert_eq!(conflict["collaboration"]["inboxScope"], "unavailable");
+        for view in [&foreign["collaboration"], &conflict["collaboration"]] {
+            assert_eq!(view["calls"], serde_json::json!([]));
+            assert_eq!(view["ready"], serde_json::json!([]));
+            assert!(
+                !view["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| { r == "result_pending" || r == "result_ready_unread" })
+            );
+        }
+        assert_eq!(foreign["collaboration"]["unread"], 0);
+        assert!(conflict["collaboration"]["unread"].is_null());
+        foreign
+    };
+    let other = other_inboxes();
+    assert_eq!(other["pending"], 1);
+    assert_eq!(other["collaboration"]["sessionPending"], 0);
+    assert!(
+        other["collaboration"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "concurrency_limit_reached")
+    );
+    assert_eq!(status()["collaboration"]["remaining"], 4);
     assert_eq!(json(&request)["status"], "running");
     assert_ne!(f.oms(&ask("overlap", "Check the other module.")).0, 0);
     let release = provider.with_extension("release");
@@ -10958,7 +11111,39 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     };
     assert_ne!(f.oms(&result("s2")).0, 0);
     assert_ne!(f.oms_env(&result("s1"), &[("CODEX_THREAD_ID", "s2")]).0, 0);
+    assert_eq!(get("s2", wire_id)["error"]["code"], -32602);
+    assert_eq!(
+        wire_cancel("s1", wire_id)["result"]["resultType"],
+        "complete"
+    );
+    assert_eq!(status()["collaboration"]["calls"][0]["dismissed"], false);
     assert_eq!(status()["collaboration"]["calls"][0]["acknowledged"], false);
+    reason(&[], "result_ready_unread");
+    assert_eq!(other_inboxes()["pending"], 0);
+    assert_eq!(scoped("s1", &[])["requests"], serde_json::json!(["first"]));
+    assert_eq!(status()["collaboration"]["unread"], 1);
+    let task_id = format!("--mcp-task={}", receipt["grant_id"].as_str().unwrap());
+    let task = ["consult", &task_id, "--request-id", "first"];
+    assert_ne!(f.oms(&task).0, 0);
+    assert_ne!(f.oms_env(&task, &[("OMS_SESSION_ID", "s2")]).0, 0);
+    let owner = [("OMS_SESSION_ID", "s1")];
+    let read_task = |cmd: &[&str]| {
+        let (code, out, err) = f.oms_env(cmd, &owner);
+        assert_eq!(code, 0, "{err}");
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()
+    };
+    let observed = read_task(&task);
+    assert_eq!(observed["status"], "done");
+    assert!(observed["created_at"].is_string() && observed["updated_at"].is_string());
+    assert!(observed["text"].is_null());
+    let got = get("s1", wire_id);
+    assert_eq!(got["result"]["status"], "completed", "{got}");
+    assert_eq!(
+        got["result"]["result"]["content"][0]["text"],
+        "Compare the two parsers."
+    );
+    assert_eq!(status()["collaboration"]["calls"][0]["acknowledged"], true);
+    assert_eq!(status()["collaboration"]["unread"], 0);
     assert_eq!(
         rpc(serde_json::json!({"kind":"auto_result","request_id":"first","session":"s1"})),
         "Compare the two parsers."
@@ -10974,12 +11159,21 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
         &["--follow-up", "first"],
     ]
     .concat();
-    f.ok(&second);
+    let second_id = serde_json::json!(format!(
+        "{}:second",
+        json(&second)["grant_id"].as_str().unwrap()
+    ));
     wait(&|| starts() == 2);
     let prompt = std::fs::read_to_string(provider.with_extension("prompt")).unwrap();
     assert!(
         prompt.contains("Compare the two parsers.") && prompt.contains("Check the alternative.")
     );
+    assert_eq!(
+        wire_cancel("s1", &second_id)["result"],
+        serde_json::json!({"resultType":"complete"})
+    );
+    wait(&|| status()["pending"] == 0);
+    assert_eq!(get("s1", &second_id)["result"]["status"], "cancelled");
     assert_eq!(
         json(&[
             "consult",
@@ -10989,9 +11183,8 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
             "--session",
             "s1"
         ])["status"],
-        "cancelling"
+        "cancelled"
     );
-    wait(&|| status()["pending"] == 0);
     let final_state = status();
     assert_eq!(final_state["collaboration"]["calls"][1]["parent"], "first");
     assert_eq!(
@@ -11076,11 +11269,17 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     std::fs::remove_file(&release).unwrap();
     f.ok(&ask("revoke", "Check pending changes."));
     wait(&|| starts() == 5);
+    reason(&[], "budget_exhausted");
     f.ok(&["consult", "--disable-auto"]);
     wait(&|| status()["pending"] == 0);
     assert_eq!(status()["collaboration"]["calls"][4]["status"], "cancelled");
+    let revoked = read_task(&["consult", &task_id, "--request-id", "revoke", "--result"]);
+    assert_eq!(revoked["status"], "cancelled");
+    assert!(revoked["text"].is_null());
+    reason(&[], "grant_revoked");
     assert_ne!(f.oms(&request).0, 0);
     operator(&grant);
+    assert_ne!(f.oms_env(&task, &owner).0, 0);
     assert_eq!(status()["collaboration"]["limits"]["timeout_seconds"], 1);
     f.ok(&ask("timeout", "Check timeout recovery."));
     wait(&|| status()["pending"] == 0);
@@ -11136,10 +11335,10 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
         let extra = [("OMS_SESSION_ID", "writing-session")];
         let (rc, body, err) = f.oms_env(
             args,
-            if args.contains(&"writer") {
-                &extra
-            } else {
+            if args.contains(&"poison") {
                 &[]
+            } else {
+                &extra
             },
         );
         assert_eq!(rc, 0, "{err}");
@@ -11164,6 +11363,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
             .count()
     };
     let request = submit("writer", "a.txt", "true");
+    assert!(f.oms(&request).2.contains("OMS_SESSION_ID"));
     let mut acp = request;
     acp[7] = "agy";
     let rejected = f.oms_env(&acp, &[("OMS_PROVIDER_ACP", "antigravity")]);

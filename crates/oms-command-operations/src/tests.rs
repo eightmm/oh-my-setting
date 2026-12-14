@@ -112,6 +112,54 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn peer_trace_tracks_local_scope_parent_and_cancel_without_changing_replay() {
+    let f = Fixture::new();
+    let other = Fixture::new();
+    let start = |fixture: &Fixture, session: &str, parent: &str, key: &str| {
+        let request = StartRequest {
+            tool: "agent-call".into(),
+            provider: "claude".into(),
+            refs: obj([("trace_scope", digest(session.as_bytes()).into())]),
+            parent_attempt_id: parent.into(),
+            idempotency_key: key.into(),
+            ..Default::default()
+        };
+        create_attempt(&fixture.0, &request, &AtomicBool::new(false)).unwrap()
+    };
+    let root = start(&f, "s1", "", "one");
+    assert_eq!(root, start(&f, "s1", "", "one"));
+    start(&f, "s1", "", "two");
+    start(&f, "s2", "", "three");
+    let child = start(&f, "s3", &root, "child");
+    f.ok(
+        App::Events,
+        &["transition", "--attempt", &child, "--state", "cancelled"],
+    );
+    start(&f, "s3", "", "four");
+    start(&other, "s1", "", "one");
+    let rows = read_rows(&event_path(&f.0)).unwrap();
+    assert_eq!(rows.len(), 6);
+    assert!(
+        rows.iter()
+            .all(|r| storage::trace_valid(r) && !r.has("traceparent"))
+    );
+    for i in [1, 3, 4] {
+        assert_eq!(rows[0].get("trace_id"), rows[i].get("trace_id"));
+        assert_ne!(rows[0].get("span_id"), rows[i].get("span_id"));
+    }
+    assert_eq!(rows[1].get("parent_span_id"), rows[0].get("span_id"));
+    assert_eq!(rows[3].get("parent_span_id"), rows[0].get("span_id"));
+    assert_eq!(rows[4].get("parent_span_id"), rows[3].get("span_id"));
+    for i in [2, 5] {
+        assert_ne!(rows[0].get("trace_id"), rows[i].get("trace_id"));
+    }
+    assert_ne!(
+        rows[0].get("trace_id"),
+        read_rows(&event_path(&other.0)).unwrap()[0].get("trace_id")
+    );
+}
+
+#[test]
 fn lifecycle_idempotence_usage_cas_and_recovery() {
     let f = Fixture::new();
     let request = [
@@ -228,11 +276,23 @@ fn lifecycle_idempotence_usage_cas_and_recovery() {
             2
         );
     }
+    // Move the last event beyond the 128 KiB tail used by non-lifecycle appends.
+    let mut log = std::fs::read(&path).unwrap();
+    log.extend(std::iter::repeat_n(b'\n', 131_073));
+    std::fs::write(&path, log).unwrap();
     f.ok(
         App::Events,
         &["reconcile", "--stale-seconds", "0", "--apply"],
     );
-    let values = project_attempts(&read_rows(&event_path(&f.0)).unwrap()).unwrap();
+    let rows = read_rows(&path).unwrap();
+    let blocked = rows.last().unwrap();
+    assert!(storage::trace_valid(blocked));
+    assert_eq!(blocked.get("trace_id"), rows[0].get("trace_id"));
+    assert_eq!(
+        blocked.get("parent_span_id"),
+        rows[rows.len() - 2].get("span_id")
+    );
+    let values = project_attempts(&rows).unwrap();
     let sequence = values[0].get("sequence").py();
     f.ok(
         App::Events,

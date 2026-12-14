@@ -573,22 +573,27 @@ impl<'a> Server<'a> {
                         }
                     }
                 };
-                // Only an operation launch returns a trusted task envelope.
-                // A grant result can itself be JSON supplied by a peer.
+                // Peer answers can be arbitrary JSON. Only admission receipts
+                // for a local launch may become tasks.
                 if name == "oms_peer_start"
-                    && matches!(args["kind"].as_str(), Some("ask" | "consult" | "advise"))
                     && !bad
                     && self.task_capable(params)
                     && self.repo(args).is_ok_and(|r| r == self.caller_cwd)
-                    && let Ok(payload) = value::parse(text.as_bytes(), usize::MAX)
-                    && let Ok(dir) = self.task_dir(&payload["operation"])
                 {
-                    match self.task_snapshot(&dir) {
-                        Ok(mut task) => {
-                            task["resultType"] = json!("task");
-                            return Some(reply(id, task));
-                        }
-                        Err(_) => return Some(error(id, -32602, FIELD_ERROR)),
+                    if args["kind"] == "auto"
+                        && let Some(task) = peer::grant_submission(args, text.as_bytes())
+                    {
+                        return Some(reply(id, task));
+                    }
+                    if matches!(args["kind"].as_str(), Some("ask" | "consult" | "advise"))
+                        && let Ok(payload) = value::parse(text.as_bytes(), usize::MAX)
+                        && let Ok(dir) = self.task_dir(&payload["operation"])
+                    {
+                        let Ok(mut task) = self.task_snapshot(&dir) else {
+                            return Some(error(id, -32602, FIELD_ERROR));
+                        };
+                        task["resultType"] = json!("task");
+                        return Some(reply(id, task));
                     }
                 }
                 let mut value = json!({"content":[{"type":"text","text":text}],"isError":bad});

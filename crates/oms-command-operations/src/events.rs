@@ -1,7 +1,7 @@
 use crate::cli::Args;
 use crate::lock::FileLock;
 use crate::projection::{self, select};
-use crate::storage::{self, append_row, event_path, read_rows, write_json_atomic};
+use crate::storage::{self, event_path, read_rows, write_json_atomic};
 use crate::value::{V, add, obj};
 use crate::{
     Result, actor, checkpoint, line, now, now_seconds, print_json, reason, safe, stamp_at, uuid,
@@ -255,7 +255,8 @@ fn append_lifecycle_checked_inner(
     let path = event_path(repo);
     let _lock = FileLock::acquire(&path, interrupted)?;
     observe(CheckedAppendPhase::LockAcquired);
-    let rows = storage::read_lifecycle_recovering(&path, &_lock)?;
+    let mut ledger = storage::Ledger::open(&path, true, false)?;
+    let rows = ledger.read_lifecycle_recovering(&_lock)?;
     let projection = projection::project_values(&rows)?;
     let attempt = candidate.get("attempt_id").py();
     let current = select(&projection, &attempt);
@@ -266,7 +267,7 @@ fn append_lifecycle_checked_inner(
     }
     prepare_candidate(&mut candidate, current)?;
     checkpoint(interrupted)?;
-    append_row(&path, &mut candidate, false)?;
+    ledger.append_batch(std::slice::from_mut(&mut candidate), &rows)?;
     Ok(candidate)
 }
 
@@ -482,7 +483,8 @@ pub fn create_attempt(
     }
     let path = event_path(repo);
     let _lock = FileLock::acquire(&path, interrupted)?;
-    let rows = storage::read_lifecycle_recovering(&path, &_lock)?;
+    let mut ledger = storage::Ledger::open(&path, true, false)?;
+    let rows = ledger.read_lifecycle_recovering(&_lock)?;
     projection::project_values(&rows)?;
     if !key.is_empty() {
         let matches: Vec<_> = rows
@@ -544,7 +546,7 @@ pub fn create_attempt(
     let mut row = new_event(&attempt, 1usize.into(), "attempt.created", fields)?;
     projection::validate(&row, 0)?;
     checkpoint(interrupted)?;
-    append_row(&path, &mut row, false)?;
+    ledger.append_batch(std::slice::from_mut(&mut row), &rows)?;
     write_json_atomic(
         &attempt_spec_path(repo, &attempt),
         &attempt_spec_from_created(&row),
@@ -987,7 +989,8 @@ fn reconcile(
     }
     let path = event_path(repo);
     let _lock = FileLock::acquire(&path, interrupted)?;
-    let mut rows = storage::read_lifecycle_recovering(&path, &_lock)?;
+    let mut ledger = storage::Ledger::open(&path, true, false)?;
+    let mut rows = ledger.read_lifecycle_recovering(&_lock)?;
     let attempts = project_attempts(&rows)?;
     let now = now_seconds();
     let mut stale = Vec::new();
@@ -1033,7 +1036,7 @@ fn reconcile(
                 ));
             }
             projection::validate(&row, 0)?;
-            append_row(&path, &mut row, false)?;
+            ledger.append_batch(std::slice::from_mut(&mut row), &rows)?;
             rows.push(row);
         }
         stale.push(item);

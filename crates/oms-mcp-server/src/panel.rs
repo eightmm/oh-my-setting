@@ -18,58 +18,25 @@ mod lead_plan_context;
 mod lead_turns;
 pub(crate) use lead_turns::LeadTurnCache;
 
-const URI: &str = "ui://oms/conversation-panel/v50.html";
-const V49: &str = "ui://oms/conversation-panel/v49.html";
-const V48: &str = "ui://oms/conversation-panel/v48.html";
-const V47: &str = "ui://oms/conversation-panel/v47.html";
-const V46: &str = "ui://oms/conversation-panel/v46.html";
+const URI: &str = "ui://oms/conversation-panel/v51.html";
 const HOME_URI: &str = "ui://oms/home/v2.html";
-const HOME_V1: &str = "ui://oms/home/v1.html";
-const V45: &str = "ui://oms/conversation-panel/v45.html";
-const V44: &str = "ui://oms/conversation-panel/v44.html";
-const V43: &str = "ui://oms/conversation-panel/v43.html";
-const V42: &str = "ui://oms/conversation-panel/v42.html";
-const V41: &str = "ui://oms/conversation-panel/v41.html";
-const V40: &str = "ui://oms/conversation-panel/v40.html";
-const V39: &str = "ui://oms/conversation-panel/v39.html";
-const V38: &str = "ui://oms/conversation-panel/v38.html";
-const V37: &str = "ui://oms/conversation-panel/v37.html";
-const V33: &str = "ui://oms/conversation-panel/v33.html";
-const V34: &str = "ui://oms/conversation-panel/v34.html";
-const V35: &str = "ui://oms/conversation-panel/v35.html";
-const V36: &str = "ui://oms/conversation-panel/v36.html";
-const V32: &str = "ui://oms/conversation-panel/v32.html";
-const V31: &str = "ui://oms/conversation-panel/v31.html";
-const V30: &str = "ui://oms/conversation-panel/v30.html";
-const V29: &str = "ui://oms/conversation-panel/v29.html";
-const V28: &str = "ui://oms/conversation-panel/v28.html";
-const V27: &str = "ui://oms/conversation-panel/v27.html";
-const V26: &str = "ui://oms/conversation-panel/v26.html";
-const V25: &str = "ui://oms/conversation-panel/v25.html";
-const V24: &str = "ui://oms/conversation-panel/v24.html";
-const V23: &str = "ui://oms/conversation-panel/v23.html";
-const V22: &str = "ui://oms/conversation-panel/v22.html";
-const V21: &str = "ui://oms/conversation-panel/v21.html";
-const V20: &str = "ui://oms/conversation-panel/v20.html";
-const V19: &str = "ui://oms/conversation-panel/v19.html";
-const V18: &str = "ui://oms/conversation-panel/v18.html";
-const V17: &str = "ui://oms/conversation-panel/v17.html";
-const V16: &str = "ui://oms/conversation-panel/v16.html";
-const V15: &str = "ui://oms/conversation-panel/v15.html";
-const V14: &str = "ui://oms/conversation-panel/v14.html";
-const V13: &str = "ui://oms/conversation-panel/v13.html";
-const V12: &str = "ui://oms/conversation-panel/v12.html";
-const V11: &str = "ui://oms/conversation-panel/v11.html";
-const V10: &str = "ui://oms/conversation-panel/v10.html";
-const V9: &str = "ui://oms/conversation-panel/v9.html";
-const V8: &str = "ui://oms/conversation-panel/v8.html";
-const V7: &str = "ui://oms/conversation-panel/v7.html";
-const V6: &str = "ui://oms/conversation-panel/v6.html";
-const V5: &str = "ui://oms/conversation-panel/v5.html";
-const V4: &str = "ui://oms/conversation-panel/v4.html";
-const V3: &str = "ui://oms/conversation-panel/v3.html";
-const V1: &str = "ui://oms/conversation-panel/v1.html";
-const V2: &str = "ui://oms/conversation-panel/v2.html";
+
+fn supported_resource(uri: &Value, current: &str) -> bool {
+    let Some((prefix, latest)) = current.rsplit_once("/v") else {
+        return false;
+    };
+    let version = |s: &str| {
+        s.strip_suffix(".html")
+            .filter(|v| !v.starts_with('0') && v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse::<u16>().ok())
+    };
+    uri.as_str()
+        .and_then(|u| u.strip_prefix(prefix)?.strip_prefix("/v"))
+        .and_then(version)
+        .zip(version(latest))
+        .is_some_and(|(v, max)| v <= max)
+}
+
 const OPEN: &str = "oms_open_panel";
 const OPEN_HOME: &str = "oms_open_home";
 const PROJECTS: &str = "oms_list_projects";
@@ -1643,68 +1610,13 @@ impl Server<'_> {
                     {"uri":HOME_URI,"name":"oms-home-panel","title":"OMS Home","mimeType":MIME}
                 ]})
             }
-            "resources/read" if matches!(params["uri"].as_str(), Some(HOME_URI | HOME_V1)) => {
+            "resources/read" if supported_resource(&params["uri"], HOME_URI) => {
                 json!({"contents":[{
                     "uri":params["uri"],"mimeType":MIME,"text":include_str!("home-panel.html"),
                     "_meta":{"ui":{"preferredDisplayMode":"fullscreen","csp":{"connectDomains":[],"resourceDomains":["https://fonts.googleapis.com","https://fonts.gstatic.com"]}}}
                 }]})
             }
-            "resources/read"
-                if matches!(
-                    params["uri"].as_str(),
-                    Some(
-                        URI | V1
-                            | V2
-                            | V3
-                            | V4
-                            | V5
-                            | V6
-                            | V7
-                            | V8
-                            | V9
-                            | V10
-                            | V11
-                            | V12
-                            | V13
-                            | V14
-                            | V15
-                            | V16
-                            | V17
-                            | V18
-                            | V19
-                            | V20
-                            | V21
-                            | V22
-                            | V23
-                            | V24
-                            | V25
-                            | V26
-                            | V27
-                            | V28
-                            | V29
-                            | V30
-                            | V31
-                            | V32
-                            | V33
-                            | V34
-                            | V35
-                            | V36
-                            | V37
-                            | V38
-                            | V39
-                            | V40
-                            | V41
-                            | V42
-                            | V43
-                            | V44
-                            | V45
-                            | V46
-                            | V47
-                            | V49
-                            | V48
-                    )
-                ) =>
-            {
+            "resources/read" if supported_resource(&params["uri"], URI) => {
                 json!({"contents":[{
                     "uri":params["uri"],"mimeType":MIME,"text":include_str!("conversation-panel.html"),
                     "_meta":{"ui":{"preferredDisplayMode":"fullscreen","csp":{"connectDomains":[],"resourceDomains":[]},"permissions":{"clipboardWrite":{}}}}

@@ -1,17 +1,17 @@
-Usage: consult.sh (--prompt TEXT | --prompt-file PATH) [options]
-       consult.sh "question text" [options]
+Usage: oms consult (--prompt TEXT | --prompt-file PATH) [options]
+       oms consult "question text" [options]
        oms consult --allow-auto --share-project --to PROVIDER:model=MODEL [--to ...] --max-calls N
        oms consult --auto [--to PROVIDER] --request-id ID [--task-id TASK] --prompt TEXT
        oms consult --auto --async --request-id ID [--peer-if-needed P] [--session SESSION] [--follow-up ID] --prompt TEXT
        oms consult (--result | --cancel) --request-id ID [--session SESSION]
-       oms consult --auto-status | --disable-auto
+       oms consult --auto-status [--session SESSION] | --disable-auto
        oms consult --set-defaults [limits]
 
 Ask another agent mid-task and keep the exchange. Picks a peer that is not the
 caller, attaches the active task and the current conversation thread, records
 question and answer, and prints the answer. Shared memory (prior conclusions)
 is opt-in via --memory so the second opinion is formed independently.
-Read-only: for a write task use peer-delegate.sh.
+Read-only: for a write task use oms peer-delegate.
 
 Observe a routing choice locally before enabling automatic consultation:
   oms consult --observe-auto --request-id ID [--task-id TASK] --to TARGET --reason REASON
@@ -31,7 +31,9 @@ Automatic consultation:
   --allow-api and pi:model=BACKEND/MODEL. Codex, Claude and Pi use
   :account=default unless you pin a registered account explicitly.
   --max-calls 1..16 limits reservations across sessions. Each reserves one
-  call before launch. Failures and cancellations stay charged. No Plan is
+  call before launch. An optional --expires-at RFC3339 deadline on --allow-auto
+  closes new admissions, including queued and nested dispatches, without
+  discarding existing results. Failures and cancellations stay charged. No Plan is
   required. User-terminal --set-defaults replaces defaults for future grants
   without enabling any project. Override on --allow-auto with the same limits:
     --timeout-seconds 1..3600 (90)    --max-concurrent 1..4 (1, async)
@@ -43,7 +45,9 @@ Automatic consultation:
   is available. Reuse the same session and ID for --result (read and mark
   received) or --cancel. Cancelling a settled call dismisses its notice
   without acknowledging its answer. --auto-status shows reservations and remaining
-  capacity. --disable-auto stops admissions and cancels background calls.
+  capacity. See collaboration.reasons for grant, session, observer and route
+  evidence. Only the operator can replace the grant. --disable-auto stops
+  admissions and cancels background calls.
   An identical submission can recover a queued request. A lost runner after
   dispatch has unknown outcome and cannot be replayed. Reconcile the attempt
   before replacing a grant. --follow-up ID with a new request includes one

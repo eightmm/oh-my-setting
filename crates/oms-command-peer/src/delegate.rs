@@ -691,7 +691,7 @@ pub(crate) fn transition(
     state: &str,
     refs: V,
     context: &Context<'_>,
-) -> Result<()> {
+) -> Result<V> {
     let event = oms_command_operations::new_event(
         attempt,
         0usize.into(),
@@ -706,8 +706,22 @@ pub(crate) fn transition(
             ("refs", refs),
         ]),
     )?;
-    oms_command_operations::append_lifecycle(repo, event, context.interrupted)?;
-    Ok(())
+    Ok(oms_command_operations::append_lifecycle(
+        repo,
+        event,
+        context.interrupted,
+    )?)
+}
+
+pub(crate) fn provider_trace(row: &V) -> Option<(OsString, OsString)> {
+    let header = format!(
+        "00-{}-{}-{}",
+        row.get("trace_id").text()?,
+        row.get("span_id").text()?,
+        row.get("trace_flags").text()?
+    );
+    oms_context::trace::parse_traceparent(&header)?;
+    Some(("OMS_TRACEPARENT".into(), header.into()))
 }
 #[allow(dead_code)]
 pub(crate) fn verify(
@@ -1837,7 +1851,8 @@ fn run_bound(
         context.interrupted,
     )?;
     transition(&repo, &attempt, "starting", obj([]), context)?;
-    transition(&repo, &attempt, "working", obj([]), context)?;
+    let working = transition(&repo, &attempt, "working", obj([]), context)?;
+    extra_env.extend(provider_trace(&working));
     let heartbeat = process::AttemptHeartbeat {
         repo: repo.clone(),
         attempt: attempt.clone(),
@@ -3161,6 +3176,21 @@ mod tests {
                     .and_then(|n| n.to_str())
                     .unwrap_or("")
                     .to_owned();
+                if prog == "codex"
+                    && let Some(beat) = &request.heartbeat
+                {
+                    let rows = oms_command_operations::read_rows(
+                        &oms_command_operations::event_path(&beat.repo),
+                    )
+                    .unwrap();
+                    let attempt = rows
+                        .iter()
+                        .rev()
+                        .find(|r| r.get("attempt_id").text() == Some(&beat.attempt))
+                        .unwrap();
+                    let header = provider_trace(attempt).unwrap();
+                    assert!(request.environment.contains(&header));
+                }
                 self.invocations
                     .lock()
                     .unwrap()

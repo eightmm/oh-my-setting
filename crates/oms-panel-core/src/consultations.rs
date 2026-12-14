@@ -222,10 +222,9 @@ fn display(summary: &Value, attempts: &Value, events: Value) -> Value {
     let raw = crate::value::array(&summary["calls"]);
     let mut latest = raw.iter().rev().collect::<Vec<_>>();
     latest.sort_by_key(|v| {
-        matches!(
-            v["status"].as_str(),
-            Some("done" | "failed" | "cancelled" | "timed_out")
-        )
+        v["status"]
+            .as_str()
+            .is_some_and(|s| TERMINAL_STATES.contains(&s))
     });
     let calls = latest
         .into_iter()
@@ -243,8 +242,26 @@ fn display(summary: &Value, attempts: &Value, events: Value) -> Value {
             })
         })
         .collect::<Vec<_>>();
+    let mut info = Vec::new();
+    if let Some(n) = summary["remaining"].as_u64() {
+        info.push(format!("{n} left"));
+    }
+    if let Some(n) = summary["unread"].as_u64().filter(|n| *n > 0) {
+        info.push(format!("{n} unread"));
+    }
+    for code in crate::value::array(&summary["reasons"])
+        .iter()
+        .filter_map(Value::as_str)
+        .take(16)
+    {
+        if code.len() <= 64 && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            info.push(code.replace('_', " "));
+        }
+    }
+    let status = (!info.is_empty()).then(|| format!("Peer · {}", info.join(" · ")));
     json!({
         "enabled":summary["enabled"], "available":summary["available"], "pending":summary["pending"],
+        "reasons":summary["reasons"], "remaining":summary["remaining"], "unread":summary["unread"], "statusLine":status,
         "cooldownSeconds":summary["cooldownSeconds"], "sessions":sessions(attempts),
         "calls":calls, "callsOmitted":raw.len().saturating_sub(calls.len()),
         "edges":edges(attempts,&summary["calls"]), "opportunities":events
@@ -370,13 +387,17 @@ mod tests {
                 .len(),
             1
         );
-        let grant = json!({"calls":[
+        let grant = json!({"remaining":0,"unread":1,"reasons":["budget_exhausted"],"calls":[
             {"request_id":"private-3","target":"claude","status":"done","background":true,"acknowledged":false,"dismissed":true},
             {"request_id":"private-1","target":"claude:account=private","status":"done","answer":"private","acknowledged":false},
             {"request_id":"private-2","parent":"private-1","caller":"codex","target":"claude","status":"done","background":true,"acknowledged":false}
         ]});
         let view = display(&grant, &attempts, json!([]));
         assert!(!view.to_string().contains("private"));
+        assert_eq!(
+            view["statusLine"],
+            "Peer · 0 left · 1 unread · budget exhausted"
+        );
         assert_eq!(view["calls"][0]["parent"], view["calls"][1]["request_id"]);
         assert_eq!(view["calls"][1]["target"], "claude");
         assert_eq!(view["calls"][0]["acknowledged"], false);

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+// Older session snapshots also use running, outside the supervisor transition table.
 pub const LIVE_STATES: &[&str] = &[
     "queued",
     "starting",
@@ -18,7 +19,7 @@ pub const LIVE_STATES: &[&str] = &[
     "review",
     "blocked",
 ];
-pub const TERMINAL_STATES: &[&str] = &["done", "failed", "abandoned", "cancelled", "timed_out"];
+pub use oms_command_operations::TERMINAL_STATES;
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub report: Value,
