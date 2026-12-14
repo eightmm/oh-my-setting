@@ -124,6 +124,7 @@ fn spec(tool: &str) -> (&'static [&'static str], &'static [&'static str]) {
                 "--root",
                 "--conformance",
                 "--probe-bound",
+                "--acp-probe",
             ],
         ),
         "install" => (
@@ -260,7 +261,13 @@ fn usage(tool: &str) -> String {
              with --version and --help only, without an inference request.\n\
              --probe-bound SECONDS sets each probe deadline (default 10, range 1-60).\n\
              Conformance returns JSON and does not update capability evidence.\n\
-             Run/write, prompt and isolation conformance are not implemented.\n",
+             Run/write, prompt and isolation conformance are not implemented.\n\
+             --acp-probe antigravity|gemini sends one ACP v1 initialize from private\n\
+             scratch (20 s deadline) and prints the negotiated protocolVersion plus the\n\
+             fields the agent reported under \"reported\" (null when not reported; schema\n\
+             defaults are not filled in). It never opens a session, authenticates or\n\
+             prompts. Agent stderr is discarded. gemini --acp is documented by Gemini\n\
+             CLI but not yet verified by OMS.\n",
         );
     }
     if matches!(tool, "install" | "install-mcp" | "install-agy-plugin") {
@@ -446,6 +453,7 @@ pub(crate) fn parse(tool: &str, args: &[OsString]) -> Result<Options> {
             "--mcp",
             "--providers",
             "--tool-lock",
+            "--acp-probe",
         ];
         if modes.iter().filter(|s| out.has(s)).count() > 1 {
             return r::fail("doctor standalone report modes are exclusive");
@@ -481,6 +489,13 @@ pub(crate) fn parse(tool: &str, args: &[OsString]) -> Result<Options> {
                 );
             }
             crate::adapter_conformance::probe_bound(&out)?;
+        }
+        if out.has("--acp-probe")
+            && (out.flags.iter().any(|s| s != "--json")
+                || out.values.len() > 1
+                || !out.paths.is_empty())
+        {
+            return r::fail("--acp-probe accepts only --json");
         }
     }
     Ok(out)

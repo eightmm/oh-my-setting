@@ -144,20 +144,20 @@ or cancellation grants. No latency, physical-disk or HPC performance claim is ma
 
 | Method | Implementation and reference |
 | --- | --- |
-| `server/discover` | Stateless versions/capabilities/server metadata and private 300000 ms TTL; reference lines 2000–2017 |
-| `initialize` | Supported session revision or 2025-06-18 fallback; lines 2018–2038 |
+| `server/discover` | Stateless versions/capabilities/server metadata and private 300000 ms TTL; no modern `listChanged` (no `subscriptions/listen`); reference lines 2000–2017 |
+| `initialize` | Supported session revision or 2025-06-18 fallback; legacy `listChanged` marks the in-place handoff notifications; lines 2018–2038 |
 | `ping` | Revision-dependent complete discriminator; lines 2039–2040 |
 | `tools/list` | Stable full/core definitions, cache hints; lines 2041–2045 |
 | `tools/call` | All 32 tools remain callable in both discovery profiles; legacy reference lines 2112–2180, native reader in `src/output.rs` |
 | `resources/list`, `resources/read` | Exact versioned graph template, MIME and CSP metadata; lines 2046–2063 and 914–941 |
+| `resources/templates/list` | Empty `resourceTemplates`, with modern cache hints |
 | `tasks/get` | Opt-in modern capability check, live/terminal snapshot and embedded final result; lines 2064–2111 and 1786–1826 |
-| `tasks/update` | Canonical refusal: no outstanding input requests; same handle branch |
-| `tasks/cancel` | Capability, task ancestry, terminal/legacy checks, idempotent durable receipt; same handle branch and 1829–1854 |
+| `tasks/update` | Empty acknowledgement for a known task with an `inputResponses` object; no input is ever requested, so every key is ignored |
+| `tasks/cancel` | Capability and task ancestry checks; an idempotent durable receipt for a supervised working task; a terminal or unsupervised task is acknowledged without one; same handle branch and 1829–1854 |
 
-`tasks/result` and `resources/templates/list` return method-not-found: neither
-exists in the reference handler. Task results are in `tasks/get.result`.
+`tasks/result` returns method-not-found; task results are in `tasks/get.result`.
 2026-07-28 needs no handshake and per-request metadata wins over the session;
-2025-06-18 and 2025-03-26 retain their result shapes. Unknown named revisions
+2025-11-25, 2025-06-18 and 2025-03-26 retain their result shapes. Unknown named revisions
 return -32022. Discovery and tool annotations grant no model or messaging rights.
 Notifications (requests without an id) have no effects or responses after
 request-type validation. Explicit null ids are invalid requests. Batches of up

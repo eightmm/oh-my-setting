@@ -203,6 +203,22 @@ through `peer-delegate`; the allowlist does not grant commit, push, landing, or
 publication authority. Unknown executables without the `oms-agent-adapter-`
 marker are never discovered.
 
+Antigravity can instead run read-only calls over Agent Client Protocol v1:
+
+```bash
+export OMS_PROVIDER_ACP=antigravity
+oms peer-ask --providers antigravity --model provider-default --prompt "..."
+```
+
+The native reactor owns one `agy acp --stdio` session with one text prompt,
+answers every permission request with the offered `reject_once` option (or
+cancels the turn), and accepts the answer only on `stopReason: end_turn`.
+Write, `OMS_RESUME_SESSION`, model or effort selection (tiered roles resolve a
+model, so pass `--model provider-default`), `--fallback-model`, `--output-json`
+and Team channels are refused before launch; naming another provider in the
+list is refused too.
+The usage receipt stays `unknown` because ACP v1 reports no invocation usage.
+
 If a provider is absent or an adapter violates this contract, preserve the
 typed failure. Do not silently route to another provider; choosing a different
 agent can change cost, policy, data exposure, and model-family independence.

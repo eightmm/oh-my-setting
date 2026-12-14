@@ -91,9 +91,12 @@ test_run_tools_survive_a_bsd_userland() {
     export OMS_RUN_ID="$id"
 
     printf 'fake\n' > ckpt.pt
-    "$ROOT/scripts/run-capsule.sh" run --output ckpt.pt --no-ledger \
-      -- bash -c 'echo trained' >/dev/null
+    capsule="$("$ROOT/scripts/run-capsule.sh" run --output ckpt.pt --no-ledger \
+      -- bash -c 'echo trained')"
     "$ROOT/scripts/run-capsule.sh" whence ckpt.pt >/dev/null
+    "$ROOT/scripts/run-capsule.sh" show "$capsule" --ro-crate |
+      grep -F '"alternateName": "ckpt.pt"' > /dev/null ||
+      { echo "FAIL: capsule RO-Crate lost the recorded output" >&2; exit 1; }
     "$ROOT/scripts/run.sh" show "$id" | grep -F run-capsule > /dev/null ||
       { echo "FAIL: run spine lost the capsule step" >&2; exit 1; }
 

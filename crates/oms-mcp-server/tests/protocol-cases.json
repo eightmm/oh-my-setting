@@ -295,16 +295,14 @@
         "resultType": "complete",
         "supportedVersions": [
           "2026-07-28",
+          "2025-11-25",
           "2025-06-18",
           "2025-03-26"
         ],
         "capabilities": {
-          "tools": {
-            "listChanged": true
-          },
+          "tools": {},
           "resources": {
-            "subscribe": false,
-            "listChanged": true
+            "subscribe": false
           },
           "extensions": {
             "io.modelcontextprotocol/tasks": {}
@@ -1279,9 +1277,8 @@
     "expected": {
       "jsonrpc": "2.0",
       "id": 1,
-      "error": {
-        "code": -32601,
-        "message": "method not found: resources/templates/list"
+      "result": {
+        "resourceTemplates": []
       }
     }
   },
@@ -1740,6 +1737,7 @@
         "data": {
           "supported": [
             "2026-07-28",
+            "2025-11-25",
             "2025-06-18",
             "2025-03-26"
           ],
@@ -1877,6 +1875,7 @@
         "data": {
           "supported": [
             "2026-07-28",
+            "2025-11-25",
             "2025-06-18",
             "2025-03-26"
           ],
@@ -2014,6 +2013,7 @@
         "data": {
           "supported": [
             "2026-07-28",
+            "2025-11-25",
             "2025-06-18",
             "2025-03-26"
           ],
@@ -2151,6 +2151,7 @@
         "data": {
           "supported": [
             "2026-07-28",
+            "2025-11-25",
             "2025-06-18",
             "2025-03-26"
           ],

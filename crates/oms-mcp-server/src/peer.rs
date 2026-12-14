@@ -1566,18 +1566,22 @@ impl Server<'_> {
     }
     pub(crate) fn task_method(&self, method: &str, params: &Value) -> Result<Value, (i32, String)> {
         let dir = self.task_dir(&params["taskId"]).map_err(|e| (-32602, e))?;
-        let snapshot = self.task_snapshot(&dir).map_err(|e| (-32602, e))?;
         if method == "tasks/get" {
-            return Ok(snapshot);
+            return self.task_snapshot(&dir).map_err(|e| (-32602, e));
         }
+        let ack = json!({"resultType":"complete"});
         if method == "tasks/update" {
-            return Err((-32602, "task has no outstanding input requests".into()));
+            // Peer tasks never issue inputRequests, so every response key is
+            // one the extension says to ignore.
+            if !params["inputResponses"].is_object() {
+                return Err((-32602, "inputResponses must be an object".into()));
+            }
+            return Ok(ack);
         }
-        if snapshot["status"] != "working" {
-            return Err((-32602, "task is already terminal".into()));
-        }
-        if storage::meta(&dir)["cancellation_supported"] != true {
-            return Err((-32602,"this legacy or non-POSIX operation has no supervised cancellation; execution state is unchanged".into()));
+        // Cancellation is cooperative: a terminal or unsupervised task is
+        // acknowledged without a receipt that would promise unperformed cleanup.
+        if status(&dir).0 != "running" || storage::meta(&dir)["cancellation_supported"] != true {
+            return Ok(ack);
         }
         let id = params["taskId"].as_str().unwrap();
         let target = Directory::run(&self.caller_cwd, id, true)
@@ -1586,7 +1590,7 @@ impl Server<'_> {
         target
             .record_cancel_request(format!("{row}\n").as_bytes())
             .map_err(|e| (-32603, format!("could not record cancellation: {e}")))?;
-        Ok(json!({"resultType":"complete"}))
+        Ok(ack)
     }
     fn completed_own_work(&self, dir: &Path, meta: &Value, exit: i64, scan: &LogScan) -> bool {
         if !(0..124).contains(&exit) || scan.aborted {

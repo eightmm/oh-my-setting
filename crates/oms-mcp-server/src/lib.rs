@@ -29,8 +29,7 @@ pub(crate) const PAGE_BYTES: usize = 16 * 1024;
 pub(crate) const RUN_ROOT: &str = ".oms/artifacts/mcp";
 const MODERN: &str = "2026-07-28";
 const FALLBACK: &str = "2025-06-18";
-const PROTOCOLS: &[&str] = &[MODERN, FALLBACK, "2025-03-26"];
-const PANEL_PROTOCOLS: &[&str] = &[MODERN, "2025-11-25", FALLBACK, "2025-03-26"];
+const PROTOCOLS: &[&str] = &[MODERN, "2025-11-25", FALLBACK, "2025-03-26"];
 const META_PROTOCOL: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const EXTENSION: &str = "io.modelcontextprotocol/tasks";
@@ -262,6 +261,9 @@ pub struct Server<'a> {
     pub(crate) project_cards: panel::ProjectCardRefresher,
     pub(crate) open_snapshot: bool,
     protocol: &'static str,
+    /// A legacy protocol was negotiated through `initialize` (here or before
+    /// a handoff); `protocol` alone cannot tell, as it defaults to one.
+    initialized: bool,
     info: Value,
     definitions: Value,
 }
@@ -304,6 +306,7 @@ impl<'a> Server<'a> {
             project_cards: panel::ProjectCardRefresher::new(executor),
             open_snapshot: true,
             protocol: FALLBACK,
+            initialized: false,
             info: json!({"name":"oh-my-setting","version":version.trim_matches(crate::whitespace)}),
             definitions,
         })
@@ -332,30 +335,41 @@ impl<'a> Server<'a> {
             .map_err(|e| format!("error: invalid repository path: {e}"))?)
     }
     /// Continue legacy context negotiated by another build on the same stdio.
-    /// Modern metadata remains per request; a modern or unsupported hint does
-    /// not replace legacy context (the default on a newly created server).
+    /// Modern metadata remains per request; a modern, unsupported or empty
+    /// hint does not replace legacy context (the default on a newly created
+    /// server) and does not mark the session initialized.
     pub fn resume(&mut self, protocol: &str) {
-        if let Some(p) = self
-            .supported_protocols()
-            .iter()
-            .find(|p| **p != MODERN && **p == protocol)
-        {
+        if let Some(p) = PROTOCOLS.iter().find(|p| **p != MODERN && **p == protocol) {
             self.protocol = p;
+            self.initialized = true;
         }
     }
-    fn supported_protocols(&self) -> &'static [&'static str] {
-        if self.config.profile.is_panel() {
-            PANEL_PROTOCOLS
-        } else {
-            PROTOCOLS
+    /// After a handoff to a newer build, tell a client that negotiated
+    /// `listChanged` through `initialize` that both lists may differ. A
+    /// modern-only client requested no notifications, so it gets none.
+    pub fn announce_list_changes(&self, writer: &mut impl Write) -> io::Result<()> {
+        if !self.initialized {
+            return Ok(());
         }
+        for method in [
+            "notifications/tools/list_changed",
+            "notifications/resources/list_changed",
+        ] {
+            write_response(writer, Some(json!({"jsonrpc":"2.0","method":method})))?;
+        }
+        Ok(())
     }
     fn protocol(&self, params: &Value) -> &'static str {
-        protocol::version(params, self.protocol, self.supported_protocols())
+        protocol::version(params, self.protocol, PROTOCOLS)
     }
     fn capabilities(&self, protocol: &str) -> Value {
-        // Lists change only when an in-place handoff serves a newer build.
-        let mut c = json!({"tools":{"listChanged":true},"resources":{"subscribe":false,"listChanged":true}});
+        // Lists change only when an in-place handoff serves a newer build. Modern
+        // list-change delivery needs subscriptions/listen, which is not served.
+        let mut c = if protocol == MODERN {
+            json!({"tools":{},"resources":{"subscribe":false}})
+        } else {
+            json!({"tools":{"listChanged":true},"resources":{"subscribe":false,"listChanged":true}})
+        };
         if !self.config.profile.is_panel() && self.config.tasks_extension && protocol == MODERN {
             c["extensions"] = json!({EXTENSION:{}});
         }
@@ -386,9 +400,7 @@ impl<'a> Server<'a> {
         self.handle_value(&message.to_value())
     }
     fn handle_value(&mut self, message: &Value) -> Option<Value> {
-        if let Err(response) =
-            protocol::validate(message, self.protocol, self.supported_protocols())
-        {
+        if let Err(response) = protocol::validate(message, self.protocol, PROTOCOLS) {
             return Some(response);
         }
         if let Some(items) = message.as_array() {
@@ -418,13 +430,14 @@ impl<'a> Server<'a> {
                 if !params.is_null() && !params.is_object() {
                     return Some(invalid_params());
                 }
-                json!({"resultType":"complete","supportedVersions":self.supported_protocols(),"capabilities":self.capabilities(MODERN),"_meta":{"io.modelcontextprotocol/serverInfo":self.info},"ttlMs":300_000,"cacheScope":"private"})
+                json!({"resultType":"complete","supportedVersions":PROTOCOLS,"capabilities":self.capabilities(MODERN),"_meta":{"io.modelcontextprotocol/serverInfo":self.info},"ttlMs":300_000,"cacheScope":"private"})
             }
             "initialize" => {
                 if !params.is_null() && !params.is_object() {
                     return Some(invalid_params());
                 }
-                self.protocol = protocol::legacy_version(params, self.supported_protocols());
+                self.protocol = protocol::legacy_version(params, PROTOCOLS);
+                self.initialized = true;
                 let mut result = json!({"protocolVersion":self.protocol,"capabilities":self.capabilities(self.protocol),"serverInfo":self.info});
                 if self.config.profile == ToolProfile::McpApp {
                     result["instructions"] = json!(
@@ -443,6 +456,12 @@ impl<'a> Server<'a> {
                     return Some(invalid_params());
                 }
                 self.complete(json!({"resources":[{"uri":GRAPH_URI,"name":"oms-project-graph","title":"OMS Project Graph","description":"Interactive bounded project graph with editable Codex instruction drafts.","mimeType":MIME}]}),params,true)
+            }
+            "resources/templates/list" => {
+                if !params.is_null() && !params.is_object() {
+                    return Some(invalid_params());
+                }
+                self.complete(json!({"resourceTemplates":[]}), params, true)
             }
             "resources/read" => {
                 if !params.is_object() {
@@ -632,17 +651,6 @@ fn serve_server<R: BufRead, W: Write>(
     })
 }
 
-/// After a handoff to a newer build, tell the client both lists may differ.
-pub fn announce_list_changes(writer: &mut impl Write) -> io::Result<()> {
-    for method in [
-        "notifications/tools/list_changed",
-        "notifications/resources/list_changed",
-    ] {
-        write_response(writer, Some(json!({"jsonrpc":"2.0","method":method})))?;
-    }
-    Ok(())
-}
-
 fn write_response(writer: &mut impl Write, response: Option<Value>) -> io::Result<()> {
     if let Some(mut value) = response {
         let sanitize = |value: &mut Value| {
@@ -755,15 +763,22 @@ impl Server<'_> {
     /// Cancellation skips queued work and suppresses its replies. An already
     /// running domain operation finishes safely; it is not a project/task stop.
     /// A handoff stops reading at a record boundary, drains accepted work with
-    /// cancelled replies suppressed, and returns the negotiated protocol;
-    /// unread input stays on stdin.
+    /// cancelled replies suppressed, and returns the legacy protocol negotiated
+    /// through `initialize`, or an empty string (which [`Server::resume`]
+    /// ignores) when there was none; unread input stays on stdin.
     pub fn serve_connection(
         mut self,
         reader: &mut impl BufRead,
         writer: &mut (impl Write + Send),
         handoff: Option<&AtomicBool>,
     ) -> io::Result<Option<&'static str>> {
-        let protocol = |handed: bool, server: &Self| handed.then_some(server.protocol);
+        let protocol = |handed: bool, server: &Self| {
+            handed.then_some(if server.initialized {
+                server.protocol
+            } else {
+                ""
+            })
+        };
         let mut runtime = self.clone();
         self.open_snapshot = false;
         let in_flight = AtomicUsize::new(0);
@@ -818,8 +833,7 @@ impl Server<'_> {
                     return Ok(());
                 }
                 if request.is_array()
-                    && let Err(response) =
-                        protocol::validate(&request, self.protocol, self.supported_protocols())
+                    && let Err(response) = protocol::validate(&request, self.protocol, PROTOCOLS)
                 {
                     return write(Some(response));
                 }
@@ -861,7 +875,7 @@ impl Server<'_> {
                         let response = if is_open {
                             frame.run(&mut self)
                         } else {
-                            frame.busy(self.protocol, self.supported_protocols())
+                            frame.busy(self.protocol, PROTOCOLS)
                         };
                         finish(&frame, response, true)
                     }

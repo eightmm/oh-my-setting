@@ -90,10 +90,12 @@ impl EndpointUrl {
         &self.url
     }
 
-    pub(crate) fn curl_proto(&self) -> &'static str {
+    /// curl options pinning the transfer to the accepted scheme. Loopback http also ignores
+    /// ambient proxy variables, which would otherwise carry the cleartext bearer header off-host.
+    pub(crate) fn curl_transport_args(&self) -> &'static [&'static str] {
         match self.scheme {
-            EndpointScheme::Https => "=https",
-            EndpointScheme::LoopbackHttp => "=http",
+            EndpointScheme::Https => &["--proto", "=https"],
+            EndpointScheme::LoopbackHttp => &["--proto", "=http", "--noproxy", "*"],
         }
     }
 }
@@ -726,8 +728,10 @@ pub fn post_json_bearer(
         "-sS".into(),
         "--max-time".into(),
         format!("{secs:.2}").into(),
-        "--proto".into(),
-        endpoint.curl_proto().into(),
+    ])
+    .args(endpoint.curl_transport_args())
+    .args([
+        std::ffi::OsString::from("--tlsv1.2"),
         "-X".into(),
         "POST".into(),
         "-K".into(),

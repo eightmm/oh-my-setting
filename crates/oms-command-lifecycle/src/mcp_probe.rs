@@ -19,6 +19,8 @@ struct Session<'a> {
     total: usize,
     deadline: Instant,
     flag: &'a AtomicBool,
+    label: &'static str,
+    answers_ping: bool,
 }
 impl Drop for Session<'_> {
     fn drop(&mut self) {
@@ -29,32 +31,76 @@ impl Drop for Session<'_> {
         let _ = self.child.wait();
     }
 }
-impl Session<'_> {
+impl<'a> Session<'a> {
+    /// Starts one newline JSON-RPC peer; its stderr is discarded because it may hold account details.
+    fn start(
+        mut command: Command,
+        label: &'static str,
+        bound: Duration,
+        flag: &'a AtomicBool,
+    ) -> Result<Self> {
+        command
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().map_err(|_| {
+            r::Error(
+                2,
+                format!("could not start {label}; command details withheld"),
+            )
+        })?;
+        let input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
+        let io = Session {
+            child,
+            input,
+            output,
+            buffer: Vec::new(),
+            total: 0,
+            deadline: Instant::now() + bound,
+            flag,
+            label,
+            answers_ping: false,
+        };
+        for fd in [
+            &io.input as &dyn std::os::fd::AsFd,
+            &io.output as &dyn std::os::fd::AsFd,
+        ] {
+            let bounded = rustix::fs::fcntl_getfl(fd).and_then(|flags| {
+                rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)
+            });
+            if bounded.is_err() {
+                return r::fail(format!("cannot bound {label} pipe"));
+            }
+        }
+        Ok(io)
+    }
     fn check(&self) -> Result<()> {
         r::check(self.flag)?;
         if Instant::now() >= self.deadline {
             return Err(r::Error(
                 124,
-                "MCP probe timed out; nothing recorded".into(),
+                format!("{} probe timed out; nothing recorded", self.label),
             ));
         }
         Ok(())
     }
     fn send(&mut self, value: Value) -> Result<()> {
-        // MCP stdio is newline-delimited compact JSON, never pretty JSON.
+        // MCP and ACP stdio are newline-delimited compact JSON, never pretty JSON.
         let mut raw = serde_json::to_vec(&value)
-            .map_err(|_| r::Error(2, "cannot encode MCP request".into()))?;
+            .map_err(|_| r::Error(2, format!("cannot encode {} request", self.label)))?;
         raw.push(b'\n');
         let mut pos = 0;
         while pos < raw.len() {
             self.check()?;
             match self.input.write(&raw[pos..]) {
-                Ok(0) => return r::fail("MCP server closed input"),
+                Ok(0) => return r::fail(format!("{} closed input", self.label)),
                 Ok(n) => pos += n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
-                Err(_) => return r::fail("MCP server input failed"),
+                Err(_) => return r::fail(format!("{} input failed", self.label)),
             }
         }
         Ok(())
@@ -65,34 +111,52 @@ impl Session<'_> {
             if let Some(n) = self.buffer.iter().position(|b| *b == b'\n') {
                 let raw = self.buffer.drain(..=n).collect::<Vec<_>>();
                 let Ok(value) = r::parse(&raw) else { continue };
-                if value.get("id").and_then(Value::as_u64) != Some(id)
-                    || value.get("method").is_some()
-                {
+                if value.get("method").is_some() {
+                    // A peer request still needs a response; this client implements none but MCP ping.
+                    if let Some(peer) = value.get("id").filter(|v| v.is_string() || v.is_number()) {
+                        let pong = self.answers_ping && value["method"] == "ping";
+                        self.send(if pong {
+                            json!({"jsonrpc":"2.0","id":peer,"result":{}})
+                        } else {
+                            json!({"jsonrpc":"2.0","id":peer,"error":{"code":-32601,"message":"Method not found"}})
+                        })?;
+                    }
+                    continue;
+                }
+                if value.get("id").and_then(Value::as_u64) != Some(id) {
                     continue;
                 }
                 if value.get("error").is_some() {
-                    return r::fail("MCP server rejected request; response not printed");
+                    return r::fail(format!(
+                        "{} rejected request; response not printed",
+                        self.label
+                    ));
                 }
                 return value
                     .get("result")
                     .filter(|v| v.is_object())
                     .cloned()
-                    .ok_or_else(|| r::Error(2, "MCP response has no result object".into()));
+                    .ok_or_else(|| {
+                        r::Error(2, format!("{} response has no result object", self.label))
+                    });
             }
             let mut chunk = [0u8; 65536];
             match self.output.read(&mut chunk) {
-                Ok(0) => return r::fail("MCP server closed output"),
+                Ok(0) => return r::fail(format!("{} closed output", self.label)),
                 Ok(n) => {
                     self.total += n;
                     if self.total > MAX_BYTES {
-                        return r::fail("MCP probe exceeded 4 MiB output limit");
+                        return r::fail(format!(
+                            "{} probe exceeded 4 MiB output limit",
+                            self.label
+                        ));
                     }
                     self.buffer.extend_from_slice(&chunk[..n]);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
-                Err(_) => return r::fail("MCP server output failed"),
+                Err(_) => return r::fail(format!("{} output failed", self.label)),
             }
         }
     }
@@ -129,14 +193,7 @@ pub(crate) fn run(spec: &Value, cwd: &Path, flag: &AtomicBool) -> Result<Value> 
             .collect::<Result<Vec<_>>>()?,
     };
     let mut command = Command::new(name);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    command.args(args).current_dir(cwd).env_clear();
     for key in ["PATH", "LANG", "TMPDIR"] {
         if let Some(v) = std::env::var_os(key) {
             command.env(key, v);
@@ -165,32 +222,14 @@ pub(crate) fn run(spec: &Value, cwd: &Path, flag: &AtomicBool) -> Result<Value> 
             .clamp(1.0, 120.0),
         Err(_) => 15.0,
     };
-    let mut child = command.spawn().map_err(|_| {
-        r::Error(
-            2,
-            "could not start MCP probe; command details withheld".into(),
-        )
-    })?;
-    let input = child.stdin.take().unwrap();
-    let output = child.stdout.take().unwrap();
-    let mut io = Session {
-        child,
-        input,
-        output,
-        buffer: Vec::new(),
-        total: 0,
-        deadline: Instant::now() + Duration::from_secs_f64(seconds),
+    let mut io = Session::start(
+        command,
+        "MCP server",
+        Duration::from_secs_f64(seconds),
         flag,
-    };
-    for fd in [
-        &io.input as &dyn std::os::fd::AsFd,
-        &io.output as &dyn std::os::fd::AsFd,
-    ] {
-        let flags =
-            rustix::fs::fcntl_getfl(fd).map_err(|_| r::Error(2, "cannot bound MCP pipe".into()))?;
-        rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)
-            .map_err(|_| r::Error(2, "cannot bound MCP pipe".into()))?;
-    }
+    )?;
+    // MCP lets the server ping at any time and requires an empty result; ACP defines no ping.
+    io.answers_ping = true;
     io.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"oms-doctor-mcp-probe","version":"1"}}}))?;
     io.reply(1)?;
     io.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
@@ -236,34 +275,8 @@ pub(crate) fn run(spec: &Value, cwd: &Path, flag: &AtomicBool) -> Result<Value> 
 
 pub(crate) fn codex_models(binary: &Path, cwd: &Path, flag: &AtomicBool) -> Result<Value> {
     let mut command = Command::new(binary);
-    command
-        .arg("app-server")
-        .current_dir(cwd)
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command.spawn()?;
-    let input = child.stdin.take().unwrap();
-    let output = child.stdout.take().unwrap();
-    let mut io = Session {
-        child,
-        input,
-        output,
-        buffer: Vec::new(),
-        total: 0,
-        deadline: Instant::now() + Duration::from_secs(40),
-        flag,
-    };
-    for fd in [
-        &io.input as &dyn std::os::fd::AsFd,
-        &io.output as &dyn std::os::fd::AsFd,
-    ] {
-        let flags = rustix::fs::fcntl_getfl(fd)
-            .map_err(|_| r::Error(2, "cannot bound catalog pipe".into()))?;
-        rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)
-            .map_err(|_| r::Error(2, "cannot bound catalog pipe".into()))?;
-    }
+    command.arg("app-server").current_dir(cwd);
+    let mut io = Session::start(command, "Codex app-server", Duration::from_secs(40), flag)?;
     io.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"oh-my-setting","title":"oh-my-setting","version":"1"}}}))?;
     io.reply(1)?;
     io.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
@@ -305,6 +318,63 @@ pub(crate) fn codex_models(binary: &Path, cwd: &Path, flag: &AtomicBool) -> Resu
         }
     }
     r::fail("model catalog exceeds 20 pages")
+}
+
+/// Sends only the ACP v1 `initialize` request: never a session, `authenticate` or prompt.
+pub(crate) fn acp_initialize(
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+    bound: Duration,
+    flag: &AtomicBool,
+) -> Result<Value> {
+    r::check(flag)?;
+    let mut command = Command::new(program);
+    command.args(args).current_dir(cwd).env_clear();
+    // The agent keeps the paths to its own login, never OMS state or unrelated secrets.
+    for key in [
+        "HOME",
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            command.env(key, v);
+        }
+    }
+    let mut io = Session::start(command, "ACP agent", bound, flag)?;
+    io.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"oms-doctor-acp-probe","version":"1"}}}))?;
+    let result = io.reply(1)?;
+    let version = result["protocolVersion"]
+        .as_u64()
+        .ok_or_else(|| r::Error(2, "ACP initialize response has no protocol version".into()))?;
+    if version != 1 {
+        return r::fail(format!(
+            "ACP agent selected protocol version {version}; this probe supports only version 1"
+        ));
+    }
+    // Fields are as the agent reported them; null means not reported, and schema defaults are not filled in.
+    let field = |key: &str, valid: fn(&Value) -> bool| match result.get(key) {
+        None => Ok(Value::Null),
+        Some(v) if valid(v) => Ok(v.clone()),
+        Some(_) => Err(r::Error(
+            2,
+            format!("ACP initialize response has invalid {key}"),
+        )),
+    };
+    Ok(json!({
+        "protocolVersion":version,
+        "reported":{
+            "agentCapabilities":field("agentCapabilities", Value::is_object)?,
+            "authMethods":field("authMethods", Value::is_array)?,
+            "agentInfo":field("agentInfo", |v| v.is_null() || v.is_object())?,
+        },
+    }))
 }
 
 pub(crate) fn cached(spec: &Value, cwd: &Path, flag: &AtomicBool) -> Result<Value> {

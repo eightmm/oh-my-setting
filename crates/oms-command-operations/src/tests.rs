@@ -2300,3 +2300,28 @@ fn ledger_round2_compatibility() {
         "attempt a sequence is 999999999999999999999999999999999, expected 2"
     );
 }
+
+#[test]
+fn stored_trace_fields_follow_identifier_rules() {
+    let row = obj([
+        ("trace_id", "1".repeat(32).into()),
+        ("span_id", "2".repeat(16).into()),
+    ]);
+    assert!(storage::trace_valid(&row), "missing parent and flags");
+    for (key, value, valid) in [
+        ("parent_span_id", V::Null, true),
+        ("parent_span_id", "3".repeat(16).into(), true),
+        ("trace_flags", "01".into(), true),
+        ("trace_id", "A".repeat(32).into(), false),
+        ("parent_span_id", "A".repeat(16).into(), false),
+        ("trace_flags", "0F".into(), false),
+        ("trace_id", "0".repeat(32).into(), false),
+        ("span_id", "0".repeat(16).into(), false),
+        ("parent_span_id", "0".repeat(16).into(), false),
+        ("trace_flags", V::Null, false),
+    ] {
+        let mut case = row.clone();
+        case.set(key, value);
+        assert_eq!(storage::trace_valid(&case), valid, "{key}");
+    }
+}

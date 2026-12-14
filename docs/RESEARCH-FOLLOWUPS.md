@@ -1,6 +1,7 @@
 # 후속 연구: 구현 경계와 검증 계약
 
 **상태: DESIGN ONLY — 아래 기능은 이 문서로 구현되거나 활성화되지 않는다.**
+예외로 RF-02는 첫 범위만 구현됐다(5절의 구현 상태).
 조사일은 2026-11-17, OMS 코드 기준은
 `3cdd3e74f22d286d4a779013f62c11ee537e9ecf`다. `RF-*`는 제안 PR 단위이며
 필드와 API 이름도 설계상의 이름이다. 현재 사용할 수 있는 명령이나 설정으로
@@ -99,6 +100,17 @@ SDK 채널을 쓸 경우 producer가 consumer보다 빨라도 모든 내부 queu
   새 mode에서만 필요한 fixture를 가까운 supervisor/peer suite에 추가한다.
 
 ## 5. RF-02 — 선택적 ACP v1 provider 하나
+
+**구현 상태 (2026-12-14):** 첫 범위만 구현됐다. `OMS_PROVIDER_ACP=antigravity`를
+명시하면 Antigravity read 호출이 CLI print 경로 대신 `agy acp --stdio --sandbox
+--disable-telemetry` stdio session 하나와 text prompt 하나로 실행된다
+([acp.rs](../crates/oms-command-peer/src/acp.rs) 순수 상태 기계,
+[services_acp.rs](../crates/oms/src/services_acp.rs) host driver, Team request와 같은
+supervisor duplex loop). Permission은 offered `reject_once`만 고르고 없으면 turn을
+취소한다. `end_turn`만 성공이며, PromptResponse에 usage가 없으므로 receipt는
+`unknown`이다. Write, session resume, model·effort 선택(ACP `configOptions` 값과 OMS
+selector의 대응이 미검증), typed native 출력, Team channel, v2, HTTP와 다른 provider는
+실행 전에 거절한다. 설치된 agy의 실제 종료·응답 동작은 별도 live smoke가 판정한다.
 
 ### 제안 계약
 
