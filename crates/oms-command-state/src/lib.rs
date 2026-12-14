@@ -116,6 +116,10 @@ pub trait HostServices {
     fn scratch_activity(&self, _repo: &Path, _interrupted: &AtomicBool) -> Option<Value> {
         None
     }
+    /// Bounded, display-only records for a panel snapshot.
+    fn collaboration(&self, _repo: &Path, _attempts: &Value) -> Option<Value> {
+        None
+    }
     /// Fresh canonical runtime evidence for this exact repository and snapshot.
     /// `None` keeps the library-only fallback; an error is a degraded source.
     fn runtime_envelope(&self, _repo: &Path, _interrupted: &AtomicBool) -> Option<Result<Value>> {

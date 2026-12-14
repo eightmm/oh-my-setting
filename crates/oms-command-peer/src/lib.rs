@@ -11,6 +11,7 @@ macro_rules! cached_regex {
 }
 
 mod auto_consult;
+pub use auto_consult::collaboration;
 mod board;
 pub mod cli;
 mod compiled_context;
@@ -187,6 +188,9 @@ pub fn run_with_executor(
             "experiment-board" => board::run(args, &context),
             "data-manifest" => manifest::run(args, &context),
             "peer-review" => review::run(args, &context),
+            "peer-delegate" if delegate::background::requested(args) => {
+                delegate::background::run(args, &context)
+            }
             "consult" if worker_peer::requested(args) => worker_peer::run(args, &context),
             "session" | "session-handoff" => session::run(tool, args, &context),
             "artifact-view" => view::run(args, &context),

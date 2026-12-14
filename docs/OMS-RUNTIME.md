@@ -964,6 +964,101 @@ difference. The mean covers complete pairs only. Missing or failed measurements
 are listed by seed and arm. A partial mean leaves the existing experiment verdict
 subject to its full primary and no-regression coverage requirements.
 
+### Native collaboration benchmark
+
+The [example contract](examples/native-collaboration.json) defines one ordinary
+development request. Pass only its prompt to the agent. Keep the acceptance
+checks and treatment labels outside the session. Match repetitions by seed
+in separate fresh checkouts. Use one contract per task and data source.
+
+| Arm | Session | Optional peer | Observer | Setup |
+|---|---|---|---|---|
+| A | false | false | false | Native CLI in a clean profile without OMS |
+| B | true | false | false | OMS session tracking, peer access disabled |
+| C | true | true | false | Approved peer scope, `OMS_COLLABORATION_AWARENESS=0` |
+| D | true | true | true | Same scope with awareness enabled |
+
+Run the offline regression with no provider credentials or external calls.
+The [mock replay](../crates/oms-runtime/tests/runtime_contract.rs) builds
+observations for a simulated two-hour task and exercises the CLI evaluator.
+
+```bash
+cargo test --locked --offline -p oms-runtime --test runtime_contract matched_native_collaboration
+```
+
+For a separately authorized live study, change `source` to `live`, replace all
+synthetic controls, preregister the arm order and up to 256 seeds, and freeze
+the task, revision, tree, scope, primary model, effort, account cohort,
+permissions, verifier, usage basis and caps. Include short tasks that need no
+advice and tasks expected to take 30 minutes to over two hours. Include
+compaction and resume where supported. End runs on acceptance, failure,
+unsafe operation or budget exhaustion. Record unavailable configurations as
+held. Do not trigger a paid fallback to complete an arm.
+
+```bash
+oms runtime experiment validate contract.json
+oms runtime experiment evaluate contract.json observations.json
+```
+
+`validate` normalizes the ExperimentContract and supplies its digest.
+`evaluate` checks the native fixture and compares observations offline. Neither
+command starts a session, provisions access or writes benchmark state. The
+input is an object containing an `observations` array. Each entry binds a
+`record` to its `sha256` using [canonical JSON](../crates/oms-command-plan/src/json.rs).
+See the mock replay for the complete record shape.
+
+- Supply the contract digest, source, unique run ID, seed, arm, observed
+  `features` booleans (`session`, `peer`, `observer`) and `controls`. Derive
+  controls independently from each run. Hash the exact prompt bytes for
+  `task_digest`. Omit the optional contract prompt for private tasks.
+  Digest checks establish consistency. Independent evidence is required
+  to confirm an actual launch and its configuration.
+- Record the common acceptance outcome as `verified` or `failed`. Use `held`
+  for interrupted or unmeasurable runs. Report test verification and
+  regression separately, with elapsed seconds, first response latency,
+  human interventions, recovery attempts and successes. Provide
+  `recovery_attempts` and `recovered` as counts, or set both to null for
+  unobserved recovery. Include each provider's physical calls, tokens and USD
+  cost. Use null for missing token or cost measurements.
+- Independently label opportunities across all arms using the same evidence
+  criteria, including opportunities where the agent continued locally.
+  Record each once with an elapsed second and state `local`, `called` or
+  `applied`. Link each call to at most one opportunity. Classify every peer
+  call as `useful`, `unnecessary` or `unknown` and count distinct resolved
+  blockers. Supplying zero calls carries no penalty.
+- For cross-provider timing, add `metrics.primary_provider`, plus `provider`
+  and `second` to each `metrics.peer_calls` entry. Use the same provider IDs
+  as in `metrics.providers` and the elapsed second when the call started.
+  For example, a call to a different account on the primary provider counts
+  toward peer activity only. When provider identity is missing, external
+  call counts are unknown. A missing external start time leaves its window
+  counts unknown. Records without these optional fields still work.
+
+Read per-arm sample counts and means alongside matched per-seed deltas in
+`comparisons`. B−A measures passive overhead, C−B the effect of peer access
+and D−C that of awareness. Rates are averaged per task. Recovery rate includes
+only tasks with a recovery attempt. Check `recovery_attempts` and `recovered`
+to distinguish zero attempts from missing evidence.
+
+Use `pre_compaction` and `post_compaction` around the first recorded compaction.
+An event at the boundary belongs to the latter. `after_30m` and `after_2h`
+include events at or beyond 1800 and 7200 seconds respectively. These windows
+overlap. For each window, read `*_opportunities` alongside `*_call_rate` and
+`*_applied_rate`. Both rates use opportunity time and divide by all opportunities
+in that window. An earlier question can lead to a later `*_external_calls`
+entry, which uses the actual call start time. A window reached with zero
+opportunities has a count of zero and undefined rates. An unobserved window
+contributes no sample.
+
+`after_30m_task_success` and `after_2h_task_success` describe the final outcomes
+of runs that reached those durations. Matched deltas include only seeds where
+both arms reached the threshold. Check overall success and elapsed time too,
+since a faster arm may finish before the window. Missing, held and known
+over-budget cells remain visible and excluded from pairs. Unknown quality or
+partial provider totals leave the affected rates or totals unavailable.
+Mock observations cannot be pooled with live observations and give no estimate
+of live provider performance.
+
 ### Offline writer comparison (AE-08)
 
 The [AE-08 example](examples/ae-08-matched-experiment.json) retains the pilot's

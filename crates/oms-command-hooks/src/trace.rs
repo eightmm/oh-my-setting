@@ -68,16 +68,12 @@ pub(crate) fn callback(tool: &str) -> Option<&'static Callback> {
             events: &[SessionStart],
         },
         Callback {
-            handler: "main-write-guard-hook",
-            events: &[PreToolUse],
-        },
-        Callback {
             handler: "syntax-guard-hook",
             events: &[PostToolUse],
         },
         Callback {
             handler: "telemetry-hook",
-            events: &[SessionStart, SessionEnd],
+            events: &[SessionStart, PostToolUse, SessionEnd],
         },
     ];
     CALLBACKS.iter().find(|callback| callback.handler == tool)

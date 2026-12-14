@@ -7,6 +7,7 @@ use crate::{Result, error, require};
 use oms_command_runs::statistics::{mean, stdev};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+mod collaboration;
 mod continuation;
 mod remote;
 pub(crate) use continuation::valid_measurement;
@@ -282,6 +283,9 @@ fn pinned_effort(value: &Value) -> bool {
 fn validate_matched(raw: &Value) -> Result<()> {
     let fixture = raw.get("matched_fixture");
     let axis = arm_axis(fixture)?;
+    if axis == collaboration::AXIS {
+        return collaboration::validate_fixture(raw);
+    }
     require(
         matches!(
             axis,
@@ -1104,6 +1108,9 @@ fn policy_hold(
 fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
     let fixture = contract.get("matched_fixture");
     let axis = arm_axis(fixture)?;
+    if axis == collaboration::AXIS {
+        return collaboration::evaluate_fixture(contract, results);
+    }
     let explicit = fixture.opt("arm_axis").is_some();
     // Implicit writer fixtures retain the original JSON numeric equality.
     let measured_true = |value: &Value| {
@@ -1337,7 +1344,7 @@ fn evaluate_matched(contract: &Value, results: &Value) -> Result<Value> {
         .collect::<Vec<_>>();
     let mut reports = empty();
     for metric in metrics {
-        let mut report = paired_summary(&paired_cells, &normalized_seeds, metric)?;
+        let mut report = paired_summary(paired_cells.each_ref(), &normalized_seeds, metric)?;
         let mut reasons = Vec::new();
         for missing in rows(report.get("missing")) {
             let seed = missing.get("seed");
@@ -1816,7 +1823,7 @@ fn run_metric(row: Option<&Value>, metric: &str) -> Result<Option<f64>> {
 
 // Keep missing pairs visible even when the two arms have the same sample count.
 fn paired_summary(
-    latest: &[BTreeMap<String, Value>; 2],
+    latest: [&BTreeMap<String, Value>; 2],
     seeds: &[Value],
     metric: &str,
 ) -> Result<Value> {
@@ -1998,7 +2005,7 @@ pub fn summarize(rt: &Runtime<'_>, name: &str) -> Result<Value> {
         .chain(rows(c.get("metrics").get("secondary")))
     {
         let name = metric.text("name");
-        paired_metrics.set(name, paired_summary(&latest, seeds, name)?)?;
+        paired_metrics.set(name, paired_summary(latest.each_ref(), seeds, name)?)?;
     }
     let mut out = object([
         ("schema", number(1)),

@@ -1,55 +1,60 @@
 # Cross-Agent Consultation
 
-Use a project grant for automatic advice or the user's explicit authority for
-a threaded consultation. Ask when its judgment
-can change the next action. Preserve the
-requested council participants; save tokens by removing redundant context,
-not independent viewpoints. Reuse a live thread when only a message is needed.
+Use native tools directly. Another provider can help when a failure recurs,
+evidence conflicts or an independent check could change the next step.
+Honor solo requests. An advisory hint creates no obligation to call anyone.
+Use an enabled checkout grant for automatic questions. Threaded consultation,
+multi-provider comparisons and write delegation have separate authority and
+data-sharing requirements.
 
 ## Project-authorized automatic advice
 
-When conflicting evidence or a design choice could change the next action,
-check `oms consult --auto-status`. If the grant is enabled, send one brief
-question. Choose a provider from the grant for its relevant perspective, or
-omit `--to` to use the first eligible peer. Include the current Plan task ID
-when applicable so the work panel can attribute the call to that revision.
-Honor an explicit request to work solo. Verify the answer against the source.
-In the task result, note the decision the answer changed, the check you ran
-and its outcome. If you discarded the advice, record why. During a pilot,
-link this decision to the request in the existing Work Journal. For example,
-after a passing check that produced a repository-relative evidence file:
+Check `oms consult --auto-status`. If the grant is disabled, exhausted or
+unsettled, keep working locally where possible. No Plan, role or panel is
+required. A request can optionally name an existing Plan revision with
+`--task-id TASK`. Omit `--to` for routing among eligible granted peers by
+availability and recorded health, or specify a granted provider.
 
 ```bash
-oms journal observe --repo . --source-type oms-run --event-type annotation \
-  --source-id "consult-$REQUEST_ID" --source-file "$CHECK_ARTIFACT" \
-  --decision "Task $TASK_ID: $DECISION_AND_REASON" --outcome "$CHECK_RESULT" \
-  --verification-status passed
+oms consult --auto --async --request-id parser-order --prompt "Which ordering preserves the public parser contract?"
+# Continue independent work. Read the answer later in the same session.
+oms consult --result --request-id parser-order
 ```
 
-Add `--operation-id` when the attempt supplies its actual operation ID.
-Use the observed status for a failed, skipped or unverified check. The journal
-records the owner's assessment. Completion and review use their existing gates.
+- Use a distinct stable request ID per question. Supply the same `--session ID`
+  on both commands when no native session ID is available. Use a brief of at
+  most 4096 bytes. An automatic peer can read tracked files and local tracked
+  changes in a disposable worktree. The calling conversation stays private.
+- Supported hooks can report a ready result at a later event. After a resume
+  or compaction, check `--auto-status` as needed. A pending receipt is enough
+  to continue local work. Avoid tight polling. Reading the settled answer
+  acknowledges delivery. Verify any finding against the source before acting.
+- Use `oms consult --cancel --request-id ID` from the same session for a
+  background request. An identical submission can recover a queued request.
+  Reconcile unknown outcomes before further calls. Never resubmit an ambiguous
+  call under a new ID.
+- For a related question use a new request ID with `--follow-up OLD_ID`.
+  This passes one prior answer as untrusted evidence to the same target for
+  the same task revision. Omit `--async` for a synchronous answer.
+- Only the user can enable or replace a grant from their terminal. The grant
+  pins approved routes and a shared call limit. Codex, Claude and Pi can
+  pin an account. Pi requires explicit API billing consent and a backend/model
+  selector. Antigravity has no account selector. Failures and
+  cancellations count. `oms consult --disable-auto` revokes new automatic
+  calls and requests cancellation of background calls.
 
-```bash
-oms consult --auto --to claude --request-id parser-order --task-id parser --prompt "Which ordering preserves the public parser contract?"
-```
-
-The operator provisions the checkout once, from their terminal, using
-`oms consult --allow-auto --share-project --to PROVIDER:model=MODEL --max-calls N`.
-This allows the approved peer to read a disposable checkout including tracked
-edits. It receives the bounded question without the calling conversation or
-shared memory. Reuse the same request ID on recovery. If the grant is disabled,
-spent or awaiting reconciliation, continue the work locally. Only the operator
-can replace the budget. Use `oms consult --disable-auto` to revoke it.
-
-For a current Plan task with two relevant specialists, the owner can choose
-both from the grant with `oms consult --auto --to WORKER --peer-if-needed PEER
---task-id TASK --request-id ID --prompt GOAL`. The first worker can finish in
-one call or request one bounded question to the peer. A peer request consumes
-two more calls, including a fresh read-only turn on the original worker model
-with the peer answer. The owner checks both routes before the first call and
-holds a return slot before asking the peer. A failed helper or expired worker
-receipt releases that slot.
+For optional follow-up questions within a call, use
+`oms consult --auto --async --peer-if-needed auto --request-id ID --prompt GOAL`
+with two distinct granted providers and depth 2. Optional `--to PROVIDER`
+selects the first responder. A direct answer uses one call. A question to the
+second peer uses two more calls including a reserved return turn on the first
+model. With depth 3 and a third eligible provider, the second responder
+can ask one further question. This costs two more calls, including its own
+return. No provider can be revisited except on a reserved return.
+The goal is limited to 3072 bytes. This path also accepts `--task-id`
+when the work belongs to a Plan. Only the final outcome generates a notice.
+MCP exposes the same request through `oms_peer_start` with `kind=auto` and
+`peer_if_needed=auto`.
 
 ## Threaded consultation
 
@@ -98,12 +103,11 @@ answer remains in the synthesis; quoted status text cannot satisfy this check.
 If policy forbids direct provider calls, use `--export-only` and import with
 `oms artifact-index import`.
 
-For a debate, raise the wall clock before launching — seats doing real
-verification die at the default 15m wall and their round is lost (a dropped seat's
-last answer still rides the synthesis, but it cannot rebut anyone):
+For an authorized debate with named participants, keep each requested seat
+and fit the round count to the available budget.
 
 ```bash
-OMS_PEER_TIMEOUT=900 oms peer-ask --repo-context --debate 2 \
+oms peer-ask --repo-context --debate 2 \
   --providers codex,claude,antigravity \
   --thread topic-slug --prompt "..."
 ```
@@ -128,10 +132,8 @@ the whole council. Preserve requested participants when another full round is
 requested. There is no separate sequential mode, persistent provider session,
 token streaming, or automatic client wakeup.
 
-A council's synthesized consensus is the decision within the user's goal:
-dispatch its implementation without another approval round, and judge disputed
-points from evidence. Publication, destructive, paid and out-of-scope contract
-changes keep their own authority.
+Check the evidence behind any consensus. The user retains control over
+publication, destructive changes, paid calls and scope expansion.
 
 ## Advisor that reads your history
 
@@ -156,20 +158,7 @@ overrides that refusal, though agent-call's outbound scrub still applies and
 can block the call. Any capture miss fails the call instead of silently
 thinning the prompt.
 
-## Consult during work, not only at gates
-
-Consult when another model's independent view changes what you do next:
-
-- A design choice with more than one defensible answer, before you build on it.
-- A failure you have already retried once — a second model reads the same
-  evidence differently.
-- An unfamiliar subsystem: ask what breaks before editing it.
-- Conflicting evidence between docs, code, and test behavior.
-
-Do not consult to confirm work that is already verified, to relay a question the
-repo answers, or in a loop — one consult, then act on it.
-
-## Conversations, not one-shot questions
+## Continuing a conversation
 
 A threaded consult joins a thread, so the next question starts from what was already
 said and any provider can pick it up in a later session.

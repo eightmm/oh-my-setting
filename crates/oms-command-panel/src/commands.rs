@@ -1907,7 +1907,7 @@ fn dispatch_command(
 ) -> Result<Output> {
     let policy = policy(source)?;
     let owner = owner(options);
-    let mut role = options.text("dispatch", "worker");
+    let role;
     let mut access = options.text(
         "access",
         if options.has("continue") {
@@ -1992,7 +1992,7 @@ fn dispatch_command(
             options.get("access").is_none_or(|v| v == "write"),
             "continue takes write access",
         )?;
-        role.clone_from(&defaults.role);
+        role = defaults.role.clone();
         access = "write".into();
         if role == "worker" {
             purpose = bind("purpose", defaults.purpose.as_ref())?;
@@ -2000,6 +2000,8 @@ fn dispatch_command(
         workload = bind("workload", defaults.workload.as_ref())?;
         scopes.clone_from(&defaults.scopes);
         recorded = Some(defaults);
+    } else {
+        role = options.required("dispatch")?;
     }
     let (mut inputs, _, registry) = routing_inputs(
         Some(repo),

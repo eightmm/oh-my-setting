@@ -238,7 +238,7 @@ pub(super) fn claim(repo: &Path, interrupted: &AtomicBool) -> Result<Option<supe
 /// delegate-operation-<sha256(id)>`, independent of `OMS_LOCK_DIR`, TMPDIR,
 /// HOME and PATH. The id is hashed because an issued id may contain the
 /// `.stale.` infix or `.reclaim-queue` suffix that lock keys refuse.
-fn operation_store_lock(repo: &Path, operation: &str) -> Result<oms_lock::Lock> {
+pub(super) fn operation_store_lock(repo: &Path, operation: &str) -> Result<oms_lock::Lock> {
     let physical = storage::root(repo)?.physical_root().to_owned();
     let key = format!("delegate-operation-{}", storage::hash(operation.as_bytes()));
     let lock = oms_lock::Lock::for_store(
@@ -255,7 +255,7 @@ fn operation_store_lock(repo: &Path, operation: &str) -> Result<oms_lock::Lock> 
     Ok(lock)
 }
 
-fn matching(raw: &[u8], operation: &str) -> Result<Option<V>> {
+pub(super) fn matching(raw: &[u8], operation: &str) -> Result<Option<V>> {
     let mut rows = storage::rows(raw)?.into_iter().filter(|row| {
         row.get("kind").text() == Some("delegate")
             && row.get("operation_id").text() == Some(operation)

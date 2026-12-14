@@ -1,4 +1,4 @@
-//! Native CLI request validation shared by role rendering, panel routing and peer
+//! Native CLI request validation shared by panel routing and peer
 //! argv construction. Token acceptance is not model entitlement or served effort.
 //! Reported model support comes from catalog evidence with scope checked by the caller.
 use regex::Regex;

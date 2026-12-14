@@ -1,12 +1,14 @@
-Usage: agent-plan.sh [--repo PATH] [--file PATH] <command> [options]
+Usage: oms agent-plan [--repo PATH] [--file PATH] <command> [options]
 
-Own execution tasks, dependencies, claims and review state. Use agent-task
-for the current resume note; its handoff packet does not claim or run plan work.
+Optional shared tasks, claims, verification and recovery. Native sessions can
+work and consult peers without creating a Plan. Use oms agent-task for a resume
+note. Registering a team or adding a task launches no provider.
 
 Commands:
   team-register --team-spec REPO_REL [--expected-team-sha256 SHA] [--json]
                                      Enrolled parent only. Capture an immutable
-                                     planned team; never launches a provider.
+                                     planned team. Members may bind directly
+                                     to the owner without a lead.
   team-show --id ID [--requests] [--json] | team-list [--json]
                                      Read current contracts and stale bindings.
   team-cancel --id ID --expected-team-sha256 SHA --reason TEXT [--json]

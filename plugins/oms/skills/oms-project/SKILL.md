@@ -1,6 +1,6 @@
 ---
 name: oms-project
-description: Use OMS from chat to give a project goal to a chosen Overall Main, check work by its leads, or decide a pending OMS approval.
+description: Use OMS from chat to work in a native session, check project and peer activity, or decide a pending OMS approval.
 ---
 
 Use the OMS plugin tools in the current conversation. Call `oms_list_projects`.
@@ -12,13 +12,11 @@ Check the selected project with `oms_panel_snapshot` before submitting work.
 An ambiguous project, connection error or rejected binding needs attention
 before any action.
 
-- When the snapshot identifies this conversation’s Main, carry out the user’s
-  goal in its existing Room and selected checkout. Inspect enrolled leads and
-  their live assignments. A Codex Main can assign a Codex Lead. Reuse the
-  applicable lead or dispatch through the existing Room’s authorized lead
-  workflow. Verify the assignment and its receipt. Choosing a lead or sending
-  an issue/PR reference into chat does not by itself start a managed Main or
-  establish execution. Report the handoff as pending until acknowledged.
+- Work directly in the connected session and selected checkout within its
+  existing permissions. Native tools, subagents and shared collaboration
+  are optional. Keep active leases and file scopes intact. A request to
+  inspect a session does not authorize starting one. Report a handoff as
+  pending until acknowledged.
 - If the user asks to open all three Lead conversations, call `oms_open_panel`
   with `leadConversations: true`, or call `oms_open_lead_conversations` for
   the exact Room of the confirmed Main. A plain panel open only displays it.

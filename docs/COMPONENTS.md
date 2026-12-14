@@ -207,7 +207,7 @@ provenance boundaries; remove duplicated routing and generated boilerplate.
 | Tool-family telemetry | Opt-in with `OMS_USAGE_TRACK=1`; historical usage remains readable and GC-managed. No daily scan of usage/skill bodies to recommend new skills. |
 | Skill selection and onboarding | ASCII trigger boundaries prevent `oom` matching `room`; generic continuation/model questions no longer force the harness. Keep specific collaboration/graph/autopilot triggers. Store ordinary build/test facts in the existing contract. |
 | Generic keyword skill hints | Off by default; native skill discovery remains. `OMS_SKILL_HINTS=1` restores keyword hints without changing live collaboration or journal delivery. |
-| Stop session budgets | Answer-format blocking is removed, including legacy opt-ins. Positive `OMS_SESSION_BUDGET_TURNS` or `OMS_SESSION_BUDGET_HOURS` enables a session cap. Journal finalization remains. |
+| Stop session budgets | Positive `OMS_SESSION_BUDGET_TURNS` or `OMS_SESSION_BUDGET_HOURS` enables a one-time notice. Stop completes journal work without forcing another turn. |
 | External adapters | Removed the old Herdr pane-control command and standalone A2A HTTP bridge/card. The panel has a separate optional local Herdr terminal host for wrapper launch, identity-checked navigation and reported footer values; it grants no landing authority. Native peer calls, live threads and CLI/MCP state reads remain. No extras dispatcher remains. |
 
 The eight skills retain distinct installation, coordination, specification, diagnosis,
@@ -784,8 +784,13 @@ preview/import flow for bundles. Automatic draft generation is not required.
 
 ## Asking other agents
 
+For a pre-authorized read-only question, see [native collaboration](NATIVE-COLLABORATION.md).
+A Plan and a panel are optional. The checkout grant covers only the automatic
+consultation operations. Explicit reviews and writes use their own access checks.
+
 | Need | Front door | Result |
 |---|---|---|
+| Background question | `oms consult --auto --async --request-id ID --prompt BRIEF` | Receipt, then `oms consult --result --request-id ID` |
 | One independent read or continued peer thread | `oms consult [--to PROVIDER]` | Threaded answer |
 | Council or debate | `oms peer-ask` | Per-seat artifacts and family count |
 | Diff review | `oms peer-review --gate` | Verdicts plus mechanical backstop |
@@ -1081,13 +1086,13 @@ separates parent judgment from bounded execution and defines decision-point
 reviews. Generic role prompts do not select a model or grant delegation authority. Native
 subagents remain outside the shell router.
 
-[Role contracts](../config/role-contracts.json) record access, return requirements
-and delegation limits for bundled roles. [Panel routing](../config/panel-routing.json)
-owns capability tiers. The native role command validates policy and reports
-access, tool profiles and MCP settings with `oms agent-role surface [--json]`.
+[Role contracts](../config/role-contracts.json) record bundled access and return
+requirements. `oms agent-role render` leaves model and effort selection to the
+native harness. [Panel routing](../config/panel-routing.json) supplies separate
+presets. `oms agent-role surface [--json]` reports bundled access, tools and MCP settings.
 The peer delegate reads the bundled role contract when choosing its default
 access. The launcher and provider govern effective permissions.
-[Role policy](../crates/oms-command-agent-role/src/policy.rs) · [Delegation](../crates/oms-command-peer/src/delegate.rs) · [Role tests](../crates/oms-command-agent-role/tests/native.rs)
+[Role rendering](../crates/oms-command-agent-role/src/render.rs) · [Delegation](../crates/oms-command-peer/src/delegate.rs) · [Role tests](../crates/oms-command-agent-role/tests/native.rs)
 
 ### Collaboration visibility
 
@@ -3107,15 +3112,14 @@ chooses a connector or tracked summary.
 
 ### Claude Code
 
-Skill hints, turn guard, failure memory, edit-time syntax guard
+Optional skill hints, session budget notices, failure memory, edit-time syntax guard
 (a file that does not parse after Edit/Write is reported in the same turn as
 feedback, never a block), session capture, handoff, and compact main/subagent
 HUDs. When supported by the CLI, OMS sets the Opus 5.5 per-model
 `modelSettings.<model>.autoCompactWindow` to 300000 and removes equal values;
 as with effort, an identical user value is treated as OMS-owned on removal.
-Model routing stays explicit in
-delegate/run commands. Direct edits pay for one pre-edit hook, the
-[Main write guard](#main-write-guard), which returns at once outside a panel Main.
+Native sessions can edit directly within their host permissions. Command,
+Git, scope, lease and approval checks remain in force.
 
 
 #### Destructive command guard
@@ -3215,45 +3219,13 @@ available to confirm a pre-tool hook contract, `codex execpolicy` rules or
 Antigravity `command(...)` deny rules, so nothing is generated for them.
 
 
-#### Main write guard
-
-A panel Overall Main manages only
-([Main policy](TEAM-ORCHESTRATION-MAIN-POLICY.md)). This accident-prevention
-hook gates the four Claude native file-edit tools: a PreToolUse hook on
-`Edit`, `Write`, `MultiEdit` and `NotebookEdit` refuses such a call from the
-panel Main when its target is inside the repository the panel manages
-(`OMS_ROOM_REPO`, else the session's directory) or one of that repository's
-linked worktrees. The refusal names the routes: `oms panel --dispatch ROLE
---access write`, `--continue TASK_ID` for a fix and `--dispatch integrator` for
-a conflict. Files outside that repository and sessions without a panel are not checked.
-Dispatched workers (which carry `OMS_PANEL_DISPATCH=1`) and delegated children
-(`OMS_HARNESS_CHILD=1` or `OMS_HARNESS_DELEGATE_DEPTH`, which include Provider
-Leads and managed workers) are allowed. Unmanaged native subagents
-spawned directly by a Claude panel Main inherit Main's environment without those
-markers and are likewise refused. A brief for `--brief-file` is an outside file:
-Main writes it to session scratch or `TMPDIR`, not into the checkout.
-
-The guard judges the edit tool's target path. It covers files in the managed
-repository and in its linked worktrees, and it also covers submodules inside
-them. When the tool payload cannot be parsed, the call passes and the guard
-prints one stderr diagnostic line. Changes made through Bash are not judged
-by this guard. Shell access stays governed by the provider's own shell
-permissions. The guard runs under Claude Code only, as the command guard
-does. A Codex or Antigravity Main relies on its startup contract.
-
-The switch belongs to the person: `OMS_MAIN_WRITE_GUARD=0` in the environment
-`oms panel` was started from turns the guard off for that Main. When the user
-tells a running Main to make one change itself, the user makes it in their own
-shell or restarts the panel with the switch; the Room records the instruction
-either way.
-
 #### Hook ownership and audits
 
 Reinstalling converges each OMS hook's
-command, timeout and matcher and drops duplicates. A hook is OMS-owned only
-when its exact `bash <root>/scripts/<script>` command points at this or a
-verified earlier OMS checkout, so wrappers and same-named user scripts stay
-untouched and uninstall keeps user siblings in place. `oms doctor` and
+command, timeout and matcher and drops duplicates. Migration recognizes the
+exact installed native command and owned legacy script forms, including
+retired edit restrictions. Arbitrary wrappers and customized command arguments
+remain in place. Uninstall preserves user siblings. `oms doctor` and
 `oms doctor --surfaces` audit the same Claude Code registration contract
 read-only. Its shared event evidence does not establish provider-specific
 execution or usage frequency. Prompt hints and session-budget checks emit
@@ -3442,6 +3414,14 @@ table/report behavior without executing an adapter. See
 
 
 #### Optional hints and budgets
+
+With an active peer grant, tool callbacks can offer a brief suggestion
+after repeated failures, an observed check following edits, or a confirmed
+task block. Ready results take priority. A prompt or a session restored after
+compaction can deliver one deferred suggestion if the evidence still applies.
+A successful rerun clears the corresponding failure count. The observer
+does not submit calls. `OMS_COLLABORATION_AWARENESS=0` disables suggestions
+and keeps result notices.
 
 Keyword skill hints remain opt-in (`OMS_SKILL_HINTS=1`). The Stop hook
 completes journal/relay work; its budget check runs only with an explicit

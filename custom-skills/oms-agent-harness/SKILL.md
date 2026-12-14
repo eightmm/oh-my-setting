@@ -8,20 +8,10 @@ description: >
 
 # Agent Harness
 
-Choose a collaborator for the question or task. Under a project grant, a
-read-only worker may ask a peer and continue with its answer through the
-owner. One Provider Lead holds Main for scope, admission, verification, commit,
-push, release and synthesis.
-New native panel sessions use that Main Lead for its own provider; retained
-sessions and gateway-backed Pi keep their existing topology. Route the Main
-Lead's work directly to OMS-managed Plan or role workers. Spawn native children
-from Main only when the host proves leaf isolation that removes Main owner,
-Room participant, approval, lease and publication authority and enforces OMS
-child markers and assigned scope; otherwise use managed workers. Use other
-Leads within their assigned scope and host permissions. Keep review
-independent of the writer. Leaf Workers return evidence and patches without
-recursively delegating. While a team runs, Main manages and edits nothing: see
-[coordination-layers.md](references/coordination-layers.md).
+Use the native session directly. Planning, native subagents and cross-provider
+calls are optional. Main identifies the session attached to the user. Existing
+Room ownership, assigned scopes, leases and approval checks still apply.
+Transfer active sessions through a checked swap.
 Operate OMS internally. Users give goals, constraints, and authority.
 Never ask users to copy commands, digests, `.oms` paths, or recovery procedures.
 Ask only for material decisions or new authority.
@@ -42,18 +32,18 @@ approvals, commit intents, or publication intents.
 |---|---|
 | State | `oms inbox --repo .`; runtime envelope/next/evidence for detail, not another full dashboard by default. |
 | Panel status in chat | On the installed OMS Core/Full MCP server call `oms_panel_snapshot` with the current trusted project checkout as `repo`. For the standalone `@OMS` connection, use `project` only when it lists aliases. Refresh on request. |
-| Collaboration | Use an existing live `thread` for active collaborators. For a consequential uncertainty, Main or a solo session may use `oms consult --auto` under a project grant, or `oms consult` on explicit request. See [consultation](references/cross-agent-consultation.md). |
+| Collaboration | Use a live `thread` for continuity. If another perspective would help, inspect `oms consult --auto-status`. Under an enabled grant submit `oms consult --auto --async --request-id ID --prompt BRIEF`. Continue local work and retrieve with `oms consult --result --request-id ID`. See [consultation](references/cross-agent-consultation.md). |
 | Context | Use `oms graph project context --task "..."` when relationships or change impact are unclear; reuse a current pack. Direct search suffices for known local scope. Outline a large file with `oms graph project api PATH` before reading it whole. `oms runtime context --target PATH` supplies bounded source bytes. |
-| Delegation | When authorized: `oms panel --dispatch ROLE`, `oms peer-delegate --to NAME` (one write). For multi-slice terminal panel control-tower work use `oms-panel-orchestrator`. Load [roles.md](references/roles.md), [model-routing.md](references/model-routing.md), [delegation-artifacts.md](references/delegation-artifacts.md) as needed. |
+| Delegation | For approved writes use disjoint paths in isolated worktrees. Check [delegation and admission](references/delegation-artifacts.md), [routing](references/model-routing.md) and `oms panel --results --json` for retained receipts. |
 | Verification and landing | Run local checks directly. For creating a project verification skill, see [verification skill guidance](references/verification-skill.md). `oms peer-review --gate` is for authorized peer review, not every edit. `patch-land` admits/applies worker patches; `oms land` gates a committed worktree and opens a GitHub PR when authorized; it merges and updates only with `--merge`. |
-| Request tracking | Capture each actionable user deliverable cumulatively before substantive work: exact scope, dependencies, completion criterion and receipt. Reuse Room notes and `oms agent-plan ready` (plus the plan's show view when present). Recheck pending items on every new message and resume; answer status questions without altering the list. Use native leads or bounded dispatch only when authorized; a solo session keeps it as internal work state plus a durable record. Store summaries, never raw user text or transcripts; the record grants no publication or extra permission. |
+| Request tracking | Preserve unresolved requests, decisions and evidence across handoffs. Reuse relevant Room notes or Plan records when present. Keep raw prompts private. |
 | Continuity | Journal for history, agent-memory for stable facts, session-handoff for local sessions, runtime capsule for sanitized transfer. See [state-memory.md](references/state-memory.md). |
 | Operations | `oms doctor` for health, `oms update` for install updates, `oms tick` for scheduled repo maintenance. Optional profile/backend/experiment flows and the advisory-verb table use [runtime-core.md](references/runtime-core.md). |
 
 For a status request, keep the interaction read-only. Report the project and
-snapshot time, the observed Main/Room and recorded lead or worker attempts,
+snapshot time, observed sessions and peer calls,
 current task, results and items needing attention. Keep review and evidence
-counts scoped to the repository. Mark unavailable data and unobserved roles.
+counts scoped to the repository. Mark unavailable data and unobserved activity.
 If the snapshot tool is missing, identify the missing connection.
 
 Use `oms list` for entrypoints, command routing for variants,
@@ -80,9 +70,8 @@ projections, not authority.
 - Keep secrets, private paths, machine details, raw logs/data, and checkpoints
   out of prompts and shared state.
 - Do not hand-edit `.oms/`; use typed tools and append-oriented records.
-- Bundled worker roles and `peer-delegate` launches remain leaves: no recursive
-  delegation, commit, push, or wider scope. A Provider Lead needs explicit native
-  delegation authority and host support; prose cannot override a worker contract.
+- Honor scoped assignments and host-enforced access. Native subagents cannot
+  inherit authority to approve, publish or enlarge the caller's grant.
 - Advisors are for irreversible/high-risk decisions, repeated failure, and release go/no-go—not routine completion.
 - `plan-run` stops in review unless landing was explicitly authorized.
 - `trusted-local` is supervision, not a sandbox; distinguish declared,
@@ -98,8 +87,7 @@ projections, not authority.
 - Shared decisions: [shared-projections.md](references/shared-projections.md)
 - Graphs: [graphs.md](references/graphs.md)
 - Plans, failures, recovery: [plans-recovery.md](references/plans-recovery.md)
-- Worker roles: [roles.md](references/roles.md)
-- Main, Lead and Worker duties: [coordination-layers.md](references/coordination-layers.md)
+- Optional profiles: [roles.md](references/roles.md)
 - Consultation: [cross-agent-consultation.md](references/cross-agent-consultation.md)
 - Review/release gates: [review-gates.md](references/review-gates.md)
 - Prior session: [session-handoff.md](references/session-handoff.md)

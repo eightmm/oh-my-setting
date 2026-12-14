@@ -592,14 +592,14 @@ function leadStatus(args,status='not_started',projectKey='b'.repeat(64)){
 }
 function mainLeadDashboard() {
   const direct={room:main.room,participant:'direct-child',parent:main.participant,role:'worker',provider:'claude',joined:true,label:'Direct checks'};
-  return {...dashboard,conversationMain:{...main,coordination:'lead-main',mainLeadProvider:'codex',attempt:'m',participants:[lead,direct]},
-    conversationAttempts:[...dashboard.conversationAttempts.map(r=>r.id==='m'?{...r,tool:'panel-main',coordination:'lead-main',mainLeadProvider:'codex'}:{...r}),
+  return {...dashboard,conversationMain:{...main,coordination:'native-session',mainLeadProvider:'codex',attempt:'m',participants:[lead,direct]},
+    conversationAttempts:[...dashboard.conversationAttempts.map(r=>r.id==='m'?{...r,tool:'panel-main',coordination:'native-session',mainLeadProvider:'codex'}:{...r}),
       {id:'direct-run',room:main.room,participant:direct.participant,parentAttempt:'m',role:'worker',provider:'claude',state:'working',taskTitle:'Direct checks'}]};
 }
 function mainLeadStatus(args,status='not_started') {
   const value=leadStatus(args,status);
   value.leads=value.leads.map(row=>row.provider==='codex'?{provider:'codex',status:'main',requestId:null,latestTurn:null,
-    participant:main.participant,attempt:'m',harness:'codex',coordination:'lead-main',role:'main'}:row);
+    participant:main.participant,attempt:'m',harness:'codex',coordination:'native-session',role:'main'}:row);
   return value;
 }
 function descendants(node) { return [node,...(node.children||[]).filter(c=>c&&typeof c==='object').flatMap(descendants)]; }
@@ -613,7 +613,7 @@ test('a marked Main is one Lead in the roster, keeps its own conversation and ex
     oms_worker_output:a=>({structuredContent:{projectKey:a.projectKey,room:a.room,leadAttempt:a.leadAttempt,
       workerAttempt:a.workerAttempt,status:'running',source:null,text:null,truncated:false}}),
   }});
-  assert.equal(p.get('main-name').textContent,'OMS Lead · Codex');
+  assert.equal(p.get('main-name').textContent,'OMS Session · Codex');
   assert.equal(p.get('main-lead-badge').hidden,false);
   const first=p.get('leads').children[0];
   assert.equal(descendants(p.get('leads')).filter(n=>n===p.get('main-card')).length,1);
@@ -694,7 +694,7 @@ test('read-only native Main observations join the Lead roster without conversati
     const observed={id:'observed-main',tool:'panel-main',role:'main',room:'observed-room',provider,state:'working',coordination:'lead-main',mainLeadProvider:canonical};
     const d={conversationBinding:'unconfirmed',currentRoom:observed.room,main:observed};
     const p=await panel(['one'],d,{readOnly:true,locale:'en'});
-    assert.equal(p.get('main-name').textContent,'OMS Lead · '+label);
+    assert.equal(p.get('main-name').textContent,'OMS Session · '+label);
     assert.equal(p.get('main-lead-badge').hidden,false);
     const index=['codex','claude','agy'].indexOf(provider);
     assert.ok(descendants(p.get('leads').children[index]).includes(p.get('main-card')));
@@ -758,12 +758,12 @@ test('the first screen shows proven participants and only requests registry, sna
   assert.match(p.get('main-status').textContent,/Working · Coordinate edits/);
   const cards=p.get('leads').children;
   assert.deepEqual(cards.map(c=>c.tagName),['section','section','section']);
-  assert.deepEqual(cards.map(slot=>slot.children.find(e=>e.className==='slot-heading').children.find(e=>e.tagName==='h3').textContent),['OMS Lead · Codex','OMS Lead · Claude','OMS Lead · AGY']);
+  assert.deepEqual(cards.map(slot=>slot.children.find(e=>e.className==='slot-heading').children.find(e=>e.tagName==='h3').textContent),['OMS Session · Codex','OMS Session · Claude','OMS Session · AGY']);
   assert.match(cards[2].textContent,/Waiting for assignment/);
   assert.equal(cards[0].children[2].tagName,'article');
   assert.match(cards[0].children[2].textContent,/Codex assignment.*Verifying/);
   assert.equal(cards[1].children[2].tagName,'button');
-  assert.match(cards[1].children[2].textContent,/OMS Lead · Claude.*Check indexing.*Blocked.*View assignment record/);
+  assert.match(cards[1].children[2].textContent,/OMS Session · Claude.*Check indexing.*Blocked.*View assignment record/);
   assert.doesNotMatch(p.get('leads').textContent,/opaque|Foreign task|lead-one/);
   assert.equal(p.get('approval-card').hidden,true);
   assert.equal(p.get('outcome').hidden,true);
@@ -814,7 +814,7 @@ test('explicit control opens three managed Leads, preserves member chat and read
   assert.equal(claude.children[2].tagName,'button');
   opener.dispatchEvent(new Event('click'));await setImmediate();
   assert.deepEqual({...p.calls.at(-1).args},{project:'one',room:main.room,provider:'claude'});
-  assert.equal(p.get('chat-title').textContent,'OMS Lead · Claude');
+  assert.equal(p.get('chat-title').textContent,'OMS Session · Claude');
   assert.match(p.get('chat-messages').textContent,/Recorded review/);
   await p.event('chat-back','click');assert.ok(opener.focused);
   spoof=true;opener.dispatchEvent(new Event('click'));await setImmediate();
@@ -1428,7 +1428,7 @@ test('OMS Main · Pi keeps its run and parent-linked Leads without adopting anot
     assert.match(p.get('main-status').textContent,/Working · Drive Pi/);
     const slots=p.get('leads').children;
     assert.equal(slots.length,3);
-    assert.match(slots[1].textContent,/OMS Lead · Claude.*mine.*Running/);
+    assert.match(slots[1].textContent,/OMS Session · Claude.*mine.*Running/);
     assert.doesNotMatch(p.get('leads').textContent,/foreign/);
   }
 });
@@ -1496,7 +1496,7 @@ test('fixed roles keep distinct conversations together and leave unknown or unbo
   assert.equal(slots.length,3);
   const buttons=slots[1].children.filter(e=>e.tagName==='button');
   assert.equal(buttons.length,2);assert.match(buttons[1].textContent,/Documentation.*Write the guide/);
-  assert.match(slots[2].textContent,/OMS Lead · AGY.*In review/);assert.match(p.get('lead-note').textContent,/part of/);
+  assert.match(slots[2].textContent,/OMS Session · AGY.*In review/);assert.match(p.get('lead-note').textContent,/part of/);
   for(const [i,button] of buttons.entries()){
     button.dispatchEvent(new Event('click'));await setImmediate();
     assert.equal(p.calls.at(-1).args.participant,[lead,second][i].participant);
@@ -1530,16 +1530,16 @@ test('workers nest under each verified Lead only and only matching Room members 
   const [a,b]=p.get('leads').children[1].children.slice(2), elements=g=>g.children.filter(n=>n?.tagName), children=g=>elements(elements(g)[1]).map(n=>elements(n)[0]);
   assert.equal(elements(a)[1].tagName,'ul');assert.equal(children(a).length,1);assert.equal(children(b).length,3);
   const [verified]=children(a), [retired,observed,member]=children(b);
-  assert.equal(retired.tagName,'article');assert.match(retired.textContent,/AGY Worker.*Done/);
-  assert.match(verified.textContent,/Keyboard checks.*AGY Worker.*Verifying/);
-  assert.equal(observed.tagName,'article');assert.match(observed.textContent,/Codex Worker/);
-  assert.match(member.textContent,/Copy review.*AGY Worker.*Joined this room/);
+  assert.equal(retired.tagName,'article');assert.match(retired.textContent,/AGY Run.*Done/);
+  assert.match(verified.textContent,/Keyboard checks.*AGY Run.*Verifying/);
+  assert.equal(observed.tagName,'article');assert.match(observed.textContent,/Codex Run/);
+  assert.match(member.textContent,/Copy review.*AGY Run.*Joined this room/);
   assert.doesNotMatch(p.get('leads').textContent,/Unrelated|internal-task/);
   assert.equal(p.calls.filter(c=>c.name==='oms_panel_chat').length,0);
   verified.dispatchEvent(new Event('click'));await setImmediate();
   assert.deepEqual({...p.calls.at(-1).args},{project:'one',room:main.room,participant:worker.participant});
   await p.event('chat-back','click');assert.ok(verified.focused);
-  await choose(p,'ko');assert.match(verified.textContent,/AGY 워커/);
+  await choose(p,'ko');assert.match(verified.textContent,/AGY 실행/);
   member.dispatchEvent(new Event('click'));await setImmediate();
   await p.open('input',{arguments:{project:'two'}});assert.equal(p.get('conversation').open,false);
 });
@@ -1560,7 +1560,7 @@ test('worker output is an explicit private read of one verified pair and clears 
   const group=p.get('leads').children[1].children[2],list=group.children.find(c=>c?.tagName==='ul');
   const row=list.children.find(c=>c?.tagName==='li'), open=row.children.find(c=>c?.className?.includes('worker-output-link'));
   const requests=()=>p.calls.filter(c=>c.name==='oms_worker_output');
-  assert.equal(requests().length,0);assert.match(open.textContent,/View output.*Codex Worker/);
+  assert.equal(requests().length,0);assert.match(open.textContent,/View output.*Codex Run/);
   await p.event('auto-refresh','click');
   open.dispatchEvent(new Event('click'));await setImmediate();assert.ok(p.get('worker-output').open);
   assert.equal(p.run('autoTimer'),undefined);const markBeforeShortcut=p.calls.length;
@@ -1716,9 +1716,9 @@ test('v33 tones split decision from failure, rank the presence dot and keep the 
   const tools=html.match(/<div class="tools">([\s\S]*?)<\/div><\/header>/)[1];
   assert.deepEqual([...tools.matchAll(/<(select|button|span) id="([^"]+)"|<span class="([^"]+)"/g)].map(m=>m[2]||m[3]),['language-choice','refresh-group','refresh','auto-refresh','display-mode']);
   assert.ok(html.indexOf('id="inspect-open"')>html.indexOf('id="more-results"'));
-  assert.equal(p.get('leads-heading').textContent,'Leads 3');
-  const ko=await panel(['one'],dashboard,{locale:'ko'});assert.equal(ko.get('leads-heading').textContent,'Lead 3');
-  assert.equal(ko.get('leads-help').textContent,'각 Lead는 독립 native CLI 세션입니다 · 세션에서 바로 확인·실행');
+  assert.equal(p.get('leads-heading').textContent,'Sessions 3');
+  const ko=await panel(['one'],dashboard,{locale:'ko'});assert.equal(ko.get('leads-heading').textContent,'세션 3');
+  assert.equal(ko.get('leads-help').textContent,'CLI 세션을 열어 확인합니다');
 });
 test('criteria lead the bar when the whole list is projected, and the plan bar returns when none are recorded',async()=>{
   const criterion=(id,status,stale=false)=>({id,label:'Criterion '+id,status,evidence:[{reference:'artifact:'+id,kind:'verification',status:'passed',stale}],evidenceOmitted:0});
@@ -1982,10 +1982,10 @@ test('worker result drafts keep the selected task and omit unknown attribution i
     if(tasks[i])assert.match(draft,new RegExp('^Task: '+tasks[i]+'$','m'));else assert.doesNotMatch(draft,/^Task:/m);
     if(i!==0)assert.doesNotMatch(draft,/task-a|Review task A/);
     assert.doesNotMatch(draft,/Private selected output/);
-    assert.match(draft,/Codex Worker · Worker output/);assert.ok(!draft.includes('worker-'+i) && !draft.includes(key));
+    assert.match(draft,/Codex Run · Worker output/);assert.ok(!draft.includes('worker-'+i) && !draft.includes(key));
     await p.event('followup-add','click');
     const context=p.host.contexts.at(-1).structuredContent;
-    assert.equal(context.summary,'Codex Worker · Worker output');
+    assert.equal(context.summary,'Codex Run · Worker output');
     assert.ok(!JSON.stringify(p.host.contexts.at(-1)).includes('worker-'+i) && !JSON.stringify(p.host.contexts.at(-1)).includes(key));
     assert.equal(context.task,tasks[i]||undefined);assert.equal(Object.hasOwn(context,'task'),Boolean(tasks[i]));
     assert.equal(p.calls.length,mark);assert.equal(p.host.messages.length,0);
@@ -2067,12 +2067,12 @@ test('recorded Lead answer pages are lazy, digest-bound and prepare only an exac
   await p.event('answer-followup','click');assert.equal(p.get('conversation').open,false);assert.equal(p.get('followup-panel').hidden,false);
   assert.ok(p.get('followup-text').value.includes('한'.repeat(400)+'…'));assert.ok(Buffer.byteLength(p.get('followup-text').value,'utf8')<=4000);
   assert.equal(Boolean(p.get('followup-copy').disabled),false);assert.equal(Boolean(p.get('followup-add').disabled),false);
-  await p.event('followup-copy','click');assert.ok(copied.at(-1).includes(id));assert.ok(copied.at(-1).includes('OMS Lead · Claude · Recorded output'));
+  await p.event('followup-copy','click');assert.ok(copied.at(-1).includes(id));assert.ok(copied.at(-1).includes('OMS Session · Claude · Recorded output'));
   for(const internal of ['recorded-operation',askParticipant,claudeReq,'b'.repeat(64),digest,main.room])assert.ok(!copied.at(-1).includes(internal),internal);
   assert.equal(p.host.contexts.filter(c=>c.structuredContent?.kind==='oms-followup-draft').length,0);
   await p.event('followup-add','click');
   const leadDraft=p.host.contexts.at(-1).structuredContent;
-  assert.equal(leadDraft.turnId,id);assert.equal(leadDraft.summary,'OMS Lead · Claude · Recorded output');assert.equal(p.host.messages.length,0);
+  assert.equal(leadDraft.turnId,id);assert.equal(leadDraft.summary,'OMS Session · Claude · Recorded output');assert.equal(p.host.messages.length,0);
   for(const internal of ['recorded-operation',askParticipant,claudeReq,'b'.repeat(64),digest,main.room])assert.ok(!JSON.stringify(p.host.contexts.at(-1)).includes(internal),internal);
   assert.equal(Object.hasOwn(leadDraft,'task'),false);assert.equal(Object.hasOwn(leadDraft,'source'),false);assert.equal(Object.hasOwn(leadDraft,'projectKey'),false);
   assert.doesNotMatch(p.get('followup-text').value,/^Task:|task-a|Review task A/m);
@@ -2094,7 +2094,7 @@ test('recorded Lead answer pages are lazy, digest-bound and prepare only an exac
   await p.event('finding-share','click');
   const deliveredLead=p.host.contexts.at(-1),shared=JSON.parse(JSON.stringify(deliveredLead.structuredContent));
   assert.deepEqual(shared,{kind:'oms-selected-finding',authority:'context-only',project:'one',task:'task-b',turnId:id,
-    source:{kind:'lead-answer',summary:'OMS Lead · Claude · Recorded output'},
+    source:{kind:'lead-answer',summary:'OMS Session · Claude · Recorded output'},
     selection:{text:'tail',offset:6,bytes:4,totalBytes:10,truncated:true,displayedBytes:4,
       excerptSha256:createHash('sha256').update('tail').digest('hex')},
     text:p.get('followup-text').value});
@@ -2129,7 +2129,7 @@ test('Room result truncation links a bounded evidence read and keeps the reader 
   assert.equal(p.get('full-answer-body').textContent,'last');assert.equal(p.get('answer-more').hidden,true);
   await p.event('answer-followup','click');await p.event('followup-add','click');
   assert.equal(p.host.contexts.at(-1).structuredContent.task,'task-b');
-  assert.equal(p.host.contexts.at(-1).structuredContent.summary,'OMS Lead · Claude · Recorded output');
+  assert.equal(p.host.contexts.at(-1).structuredContent.summary,'OMS Session · Claude · Recorded output');
   for(const internal of [key,digest,lead.participant,main.room])assert.ok(!JSON.stringify(p.host.contexts.at(-1)).includes(internal),internal);
   assert.match(p.get('followup-text').value,/^Task: task-b$/m);assert.doesNotMatch(p.get('followup-text').value,/task-a|Review task A/);
   p.get('leads').children[1].children[2].dispatchEvent(new Event('click'));await setImmediate();
@@ -2137,7 +2137,7 @@ test('Room result truncation links a bounded evidence read and keeps the reader 
   assert.equal(p.get('finding-text').textContent,'last');await p.event('finding-share','click');
   const deliveredRoom=p.host.contexts.at(-1),shared=JSON.parse(JSON.stringify(deliveredRoom.structuredContent));
   assert.deepEqual(shared,{kind:'oms-selected-finding',authority:'context-only',project:'one',task:'task-b',
-    source:{kind:'room-result',summary:'OMS Lead · Claude · Recorded output'},
+    source:{kind:'room-result',summary:'OMS Session · Claude · Recorded output'},
     selection:{text:'last',offset:5,bytes:4,totalBytes:9,truncated:true,displayedBytes:4,
       excerptSha256:createHash('sha256').update('last').digest('hex')},
     text:p.get('followup-text').value});
@@ -2214,7 +2214,7 @@ test('selected worker findings stay private through preview and references-only 
   const mark=p.calls.length;await p.event('finding-share','click');
   const deliveredWorker=p.host.contexts.at(-1),shared=JSON.parse(JSON.stringify(deliveredWorker.structuredContent));
   assert.deepEqual(shared,{kind:'oms-selected-finding',authority:'context-only',project:'one',task:'task-b',
-    source:{kind:'worker-output',summary:'Codex Worker · Worker output'},
+    source:{kind:'worker-output',summary:'Codex Run · Worker output'},
     selection:{text:selection,offset:0,bytes:3999,totalBytes:Buffer.byteLength(displayed+tail),truncated:true,
       displayedBytes:6000,excerptSha256:createHash('sha256').update(selection).digest('hex')},
     text:p.get('followup-text').value});
@@ -3323,7 +3323,7 @@ test('mcp-app hosts open direct Lead chat without a Room or kickoff round and ke
   assert.ok(opener && !opener.hidden);
   opener.dispatchEvent(new Event('click'));await setImmediate();
   assert.equal(p.get('conversation').open,true);
-  assert.equal(p.get('chat-title').textContent,'OMS Lead · Codex');
+  assert.equal(p.get('chat-title').textContent,'OMS Session · Codex');
   p.get('chat-text').value='Hello Codex directly';await p.event('chat-text','input');
   await p.event('chat-compose','submit');await setImmediate();
   assert.match(p.get('chat-messages').textContent,/Codex direct reply/);
@@ -3740,4 +3740,39 @@ test('v46 Lead session workspace renders session bar, copies CLI resume, toggles
   openProv(2).dispatchEvent(new Event('click'));await setImmediate();
   await p.event('chat-resume-copy','click');
   assert.equal(copied.at(-1),'agy --conversation '+sessions.agy);
+});
+
+test('peer history refreshes only the bound snapshot without Plan items',async()=>{
+  const state={key:'b'.repeat(64)};
+  let model='first',label='one',room=main.room;
+  const tools={...inspectionTools(state),
+    oms_panel_work_items:()=>({schema:1,items:[],availability:'unavailable'}),
+    oms_panel_snapshot:a=>({dashboard:{...dashboard,project:label,
+      conversationMain:{...main,room},collaboration:{
+        sessions:[{harness:'codex',model,state:'working'}],
+        calls:[{caller:'claude',target:'codex',status:'done',parent:'abcdef1234567890'}],
+        edges:[{caller:'codex',provider:'antigravity',state:'running'}],
+        opportunities:[{kind:'verification',status:'delivered'}]
+      }}})
+  };
+  const p=await panel(['one','two'],dashboard,{locale:'en',tools});
+  await p.open('input',{arguments:{project:'one'}});await settle();
+  await p.event('inspect-open','click');
+  model='my-model';p.get('inspect-kind').value='peers';await p.event('inspect-kind','change');await settle();
+  const content=p.get('inspect-content');
+  assert.match(content.textContent,/Codex · my-model.*Claude → Codex.*abcdef.*Codex → AGY.*verification/);
+  assert.doesNotMatch(p.get('inspect-status').textContent,/Status unknown/);
+  model='newer';await p.event('inspect-refresh','click');await settle();
+  assert.match(content.textContent,/Codex · newer/);assert.doesNotMatch(content.textContent,/my-model/);
+  assert.deepEqual({...p.calls.filter(c=>c.name==='oms_panel_snapshot').at(-1).args},{project:'one'});
+  model='foreign';label='two';await p.event('inspect-refresh','click');await settle();
+  assert.equal(content.textContent,'');assert.match(p.get('inspect-status').textContent,/Read result unconfirmed/);
+  label='one';room='room-b';await p.event('inspect-refresh','click');await settle();
+  assert.equal(content.textContent,'');
+  room=main.room;p.host.delayTool='oms_panel_snapshot';await p.event('inspect-refresh','click');
+  state.key='d'.repeat(64);p.host.release();await settle();
+  assert.equal(content.textContent,'');assert.match(p.get('inspect-status').textContent,/Read result unconfirmed/);
+  state.key='b'.repeat(64);p.host.delayTool='oms_panel_snapshot';await p.event('inspect-refresh','click');
+  await p.event('inspect-close','click');p.host.release();await settle();
+  assert.equal(content.textContent,'');
 });

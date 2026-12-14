@@ -80,6 +80,10 @@ pub fn run(raw: &[u8], ctx: &Context<'_>) -> Output {
         );
     }
     let mut parts = Vec::new();
+    let advisory = crate::observer::hint(&v, &repo, ctx);
+    if !advisory.is_empty() {
+        parts.push(advisory);
+    }
     if !collaboration.is_empty() {
         parts.push(collaboration);
     }

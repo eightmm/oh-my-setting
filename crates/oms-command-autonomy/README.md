@@ -1,6 +1,6 @@
 # oms-command-autonomy
 
-Native command adapter and orchestration domain for `intent`, `plan-from-spec`,
+Opt-in commands for `intent`, `plan-from-spec`,
 `plan-run`, `autopilot`, `goal-drive`, and the write-free `install-plan` helper.
 This Rust 2024 crate has a Rust 1.99.1 floor. Root dispatcher integration
 is outside this crate's write scope.
@@ -61,7 +61,7 @@ trusted host integrations; no CLI argument selects an alternate backend.
 | `value`, `storage` | Duplicate-key refusal, native canonical JSON/digests, descriptor-relative reads, CAS writes, locks and durable JSONL through existing crates. |
 | `contract` | Shared adoption/planning acceptance parser, required verifier inputs, scope defaults, stable criteria, section budgets and Roadmap milestones. |
 | `intent` | Pinned file/issue source intake; draft/show/adopt/amend; candidate snapshots, pre-passing-check refusal, predecessor archives and amendment recovery. |
-| `planning` | Provider/council decomposition, proposal validation, scope/dependency checks, advisory waves/size and native atomic proposal apply. |
+| `planning` | Provider/council decomposition, proposal validation, scope/dependency checks, and native atomic proposal apply. |
 | `discovery` | Bounded evidence packets and candidate filtering. Speculative, duplicate, rejected-hypothesis and unresolved findings cannot become tasks. Current tracked source citations are checked without executing target code. |
 | `selectors`, `verify` | Static suite selectors, verifier-base preconditions, existing native floor lint, acceptance reuse identity and receipt freshness. |
 | `runner` | One task, reviewed assignment, exact lease, failure-ledger preflight, isolated delegation, explicit patch landing and one durable same-lease repair. |
@@ -86,6 +86,15 @@ identity configured with `git config --local user.name ...` and
 global/system configuration and inherited Git identity overrides.
 
 ## Bounded goal execution
+
+A native session can work and consult peers without invoking these commands.
+A fresh local `autopilot` run uses the worker provider for planning unless
+`--planner` is set. An explicit planner model or fallback without a provider
+and a mixed policy keep the existing Claude default. Review defaults to
+`off` for ordinary local runs. Explicit reviewer selection or milestones
+retain advisory review. Choose `--review-mode shadow` to request it directly.
+Unattended and Draft PR runs retain their gate defaults. Reviewed scope,
+acceptance checks and existing frozen run contracts are unchanged.
 
 `goal-drive` and `autopilot` accept `--max-writers 1..16`, defaulting to 1.
 Autopilot freezes it in the run contract; legacy receipts without the field stay

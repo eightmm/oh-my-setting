@@ -661,7 +661,8 @@ impl Room<'_> {
         {
             return Ok(None);
         }
-        if main.refs.text("panel_coordination") != "lead-main"
+        let coordination = main.refs.text("panel_coordination");
+        if !matches!(coordination, "lead-main" | "native-session")
             || main.refs.text("panel_main_lead_provider") != provider
             || !matches!(harness, "codex" | "claude" | "agy" | "antigravity")
         {
@@ -676,7 +677,7 @@ impl Room<'_> {
             ("attempt", main.attempt_id.as_str().into()),
             ("provider", provider.into()),
             ("harness", harness.into()),
-            ("coordination", "lead-main".into()),
+            ("coordination", coordination.into()),
             ("role", "main".into()),
         ])))
     }

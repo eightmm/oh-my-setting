@@ -87,6 +87,9 @@ impl DispatchContext {
     }
 
     fn selected_refs(&self, refs: &mut V, route: &providers::Route) {
+        if let Ok(Some(caller)) = crate::peer::detect_caller() {
+            refs.set("caller_provider", caller);
+        }
         refs.set("panel_model", route.model.as_str());
         if let Some(room) = &self.room_id {
             refs.set("panel_room_id", room.as_str());

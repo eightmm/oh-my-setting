@@ -466,6 +466,17 @@ fn native_provider_answer(binary: &std::ffi::OsStr, answer: &[u8]) -> Vec<u8> {
         .flat_map(|row| [to_vec(&row).unwrap(), vec![b'\n']].concat())
         .collect()
     } else {
+        if binary == "pi" {
+            let message = json!({"role":"assistant","api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-5-5","content":[{"type":"text","text":answer}],"stopReason":"stop"});
+            return [
+                json!({"type":"message_end","message":message}),
+                json!({"type":"agent_end","messages":[message],"willRetry":false}),
+                json!({"type":"agent_settled","aborted":false}),
+            ]
+            .into_iter()
+            .flat_map(|row| [to_vec(&row).unwrap(), vec![b'\n']].concat())
+            .collect();
+        }
         assert_eq!(binary, "agy");
         to_vec_pretty(
             &json!({"conversation_id":"native-fixture","status":"SUCCESS","response":answer}),
@@ -3035,6 +3046,82 @@ fn provider_native_transports_match_shell_contract() {
         "override",
         || {
             let repo = provider_repo();
+            for (tool, extra, expected_model, expected_effort) in [
+                ("agent-call", &[][..], None, None),
+                ("consult", &[], None, None),
+                ("peer-ask", &[], None, None),
+                ("peer-delegate", &[], None, None),
+                ("peer-delegate", &["--read-only"], None, None),
+                (
+                    "peer-delegate",
+                    &["--workload", "routine"],
+                    Some("sonnet"),
+                    Some("medium"),
+                ),
+                (
+                    "agent-call",
+                    &["--reasoning-effort", "low"],
+                    None,
+                    Some("low"),
+                ),
+                (
+                    "agent-call",
+                    &["--role", "reviewer"],
+                    Some("opus"),
+                    Some("high"),
+                ),
+            ] {
+                let selector = if tool == "peer-ask" {
+                    "--providers"
+                } else {
+                    "--to"
+                };
+                let mut values = args(&[
+                    selector,
+                    "claude",
+                    "--prompt",
+                    "Inspect tracked.txt",
+                    "--no-task",
+                    "--no-memory",
+                    "--no-verify",
+                    "--allow-no-change",
+                ]);
+                values.extend(args(extra));
+                let probe = ProviderProbe::default();
+                let output = oms_command_peer::run_with_executor(
+                    tool,
+                    &values,
+                    &repo.0,
+                    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                    &STOP,
+                    &probe,
+                );
+                assert_eq!(output.0, 0, "{tool} {extra:?}: {}", message(&output));
+                if tool == "agent-call" {
+                    let index =
+                        fs::read_to_string(repo.0.join(".oms/artifacts/index.jsonl")).unwrap();
+                    let last = V::parse(index.lines().last().unwrap().as_bytes()).unwrap();
+                    let (family, summary) = if expected_model.is_some() {
+                        ("anthropic", "1 distinct requested model family")
+                    } else {
+                        ("unknown", "1 unknown")
+                    };
+                    assert_eq!(last.get("model_family").text(), Some(family));
+                    assert!(message(&output).contains(summary), "{}", message(&output));
+                }
+                let calls = probe.calls.lock().unwrap();
+                assert_eq!(calls.len(), 1, "{tool} {extra:?}");
+                let request = &calls[0].request;
+                assert_ne!(request.cwd, repo.0);
+                for (flag, expected) in [("--model", expected_model), ("--effort", expected_effort)]
+                {
+                    assert_eq!(
+                        option_value(&request.argv, flag).and_then(|v| v.to_str()),
+                        expected,
+                        "{tool} {extra:?} {flag}"
+                    );
+                }
+            }
             // Frozen argv from scripts/lib/peer-common.sh; placeholders are invocation-private paths.
             let cases = [
                 (
@@ -14719,28 +14806,38 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         use std::{collections::VecDeque, process::Stdio};
         let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
         if let Some(repo) = std::env::var_os("TEST_GRANT_REPO") {
-            let granted = run_with_source(
-                "consult",
-                &args(&[
-                    "--allow-auto",
-                    "--share-project",
-                    "--max-calls",
-                    "9",
+            let mut options = args(&[
+                "--allow-auto",
+                "--share-project",
+                "--max-calls",
+                "9",
+                "--to",
+                "codex:model=gpt-6.2-terra",
+                "--to",
+                "claude:model=claude-sonnet-5-5",
+            ]);
+            if std::env::var("TEST_GRANT_DEPTH").as_deref() == Ok("3") {
+                options.extend(args(&[
+                    "--max-depth",
+                    "3",
                     "--to",
-                    "codex:model=gpt-6.2-terra",
+                    "antigravity:model=gemini-pro-orchestrator-argon",
+                ]));
+            }
+            if std::env::var("TEST_GRANT_DEPTH").as_deref() == Ok("pi") {
+                options.extend(args(&[
+                    "--allow-api",
                     "--to",
-                    "claude:model=claude-sonnet-5-5",
-                ]),
-                Path::new(&repo),
-                source,
-                &STOP,
-            );
+                    "pi:model=anthropic/claude-sonnet-5-5",
+                ]));
+            }
+            let granted = run_with_source("consult", &options, Path::new(&repo), source, &STOP);
             assert_eq!(granted.0, 0, "{}", String::from_utf8_lossy(&granted.2));
             return;
         }
         let repo = provider_repo();
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        for name in [".codex", ".claude"] {
+        for name in [".codex", ".claude", ".pi/agent"] {
             fs::create_dir_all(home.join(name)).unwrap();
         }
         let write_plan = |revision: u32| {
@@ -14758,7 +14855,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         };
         write_plan(1);
         // Provision through the same terminal-only front door as an operator.
-        let provision = || {
+        let provision = |depth: &str| {
             let master = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -14767,6 +14864,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             let grant = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
                 .env("TEST_GRANT_REPO", &repo.0)
+                .env("TEST_GRANT_DEPTH", depth)
                 .env_remove("CODEX_THREAD_ID")
                 .env_remove("OMS_AGENT")
                 .stdin(Stdio::from(master))
@@ -14779,7 +14877,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                 String::from_utf8_lossy(&grant.stderr)
             );
         };
-        provision();
+        provision("2");
 
         struct WorkerFixture {
             repo: PathBuf,
@@ -14788,6 +14886,15 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             advance_plan_in_worktree_add: AtomicBool,
         }
         impl Executor for WorkerFixture {
+            fn detach_consultation(
+                &self,
+                repo: &Path,
+                _: &str,
+                _: &str,
+            ) -> oms_command_peer::Result<()> {
+                assert_eq!(repo, self.repo);
+                Ok(()) // The test drives the runner after the submitter has returned.
+            }
             fn execute(
                 &self,
                 req: Invocation,
@@ -15049,7 +15156,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             .0,
             0
         );
-        provision();
+        provision("2");
         assert_ne!(
             call("flow-g", "Revoke during the first stage.", "codex").0,
             0
@@ -15062,7 +15169,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
 
         // A completed workflow replays its recorded result at any age; only a
         // new helper admission requires a fresh originating answer.
-        provision();
+        provision("2");
         let rewrite_grant = |edit: &dyn Fn(&mut Vec<serde_json::Value>)| {
             let state = home.join(".local/state/oh-my-setting/auto-consult");
             let path = fs::read_dir(&state)
@@ -15170,6 +15277,181 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             .any(|entry| entry.path().join("tree").exists());
         assert!(!leftover, "the refused call left its read worktree");
         assert!(fixture.answers.lock().unwrap().is_empty());
+        success(run_with_source(
+            "consult",
+            &args(&["--disable-auto"]),
+            &repo.0,
+            source,
+            &STOP,
+        ));
+        provision("2");
+        fixture.answers.lock().unwrap().extend([
+            ("claude", QUESTION, 0),
+            ("codex", ANSWER, 0),
+            ("claude", FINAL, 0),
+        ]);
+        let independent = || {
+            oms_command_peer::run_with_executor(
+                "consult",
+                &args(&[
+                    "--auto",
+                    "--peer-if-needed",
+                    "auto",
+                    "--request-id",
+                    "solo",
+                    "--prompt",
+                    "Check this without a Plan.",
+                ]),
+                &repo.0,
+                source,
+                &STOP,
+                &fixture,
+            )
+        };
+        assert_eq!(checked(independent()).trim(), FINAL);
+        assert_eq!(checked(independent()).trim(), FINAL);
+        let snapshot = oms_command_peer::collaboration(&repo.0, "fixture-session");
+        assert_eq!(snapshot["available"], 6);
+        assert_eq!(snapshot["calls"][1]["caller"], "claude");
+        assert!(!snapshot.to_string().contains(ANSWER));
+        let run = |opts: &[&str]| {
+            oms_command_peer::run_with_executor(
+                "consult",
+                &args(opts),
+                &repo.0,
+                source,
+                &STOP,
+                &fixture,
+            )
+        };
+        let submit = |helper: &str| {
+            run(&[
+                "--auto",
+                "--async",
+                "--peer-if-needed",
+                helper,
+                "--request-id",
+                "async-flow",
+                "--prompt",
+                "Check the recovery path.",
+            ])
+        };
+        assert_ne!(submit("claude").0, 0);
+        assert_ne!(submit("antigravity").0, 0);
+        assert!(checked(submit("auto")).contains("queued"));
+        assert_ne!(
+            submit("codex").0,
+            0,
+            "changed helper policy must not replay"
+        );
+        let status = || {
+            serde_json::from_str::<serde_json::Value>(&checked(run(&["--auto-status"]))).unwrap()
+        };
+        let grant = status();
+        assert_eq!(grant["pending"], 1);
+        assert_eq!(grant["charged"], 4);
+        let resume = || {
+            run(&[
+                "--resume-request",
+                "--grant-id",
+                grant["grant"].as_str().unwrap(),
+                "--request-id",
+                "async-flow",
+            ])
+        };
+        fixture.answers.lock().unwrap().extend([
+            ("claude", QUESTION, 0),
+            ("codex", ANSWER, 0),
+            ("claude", FINAL, 0),
+        ]);
+        assert!(checked(resume()).contains("done"), "{}", status());
+        assert_ne!(resume().0, 0);
+        assert!(checked(submit("auto")).contains("done"));
+        let state = oms_command_peer::collaboration(&repo.0, "fixture-session");
+        assert_eq!(state["available"], 3);
+        assert_eq!(state["pending"], 0);
+        assert_eq!(state["ready"], serde_json::json!(["async-flow"]));
+        assert_eq!(state["calls"][4]["parent"], "async-flow");
+        assert_eq!(state["calls"][5]["parent"], state["calls"][4]["request_id"]);
+        assert_eq!(
+            checked(run(&["--result", "--request-id", "async-flow"])).trim(),
+            FINAL
+        );
+        assert!(fixture.answers.lock().unwrap().is_empty());
+        for internal in &state["calls"].as_array().unwrap()[4..] {
+            let refused = run(&[
+                "--auto",
+                "--follow-up",
+                internal["request_id"].as_str().unwrap(),
+                "--request-id",
+                "bad-child",
+                "--prompt",
+                "Do not continue hidden stages.",
+            ]);
+            assert_ne!(refused.0, 0);
+            assert!(String::from_utf8_lossy(&refused.2).contains("missing follow-up origin"));
+        }
+        assert_eq!(status()["charged"], 6);
+        assert_eq!(status()["heldReturns"], 0);
+        checked(run(&["--disable-auto"]));
+        provision("3");
+        fixture.answers.lock().unwrap().extend([
+            ("claude", QUESTION, 0),
+            (
+                "codex",
+                r#"{"oms_peer_question_v1":"How can I reproduce the race?"}"#,
+                0,
+            ),
+            ("agy", "Pause before the compare.", 0),
+            ("codex", ANSWER, 0),
+            ("claude", FINAL, 0),
+        ]);
+        assert!(checked(submit("auto")).contains("queued"));
+        let active = oms_command_peer::collaboration(&repo.0, "fixture-session");
+        assert_eq!(active["sessionPending"], 1);
+        assert_eq!(
+            oms_command_peer::collaboration(&repo.0, "unrelated")["sessionPending"],
+            0
+        );
+        let current = status();
+        let done = checked(run(&[
+            "--resume-request",
+            "--grant-id",
+            current["grant"].as_str().unwrap(),
+            "--request-id",
+            "async-flow",
+        ]));
+        assert!(done.contains("done"), "{done} {}", status());
+        assert!(checked(submit("auto")).contains("done"));
+        assert_eq!(status()["charged"], 5);
+        assert_eq!(status()["heldReturns"], 0);
+        let view = oms_command_peer::collaboration(&repo.0, "fixture-session");
+        assert_eq!(view["ready"], serde_json::json!(["async-flow"]));
+        for pair in view["calls"].as_array().unwrap().windows(2) {
+            assert_eq!(pair[1]["parent"], pair[0]["request_id"]);
+        }
+        assert_eq!(
+            checked(run(&["--result", "--request-id", "async-flow"])).trim(),
+            FINAL
+        );
+        assert!(fixture.answers.lock().unwrap().is_empty());
+        checked(run(&["--disable-auto"]));
+        provision("pi");
+        fixture.answers.lock().unwrap().push_back(("pi", ANSWER, 0));
+        assert_eq!(
+            checked(run(&[
+                "--auto",
+                "--to",
+                "pi",
+                "--request-id",
+                "pi-read",
+                "--prompt",
+                "What is the invariant?"
+            ]))
+            .trim(),
+            ANSWER
+        );
+        assert_eq!(status()["charged"], 1);
     });
 }
 
@@ -15238,4 +15520,57 @@ fn managed_write_leaf_cannot_launch_its_own_consultation() {
                 .exists()
         );
     });
+}
+
+#[test]
+fn delegate_without_a_staged_launcher_is_terminal_and_never_replays() {
+    isolated(
+        "delegate_without_a_staged_launcher_is_terminal_and_never_replays",
+        || {
+            let repo = provider_repo();
+            let probe = ProviderProbe::default();
+            let call = |argv: &[&str]| {
+                oms_command_peer::run_with_executor(
+                    "peer-delegate",
+                    &args(argv),
+                    &repo.0,
+                    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                    &STOP,
+                    &probe,
+                )
+            };
+            let request = [
+                "--async",
+                "--request-id",
+                "unavailable",
+                "--to",
+                "codex",
+                "--scope",
+                "tracked.txt",
+                "--prompt",
+                "Change tracked.txt",
+            ];
+            let rejected = call(&request);
+            assert_ne!(rejected.0, 0);
+            assert!(
+                message(&rejected).contains("staged OMS host"),
+                "{}",
+                message(&rejected)
+            );
+            for query in [
+                &request[..],
+                &["--result", "--request-id", "unavailable"],
+                &["--cancel", "--request-id", "unavailable"],
+            ] {
+                let reply = call(query);
+                assert_eq!(reply.0, 0, "{}", message(&reply));
+                let row = V::parse(&reply.1).unwrap();
+                assert_eq!(row.get("status").text(), Some("failed"));
+                let op = row.get("operation").text().unwrap();
+                assert!(oms_command_operations::peer_operations::is_peer_operation_id(op));
+                assert!(!oms_command_operations::peer_operations::is_mcp_operation_id(op));
+            }
+            assert!(probe.calls.lock().unwrap().is_empty());
+        },
+    );
 }

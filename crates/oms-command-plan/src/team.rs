@@ -755,14 +755,14 @@ impl TeamSpec {
                 && members.len() as i128 <= bound,
             "team member bound exceeded",
         )?;
-        let mut by_id = BTreeMap::new();
+        let mut ids = BTreeSet::new();
         let owner = value.text("root_owner");
-        let mut leads = 0;
+        let mut lead = None;
         for member in members {
             MemberBinding::parse(member)?;
             let id = member.text("id");
             require(
-                id != owner && by_id.insert(id, member).is_none(),
+                id != owner && ids.insert(id),
                 "duplicate member or root-owner cycle",
             )?;
             require(
@@ -774,23 +774,21 @@ impl TeamSpec {
                 "member policy differs from team",
             )?;
             if member.text("role") == "lead" {
-                leads += 1;
+                // Only this explicit read-only binding may use the Team request
+                // channel. Direct assignments do not acquire its authority.
+                require(
+                    lead.is_none() && member.text("logical_parent") == owner,
+                    "a team may bind one read-only lead directly to its owner",
+                )?;
+                lead = Some(id);
             }
         }
-        require(leads == 1, "team requires exactly one logical lead")?;
         for member in members {
             let parent = member.text("logical_parent");
-            if member.text("role") == "lead" {
-                require(
-                    parent == owner,
-                    "lead must descend directly from the root owner",
-                )?;
-            } else {
-                require(
-                    by_id.get(parent).is_some_and(|p| p.text("role") == "lead"),
-                    "member lineage is cyclic, too deep or foreign",
-                )?;
-            }
+            require(
+                parent == owner || Some(parent) == lead,
+                "member lineage is cyclic, too deep or foreign",
+            )?;
         }
         Ok(Self { value })
     }

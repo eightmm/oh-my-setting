@@ -1998,7 +1998,7 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
         } else {
             row.get("provider")
         };
-        let main_lead = main_lead_provider(row);
+        let native = native_session_provider(row);
         object([
             ("id", label(row.get("attempt_id"), 128)),
             ("provider", label(provider, 64)),
@@ -2006,15 +2006,15 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
             ("role", label(refs.get("panel_role"), 64)),
             (
                 "coordination",
-                if main_lead.is_some() {
-                    string("lead-main")
+                if native.is_some() {
+                    string(refs.text("panel_coordination"))
                 } else {
                     Value::Null
                 },
             ),
             (
                 "mainLeadProvider",
-                main_lead.map(string).unwrap_or(Value::Null),
+                native.map(string).unwrap_or(Value::Null),
             ),
             (
                 "participant",
@@ -2462,6 +2462,13 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
             }
         }
         let _ = dashboard.set("managedScratch", scratch);
+    }
+    // A large history must never displace acceptance, approval or Room rows.
+    if let Some(summary) = report.opt("collaboration")
+        && let (Ok(base), Ok(add)) = (json::encoded(&dashboard), json::encoded(summary))
+        && base.len() + add.len() + 32 <= 52_000
+    {
+        let _ = dashboard.set("collaboration", summary.clone());
     }
     let observation = build_observation(repo, &dashboard, report);
     let _ = dashboard.set("observation", observation);
@@ -3470,25 +3477,26 @@ mod panel_snapshot_tests {
     }
 
     #[test]
-    fn main_lead_snapshot_preserves_canonical_authority_and_native_harness() {
-        for (harness, provider) in [
-            ("codex", "codex"),
-            ("claude", "claude"),
-            ("agy", "antigravity"),
+    fn native_session_and_retained_records_preserve_custody() {
+        for (harness, provider, marker) in [
+            ("codex", "codex", "native-session"),
+            ("claude", "claude", "native-session"),
+            ("agy", "antigravity", "native-session"),
+            ("codex", "codex", "lead-main"),
         ] {
             let raw = format!(
-                r#"{{"attempts":{{"available":true,"active":1,"active_recent":[{{"tool":"panel-main","attempt_id":"owner","provider":"{provider}","state":"working","terminal":false,"refs":{{"panel_harness":"{harness}","panel_owner":"{provider}","panel_role":"main","panel_coordination":"lead-main","panel_main_lead_provider":"{provider}","panel_room_id":"here"}}}}]}}}}"#
+                r#"{{"attempts":{{"available":true,"active":1,"active_recent":[{{"tool":"panel-main","attempt_id":"owner","provider":"{provider}","state":"working","terminal":false,"refs":{{"panel_harness":"{harness}","panel_owner":"{provider}","panel_role":"main","panel_coordination":"{marker}","panel_main_lead_provider":"{provider}","panel_room_id":"here"}}}}]}}}}"#
             );
             let report = json::parse(raw.as_bytes()).unwrap();
             let snapshot = panel_snapshot(&report, &Value::Null);
             let main = snapshot.get("dashboard").get("main");
             assert_eq!(main.text("role"), "main");
             assert_eq!(main.text("provider"), harness);
-            assert_eq!(main.text("coordination"), "lead-main");
+            assert_eq!(main.text("coordination"), marker);
             assert_eq!(main.text("mainLeadProvider"), provider);
             for (from, to) in [
-                ("lead-main", "dedicated"),
-                ("lead-main", ""),
+                (marker, "dedicated"),
+                (marker, ""),
                 ("\"terminal\":false", "\"terminal\":true"),
             ] {
                 let altered = json::parse(raw.replace(from, to).as_bytes()).unwrap();
@@ -3510,6 +3518,9 @@ mod panel_snapshot_tests {
             "acceptance":{"available":true,"total":3,"counts":{"verified":1},"complete":false},
             "reviews":{"passed":2,"failed":1,"unknown":0},
             "operations":{"available":true,"recent":[{"kind":"review","artifact_id":"review-1","exit":1,"status":"failed"}]}}"#).unwrap();
+        report
+            .set("collaboration", object([("pending", number(1))]))
+            .unwrap();
         let raw = "x".repeat(350_000);
         report
             .set(
@@ -3528,6 +3539,7 @@ mod panel_snapshot_tests {
         let d = projected.get("dashboard");
         assert_eq!(d.text("scope"), "repository");
         assert_eq!(d.text("currentRoom"), "room-b");
+        assert!(d.get("collaboration").get("pending").is_int(1));
         assert_eq!(d.get("main"), &Value::Null);
         assert_eq!(d.get("goal"), &Value::Null);
         assert_eq!(d.text("goalAvailability"), "unavailable");

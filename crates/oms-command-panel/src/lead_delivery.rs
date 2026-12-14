@@ -163,7 +163,7 @@ impl<'a> AgyTicket<'a> {
         let locator = format!(".oms/artifacts/native-agy-tasks/{turn}.json");
         let path = PathBuf::from(&locator);
         let prompt = format!(
-            "{} Turn {turn}. You own this provider's work. Read {}; stop if unavailable.",
+            "{} Turn {turn}. Preserve existing permissions. Read {}; stop if unavailable.",
             crate::native_children::TASK_PREFIX,
             assignment_shell_word(&locator),
         );

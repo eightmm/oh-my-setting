@@ -6,6 +6,9 @@ umask 022
 # invoked from a managed terminal or a delegated worker.
 unset TMUX TMUX_PANE OMS_STATE_REPO OMS_PLAN_LEASE_ID OMS_TASK_ID OMS_ATTEMPT_ID
 unset CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID
+# A temporary HOME alone cannot isolate sessions or installer-owned settings.
+unset CODEX_HOME OMS_CODEX_HOME OMS_CODEX_CONFIG CLAUDE_CONFIG_DIR OMS_CLAUDE_SETTINGS
+unset PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR
 # An admission or gate verify budget set by the caller is not the fixtures' own.
 unset OMS_PEER_VERIFY_TIMEOUT
 unset OMS_UPDATE_CALL_REPOS

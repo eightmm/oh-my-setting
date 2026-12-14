@@ -1710,6 +1710,40 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     let fresh: Value = serde_json::from_slice(&stdout).unwrap();
     assert!(fresh.get("route_affinity").is_none(), "{fresh}");
 
+    // Opening an empty chat must not submit a synthetic first turn.
+    for provider in ["codex", "agy", "claude"] {
+        let (code, out, err) = run_with_services(
+            "panel",
+            &os(&[
+                "--repo",
+                &repo.path().to_string_lossy(),
+                "--launch",
+                provider,
+                "--dry-run",
+            ]),
+            repo.path(),
+            repo.path(),
+            &STOP,
+            &services,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        let plan: Value = serde_json::from_slice(&out).unwrap();
+        let args = plan["argv"].as_array().unwrap();
+        assert!(
+            !args.iter().any(|v| v == "--model"
+                || v == "--effort"
+                || v == "--config"
+                || v == "--prompt-interactive"),
+            "{plan}"
+        );
+        if provider != "claude" {
+            assert!(
+                !args
+                    .iter()
+                    .any(|v| v.as_str().unwrap().contains("OMS session."))
+            );
+        }
+    }
     // Native launch dry-run works cleanly before room setup.
     let (lcode, lout, lerr) = run_with_services(
         "panel",
@@ -1718,6 +1752,10 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
             &repo.path().to_string_lossy(),
             "--launch",
             "codex",
+            "--task",
+            "Check parser",
+            "--reasoning-effort",
+            "high",
             "--dry-run",
         ]),
         repo.path(),
@@ -1729,6 +1767,14 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
     let lplan: Value = serde_json::from_slice(&lout).unwrap();
     assert_eq!(lplan["executes"], json!(false));
     assert_eq!(lplan["harness"], json!("codex"));
+    assert!(
+        lplan["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "model_reasoning_effort=\"high\"")
+    );
+    assert!(lplan["model"].is_null());
     let prompt = lplan["argv"]
         .as_array()
         .unwrap()
@@ -1737,24 +1783,19 @@ fn empty_scope_preserved_on_continue_and_dry_run_launch() {
         .as_str()
         .unwrap();
     assert!(prompt.contains(&format!("Repository: {}", repo.path().display())));
-    assert!(prompt.contains("codex Lead holding the sole Main responsibility"));
-    assert!(prompt.contains("While holding Main responsibility"));
-    assert!(prompt.contains("Use OMS-managed Plan or role workers for your own provider's work"));
-    assert!(prompt.contains("never submit a Lead assignment to your own composer"));
-    assert!(prompt.contains(
-        "The current Main native launch path does not establish that proof; use managed workers"
-    ));
-    assert!(prompt.contains("oms list"));
-    assert!(prompt.contains("oms panel --routes --room ROOM --json"));
-    assert!(prompt.contains("oms panel --results --room ROOM --task-id ID --json"));
-    assert!(prompt.contains("oms panel --orchestrator"));
-    assert!(prompt.contains("verify the integrated result"));
-    assert!(prompt.contains("record each distinct user request and unresolved prior item"));
-    assert!(prompt.contains(
-        "`oms agent-plan add-batch --tasks FILE --expected-tasks-sha256 SHA --expected-plan-sha256 PLAN_SHA` (use `absent` if no Plan exists)"
-    ));
-    assert!(prompt.contains("oms agent-plan --help"));
-    assert!(prompt.contains("save a pending Room summary"));
+    assert!(prompt.len() < 900 + repo.path().as_os_str().len());
+    for hint in [
+        "oms list",
+        "oms consult --auto-status",
+        "work directly",
+        "permissions",
+        "publication",
+    ] {
+        assert!(prompt.contains(hint), "{prompt}");
+    }
+    for mandate in ["worker", "Lead", "agent-plan", "Do not edit", "--council"] {
+        assert!(!prompt.contains(mandate), "{prompt}");
+    }
 }
 
 fn settle_review_and_recommend_parity() {
@@ -3585,6 +3626,7 @@ fn teams_are_read_only_and_keep_unknown_evidence_and_stable_ids() {
     let rendered = render::teams(&report, 120);
     assert!(rendered.contains("team-a") && rendered.contains("team-b"));
     assert!(rendered.contains("lead-a") && rendered.contains("worker-a"));
+    assert!(!rendered.lines().any(|line| line.starts_with("  Lead ")));
     assert!(rendered.contains("base changed"));
     let mut unsafe_display = report.clone();
     unsafe_display["roots"][0]["teams"][0]["members"][0]["display_name"] = format!(

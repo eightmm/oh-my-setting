@@ -797,7 +797,7 @@ pub fn calls(report: &Value) -> Vec<Value> {
         if let Some(strategy) =
             matched.and_then(|row| attached_display_strategy(room_id, member, row))
         {
-            // The Room role still controls filtering, grouping, and raw detail.
+            // Keep the recorded Room role for filtering and raw detail.
             call["display_role"] = json!(strategy);
         }
         if let (Some(last_observed), Some(row)) = (tokens_last_observed, matched)
@@ -1602,7 +1602,6 @@ fn normalize(row: &Value, cached_agy_model: &mut Option<Option<String>>) -> Valu
     }
     json!({"participant":participant,"attempt":attempt,"tool":text(row,"tool"),"task_id":text(row,"task_id"),
         "role":role,"provider":provider,
-        "coordination":crate::native_panel::main_lead_provider(row).map(|_| "lead-main"),
         "model":model,"purpose":choose("purpose","panel_purpose"),
         "alias":choose("alias","panel_alias"),"title":title,
         "parent":refs["panel_room_parent"].as_str().unwrap_or(text(row,"parent_attempt_id")),
@@ -1765,11 +1764,9 @@ fn project_board_rows(report: &Value, all: &mut Vec<Value>) {
             } else if !worktree.is_empty() {
                 existing["worktree"] = json!(worktree);
                 existing["alias"] = json!(worktree);
-                existing["display_role"] = json!(if raw_role.is_empty() {
-                    "worker"
-                } else {
-                    raw_role
-                });
+                if !raw_role.is_empty() {
+                    existing["display_role"] = json!(raw_role);
+                }
                 existing["refs"]["panel_alias"] = json!(worktree);
                 existing["title"] = json!(task_summary);
             }
@@ -1778,13 +1775,8 @@ fn project_board_rows(report: &Value, all: &mut Vec<Value>) {
             }
             continue;
         }
-        let base_role = match raw_role {
-            "reviewer" => "reviewer",
-            "advisor" => "advisor",
-            _ => "worker",
-        };
         let display_role = if raw_role.is_empty() {
-            base_role
+            "peer"
         } else {
             raw_role
         };
@@ -1799,7 +1791,10 @@ fn project_board_rows(report: &Value, all: &mut Vec<Value>) {
             "attempt": "",
             "tool": tool,
             "task_id": "",
-            "role": base_role,
+            "role": match raw_role {
+                "reviewer" | "advisor" | "worker" => raw_role,
+                _ => "peer",
+            },
             "display_role": display_role,
             "provider": provider,
             "model": text(row, "model"),
@@ -1872,7 +1867,7 @@ fn room_main_id(room: &Value) -> &str {
         .unwrap_or_else(|| text(room, "main"))
 }
 
-/// The Board's pinned Overall Main, not an earlier or competing main-role row.
+/// The Board's pinned Main session, not an earlier or competing main-role row.
 pub(crate) fn pinned_main(report: &Value) -> Option<Value> {
     let mut all = calls(report);
     apply_board_projection(report, &mut all);
@@ -1887,13 +1882,7 @@ pub(crate) fn is_overall_main(report: &Value, call: &Value) -> bool {
         })
 }
 
-pub(crate) fn main_title(call: &Value) -> &'static str {
-    if call["role"] == "main" && call["coordination"] == "lead-main" {
-        "Main Lead"
-    } else {
-        "Overall Main"
-    }
-}
+pub(crate) const MAIN_TITLE: &str = "Main session";
 
 fn overall_main<'a>(room: &Value, calls: &'a [Value]) -> Option<&'a Value> {
     let mut mains = calls.iter().filter(|call| {
@@ -1976,10 +1965,7 @@ fn direct_work<'a>(
     calls
         .iter()
         .filter(|call| {
-            matches!(
-                text(call, "role"),
-                "worker" | "reviewer" | "researcher" | "advisor"
-            ) && call["native_child"] != true
+            call["native_child"] != true
                 && call["joined"] == true
                 && call["completed_task"] != true
                 && !call["returned_at"].is_string()
@@ -2694,9 +2680,9 @@ pub(crate) fn attention_row_dock(report: &Value, call: &Value) -> Option<(String
                 );
             }
             if workers.is_empty() {
-                lines.push("Workers: none recorded".to_owned());
+                lines.push("Sessions: none recorded".to_owned());
             } else {
-                lines.push(format!("Workers: {}", workers.join(", ")));
+                lines.push(format!("Sessions: {}", workers.join(", ")));
             }
             Some((title, lines.join("\n")))
         }
@@ -3141,7 +3127,7 @@ pub fn frame_styled(
 pub(crate) struct BoardFrame {
     pub lines: Vec<String>,
     pub provider_rows: [Option<usize>; 3],
-    /// Painted calls, including Overall Main, keyed by zero-based terminal row.
+    /// Painted calls, including Main session, keyed by zero-based terminal row.
     pub worker_rows: BTreeMap<usize, (String, String)>,
     pub weekly_usage: Option<WeeklyUsageHit>,
     pub main_switch: Option<ActionZone>,
@@ -3410,6 +3396,77 @@ fn frame_with_capacity(
         .then(|| main_section(false, false, true))
         .filter(|compact| fixed + compact.lines.len() < height);
     let mut optional = Vec::new();
+    if !stale && report["collection"]["pending"] != true && goal_first {
+        let view = &report["collaboration"];
+        let calls = rows(&view["calls"])
+            .iter()
+            .map(|v| (v, "target", "status", "consult"));
+        let edges = rows(&view["edges"])
+            .iter()
+            .map(|v| (v, "provider", "state", text(v, "tool")));
+        for (row, target, state, tool) in calls.chain(edges).take(3) {
+            let name = |key| match text(row, key) {
+                "" => "?",
+                id => provider_label(id),
+            };
+            let receipt = match (text(row, state), row["acknowledged"].as_bool()) {
+                ("done", Some(true)) => " · received",
+                ("done", Some(false)) => " · unread",
+                _ => "",
+            };
+            let reply = if row["parent"].is_string() {
+                " · follow-up"
+            } else {
+                ""
+            };
+            optional.push(clip(
+                &format!(
+                    "Project · {tool} · {} → {} · {}{receipt}{reply}",
+                    name("caller"),
+                    name(target),
+                    text(row, state)
+                ),
+                columns,
+            ));
+        }
+        let pinned_id = pinned
+            .map(|main| text(main, "attempt"))
+            .or_else(|| board_main.map(|main| text(main, "panel_main_attempt")))
+            .filter(|attempt| !attempt.is_empty())
+            .map(|attempt| oms_panel_core::digest(attempt.as_bytes()));
+        for session in rows(&view["sessions"])
+            .iter()
+            .filter(|session| {
+                pinned_id
+                    .as_ref()
+                    .is_none_or(|id| session["id"] != id[..16])
+            })
+            .take(3)
+        {
+            let model = session["model"]
+                .as_str()
+                .map(|m| format!(" · launch {m}"))
+                .unwrap_or_default();
+            optional.push(clip(
+                &format!(
+                    "Session · {} · {}{model}",
+                    provider_label(text(session, "harness")),
+                    text(session, "state")
+                ),
+                columns,
+            ));
+        }
+        if let Some(row) = rows(&view["opportunities"]).first() {
+            optional.push(clip(
+                &format!(
+                    "Peer opportunity · {} · {}",
+                    text(row, "kind").replace('_', " "),
+                    text(row, "status")
+                ),
+                columns,
+            ));
+        }
+    }
     let scratch = &report["managedScratch"];
     if !stale
         && report["collection"]["pending"] != true
@@ -3783,9 +3840,9 @@ fn frame_with_capacity(
             } else if nav.attention_only {
                 "  No attention items".to_owned()
             } else if pinned.is_some() {
-                "  No visible lead or worker calls".to_owned()
+                "  No visible peer calls".to_owned()
             } else {
-                "  No recorded calls — press ? for shortcuts or dispatch a worker".to_owned()
+                "  No recorded calls — press ? for shortcuts".to_owned()
             };
             lines.push(card_row_lr(
                 vec![Span::raw(empty, usize::MAX, Some(SGR_MUTED))],
@@ -4073,7 +4130,7 @@ fn render_card_row(
     let (glyph, role_sgr) = role_style(display.role);
     let mut role = display.role.chars();
     let role = role.next().map_or_else(
-        || "Worker".to_owned(),
+        || "Peer".to_owned(),
         |first| format!("{}{}", first.to_uppercase(), role.as_str()),
     );
     let role_cap = if columns >= 40 {
@@ -4369,8 +4426,10 @@ fn call_display(call: &Value) -> CallDisplay<'_> {
     }
 
     let role = match raw_role {
-        "appserver" | "subagent" | "" => "worker",
-        "worker" | "reviewer" => call["display_role"].as_str().unwrap_or(raw_role),
+        "appserver" => "session",
+        "subagent" | "unknown" => "agent",
+        "" => "peer",
+        "worker" | "reviewer" | "peer" => call["display_role"].as_str().unwrap_or(raw_role),
         role => role,
     };
     let runtime_label = |label: &str| {
@@ -5037,7 +5096,7 @@ fn render_provider_rows(
             });
         let session = if connected {
             provider_rows[group] = Some(lines.len());
-            format!("Lead chat [{}]", group + 1)
+            format!("Peer chat [{}]", group + 1)
         } else {
             "Activity".into()
         };
@@ -5102,7 +5161,7 @@ fn render_provider_rows(
             .map(|model| formatted_model(model).to_owned())
             .or_else(|| lead.map(model_label))
             .unwrap_or_else(|| "model —".to_owned());
-        // Without a Lead chat the card is plainly the provider's activity.
+        // Without a Peer chat the card is plainly the provider's activity.
         let full_title = if connected {
             format!("{label} · {session} · {model}")
         } else {
@@ -5255,7 +5314,9 @@ fn render_provider_rows(
 fn project_agy_roster_match(call: &Value, roster_child: &Value) -> Value {
     let mut projected = call.clone();
     let roster_role = text(roster_child, "role");
-    if !roster_role.is_empty() && matches!(text(call, "role"), "" | "subagent" | "worker") {
+    if !matches!(roster_role, "" | "unknown")
+        && matches!(text(call, "role"), "" | "subagent" | "worker")
+    {
         projected["role"] = json!(roster_role.to_ascii_lowercase());
     }
     let roster_state = text(roster_child, "state");
@@ -5309,10 +5370,7 @@ pub(crate) fn native_dock_bar(
             Span::literal(return_label, Some(SGR_TEXT)),
             Span::literal("  │  ", Some(SGR_MUTED)),
             Span::raw(
-                format!(
-                    "▼ {} Orchestrator",
-                    crate::orchestrator::provider_name(provider)
-                ),
+                format!("▼ {} session", crate::orchestrator::provider_name(provider)),
                 columns,
                 Some(provider_style(group)),
             ),
@@ -6040,7 +6098,7 @@ fn legend_line(colored: bool, columns: usize) -> String {
         Span::literal("■ Main  ", Some(SGR_AMBER_BOLD)),
         Span::literal("◆ Gate  ", Some(SGR_VIOLET_BOLD)),
         Span::literal("◇ Counsel  ", Some(SGR_SKY_BOLD)),
-        Span::literal("● Workers", Some(SGR_SAGE_BOLD)),
+        Span::literal("● Tasks", Some(SGR_SAGE_BOLD)),
     ];
     render_lr(spans, vec![], columns, false, None, colored)
 }
@@ -6128,7 +6186,7 @@ fn render_main_section(
     }
     let goal_rows = out.len();
     let mut switch_cols = None;
-    let title = main.map_or("Overall Main", main_title);
+    let title = MAIN_TITLE;
     if use_cards {
         let (top, cols) = if allow_switch
             && main.is_some_and(|call| {
@@ -6379,12 +6437,12 @@ fn render_help_card(
         ("Click title · 1/2/3", "Read Codex, Claude or AGY chat"),
         ("s", "Choose another Main and confirm the switch"),
         ("L", "Sign in to Codex, Claude or Antigravity"),
-        ("Click worker · c", "Read worker details or latest council"),
+        ("Click call · c", "Read call details or latest council"),
         ("Click weekly · w", "Read weekly usage details"),
         ("U", "Refresh Claude and AGY weekly usage"),
         (
             "* · - · ? · ~ · !",
-            "Lead working / idle / unknown / pending / stale",
+            "Peer working / idle / unknown / pending / stale",
         ),
         ("R · r", "All results / mark attention read"),
         ("Tab · g · t", "Overview / all tasks · relationship tree"),
@@ -6574,7 +6632,7 @@ fn render_health_card(
     out
 }
 
-/// Overall Main facts already on its Board row. Absent evidence reads
+/// Main session facts already on its Board row. Absent evidence reads
 /// "unavailable" rather than a guess.
 pub(crate) fn main_summary(call: &Value) -> Vec<(&'static str, String)> {
     let (observed, source) = headline_tokens(call);
@@ -6753,12 +6811,7 @@ fn render_main_detail_card(
     colored: bool,
     room: usize,
 ) -> Vec<String> {
-    let mut out = vec![card_top(
-        main_title(call),
-        Some("Esc back"),
-        columns,
-        colored,
-    )];
+    let mut out = vec![card_top(MAIN_TITLE, Some("Esc back"), columns, colored)];
     let mut rows = main_summary(call);
     rows.extend(
         [("Participant", "participant"), ("Attempt", "attempt")]
@@ -7861,13 +7914,8 @@ pub fn teams(report: &Value, columns: usize) -> String {
                     .unwrap_or("execution/next actor unreported")
             ));
             for member in rows(&team["members"]) {
-                let branch = if member["role"] == "lead" {
-                    "  Lead"
-                } else {
-                    "    Member"
-                };
                 lines.push(format!(
-                    "{branch} {} / generation {} · {} · {} · parent {}",
+                    "  Member {} / generation {} · {} · {} · parent {}",
                     value(&member["id"]),
                     value(&member["generation"]),
                     value(&member["display_name"]),
@@ -8379,13 +8427,13 @@ mod tests {
             (
                 json!({"participant":"att_1234567890abcdef", "role":"appserver", "title":"Inspect code"}),
                 "Inspect code",
-                "worker",
+                "session",
                 "",
             ),
             (
                 json!({"participant":"native-codex-1234567890abcdef", "native_child":true, "role":"subagent", "title":"Review code"}),
                 "Review code",
-                "worker",
+                "agent",
                 "",
             ),
             (
@@ -8403,7 +8451,7 @@ mod tests {
             (
                 json!({"participant":"native-codex-1234567890abcdef", "alias":"Lin", "native_child":true, "role":"subagent", "title":"Review code"}),
                 "Lin",
-                "worker",
+                "agent",
                 "Review code",
             ),
             (
@@ -8427,7 +8475,7 @@ mod tests {
             (
                 json!({"participant":"native-codex-1234567890abcdef", "native_child":true, "role":"subagent", "title":"Native subagent"}),
                 "work unreported",
-                "worker",
+                "agent",
                 "",
             ),
             (
@@ -8513,9 +8561,9 @@ mod tests {
         let board = board_frame(&report, &nav, 160, 30, &read, false, true);
         let output = board.lines.join("\n");
         for expected in [
-            "Worker     Ada · Inspect code",
+            "Session    Ada · Inspect code",
             "Worker     claude-id · Review code",
-            "Worker     Research",
+            "Agent      Research",
             "working",
             "idle",
             "unknown",
@@ -8569,10 +8617,10 @@ mod tests {
                 "{view:?}: {output}"
             );
             for expected in [
-                "Worker     Ada · Inspect code",
+                "Session    Ada · Inspect code",
                 "Worker     claude-id · Review code",
-                "Worker     Research",
-                "Worker     work unreported",
+                "Agent      Research",
+                "Agent      work unreported",
             ] {
                 assert!(
                     output.contains(expected),
@@ -8584,8 +8632,8 @@ mod tests {
                 "subagent",
                 "111111111111",
                 "222222222222",
-                "Worker     worker",
-                "Worker     Research · Research",
+                "Agent      worker",
+                "Agent      Research · Research",
             ] {
                 assert!(
                     !output.contains(duplicate),
@@ -8596,10 +8644,10 @@ mod tests {
         for graph in [false, true] {
             let output = tree(&calls(&report), &nav, graph, 10).join("\n");
             assert!(
-                output.contains("Ada worker [working] Inspect code"),
+                output.contains("Ada session [working] Inspect code"),
                 "{output}"
             );
-            assert!(output.contains("Research worker [working]"), "{output}");
+            assert!(output.contains("Research agent [working]"), "{output}");
             assert!(
                 !output.contains("appserver") && !output.contains("subagent"),
                 "{output}"
@@ -8770,7 +8818,7 @@ mod tests {
         assert!(
             output
                 .lines()
-                .any(|line| line.contains("Codex · Lead chat [1]")
+                .any(|line| line.contains("Codex · Peer chat [1]")
                     && line.contains("state unreported")),
             "{output}"
         );
@@ -9406,12 +9454,40 @@ mod tests {
             .find("Peer consult · Codex → Claude · done")
             .expect(&shown);
         assert!(focus < consult);
-        assert!(consult < shown.find("Overall Main").expect(&shown));
+        assert!(consult < shown.find("Main session").expect(&shown));
         report["attempts"]["recent"][0]["refs"]["panel_room_id"] = json!("other-room");
         assert!(!draw(&report).contains("Peer consult ·"));
         report["attempts"]["recent"][0]["refs"]["panel_room_id"] = json!("room-a");
         report["plan"]["tasks"]["task-a"]["title"] = json!("Updated parser task");
         assert!(!draw(&report).contains("Peer consult ·"));
+    }
+
+    #[test]
+    fn repository_peer_graph_needs_no_room_or_plan_and_never_paints_stale_rows() {
+        let mut report = json!({"collection":{"ok":true},"collaboration":{
+           "calls":[{"caller":"codex","target":"claude","status":"running","label":"private"},
+                {"caller":"codex","target":"claude","status":"done","parent":"link","acknowledged":true}],
+           "sessions":[{"id":"source","provider":"codex","harness":"codex","model":"sample","state":"working"}],
+           "edges":[{"caller":"claude","provider":"antigravity","tool":"peer-review","state":"done"}],
+           "opportunities":[{"kind":"verification","status":"delivered"}]
+        }});
+        let draw =
+            |r: &Value| frame(r, &Default::default(), 100, 32, &Default::default()).join("\n");
+        let shown = draw(&report);
+        assert!(
+            shown.contains("Codex → Claude · running")
+                && shown.contains("Claude → Antigravity · done"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("verification · delivered")
+                && !shown.contains("private")
+                && shown.contains("Session · Codex · working · launch sample")
+                && shown.contains("done · received · follow-up"),
+            "{shown}"
+        );
+        report["collection"]["pending"] = json!(true);
+        assert!(!draw(&report).contains('→'));
     }
 
     #[test]
@@ -9967,7 +10043,7 @@ mod tests {
         let overview = &board.lines;
         let main_top = overview
             .iter()
-            .position(|line| line.starts_with("╭─ Overall Main "))
+            .position(|line| line.starts_with("╭─ Main session "))
             .expect("Main must be the first overview card");
         let status = overview
             .iter()
@@ -10143,7 +10219,11 @@ mod tests {
             );
             assert!(
                 frame.contains(if columns < 28 { "L70%" } else { "Cld70%" })
-                    && frame.contains("Main Codex")
+                    && frame.contains(if columns < 28 {
+                        "Main Codex"
+                    } else {
+                        "Main session Codex"
+                    })
                     && frame.contains("!1"),
                 "{frame}"
             );
@@ -10414,7 +10494,7 @@ mod tests {
         // before a labeled Work or Task leaves it; one fact row keeps
         // identity first and fits Work only beside it.
         let main = json!({"participant":"M1", "role":"main", "provider":"codex", "model":"model-x",
-            "state":"working", "task_id":"t-main-42", "title":"Overall Main goal ".repeat(12),
+            "state":"working", "task_id":"t-main-42", "title":"Main session goal ".repeat(12),
             "native_session_tokens":{"total":1_234_567, "last_observed":true}});
         let mut unobserved = main.clone();
         unobserved["native_session_tokens"] = Value::Null;
@@ -10434,7 +10514,7 @@ mod tests {
                         room,
                     );
                     assert!(card.len() <= room, "{columns}/{room}: {card:?}");
-                    assert!(card[0].contains("Overall Main") && card[0].contains("Esc back"));
+                    assert!(card[0].contains("Main session") && card[0].contains("Esc back"));
                     assert!(card.iter().all(|line| width(line) <= columns), "{card:?}");
                     let facts = card[1..].join("\n");
                     let pieces = facts
@@ -10443,7 +10523,7 @@ mod tests {
                         .collect::<Vec<_>>();
                     let work = pieces
                         .iter()
-                        .any(|piece| piece.starts_with("Work Ov") && piece.ends_with('…'));
+                        .any(|piece| piece.starts_with("Work Ma") && piece.ends_with('…'));
                     let task = pieces.contains(&"Task t-main-42");
                     // One fact row clips every identity fact widest-first so
                     // a labeled Work still fits; Task needs a second row there.
@@ -10657,8 +10737,8 @@ mod tests {
         let [Some(codex), None, Some(agy)] = board.provider_rows else {
             panic!("only connected provider headers should be clickable");
         };
-        assert!(clean(&board.lines[codex], 80).contains("Codex · Lead chat [1]"));
-        assert!(clean(&board.lines[agy], 80).contains("Antigravity · Lead chat [3]"));
+        assert!(clean(&board.lines[codex], 80).contains("Codex · Peer chat [1]"));
+        assert!(clean(&board.lines[agy], 80).contains("Antigravity · Peer chat [3]"));
         nav.filter = "Claude task".into();
         nav.selected = 1;
         assert_eq!(visible(&report, &nav).len(), 2);
@@ -10799,6 +10879,17 @@ mod tests {
         let items = visible(&report, &nav);
         assert_eq!(text(&items[0], "participant"), "M");
         assert_eq!(text(&items[1], "participant"), "direct");
+        // A direct relationship comes from the recorded attempts and membership.
+        let mut custom = report.clone();
+        custom["room"]["participants"][3]["role"] = json!("investigator");
+        let custom_board = board_frame(&custom, &nav, 160, 34, &read, false, true);
+        let (&row, _) = custom_board
+            .worker_rows
+            .iter()
+            .find(|(_, (id, _))| id == "direct")
+            .unwrap();
+        assert!(custom_board.lines[row - 1].contains("Direct work"));
+        assert!(custom_board.lines[row].contains("Investigator"));
         let mut lifecycle = report.clone();
         let now = 1_800_000_600u64;
         lifecycle["generated_at"] = now.into();
@@ -10963,9 +11054,9 @@ mod tests {
             assert_eq!(board.lines.len(), height);
             if columns >= 56 {
                 assert!(board.lines[hit - 1].contains("Direct work"));
-                assert!(!board.lines[hit - 1].contains("Overall Main"));
+                assert!(!board.lines[hit - 1].contains("Main session"));
                 let agy = board.provider_rows[2].unwrap();
-                assert!(agy > hit && board.lines[agy].contains("Lead chat [3]"));
+                assert!(agy > hit && board.lines[agy].contains("Peer chat [3]"));
                 assert!(!board.worker_rows.contains_key(&agy));
             } else {
                 assert_eq!(board.provider_rows, [None; 3]);
@@ -11310,7 +11401,7 @@ mod tests {
         let lines = frame_styled(&report, &nav, 90, 24, &read, false, false);
         let joined = lines.join("\n");
         assert!(
-            joined.contains("Overall Main") && joined.contains("▸ Claude"),
+            joined.contains("Main session") && joined.contains("▸ Claude"),
             "{joined}"
         );
         let mut unified = report.clone();
@@ -11320,12 +11411,12 @@ mod tests {
         refs["panel_coordination"] = "lead-main".into();
         refs["panel_main_lead_provider"] = "claude".into();
         let unified_lines = frame_styled(&unified, &nav, 90, 24, &read, false, false).join("\n");
-        assert!(unified_lines.contains("Main Lead"), "{unified_lines}");
+        assert!(unified_lines.contains("Main session"), "{unified_lines}");
         let main = pinned_main(&unified).unwrap();
         assert_eq!(main["role"], "main");
         assert_eq!(main["attempt"], "att_8aa76df1a6c6415c8ce8d8ef2f639c67");
-        assert_eq!(main_title(&main), "Main Lead");
-        assert!(joined.contains("Overall Main"), "{joined}");
+        assert!(!unified_lines.contains("Lead"));
+        assert!(joined.contains("Main session"), "{joined}");
         assert!(joined.contains("Worker     W1 · Worker label"), "{joined}");
         assert!(joined.contains("[✓ exited]"), "{joined}");
         assert!(!joined.contains(": blocked:"), "{joined}");
@@ -11928,6 +12019,21 @@ mod tests {
             "{line}"
         );
 
+        let mut unclassified = unique.clone();
+        unclassified["provider_activity"]["antigravity"]["children"] = json!([{
+            "title": "Inspect custody", "role": "unknown", "state": "unknown"
+        }]);
+        let frame = paint(&unclassified);
+        let line = &frame.lines[agy_card_rows(&frame)[0]];
+        assert!(
+            line.contains("Agent") && line.contains("[· unknown]"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("Worker") && !line.contains("[⟳ run]"),
+            "{line}"
+        );
+
         // 2a. Duplicate title in native_children (ambiguous): no carryover onto either row.
         let mut dup_native = base();
         dup_native["native_children"] = json!([
@@ -11940,7 +12046,7 @@ mod tests {
         for row in &agy {
             let line = &frame.lines[*row];
             assert!(line.starts_with("│   "), "{line}");
-            assert!(line.contains("Worker"), "{line}");
+            assert!(line.contains("Agent"), "{line}");
             assert!(!line.contains("Researcher"), "{line}");
             assert!(!line.contains("[⟳ reading]"), "{line}");
             assert!(!line.contains("12s"), "{line}");
@@ -11967,7 +12073,7 @@ mod tests {
         assert_eq!(agy.len(), 1, "{:?}", frame.lines);
         let line = &frame.lines[agy[0]];
         assert!(line.starts_with("│   "), "{line}");
-        assert!(line.contains("Worker"), "{line}");
+        assert!(line.contains("Agent"), "{line}");
         assert!(!line.contains("Researcher"), "{line}");
         assert!(!line.contains("[⟳ reading]"), "{line}");
         assert!(!line.contains("12s"), "{line}");
@@ -12001,7 +12107,7 @@ mod tests {
         assert_eq!(agy.len(), 1, "{:?}", frame.lines);
         let line = &frame.lines[agy[0]];
         assert!(line.starts_with("│ ▸ "), "{line}");
-        assert!(line.contains("Worker"), "{line}");
+        assert!(line.contains("Agent"), "{line}");
         assert!(!line.contains("Researcher"), "{line}");
         assert!(!line.contains("[⟳ reading]"), "{line}");
         assert!(!line.contains("12s"), "{line}");
@@ -12035,7 +12141,7 @@ mod tests {
         assert_eq!(agy.len(), 1, "{:?}", frame.lines);
         let line = &frame.lines[agy[0]];
         assert!(line.starts_with("│   "), "{line}");
-        assert!(line.contains("Worker"), "{line}");
+        assert!(line.contains("Agent"), "{line}");
         assert!(line.contains("[✓ exited]"), "{line}");
         assert!(!line.contains("Researcher"), "{line}");
         assert!(!line.contains("[⟳ reading]"), "{line}");
@@ -12057,7 +12163,7 @@ mod tests {
         assert_eq!(agy.len(), 1, "{:?}", frame.lines);
         let line = &frame.lines[agy[0]];
         assert!(line.starts_with("│   "), "{line}");
-        assert!(line.contains("Worker"), "{line}");
+        assert!(line.contains("Agent"), "{line}");
         assert!(!line.contains("Researcher"), "{line}");
         assert!(!line.contains("[⟳ reading]"), "{line}");
         assert!(!line.contains("12s"), "{line}");
@@ -12590,7 +12696,7 @@ mod tests {
             let headers: Vec<_> = board.provider_rows.iter().flatten().copied().collect();
             assert_eq!(headers.len(), usize::from(columns >= 44) * 3, "{columns}");
             for row in headers {
-                assert!(row > 2 && board.lines[row].contains("Lead chat"));
+                assert!(row > 2 && board.lines[row].contains("Peer chat"));
             }
         }
         let mut pending = report.clone();
@@ -12704,7 +12810,7 @@ mod tests {
                     .filter(|line| line.contains(if columns < 28 {
                         "Main opus"
                     } else {
-                        "Overall Main"
+                        "Main session"
                     }))
                     .count()
                     == 1
@@ -12828,7 +12934,7 @@ mod tests {
                 };
                 let zone = board
                     .main_switch
-                    .expect("Switch Main hit zone on Overall Main card");
+                    .expect("Switch Main hit zone on Main session card");
                 assert_eq!(colored.main_switch, Some(zone));
                 assert_eq!(zone.row, main_row - 1);
                 let top = &board.lines[zone.row];
@@ -12894,11 +13000,11 @@ mod tests {
                 && detail.contains("12500 · Events"),
             "{detail}"
         );
-        // D reads the summary only on the pinned Overall Main; an earlier
+        // D reads the summary only on the pinned Main session; an earlier
         // main-role row keeps the generic Call Detail.
         let rows = visible(&report, &Default::default());
         for (participant, overall, heading) in [
-            ("pinned", true, "Overall Main"),
+            ("pinned", true, "Main session"),
             ("earlier", false, "Call Detail"),
         ] {
             let selected = rows
@@ -13020,7 +13126,7 @@ mod tests {
         }
         let main_only_text = frame(&main_only, &nav, 80, 14, &read).join("\n");
         assert!(
-            main_only_text.contains("No visible lead or worker calls"),
+            main_only_text.contains("No visible peer calls"),
             "{main_only_text}"
         );
         let empty_text = frame(&json!({"collection":{"ok":true}}), &nav, 80, 14, &read).join("\n");
@@ -14277,7 +14383,7 @@ mod tests {
                         }
                         for row in board.provider_rows.into_iter().flatten() {
                             assert!(row < painted, "{columns}x{height}: provider hit {row}");
-                            assert!(board.lines[row].contains("Lead chat"));
+                            assert!(board.lines[row].contains("Peer chat"));
                             checked.0 += 1;
                         }
                         for (row, (participant, _)) in &board.worker_rows {
@@ -17109,7 +17215,7 @@ mod tests {
                 );
             }
             assert!(
-                !joined.contains("No visible lead or worker calls"),
+                !joined.contains("No visible peer calls"),
                 "{columns}: {joined}"
             );
             assert!(
@@ -17666,7 +17772,7 @@ mod tests {
                 .expect("Goal header row");
             let goal_body_end = plain[goal_idx + 1..]
                 .iter()
-                .position(|line| line.contains("Overall Main"))
+                .position(|line| line.contains("Main session"))
                 .map(|off| goal_idx + 1 + off)
                 .expect("end of Goal section");
             let goal_body_lines = &plain[goal_idx + 1..goal_body_end];
@@ -17707,7 +17813,7 @@ mod tests {
                 );
             }
         }
-        // Full goal text stays visible in Overall Main detail view.
+        // Full goal text stays visible in Main session detail view.
         let detail_nav = navigation::Navigation {
             selected: 0,
             detail: true,
@@ -17940,7 +18046,7 @@ mod tests {
         .join("\n");
         let elapsed = text(&no_room.report["board"]["activity"][0], "elapsed");
         assert!(!elapsed.is_empty(), "{rendered}");
-        assert!(rendered.contains("Overall Main"), "{rendered}");
+        assert!(rendered.contains("Main session"), "{rendered}");
         assert!(
             rendered.contains("No panel Main · work from external Main"),
             "{rendered}"

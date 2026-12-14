@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) use oms_command_operations::cargo_slot::CargoTargetGuard;
 
+pub(crate) mod background;
 mod settle;
 
 /// Rollout bridge held for one critical section, as for the Plan store (#943):
@@ -1348,7 +1349,28 @@ fn carried_patch(
     Ok(Some(bytes))
 }
 
+fn scopes(args: &Args) -> Result<Vec<String>> {
+    let scope = args
+        .all("scope")
+        .into_iter()
+        .map(|s| oms_command_room::normalize_scope(&s).map_err(|e| Error::new(2, e.to_string())))
+        .collect::<Result<Vec<_>>>()?;
+    for pattern in &scope {
+        oms_contract_markdown::scope::validate_pattern(pattern)
+            .map_err(|e| Error::new(2, e.to_string()))?;
+    }
+    Ok(scope)
+}
+
 pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
+    run_bound(args, context, None)
+}
+
+fn run_bound(
+    args: &Args,
+    context: &Context<'_>,
+    background: Option<&background::Binding<'_>>,
+) -> Result<Output> {
     safety::parent()?;
     let requested_repo = args.path("repo", context.cwd);
     let repo = storage::repository(context, &requested_repo)?;
@@ -1427,15 +1449,7 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     if !["standard", "routine"].contains(&args.value("workload", "standard")) {
         return fail("--workload requires standard or routine");
     }
-    let scope = args
-        .all("scope")
-        .into_iter()
-        .map(|s| oms_command_room::normalize_scope(&s).map_err(|e| Error::new(2, e.to_string())))
-        .collect::<Result<Vec<_>>>()?;
-    for pattern in &scope {
-        oms_contract_markdown::scope::validate_pattern(pattern)
-            .map_err(|e| Error::new(2, e.to_string()))?;
-    }
+    let scope = scopes(args)?;
     if let Some(seed) = plan.as_ref().and_then(|bound| bound.seed()) {
         // Scope is judged on the exact retained bytes before any worktree or Start.
         if seed_paths(&seed.patch, &repo, context)?
@@ -1450,7 +1464,17 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     if args.has("strict-brief") && !brief_issues.is_empty() {
         return fail(format!("brief lacks {}", brief_issues.join(", ")));
     }
-    let role = if read { "researcher" } else { "worker" };
+    // Read/write access alone does not select a model. Preserve the route
+    // used by existing bindings and explicitly requested delegation presets.
+    let role = if plan.is_some()
+        || args.has("role")
+        || args.has("workload")
+        || providers::panel_bound_tuple().is_some()
+    {
+        if read { "researcher" } else { "worker" }
+    } else {
+        ""
+    };
     let mut route = providers::route(
         context,
         &target,
@@ -1475,6 +1499,14 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
     let base = String::from_utf8_lossy(&process::git(context, &repo, &["rev-parse", "HEAD"])?)
         .trim()
         .to_owned();
+    if let Some(binding) = background {
+        if base != binding.base || !live || read || plan.is_some() || scope.is_empty() {
+            return fail("background delegation lost its pinned revision or write scope");
+        }
+        if binding.cancelled() {
+            return Err(Error::new(130, "cancelled before worktree creation"));
+        }
+    }
     let mut prompt = crate::request_context::Prompt::framing(
         "You are a delegated worker in an isolated repository worktree. Follow repository contracts. Do not run git commit or git push. Do not recursively delegate. The owner retains review, admission and publication.\nGoal:\n",
     );
@@ -1810,7 +1842,13 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         repo: repo.clone(),
         attempt: attempt.clone(),
     };
-    let live_context = context.with_heartbeat(Some(&heartbeat));
+    // Interrupt child processes, keeping the original context available to
+    // withhold partial patches, settle the attempt and preserve evidence.
+    let mut live_context = context.with_heartbeat(Some(&heartbeat));
+    if let Some(binding) = background {
+        live_context.interrupted = &binding.stop;
+    }
+    let cancelled = || background.is_some_and(background::Binding::cancelled);
     let mut code = 1;
     let mut stalled_secs: Option<u64> = None;
     let mut timeout_secs: Option<u64> = None;
@@ -2018,6 +2056,9 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                 body.extend_from_slice(format!("\n## Setup\n\n{refusal}\n").as_bytes());
                 break;
             }
+            if cancelled() {
+                break;
+            }
             let result = match &mixed_call {
                 Some(call) => providers::execute_with_fallback_output(
                     &mut route,
@@ -2120,6 +2161,9 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
                 body.extend_from_slice(format!("\n## Diagnostics\n\nerror: {note}\n").as_bytes());
             }
         }
+        if cancelled() {
+            break;
+        }
         worktree.identity(context)?;
         process::git(
             context,
@@ -2194,20 +2238,29 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         } else {
             captured.clone()
         };
-        storage::write(
-            &repo,
-            &patch,
-            written_patch.clone(),
-            true,
-            context.interrupted,
-        )?;
+        if background.is_none() {
+            storage::write(
+                &repo,
+                &patch,
+                written_patch.clone(),
+                true,
+                context.interrupted,
+            )?;
+        } else if cancelled() {
+            break;
+        }
         if code == 0
             && !captured.is_empty()
             && let Some(command) = &command
         {
             transition(&repo, &attempt, "verifying", obj([]), context)?;
             verifier_custody = "unknown";
-            let checked = verify_env(command, &worktree.path, &extra_env, &live_context)?;
+            let checked = verify_env(command, &worktree.path, &extra_env, &live_context);
+            if cancelled() {
+                verified = "cancelled";
+                break;
+            }
+            let checked = checked?;
             if checked.complete && checked.cleanup_complete == Some(true) {
                 verifier_custody = "terminal";
             }
@@ -2308,6 +2361,22 @@ pub(crate) fn run(args: &Args, context: &Context<'_>) -> Result<Output> {
         }
     }
     drop(cargo_guard);
+    if background.is_some() {
+        // The async candidate remains empty throughout verification. A cancel
+        // acknowledged here cannot race an already published partial patch.
+        if cancelled() {
+            code = 130;
+            needs_keep = true;
+            written_patch.clear();
+        }
+        storage::write(
+            &repo,
+            &patch,
+            written_patch.clone(),
+            true,
+            context.interrupted,
+        )?;
+    }
     let no_change = !setup_failed && !read && captured.is_empty();
     if no_change && !args.has("allow-no-change") && dispatch.panel.is_some() {
         code = 6;
@@ -2637,9 +2706,7 @@ fn plan_replay(repo: &Path, args: &Args, row: V, context: &Context<'_>) -> Resul
 /// the provider layer would refuse it, so the run records a typed setup
 /// failure instead of a provider outcome.
 fn bound_tuple_refusal(route: &providers::Route, write: bool) -> Option<String> {
-    let bound = (std::env::var_os("OMS_PANEL_DISPATCH").as_deref() == Some(OsStr::new("1")))
-        .then(|| std::env::var(providers::BOUND_TUPLE_ENV).ok())
-        .flatten()?;
+    let bound = providers::panel_bound_tuple()?;
     let actual = providers::bound_tuple_sha256(
         &route.provider,
         &route.model,
@@ -3812,7 +3879,11 @@ mod tests {
         {
             let name = &mat.as_str()[2..];
             assert!(
-                name == "help" || peer::VALUES.contains(&name) || peer::FLAGS.contains(&name),
+                name == "help"
+                    || peer::VALUES.contains(&name)
+                    || peer::FLAGS.contains(&name)
+                    || background::CONTROLS.contains(&name)
+                    || name == background::REQUEST_ID,
                 "help mentions unknown option --{name}"
             );
         }

@@ -165,21 +165,25 @@ fn main_capability(harness: &str) -> Option<&'static MainCapability> {
         .find(|entry| entry.harness == harness)
 }
 
-pub(crate) fn native_main_lead_provider(harness: &str) -> Option<&'static str> {
+pub(crate) fn native_provider(harness: &str) -> Option<&'static str> {
     main_capability(harness)
         .filter(|cap| matches!(cap.transport, MainTransport::Native(_)))
         .map(|cap| cap.owner)
 }
 
-/// A launch marker describes coordination; Room and lifecycle proofs still own authority.
-pub(crate) fn main_lead_provider(attempt: &Value) -> Option<&'static str> {
+/// Custody still requires matching Room and lifecycle proofs. Retained sessions
+/// use the earlier marker and the same canonical provider field.
+pub(crate) fn session_provider(attempt: &Value) -> Option<&'static str> {
     let refs = &attempt["refs"];
-    let provider = native_main_lead_provider(text(refs, "panel_harness"))?;
+    let provider = native_provider(text(refs, "panel_harness"))?;
     (attempt["tool"] == "panel-main"
         && attempt["provider"] == provider
         && refs["panel_role"] == "main"
         && refs["panel_owner"] == provider
-        && refs["panel_coordination"] == "lead-main"
+        && matches!(
+            refs["panel_coordination"].as_str(),
+            Some("native-session" | "lead-main")
+        )
         && refs["panel_main_lead_provider"] == provider)
         .then_some(provider)
 }
@@ -270,7 +274,6 @@ const ENV_KEYS: &[&str] = &[
 ];
 pub const PANEL_ENV_PASSTHROUGH: &[&str] = &[
     "OMS_PANEL_NO_ANIMATION",
-    "OMS_PANEL_AUTO_SWAP",
     "OMS_PANEL_ATTENTION_BELL",
     "OMS_PANEL_ATTENTION_CMD",
     "OMS_PANEL_ATTENTION_OSC",
@@ -280,7 +283,6 @@ pub const PANEL_ENV_PASSTHROUGH: &[&str] = &[
     "NO_COLOR",
     "OMS_CODEX_NOTIFY",
     "OMS_CLAUDE_NOTIFY",
-    "OMS_MAIN_WRITE_GUARD",
     "CLAUDE_CONFIG_DIR",
     "OMS_QUOTA_WARN_PCT",
     "OMS_ROOM_ID",
@@ -317,7 +319,7 @@ impl MainPermissions {
     pub(crate) fn from_env() -> Result<Self> {
         match std::env::var(MAIN_PERMISSIONS_ENV) {
             Ok(mode) => Self::parse(Some(&mode)),
-            Err(std::env::VarError::NotPresent) => Ok(Self::Full),
+            Err(std::env::VarError::NotPresent) => Ok(Self::Native),
             Err(std::env::VarError::NotUnicode(_)) => Self::parse(None),
         }
     }
@@ -357,9 +359,33 @@ impl<'a> MainAdmission<'a> {
                 "--launch --account cannot resume without a verified native session account binding",
             )?;
         }
+        let mut resolution = resolve_main(
+            policy,
+            capability,
+            options.get("model"),
+            options.has("account"),
+        );
+        if let Some(effort) = options
+            .get("reasoning-effort")
+            .map(oms_command_peer::native_model::normalized_effort)
+            .filter(|v| !v.is_empty())
+        {
+            let model = resolution.model.as_deref().unwrap_or("");
+            oms_command_peer::native_model::validate_effort(capability.owner, model, effort)
+                .map_err(Error::new)?;
+            if capability.uses_agy_settings()
+                && let Some(fixed) = oms_command_peer::native_model::agy_selector_effort(model)
+            {
+                require(
+                    fixed == effort,
+                    "Antigravity selector and reasoning effort disagree",
+                )?;
+            }
+            resolution.effort = effort.into();
+        }
         Ok(Self {
             capability,
-            resolution: resolve_main(policy, capability, options.get("model")),
+            resolution,
             options,
             permissions: MainPermissions::from_env()?,
         })
@@ -687,7 +713,7 @@ fn spawn_main(
 
     start_lock.check()?;
     let pane = add_main_window(
-        repo, &prefix, &session, &main, &relay, "graph", false, &ident, false, services, stop,
+        repo, &prefix, &session, &main, &relay, "graph", false, &ident, services, stop,
     )?;
     let idx_raw = tmux_quiet(
         services,
@@ -787,7 +813,7 @@ fn launch(
         )?;
         return Ok((0, vec![], vec![]));
     }
-    let code = run_native(repo, &main, services, stop, &prefix)?;
+    let code = run_native(repo, &main, services, stop)?;
     Ok((code, vec![], vec![]))
 }
 
@@ -816,7 +842,6 @@ fn split_panel<'a>(
     stop: &AtomicBool,
 ) -> Result<bool> {
     let desktop = options.get("host") == Some("desktop");
-    let auto_providers = matches!(&request, SplitRequest::ReuseOrPick);
     let store = Store::open(repo)?;
     let repo_str = repo.to_string_lossy().into_owned();
     let take_start_lock = || store.transaction("panel-main-start", Duration::from_secs(3));
@@ -1069,7 +1094,6 @@ fn split_panel<'a>(
             options.get("view").unwrap_or("auto"),
             options.has("attention-only"),
             &ident,
-            auto_providers,
             services,
             stop,
         )?;
@@ -1113,10 +1137,7 @@ fn split_panel<'a>(
             start_lock.check()?;
             ensure_room(repo, chosen_room.as_deref(), services, stop)?
         };
-        let mut cmd = relay.command(&session, Some(&ident));
-        if auto_providers {
-            cmd = enable_auto_providers(&cmd);
-        }
+        let cmd = relay.command(&session, Some(&ident));
         let mut argv = crate::commands::strings(&[
             "new-session",
             "-d",
@@ -1391,7 +1412,7 @@ fn verified_startup_main(
     let Some(event) = matched.filter(|_| live.next().is_none()) else {
         return Ok(StartupMainProbe::Unverified);
     };
-    if !current_auto_orchestrator_room(repo, room_id, member, owner, services, stop)
+    if !current_session_room(repo, room_id, member, owner, services, stop)
         || terminals::process(process.pid).ok().as_ref() != Some(&process)
     {
         return Ok(StartupMainProbe::Unverified);
@@ -1494,7 +1515,7 @@ fn available_main_switch_targets(policy: &routing::Policy, current: &str) -> Vec
         .iter()
         .filter(|entry| entry.harness != current && entry.installed())
         .filter_map(|entry| {
-            let model = resolve_main(policy, entry, None).model?;
+            let model = resolve_main(policy, entry, None, true).model?;
             (!model.is_empty()
                 && model.len() <= 160
                 && model
@@ -1944,8 +1965,8 @@ fn try_reuse_native_main_account(
     require(native.next().is_none(), "multiple native Main panes found")?;
     require(!options.has("task"), "a task requires a fresh Main launch")?;
     require(
-        !options.has("model"),
-        "a model override requires a fresh Main launch",
+        !options.has("model") && !options.has("reasoning-effort"),
+        "a model or effort override requires a fresh Main launch",
     )?;
     let room =
         crate::commands::room(options).or_else(|| recorded_room(services, repo, session, stop));
@@ -2298,8 +2319,6 @@ struct SwapRecord {
     remain_on_exit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operator_exit_deadline_ns: Option<u64>,
-    #[serde(default)]
-    auto_orchestrators: bool,
 }
 
 fn swap_record_path(attempt: &str) -> Result<PathBuf> {
@@ -2312,7 +2331,15 @@ fn swap_record_path(attempt: &str) -> Result<PathBuf> {
 fn swap_record(store: &Store, attempt: &str) -> Result<Option<SwapRecord>> {
     store
         .json(&swap_record_path(attempt)?, SWAP_RECEIPT_MAX, true)?
-        .map(|v| serde_json::from_value(v).map_err(Error::new))
+        .map(|mut value| {
+            // Retained receipts may carry a retired launch preference. Never replay it.
+            if value["auto_orchestrators"].is_boolean()
+                && let Some(fields) = value.as_object_mut()
+            {
+                fields.remove("auto_orchestrators");
+            }
+            serde_json::from_value(value).map_err(Error::new)
+        })
         .transpose()
 }
 
@@ -2887,29 +2914,6 @@ fn swap_composer(
     )?)
 }
 
-fn bounded_swap_handoff(room: &Value, old: &SwapPane) -> String {
-    let mut result = format!(
-        "OMS Room {}\nSource Main {} · {}\nCheck the Room, open tasks, and existing publication receipts before acting. Preserve workers and claims.",
-        old.room, old.attempt, old.harness
-    );
-    for participant in rows(&room["participants"])
-        .iter()
-        .filter(|v| v["joined"] == true && v["role"] != "main")
-        .take(16)
-    {
-        let id = text(participant, "participant");
-        let role = text(participant, "role");
-        if crate::identifier(id).is_ok() && crate::identifier(role).is_ok() {
-            let line = format!("\n{role} {id}");
-            if result.len() + line.len() > 3000 {
-                break;
-            }
-            result.push_str(&line);
-        }
-    }
-    result
-}
-
 /// Owns the physical transition while the outer release core reserves Main startup.
 pub fn swap_main_host(
     repo: &Path,
@@ -3046,7 +3050,7 @@ fn perform_main_swap(
     } else {
         permissions
     };
-    let room = swap_room(repo, &pane.room, &pane.member, &pane.owner, services, stop)?;
+    swap_room(repo, &pane.room, &pane.member, &pane.owner, services, stop)?;
     let session = terminals::provider_session_proof(services, repo, &pane.session, stop)?;
     let old_execution = Path::new(&pane.execution);
     require(
@@ -3103,10 +3107,12 @@ fn perform_main_swap(
         controller_pid: controller.pid,
         controller_birth: controller.birth,
         execution,
-        handoff: bounded_swap_handoff(&room, &pane),
+        handoff: format!(
+            "OMS Room {}. Previous session {} ({}) switched. Existing claims and publication permissions are unchanged.",
+            pane.room, pane.attempt, pane.harness
+        ),
         remain_on_exit,
         operator_exit_deadline_ns: None,
-        auto_orchestrators: refs["panel_auto_orchestrators"] == "1",
     };
     let entry = admitted_command(&record)?;
     services.check_main_swap_source(repo, main, stop)?;
@@ -3626,8 +3632,7 @@ fn replacement_member(
         old["state"] == "abandoned"
             && old["reason_code"] == "main_swapped"
             && old["terminal"] == true
-            && old["refs"]["panel_wrapper_identity"] == record.old_birth
-            && (old["refs"]["panel_auto_orchestrators"] == "1") == record.auto_orchestrators,
+            && old["refs"]["panel_wrapper_identity"] == record.old_birth,
         "Replacement Main source exit proof unavailable",
     )?;
     oms_panel_core::release::prove_native_absent(&old)?;
@@ -3783,7 +3788,6 @@ fn run_native(
     main: &MainAdmission<'_>,
     services: &dyn Services,
     stop: &AtomicBool,
-    prefix: &[String],
 ) -> Result<i32> {
     oms_command_peer::admission::interactive_state(repo).map_err(admission_error)?;
     let capability = main.capability;
@@ -3913,16 +3917,6 @@ fn run_native(
         .then(new_uuid)
     });
     let label = safe_label(options.get("task"));
-    let auto_orchestrators = managed_session()
-        && std::env::var_os("OMS_CAMPAIGN_MANIFEST_SHA256").is_none()
-        && !prefix.is_empty()
-        && replacement.as_ref().map_or_else(
-            || {
-                std::env::var_os("OMS_PANEL_AUTO_ORCHESTRATORS").as_deref()
-                    == Some(std::ffi::OsStr::new("1"))
-            },
-            |record| record.auto_orchestrators,
-        );
     let mut start_args = vec![
         "start".into(),
         "--provider".into(),
@@ -3950,20 +3944,10 @@ fn run_native(
         "--then".into(),
         "working".into(),
     ];
-    let main_lead = native_main_lead_provider(harness);
-    start_args.extend([
-        "--ref".into(),
-        format!(
-            "panel_coordination={}",
-            if main_lead.is_some() {
-                "lead-main"
-            } else {
-                "dedicated"
-            }
-        ),
-    ]);
-    if let Some(provider) = main_lead {
+    if let Some(provider) = native_provider(harness) {
         start_args.extend([
+            "--ref".into(),
+            "panel_coordination=native-session".into(),
             "--ref".into(),
             format!("panel_main_lead_provider={provider}"),
         ]);
@@ -4011,9 +3995,6 @@ fn run_native(
                 start_args.extend(["--ref".into(), item]);
             }
         }
-    }
-    if auto_orchestrators {
-        start_args.extend(["--ref".into(), "panel_auto_orchestrators=1".into()]);
     }
     // A resume keeps the bound Room participant, like a replacement does.
     if let Some(member) = replacement
@@ -4151,12 +4132,19 @@ fn run_native(
     cmd.env_remove("OMS_PANEL_AUTO_ORCHESTRATORS")
         .env_remove(SWAP_SOURCE_ENV);
     apply_main_model_env(&mut cmd, harness, resolution.model.as_deref());
+    // The tmux server may have been created by a different CLI. Keep the
+    // Room participant across a swap but let the new CLI supply its own IDs.
     if matches!(capability.transport, MainTransport::Native(_)) {
-        cmd.env("OMS_HOOK_AGENT", &resolution.owner);
+        cmd.env("OMS_AGENT", &resolution.owner)
+            .env("OMS_HOOK_AGENT", &resolution.owner);
     } else {
-        cmd.env_remove("OMS_HOOK_AGENT");
+        cmd.env("OMS_AGENT", harness).env_remove("OMS_HOOK_AGENT");
     }
     for key in [
+        "OMS_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "AGY_SESSION",
         "OMS_ATTEMPT_ID",
         "OMS_PANEL_DISPATCH",
         "OMS_PANEL_EXPLICIT_TARGET",
@@ -4390,74 +4378,7 @@ fn run_native(
     }
 
     drop(start_lock);
-    let finished = std::sync::Arc::new(AtomicBool::new(false));
-    let joined = JoinedMain {
-        room: &room_id,
-        attempt: &attempt,
-        member: &member,
-        owner: &resolution.owner,
-        harness,
-    };
-    let background = if auto_orchestrators && joined.prove(repo, services, stop).is_ok() {
-        let done = finished.clone();
-        let prefix = prefix.to_vec();
-        let repo = repo.to_path_buf();
-        let room = room_id.clone();
-        let attempt = attempt.clone();
-        let member = member.clone();
-        let owner = resolution.owner.clone();
-        Some(std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut pending: Vec<_> = [
-                ("codex", "codex"),
-                ("claude", "claude"),
-                ("antigravity", "agy"),
-            ]
-            .into_iter()
-            .filter(|(provider, binary)| Some(*provider) != main_lead && which_exists(binary))
-            .collect();
-            while !pending.is_empty() && !done.load(Ordering::Acquire) && Instant::now() < deadline
-            {
-                pending.retain(|(provider, _)| {
-                    if done.load(Ordering::Acquire) {
-                        return false;
-                    }
-                    // Reenter the existing orchestrator command so ownership is proved there.
-                    let result = Command::new(&prefix[0])
-                        .args(&prefix[1..])
-                        .args(["panel", "--repo"])
-                        .arg(&repo)
-                        .args([
-                            "--room",
-                            &room,
-                            "--orchestrator",
-                            provider,
-                            "--owner",
-                            &owner,
-                        ])
-                        .env("OMS_PANEL_MAIN_ATTEMPT", &attempt)
-                        .env("OMS_ROOM_PARTICIPANT", &member)
-                        .env(MAIN_PERMISSIONS_ENV, permissions)
-                        .env_remove("OMS_PANEL_AUTO_ORCHESTRATORS")
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                    !result.is_ok_and(|status| status.success())
-                });
-                if !pending.is_empty() {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-        }))
-    } else {
-        None
-    };
     let status_code = wait_with_heartbeat(&mut child, repo, &attempt, services, stop);
-    finished.store(true, Ordering::Release);
-    if let Some(background) = background {
-        let _ = background.join();
-    }
     let accounting = call.finish(None, None).map_err(admission_error);
     let settling = AtomicBool::new(false);
     let confirmed_exit = child.try_wait().ok().flatten().is_some();
@@ -4512,7 +4433,7 @@ fn run_native(
     Ok(status_code)
 }
 
-fn current_auto_orchestrator_room(
+fn current_session_room(
     repo: &Path,
     room_id: &str,
     member: &str,
@@ -4774,6 +4695,7 @@ fn match_panel_words(mut words: Vec<String>, canon_repo: &Path) -> Option<PaneMo
     let mut launch = None;
     let mut account = false;
     let mut resume = false;
+    let mut effort = false;
     let value_flags = [
         "--repo",
         "--room",
@@ -4784,6 +4706,7 @@ fn match_panel_words(mut words: Vec<String>, canon_repo: &Path) -> Option<PaneMo
         "--launch",
         "--resume",
         "--model",
+        "--reasoning-effort",
         "--task",
         "--count",
         "--account",
@@ -4820,6 +4743,11 @@ fn match_panel_words(mut words: Vec<String>, canon_repo: &Path) -> Option<PaneMo
                     return None;
                 }
                 account = true;
+            } else if key == "--reasoning-effort" {
+                if effort || !crate::cli::REASONING_EFFORTS.contains(&val) {
+                    return None;
+                }
+                effort = true;
             } else if key == "--resume" {
                 resume = true;
             }
@@ -4835,8 +4763,8 @@ fn match_panel_words(mut words: Vec<String>, canon_repo: &Path) -> Option<PaneMo
             }
             PaneMode::Native
         }
-        (None, true) if !account => PaneMode::Watch,
-        (None, false) if !account => PaneMode::Control,
+        (None, true) if !account && !effort => PaneMode::Watch,
+        (None, false) if !account && !effort => PaneMode::Control,
         _ => return None,
     };
     let resolved = std::fs::canonicalize(pane_repo?).ok()?;
@@ -4999,14 +4927,10 @@ fn add_main_window(
     view: &str,
     attention_only: bool,
     room_id: &str,
-    auto_providers: bool,
     services: &dyn Services,
     stop: &AtomicBool,
 ) -> Result<String> {
-    let mut cmd = relay.command(session, Some(room_id));
-    if auto_providers {
-        cmd = enable_auto_providers(&cmd);
-    }
+    let cmd = relay.command(session, Some(room_id));
     let mut argv = crate::commands::strings(&[
         "new-window",
         "-d",
@@ -5054,14 +4978,6 @@ fn add_main_window(
         stop,
     );
     Ok(pane)
-}
-
-fn enable_auto_providers(command: &str) -> String {
-    command.replacen(
-        "'OMS_STATE_REPO=",
-        "'OMS_PANEL_AUTO_ORCHESTRATORS=1' 'OMS_STATE_REPO=",
-        1,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5167,7 +5083,7 @@ impl MainRelay {
             "--launch".into(),
             main.capability.harness.into(),
         ]);
-        for key in ["resume", "model", "task", "account"] {
+        for key in ["resume", "model", "reasoning-effort", "task", "account"] {
             if let Some(v) = main.options.get(key) {
                 let flag = format!("--{key}");
                 if v.starts_with("--") {
@@ -5308,30 +5224,24 @@ fn native_command(
     let resolution = &main.resolution;
     let resume = main.options.get("resume");
     let explicit_model = main.options.has("model");
+    let explicit_effort = resolution.effort != "native-settings";
     let task = main.options.get("task");
     let full_permissions = capability
         .full_permissions
         .filter(|_| main.permissions == MainPermissions::Full);
     let room_inst = match (room_id, member) {
         (Some(id), Some(m)) => format!(
-            "\nYou are joined to OMS room {id} as {m}. Read oms room show --id {id} first. Include --room {id} in every oms panel --orchestrator, --dispatch, or --council command."
+            "\nYou are joined to OMS room {id} as {m}. Use --room {id} for panel actions in this room."
         ),
         _ => String::new(),
     };
     let desktop_inst = if room_id.is_some_and(|room| room.starts_with("oms-app-")) {
-        "\nDelegate scoped work to the available provider leads as the goal requires. For a user decision, send the exact proposed next step as an OMS Room question addressed to oms-desktop. Read its linked answer before proceeding. A scope decision does not replace any privileged operation grant."
+        "\nFor a user decision, send the exact proposed next step as an OMS Room question addressed to oms-desktop. Read its linked answer before proceeding. A scope decision does not replace any privileged operation grant."
     } else {
         ""
     };
-    let coordination_inst = if let Some(provider) = native_main_lead_provider(capability.harness) {
-        format!(
-            "You are the {provider} Lead holding the sole Main responsibility in this Room. Your native session is already this provider's Lead; use OMS-managed Plan or role workers directly for its work. Do not spawn native children from Main without host-proven leaf isolation that removes Main authority and enforces child markers and scope. Do not open another same-provider Lead or submit a Lead assignment to yourself. Main responsibility is not a second session."
-        )
-    } else {
-        "You are a dedicated Main coordinator using the Pi harness. Codex inference does not make this a native Codex Lead; keep the separate native Codex Lead or authorized managed-worker path.".to_owned()
-    };
     let base_inst = format!(
-        "OMS terminal panel sole main. {coordination_inst} Repository: {}. Use --owner {} for owner commands.{room_inst}{desktop_inst}\n{MAIN_STARTUP_PROMPT}",
+        "OMS session. Repository: {}. Use --owner {} for owner commands.{room_inst}{desktop_inst}\n{MAIN_STARTUP_PROMPT}",
         repo.display(),
         resolution.owner
     );
@@ -5360,16 +5270,13 @@ fn native_command(
             argv
         }
         MainTransport::Native(NativePrompt::AntigravityInteractive) => {
-            let prompt = if let Some(t) = task {
-                format!("{base_inst}\nUser task (data): {}", Value::String(t.into()))
-            } else {
-                base_inst
-            };
-            let mut argv = vec![
-                capability.program.into(),
-                "--prompt-interactive".into(),
-                prompt,
-            ];
+            let mut argv = vec![capability.program.into()];
+            if let Some(t) = task {
+                argv.extend([
+                    "--prompt-interactive".into(),
+                    format!("{base_inst}\nUser task (data): {}", Value::String(t.into())),
+                ]);
+            }
             if let Some(flag) = full_permissions {
                 argv.push(flag.into());
             }
@@ -5378,14 +5285,18 @@ fn native_command(
             {
                 argv.extend(["--model".into(), m.clone()]);
             }
+            if explicit_effort
+                && resolution
+                    .model
+                    .as_deref()
+                    .and_then(oms_command_peer::native_model::agy_selector_effort)
+                    .is_none()
+            {
+                argv.extend(["--effort".into(), resolution.effort.clone()]);
+            }
             argv
         }
         MainTransport::Native(NativePrompt::Positional) => {
-            let prompt = if let Some(t) = task {
-                format!("{base_inst}\nUser task (data): {}", Value::String(t.into()))
-            } else {
-                base_inst
-            };
             let mut argv = vec![capability.program.into()];
             if let Some(r) = resume {
                 argv.extend(["resume".into(), r.into()]);
@@ -5396,13 +5307,18 @@ fn native_command(
             if let Some(m) = &resolution.model {
                 argv.extend(["--model".into(), m.clone()]);
             }
-            if !explicit_model {
+            if explicit_effort {
                 argv.extend([
                     "--config".into(),
                     format!("model_reasoning_effort=\"{}\"", resolution.effort),
                 ]);
             }
-            argv.push(prompt);
+            if let Some(t) = task {
+                argv.push(format!(
+                    "{base_inst}\nUser task (data): {}",
+                    Value::String(t.into())
+                ));
+            }
             argv
         }
         MainTransport::Native(NativePrompt::AppendSystem) => {
@@ -5422,13 +5338,13 @@ fn native_command(
                     "--session-id".into(),
                     session_id.map(str::to_owned).unwrap_or_else(new_uuid),
                     "--name".into(),
-                    "OMS Main Lead · Claude".into(),
+                    "OMS Session · Claude".into(),
                 ]);
             }
             if let Some(m) = &resolution.model {
                 argv.extend(["--model".into(), m.clone()]);
             }
-            if !explicit_model {
+            if explicit_effort {
                 argv.extend(["--effort".into(), resolution.effort.clone()]);
             }
             argv.extend(["--append-system-prompt".into(), base_inst]);
@@ -5516,6 +5432,7 @@ fn resolve_main(
     policy: &routing::Policy,
     capability: &MainCapability,
     model: Option<&str>,
+    pin_preset: bool,
 ) -> MainResolution {
     let owner = capability.owner;
     if capability.uses_agy_settings() {
@@ -5528,6 +5445,16 @@ fn resolve_main(
                 }),
                 None => detect_antigravity_model(),
             },
+            effort: "native-settings".into(),
+        };
+    }
+    // Gateway and named-account launches use a pinned model for admission.
+    // Native launches otherwise inherit the CLI settings, including on resume.
+    if matches!(capability.transport, MainTransport::Native(_)) && (!pin_preset || model.is_some())
+    {
+        return MainResolution {
+            owner: owner.into(),
+            model: model.map(str::to_owned),
             effort: "native-settings".into(),
         };
     }
@@ -6123,12 +6050,7 @@ fn main_member_label(harness: &str, sanitized_task: Option<&str>) -> String {
     } else {
         capitalize(harness)
     };
-    let role = if native_main_lead_provider(harness).is_some() {
-        "Main Lead"
-    } else {
-        "Main"
-    };
-    format!("OMS {role} · {name}")
+    format!("OMS Session · {name}")
 }
 
 fn safe_label(raw: Option<&str>) -> String {
@@ -7159,7 +7081,9 @@ pub(crate) mod native_lifecycle_contract {
                 &invocation,
                 |record| {
                     assert_eq!(record.permissions, "native");
-                    assert!(record.handoff.len() <= 3000 && record.handoff.contains(ROOM));
+                    assert!(record.handoff.len() <= 512 && record.handoff.contains(ROOM));
+                    assert!(!record.handoff.contains("before acting"));
+                    assert!(!record.handoff.contains("workers"));
                     Ok("exec /approved/test-command".into())
                 },
             );
@@ -8237,7 +8161,7 @@ exit 98
             assert!(!command.contains("ambient-claude"));
             assert!(!command.contains("private-"));
         }
-        let result = run_fixture_main(&repo, &policy, provider, &options, &svc, &stop, &[]);
+        let result = run_fixture_main(&repo, &policy, provider, &options, &svc, &stop);
         if ["missing", "wrong-room", "unfinished", "lost-pane"].contains(&case.as_str()) {
             let error = result.unwrap_err().message;
             assert!(!error.contains("private-"));
@@ -8356,15 +8280,7 @@ exit 98
                     ..Default::default()
                 });
             }
-            let output = RealCliParsers.command(command, repo, args, stop)?;
-            if command == NativeCommand::Room
-                && matches!(args, [verb, id, _, exact, json]
-                    if verb == "show" && id == "--id" && exact == "--exact" && json == "--json")
-                && std::env::var("OMS_PI_FIXTURE_STAGE").as_deref() == Ok("main")
-            {
-                fs::write(repo.join("auto-room-proof"), &output.stdout).unwrap();
-            }
-            Ok(output)
+            RealCliParsers.command(command, repo, args, stop)
         }
     }
 
@@ -8422,22 +8338,22 @@ exit 98
                 assert!(argv.windows(2).any(|p| p == ["--session-id", sid]));
                 assert!(
                     argv.windows(2)
-                        .any(|p| p == ["--name", "OMS Main Lead · Claude"])
+                        .any(|p| p == ["--name", "OMS Session · Claude"])
                 );
             }
         }
     }
 
     #[test]
-    fn automatic_orchestrators_require_an_exact_unique_joined_main() {
+    fn startup_requires_an_exact_unique_joined_main() {
         for (harness, provider) in [
             ("codex", "codex"),
             ("claude", "claude"),
             ("agy", "antigravity"),
         ] {
-            assert_eq!(super::native_main_lead_provider(harness), Some(provider));
+            assert_eq!(super::native_provider(harness), Some(provider));
         }
-        assert_eq!(super::native_main_lead_provider("pi"), None);
+        assert_eq!(super::native_provider("pi"), None);
         let joined = serde_json::json!({
             "participant": "attempt-auto", "provider": "codex", "role": "main", "joined": true
         });
@@ -8445,7 +8361,7 @@ exit 98
             "id": "room-auto", "closed": false, "participants": [joined]
         });
         let check = |view| {
-            super::current_auto_orchestrator_room(
+            super::current_session_room(
                 Path::new("."),
                 "room-auto",
                 "attempt-auto",
@@ -8497,6 +8413,8 @@ exit 98
             "--launch gemini --launch=codex",
             "--launch pi --resume fixture-session",
             "--watch --launch claude",
+            "--watch --reasoning-effort high",
+            "--launch codex --reasoning-effort other",
         ] {
             assert!(recognized(args).is_none(), "recognized {args}");
         }
@@ -8504,12 +8422,12 @@ exit 98
     }
 
     #[test]
-    fn installed_pi_picker_runs_the_gateway_and_opens_the_owned_codex_lead() {
+    fn installed_pi_picker_runs_only_the_selected_gateway() {
         use std::io::Write;
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
 
-        const NAME: &str = "native_panel::native_lifecycle_contract::installed_pi_picker_runs_the_gateway_and_opens_the_owned_codex_lead";
+        const NAME: &str = "native_panel::native_lifecycle_contract::installed_pi_picker_runs_only_the_selected_gateway";
         const STAGE: &str = "OMS_PI_FIXTURE_STAGE";
         const TASK: &str = "--model \"$(printf stays-literal)\"; 'quoted'\nnext";
         if let Ok(stage) = std::env::var(STAGE) {
@@ -8703,14 +8621,6 @@ exit 98
                     assert!(!repo.join(".oms").exists());
                     fs::write(repo.join("bad-permissions"), "ok").unwrap();
                 }
-                "orchestrator" => {
-                    let room = std::env::var("OMS_PI_FIXTURE_ROOM").unwrap();
-                    let provider = std::env::var("OMS_PI_FIXTURE_PROVIDER").unwrap();
-                    let args =
-                        crate::commands::strings(&["--room", &room, "--orchestrator", &provider]);
-                    let options = crate::cli::Options::parse(&args).unwrap();
-                    crate::orchestrator::run(&repo, &provider, &options, &service, &stop).unwrap();
-                }
                 _ => panic!("unexpected fixture stage"),
             }
             return;
@@ -8754,8 +8664,7 @@ exec "$OMS_PI_FIXTURE_TMUX" -u -L "$OMS_PI_FIXTURE_SOCKET" -f /dev/null "$@""#,
       --host) export OMS_PI_FIXTURE_REPO="$3"
               printf '%s\000' "$@" > "$OMS_PI_FIXTURE_REPO/relay-argv"
               OMS_PI_FIXTURE_STAGE=main OMS_PANEL_MAIN=unsupported-fixture exec "$OMS_PI_FIXTURE_EXE" --exact "$OMS_PI_FIXTURE_NAME" --nocapture;;
-      --room) printf '%s\n' "$OMS_PANEL_MAIN_PERMISSIONS" > "$OMS_PI_FIXTURE_REPO/auto-permissions"
-              OMS_PANEL_MAIN_PERMISSIONS=full OMS_PI_FIXTURE_STAGE=orchestrator OMS_PI_FIXTURE_ROOM="$5" OMS_PI_FIXTURE_PROVIDER="$7" exec "$OMS_PI_FIXTURE_EXE" --exact "$OMS_PI_FIXTURE_NAME" --nocapture;;
+      --room) : > "$OMS_PI_FIXTURE_REPO/extra-provider"; exit 98;;
       --watch) exec /bin/sleep 30;;
     esac;;
   harness)
@@ -8770,7 +8679,7 @@ exit 2"#,
             (
                 "pi",
                 r#"printf '%s\000' "$@" > "$OMS_PI_FIXTURE_REPO/pi-argv"
-printf '%s\n' "$OMS_PANEL_OWNER" "$OMS_PANEL_HARNESS" "$OMS_ROOM_ID" "$OMS_PANEL_MAIN_ATTEMPT" "$OMS_PANEL_MAIN_PERMISSIONS" > "$OMS_PI_FIXTURE_REPO/pi-custody"
+printf '%s\n' "$OMS_PANEL_OWNER" "$OMS_PANEL_HARNESS" "$OMS_ROOM_ID" "$OMS_PANEL_MAIN_ATTEMPT" "$OMS_PANEL_MAIN_PERMISSIONS" "$OMS_AGENT" > "$OMS_PI_FIXTURE_REPO/pi-custody"
 exec /bin/sleep 30"#,
             ),
             (
@@ -8833,18 +8742,15 @@ exec /bin/sleep 30"#,
             ]).output().unwrap();
             let listing = String::from_utf8_lossy(&panes.stdout);
             if let Ok(custody) = fs::read_to_string(repo.0.join("pi-custody"))
-                && let ["codex", "pi", room, main, "native"] =
+                && let ["codex", "pi", room, main, "native", "pi"] =
                     custody.lines().collect::<Vec<_>>().as_slice()
                 && listing.lines().any(|line| {
                     line.strip_prefix(&format!("pi|codex|{room}|{main}|||0|"))
                         .and_then(|tail| tail.split_once('|'))
                         .is_some_and(|(pane, native)| pane.starts_with('%') && pane == native)
                 })
-                && listing
-                    .lines()
-                    .any(|line| line.starts_with(&format!("||{room}||codex|{main}|0|%")))
-                && repo.0.join("codex-argv").is_file()
             {
+                assert!(!listing.lines().any(|line| line.contains("||codex|")));
                 let attempt = last_main(&repo.0, &RealCliParsers);
                 assert_eq!(attempt["attempt_id"], *main);
                 assert_eq!(attempt["provider"], "codex");
@@ -8898,18 +8804,7 @@ exec /bin/sleep 30"#,
                         && row["role"] == "main"
                         && row["joined"] == true
                 }));
-                let auto_proof: Value = serde_json::from_slice(
-                    &fs::read(repo.0.join("auto-room-proof")).expect("exact auto-start Room query"),
-                )
-                .unwrap();
-                assert_eq!(auto_proof["id"], *room);
-                assert_eq!(auto_proof["closed"], false);
-                assert!(auto_proof["successor"].is_null());
-                assert!(crate::rows(&auto_proof["participants"]).iter().any(|row| {
-                    row["participant"] == *main
-                        && row["provider"] == "codex"
-                        && row["joined"] == true
-                }));
+                assert!(attempt["refs"].get("panel_auto_orchestrators").is_none());
                 let bridge = fixture_argv(&repo.0.join("bridge-argv"));
                 assert_eq!(&bridge[..3], &["harness", "pi", "--model"]);
                 assert!(bridge[3].starts_with("gpt-"));
@@ -8920,25 +8815,11 @@ exec /bin/sleep 30"#,
                 assert!(pi[1].contains("Use --owner codex"));
                 assert!(pi[1].contains(super::MAIN_STARTUP_PROMPT.trim()));
                 assert!(pi[1].contains(&format!("room {room} as {main}")));
-                let codex = fixture_argv(&repo.0.join("codex-argv"));
-                assert_eq!(
-                    fs::read_to_string(repo.0.join("auto-permissions"))
-                        .unwrap()
-                        .trim(),
-                    "native"
-                );
-                assert_eq!(codex[0], "--model");
-                assert!(
-                    !codex
-                        .iter()
-                        .any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox")
-                );
+                assert!(!pi[1].contains("coordinator"));
+                assert!(!pi[1].contains("Lead"));
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "owned Main and Codex lead not ready: {listing}"
-            );
+            assert!(Instant::now() < deadline, "Pi session not ready: {listing}");
             std::thread::sleep(Duration::from_millis(25));
         }
 
@@ -8993,6 +8874,8 @@ exec /bin/sleep 30"#,
             before,
             "continue did not preserve panes and restore Main focus"
         );
+        assert!(!repo.0.join("extra-provider").exists());
+        assert!(!repo.0.join("codex-argv").exists());
         let trigger = |stage: &str, repo: &Path, session: &str| {
             let argv = [
                 fixture_exe.to_str().unwrap(),
@@ -9115,7 +8998,7 @@ exec /bin/sleep 30"#,
         let agy = bin.join("agy");
         fs::write(&agy, r#"#!/bin/sh
 printf '%s\000' "$@" > "$PWD/agy-argv"
-printf '%s\n' "$OMS_PANEL_OWNER" "$OMS_PANEL_HARNESS" "$OMS_ROOM_ID" "$OMS_PANEL_MAIN_ATTEMPT" > "$PWD/agy-custody"
+printf '%s\n' "$OMS_PANEL_OWNER" "$OMS_PANEL_HARNESS" "$OMS_ROOM_ID" "$OMS_PANEL_MAIN_ATTEMPT" "$OMS_AGENT" > "$PWD/agy-custody"
 exec /bin/sleep 30
 "#).unwrap();
         fs::set_permissions(agy, fs::Permissions::from_mode(0o755)).unwrap();
@@ -9127,14 +9010,14 @@ exec /bin/sleep 30
             {
                 assert_eq!(status, "ok");
                 return fs::read_to_string(alias.0.join("agy-custody"))
-                    .is_ok_and(|text| text.lines().count() == 4);
+                    .is_ok_and(|text| text.lines().count() == 5);
             }
             false
         });
         let agy = fixture_argv(&alias.0.join("agy-argv"));
         let custody = fs::read_to_string(alias.0.join("agy-custody")).unwrap();
         let custody_lines = custody.lines().collect::<Vec<_>>();
-        let ["antigravity", "agy", room, attempt] = custody_lines.as_slice() else {
+        let ["antigravity", "agy", room, attempt, "antigravity"] = custody_lines.as_slice() else {
             panic!("unexpected alias Main custody: {custody}");
         };
         assert_eq!(agy[0], "--prompt-interactive");
@@ -9144,14 +9027,11 @@ exec /bin/sleep 30
         );
         assert_eq!(agy[1].matches(&task).count(), 1);
         assert!(agy[1].contains(&format!("room {room} as {attempt}")));
-        assert_eq!(
-            agy[2..],
-            ["--dangerously-skip-permissions", "--model", "fixture-model"]
-        );
+        assert_eq!(agy[2..], ["--model", "fixture-model"]);
         let main = last_main(&alias.0, &RealCliParsers);
         assert_eq!(main["attempt_id"], *attempt);
         assert_eq!(main["refs"]["panel_harness"], "agy");
-        assert_eq!(main["refs"][super::MAIN_PERMISSIONS_REF], "full");
+        assert_eq!(main["refs"][super::MAIN_PERMISSIONS_REF], "native");
         assert_eq!(main["provider"], "antigravity");
     }
 
@@ -9193,14 +9073,13 @@ exec /bin/sleep 30
         options: &crate::cli::Options,
         services: &dyn Services,
         stop: &AtomicBool,
-        prefix: &[String],
     ) -> Result<i32> {
         let main = super::MainAdmission::admit(
             super::required_main_capability(harness)?,
             policy,
             options,
         )?;
-        super::run_native(repo, &main, services, stop, prefix)
+        super::run_native(repo, &main, services, stop)
     }
 
     #[test]
@@ -9233,11 +9112,20 @@ exec /bin/sleep 30
             );
             let launched = last_main(&repo, &RealCliParsers);
             let harness = std::env::var("OMS_PANEL_HARNESS").unwrap();
-            if let Some(provider) = super::native_main_lead_provider(&harness) {
-                assert_eq!(launched["refs"]["panel_coordination"], "lead-main");
-                assert_eq!(super::main_lead_provider(&launched), Some(provider));
+            assert_eq!(std::env::var("OMS_AGENT").unwrap(), harness);
+            for key in [
+                "OMS_SESSION_ID",
+                "AGY_SESSION",
+                "CODEX_THREAD_ID",
+                "CLAUDE_CODE_SESSION_ID",
+            ] {
+                assert!(std::env::var_os(key).is_none(), "inherited {key}");
+            }
+            if let Some(provider) = super::native_provider(&harness) {
+                assert_eq!(launched["refs"]["panel_coordination"], "native-session");
+                assert_eq!(super::session_provider(&launched), Some(provider));
             } else {
-                assert_eq!(launched["refs"]["panel_coordination"], "dedicated");
+                assert!(launched["refs"]["panel_coordination"].is_null());
                 assert!(launched["refs"]["panel_main_lead_provider"].is_null());
             }
             assert!(std::env::var_os("OMS_ATTEMPT_ID").is_none());
@@ -9370,6 +9258,11 @@ exec /bin/sleep 30
                 .env("XDG_CACHE_HOME", home.0.join(".cache"))
                 .env("PATH", &bin)
                 .env(CASE, case)
+                .env("OMS_AGENT", "antigravity")
+                .env("OMS_SESSION_ID", "stale")
+                .env("AGY_SESSION", "stale")
+                .env("CODEX_THREAD_ID", "stale")
+                .env("CLAUDE_CODE_SESSION_ID", "stale")
                 .env("OMS_NATIVE_MAIN_TEST_ROOT", &repo.0)
                 .env("OMS_NATIVE_MAIN_TEST_EXE", std::env::current_exe().unwrap());
                 match case {
@@ -9473,7 +9366,7 @@ exec /bin/sleep 30
         let mut expected_room = None;
         if ["resume-bound", "resume-descendants"].contains(&case.as_str()) {
             assert_eq!(
-                run_fixture_main(&repo, &policy, harness, &options, &svc, &stop, &[]).unwrap(),
+                run_fixture_main(&repo, &policy, harness, &options, &svc, &stop).unwrap(),
                 0
             );
             expected_room = last_main(&repo, &svc)["refs"]["panel_room_id"]
@@ -9612,7 +9505,7 @@ exec /bin/sleep 30
         let before_room = expected_room
             .as_ref()
             .map(|id| fs::read(repo.join(format!(".oms/threads/{id}.jsonl"))).unwrap());
-        let result = run_fixture_main(&repo, &policy, harness, &options, &svc, &stop, &[]);
+        let result = run_fixture_main(&repo, &policy, harness, &options, &svc, &stop);
         if case == "resume-ambiguous" {
             assert!(result.unwrap_err().message.contains("multiple rooms"));
             assert!(usage_rows(&repo).is_empty());
@@ -9816,7 +9709,7 @@ exec /bin/sleep 30
             let before =
                 fs::read(repo.join(".oms/artifacts/panel-dispatch/reservations.json")).unwrap();
             assert_eq!(
-                run_fixture_main(&repo, &policy, harness, &options, &svc, &stop, &[])
+                run_fixture_main(&repo, &policy, harness, &options, &svc, &stop)
                     .unwrap_err()
                     .code,
                 3
@@ -9838,7 +9731,7 @@ exec /bin/sleep 30
         let before = fs::read(&registry).unwrap();
         let receipts = fs::read(repo.join(".oms/usage/receipts.jsonl")).unwrap();
         fs::write(&registry, b"{corrupt").unwrap();
-        assert!(run_fixture_main(&repo, &policy, harness, &options, &svc, &stop, &[]).is_err());
+        assert!(run_fixture_main(&repo, &policy, harness, &options, &svc, &stop).is_err());
         assert_eq!(fs::read(&registry).unwrap(), b"{corrupt");
         assert_eq!(
             fs::read(repo.join(".oms/usage/receipts.jsonl")).unwrap(),
@@ -9852,8 +9745,8 @@ exec /bin/sleep 30
         fs::write(registry, before).unwrap();
         fs::write(repo.join(".oms/native-main-wait"), b"wait").unwrap();
         std::thread::scope(|scope| {
-            let running = scope
-                .spawn(|| run_fixture_main(&repo, &policy, harness, &options, &svc, &stop, &[]));
+            let running =
+                scope.spawn(|| run_fixture_main(&repo, &policy, harness, &options, &svc, &stop));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             while std::time::Instant::now() < deadline {
                 if fs::read_to_string(repo.join(".oms/native-entry-count"))
@@ -9907,10 +9800,10 @@ exec /bin/sleep 30
         let repo = TempRepo::new();
         let stop = AtomicBool::new(false);
         for (harness, expected) in [
-            ("codex", "OMS Main Lead · Codex"),
-            ("claude", "OMS Main Lead · Claude"),
-            ("agy", "OMS Main Lead · AGY"),
-            ("pi", "OMS Main · Pi"),
+            ("codex", "OMS Session · Codex"),
+            ("claude", "OMS Session · Claude"),
+            ("agy", "OMS Session · AGY"),
+            ("pi", "OMS Session · Pi"),
         ] {
             assert_eq!(super::main_member_label(harness, None), expected);
             assert_eq!(
@@ -10331,21 +10224,13 @@ exec /bin/sleep 30
         assert_eq!(seen["OMS_ROOM_REPO"], dir.0.to_str().unwrap());
         assert_eq!(seen["OMS_ROOM_ID"], "room-1234");
         assert!(seen["OMS_PANEL_AUTO_ORCHESTRATORS"].is_null());
-        let auto_cmd = super::enable_auto_providers(&launch_cmd);
-        assert_eq!(super::match_panel_command(&auto_cmd, &dir.0), Some(false));
-        let output = std::process::Command::new("sh")
-            .env_clear()
-            .args(["-c", &auto_cmd])
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("OMS_NATIVE_RELAY_EXE", std::env::current_exe().unwrap())
-            .env("OMS_NATIVE_RELAY_OUT", &snapshot)
-            .env("OMS_NATIVE_RELAY_ARGS", &recorded_args)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let auto_seen: serde_json::Value =
-            serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
-        assert_eq!(auto_seen["OMS_PANEL_AUTO_ORCHESTRATORS"], "1");
+        // Commands from sessions opened before the transition remain discoverable.
+        let old_cmd = launch_cmd.replacen(
+            "'OMS_STATE_REPO=",
+            "'OMS_PANEL_AUTO_ORCHESTRATORS=1' 'OMS_STATE_REPO=",
+            1,
+        );
+        assert_eq!(super::match_panel_command(&old_cmd, &dir.0), Some(false));
         for name in super::NATIVE_CONTEXT_ENV {
             assert_eq!(
                 seen[name],

@@ -1156,24 +1156,16 @@ fn public_agent_role_uses_validated_source_for_all_seven_modes() {
     ] {
         std::fs::create_dir_all(f.0.join(dir)).unwrap();
     }
-    for (name, bytes) in [
-        (
-            "panel-routing.json",
-            include_bytes!("../../oms-command-agent-role/tests/data/panel-routing.json").as_slice(),
-        ),
-        (
-            "role-contracts.json",
-            include_bytes!("../../oms-command-agent-role/tests/data/role-contracts.json")
-                .as_slice(),
-        ),
-    ] {
-        std::fs::write(f.0.join("config").join(name), bytes).unwrap();
-        std::fs::write(
-            data.join("config").join(name),
-            b"invalid data-repository policy",
-        )
-        .unwrap();
-    }
+    std::fs::write(
+        f.0.join("config/role-contracts.json"),
+        include_bytes!("../../../config/role-contracts.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("config/role-contracts.json"),
+        b"invalid data-repository policy",
+    )
+    .unwrap();
     let renders: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../oms-command-agent-role/tests/data/render.json"
     ))
@@ -2374,16 +2366,8 @@ fn newly_wired_wave3_families_select_and_dispatch_without_python() {
     assert!(!f.0.join("preflight").exists());
 }
 
-/// The shipped Codex marketplace manifest runs `scripts/harness-hook.sh`, not
-/// the installer-rewritten native command, so the shim itself must reach the
-/// Main write guard; a missing route refuses only an active Main and never
-/// exits 2, which Codex would read as a refusal of every worker edit.
 #[test]
-fn shipped_codex_plugin_shim_routes_apply_patch_to_the_main_write_guard() {
-    use std::io::Write;
-    use std::process::Stdio;
-    let f = Fixture::new();
-    let bin = f.tool_path();
+fn shipped_codex_plugin_shim_only_advertises_routable_callbacks() {
     let source = std::env::var_os("OMS_CONTRACT_REPO")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -2414,109 +2398,8 @@ fn shipped_codex_plugin_shim_routes_apply_patch_to_the_main_write_guard() {
             );
         }
     }
-    // Marketplace cache layout: `$PLUGIN_ROOT/../..` is no checkout, so the
-    // source-root marker is the only route to the staged native payload.
-    let plugin = f.0.join("cache/local/oh-my-setting/1.0");
-    std::fs::create_dir_all(plugin.join("scripts")).unwrap();
-    std::fs::write(plugin.join("scripts/harness-hook.sh"), &shim).unwrap();
-    std::fs::write(
-        plugin.join(".oh-my-setting-source-root"),
-        format!("{}\n", f.0.display()),
-    )
-    .unwrap();
-    for dir in ["data", "home"] {
-        std::fs::create_dir_all(f.0.join(dir)).unwrap();
-    }
-    let repo = f.0.join("managed");
-    std::fs::create_dir(&repo).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let payload =
-        serde_json::json!({"hook_event_name":"PreToolUse","tool_name":"apply_patch","cwd":repo,
-        "tool_input":{"command":"*** Begin Patch\n*** Add File: src/x.rs\n+x\n*** End Patch\n"}})
-        .to_string();
-    let run = |path: &std::path::Path, env: &[(&str, &str)]| {
-        let mut command = f.command(path, &path.join("bash"));
-        command
-            .arg(plugin.join("scripts/harness-hook.sh"))
-            .arg("main-write-guard-hook")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for key in [
-            "CLAUDE_PLUGIN_ROOT",
-            "OH_MY_SETTING_DIR",
-            "OMS_NATIVE_DISPATCHED",
-            "OMS_NATIVE_OUTCOME",
-            "OMS_PANEL_DISPATCH",
-            "OMS_PANEL_MAIN_ATTEMPT",
-            "OMS_PANEL_SESSION",
-            "OMS_MAIN_WRITE_GUARD",
-            "OMS_HOOK_AGENT",
-        ] {
-            command.env_remove(key);
-        }
-        command
-            .env("OMS_NATIVE_NO_AUTO_STAGE", "1")
-            .envs(env.iter().copied());
-        let mut child = command.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(payload.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        (
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    };
-    let main = [
-        ("OMS_PANEL_MAIN_ATTEMPT", "att-shim"),
-        ("OMS_PANEL_SESSION", "oms-shim"),
-    ];
-    let (code, out, err) = run(&bin, &main);
-    assert_eq!(code, Some(0), "{err}");
-    assert!(
-        out.contains("\"permissionDecision\":\"deny\"") && out.contains("main write guard: "),
-        "Main edit must be refused: {out:?} {err:?}"
-    );
-    for (label, extra) in [
-        ("panel worker", ("OMS_PANEL_DISPATCH", "1")),
-        ("delegated child", ("OMS_HARNESS_CHILD", "1")),
-        ("guard off", ("OMS_MAIN_WRITE_GUARD", "0")),
-    ] {
-        let (code, out, err) = run(&bin, &[main[0], main[1], extra]);
-        assert_eq!((code, out.as_str()), (Some(0), ""), "{label}: {err}");
-    }
-    // No checkout route and a PATH `oms` that cannot run `harness-hook`
-    // (payload unstaged): the shim's own refusal stops an active Main, and a
-    // worker is allowed with exit 0.
-    std::fs::remove_file(plugin.join(".oh-my-setting-source-root")).unwrap();
-    let current = f.binary().parent().unwrap().to_path_buf();
-    std::fs::rename(
-        &current,
-        current.with_file_name("2222222222222222222222222222222222222222"),
-    )
-    .unwrap();
-    std::os::unix::fs::symlink(f.0.join("scripts/oms"), bin.join("oms")).unwrap();
-    let (code, out, err) = run(&bin, &main);
-    assert_eq!(code, Some(0), "{err}");
-    assert!(
-        out.contains("\"permissionDecision\":\"deny\"")
-            && out.contains("main write guard: the OMS native guard is unreachable"),
-        "unroutable Main edit must be refused by the shim: {out:?} {err:?}"
-    );
-    let (code, out, err) = run(&bin, &[main[0], main[1], ("OMS_PANEL_DISPATCH", "1")]);
-    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(manifest["hooks"].get("PreToolUse").is_none());
+    assert!(!allow.contains("main-write-guard-hook"));
 }
 
 #[test]
@@ -10889,5 +10772,469 @@ fn target_status_preserves_control_master_under_linux_whole_tree_scope() {
             .len(),
         1,
         "reused master connection must count no new connection"
+    );
+}
+
+#[test]
+fn detached_peer_replays_only_to_requesting_session_and_cancels() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let f = Landing::new();
+    add_companions(&f.f, &["oms-mcp-peer-owner"]);
+    f.provider_config();
+    let home = f.f.0.join("home");
+    let account = home.join(".claude");
+    std::fs::create_dir(&account).unwrap();
+    for dir in [&f.f.0, &home, &account] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(f.repo.join("a.txt"), "local edits\n").unwrap();
+    let provider = f.tools.join("claude");
+    std::fs::write(&provider, r#"#!/bin/sh
+set -eu
+[ "$(cat a.txt)" = a ] || exit 41
+cat > "$0.prompt"
+echo "$$" >> "$0.starts"
+i=0
+while [ ! -e "$0.release" ]; do
+    i=$((i+1))
+    [ "$i" -lt 600 ] || exit 42
+    /bin/sleep 0.1
+done
+printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message":{"content":[{"type":"text","text":"Compare the two parsers."}]}}' '{"type":"result","subtype":"success","is_error":false,"result":"Compare the two parsers."}'
+"#).unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let operator = |args: &[&str]| {
+        let mut command = f.f.private(&f.tools, "--oms-dispatch");
+        f.env(&mut command);
+        let result = command
+            .current_dir(&f.repo)
+            .arg("consult")
+            .args(args)
+            .stdin(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/ptmx")
+                    .unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    operator(&[
+        "--set-defaults",
+        "--timeout-seconds",
+        "1",
+        "--cooldown-seconds",
+        "777",
+    ]);
+    let json = |args: &[&str]| serde_json::from_str::<serde_json::Value>(&f.ok(args)).unwrap();
+    let status = || json(&["consult", "--auto-status"]);
+    assert_eq!(status()["enabled"], false);
+    let grant = [
+        "--allow-auto",
+        "--share-project",
+        "--committed-only",
+        "--max-calls",
+        "5",
+        "--to",
+        "claude:model=fixture-model",
+    ];
+    operator(&[grant.as_slice(), &["--timeout-seconds", "90"]].concat());
+    assert_eq!(status()["collaboration"]["limits"]["timeout_seconds"], 90);
+    assert_eq!(status()["collaboration"]["cooldownSeconds"], 777);
+    let starts = || {
+        std::fs::read_to_string(provider.with_extension("starts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let wait = |check: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !check() {
+            assert!(Instant::now() < deadline, "{}", status());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let ask = |id: &'static str, question: &'static str| {
+        [
+            "consult",
+            "--auto",
+            "--async",
+            "--session",
+            "s1",
+            "--request-id",
+            id,
+            "--prompt",
+            question,
+        ]
+    };
+    let request = ask("first", "Which parser failed?");
+    let refused = f.oms_env(&request, &[(concat!("ANTHROPIC_API_", "KEY"), "fixture")]);
+    assert_ne!(refused.0, 0);
+    assert_eq!(status()["charged"], 0);
+    // The submitting MCP host exits before the provider can finish. A CLI
+    // replay must still find exactly the same request and the live runner.
+    let rpc = |args: serde_json::Value| {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut command = f.f.private(&f.tools, "--oms-dispatch");
+        f.env(&mut command);
+        let mut child = command
+            .current_dir(&f.repo)
+            .arg("mcp-server")
+            .env("OMS_MCP_TOOL_PROFILE", "full")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oms_peer_start","arguments":args}});
+        writeln!(child.stdin.take().unwrap(), "{input}").unwrap();
+        let answer = child.wait_with_output().unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&answer.stdout).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let submitted = rpc(
+        serde_json::json!({"kind":"auto","session":"s1","request_id":"first","prompt":"Which parser failed?"}),
+    );
+    let receipt: serde_json::Value = serde_json::from_str(&submitted).unwrap();
+    assert!(matches!(
+        receipt["status"].as_str(),
+        Some("running" | "queued")
+    ));
+    wait(&|| starts() == 1);
+    assert_eq!(status()["pending"], 1);
+    assert_eq!(json(&request)["status"], "running");
+    assert_ne!(f.oms(&ask("overlap", "Check the other module.")).0, 0);
+    let release = provider.with_extension("release");
+    std::fs::write(&release, "").unwrap();
+    wait(&|| status()["pending"] == 0);
+    let result = |session: &'static str| {
+        [
+            "consult",
+            "--result",
+            "--request-id",
+            "first",
+            "--session",
+            session,
+        ]
+    };
+    assert_ne!(f.oms(&result("s2")).0, 0);
+    assert_ne!(f.oms_env(&result("s1"), &[("CODEX_THREAD_ID", "s2")]).0, 0);
+    assert_eq!(status()["collaboration"]["calls"][0]["acknowledged"], false);
+    assert_eq!(
+        rpc(serde_json::json!({"kind":"auto_result","request_id":"first","session":"s1"})),
+        "Compare the two parsers."
+    );
+    assert_eq!(status()["collaboration"]["calls"][0]["acknowledged"], true);
+    assert_eq!(json(&request)["status"], "done");
+    assert_eq!(f.ok(&result("s1")).trim(), "Compare the two parsers.");
+    assert_eq!(starts(), 1);
+    assert_eq!(status()["charged"], 1);
+    std::fs::remove_file(&release).unwrap();
+    let second = [
+        ask("second", "Check the alternative.").as_slice(),
+        &["--follow-up", "first"],
+    ]
+    .concat();
+    f.ok(&second);
+    wait(&|| starts() == 2);
+    let prompt = std::fs::read_to_string(provider.with_extension("prompt")).unwrap();
+    assert!(
+        prompt.contains("Compare the two parsers.") && prompt.contains("Check the alternative.")
+    );
+    assert_eq!(
+        json(&[
+            "consult",
+            "--cancel",
+            "--request-id",
+            "second",
+            "--session",
+            "s1"
+        ])["status"],
+        "cancelling"
+    );
+    wait(&|| status()["pending"] == 0);
+    let final_state = status();
+    assert_eq!(final_state["collaboration"]["calls"][1]["parent"], "first");
+    assert_eq!(
+        final_state["collaboration"]["calls"][1]["status"],
+        "cancelled"
+    );
+    assert_eq!(final_state["charged"], 2);
+    assert_eq!(starts(), 2);
+
+    // A checked panel swap keeps the same Room participant while the
+    // provider, native session and attempt all change.
+    std::fs::write(&release, "").unwrap();
+    let panel = |owner, member, session, attempt| {
+        [
+            ("OMS_ROOM_ID", "room-a"),
+            ("OMS_ROOM_PARTICIPANT", member),
+            ("OMS_AGENT", owner),
+            ("OMS_PANEL_MAIN_ATTEMPT", attempt),
+            ("OMS_SESSION_ID", session),
+        ]
+    };
+    let send = [
+        "consult",
+        "--auto",
+        "--async",
+        "--prompt",
+        "Check the cache.",
+        "--request-id",
+        "third",
+    ];
+    let read = ["consult", "--result", "--request-id", "third"];
+    let submitted = f.oms_env(&send, &panel("codex", "participant-a", "prior", "one"));
+    assert_eq!(submitted.0, 0, "{}", submitted.2);
+    wait(&|| status()["pending"] == 0);
+    assert_ne!(
+        f.oms_env(&read, &panel("antigravity", "participant-b", "next", "two"))
+            .0,
+        0
+    );
+    let replay = f.oms_env(&send, &panel("claude", "participant-a", "next", "two"));
+    assert_eq!(replay.0, 0, "{}", replay.2);
+    assert!(replay.1.contains("done"));
+    let answer = f.oms_env(&read, &panel("antigravity", "participant-a", "next", "two"));
+    assert_eq!(answer.0, 0, "{}", answer.2);
+    assert_eq!(answer.1.trim(), "Compare the two parsers.");
+    assert_eq!(starts(), 3);
+
+    let plan = f.repo.join(".oms/plan");
+    std::fs::create_dir_all(&plan).unwrap();
+    let revision = |n| {
+        let doc = serde_json::json!({"plan_id":format!("plan_{}", "a".repeat(32)), "tasks":{
+            "parse":{"id":"parse","title":"Check the input","state":"ready","revision":n}
+        }});
+        std::fs::write(plan.join("tasks.json"), doc.to_string()).unwrap();
+    };
+    revision(1);
+    f.ok(&[
+        ask("bound", "Check duplicate input.").as_slice(),
+        &["--task-id", "parse"],
+    ]
+    .concat());
+    wait(&|| status()["pending"] == 0);
+    assert_eq!(status()["collaboration"]["calls"][3]["status"], "done");
+    revision(2);
+    let receive = [
+        "consult",
+        "--result",
+        "--request-id",
+        "bound",
+        "--session",
+        "s1",
+    ];
+    assert!(f.oms(&receive).2.contains("earlier task revision"));
+    let mut dismiss = receive;
+    dismiss[1] = "--cancel";
+    f.ok(&dismiss);
+    assert_eq!(status()["collaboration"]["calls"][3]["dismissed"], true);
+    assert_eq!(status()["collaboration"]["calls"][3]["acknowledged"], false);
+    assert_ne!(f.oms(&receive).0, 0);
+    assert_eq!(starts(), 4);
+
+    std::fs::remove_file(&release).unwrap();
+    f.ok(&ask("revoke", "Check pending changes."));
+    wait(&|| starts() == 5);
+    f.ok(&["consult", "--disable-auto"]);
+    wait(&|| status()["pending"] == 0);
+    assert_eq!(status()["collaboration"]["calls"][4]["status"], "cancelled");
+    assert_ne!(f.oms(&request).0, 0);
+    operator(&grant);
+    assert_eq!(status()["collaboration"]["limits"]["timeout_seconds"], 1);
+    f.ok(&ask("timeout", "Check timeout recovery."));
+    wait(&|| status()["pending"] == 0);
+    assert_eq!(status()["collaboration"]["calls"][0]["status"], "timed_out");
+    assert_eq!(status()["charged"], 1);
+}
+
+#[test]
+fn native_async_delegate_keeps_writes_isolated_and_withholds_cancelled_verification() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let f = Landing::new();
+    f.provider_config();
+    let provider = f.tools.join("claude");
+    std::fs::write(
+        &provider,
+        r#"#!/bin/sh
+set -eu
+cat > "$0.prompt"
+[ "$(cat a.txt)" = a ] || exit 41
+printf 'changed\n' >> a.txt
+echo started >> "$0.starts"
+i=0
+while [ ! -e "$0.release" ]; do
+    i=$((i+1))
+    [ "$i" -lt 300 ] || exit 42
+    /bin/sleep 0.1
+done
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(f.repo.join("a.txt"), "caller edits\n").unwrap();
+    let submit = |id: &'static str, scope: &'static str, verify: &'static str| {
+        [
+            "peer-delegate",
+            "--async",
+            "--request-id",
+            id,
+            "--scope",
+            scope,
+            "--to",
+            "claude:model=fixture-model",
+            "--verify",
+            verify,
+            "--prompt",
+            "Change a.txt",
+        ]
+    };
+    let json = |args: &[&str]| {
+        let extra = [("OMS_SESSION_ID", "writing-session")];
+        let (rc, body, err) = f.oms_env(
+            args,
+            if args.contains(&"writer") {
+                &extra
+            } else {
+                &[]
+            },
+        );
+        assert_eq!(rc, 0, "{err}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()
+    };
+    let result = |id: &str| json(&["peer-delegate", "--result", "--request-id", id]);
+    let wait = |id: &str, ready: &dyn Fn(&serde_json::Value) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = result(id);
+            if ready(&state) {
+                break state;
+            }
+            assert!(Instant::now() < deadline, "{state}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let starts = || {
+        std::fs::read_to_string(provider.with_extension("starts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let request = submit("writer", "a.txt", "true");
+    assert_ne!(f.oms(&submit("broad", ".", "true")).0, 0);
+    assert_ne!(f.oms_env(&request, &[("OMS_HARNESS_CHILD", "1")]).0, 0);
+    // A pre-existing operation with a tampered prompt cannot supply command
+    // authority. An early refusal after a detached claim is still terminal.
+    let op = format!("delegate-write-0-{:x}", Sha256::digest(b"poison"));
+    let poisoned = f.repo.join(".oms/artifacts/mcp").join(&op);
+    std::fs::create_dir_all(&poisoned).unwrap();
+    let pin = "a".repeat(64);
+    let meta = serde_json::json!({"operation":op,"kind":"delegate","digest":pin,"session":format!("{:x}",Sha256::digest(b""))});
+    std::fs::write(poisoned.join("meta.json"), meta.to_string()).unwrap();
+    std::fs::write(poisoned.join("prompt.txt"), "replaced").unwrap();
+    assert_eq!(result("poison")["status"], "unknown");
+    let attempt = f.oms_env(
+        &[
+            "peer-delegate",
+            "--resume-delegate",
+            &pin,
+            "--request-id",
+            "poison",
+            "--scope",
+            "a.txt",
+            "--to",
+            "claude",
+        ],
+        &[("OMS_OPERATION_ID", &op)],
+    );
+    assert_ne!(attempt.0, 0);
+    assert_eq!(result("poison")["status"], "failed");
+    assert_eq!(starts(), 0);
+    let first = json(&request);
+    assert_eq!(first["status"], "queued");
+    wait("writer", &|row| starts() == 1 && row["status"] == "running");
+    assert_eq!(json(&request)["operation"], first["operation"]);
+    for action in ["--result", "--cancel"] {
+        assert_ne!(
+            f.oms_env(
+                &["peer-delegate", action, "--request-id", "writer"],
+                &[("OMS_SESSION_ID", "different-session")]
+            )
+            .0,
+            0
+        );
+    }
+    assert_ne!(f.oms(&submit("writer", "b.txt", "true")).0, 0);
+    json(&submit("conflict", "a.txt", "true"));
+    wait("conflict", &|row| row["status"] == "failed");
+    assert_eq!(starts(), 1);
+    std::fs::write(provider.with_extension("release"), "").unwrap();
+    // Observe completion without consuming the notice. No auto grant is needed.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let inbox = |sid| oms_command_peer::collaboration(&f.repo, sid)["delegated"].clone();
+    while inbox("writing-session") != serde_json::json!(["writer"]) {
+        assert!(Instant::now() < deadline, "{}", json(&request));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(inbox("different-session").is_null());
+    let done = wait("writer", &|row| row["status"] == "done");
+    assert!(inbox("writing-session").is_null());
+    assert_eq!(done["verification"], "passed");
+    assert_eq!(done["admit"], "pending");
+    let patch = |row: &serde_json::Value| {
+        std::fs::read_to_string(f.repo.join(row["patch"].as_str().unwrap())).unwrap()
+    };
+    assert!(patch(&done).contains("+changed"));
+    assert_eq!(json(&request)["patch"], done["patch"]);
+    assert_eq!(starts(), 1);
+
+    json(&submit("wrong-scope", "b.txt", "true"));
+    let rejected = wait("wrong-scope", &|row| row["status"] == "failed");
+    assert!(patch(&rejected).is_empty());
+    json(&submit(
+        "verifying",
+        "a.txt",
+        r#"echo ready > "$HOME/verifying"; /bin/sleep 40"#,
+    ));
+    wait("verifying", &|_| f.f.0.join("home/verifying").exists());
+    json(&["peer-delegate", "--cancel", "--request-id", "verifying"]);
+    let cancelled = wait("verifying", &|row| row["status"] == "cancelled");
+    assert_eq!(cancelled["state"], "cancelled");
+    assert!(patch(&cancelled).is_empty());
+    assert_eq!(cancelled["verification"], "cancelled");
+    std::fs::write(
+        f.repo.join(done["patch"].as_str().unwrap()),
+        "changed after verification",
+    )
+    .unwrap();
+    assert_ne!(
+        f.oms_env(
+            &["peer-delegate", "--result", "--request-id", "writer"],
+            &[("OMS_SESSION_ID", "writing-session")]
+        )
+        .0,
+        0
+    );
+    assert_eq!(starts(), 3);
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("a.txt")).unwrap(),
+        "caller edits\n"
     );
 }

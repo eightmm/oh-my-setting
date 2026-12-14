@@ -23,7 +23,7 @@ It covers startup, navigation, role routing, results, recovery and the contracts
 - [Reference](#shared-work-rooms-and-the-graph), [contract and verification](#contract-and-verification), and [recovery](#salvaging-a-stopped-worker)
 
 Run `oms` in a terminal to open the control panel. Native Claude Code, Codex, Agy or Pi keeps
-the conversation pane; the OMS sidebar shows recorded main, advisor and worker activity.
+the conversation pane. The OMS sidebar shows recorded sessions, tasks and peer activity.
 `oms --help` and bare `oms` with redirected input/output retain command help. The panel
 uses existing OMS state, authentication and front doors. Without `--repo`, the panel
 resolves the current Git top-level and refuses a non-repository with exit 3; explicit
@@ -51,11 +51,11 @@ never read.
 
 ## Quick start
 
-1. Run `oms panel` from a Git checkout in a foreground terminal with tmux. For a fresh Main, choose an installed harness by number or press Enter for the first choice. A new native Main is also its provider's Lead; automatic startup opens only other installed providers. Pi keeps its dedicated Main topology. For a verified running Main, Enter selects **Continue current Main**. Choose the Board option to focus the existing Board. Press `s` there to switch a verified managed Codex Main. Linux hosts with process verification also support assisted Claude switching. Run `oms panel --reopen` in the existing window to restore its Board without the picker.
-2. A landscape tmux window puts the board and its docked orchestrator on the left, with Overall Main on the right. A portrait window stacks the board, docked orchestrator and Overall Main in that order. See [Layout modes and resizing](#layout-modes-and-resizing).
+1. Run `oms panel` from a Git checkout in a foreground terminal with tmux. For a fresh Main, choose an installed harness by number or press Enter for the first choice. Only the selected harness starts. Main means the user-facing session that holds Room custody. It can edit and run checks directly. For a verified running Main, Enter selects **Continue current Main**. Choose the Board option to focus the existing Board. Press `s` there to switch a verified managed Codex Main. Linux hosts with process verification also support assisted Claude switching. Run `oms panel --reopen` in the existing window to restore its Board without the picker.
+2. A landscape tmux window puts the board and any docked peer pane on the left, with the Main session on the right. A portrait window stacks the board, optional peer pane and Main session in that order. See [Layout modes and resizing](#layout-modes-and-resizing).
 3. Weekly quota left sits directly below the Room title. Click the weekly line or press `w` for provider readings, sources and reset times. A dash means the Board has no verified reading. The header shows plan progress for work linked to the current Room.
 4. The control window's **Needs you** inbox lists failed or timed-out calls, calls or mains waiting for approval or input, unanswered broadcasts and patches awaiting admission. Select with arrows or a click; Enter opens the selected chat or result.
-5. The Board's **Direct work** section shows verified active calls assigned by the Overall Main. Click a call or select it and press Enter to open its available result or recent replies in the Board reader. `Tab` changes views, `g` or `t` opens Relationships, and `D` opens Call Detail. `Esc` closes the reader or backs out. See [Keys](#keys).
+5. The Board's **Direct work** section shows verified active calls assigned by the Main session. Click a call or select it and press Enter to open its available result or recent replies in the Board reader. `Tab` changes views, `g` or `t` opens Relationships, and `D` opens Call Detail. `Esc` closes the reader or backs out. See [Keys](#keys).
 6. At a main's exit prompt, `r` resumes or restarts in that pane and Enter closes the window. `F9` switches between chat and board; `F5` opens the control window, and from that window returns to the previous one; `F12` shows panel-wide keys.
 
 ```bash
@@ -111,46 +111,44 @@ prefix is selected by role (for example, `B` for builder and `W` for worker).
 
 ## Starting the sole main
 
-Panel mains carry the assigned goal through worker recovery, result inspection,
-integration, required checks and owner finalization. A worker's exit or review
-handoff is an intermediate step. The main continues actionable work within the
-user's scope, or records a concrete blocker and the next action. Publication
-still requires the user's authority; a local result can be completed first.
+Main is the session connected to the user and the Room. You can work there
+directly, including while a peer is busy. Only the selected CLI starts.
+OMS keeps a single Room owner for approvals, existing leases and recovery.
+Opening or switching sessions grants no additional publication rights.
+
+The Board and MCP App share a bounded view of recorded native sessions, recent
+peer calls and collaboration opportunities. Session models labeled `launch`
+describe the requested model. Provider-reported activity needs separate
+evidence. The Board shows recent calls and other sessions when space permits.
+See [native collaboration](NATIVE-COLLABORATION.md) to submit a background
+question and read the result from the originating session without a Plan.
 
 ### Provider orchestrator launch selection
 
-New native Codex, Claude and AGY sessions are Main Leads: one provider Lead holds
-the sole Main authority and keeps its existing Room, participant and attempt.
-Main delegates its own provider's work directly to OMS-managed Plan or role
-workers. Native children spawned directly by Main require host-proven leaf
-isolation that removes Main owner, Room participant, approval, lease and
-publication authority and enforces OMS child markers and assigned scope.
-The current Main native launch path does not establish that proof; a leaf-role
-prompt does not provide it. Use managed workers. Other provider Leads retain
-the child boundary established by their OMS launch. Canonical tasks still
-require the existing Plan claim, review and landing paths. Main responsibility
-never substitutes for independent review of the writer's work.
+Launch a native session and work directly. Other sessions, Plan tasks,
+role presets and external consultation are optional. A session acting as
+Main retains Room custody. Keep native children within host-enforced
+permissions. They receive no independent approval or publication authority.
+Existing assignments retain their original lease and independent review.
 
-Plain `--orchestrator PROVIDER --room ROOM` for this Main's own provider reuses
-Main; `--focus-orchestrator PROVIDER` focuses its existing pane. This reuse path
-rejects native Lead-input/result selectors and explicit account, model, effort or
-account-spread options. It does not send work into Main's own composer. Use its
-workers or the existing `plan-run` route for that work. Claude/AGY
+For native Codex, Claude or Agy, `--orchestrator PROVIDER --room ROOM`
+reuses the active session on the same provider. `--focus-orchestrator PROVIDER` focuses its existing pane. This reuse path rejects task input and account, model, effort or
+account-spread changes. Work directly in that session. For existing Plan tasks, Claude/AGY
 `--orchestrator PROVIDER --task-id ID` still selects managed Plan work before
 native input routing; Codex canonical work can use
 `oms plan-run --to codex --id ID`. An already recorded
-same-provider Lead retains its evidence and original controls. Unmarked sessions
-and gateway-backed Pi keep their earlier separate-session behavior; a normal
-fresh native launch records the new Main Lead topology. Main changes still use
+same-provider pane retains its evidence and original controls. An unmarked session
+or gateway-backed Pi can open a separate native provider session. Main changes use
 the explicit [checked swap](#swap-the-main), with no automatic election.
 
-Main can open another Codex, Claude, or Antigravity orchestrator in its Room.
+Use `--orchestrator` to open a separate Codex, Claude or Antigravity session.
 For a new provider session, `--model MODEL` requests a native model ID or alias,
-and `--reasoning-effort EFFORT` requests a native effort token. Omitting both
-uses the provider's existing launch settings. For example,
+and `--reasoning-effort EFFORT` requests an effort token. Omit either to inherit
+the corresponding CLI setting. A pinned account still requires admission for
+any explicitly requested model.
 
 ```bash
-# From a Claude or AGY Main Lead:
+# From a Claude or AGY session
 oms panel --orchestrator codex --room ROOM --model MODEL --reasoning-effort EFFORT
 ```
 
@@ -206,7 +204,7 @@ from the previous attempt.
 
 The replacement keeps the same Room participant, so ordinary Room worker
 results remain available in the [Results reader](#results-reader).
-Existing provider lead sessions stay open under their original Main attempt.
+Existing peer sessions keep their original attempt and ownership records.
 
 #### Quota and switching
 
@@ -367,7 +365,7 @@ Match the checkout, Room participant and lifecycle attempt before acting. The fo
 | Attach live | Choose **Continue current Main** in the tmux picker for any verified Main. | The panel matches the owned session, pane process, Room membership and live attempt. Opening the Board, focusing a pane or opening a chat supplies navigation only. Unverified inventory leaves native liveness and input receipt unknown. [Attach checks][panel-attach] |
 | Resume history | `oms panel --launch HARNESS --resume SESSION_ID` supports Codex and Claude. AGY and Pi refuse native resume. | A matching joined participant keeps its mail across a new attempt after its prior attempt ends. With no matching Room binding, prior membership is unproven. Conflicting bindings or incomplete ownership discovery block launch. [Resume and restart](#resume-and-restart) · [Harness support][panel-harnesses] |
 | Launch fresh | Use the startup picker or `oms panel --launch HARNESS` with an installed harness and a terminal. Outside workers, `--spawn-main HARNESS` can start any of the four in an existing managed tmux session. | The spawn receipt identifies the window, provider, owner and Room. Check the new attempt for activity. Another live Main or uncertain ownership blocks a fresh start. [Startup guards](#start-a-main-in-an-existing-panel) |
-| Send | `oms room send` addresses an enrolled participant of any provider. Outside a managed campaign, the Room’s current Main can use `oms panel --orchestrator PROVIDER --unbound --task TEXT` with a separate, verified idle tmux Lead (`codex`, `claude` or `antigravity`). | Match the Room message ID or the Lead turn and pane generation. A retained draft or cleared composer can leave delivery unknown. Inspect the original before another send. Main Lead reuse refuses task input. [Room commands](#room-commands) · [Lead input routing][panel-send] |
+| Send | `oms room send` addresses an enrolled participant of any provider. Outside a managed campaign, the Room’s current Main can use `oms panel --orchestrator PROVIDER --unbound --task TEXT` with a separate, verified idle tmux Lead (`codex`, `claude` or `antigravity`). | Match the Room message ID or the Lead turn and pane generation. A retained draft or cleared composer can leave delivery unknown. Inspect the original before another send. Reusing the current session refuses self-submission. [Room commands](#room-commands) · [Lead input routing][panel-send] |
 | Queue next | A parent uses `oms input add --mode next` for a distinct sender and recipient in an open Room, across providers. | The item and stable message ID identify a local draft. Delivery waits for its place in order and the caller’s explicit `oms input deliver ID --apply --at-boundary`. [Input queue](INPUT-QUEUE.md#preview-and-deliver) |
 | Steer | `oms input add --mode steer` uses the same Room binding. The parent sends current-task guidance with `oms input deliver ID --apply`. | The delivery receipt confirms the Room append. The recipient can read it at a safe point or poll. Its effect on an active native turn remains unknown. For uncertain delivery use `oms input reconcile ID`, which reads the original receipt without resending. [Delivery and reconciliation][panel-queue] |
 | Interrupt | Use the interrupt control offered by the foreground native client. For a Linux supervised argv job, the parent can request `oms panel job interrupt ID --generation N`. | Check the turn in that session. OMS has no common native turn-interrupt receipt. For a job, the running generation and live supervisor must match. A pending control request blocks another. [Job controls][panel-job-control] |
@@ -397,8 +395,8 @@ when no main is active. A click, or `n` then `1` (Claude), `2` (Pi) or `0` (Code
 sole main without leaving the current window. While a main is active or its lifecycle is
 unverified, the row explains the limit and offers no start targets. Startup is serialized;
 an invocation-scoped lease also prevents concurrent inline/Herdr/native main processes.
-Parallel tasks use workers, advisors and reviewers under this main. The panel
-does not start a second live main.
+The panel keeps one live Main for Room ownership. It can use native tools,
+subagents and optional peer calls in parallel within authorized scopes.
 
 To start a main in an empty existing panel without a terminal:
 
@@ -418,9 +416,8 @@ Fresh Claude mains receive a panel-generated UUID via `--session-id`, retained a
 attempt's `native_session` reference. Resumed Claude mains keep `--resume` and that
 reference, so restarting keeps the same room participant and unread mail. Resumed Claude
 mains pass `--system-prompt-snapshot off` so they rebuild their appended prompt instead
-of reusing the stored one; this needs Claude Code 2.1.257 or later. When supported by
-the installed Claude CLI, panel Claude mains also use `--autocompact 300000`. When
-supported, they pass `--disallowedTools=Agent` to route delegation through the panel.
+of reusing the stored one. This needs Claude Code 2.1.257 or later. Claude
+controls compaction and native subagents within its own permissions.
 
 After `/clear`, restart and explicit resume follow the participant's current bound
 session; the original join boundary and mailbox remain intact. Codex starts with its
@@ -465,9 +462,10 @@ current model cache; Pi permits recorded owners `codex` and `pi`, while `agy` us
 `antigravity`.
 
 A native Pi launch dry run reports the resolved owner and gateway argv.
-Fresh Agy mains use `agy --prompt-interactive` with the OMS bootstrap,
-room contract, unsettled lineage and task as initial user-message context. The task
-appears once as JSON data. This is user context, not system injection. Agy keeps its native model settings; only an explicit `--model` adds a model flag.
+Codex and Agy open an empty composer when no task was supplied. With
+`--task TEXT`, they receive one initial message containing the task as JSON
+data and short OMS context. Agy uses `--prompt-interactive` for that message.
+Only an explicit `--model` adds an Agy model flag.
 When `--model` is omitted, Agy main model identity resolves from `OMS_MODEL`,
 then `OMS_ANTIGRAVITY_SETTINGS` or the local Antigravity CLI `settings.json`
 (`model` string), normalizing display names (such as Gemini and Claude labels)
@@ -483,15 +481,13 @@ under the active `antigravity` main attempt so `render` surfaces `[agy:...]` row
 `PostToolUse` cancellations/errors or `Stop` transitions settle them in the panel state. Native
 tracking always returns an allow decision on `PreToolUse` and is skipped when
 `OH_MY_SETTING_AGY_HOOKS=0` or inside OMS worker subprocesses (`OMS_HARNESS_CHILD=1`).
-By default, new Claude and Agy Mains and orchestrators use
-`--dangerously-skip-permissions`, and new Codex Mains and orchestrators use
-`--dangerously-bypass-approvals-and-sandbox`. Set
-`OMS_PANEL_MAIN_PERMISSIONS=native` to use the providers' own permission
-settings for new launches, including automatic orchestrators and the Codex
-alternate lead. A Main started in `native` mode carries that choice into
-its lead launches. Each existing session keeps its launch settings.
-`full` selects the default. Pi's Main uses the gateway transport's
-permission handling. OMS command guards and hooks remain active.
+New native sessions inherit the CLI's own permission settings by default.
+`OMS_PANEL_MAIN_PERMISSIONS=native` explicitly selects this behavior.
+`OMS_PANEL_MAIN_PERMISSIONS=full` requests a bypass of native permission
+checks and requires explicit user authorization. A session launched with
+native permissions keeps that ceiling for later peer panes. Existing sessions
+retain their launch settings. Pi uses the gateway's permission handling.
+OMS command guards and scope checks still apply.
 Agy has owner `antigravity`; both `--launch agy` and `--launch antigravity` select
 the same `agy` harness and CLI. A dry run shows the actual fresh-launch argv.
 Agy `--resume` is refused before launch or enrollment: its native session ownership
@@ -632,16 +628,16 @@ scope and unknown values. A socket error does not stop the native sibling.
 
 ### Layout modes and resizing
 
-In a managed landscape tmux window, Overall Main fills the right side. The
-board fills the left side, with the selected orchestrator below it when
+In a managed landscape tmux window, Main session fills the right side. The
+board fills the left side, with the selected peer below it when
 docked. A side-by-side dock needs at least 81 columns and 26 rows. The
-board and orchestrator share at least 40 columns with 17 and 8 rows
+board and peer share at least 40 columns with 17 and 8 rows
 respectively, and Main keeps at least 40 columns. Without a dock the
 board uses the entire left side and can be as narrow as 20 columns.
 
 A portrait window has at least two rows for every three columns, about
 4:3 tall with the usual 1:2 terminal cell. It stacks the board, docked
-orchestrator and Overall Main in that order, each at full width.
+peer and Main session in that order, each at full width.
 A 140x130 window starts with a 36-row board. The same stack is used if
 there is room vertically and the side-by-side split does not fit. The
 three-pane stack needs at least 40 columns and 39 rows, including 17
@@ -649,7 +645,7 @@ for the board, 8 for the dock, 12 for Main and two dividers. The board
 starts with about 28 percent of the height when those floors fit.
 
 In a smaller window the board and Main can stack in two panes. The
-orchestrator remains available in its own window until there is space
+peer remains available in its own window until there is space
 to dock it. If an already docked window shrinks below both layouts'
 minimums, the existing sessions and pane placement are kept until the
 window grows or the dock is closed. Reflow also preserves manual pane
@@ -831,7 +827,7 @@ when the native CLI exits and refreshes then; it has no permanent sidebar.
 ### Activity and usage
 
 The Board has one MAIN card for its live Main. The provider overview groups
-active calls with a verified direct assignment from the current Overall Main
+active calls with a verified direct assignment from the current Main session
 under **Direct work** when those rows are visible. Provider leads and their
 recorded children keep their provider grouping. Role views group the team
 into ADVISORS, REVIEWERS and WORKERS. Team counts and elapsed time appear
@@ -885,14 +881,11 @@ under the goal box of the graph view (28 rows or more, where the call tree keeps
 window's menu header (16 rows or more, dropped first when the inbox would get short). `oms panel --health`
 adds a `Work:` row to its text and a `work` object (`segments`, `stalls`) to its JSON.
 
-Activity is organized under the window's sole live MAIN: ADVISORS / REVIEWERS / WORKERS,
-followed by each call and its task title. Main rows can show `? N open` questions and
-`cN%` context used. When room history contains earlier mains, they fold to their status
-rows automatically; the selected main and the main owning the selected call stay
-expanded. The control window renders the Needs you attention inbox; the main board
-carries the MAIN card and its team counts. Legacy calls without explicit panel ownership
-remain unlinked; a generic attempt parent is never promoted into a native-main
-relationship. A linked owner whose metadata is unavailable is labelled so.
+The board shows the active session, its task and available provider activity.
+A recorded caller and target identify a peer link. Older sessions and
+unlinked calls remain in history. A generic attempt parent alone cannot
+establish native session ownership. The **Needs you** inbox highlights waiting
+approvals, failed calls and other recorded blockers.
 
 Press `v` to toggle board expansion between the current overview and an expanded graph;
 `Esc` or closing the watcher collapses any expansion. In compact layouts, calls retain
@@ -1054,8 +1047,8 @@ current native fixtures cannot establish support. An unknown entry does not remo
 its implementation or its provider registration.
 
 The private tmux fixture checks the ordered Main picker with a peer-only Gemini
-stand-in on PATH. It exercises Pi's Codex gateway argv and owner binding, automatic
-Codex orchestrator startup, and a fresh Antigravity alias launch with the exact
+stand-in on PATH. It exercises Pi's Codex gateway argv and owner binding,
+single-session startup and a fresh Antigravity alias launch with the exact
 task argument. Claude launch fixtures exercise the native argv, Room and Main
 binding, and managed account selection at launch. Live authentication, effective
 permissions and compatibility with the installed provider CLIs remain unverified
@@ -1220,25 +1213,25 @@ view fits the current pane width/height. Redirected watch output appends plain
 snapshots; `--count N` bounds it. Native launch needs an installed, authenticated
 provider. `installed` means executable found on PATH, not verified login or model
 availability. Shared OMS references carry evidence across providers; native
-conversations remain separate. Use isolated workers for implementation.
+conversations remain separate. Use isolated worktrees for delegated writes.
 See [Additional CLIs and adapters](#additional-clis-and-adapters) for provider discovery.
 
 
 ## Roles and automatic allocation
 
-The native main owns the task, architecture, workload judgment, final synthesis
-and acceptance. It receives instructions to inspect source and dispatch bounded
-subtasks through `oms panel --dispatch`. There is no additional classifier call
-or prompt keyword router. Selecting Auto task (`t`) supplies the task as a
-native user turn; when entering work in the native conversation, the same
-instructions apply. Model selection for each bounded call is part of that task.
-The launcher does not autonomously fan out before the main has a task.
+A session can work directly, use native subagents, or request a bounded
+peer call. `--dispatch` selects an optional role preset. Neither launching a
+session nor supplying a task starts a council or provisions other providers.
 
-| Main harness | Exact model | Effort |
-| --- | --- | --- |
-| Claude main | `opus` (Claude CLI alias) | high |
-| Codex main / gateway-backed Pi | `gpt-6.2-sol` | high |
-| Agy main | Native settings unless `--model` is supplied | Native settings |
+| Session | Model and effort when omitted |
+| --- | --- |
+| Codex or Claude | Native settings, including on resume |
+| Agy | Native settings |
+| Pi gateway or named-account launch | Configured preset for the selected provider |
+
+Use `--launch HARNESS --model MODEL` or `--reasoning-effort EFFORT`
+independently. A fixed-effort Agy selector rejects conflicting effort.
+An unknown native model remains unconfirmed for independent review.
 
 Set `OMS_PANEL_PUBLIC_ROUTE_OPT_IN=1` for a dispatch to allow public-only routes in a
 private or unverified repository; otherwise these routes require a GitHub origin
@@ -1505,8 +1498,8 @@ stale or malformed readings remain eligible. Pass
 and workers in other repositories are outside its count.
 
 For a fresh native Claude lead under another provider's Main, run
-`oms panel --orchestrator claude --spread-accounts`. A new Claude Main Lead uses
-its own workers and rejects this self-targeted account selector. With Claude
+`oms panel --orchestrator claude --spread-accounts`. An active Claude session
+rejects this self-targeted account selector. With Claude
 registry `policy: spread`, OMS chooses the
 eligible private home with the fewest active OMS worker attempts recorded in this
 repository with the exact `panel_account=claude:<alias>` reference. Registry order
@@ -1833,49 +1826,27 @@ settings. Advisor (which direction?), architect (how to structure?) and critic
 to call them together. A missing provider or unsupported model fails that route
 without silently selecting another model.
 
-A panel main acts as the control tower: its bootstrap delegates implementation,
-investigation and test repair to bounded workers by default and keeps scope, briefs,
-integration, review, patch admission and coordination. Claude, Codex and Pi share the
-compact main contract with their durable `--owner` value; provider launch details and
-the appended room identity remain separate. The contract retains authority, delegation,
-admission, review, finalization and recovery invariants. Command walkthroughs live in
-the `oms-agent-harness` [panel main command
-reference](../custom-skills/oms-agent-harness/references/delegation-artifacts.md#panel-main-command-reference),
-[roles](../custom-skills/oms-agent-harness/references/roles.md) and [model
-routing](../custom-skills/oms-agent-harness/references/model-routing.md).
-
-Reference pointers use the absolute bundled directory resolved from the `oms`
-entrypoint, so they also work without the skill installed. The native integration
-regression caps the UTF-8 bootstrap at 6,250 bytes with fixed
-repository/entrypoint/reference labels (6,077 bytes, formerly 12,549); room instructions
-and provider launch labels are measured separately.
+The current session can use [peer tools](COMPONENTS.md#asking-other-agents)
+without a Plan or Room assignment. Existing assignments retain their
+lease, file scope and independent admission checks. See the
+[panel command reference](../custom-skills/oms-agent-harness/references/delegation-artifacts.md#optional-panel-dispatch).
 
 #### Process results as they arrive
 
-Wait on each dispatched call separately, with one notification per call; review, admit
-or re-dispatch it as soon as it finishes, never batch-wait for a wave. Start the next
-ready plan task or follow-up round in the same turn; a new write dispatch is refused
-at the WIP limit 10 (or `OMS_PANEL_WIP_LIMIT`, `1..24`) per main (live write workers
-plus results awaiting decision; an advisory
-snapshot check, so concurrent dispatches can briefly exceed it). Send remaining review
-findings to a worker with `--continue`. Edit directly for admitted-patch integration or
-conflict resolution, when the cause is known, the change is local (one or two files) and
-a brief costs more than the edit, or after a worker failed the same bounded task twice.
+A background consultation can run while the requesting session continues
+local work. The Board and MCP dashboard share a repository-level
+`collaboration` projection. It includes up to eight calls from the current
+grant, up to eight observed lifecycle links, and up to three advisory
+events from a bounded hook-log tail. The Board displays recent links and the
+latest opportunity when space permits. Its link identifiers are display
+digests. Prompts, private answers and account names stay out of this view.
 
-Delegate investigation, larger multi-file or parallelisable work, long verification, and
-trust boundary changes (authentication, permissions, secrets, install, deletion, hooks).
-Direct edits use the same review gate (oms peer-review --gate --verify) and the same
-landing path as worker patches. Serialize shared release bookkeeping (changelog,
-version, manifest, inventory files) outside parallel worker briefs: the main writes it
-once per landing batch during integration, or assigns one documenter for the batch. For
-experiments the main authorizes launches, since paid compute needs the user's authority;
-builders write run scripts and configs, a worker with `--purpose investigate` reports
-finished outputs (`oms job-digest` condenses a training or Slurm log), and the main
-waits on jobs with one background wait or notification, not repeated polls.
-
-Outside the panel, the global rule still requires an explicit request before spawning
-subagents.
-
+The optional write dispatch path checks the WIP limit of 10
+(`OMS_PANEL_WIP_LIMIT`, 1–24). The count includes live writes and results
+awaiting a decision. Concurrent dispatches may briefly exceed this advisory
+snapshot limit. Keep write scopes disjoint, verify changes and inspect
+returned evidence before accepting a patch. Publication and paid compute
+require separate user authorization.
 
 #### Land from an isolated worktree
 
@@ -1979,52 +1950,29 @@ The default `plan-run` stops at review.
 
 #### Continue a write task
 
-Continue reviewed work with `--continue TASK_ID`: `oms panel --repo . --dispatch
-refactorer --owner claude --continue TASK_ID --access write --brief-file next.md
---verify COMMAND` takes the same role, workload and access checks; any write-capable
-role may continue (a builder session can become a refactorer), while reviewer, verifier,
-security-auditor, critic and the other read-only roles never resume. The short form `oms
-panel --repo . --owner claude --continue TASK_ID --brief-file next.md` takes the role,
-`--access write`, workload, every `--scope` and `--verify` from the task's newest
-recorded write dispatch in this main's lineage. Explicit flags override their
-recorded values. Supply repeatable `--scope` flags to replace the inherited
-scope.
+To continue an earlier write, supply the original task ID and a new brief.
 
-A recorded explicit model also inherits its provider and model; a recorded explicit
-reasoning effort is inherited independently. Historical records without these markers
-keep tier selection. `--workload` forces tier selection instead of inheriting the model.
-Stderr identifies an inherited route and its attempt; an inherited model is an explicit
-target and does not fall back to another provider. A task with no recoverable write
-dispatch is refused with a message to pass `--dispatch ROLE`. It finds the latest worker
-of that task owned by this main, and starts a new run in a new worktree at the current
-HEAD that resumes the worker's native session (recorded as `refs.native_session` in the
-attempt, never in room text).
+```bash
+oms panel --repo . --owner claude --continue TASK_ID --brief-file next.md
+```
 
-A continuation transfers native conversation history only when that provider session is
-still available. A write continuation materializes its verified patch in a new worktree
-at the recorded base; a fresh session can also receive a bounded recorded summary.
-Stderr names what actually transferred. Stopped writes with a recorded worktree must
-first go through `oms panel --salvage TASK_ID --attempt ATTEMPT_ID`. Inspect the recovery,
-then use `--continue TASK_ID --access write` to carry the newest verified salvage patch
-at its recorded base. The kept worktree must still match that capture, or have been
-removed. If it changed, including being reset to its recorded base, salvage it again
-before continuing; older complete captures remain recorded and do not prevent using
-the new capture. Salvaged patches are never embedded inline in a prompt; continuation
-without write materialization refuses.
+OMS checks the latest write dispatch for that task in the owning session's
+lineage. It reuses write access, role, scopes, verifier and recorded route.
+Conflicting flags are refused, including a different `--dispatch` role or
+replacement `--scope` paths. Older records may lack some route details.
+If the provider is missing, supply `--to PROVIDER`. Current policy still
+applies. A read-only call or a missing predecessor cannot be continued.
 
-Cache advisory (no behavior change): the continuation note also shows the native session's age
-(`session last active 4m12s ago`, from the session file mtime or the attempt's `updated_at`; `unknown`
-when neither exists) so the parent can choose resume or a fresh dispatch. When a resumed session is
-inside the warm window (`OMS_CACHE_WARM_SECONDS`, default 300, `0` disables) and the route's model or
-effort differs from the recorded one, a `note:` line says the provider
-prompt-cache prefix will be rebuilt. The continuation still proceeds.
+Inspect the prior result before continuing. If a stopped write left a
+worktree, use `oms panel --salvage TASK_ID --attempt ATTEMPT_ID` and inspect
+the capture. If that worktree changes, salvage it again. A live or uncertain
+predecessor must be reconciled before another write can start.
 
-A timed-out write result card advises salvage first; a timed-out read keeps the
-`--continue` hint. Salvage of an attempt with nothing to recover reports
-`nothing_to_recover` and exits 0. A continued implementation needs `--access write` (the
-default is read-only); later rounds of one task show "round N". Unless the environment
-sets them, write calls get a 40m wall (60m at high effort) and any call with `--verify`
-gets a 20m verify wall, enough for the repository smoke suites.
+The next worker starts in a fresh worktree. OMS checks the previous patch
+against its recorded digest, scope and the current checkout. If the patch
+is already in HEAD, the new worker starts from that state. Otherwise OMS
+carries the verified patch into the new worktree. This path does not resume
+the previous worker's native chat.
 
 Give each dispatched subtask a descriptive task ID and short `--label`; reuse
 the exact reviewed plan task ID where one exists. Labels are optional for direct
@@ -3106,8 +3054,8 @@ main reviewed a result instead of showing internal fields.
 card opens its proven original conversation. Calls with no known main are counted on one
 warning row (`t` lists them in the tree). Within advisors and within workers, calls waiting on the
 person (needs approval, needs input, awaiting decision) sort first, then running, then failed. The
-Activity heading (the provider name alone, or `Provider · Lead chat [N] · model` when its
-Lead chat is connected) counts the calls the board draws; settled ones are counted once, in the
+Activity heading (the provider name alone, or `Provider · Peer chat [N] · model` when its
+Peer chat is connected) counts the calls the board draws; settled ones are counted once, in the
 `N past (Tab all)` line. With none drawn, a dim row says `No active calls` or `No calls yet`. In the default Overview, a
 call whose printed row repeats an earlier one (same provider, role, label, title, state and
 model) folds into it: the kept row ends with `×N` and the rest count toward `N folded (Tab

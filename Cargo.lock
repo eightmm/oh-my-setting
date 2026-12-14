@@ -629,7 +629,6 @@ name = "oms-command-hooks"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "oms-command-autonomy",
  "oms-command-journal",
  "oms-command-landing",
  "oms-command-lifecycle",

@@ -3298,7 +3298,7 @@ struct ChatDock {
     back: usize,
     chat: Option<(String, crate::orchestrator::ChatBinding)>,
     agy_locator: Option<crate::agy_child_chat::AgyChildChatLocator>,
-    /// The pinned Overall Main identity this summary reads; workers carry none.
+    /// The pinned Main session identity this summary reads; workers carry none.
     main: Option<(String, String)>,
 }
 
@@ -3634,7 +3634,7 @@ fn select_painted_call<'a>(
     }
     if call["role"] == "main" {
         *fence = SelectionFence::None;
-        // Only the pinned Overall Main opens its summary dock.
+        // Only the pinned Main session opens its summary dock.
         nav.detail = !render::is_overall_main(report, call);
         if nav.detail {
             return None;
@@ -3826,7 +3826,7 @@ fn latest_council(report: &Value) -> Option<Value> {
         .cloned()
 }
 
-/// The reader dock for a picked Board row: the Overall Main gets its Board
+/// The reader dock for a picked Board row: the Main session gets its Board
 /// summary in two lines, so the four-row default dock shows all of it.
 fn row_dock(
     repo: &Path,
@@ -3849,7 +3849,7 @@ fn row_dock(
         return worker_dock(repo, call, services, stop);
     }
     Ok(ChatDock {
-        title: render::main_title(call).into(),
+        title: render::MAIN_TITLE.into(),
         history: render::main_summary_lines(call).join("\n"),
         back: 0,
         chat: None,
@@ -3989,7 +3989,7 @@ fn worker_dock(
         history = if call["tool"] == "panel-council" {
             "No council positions recorded"
         } else {
-            "No result recorded for this worker yet"
+            "No result recorded for this call yet"
         }
         .into();
     }
@@ -4855,7 +4855,7 @@ mod tests {
         );
         assert_eq!(frame.lines.len(), 36);
         assert!(frame.lines[35].starts_with(super::CLOSE_NATIVE));
-        assert!(frame.lines[35].contains("Claude Orchestrator"));
+        assert!(frame.lines[35].contains("Claude session"));
         assert!(
             !frame
                 .lines
@@ -5391,7 +5391,7 @@ mod tests {
                 let at = docked
                     .lines
                     .iter()
-                    .position(|line| line.starts_with("↕ Overall Main"))
+                    .position(|line| line.starts_with("↕ Main session"))
                     .expect("Main summary in the reader dock");
                 assert_eq!(
                     docked.lines[at + 1..at + 3]
@@ -5449,7 +5449,7 @@ mod tests {
                 let card = shown(rows, focus.selected, Some(&summary_calls[0]));
                 let at = card
                     .iter()
-                    .position(|line| line.contains("Overall Main") && line.contains("Esc back"))
+                    .position(|line| line.contains("Main session") && line.contains("Esc back"))
                     .unwrap_or_else(|| panic!("{rows} rows: {card:?}"));
                 assert_eq!(
                     card[at + 1..at + 3]
@@ -5499,13 +5499,13 @@ mod tests {
             // A long Work title clips instead of wrapping: the short card and
             // the reader dock keep identity, a labeled Work and Task in frame.
             let mut long = summary.clone();
-            long["room"]["participants"][0]["title"] = json!("Overall Main goal ".repeat(12));
+            long["room"]["participants"][0]["title"] = json!("Main session goal ".repeat(12));
             long["room"]["participants"][0]["task_id"] = json!("t-main-42");
             let long_calls = render::visible(&long, &focus);
             let labeled_work = |facts: &str| {
                 facts.split(['\n', '·']).any(|piece| {
                     let piece = piece.trim_matches(['│', ' ']);
-                    piece.starts_with("Work Ov") && piece.ends_with('…')
+                    piece.starts_with("Work Ma") && piece.ends_with('…')
                 })
             };
             for rows in [8, 9, 10, 11, 13, 24] {
@@ -5525,8 +5525,8 @@ mod tests {
                     let at = card
                         .iter()
                         .position(|line| {
-                            line.starts_with("↕ Overall Main")
-                                || line.contains("Overall Main") && line.contains("Esc back")
+                            line.starts_with("↕ Main session")
+                                || line.contains("Main session") && line.contains("Esc back")
                         })
                         .unwrap_or_else(|| panic!("{columns}x{rows}: {card:?}"));
                     assert_eq!(rows > 10, split.painted_rows > 0, "{columns}x{rows}");
@@ -5564,7 +5564,7 @@ mod tests {
                 .lines;
                 let at = lines
                     .iter()
-                    .position(|line| line.starts_with("↕ Overall Main"))
+                    .position(|line| line.starts_with("↕ Main session"))
                     .unwrap();
                 assert!(lines[at + 1].starts_with("Claude · opus · working"));
                 assert!(labeled_work(&lines[at + 1..].join("\n")), "{lines:?}");
@@ -5682,7 +5682,7 @@ mod tests {
             assert!(
                 paint(&card, &mut chat)
                     .iter()
-                    .any(|line| line.starts_with("↕ Overall Main"))
+                    .any(|line| line.starts_with("↕ Main session"))
             );
             detail_key(&mut card, &mut fence, &mut chat);
             assert!(card.detail && chat.is_none());
@@ -5722,7 +5722,7 @@ mod tests {
             assert!(
                 paint(&card, &mut chat)
                     .iter()
-                    .any(|line| line.starts_with("↕ Overall Main"))
+                    .any(|line| line.starts_with("↕ Main session"))
             );
             let mut kept = (
                 focus.clone(),
@@ -8849,7 +8849,7 @@ mod tests {
         .join("\n");
         assert!(!detail.contains("Call Detail"), "{detail}");
         for pair in [
-            ["Overall Main", "Esc back"],
+            ["Main session", "Esc back"],
             ["Provider", "Codex"],
             ["State", "working"],
         ] {
@@ -10832,12 +10832,12 @@ mod tests {
             .unwrap();
 
         let prompt_line = format!(
-            "{} Turn {turn}. You own this provider's work. Check workspace",
+            "{} Turn {turn}. Preserve existing permissions. Check workspace",
             crate::native_children::TASK_PREFIX
         );
         let next_turn = crate::orchestrator::codex_chat_fixture::NEW_TURN;
         let next_prompt_line = format!(
-            "{} Turn {next_turn}. You own this provider's work. Next",
+            "{} Turn {next_turn}. Preserve existing permissions. Next",
             crate::native_children::TASK_PREFIX
         );
         let prompt_file = tmp.0.join("fake-prompt.txt");
@@ -11788,7 +11788,7 @@ fi
             &mut |child_in, stream, screen, rx| {
                 wait_for(stream, screen, rx, "council fixture board", &mut |s| {
                     s.iter()
-                        .any(|line| line.contains("Overall Main") && line.contains("working"))
+                        .any(|line| line.contains("Main session") && line.contains("working"))
                 });
                 child_in.write_all(b"c").unwrap();
                 child_in.flush().unwrap();
@@ -11805,7 +11805,7 @@ fi
                 wait_for(stream, screen, rx, "refresh-only initial board", &mut |s| {
                     s[0].contains("OMS · repo")
                         && s.iter()
-                            .any(|l| l.contains("Overall Main") && l.contains("working"))
+                            .any(|l| l.contains("Main session") && l.contains("working"))
                         && s.iter().any(|l| l.contains("Codex · GPT-6.2-Sol"))
                         && s.iter().any(|l| l.contains("Branch wt · Worktree repo-wt"))
                         && s.iter().any(|l| l.contains("2 past (Tab all)"))
@@ -12566,7 +12566,7 @@ fi
             // A markerless recovered child proves its presence, with no trusted role.
             let markerless_child = |s: &[String]| {
                 s.iter()
-                    .any(|line| line.contains("Worker") && line.contains("work unreported"))
+                    .any(|line| line.contains("Agent") && line.contains("work unreported"))
             };
             wait_for(stream, screen, rx, "accepted empty roster", &mut |s| {
                 s.iter().any(|line| line.contains("First child fixture")) && !markerless_child(s)
@@ -13082,7 +13082,7 @@ fi
         assert!(
             !q_dock
                 .history
-                .contains("No result recorded for this worker yet"),
+                .contains("No result recorded for this call yet"),
             "{}",
             q_dock.history
         );
@@ -13113,7 +13113,7 @@ fi
         assert!(
             !t_dock
                 .history
-                .contains("No result recorded for this worker yet"),
+                .contains("No result recorded for this call yet"),
             "{}",
             t_dock.history
         );

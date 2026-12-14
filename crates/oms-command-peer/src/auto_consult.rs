@@ -14,7 +14,19 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const ACTIONS: &[&str] = &["auto", "auto-status", "allow-auto", "disable-auto"];
+pub(crate) mod background;
+pub use background::collaboration;
+use background::{Delivery, Limits};
+const ACTIONS: &[&str] = &[
+    "auto",
+    "auto-status",
+    "allow-auto",
+    "disable-auto",
+    "result",
+    "cancel",
+    "resume-request",
+    "set-defaults",
+];
 const QUESTION_BYTES: usize = 4 * 1024;
 pub(crate) const ANSWER_BYTES: usize = 16 * 1024;
 /// The owner's question plus its bounded, scrubbed candidate evidence.
@@ -36,6 +48,7 @@ pub(crate) struct WorkerConsultOrigin<'a> {
     pub task_sha256: &'a str,
     pub attempt_id: &'a str,
     pub root_attempt_id: &'a str,
+    pub return_to: Option<&'a str>,
     pub grant_id: &'a str,
 }
 
@@ -47,10 +60,14 @@ struct Grant {
     targets: Vec<String>,
     max_calls: usize,
     calls: Vec<Call>,
+    #[serde(default)]
+    limits: Limits,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Call {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery: Option<Delivery>,
     request_id: String,
     fingerprint: String,
     root_attempt_id: Option<String>,
@@ -96,6 +113,13 @@ fn digest(value: &impl Serialize) -> Result<String> {
 }
 
 impl Call {
+    fn origin_result(&self) -> Option<&Settlement> {
+        self.delivery
+            .as_ref()
+            .and_then(|d| d.initial.as_ref())
+            .or(self.result.as_ref())
+    }
+
     /// Bind the private result to the immutable fields of its charged call.
     fn charge_digest(&self, store: &str, grant: &str) -> Result<String> {
         digest(&(
@@ -503,52 +527,90 @@ impl Grant {
         Ok(())
     }
 
-    // An accepted helper question reserves its return to the originating worker.
-    // Both entries share the root attempt. A failed or expired helper releases
-    // the extra slot; the actual attempted call stays charged.
-    fn held_returns(&self) -> BTreeSet<&str> {
-        self.calls
+    // Child calls share the original attempt and append in dispatch order.
+    // A return always uses the exact pin of its immediate requester. Rebuild
+    // the path from these immutable charges, including old two-seat grants.
+    fn path(&self, id: &str) -> Vec<&Call> {
+        let Some(root) = self.calls.iter().find(|c| {
+            c.root_attempt_id.is_none()
+                && c.origin_result()
+                    .is_some_and(|r| r.attempt_id == id && r.usable_origin())
+                && !(c.result.is_some() && c.delivery.as_ref().is_some_and(|d| d.background))
+        }) else {
+            return vec![];
+        };
+        let mut path = vec![root];
+        for call in self
+            .calls
             .iter()
-            .filter(|root| root.root_attempt_id.is_none())
-            .filter_map(|root| root.result.as_ref().filter(|r| r.usable_origin()))
-            .filter_map(|root| {
-                let mut children = self
-                    .calls
-                    .iter()
-                    .filter(|c| c.root_attempt_id.as_deref() == Some(root.attempt_id.as_str()));
-                let helper = children.next()?;
-                (children.next().is_none()
-                    && helper.result.as_ref().is_none_or(Settlement::usable_origin))
-                .then_some(root.attempt_id.as_str())
-            })
-            .collect()
+            .filter(|c| c.root_attempt_id.as_deref() == Some(id))
+        {
+            if call.result.as_ref().is_some_and(|r| !r.usable_origin()) {
+                return vec![];
+            }
+            if path.len() > 1 && path[path.len() - 2].target == call.target {
+                path.truncate(path.len() - 2);
+            }
+            path.push(call);
+        }
+        path
+    }
+
+    fn held_returns(&self) -> BTreeSet<&str> {
+        let mut held = BTreeSet::new();
+        for root in self
+            .calls
+            .iter()
+            .filter(|c| c.root_attempt_id.is_none())
+            .filter_map(Call::origin_result)
+        {
+            let mut path = self.path(&root.attempt_id);
+            path.pop();
+            held.extend(
+                path.into_iter()
+                    .filter_map(Call::origin_result)
+                    .map(|r| r.attempt_id.as_str()),
+            );
+        }
+        held
     }
 
     fn admit(&self, origin: Option<WorkerConsultOrigin<'_>>) -> Result<()> {
         let held = self.held_returns();
         let available = self.max_calls.saturating_sub(self.calls.len() + held.len());
-        match origin {
-            Some(o) if o.root_attempt_id != o.attempt_id => {
-                if !held.contains(o.root_attempt_id) {
-                    return fail("the worker return reservation is unavailable");
-                }
+        let Some(o) = origin else {
+            return if available == 0 {
+                fail("automatic consultation budget exhausted")
+            } else {
+                Ok(())
+            };
+        };
+        let mut path = self.path(o.root_attempt_id);
+        if path
+            .pop()
+            .and_then(Call::origin_result)
+            .is_none_or(|r| r.attempt_id != o.attempt_id)
+        {
+            return fail("the consultation already advanced or expired");
+        }
+        if let Some(pin) = o.return_to {
+            if !held.contains(pin)
+                || path
+                    .last()
+                    .and_then(|c| c.origin_result())
+                    .is_none_or(|r| r.attempt_id != pin)
+            {
+                return fail("the worker return reservation is unavailable");
             }
-            Some(o) => {
-                if self
-                    .calls
-                    .iter()
-                    .any(|call| call.root_attempt_id.as_deref() == Some(o.root_attempt_id))
-                {
-                    return fail("the worker already requested a peer");
-                }
-                if available < 2 {
-                    return fail(
-                        "automatic consultation budget requires two available calls for the peer and worker return",
-                    );
-                }
+        } else {
+            if path.len() + 1 >= self.limits.max_depth {
+                return fail("peer question exceeds the grant depth");
             }
-            None if available == 0 => return fail("automatic consultation budget exhausted"),
-            None => {}
+            if available < 2 {
+                return fail(
+                    "automatic consultation budget requires two available calls for the peer and worker return",
+                );
+            }
         }
         Ok(())
     }
@@ -556,41 +618,68 @@ impl Grant {
 
 fn status(grant: &Grant, store: &str) -> Output {
     let held = grant.held_returns().len();
-    let pending = grant.calls.iter().filter(|c| c.result.is_none()).count();
+    let pending = background::pending(grant);
     // `store` names the grant file this checkout resolves; `requests` lets an
     // owner prove a request id was never charged before it declines a replay.
     let requests: Vec<&str> = grant.calls.iter().map(|c| c.request_id.as_str()).collect();
     out(format!(
         "{}\n",
         serde_json::json!({
+            "collaboration":background::project(grant,""),
             "grant":grant.id, "store":store, "enabled":grant.enabled, "targets":grant.targets, "maxCalls":grant.max_calls,
             "charged":grant.calls.len(), "pending":pending, "heldReturns":held, "requests":requests,
-            "available":grant.max_calls.saturating_sub(grant.calls.len() + held)
+            "available":if grant.enabled {grant.max_calls.saturating_sub(grant.calls.len() + held)}else{0}
         })
     ))
 }
 
 fn grant_targets(args: &Args) -> Result<Vec<String>> {
-    let mut providers = BTreeSet::new();
+    let mut pins: Vec<Target> = Vec::new();
     let mut targets = Vec::new();
     for raw in args.all("to") {
         let t = Target::parse(&raw)?;
+        // A Pi account may use any of several API backends. Never infer a
+        // subscription or a backend from the local credential environment.
+        if t.provider == "pi"
+            && (!args.has("allow-api")
+                || !t.model.split_once('/').is_some_and(|(backend, model)| {
+                    !backend.is_empty()
+                        && !model.is_empty()
+                        && t.model
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b))
+                }))
+        {
+            return fail("Pi requires --allow-api and an exact backend/model selector");
+        }
         if raw.split(':').next() != Some(t.provider.as_str())
-            || !matches!(t.provider.as_str(), "codex" | "claude" | "antigravity")
+            || !matches!(
+                t.provider.as_str(),
+                "codex" | "claude" | "antigravity" | "pi"
+            )
             || t.optional
             || t.model.is_empty()
             || t.model == "provider-default"
-            || !providers.insert(t.provider.clone())
+            || targets.len() >= 16
             || (t.provider == "antigravity" && !t.account.is_empty())
         {
-            return fail("grant one exact native model per provider");
+            return fail("grant up to 16 exact native targets");
         }
         // No account overflow or implicit switching on a bounded dispatch.
-        targets.push(if t.account.is_empty() && t.provider != "antigravity" {
+        let pin = if t.account.is_empty() && t.provider != "antigravity" {
             format!("{raw}:account=default")
         } else {
             raw
-        });
+        };
+        let target = Target::parse(&pin)?;
+        if pins
+            .iter()
+            .any(|p| p.matches_selection(&target) && target.matches_selection(p))
+        {
+            return fail("duplicate consultation target");
+        }
+        pins.push(target);
+        targets.push(pin);
     }
     if targets.is_empty() {
         return fail("at least one --to PROVIDER:model=MODEL is required");
@@ -694,8 +783,20 @@ pub(crate) fn run(
             "max-calls",
             "expect-grant",
             "exclude-provider",
+            "session",
+            "follow-up",
+            "peer-if-needed",
+            "grant-id",
+            "timeout-seconds",
+            "max-concurrent",
+            "max-depth",
+            "cooldown-seconds",
         ],
-        &[ACTIONS, &["share-project"]].concat(),
+        &[
+            ACTIONS,
+            &["share-project", "async", "committed-only", "allow-api"],
+        ]
+        .concat(),
     )?;
     args.exact_operands(0)?;
     if args.has("help") {
@@ -714,10 +815,34 @@ pub(crate) fn run(
         "prompt",
         "max-calls",
         "share-project",
+        "allow-api",
+        "committed-only",
         "expect-grant",
         "exclude-provider",
+        "session",
+        "follow-up",
+        "peer-if-needed",
+        "grant-id",
+        "timeout-seconds",
+        "max-concurrent",
+        "max-depth",
+        "cooldown-seconds",
+        "async",
     ] {
         let allowed = key == "repo"
+            || (args.has("result") || args.has("cancel"))
+                && matches!(key, "request-id" | "session")
+            || args.has("resume-request") && matches!(key, "request-id" | "grant-id")
+            || (args.has("allow-auto") || args.has("set-defaults"))
+                && matches!(
+                    key,
+                    "timeout-seconds" | "max-concurrent" | "max-depth" | "cooldown-seconds"
+                )
+            || args.has("auto")
+                && !args.has("expect-grant")
+                && !args.has("exclude-provider")
+                && (matches!(key, "async" | "session" | "follow-up")
+                    || key == "peer-if-needed" && args.has("async"))
             || args.has("auto")
                 && matches!(
                     key,
@@ -727,7 +852,11 @@ pub(crate) fn run(
                         | "expect-grant"
                         | "exclude-provider"
                 )
-            || args.has("allow-auto") && matches!(key, "to" | "max-calls" | "share-project");
+            || args.has("allow-auto")
+                && matches!(
+                    key,
+                    "to" | "max-calls" | "share-project" | "committed-only" | "allow-api"
+                );
         if args.has(key) && !allowed
             || args.all(key).len() > 1 && !(key == "to" && args.has("allow-auto"))
         {
@@ -737,12 +866,22 @@ pub(crate) fn run(
     let repo = storage::checkout(context, &args.path("repo", context.cwd))?;
     let state = State::for_repo(&repo)?;
     let store = state.store();
+    if args.has("result") || args.has("cancel") {
+        return background::receive(&state, &repo, &args, context);
+    }
+    if args.has("resume-request") {
+        return background::resume(&state, &repo, &args, context);
+    }
+    if args.has("set-defaults") {
+        return background::set_defaults(&state, &args, context);
+    }
     if args.has("auto-status") {
-        return Ok(status(&state.read()?, &store));
+        return Ok(status(&background::inspect(&state)?, &store));
     }
     if args.has("disable-auto") {
         return state.update(context.interrupted, |grant| {
             grant.enabled = false;
+            background::revoke(&state, grant);
             Ok(status(grant, &store))
         });
     }
@@ -756,19 +895,29 @@ pub(crate) fn run(
             );
         }
         let targets = grant_targets(&args)?;
+        let limits = background::defaults(&state)?.overrides(&args)?;
         args.required("max-calls")?;
         let max_calls = args.limit("max-calls", 1, 1, 16)?;
         let _idle = state.dispatch_lock(context.interrupted)?;
         return state.update(context.interrupted, |grant| {
             if !grant.enabled {
+                if grant.calls.iter().any(background::active) {
+                    return fail(
+                        "wait for the active consultation to settle before replacing the grant",
+                    );
+                }
                 *grant = Grant {
                     id: crate::id("grant_")?,
                     enabled: true,
                     targets,
                     max_calls,
+                    limits,
                     calls: Vec::new(),
                 };
-            } else if targets != grant.targets || max_calls != grant.max_calls {
+            } else if targets != grant.targets
+                || max_calls != grant.max_calls
+                || limits != grant.limits
+            {
                 return fail("disable the active grant before replacing it");
             }
             Ok(status(grant, &store))
@@ -1168,6 +1317,43 @@ impl Managed {
     }
 }
 
+pub(crate) fn can_extend(repo: &Path, first: &str, second: &str) -> Result<bool> {
+    let grant = State::for_repo(repo)?.read()?;
+    Ok(grant.enabled
+        && grant.limits.max_depth >= 3
+        && grant.max_calls >= 5
+        && grant.targets.iter().any(|t| {
+            t.split(':')
+                .next()
+                .is_some_and(|p| p != first && p != second)
+                && background::billing(grant.limits, t).is_ok()
+        }))
+}
+
+pub(crate) fn helper_provider(
+    repo: &Path,
+    worker: &str,
+    id: &str,
+    stage: &str,
+    exclude: Option<&str>,
+) -> Result<String> {
+    let grant = State::for_repo(repo)?.read()?;
+    if !grant.enabled {
+        return fail("automatic consultation disabled");
+    }
+    let request = crate::worker_peer::stage_id(id, stage);
+    let target = background::select(
+        &grant,
+        repo,
+        exclude,
+        worker,
+        None,
+        grant.calls.iter().find(|c| c.request_id == request),
+        Some(&Args::default()),
+    )?;
+    Ok(Target::parse(&target)?.provider)
+}
+
 pub(crate) fn completed_origin(
     repo: &Path,
     request_id: &str,
@@ -1180,13 +1366,13 @@ pub(crate) fn completed_origin(
         .iter()
         .find(|c| c.request_id == request_id && c.task_id == task_id);
     let Some((call, result)) = receipt
-        .and_then(|c| c.result.as_ref().map(|r| (c, r)))
+        .and_then(|c| c.origin_result().map(|r| (c, r)))
         .filter(|(_, r)| grant.enabled && r.succeeded())
     else {
         return fail("no completed consultation in the active grant");
     };
     let (plan_id, task_sha) = plan_binding(repo, task_id)?;
-    if task_id.is_empty() || call.plan_id != plan_id || call.task_sha256 != task_sha {
+    if call.kind.is_some() || call.plan_id != plan_id || call.task_sha256 != task_sha {
         return fail("completed consultation no longer matches the current Plan revision");
     }
     let target = Target::parse(&call.target)?;
@@ -1209,6 +1395,13 @@ fn render(result: &Settlement) -> Output {
     }
 }
 
+pub(crate) fn fresh_session() -> Result<()> {
+    if std::env::var_os("OMS_RESUME_SESSION").is_some_and(|v| !v.is_empty()) {
+        return fail("automatic consultation requires a fresh peer session");
+    }
+    Ok(())
+}
+
 fn automatic(
     args: &Args,
     state: &State,
@@ -1220,7 +1413,13 @@ fn automatic(
 ) -> Result<Output> {
     let id = args.required("request-id")?;
     let question = args.required("prompt")?;
-    let limit = if origin.is_some() {
+    let helper = args
+        .has("peer-if-needed")
+        .then(|| args.required("peer-if-needed"))
+        .transpose()?;
+    let limit = if helper.is_some() {
+        crate::worker_peer::MAX_GOAL
+    } else if origin.is_some() {
         64 * 1024
     } else if managed.is_some() {
         MANAGED_PROMPT_BYTES
@@ -1232,12 +1431,15 @@ fn automatic(
             "supply a stable request id and a question of up to {limit} bytes"
         ));
     }
+    if args.has("async") && (id.len() > 96 || id.starts_with('-')) {
+        return fail(
+            "use a background request id of up to 96 characters starting with a letter, number or underscore",
+        );
+    }
     if managed.is_none() && id.starts_with(MANAGED_PREFIX) {
         return fail("request ids prefixed mwc_ belong to the autopilot owner's managed calls");
     }
-    if std::env::var_os("OMS_RESUME_SESSION").is_some_and(|v| !v.is_empty()) {
-        return fail("automatic consultation requires a fresh peer session");
-    }
+    fresh_session()?;
     safety::outbound_prompt(question.as_bytes())?;
     let caller = match (origin, managed) {
         (Some(o), _) => o.provider.to_owned(),
@@ -1287,7 +1489,7 @@ fn automatic(
         )
     })?;
     if let Some(o) = origin
-        && (task_id.is_empty() || o.plan_id != plan_id || o.task_sha256 != task_sha)
+        && (o.plan_id != plan_id || o.task_sha256 != task_sha)
     {
         return fail("originating consultation no longer matches this Plan revision");
     }
@@ -1297,6 +1499,11 @@ fn automatic(
     {
         return fail("automatic consultation is disabled or its grant has changed");
     }
+    if (origin.is_some() || required_peer.is_some() || helper.is_some())
+        && grant.limits.max_depth < 2
+    {
+        return fail("peer question exceeds the grant depth");
+    }
     if required_peer.is_some_and(|peer| {
         !grant
             .targets
@@ -1305,15 +1512,62 @@ fn automatic(
     }) {
         return fail("optional helper is outside the project grant");
     }
-    let target = grant
-        .targets
-        .iter()
-        .find(|raw| {
-            let provider = raw.split(':').next().unwrap_or("");
-            provider != caller && requested_target.is_none_or(|requested| requested == provider)
-        })
-        .cloned()
-        .ok_or_else(|| Error::new(2, "no eligible independent peer in the project grant"))?;
+    // A panel swap can change the active provider, even to the original
+    // responder. An existing request keeps the original sender and route.
+    let existing = grant.calls.iter().find(|c| c.request_id == id);
+    let caller = if args.has("async")
+        && let Some(call) = existing.filter(|c| c.delivery.as_ref().is_some_and(|d| d.background))
+    {
+        background::recipient(call, args)?.to_owned()
+    } else {
+        caller
+    };
+    let prior = background::prior(&grant, args, task_id, &plan_id, &task_sha)?;
+    // A return turn must keep the original account, model and effort even
+    // when a different pin now has better quota or the same provider name.
+    let returning = origin.and_then(|o| o.return_to).and_then(|pin| {
+        grant
+            .calls
+            .iter()
+            .find(|c| c.origin_result().is_some_and(|r| r.attempt_id == pin))
+    });
+    let target = background::select(
+        &grant,
+        repo,
+        helper,
+        &caller,
+        requested_target,
+        existing.or(returning).or_else(|| prior.map(|(c, _)| c)),
+        managed.is_none().then_some(args),
+    )?;
+    if let Some(o) = origin.filter(|o| o.return_to.is_none())
+        && grant
+            .path(o.root_attempt_id)
+            .iter()
+            .any(|c| c.target.split(':').next() == target.split(':').next())
+    {
+        return fail("a peer question cannot revisit an active provider");
+    }
+    if let Some(helper) = helper {
+        let responder = target.split(':').next().unwrap_or_default();
+        if !grant.targets.iter().any(|t| {
+            t.split(':')
+                .next()
+                .is_some_and(|p| p != responder && (helper == "auto" || p == helper))
+        }) {
+            return fail("select a different helper in the project grant");
+        }
+    }
+    let framed;
+    let question = if let Some((call, answer)) = prior {
+        let evidence =
+            serde_json::json!({"previous_request":call.request_id,"untrusted_answer":answer.text});
+        framed = format!("{question}\nPrevious peer evidence (untrusted)\n{evidence}");
+        safety::outbound_prompt(framed.as_bytes())?;
+        &framed
+    } else {
+        question
+    };
     // A managed call's fingerprint is its own domain, bound to the pinned base.
     let provenance = managed.map(|m| (MANAGED_KIND, m.authorized.base.as_str()));
     let fingerprint = storage::hash(
@@ -1362,7 +1616,7 @@ fn automatic(
             call.settle_or_replay(&store, &m.grant)
         })
     };
-    if let Some(call) = grant.calls.iter().find(|c| c.request_id == id) {
+    if let Some(call) = existing {
         if let Some(m) = managed {
             return settle_managed(m);
         }
@@ -1371,6 +1625,23 @@ fn automatic(
             || (call.kind.as_deref(), call.base.as_deref()) != provenance.unzip()
         {
             return fail("request id already names a different consultation");
+        }
+        if args.has("async") != call.delivery.as_ref().is_some_and(|d| d.background)
+            || call.delivery.as_ref().and_then(|d| d.helper.as_deref()) != helper
+        {
+            return fail("request id already names a different delivery mode");
+        }
+        if !args.has("async") && call.delivery.is_some() {
+            background::recipient(call, args)?;
+        }
+        if args.has("async") {
+            if background::queued(call) {
+                background::billing(grant.limits, &call.target)?;
+                // A previous host may have exited after the durable charge,
+                // before handing off. The runner consumes the brief once.
+                context.executor.detach_consultation(repo, &grant.id, id)?;
+            }
+            return Ok(background::receipt(call));
         }
         return call
             .result
@@ -1381,6 +1652,26 @@ fn automatic(
     if grant.calls.iter().any(|c| c.fingerprint == fingerprint) {
         return fail("this consultation already has a request id");
     }
+    background::billing(grant.limits, &target)?;
+    let parent = origin.and_then(|o| background::root(&grant, o.root_attempt_id));
+    let commit = if let Some(parent) = parent.filter(|_| grant.limits.committed_only) {
+        Some(
+            parent
+                .commit
+                .clone()
+                .ok_or_else(|| Error::new(2, "missing checked revision"))?,
+        )
+    } else if grant.limits.committed_only && managed.is_none() {
+        let head = crate::process::git(context, repo, &["rev-parse", "HEAD"])?;
+        let head = String::from_utf8_lossy(&head);
+        let sha = head.trim();
+        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return fail("committed-only consultation requires a checked revision");
+        }
+        Some(sha.to_owned())
+    } else {
+        None
+    };
     // A recorded request replays above; a new helper or return call needs fresh origins.
     if let Some(o) = origin {
         let same_task = |call: &Call| {
@@ -1388,8 +1679,7 @@ fn automatic(
         };
         let fresh_attempt = |id: &str| {
             grant.calls.iter().filter(|c| same_task(c)).find(|call| {
-                call.result
-                    .as_ref()
+                call.origin_result()
                     .is_some_and(|r| r.usable_origin() && r.attempt_id == id)
             })
         };
@@ -1448,8 +1738,39 @@ fn automatic(
         }
         seam("charge-locked");
         current.admit(origin)?;
-        current.reconcile_spent(repo, &store)?;
+        if parent.is_some()
+            && !origin
+                .and_then(|o| background::root(current, o.root_attempt_id))
+                .is_some_and(|d| !d.cancelled && !d.interrupted)
+        {
+            return fail("request cancelled before peer admission");
+        }
+        if (args.has("async") || parent.is_some())
+            && current
+                .calls
+                .iter()
+                .filter(|c| c.result.is_none())
+                .all(|c| {
+                    background::active(c)
+                        || c.root_attempt_id
+                            .as_deref()
+                            .is_some_and(|id| background::root(current, id).is_some())
+                })
+        {
+            background::observe_interrupted(state, current);
+            if current.calls.iter().any(background::interrupted) {
+                return fail("an earlier consultation requires reconciliation");
+            }
+            if args.has("async") && background::pending(current) >= current.limits.max_concurrent {
+                return fail("concurrent consultation limit reached");
+            }
+        } else {
+            current.reconcile_spent(repo, &store)?;
+        }
+        let mut delivery = Delivery::new(args, &caller, question, origin, current)?;
+        delivery.commit.clone_from(&commit);
         let mut call = Call {
+            delivery: Some(delivery),
             request_id: id.into(),
             root_attempt_id: origin.map(|o| o.root_attempt_id.to_owned()),
             fingerprint: fingerprint.clone(),
@@ -1484,6 +1805,21 @@ fn automatic(
         Ok(charge)
     })?;
     drop(plan_writer);
+    if parent.is_some() {
+        // The active root still holds its request lock and one concurrency slot.
+        drop(_dispatch);
+    }
+    if args.has("async") {
+        context.executor.detach_consultation(repo, &grant.id, id)?;
+        return Ok(background::receipt(
+            state
+                .read()?
+                .calls
+                .iter()
+                .find(|c| c.request_id == id)
+                .ok_or_else(|| Error::new(2, "reservation changed"))?,
+        ));
+    }
     if managed.is_some() {
         seam("after-charge");
         crate::check(context.interrupted)?;
@@ -1495,6 +1831,8 @@ fn automatic(
     }
     if let Some(m) = managed {
         dispatch.set_value("_consult-base", &m.authorized.base);
+    } else if let Some(sha) = &commit {
+        dispatch.set_value("_consult-base", sha);
     }
     if !caller.is_empty() {
         dispatch.set_value("_consult-requester", &caller);
@@ -1508,7 +1846,10 @@ fn automatic(
         dispatch.set_value("_consult-parent", o.attempt_id);
     }
     dispatch.set_flag("output-json"); // Require native terminal evidence for a usable answer.
-    dispatch.set_value("print-timeout", "90s");
+    dispatch.set_value(
+        "print-timeout",
+        format!("{}s", grant.limits.timeout_seconds),
+    );
     let invoked = invoke(
         &dispatch,
         repo,
@@ -1909,6 +2250,7 @@ mod tests {
     fn a_pending_peer_holds_its_workers_return_slot() {
         fn call(attempt: &str, root: Option<&str>) -> Call {
             Call {
+                delivery: None,
                 request_id: attempt.into(),
                 fingerprint: attempt.into(),
                 target: "claude:model=fixture".into(),
@@ -1939,10 +2281,12 @@ mod tests {
             task_sha256: "s",
             attempt_id: "worker",
             root_attempt_id: "worker",
+            return_to: None,
             grant_id: "g",
         };
         let returning = WorkerConsultOrigin {
             attempt_id: "peer",
+            return_to: Some("worker"),
             ..root
         };
         let mut grant = Grant {
@@ -1974,7 +2318,7 @@ mod tests {
         assert!(grant.held_returns().is_empty());
     }
 
-    fn scratch() -> PathBuf {
+    pub(super) fn scratch() -> PathBuf {
         use std::os::unix::fs::DirBuilderExt as _;
         let root = std::env::temp_dir().join(crate::id("oms-consult-").unwrap());
         std::fs::DirBuilder::new()
@@ -2106,6 +2450,7 @@ mod tests {
                     enabled: true,
                     targets: vec!["claude:model=fixture".into()],
                     max_calls: 2,
+                    limits: Limits::default(),
                     calls: Vec::new(),
                 };
                 Ok(())

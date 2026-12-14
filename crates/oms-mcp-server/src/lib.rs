@@ -554,7 +554,10 @@ impl<'a> Server<'a> {
                         }
                     }
                 };
+                // Only an operation launch returns a trusted task envelope.
+                // A grant result can itself be JSON supplied by a peer.
                 if name == "oms_peer_start"
+                    && matches!(args["kind"].as_str(), Some("ask" | "consult" | "advise"))
                     && !bad
                     && self.task_capable(params)
                     && self.repo(args).is_ok_and(|r| r == self.caller_cwd)

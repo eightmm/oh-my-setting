@@ -267,6 +267,18 @@ pub(crate) fn apply(
         };
         materialize(paths, tx, source, target, prior.as_deref(), &mode)?;
     }
+    retire_skills(paths, previous.as_deref(), &pairs, tx)?;
+    row["native"] = json!({"revision":payload.revision,"libexec":paths.data.join("libexec"),"frontdoor":payload.frontdoor(paths),"helper":payload.helper.is_some()});
+    r::check(flag)?;
+    payload.recheck()?;
+    Ok(row)
+}
+pub(crate) fn retire_skills(
+    paths: &Paths,
+    previous: Option<&Path>,
+    pairs: &[(PathBuf, PathBuf)],
+    tx: &mut Transaction,
+) -> Result<()> {
     let enabled = pairs
         .iter()
         .map(|(_, t)| t.clone())
@@ -276,6 +288,7 @@ pub(crate) fn apply(
         ".claude/skills",
         ".gemini/config/skills",
         ".gemini/antigravity/skills",
+        ".pi/agent/skills",
     ] {
         let dir = paths.home.join(root);
         if !dir.is_dir() {
@@ -286,20 +299,25 @@ pub(crate) fn apply(
             if enabled.contains(&path) {
                 continue;
             }
-            if let Some(source) = owned_skill_source(paths, &path)?
-                && owned(&source, &path)?
-            {
+            if let Some(source) = owned_skill_source(paths, previous, &path)? {
                 restore(paths, tx, &source, &path)?;
             }
         }
     }
-    row["native"] = json!({"revision":payload.revision,"libexec":paths.data.join("libexec"),"frontdoor":payload.frontdoor(paths),"helper":payload.helper.is_some()});
-    r::check(flag)?;
-    payload.recheck()?;
-    Ok(row)
+    Ok(())
 }
-fn owned_skill_source(paths: &Paths, target: &Path) -> Result<Option<PathBuf>> {
-    let source = if fs::symlink_metadata(target)?.file_type().is_symlink() {
+fn owned_skill_source(
+    paths: &Paths,
+    previous: Option<&Path>,
+    target: &Path,
+) -> Result<Option<PathBuf>> {
+    // Directory enumeration can still contain a marker just removed with its copy.
+    let metadata = match fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let source = if metadata.file_type().is_symlink() {
         let p = fs::read_link(target)?;
         if p.is_absolute() {
             p
@@ -315,9 +333,15 @@ fn owned_skill_source(paths: &Paths, target: &Path) -> Result<Option<PathBuf>> {
         };
         PathBuf::from(s)
     };
+    // The source may have been deleted from the new manifest and checkout.
+    // Match only an installed name at a recorded owner's exact source path.
+    let Some(name) = target.file_name() else {
+        return Ok(None);
+    };
     let source = r::physical(&source)?;
-    Ok(source
-        .starts_with(paths.source.join("custom-skills"))
+    Ok(std::iter::once(paths.source.as_path())
+        .chain(previous)
+        .any(|root| source == root.join("custom-skills").join(name))
         .then_some(source))
 }
 fn latest(target: &Path) -> Result<Option<PathBuf>> {
@@ -388,7 +412,7 @@ fn apply_unlink(
         }
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
-            if let Some(source) = owned_skill_source(paths, &path)? {
+            if let Some(source) = owned_skill_source(paths, None, &path)? {
                 pairs.push((source, path));
             }
         }

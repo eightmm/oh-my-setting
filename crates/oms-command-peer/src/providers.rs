@@ -29,6 +29,16 @@ pub struct Target {
     effort: Option<&'static str>,
 }
 impl Target {
+    pub(crate) fn matches_selection(&self, selection: &Self) -> bool {
+        !selection.optional
+            && self.provider == selection.provider
+            && (selection.account.is_empty() || self.account == selection.account)
+            && (selection.model.is_empty() || self.model == selection.model)
+            && selection
+                .effort
+                .is_none_or(|e| e == self.effort.unwrap_or("auto"))
+    }
+
     pub fn parse(raw: &str) -> Result<Self> {
         let (raw, optional) = raw
             .strip_suffix(":optional")
@@ -275,6 +285,8 @@ pub(crate) fn route(
 ) -> Result<Route> {
     route_with_source(context.source, target, model, effort, role)
 }
+/// An empty role leaves the provider's default model and effort in effect
+/// unless a caller or target explicitly supplied them.
 pub fn resolve_route(
     source: &Path,
     provider: &str,
@@ -310,7 +322,7 @@ fn route_with_source(
         requested
     };
     let mut resolved = effort.to_owned();
-    if selected.is_empty() {
+    if selected.is_empty() && !role.is_empty() {
         let policy = config_from(source, "panel-routing.json")?;
         let tier = policy
             .get("roles")
@@ -329,9 +341,10 @@ fn route_with_source(
             if resolved.is_empty() {
                 resolved = text(row, "effort").into();
             }
-        } else {
-            selected = "provider-default".into();
         }
+    }
+    if selected.is_empty() {
+        selected = "provider-default".into();
     }
     model_name(&selected)?;
     crate::native_model::validate_effort(&target.provider, &selected, &resolved)
@@ -1217,6 +1230,40 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
         None => Err(Error::new(2, format!("no eligible {} account", spec.name))),
     }
 }
+/// Rank only exact, operator-pinned consultation targets. Keep replay and
+/// explicit choices outside this path. Missing measurements remain unknown.
+pub(crate) fn preferred_consultation<'a>(
+    repo: &Path,
+    targets: &[&'a String],
+) -> Option<&'a String> {
+    let health = load_seat_health(repo);
+    let now = crate::seconds();
+    targets
+        .iter()
+        .copied()
+        .filter_map(|raw| {
+            let target = Target::parse(raw).ok()?;
+            // Exact targets never load a role preset or a project routing file.
+            if target.model.is_empty() {
+                return None;
+            }
+            let route = route_with_source(repo, &target, "", "auto", "").ok()?;
+            let bound = account_environment(&route, &BTreeSet::new(), repo).ok()?;
+            let used = isolated(&target.provider)
+                .and_then(|s| s.quota)
+                .and_then(|read| bound.home.as_deref().and_then(read));
+            let seat = health.get(&seat_key(&target.provider, &target.account));
+            let key = (
+                !discovered(&target.provider),
+                seat.is_some_and(|s| s.cooldown_until > now) || used.is_some_and(|u| u >= 90.0),
+                penalty(seat, now),
+            );
+            Some((key, raw))
+        })
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, raw)| raw)
+}
+
 /// Binds the account before an attempt is recorded so its `panel_account` ref
 /// reflects the home that will run. Unconfigured providers stay unbound.
 pub(crate) fn bind_account(route: &mut Route, repo: &Path) -> Result<()> {
@@ -1331,6 +1378,7 @@ pub(crate) enum OutputMode<'a> {
         Option<&'a crate::process::StreamTap>,
     ),
     Native,
+    Consultation,
     /// Exact read route and terminal native answer for an indexed candidate.
     Candidate(&'a CandidateCall),
     /// Legacy rendering plus the provider's own terminal answer field, kept
@@ -1350,7 +1398,7 @@ impl OutputMode<'_> {
     fn native(self) -> bool {
         matches!(
             self,
-            Self::Native | Self::Candidate(_) | Self::BoundReview(_)
+            Self::Native | Self::Consultation | Self::Candidate(_) | Self::BoundReview(_)
         )
     }
 }
@@ -2689,7 +2737,9 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
     }
     prompt.validate()?;
     crate::safety::outbound_prompt(prompt.bytes())?;
-    if output_mode.native() {
+    let pi_consult =
+        matches!(output_mode, OutputMode::Consultation) && route.provider == "pi" && !write;
+    if output_mode.native() && !pi_consult {
         require_native_output(&route.provider)?;
     } else if !discovered(&route.provider) {
         return Err(Error::new(127, "provider command not found"));
@@ -3154,7 +3204,12 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
                 result.complete,
             )
         } else if output_mode.native() {
-            match decode_native_output(&route.provider, &result.stdout) {
+            let answer = if pi_consult {
+                crate::pi_served::consultation(&result.stdout, &route.model)
+            } else {
+                decode_native_output(&route.provider, &result.stdout)
+            };
+            match answer {
                 Some(answer) if family_confirmed => (answer, result.code == 0),
                 Some(_) => {
                     result.stderr.extend_from_slice(
@@ -3418,7 +3473,7 @@ pub const BOUND_TUPLE_ENV: &str = "OMS_PANEL_BOUND_TUPLE";
 /// strict binding recorded; set exactly when the bound tuple pins an account.
 pub const BOUND_ACCOUNT_ENV: &str = "OMS_PANEL_BOUND_ACCOUNT";
 
-fn panel_bound_tuple() -> Option<String> {
+pub(crate) fn panel_bound_tuple() -> Option<String> {
     // Accepted residual: a same-uid caller can set both markers itself (same-uid trust model).
     (std::env::var_os("OMS_PANEL_DISPATCH").as_deref() == Some(OsStr::new("1")))
         .then(|| std::env::var(BOUND_TUPLE_ENV).ok())
@@ -5724,6 +5779,20 @@ mod bridge_route_tests {
         isolated_transport("route_uses_policy_and_target", "normal", |_, _| {
             let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
             let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            // A native call can run without any installed role or tier policy.
+            for provider in ["codex", "claude", "agy", "pi"] {
+                let native = resolve_route(&home, provider, "", "auto", "").unwrap();
+                assert_eq!(native.model, "provider-default");
+                assert!(!native.explicit);
+                assert_eq!(physical_model_argument(&native), None);
+                assert_eq!(physical_effort_argument(&native), None);
+            }
+            let effort_only = resolve_route(&home, "claude", "", "low", "").unwrap();
+            assert_eq!(physical_model_argument(&effort_only), None);
+            assert_eq!(
+                physical_effort_argument(&effort_only).as_deref(),
+                Some("low")
+            );
             let tier_agy = resolve_route(source, "agy", "", "", "reviewer").unwrap();
             assert_eq!(tier_agy.provider, "antigravity");
             // The route keeps the base model; only the CLI argument is the exact selector.

@@ -283,6 +283,7 @@ fn skill_router_detaches_context_pressure_handoff_capture_via_host_services() {
             assert!(!out.contains("migrate to a fresh session"), "{out}");
             assert!(!out.contains("continue in a fresh session"), "{out}");
             assert!(!out.contains("wrap up now"), "{out}");
+            assert!(!out.contains("finish or record"), "{out}");
         } else {
             assert!(!out.contains("native in-session compaction"), "{out}");
         }
@@ -388,8 +389,14 @@ fn surface_rows_are_native_and_legacy_rows_migrate_to_them() {
     assert_eq!(owned("oms resume-hook").as_deref(), Some("resume-hook.sh"));
     assert_eq!(owned("oms resume-hook --x"), None);
     assert_eq!(owned("oms unknown-hook"), None);
-    let mut hooks =
-        serde_json::json!({"SessionStart":[{"hooks":[{"type":"command","command":legacy}]}]});
+    let guard =
+        serde_json::json!({"type":"command","command":"oms main-write-guard-hook","timeout":5});
+    let mut custom = guard.clone();
+    custom["timeout"] = serde_json::json!(9);
+    let mut hooks = serde_json::json!({"SessionStart":[{"hooks":[{"type":"command","command":legacy}]}],
+            "PreToolUse":[{"matcher":"Edit|Write|MultiEdit|NotebookEdit","hooks":[guard,custom,
+                {"type":"command","command":"oms main-write-guard-hook --custom"}]},
+                {"matcher":"Edit","hooks":[guard]}]});
     let surfaces_cfg = [
         serde_json::json!({"event":"SessionStart","script":"resume-hook.sh","matcher":null,"timeout":null}),
     ];
@@ -399,6 +406,16 @@ fn surface_rows_are_native_and_legacy_rows_migrate_to_them() {
         "oms resume-hook"
     );
     assert!(!hooks.to_string().contains("python-entry"));
+    assert_eq!(
+        hooks["PreToolUse"][0]["hooks"],
+        serde_json::json!([
+            custom, {"type":"command","command":"oms main-write-guard-hook --custom"}
+        ])
+    );
+    assert_eq!(hooks["PreToolUse"][1]["hooks"][0], guard);
+    let retained = hooks["PreToolUse"].clone();
+    surfaces::remove(&mut hooks, &roots);
+    assert_eq!(hooks["PreToolUse"], retained);
 }
 
 #[test]
@@ -430,352 +447,37 @@ fn syntax_guard_reports_json_errors_without_an_interpreter() {
 }
 
 #[test]
-fn main_write_guard_refuses_managed_repository_edits_from_a_panel_main_only() {
-    const NAME: &str = "main_write_guard_refuses_managed_repository_edits_from_a_panel_main_only";
-    const MAIN: [(&str, &str); 2] = [
-        ("OMS_PANEL_MAIN_ATTEMPT", "att-main-write"),
-        ("OMS_PANEL_SESSION", "oms-main-write"),
-    ];
-    if std::env::var_os("OMS_TEST_CLEAN_CHILD").is_none() {
-        clean_env_child(NAME, &MAIN);
-        clean_env_child(NAME, &[MAIN[0], MAIN[1], ("OMS_ROOM_REPO", "repo")]);
-        clean_env_child(NAME, &[MAIN[0], MAIN[1], ("OMS_MAIN_WRITE_GUARD", "0")]);
-        clean_env_child(NAME, &[MAIN[0], MAIN[1], ("OMS_HARNESS_CHILD", "1")]);
-        clean_env_child(
-            NAME,
-            &[MAIN[0], MAIN[1], ("OMS_HARNESS_DELEGATE_DEPTH", "1")],
-        );
-        clean_env_child(NAME, &[MAIN[0], MAIN[1], ("OMS_PANEL_DISPATCH", "1")]);
-        clean_env_child(NAME, &[]);
-        return;
-    }
-    let set = |name: &str| std::env::var(name).unwrap_or_default();
-    let enforced = !set("OMS_PANEL_SESSION").is_empty()
-        && set("OMS_PANEL_DISPATCH") != "1"
-        && set("OMS_MAIN_WRITE_GUARD") != "0"
-        && set("OMS_HARNESS_CHILD") != "1"
-        && matches!(set("OMS_HARNESS_DELEGATE_DEPTH").as_str(), "" | "0");
-    let tmp = TempDir::new("main-write");
-    let repo = git_repo(&tmp);
-    let git = |dir: &Path, args: &[&str]| {
-        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
-        assert!(
-            Command::new("git")
-                .args(identity)
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .current_dir(dir)
-                .status()
-                .expect("git")
-                .success()
-        );
-    };
-    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
-    git(
-        &repo,
-        &["worktree", "add", "-q", "../linked", "-b", "linked"],
+fn retired_write_guard_is_not_an_executable_command() {
+    let tmp = TempDir::new("native-edit");
+    let old = "main-write-guard-hook";
+    assert!(!oms_command_hooks::owns_hook(old, &[]));
+    assert_eq!(
+        hook(&tmp, old, &[], b"{}"),
+        (75, String::new(), String::new())
     );
-    let submodule = repo.join("sub");
-    fs::create_dir_all(&submodule).unwrap();
-    let module_git = repo.join(".git/modules/sub");
-    fs::create_dir_all(module_git.parent().unwrap()).unwrap();
-    git(
-        &repo,
-        &[
-            "init",
-            "-q",
-            "--separate-git-dir",
-            module_git.to_str().unwrap(),
-            submodule.to_str().unwrap(),
-        ],
+    assert_eq!(
+        harness(&tmp, old, &serde_json::json!({})),
+        (0, String::new())
     );
-    let sub_dir = repo.join("sub_dir");
-    fs::create_dir_all(&sub_dir).unwrap();
-    let outside = tmp.path().join("outside");
-    fs::create_dir_all(&outside).unwrap();
-    let link_dir = outside.join("link_dir");
-    std::os::unix::fs::symlink(&sub_dir, &link_dir).unwrap();
-    std::os::unix::fs::symlink(&outside, repo.join("outlink")).unwrap();
-    let dangling = outside.join("dangling.rs");
-    std::os::unix::fs::symlink(repo.join("does-not-exist.rs"), &dangling).unwrap();
-    let other_repo = tmp.path().join("other");
-    fs::create_dir_all(&other_repo).unwrap();
-    git(&other_repo, &["init", "-q"]);
-
-    let run_raw = |raw: &[u8]| hook(&tmp, "main-write-guard-hook", &[], raw);
-    let run_in = |cwd: &Path, tool: &str, key: &str, path: &Path| {
-        let payload =
-            serde_json::json!({"tool_name":tool,"cwd":cwd,"tool_input":{key:path}}).to_string();
-        run_raw(payload.as_bytes())
-    };
-    let assert_refused_if_enforced = |label: &str, (code, out, err): (i32, String, String)| {
-        if enforced {
-            assert_eq!((code, out.as_str()), (2, ""), "{label}");
-            assert!(
-                err.starts_with("main write guard: ") && err.contains("--dispatch"),
-                "{label}: {err}"
-            );
-        } else {
-            assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "{label}");
-        }
-    };
-
-    for (label, tool, key, path) in [
-        (
-            "Edit absolute",
-            "Edit",
-            "file_path",
-            repo.join("src/new.rs"),
-        ),
-        (
-            "Write relative missing nested",
-            "Write",
-            "file_path",
-            PathBuf::from("nested/missing/new.rs"),
-        ),
-        (
-            "MultiEdit absolute",
-            "MultiEdit",
-            "file_path",
-            repo.join("src/multi.rs"),
-        ),
-        (
-            "NotebookEdit linked worktree",
-            "NotebookEdit",
-            "notebook_path",
-            tmp.path().join("linked/a.ipynb"),
-        ),
-        (
-            "Edit submodule",
-            "Edit",
-            "file_path",
-            submodule.join("lib.rs"),
-        ),
-        (
-            "Write external symlink",
-            "Write",
-            "file_path",
-            link_dir.join("inside.rs"),
-        ),
-        (
-            "Edit external symlink parent traversal",
-            "Edit",
-            "file_path",
-            link_dir.join("../escaped.rs"),
-        ),
-        (
-            "Write dangling external symlink",
-            "Write",
-            "file_path",
-            dangling,
-        ),
-    ] {
-        assert_refused_if_enforced(label, run_in(&repo, tool, key, &path));
-    }
-
-    if !set("OMS_ROOM_REPO").is_empty() {
-        let outside_cwd = std::env::temp_dir();
-        assert_refused_if_enforced(
-            "OMS_ROOM_REPO with outside payload cwd",
-            run_in(&outside_cwd, "Edit", "file_path", &repo.join("src/room.rs")),
-        );
-        assert_eq!(
-            run_in(
-                &outside_cwd,
-                "Write",
-                "file_path",
-                &tmp.path().join("notes.md")
-            ),
-            (0, String::new(), String::new()),
-        );
-    }
-
-    for payload in [
-        serde_json::json!({"tool_name":"Edit","cwd":repo,"tool_input":{"file_path":""}}),
-        serde_json::json!({"tool_name":"Edit","cwd":repo,"tool_input":{}}),
-        serde_json::json!({"tool_name":"Edit","cwd":repo,"tool_input":{"file_path":123}}),
-    ] {
-        assert_eq!(
-            run_raw(payload.to_string().as_bytes()),
-            (0, String::new(), String::new()),
-            "{payload}"
-        );
-    }
-
-    let (code, out, err) = run_raw(b"{");
-    assert_eq!((code, out.as_str()), (0, ""));
-    if enforced {
-        assert!(
-            err.contains("main write guard: cannot evaluate this edit"),
-            "{err}"
-        );
-    } else {
-        assert_eq!(err, "");
-    }
-
-    for (label, path) in [
-        ("outside file", tmp.path().join("notes.md")),
-        ("unrelated git repo", other_repo.join("src/a.rs")),
-    ] {
-        assert_eq!(
-            run_in(&repo, "Write", "file_path", &path),
-            (0, String::new(), String::new()),
-            "{label}"
-        );
-    }
-
-    // Codex Main: the plugin routes apply_patch through harness-hook, which
-    // must answer with a PreToolUse deny decision rather than an exit status.
-    let codex = |patch: String| {
-        let payload = serde_json::json!({"hook_event_name":"PreToolUse","tool_name":"apply_patch",
-            "cwd":repo,"tool_input":{"command":patch}});
-        hook(
-            &tmp,
-            "harness-hook",
-            &["main-write-guard-hook"],
-            payload.to_string().as_bytes(),
-        )
-    };
-    let patch = |body: &str| format!("*** Begin Patch\n{body}*** End Patch\n");
-    let outside = tmp.path().join("notes.md");
-    for (label, body) in [
-        (
-            "Codex add relative",
-            "*** Add File: src/codex.rs\n+fn x() {}\n".into(),
-        ),
-        (
-            "Codex delete in linked worktree",
-            format!(
-                "*** Delete File: {}\n",
-                tmp.path().join("linked/a.rs").display()
-            ),
-        ),
-        (
-            "Codex move from outside into the repository",
-            format!(
-                "*** Update File: {}\n*** Move to: {}\n@@\n-a\n+b\n",
-                outside.display(),
-                repo.join("moved.rs").display()
-            ),
-        ),
-        (
-            "Codex outside add then inside update",
-            format!(
-                "*** Add File: {}\n+x\n*** Update File: src/lib.rs\n@@\n-a\n+b\n",
-                outside.display()
-            ),
-        ),
-        // Codex trims hunk headers, so indentation does not hide a target.
-        (
-            "Codex indented first header",
-            "  *** Add File: src/indented.rs\n+x\n".into(),
-        ),
-        (
-            "Codex tab-indented update after outside add",
-            format!(
-                "*** Add File: {}\n+x\n\t*** Update File: src/lib.rs\n@@\n-a\n+b\n",
-                outside.display()
-            ),
-        ),
-        // A header-like line the guard cannot classify fails closed.
-        (
-            "Codex unclassified header: unknown marker",
-            format!("*** Copy File: {}\n", outside.display()),
-        ),
-        (
-            "Codex unclassified header: miscased marker",
-            format!("*** add file: {}\n+x\n", outside.display()),
-        ),
-        // Codex keeps `~` literal: `~/x` from the repository is inside it.
-        (
-            "Codex literal tilde",
-            "*** Add File: ~/tilde.rs\n+x\n".into(),
-        ),
-        // Lexical `..` lands inside; the filesystem reading leaves it.
-        (
-            "Codex lexical parent through an outward symlink",
-            "*** Add File: outlink/../lexical.rs\n+x\n".into(),
-        ),
-        // The filesystem reading lands inside; lexical `..` leaves it.
-        (
-            "Codex symlink parent traversal",
-            format!(
-                "*** Add File: {}\n+x\n",
-                link_dir.join("../escaped.rs").display()
-            ),
-        ),
-    ] {
-        let (code, out, err) = codex(patch(&body));
-        assert_eq!((code, err.as_str()), (0, ""), "{label}");
-        if enforced {
-            let decision: serde_json::Value =
-                serde_json::from_str(&out).unwrap_or_else(|e| panic!("{label}: {e}: {out:?}"));
-            let specific = &decision["hookSpecificOutput"];
-            assert_eq!(specific["hookEventName"], "PreToolUse", "{label}");
-            assert_eq!(specific["permissionDecision"], "deny", "{label}");
-            let reason = specific["permissionDecisionReason"].as_str().unwrap();
-            assert!(
-                reason.starts_with("main write guard: ") && reason.contains("--dispatch"),
-                "{label}: {reason}"
-            );
-            assert_eq!(
-                reason.contains("cannot classify"),
-                label.starts_with("Codex unclassified header"),
-                "{label}: {reason}"
-            );
-        } else {
-            assert_eq!(out, "", "{label}");
-        }
-    }
-    for (label, body) in [
-        (
-            "Codex outside add",
-            format!("*** Add File: {}\n+x\n", outside.display()),
-        ),
-        (
-            "Codex unrelated repository",
-            format!(
-                "*** Update File: {}\n@@\n-a\n+b\n",
-                other_repo.join("a.rs").display()
-            ),
-        ),
-        ("Codex empty patch", String::new()),
-        (
-            "Codex indented outside update with rule context",
-            format!(
-                "  *** Update File: {}\n@@\n ***\n-a\n+b\n",
-                outside.display()
-            ),
-        ),
-    ] {
-        assert_eq!(
-            codex(patch(&body)),
-            (0, String::new(), String::new()),
-            "{label}"
-        );
-    }
 }
 
-/// The shipped Codex plugin shim binds `apply_patch` to the Main write guard,
-/// tries every candidate root, and refuses an active Main when no guard is
-/// reachable instead of letting the edit through unchecked.
 #[test]
-fn codex_plugin_shim_routes_every_root_and_fails_closed_for_main() {
+fn codex_plugin_shim_routes_every_root_and_omits_the_retired_guard() {
     let plugin_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/oh-my-setting");
     let shim = fs::read_to_string(plugin_src.join("scripts/harness-hook.sh")).unwrap();
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(plugin_src.join("hooks.json")).unwrap()).unwrap();
-    let bound: Vec<&str> = manifest["hooks"]["PreToolUse"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|g| g["matcher"] == "apply_patch")
-        .flat_map(|g| g["hooks"].as_array().unwrap())
-        .filter_map(|h| h["command"].as_str())
-        .collect();
-    assert_eq!(
-        bound,
-        [r#"bash "${CLAUDE_PLUGIN_ROOT:-.}/scripts/harness-hook.sh" main-write-guard-hook"#]
+    assert!(manifest["hooks"].get("PreToolUse").is_none());
+    assert!(
+        manifest["hooks"]["PostToolUse"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["matcher"] == "Bash"
+                && row["hooks"][0]["command"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(" telemetry-hook"))
     );
     let allow: Vec<&str> = shim
         .lines()
@@ -784,7 +486,7 @@ fn codex_plugin_shim_routes_every_root_and_fails_closed_for_main() {
         .unwrap()
         .split('|')
         .collect();
-    assert!(allow.contains(&"main-write-guard-hook"), "{allow:?}");
+    assert!(!allow.contains(&"main-write-guard-hook"), "{allow:?}");
 
     let tmp = TempDir::new("codex-shim");
     let t = tmp.path();
@@ -874,7 +576,9 @@ fn codex_plugin_shim_routes_every_root_and_fails_closed_for_main() {
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let path = format!("{}:/usr/bin:/bin", t.join("bin").display());
-    let payload = r#"{"hook_event_name":"PreToolUse","tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Add File: x.rs\n+x\n*** End Patch\n"}}"#;
+    let payload = r#"{"hook_event_name":"PostToolUse","tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Add File: x.rs\n+x\n*** End Patch\n"}}"#;
+    let input = t.join("post-tool.json");
+    fs::write(&input, payload).unwrap();
     let run_home = |tool: &str, home: Option<&str>, env: &[(&str, &str)]| {
         let mut cmd = Command::new("bash");
         cmd.arg(plugin.join("scripts/harness-hook.sh"))
@@ -883,15 +587,11 @@ fn codex_plugin_shim_routes_every_root_and_fails_closed_for_main() {
             .env("PATH", &path)
             .env("OH_MY_SETTING_DIR", &failing)
             .envs(env.iter().copied())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stdin(fs::File::open(&input).unwrap());
         if let Some(home) = home {
             cmd.env("HOME", t.join(home));
         }
-        let mut child = cmd.spawn().unwrap();
-        std::io::Write::write_all(&mut child.stdin.take().unwrap(), payload.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
+        let out = cmd.output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         assert_eq!(out.status.code(), Some(0), "{tool} {home:?} {env:?}: {err}");
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -901,55 +601,16 @@ fn codex_plugin_shim_routes_every_root_and_fails_closed_for_main() {
         ("OMS_PANEL_MAIN_ATTEMPT", "att-shim"),
         ("OMS_PANEL_SESSION", "oms-shim"),
     ];
-    let guard = "main-write-guard-hook";
-    let denied = |out: &str| {
-        let decision: serde_json::Value =
-            serde_json::from_str(out).unwrap_or_else(|e| panic!("{e}: {out:?}"));
-        decision["hookSpecificOutput"]["permissionDecision"] == "deny"
-    };
-    // Unset HOME neither aborts the shim under `set -u` nor skips the guard:
-    // an active Main with no route is refused and a reachable root routes.
-    assert!(denied(&run_home(guard, None, &main)));
+    let guard = "syntax-guard-hook";
+    assert_eq!(run_home(guard, None, &main), "");
     let installed = t.join("home/.oh-my-setting").display().to_string();
     let env = [main[0], main[1], ("OH_MY_SETTING_DIR", installed.as_str())];
     assert_eq!(
         run_home(guard, None, &env),
         format!("routed:harness-hook {guard}:{payload}")
     );
-    for extra in [None, Some(("OMS_NATIVE_DISPATCHED", "1"))] {
-        let env: Vec<_> = main.iter().copied().chain(extra).collect();
-        let out = run(guard, "empty", &env);
-        let decision: serde_json::Value =
-            serde_json::from_str(&out).unwrap_or_else(|e| panic!("{extra:?}: {e}: {out:?}"));
-        let specific = &decision["hookSpecificOutput"];
-        assert_eq!(specific["hookEventName"], "PreToolUse");
-        assert_eq!(specific["permissionDecision"], "deny");
-        assert!(
-            specific["permissionDecisionReason"]
-                .as_str()
-                .unwrap()
-                .starts_with("main write guard: ")
-        );
-    }
-    for extra in [
-        ("OMS_PANEL_DISPATCH", "1"),
-        ("OMS_HARNESS_CHILD", "1"),
-        ("OMS_HARNESS_DELEGATE_DEPTH", "1"),
-        ("OMS_MAIN_WRITE_GUARD", "0"),
-        ("OMS_MAIN_WRITE_GUARD", "off"),
-    ] {
-        assert_eq!(
-            run(guard, "empty", &[main[0], main[1], extra]),
-            "",
-            "{extra:?}"
-        );
-    }
-    assert_eq!(run(guard, "empty", &[]), "", "non-panel session");
-    assert_eq!(
-        run("syntax-guard-hook", "empty", &main),
-        "",
-        "other hooks stay open"
-    );
+    assert_eq!(run(guard, "empty", &main), "");
+    assert_eq!(run("main-write-guard-hook", "home", &main), "");
     // Unstaged source root and failing OH_MY_SETTING_DIR fall through to the
     // installed root; an inherited CLAUDE_PLUGIN_ROOT does not redirect them.
     let decoy_root = decoy.display().to_string();
@@ -1930,8 +1591,7 @@ fn harness_hook_pi_panel_hook_prompts_hint_and_tools_stay_silent() {
     let base = |event: &str| serde_json::json!({"hook_event_name":event,"cwd":repo,"session_id":"pi-1","prompt":"build it"});
     let (code, out) = harness(&tmp, "panel-hook", &base("UserPromptSubmit"));
     assert_eq!(code, 0);
-    assert!(out.contains("[oms panel]"), "{out}");
-    assert!(out.contains("[oms intake]"), "{out}");
+    assert!(out.is_empty(), "{out}");
     assert!(!out.contains("build it"), "{out}");
     let (code, out) = harness(&tmp, "panel-hook", &base("PostToolUse"));
     assert_eq!((code, out.as_str()), (0, ""));
@@ -2072,32 +1732,7 @@ fn harness_hook_pi_relay_hint_rearms_the_panel_prompt_after_context_loss() {
     .unwrap();
     seed_room(&repo);
     strip_group_world_write(tmp.path());
-    let assert_main_contract = |hint: &str| {
-        assert!(hint.contains("You are a control-tower main"), "{hint}");
-        for obsolete_permission in [
-            "Direct edits are for local known-cause fixes",
-            "recovery after two failures",
-        ] {
-            assert!(!hint.contains(obsolete_permission), "{hint}");
-        }
-        for required in [
-            "Repository edits stay delegated, including small fixes and integration code",
-            "oms panel --continue TASK_ID --brief-file PATH",
-            "oms panel --dispatch integrator --access write --scope PATH",
-            "oms panel --dispatch researcher --access read",
-            "no worker can start, report the blocker and wait",
-            "specific user instruction for Main to make that change itself",
-            "Room as a --kind status message",
-            "unless the user started the panel with OMS_MAIN_WRITE_GUARD=0",
-        ] {
-            assert!(hint.contains(required), "missing {required}: {hint}");
-        }
-    };
-    assert_main_contract(&prompt(&tmp));
-    assert!(
-        !prompt(&tmp).contains("You are a control-tower main"),
-        "delivered once"
-    );
+    assert!(prompt(&tmp).is_empty(), "no standing instructions");
     let start = |source: &str| serde_json::json!({"hook_event_name":"SessionStart","source":source,"cwd":repo,"session_id":"pi-9"});
     let sessions = repo.join(".oms/hooks/sessions");
     for source in ["compact", "clear", "resume", "startup"] {
@@ -2120,24 +1755,15 @@ fn harness_hook_pi_relay_hint_rearms_the_panel_prompt_after_context_loss() {
             "dedup digest removed"
         );
         let first = prompt(&tmp);
-        assert_main_contract(&first);
+        assert!(!first.contains("delegated"));
         let line = format!("resumed after {source}: ");
         if source == "startup" {
             assert!(!first.contains("resumed after"), "{first}");
         } else {
             assert!(first.contains(&line), "{source}: {first}");
             assert!(first.contains("your plan task: t1 (running);"), "{first}");
-            assert!(
-                first.find(&line) < first.find("You are a control-tower main"),
-                "resume line leads"
-            );
         }
-        let second = prompt(&tmp);
-        assert!(!second.contains("resumed after"), "once: {second}");
-        assert!(
-            second.contains("Main manages; repository edits stay delegated"),
-            "short reminder preserves the role contract: {second}"
-        );
+        assert!(prompt(&tmp).is_empty(), "no repeated prompt");
     }
     // OMS_ROOM_ID still names the pre-rollover room: the line follows the successor
     room_run(&repo, &["rollover", "--id", "room-test"]);
@@ -2155,36 +1781,26 @@ fn harness_hook_pi_relay_hint_rearms_the_panel_prompt_after_context_loss() {
     );
     harness(&tmp, "relay-hint", &start("compact"));
     let rolled = prompt(&tmp);
-    assert_main_contract(&rolled);
+
     assert!(rolled.contains("resumed after compact: "), "{rolled}");
     assert!(rolled.contains("status: after rollover."), "{rolled}");
     // other sources and other events leave the delivered marker alone
-    assert!(!prompt(&tmp).contains("You are a control-tower main"));
+    assert!(prompt(&tmp).is_empty());
     let other = serde_json::json!({"hook_event_name":"SessionStart","source":"fork","cwd":repo,"session_id":"pi-9"});
     assert_eq!(harness(&tmp, "relay-hint", &other), (0, String::new()));
-    assert!(!prompt(&tmp).contains("You are a control-tower main"));
+    assert!(prompt(&tmp).is_empty());
     let events = fs::read_to_string(repo.join(".oms/hooks/events.jsonl")).unwrap();
     assert!(
         events.contains("\"injection\"") && events.contains("\"panel\""),
         "{events}"
     );
-    assert!(
-        !events.contains("You are a control-tower main"),
-        "rows stay content-free"
-    );
+    assert!(!events.contains("after rollover"), "rows stay content-free");
     fs::write(
         repo.join(".oms/plan/tasks.json"),
         r#"{"tasks":{"t2":{"id":"t2","state":"ready","depends":[]}}}"#,
     )
     .unwrap();
-    let ready = prompt(&tmp);
-    assert!(ready.contains("next ready: t2"), "{ready}");
-    assert!(
-        ready.contains("managed plan-run claims the ready task itself"),
-        "{ready}"
-    );
-    assert!(ready.contains("do not pre-claim"), "{ready}");
-    assert!(!ready.contains("claim it before starting work"), "{ready}");
+    assert!(prompt(&tmp).is_empty(), "ready tasks do not impose a route");
 }
 
 #[test]
@@ -2510,6 +2126,12 @@ fn panel_safe_point_reads_activity_once_and_keeps_noop_hook_parity() {
     assert_eq!(harness(&tmp, "panel-hook", &stopped), (0, String::new()));
     let row: serde_json::Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
     assert_eq!(row["state"], "idle");
+    let context = serde_json::json!({"hook_event_name":"PiContext","cwd":repo,"session_id":"s1"});
+    assert_eq!(harness(&tmp, "panel-hook", &context), (0, String::new()));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&state).unwrap()).unwrap(),
+        row
+    );
     for raw in [
         b"".as_slice(),
         b"null",
@@ -2935,197 +2557,200 @@ fn codex_hud_upgrades_the_legacy_block_and_keeps_custom_status_lines() {
 }
 
 #[test]
-fn intake_reminder_is_stateless_and_limited_to_real_requests() {
-    let mode = std::env::var("OMS_TEST_INTAKE_MODE").unwrap_or_default();
-    if mode.is_empty() {
-        let spawn = |case: &str, extra: &[(&str, &str)]| {
-            let mut cmd = Command::new(std::env::current_exe().expect("test exe"));
-            cmd.args([
-                "--exact",
-                "intake_reminder_is_stateless_and_limited_to_real_requests",
-                "--test-threads=1",
-                "--nocapture",
-            ]);
-            for (k, _) in std::env::vars_os() {
-                if k.to_string_lossy().starts_with("OMS_") {
-                    cmd.env_remove(k);
-                }
-            }
-            cmd.env_remove("CLAUDE_CODE_MESSAGING_SOCKET");
-            cmd.env(
-                "CLAUDE_CONFIG_DIR",
-                std::env::temp_dir().join("oms-hooks-no-claude"),
-            );
-            cmd.env("OMS_TEST_INTAKE_MODE", case);
-            cmd.envs(extra.iter().copied());
-            let out = cmd.output().expect("spawn intake child");
-            assert!(
-                out.status.success(),
-                "{case}: {}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        spawn("normal", &[]);
-        spawn("router_off", &[("OMS_SKILL_ROUTER_OFF", "1")]);
-        spawn(
-            "child",
-            &[
-                ("OMS_HARNESS_CHILD", "1"),
-                ("OMS_PANEL_MAIN_ATTEMPT", "att_test"),
-                ("OMS_PANEL_SESSION", "oms-test"),
-                ("OMS_ROOM_ID", "room-test"),
-                ("OMS_ROOM_PARTICIPANT", "part-test"),
-            ],
-        );
-        spawn(
-            "delegate",
-            &[
-                ("OMS_HARNESS_DELEGATE_DEPTH", "1"),
-                ("OMS_PANEL_MAIN_ATTEMPT", "att_test"),
-                ("OMS_PANEL_SESSION", "oms-test"),
-                ("OMS_ROOM_ID", "room-test"),
-                ("OMS_ROOM_PARTICIPANT", "part-test"),
-            ],
-        );
+fn plain_requests_have_no_intake_or_workflow_mandate_and_stop_never_forces_a_turn() {
+    let name = "plain_requests_have_no_intake_or_workflow_mandate_and_stop_never_forces_a_turn";
+    if !clean_env_child(
+        name,
+        &[
+            ("OMS_SESSION_BUDGET_TURNS", "1"),
+            ("OMS_STATE_HINTS", "0"),
+            ("OMS_WORK_JOURNAL", "0"),
+            ("OMS_CTX_CAPTURE", "0"),
+        ],
+    ) {
         return;
     }
-    let tmp = TempDir::new(&format!("intake-{mode}"));
+    let tmp = TempDir::new("quiet");
     let repo = git_repo(&tmp);
-    if matches!(mode.as_str(), "child" | "delegate" | "router_off") {
-        let prompt_payload = serde_json::json!({
-            "hook_event_name": "UserPromptSubmit",
-            "cwd": repo,
-            "session_id": "s",
-            "prompt": "continue work",
-        });
-        let pre_payload = serde_json::json!({
-            "hook_event_name": "PreInvocation",
-            "cwd": repo,
-            "session_id": "s",
-            "prompt": "",
-            "intake_eligible": true,
-        });
-        let direct = hook(
-            &tmp,
-            "skill-router",
-            &[],
-            prompt_payload.to_string().as_bytes(),
-        )
-        .1;
-        let codex = harness(&tmp, "skill-router", &prompt_payload);
-        let pre = hook(
-            &tmp,
-            "skill-router",
-            &[],
-            pre_payload.to_string().as_bytes(),
-        )
-        .1;
-        if mode == "delegate" {
-            assert!(
-                direct.contains("[oms panel]") && !direct.contains("[oms intake]"),
-                "{direct}"
-            );
-            assert_eq!(codex.0, 0);
-            assert!(
-                codex.1.contains("[oms panel]") && !codex.1.contains("[oms intake]"),
-                "{}",
-                codex.1
-            );
-            assert!(!pre.contains("[oms intake]"), "{pre}");
-            let panel = harness(&tmp, "panel-hook", &prompt_payload);
-            assert_eq!(panel.0, 0);
-            assert!(
-                panel.1.contains("[oms panel]") && !panel.1.contains("[oms intake]"),
-                "{}",
-                panel.1
-            );
-        } else {
-            assert_eq!(direct, "");
-            assert_eq!(codex, (0, String::new()));
-            assert_eq!(pre, "");
-            if mode == "child" {
-                assert_eq!(
-                    harness(&tmp, "panel-hook", &prompt_payload),
-                    (0, String::new())
-                );
-            }
-            assert!(!repo.join(".oms").exists(), "unadopted repo gains no state");
-        }
+    fs::create_dir_all(repo.join(".oms")).unwrap();
+    for event in ["UserPromptSubmit", "PreInvocation"] {
+        let v = serde_json::json!({"cwd":repo,"hook_event_name":event,"session_id":"s","prompt":"change this","intake_eligible":true});
+        assert_eq!(
+            hook(&tmp, "skill-router", &[], v.to_string().as_bytes()),
+            (0, String::new(), String::new())
+        );
+        assert_eq!(harness(&tmp, "skill-router", &v), (0, String::new()));
+    }
+    let v = serde_json::json!({"cwd":repo,"hook_event_name":"Stop","session_id":"s"});
+    let (code, out) = harness(&tmp, "turn-guard", &v);
+    assert_eq!(code, 0);
+    let notice: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        notice["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("session budget")
+    );
+    assert!(notice.get("decision").is_none());
+    assert_eq!(harness(&tmp, "turn-guard", &v), (0, String::new()));
+}
+
+#[test]
+fn adaptive_hook_replays_only_real_events_and_addresses_the_originating_session() {
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let name = "adaptive_hook_replays_only_real_events_and_addresses_the_originating_session";
+    let home = TempDir::new("observer-home");
+    if !clean_env_child(
+        name,
+        &[
+            ("HOME", home.path().join("private").to_str().unwrap()),
+            ("OMS_PANEL_MAIN_ATTEMPT", "att-observer"),
+            ("OMS_PANEL_SESSION", "oms-observer"),
+            ("OMS_WORK_JOURNAL", "0"),
+            ("OMS_STATE_HINTS", "0"),
+            ("OMS_PEER_ADVISORY", "0"),
+        ],
+    ) {
         return;
     }
-    let run = |prompt: &str, id: &str| {
-        let payload = serde_json::json!({"hook_event_name":"UserPromptSubmit","cwd":repo,"session_id":id,"prompt":prompt});
-        hook(&tmp, "skill-router", &[], payload.to_string().as_bytes()).1
+    let fixture_home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    fs::create_dir(&fixture_home).expect("exclusive temporary home");
+    fs::set_permissions(&fixture_home, fs::Permissions::from_mode(0o700)).unwrap();
+    let tmp = TempDir::new("observer");
+    let repo = git_repo(&tmp);
+    fs::create_dir_all(repo.join(".oms")).unwrap();
+    let signal = |session: &str, i: u32| {
+        json!({"hook_event_name":"PostToolUse","tool_name":"Bash","cwd":repo,
+        "session_id":session,"tool_use_id":format!("test-{i}"),"tool_input":{"command":"cargo test sensitive-name"},
+        "tool_response":{"exit_code":1}})
     };
-    for prompt in [
-        "이어서",
-        "고쳐",
-        "고쳐줘",
-        "/goal ship it",
-        "<doc>fix the parser</doc>",
-    ] {
-        let out = run(prompt, "s");
-        assert!(
-            out.contains("[oms intake]")
-                && out.contains("role, scope, and checks")
-                && out.contains("existing task list")
-                && out.contains("initializes no state"),
-            "{prompt}: {out}"
-        );
-        assert!(
-            !out.contains(prompt),
-            "raw prompt must never be echoed: {prompt}: {out}"
-        );
-        assert_eq!(run(prompt, "s"), out, "stateless: repeats identically");
-        let payload = serde_json::json!({"hook_event_name":"UserPromptSubmit","cwd":repo,"session_id":"s","prompt":prompt});
-        let (code, codex_out) = harness(&tmp, "skill-router", &payload);
-        assert_eq!(code, 0);
-        let doc: serde_json::Value = serde_json::from_str(&codex_out).expect("codex json");
+    for i in 1..=3 {
         assert_eq!(
-            doc["hookSpecificOutput"]["hookEventName"],
-            "UserPromptSubmit"
+            harness(&tmp, "telemetry-hook", &signal("codex", i)),
+            (0, String::new())
         );
-        let ctx = doc["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap_or("");
-        assert!(ctx.contains("[oms intake]"), "{prompt}: {ctx}");
-        assert!(!ctx.contains(prompt), "{prompt}: {ctx}");
     }
-    for prompt in [
-        "",
-        "   ",
-        "?",
-        "<task-notification>done</task-notification>",
-        "[SYSTEM NOTIFICATION] wake",
-        "Another Claude session sent a message: ping",
-        "Your claude.ai usage limit has reset.",
-        "Task from Overall Main. Work within this task and report the result here. x",
-    ] {
-        assert!(!run(prompt, "s").contains("[oms intake]"), "{prompt}");
+    assert!(!repo.join(".oms/hooks/sessions").exists());
+    let meta = repo.join(".git").metadata().unwrap();
+    let fingerprint = Sha256::new()
+        .chain_update(repo.as_os_str().as_bytes())
+        .chain_update(meta.dev().to_be_bytes())
+        .chain_update(meta.ino().to_be_bytes())
+        .finalize();
+    let store = fixture_home.join(".local/state/oh-my-setting/auto-consult");
+    fs::create_dir_all(&store).unwrap();
+    strip_group_world_write(&fixture_home);
+    let path = store.join(format!("{fingerprint:x}.json"));
+    let mut grant = json!({"id":"fixture","enabled":true,"targets":["claude","codex"],"max_calls":1,"calls":[]});
+    fs::write(&path, grant.to_string()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    for (i, expect) in [(1, false), (2, false), (2, false), (3, true), (4, false)] {
+        let (code, out) = harness(&tmp, "telemetry-hook", &signal("codex", i));
+        assert_eq!(code, 0);
+        let mut v = signal("claude", i);
+        v["hook_event_name"] = json!("PostToolUseFailure");
+        let (code2, out2, err2) = hook(&tmp, "fail-ledger-hook", &[], v.to_string().as_bytes());
+        assert_eq!((code2, err2), (0, String::new()));
+        for (raw, event) in [(out, "PostToolUse"), (out2, "PostToolUseFailure")] {
+            if expect {
+                let value: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(value["hookSpecificOutput"]["hookEventName"], event);
+                assert!(
+                    value["hookSpecificOutput"]["additionalContext"]
+                        .as_str()
+                        .unwrap()
+                        .contains("continue locally")
+                );
+                assert!(value.get("decision").is_none());
+                assert!(!raw.contains("sensitive-name"));
+            } else {
+                assert!(raw.is_empty(), "{raw}");
+            }
+        }
     }
-    let legacy_pre = serde_json::json!({"hook_event_name":"PreInvocation","cwd":repo,"session_id":"s","prompt":""});
+    // Tool callbacks cannot deliver context in either adapter. Preserve evidence
+    // for a natural model call, without advancing mail or claiming a result.
+    let agy = |payload: Value| {
+        let (code, out, err) = hook(&tmp, "skill-router", &[], payload.to_string().as_bytes());
+        assert_eq!((code, err), (0, String::new()));
+        out
+    };
+    let next = || {
+        agy(
+            json!({"hook_event_name":"PreInvocation","session_id":"ag-1","cwd":repo,"invocationNum":2}),
+        )
+    };
+    let context = || {
+        harness(
+            &tmp,
+            "panel-hook",
+            &json!({"hook_event_name":"PiContext","session_id":"pi-9","cwd":repo}),
+        )
+        .1
+    };
+    for i in [1, 2, 2, 3] {
+        assert_eq!(
+            harness(&tmp, "panel-hook", &signal("pi-9", i)),
+            (0, String::new())
+        );
+        assert!(
+            agy(
+                json!({"hook_event_name":"PostToolUseFailure","tool_name":"run_workflow",
+            "session_id":"ag-1","cwd":repo,"tool_use_id":format!("ag-{i}"),
+            "operation_sha256":"a".repeat(64)})
+            )
+            .is_empty()
+        );
+        if i < 3 {
+            assert!(next().is_empty() && context().is_empty());
+        }
+    }
+    for notice in [next(), context()] {
+        assert!(
+            notice.contains("continue locally") && !notice.contains("sensitive-name"),
+            "{notice}"
+        );
+    }
+    assert!(next().is_empty() && prompt(&tmp).is_empty());
+    grant["calls"] = json!([{"request_id":"req-42","fingerprint":"","target":"claude","task_id":"","plan_id":"","task_sha256":"",
+        "delivery":{"session":format!("{:x}",Sha256::digest("codex")),"caller":"codex","background":true,"cancelled":false,"acknowledged":false},
+        "result":{"attempt_id":"a","code":0,"settled_at":1,"text":"untrusted response"}}]);
+    fs::write(&path, grant.to_string()).unwrap();
+    let resume = |sid: &str| {
+        harness(&tmp,"resume-hook",&json!({"hook_event_name":"SessionStart","source":"compact","cwd":repo,"session_id":sid})).1
+    };
+    assert!(!resume("claude").contains("req-42"));
+    let notice = resume("codex");
     assert!(
-        !hook(&tmp, "skill-router", &[], legacy_pre.to_string().as_bytes())
-            .1
-            .contains("[oms intake]")
+        notice.contains("--request-id req-42") && !notice.contains("untrusted response"),
+        "{notice}"
     );
-    let false_pre = serde_json::json!({"hook_event_name":"PreInvocation","cwd":repo,"session_id":"s","prompt":"","intake_eligible":false});
-    assert!(
-        !hook(&tmp, "skill-router", &[], false_pre.to_string().as_bytes())
-            .1
-            .contains("[oms intake]")
+    assert!(!resume("codex").contains("req-42"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), grant.to_string());
+    grant["calls"][0]["delivery"]["session"] = json!(format!("{:x}", Sha256::digest("ag-1")));
+    fs::write(&path, grant.to_string()).unwrap();
+    assert!(next().contains("req-42"));
+    assert!(next().is_empty() && context().is_empty());
+    grant["calls"][0]["delivery"]["session"] = json!(format!("{:x}", Sha256::digest("pi-9")));
+    fs::write(&path, grant.to_string()).unwrap();
+    assert_eq!(
+        harness(&tmp, "panel-hook", &signal("pi-9", 4)),
+        (0, String::new())
     );
-    let eligible_pre = serde_json::json!({"hook_event_name":"PreInvocation","cwd":repo,"session_id":"s","prompt":"","intake_eligible":true});
-    let pre_out = hook(
-        &tmp,
-        "skill-router",
-        &[],
-        eligible_pre.to_string().as_bytes(),
-    )
-    .1;
-    assert!(pre_out.contains("[oms intake]"), "{pre_out}");
-    assert!(!repo.join(".oms").exists(), "unadopted repo gains no state");
+    assert!(context().contains("req-42"));
+    assert!(context().is_empty());
+    let start =
+        json!({"hook_event_name":"SessionStart","session_id":"pi-9","cwd":repo,"source":"compact"});
+    assert_eq!(harness(&tmp, "relay-hint", &start), (0, String::new()));
+    assert!(prompt(&tmp).contains("req-42"));
+    assert!(prompt(&tmp).is_empty());
+    let events = fs::read_to_string(repo.join(".oms/hooks/events.jsonl")).unwrap();
+    assert_eq!(events.matches("collaboration_opportunity").count(), 8);
+    for item in ["req-42", "sensitive-name", "untrusted response"] {
+        assert!(!events.contains(item));
+    }
 }
 
 #[test]

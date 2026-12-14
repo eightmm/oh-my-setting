@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 const META: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const EXT: &str = "io.modelcontextprotocol/tasks";
-const PANEL_URI: &str = "ui://oms/conversation-panel/v49.html";
+const PANEL_URI: &str = "ui://oms/conversation-panel/v50.html";
 const HOME_URI: &str = "ui://oms/home/v2.html";
 const GRAPH_URI: &str = "ui://oms/project-graph/v2.html";
 // A size budget, not a host limit: it began as 240 KiB when the server stripped indentation, and
@@ -2833,7 +2833,7 @@ fn desktop_lead_conversations() {
     assert_eq!(key.len(), 64);
     // A Main Lead reuses the current owner; neither status nor opening starts a peer.
     let main_receipt = json!({"status":"main","request":null,"room":"lead-room","participant":"owner",
-        "attempt":"main-attempt","provider":"codex","harness":"codex","coordination":"lead-main","role":"main"});
+        "attempt":"main-attempt","provider":"codex","harness":"codex","coordination":"native-session","role":"main"});
     fixture_settings(
         &source,
         json!({"leadRoom":true,"mainLeadReceipt":main_receipt}),
@@ -5328,6 +5328,7 @@ fn conversation_panel() {
         json!("ui://oms/conversation-panel/v45.html"),
         json!("ui://oms/conversation-panel/v46.html"),
         json!("ui://oms/conversation-panel/v47.html"),
+        json!("ui://oms/conversation-panel/v49.html"),
         json!("ui://oms/conversation-panel/v48.html"),
     ] {
         let historical = read(&mut c, &historical_uri);
@@ -10316,6 +10317,19 @@ fn peer_start_threads() {
     let repo = t.repo();
     let mut c = Client::new(&source, &repo, false, true, false);
     for (args, message) in [
+        (json!({"kind":"auto","prompt":"q"}), "request_id"),
+        (
+            json!({"kind":"auto","request_id":"test","prompt":"q","include_memory":true}),
+            "unsupported argument",
+        ),
+        (
+            json!({"kind":"auto_cancel","request_id":"test","prompt":"q"}),
+            "unsupported argument",
+        ),
+        (
+            json!({"kind":"consult","request_id":"test","prompt":"q"}),
+            "auto action",
+        ),
         (json!({"kind":"consult","prompt":" "}), "prompt is required"),
         (
             json!({"kind":"consult","prompt":"q","providers":"--help"}),
@@ -11017,6 +11031,37 @@ fn executor_injection() {
         assert_eq!(seen.1, repo.canonicalize().unwrap());
     }
     assert_eq!(rec.0.lock().unwrap().len(), rows.as_array().unwrap().len());
+
+    // A completed grant answer can mention a real operation without becoming
+    // its task snapshot, even on a client that negotiated the tasks extension.
+    struct Answer(String);
+    impl CommandExecutor for Answer {
+        fn execute(&self, request: &CommandRequest<'_>) -> Result<Captured, String> {
+            assert!(request.is_consultation_action());
+            Ok(Captured::from_output(0, self.0.as_bytes(), b""))
+        }
+    }
+    let op = "ask-20261126T020000Z-abcdef12";
+    std::fs::create_dir_all(repo.join(".oms/artifacts/mcp").join(op)).unwrap();
+    let text = json!({"operation":op}).to_string();
+    let mut server = Server::with_executor(
+        &source,
+        &repo,
+        &flag,
+        config(true, true),
+        std::sync::Arc::new(Answer(text.clone())),
+    )
+    .unwrap();
+    let reply = server.handle(&json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "_meta":modern(),"name":"oms_peer_start","arguments":{"kind":"auto_result","request_id":"answer"}
+        }
+    })).unwrap();
+    assert_eq!(reply["result"]["resultType"], "complete");
+    assert_eq!(
+        reply["result"]["content"][0]["text"].as_str(),
+        Some(text.as_str())
+    );
 }
 fn clear_python(c: &mut Command) -> &mut Command {
     c.env_remove("PYTHONUTF8").env_remove("PYTHONIOENCODING")

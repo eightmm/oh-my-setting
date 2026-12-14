@@ -1,6 +1,6 @@
 //! Provider activity read from a captured pane: `Some("working")` only when a live status line
-//! sits just above the current input prompt, or, for Antigravity, when a native child's
-//! `  ● Agent(...)` row follows the prompt or a native timer row; `None` means unknown, never idle.
+//! sits just above the current input prompt or a current Antigravity child row shows
+//! a recognized activity. `None` means unknown, never idle.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeActivity {
@@ -68,8 +68,11 @@ pub(crate) fn native_activity(provider: &str, screen: &str) -> Option<NativeActi
             .iter()
             .position(|l| !l.is_empty() && !rule(l))
             .is_some_and(|i| {
-                agy_child(&chrome[i])
-                    || (agy_timer(&chrome[i]) && chrome.get(i + 1).is_some_and(|l| agy_child(l)))
+                agy_child_active(&chrome[i], false)
+                    || (agy_timer(&chrome[i])
+                        && chrome
+                            .get(i + 1)
+                            .is_some_and(|l| agy_child_active(l, false)))
             })
             || agy_intact_bare_child(&lines[prompt..])
     };
@@ -431,8 +434,9 @@ fn agy_status(l: &str) -> bool {
         && !c.as_str().trim_start().is_empty()
 }
 
-fn agy_child(l: &str) -> bool {
-    agy_child_fields(l, false).is_some()
+fn agy_child_active(line: &str, allow_bare: bool) -> bool {
+    agy_child_fields(line, allow_bare)
+        .is_some_and(|(_, _, activity)| agy_activity_label(activity).is_some())
 }
 
 fn agy_child_fields(l: &str, allow_bare: bool) -> Option<(&str, &str, &str)> {
@@ -562,7 +566,7 @@ fn agy_intact_bare_child(tail: &[String]) -> bool {
         && middle.iter().all(|l| {
             agy_timer(l) || agy_clipped_running_job(l) || agy_child_fields(l, true).is_some()
         })
-        && middle.iter().any(|l| agy_child_fields(l, true).is_some())
+        && middle.iter().any(|l| agy_child_active(l, true))
 }
 
 fn agy_prompt_chrome(lines: &[String]) -> Option<(&[String], &str)> {
@@ -662,9 +666,14 @@ pub(crate) fn agy_roster(screen: &str) -> Vec<AgyRosterRow> {
                 "research" | "researcher" => "Researcher",
                 "review" | "reviewer" => "Reviewer",
                 "verify" | "verifier" => "Verifier",
-                _ => "Worker",
+                "worker" => "Worker",
+                _ => "unknown",
             };
-            let title = title.strip_suffix(&format!(" {role}")).unwrap_or(title);
+            let title = if role == "unknown" {
+                title
+            } else {
+                title.strip_suffix(&format!(" {role}")).unwrap_or(title)
+            };
             let title = oms_panel_core::redact(title.as_bytes()).ok()?;
             let label = agy_activity_label(activity);
             let state = match label {
@@ -672,7 +681,7 @@ pub(crate) fn agy_roster(screen: &str) -> Vec<AgyRosterRow> {
                 Some("Editing") => "editing",
                 Some("Generating") => "generating",
                 Some("Running command") => "running",
-                _ => "working",
+                _ => "unknown",
             };
             static DURATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
                 regex::Regex::new(r"^(?:[0-9]{1,3}h)?(?:[0-9]{1,3}m)?(?:[0-9]{1,3}s)?$")
@@ -778,9 +787,9 @@ fn agy_roster_reads_only_the_current_prompt_chrome() {
             "running",
         ),
         ("Generating... · 53m1", Some("Generating"), "generating"),
-        ("Reading filefish · 4s", None, "working"),
-        ("Running commands · 4s", None, "working"),
-        ("Unknown secret prompt · 4s", None, "working"),
+        ("Reading filefish · 4s", None, "unknown"),
+        ("Running commands · 4s", None, "unknown"),
+        ("Unknown secret prompt · 4s", None, "unknown"),
     ] {
         let screen = roster.replace("Reading file · 53m17s", operation);
         let row = serde_json::to_value(&agy_roster(&screen)[0]).unwrap();
@@ -799,7 +808,7 @@ fn agy_roster_reads_only_the_current_prompt_chrome() {
     );
     let generated_rows = agy_roster(&generated);
     assert_eq!(generated_rows.len(), 2);
-    assert_eq!(generated_rows[0].role, "Worker");
+    assert_eq!(generated_rows[0].role, "unknown");
     assert_eq!(generated_rows[0].title, "Check Live Roster");
     assert_eq!(generated_rows[0].state, "reading");
     assert_eq!(observe("antigravity", &generated), Some("working"));
@@ -815,9 +824,27 @@ fn agy_roster_reads_only_the_current_prompt_chrome() {
     assert_eq!(bare_rows[0].elapsed.as_deref(), Some("12s"));
     assert_eq!(bare_rows[1].role, "Researcher");
     assert_eq!(bare_rows[1].title, "Bare Format Check");
-    assert_eq!(bare_rows[1].state, "working");
+    assert_eq!(bare_rows[1].state, "unknown");
     assert_eq!(bare_rows[1].elapsed.as_deref(), Some("5s"));
     assert_eq!(observe("antigravity", &bare_roster), Some("working"));
+    let ambiguous = bare_roster
+        .replace(
+            "slice-builder: Bare Reading Builder",
+            "custom: Bare Reading Unknown",
+        )
+        .replace("Reading file", "Check formatting");
+    let rows = agy_roster(&ambiguous);
+    assert_eq!(rows[0].title, "Bare Reading Unknown");
+    assert_eq!(rows[0].role, "unknown");
+    assert!(rows.iter().all(|row| row.state == "unknown"));
+    assert_eq!(observe("antigravity", &ambiguous), None);
+    assert_eq!(
+        observe(
+            "antigravity",
+            &ambiguous.replace("Gemini 4 Neon", "Gemini 4 Neon (Orchestrator)")
+        ),
+        None
+    );
     let pasted_bare = bare_roster.replace(
         "prior output",
         "  ● Agent(research: Pasted Bare) · Gemini 4 Neon  Reading file",
@@ -845,7 +872,7 @@ fn agy_roster_reads_only_the_current_prompt_chrome() {
     assert_eq!(leaf_bare_rows[0].elapsed.as_deref(), Some("12s"));
     assert_eq!(leaf_bare_rows[1].role, "Builder");
     assert_eq!(leaf_bare_rows[1].title, "AGY Bare Model Builder Leaf");
-    assert_eq!(leaf_bare_rows[1].state, "working");
+    assert_eq!(leaf_bare_rows[1].state, "unknown");
     assert_eq!(leaf_bare_rows[1].activity, None);
     assert_eq!(leaf_bare_rows[1].elapsed.as_deref(), Some("5s"));
     for slug in ["leaf-builders", "custom-builder", "leaf-builder-extra"] {
@@ -855,7 +882,7 @@ fn agy_roster_reads_only_the_current_prompt_chrome() {
         );
         let lookalike_rows = agy_roster(&lookalike);
         assert_eq!(lookalike_rows.len(), 2, "{slug}");
-        assert_eq!(lookalike_rows[0].role, "Worker", "{slug}");
+        assert_eq!(lookalike_rows[0].role, "unknown", "{slug}");
         assert_eq!(lookalike_rows[0].title, "AGY Display Fix Builder", "{slug}");
         assert_eq!(lookalike_rows[0].state, "reading", "{slug}");
         assert_eq!(lookalike_rows[0].activity, Some("Reading file"), "{slug}");

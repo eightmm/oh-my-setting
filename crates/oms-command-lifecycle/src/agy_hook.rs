@@ -9,42 +9,7 @@ use oms_command_operations::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::{
-    io::Read,
-    path::Path,
-    sync::{OnceLock, atomic::AtomicBool},
-};
-
-const OVERALL_MAIN_RELAY_PREFIX: &str =
-    "Task from Overall Main. Work within this task and report the result here.";
-
-fn automated_prompt(prompt: &str) -> bool {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(
-            r"^(?:<task-notification(?:\s|>)|\[SYSTEM NOTIFICATION\b|Another Claude session sent a message:|Your claude\.ai usage limit has reset\b)",
-        )
-        .expect("valid automated prompt regex")
-    })
-    .is_match(prompt)
-}
-
-fn intake_eligible(payload: &Value) -> bool {
-    if std::env::var_os("OMS_HARNESS_DELEGATE_DEPTH").is_some_and(|s| !s.is_empty() && s != "0") {
-        return false;
-    }
-    let Some(input) = payload["lastUserInput"].as_str() else {
-        return false;
-    };
-    let trimmed = input.trim();
-    if trimmed.is_empty()
-        || !trimmed.chars().any(char::is_alphanumeric)
-        || trimmed.starts_with(OVERALL_MAIN_RELAY_PREFIX)
-    {
-        return false;
-    }
-    !automated_prompt(trimmed)
-}
+use std::{io::Read, path::Path, sync::atomic::AtomicBool};
 
 fn sha256_hex(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
@@ -685,12 +650,45 @@ pub(crate) fn run(
     else {
         return empty();
     };
-    let is_child = if repo.join(".oms").is_dir() {
-        track(repo, &options.action, &payload, flag).unwrap_or(false)
-    } else {
-        false
-    };
-    if matches!(options.action.as_str(), "pretooluse" | "posttooluse") || is_child {
+    let adopted = repo
+        .join(".oms")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir());
+    if adopted && track(repo, &options.action, &payload, flag).unwrap_or(true) {
+        return empty();
+    }
+    let session = field(&payload, "conversationId");
+    let router = !std::env::var_os("OMS_SKILL_ROUTER_OFF").is_some_and(|s| s == "1");
+    let observing = adopted
+        && router
+        && !session.is_empty()
+        && session.len() <= 512
+        && !session.chars().any(char::is_control);
+    if matches!(options.action.as_str(), "pretooluse" | "posttooluse") {
+        let call = &payload["toolCall"];
+        let name = field(call, "name");
+        let id = field(call, "id");
+        let error = field(&payload, "error").trim();
+        if observing
+            && options.action == "posttooluse"
+            && !id.is_empty()
+            && id.len() <= 512
+            && !error.is_empty()
+            && call["args"].is_object()
+            && matches!(
+                name,
+                "invoke_subagent" | "swarm" | "run_workflow" | "manage_subagents"
+            )
+        {
+            // Non-error callbacks can describe a background start, never infer
+            // completion. Only correlate identical explicit errors.
+            let operation = sha256_hex(&json!([name, call["args"], error]).to_string());
+            let adapted = json!({"cwd":repo,"session_id":session,"hook_event_name":"PostToolUseFailure",
+                "tool_name":name,"tool_use_id":id,"operation_sha256":operation});
+            if let Ok(input) = r::bytes(&adapted) {
+                let _ = services.provider_hook("skill-router", &input, repo, source, true, flag);
+            }
+        }
         return empty();
     }
     let first = options.action == "preinvocation";
@@ -701,31 +699,29 @@ pub(crate) fn run(
     }]
     .as_i64()
     .unwrap_or(0);
-    if first && count <= 1 && repo.join(".oms").is_dir() {
-        let session = payload["conversationId"].as_str().unwrap_or("");
+    if first && count <= 1 && adopted {
         let adapted = json!({"cwd":repo,"session_id":session,"turn_id":format!("{session}:{count}"),"hook_event_name":"UserPromptSubmit","model":payload["modelName"],"prompt":""});
         if let Ok(input) = r::bytes(&adapted) {
             let _ = services.provider_hook("telemetry-hook", &input, repo, source, true, flag);
         }
     }
-    if first && (count > 1 || std::env::var_os("OMS_SKILL_ROUTER_OFF").is_some_and(|s| s == "1")) {
+    if first && (!router || (count > 1 && !observing)) {
         return empty();
     }
-    let session = payload["conversationId"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("nosession");
-    let mut adapted = json!({
+    let session = if session.is_empty() {
+        "nosession"
+    } else {
+        session
+    };
+    let adapted = json!({
         "cwd": repo,
         "session_id": session,
         "turn_id": format!("{session}:{count}"),
         "hook_event_name": if first { "PreInvocation" } else { "Stop" },
+        "invocationNum": payload["invocationNum"].as_u64(),
         "model": payload["modelName"].as_str().unwrap_or(""),
         "prompt": "",
     });
-    if first && intake_eligible(&payload) {
-        adapted["intake_eligible"] = Value::Bool(true);
-    }
     let input = r::bytes(&adapted)?;
     let mut diagnostics = Vec::new();
     if first {

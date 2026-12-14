@@ -2065,6 +2065,50 @@ mod tests {
     }
 
     #[test]
+    fn retiring_a_missing_skill_checks_ownership_across_checkouts_and_rolls_back() {
+        use crate::install::{marker, materialize, retire_skills};
+        let (root, paths) = fixture("retire-skill");
+        let previous = root.0.join("previous");
+        let name = "oms-retired";
+        let current = paths.source.join("custom-skills").join(name);
+        let old = previous.join("custom-skills").join(name);
+        let link = paths.home.join(".codex/skills").join(name);
+        let copy = paths.home.join(".claude/skills").join(name);
+        let modified = paths.home.join(".gemini/config/skills").join(name);
+        let alias = link.with_file_name("user-alias");
+        write_skill_dir(&current, "current");
+        write_skill_dir(&old, "old");
+        {
+            let mut tx = Transaction::begin(&paths).unwrap();
+            materialize(&paths, &mut tx, &current, &link, None, "symlink").unwrap();
+            materialize(&paths, &mut tx, &old, &copy, None, "copy").unwrap();
+            materialize(&paths, &mut tx, &old, &modified, None, "copy").unwrap();
+            tx.commit().unwrap();
+        }
+        symlink(&current, &alias).unwrap();
+        fs::write(modified.join("SKILL.md"), "user change").unwrap();
+        fs::remove_dir_all(&current).unwrap();
+        fs::remove_dir_all(&old).unwrap();
+        for commit in [false, true] {
+            assert_eq!(fs::read_link(&link).unwrap(), current);
+            assert!(copy.is_dir() && marker(&copy).is_file());
+            let mut tx = Transaction::begin(&paths).unwrap();
+            retire_skills(&paths, Some(&previous), &[], &mut tx).unwrap();
+            assert!(!link.is_symlink() && !copy.exists() && !marker(&copy).exists());
+            assert_eq!(fs::read_link(&alias).unwrap(), current);
+            assert_eq!(
+                fs::read_to_string(modified.join("SKILL.md")).unwrap(),
+                "user change"
+            );
+            assert!(marker(&modified).is_file());
+            if commit {
+                tx.commit().unwrap();
+            }
+        }
+        assert!(!link.is_symlink() && !copy.exists() && !marker(&copy).exists());
+    }
+
+    #[test]
     fn skill_directory_replace_hides_skill_md_in_stage_and_undo_and_recovers() {
         let (root, paths) = fixture("skill-hide-commit-rollback");
         let skills = root.0.join("skills");
