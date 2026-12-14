@@ -40,6 +40,105 @@ pub fn lock(path: &Path) -> Result<oms_lock::Guard> {
         .map_err(|e| error(e.exit_code(), e))
 }
 
+pub(crate) struct FailureLock {
+    store: Option<oms_lock::Guard>,
+    legacy: oms_lock::Guard,
+}
+
+impl FailureLock {
+    pub fn legacy(path: &Path) -> Result<Self> {
+        Ok(Self {
+            store: None,
+            legacy: lock(path)?,
+        })
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.legacy
+            .check()
+            .and_then(|()| self.store.as_ref().map_or(Ok(()), oms_lock::Guard::check))
+            .map_err(|e| error(e.exit_code(), e))
+    }
+}
+
+/// GC must not create a store lock for an absent ledger. Stop the same
+/// no-follow walk as rows() at the opened descriptor, before reading history.
+pub(crate) fn failure_ledger_present(root: &Path, path: &Path) -> Result<bool> {
+    let root = Root::open(anchor(root, path)).map_err(|e| error(2, format!("{e:?}")))?;
+    let probe = ByteReadOptions {
+        missing_ok: true,
+        max_bytes: 0,
+    };
+    // None stops the read on a present file. Storage errors convert to Some.
+    match root.read_no_follow_checked(path, probe, |_| Err(None::<oms_safe_fs::ByteError>)) {
+        Ok((_, stat)) => Ok(stat.is_some()),
+        Err(None) => Ok(true),
+        Err(Some(e)) => Err(error(2, format!("state read: {e:?}"))),
+    }
+}
+
+/// Match peer storage::log, including when an override names a canonical ledger.
+/// Other override destinations retain the old per-file protocol.
+pub(crate) fn failure_lock(
+    path: &Path,
+    interrupted: &std::sync::atomic::AtomicBool,
+) -> Result<FailureLock> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+    if !path.ends_with(crate::failures::STORE) {
+        return FailureLock::legacy(path);
+    }
+    let parent = path.parent().expect("ledger parent");
+    let missing = match std::fs::symlink_metadata(parent) {
+        Ok(m) if m.is_dir() => false,
+        // for_store creates missing components without following symlinks.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        _ => return Err(error(2, "unsafe failure ledger directory")),
+    };
+    let key = format!("file-{}", json::sha(path.file_name().unwrap().as_bytes()));
+    let lock_error = |e: oms_lock::Error| error(e.exit_code(), e);
+    let store =
+        oms_lock::Lock::for_store(parent, &key, oms_lock::Mode::Flock).map_err(lock_error)?;
+    crate::require(
+        store.path() == parent.join(".oms-locks").join(key),
+        "diverted failure ledger directory",
+    )?;
+    let settings = oms_lock::Settings::from_env().map_err(lock_error)?;
+    let timeout = settings.timeout;
+    let legacy = oms_lock::Lock::for_file(path, settings).map_err(lock_error)?;
+    let start = Instant::now();
+    let acquire = |lock: &oms_lock::Lock| loop {
+        crate::checkpoint(interrupted)?;
+        match lock.try_acquire() {
+            Ok(guard) => return Ok(guard),
+            Err(oms_lock::Error::Busy) if start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(lock_error(e)),
+        }
+    };
+    let legacy = acquire(&legacy)?;
+    let guard = FailureLock {
+        store: Some(acquire(&store)?),
+        legacy,
+    };
+    if missing {
+        // append_many_locked normally persists .oms on creation. The store
+        // lock created it first, so that mkdirat will now see EEXIST.
+        use rustix::fs::{Mode, OFlags, open};
+        let repo = open(
+            parent.parent().expect("ledger repository"),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| error(2, e))?;
+        sync_directory(&repo)?;
+    }
+    crate::checkpoint(interrupted)?;
+    guard.check()?;
+    Ok(guard)
+}
+
 pub fn try_lock(path: &Path) -> Result<Option<oms_lock::Guard>> {
     let settings = oms_lock::Settings::from_env().map_err(|e| error(e.exit_code(), e))?;
     try_lock_with(path, settings)

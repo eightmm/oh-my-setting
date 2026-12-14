@@ -1494,6 +1494,41 @@ success in another environment or current tree, and does not grant memory review
 task completion, or execution authority. There is no CLI option for supplying
 accepted evidence. Existing memory review, hygiene and supersede/retire apply.
 
+**Offline failure ledger recovery.** Use quarantine only on explicit request.
+Stop all other writers, including older clients and hooks. Run as the parent in
+the current repository. Child sessions and redirects are refused.
+
+`.oms/failures.jsonl` must have an LF after every line and exactly one malformed
+JSON fragment on an interior line. Final fragments, additional corrupt rows and
+valid JSON of unsupported shape are refused. Checks fail closed on dialect,
+byte limits, ownership and path safety. `.oms` must be private (`0700`) with
+safe ancestors (group-writable ancestors require platform proof). The ledger
+and backup must be Git-ignored, untracked, singly linked regular files (`0600`).
+
+1. Preview with `oms fail-ledger quarantine --line N --json` using the 1-based
+   physical line number. This writes nothing. Check `outcome=preview`, `line`,
+   `fingerprint`, the planned relative `backup` path, `ledger_sha256` (every
+   original byte) and `row_sha256` (target line including LF).
+2. After confirming authority and the preview, repeat the same command with
+   `--apply --expected-ledger-sha256 LEDGER_SHA --expected-row-sha256 ROW_SHA`.
+   Copy `ledger_sha256` and `row_sha256` exactly as previewed, in lowercase. Before
+   replacement, OMS writes and verifies a private, byte-exact copy of the entire
+   original at `.oms/failures-quarantine-<ledger_sha256>.snapshot`. It can reuse
+   a verified identical snapshot. A mismatch stops the operation. Only line
+   `N` changes, becoming a new unresolved recovery failure, never a success.
+3. On `outcome=applied`, compare the current ledger digest with `published_sha256`.
+   Check the preview fingerprint (`FP`) with
+   `oms fail-ledger show --fingerprint FP --json` and
+   `oms fail-ledger list --unresolved --json`.
+
+If interrupted, stale or uncertain, stop writes and reconcile read-only. Even an
+error can leave a staged backup. Compare the backup and current ledger digests
+with the original `ledger_sha256`. For `publication_uncertain`, also compare the
+current digest with `intended_sha256` if supplied. Look for the fingerprint
+using both views above. Keep the snapshot for byte-exact recovery. Never retry
+blindly, edit state, restore files manually or overwrite later rows. There is
+no `--restore` action or automatic cleanup.
+
 `oms agent-memory recall` and `search` also cover the failure ledger. An open
 failure carries its recorded next step (`record --next`), and the newest failure
 of a resolved fingerprint carries how it was fixed (`resolve --how`), each as one

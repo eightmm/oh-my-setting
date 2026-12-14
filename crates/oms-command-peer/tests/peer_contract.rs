@@ -12217,26 +12217,40 @@ fn provider_accounts_select_pin_overflow_and_validate() {
                 "#!/bin/sh\nprintf 'codex|%s\\n' \"$CODEX_HOME\" >> \"$HOME/calls.log\"\necho 'Recommendation: proceed'\n",
             )
             .unwrap();
+            use std::io::{Seek, SeekFrom, Write};
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_secs();
-            let date_out = Command::new("date")
-                .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
-                .output()
-                .unwrap();
-            let ts = String::from_utf8(date_out.stdout).unwrap();
-            let ts = ts.trim();
-            for (acc, used) in [("acc/codex-over", 95), ("acc/codex-cool", 10)] {
-                fs::write(
-                    home.join(acc).join("sessions/usage.jsonl"),
-                    format!(
-                        "{{\"timestamp\":\"{ts}\",\"rate_limits\":{{\"primary\":{{\"window_minutes\":10080,\"used_percent\":{used},\"resets_at\":{}}}}}}}\n",
-                        now_secs + 3600
-                    ),
+            let window = |minutes: u32, used: &str| {
+                format!(
+                    r#"{{"window_minutes":{minutes},"used_percent":{used},"resets_at":{}}}"#,
+                    now_secs + 3600
                 )
-                .unwrap();
-            }
+            };
+            let usage = |at: u64, primary: String, secondary: Option<String>| {
+                let ts = chrono::DateTime::from_timestamp(at as i64, 0)
+                    .unwrap()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let extra = secondary.map_or_else(String::new, |w| format!(r#","secondary":{w}"#));
+                format!(
+                    "{{\"timestamp\":\"{ts}\",\"rate_limits\":{{\"primary\":{primary}{extra}}}}}\n"
+                )
+            };
+            let weekly = |at, used| usage(at, window(10080, used), None);
+            let write_usage = |path: &Path, row: &str, modified: u64| {
+                let mut file = fs::File::create(path).unwrap();
+                file.write_all(row.as_bytes()).unwrap();
+                file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(modified))
+                    .unwrap();
+            };
+            let earlier = now_secs - 120;
+            let later = now_secs - 60;
+            let sessions = home.join("acc/codex-over/sessions");
+            let sample = sessions.join("usage.jsonl");
+            let cool_sample = home.join("acc/codex-cool/sessions/usage.jsonl");
+            write_usage(&sample, &weekly(earlier, "95"), earlier);
+            write_usage(&cool_sample, &weekly(earlier, "10"), earlier);
             fs::write(
                 &config,
                 format!(
@@ -12246,19 +12260,15 @@ fn provider_accounts_select_pin_overflow_and_validate() {
             )
             .unwrap();
             let cap_repo = account_repo();
-            for (explicit_flag, expected) in [
-                ("0", "codex|$HOME/acc/codex-cool"),
-                ("1", "codex|$HOME/acc/codex-over"),
-            ] {
+            let cooling = format!(
+                "{{\"schema\":1,\"accounts\":{{\"codex:cool\":{{\"cooldown_until\":{},\"last_error_ts\":{}}}}}}}",
+                now_secs + 3600,
+                now_secs
+            );
+            let healthy = r#"{"schema":1,"accounts":{}}"#;
+            let launch = |case: &str, health: &str, explicit_flag: &str, expected: &str| {
                 for tool in ["peer-delegate", "advise"] {
-                    cap_repo.write(
-                        ".oms/seat-health.json",
-                        format!(
-                            "{{\"schema\":1,\"accounts\":{{\"codex:cool\":{{\"cooldown_until\":{},\"last_error_ts\":{}}}}}}}",
-                            now_secs + 3600,
-                            now_secs
-                        ),
-                    );
+                    cap_repo.write(".oms/seat-health.json", health);
                     let _ = fs::remove_file(home.join("calls.log"));
                     let child = Command::new(std::env::current_exe().unwrap())
                         .args([
@@ -12276,17 +12286,55 @@ fn provider_accounts_select_pin_overflow_and_validate() {
                         .unwrap();
                     assert!(
                         child.status.success(),
-                        "explicit={explicit_flag} tool={tool}: {}{}",
+                        "{case} explicit={explicit_flag} tool={tool}: {}{}",
                         String::from_utf8_lossy(&child.stdout),
                         String::from_utf8_lossy(&child.stderr)
                     );
                     assert_eq!(
                         account_log(home),
                         [expected],
-                        "explicit={explicit_flag} tool={tool}"
+                        "{case} explicit={explicit_flag} tool={tool}"
                     );
                 }
-            }
+            };
+            let cool = "codex|$HOME/acc/codex-cool";
+            let over = "codex|$HOME/acc/codex-over";
+            launch("weekly 95", &cooling, "0", cool);
+            launch("weekly 95", &cooling, "1", over);
+
+            let nested = sessions.join("dir.jsonl");
+            fs::create_dir(&nested).unwrap();
+            let nested_sample = nested.join("usage.jsonl");
+            fs::rename(&sample, &nested_sample).unwrap();
+            // Reading the oversized sibling would replace the nested 95% with a newer 10%.
+            let newer_low = weekly(later, "10");
+            let oversized = sessions.join("oversized.jsonl");
+            let mut sparse = fs::File::create(&oversized).unwrap();
+            sparse.seek(SeekFrom::Start(64 * 1024 * 1024)).unwrap();
+            write!(sparse, "\n{newer_low}").unwrap();
+            sparse
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(later))
+                .unwrap();
+            launch("nested 95 with oversized sibling", &cooling, "0", cool);
+            fs::remove_file(oversized).unwrap();
+            fs::remove_file(nested_sample).unwrap();
+            fs::remove_dir(nested).unwrap();
+
+            write_usage(&sample, &usage(earlier, window(300, "100"), None), later);
+            launch("short 100", &cooling, "0", cool);
+            launch("short 100", &cooling, "1", over);
+
+            // At equal health, weekly 10 beats 40, but missing usage loses to 40.
+            write_usage(&cool_sample, &weekly(earlier, "40"), earlier);
+            // The newer observation has the older mtime and must not inherit short 100.
+            let newer = sessions.join("newer.jsonl");
+            write_usage(&newer, &newer_low, earlier);
+            launch("newer weekly 10 after short 100", healthy, "0", over);
+            fs::remove_file(newer).unwrap();
+
+            let fractional = usage(later, window(300, "99.5"), Some(window(10080, "10")));
+            write_usage(&sample, &fractional, later);
+            launch("short 99.5 with weekly 10", healthy, "0", over);
             // Pinned account with a model-excluding cache must refuse launch.
             fs::write(
                 home.join("acc/codex-over/models_cache.json"),
