@@ -790,6 +790,7 @@ consultation operations. Explicit reviews and writes use their own access checks
 
 | Need | Front door | Result |
 |---|---|---|
+| Check approval, route availability and delivery | [`oms consult --auto-status`](GRANT-STATUS.md) | Reasons, remaining budget and session status |
 | Background question | `oms consult --auto --async --request-id ID --prompt BRIEF` | Receipt, then `oms consult --result --request-id ID` |
 | One independent read or continued peer thread | `oms consult [--to PROVIDER]` | Threaded answer |
 | Council or debate | `oms peer-ask` | Per-seat artifacts and family count |

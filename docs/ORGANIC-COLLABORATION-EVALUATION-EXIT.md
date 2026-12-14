@@ -1,7 +1,8 @@
 # CO-01 / EV-01–02 — organic cooperation and measurable value
 
-Status: implementation handoff, not completed runtime or permission for paid runs.
-Baseline [main f47ab840](https://github.com/eightmm/oh-my-setting/commit/f47ab840de63e4545067857edbdaf983ca988ba5), 2026-12-13 KST. #950 is open and owns worker outcomes, role and shared pool budget, profile and evaluation-cycle attribution. Review its actual merged tree before touching overlapping code. Do not recreate those changes.
+Historical design based on [f47ab840](https://github.com/eightmm/oh-my-setting/commit/f47ab840de63e4545067857edbdaf983ca988ba5).
+For current behavior see [native collaboration](NATIVE-COLLABORATION.md) and
+[matched evaluation](NATIVE-BENCHMARK.md). The proposals below grant no execution authority.
 
 Parents: [Workstream C](OUTCOME-COLLABORATION-NEXT-WAVE.md), [Phase 2](ADAPTIVE-PHASE2-IMPLEMENTATION.md), #888/#887/#279. #893/#896 discovery, #899/#901 attribution, #878/#917/#920 bounded consultation, #930 wait-any, #946 completion notice, #913/#921/#923 matched fixture evaluation already exist. #910 records Phase 1 fixture-level exit, not live proof. This work extends those producers.
 

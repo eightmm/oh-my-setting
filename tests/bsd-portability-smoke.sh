@@ -90,13 +90,19 @@ test_run_tools_survive_a_bsd_userland() {
     id="$("$ROOT/scripts/run.sh" new)"
     export OMS_RUN_ID="$id"
 
-    printf 'fake\n' > ckpt.pt
-    capsule="$("$ROOT/scripts/run-capsule.sh" run --output ckpt.pt --no-ledger \
-      -- bash -c 'echo trained')"
+    capsule="$("$ROOT/scripts/run-capsule.sh" run --config f --output ckpt.pt --no-ledger \
+      -- bash -c 'cp f ckpt.pt && echo trained')"
     "$ROOT/scripts/run-capsule.sh" whence ckpt.pt >/dev/null
-    "$ROOT/scripts/run-capsule.sh" show "$capsule" --ro-crate |
-      grep -F '"alternateName": "ckpt.pt"' > /dev/null ||
-      { echo "FAIL: capsule RO-Crate lost the recorded output" >&2; exit 1; }
+    local graph marker
+    graph="$("$ROOT/scripts/run-capsule.sh" show "$capsule" --ro-crate)"
+    for marker in '"alternateName": "ckpt.pt"' '"alternateName": "f"' "$(git rev-parse HEAD)" \
+        'wfrun/process/0.6' 'CompletedActionStatus' '"name": "exit status"'; do
+      [[ "$graph" == *"$marker"* ]] || fail "capsule RO-Crate missing $marker"
+    done
+    capsule="$("$ROOT/scripts/run-capsule.sh" run --output missing --no-ledger -- true)"
+    graph="$("$ROOT/scripts/run-capsule.sh" show "$capsule" --ro-crate)"
+    [[ "$graph" != *CompletedActionStatus* && "$graph" != *wfrun/process* ]] ||
+      fail "missing result projected as a complete run"
     "$ROOT/scripts/run.sh" show "$id" | grep -F run-capsule > /dev/null ||
       { echo "FAIL: run spine lost the capsule step" >&2; exit 1; }
 

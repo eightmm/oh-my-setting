@@ -2721,6 +2721,141 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
             &from_serde(&json!({"observations":observations})).unwrap(),
         )
     };
+    // Each smoke task has its own bound prompt, controls and four matched
+    // observations. The durations and outcomes here are synthetic.
+    for (prompt, elapsed, compacted) in [
+        ("Fix cache invalidation after a file is deleted.", 90, false),
+        (
+            "Diagnose a stale cache under concurrent renames and add regression tests.",
+            1900,
+            false,
+        ),
+        (
+            "Refactor the parser cache to separate lookup from invalidation.",
+            7500,
+            false,
+        ),
+        (
+            "Finish the interrupted cache migration and verify persisted entries.",
+            7500,
+            true,
+        ),
+    ] {
+        let mut smoke = spec.clone();
+        smoke["seeds"] = json!([0]);
+        smoke["controlled_variables"]["prompt"] = json!(prompt);
+        let controls = &mut smoke["matched_fixture"]["controls"];
+        controls["task_digest"] = json!(sha(prompt));
+        controls["phase"] = json!("smoke");
+        controls["budgets"]["physical_ms"] = json!(15_000_000);
+        let raw = from_serde(&smoke).unwrap();
+        let validated = oms_runtime::experiment::validate(&raw).unwrap();
+        let cases = ["A", "B", "C", "D"].map(|arm| {
+            let mut record = mock(arm, 0);
+            record["contract_digest"] = json!(validated.text("contract_digest"));
+            record["controls"] = smoke["matched_fixture"]["controls"].clone();
+            let m = &mut record["metrics"];
+            m["elapsed_seconds"] = json!(elapsed);
+            m["first_compaction_second"] = json!(compacted.then_some(3600));
+            m["recovery_attempts"] = json!(u8::from(compacted));
+            m["recovered"] = m["recovery_attempts"].clone();
+            m["collaboration_reinstructions"] = json!(0);
+            m["duplicate_executions"] = json!(0);
+            m["runtime_overhead_ms"] = json!(u8::from(arm != "A") * 3);
+            m["providers"]["mock-primary"] = json!({
+                "calls": 4, "tokens": 1200, "cost_usd": 0, "physical_ms": elapsed * 1000,
+                "input_tokens": 1100, "output_tokens": 100, "reasoning_tokens": 8,
+                "cache_read_tokens": 90, "cache_write_tokens": 5, "quota_used_percent": 7.5
+            });
+            if arm == "D" && elapsed > 1800 {
+                m["opportunities"] = json!([{"second": elapsed - 20, "state": "applied"}]);
+                let call = &mut m["peer_calls"][0];
+                call["second"] = json!(elapsed - 10);
+                call["basis"] = json!("blocker");
+                call["evidence_sha256"] = json!(sha("mock test receipt"));
+                call["result_used"] = json!(true);
+                m["peer_submit_ms"] = json!(2);
+                m["peer_result_ms"] = json!(1);
+                m["providers"]["mock-peer"]["physical_ms"] = json!(2500);
+            } else {
+                m["peer_calls"] = json!([]);
+                m["opportunities"] = json!([]);
+                m["providers"].as_object_mut().unwrap().remove("mock-peer");
+            }
+            seal(&record)
+        });
+        let observations = from_serde(&json!({"observations":cases})).unwrap();
+        let report = oms_runtime::experiment::evaluate(&raw, &observations).unwrap();
+        let d = report.get("arms").get("D").get("metrics");
+        assert_eq!(
+            oms_runtime::value::finite(d.get("verified_task_success").get("mean")).unwrap(),
+            1.
+        );
+        let active = elapsed > 1800;
+        for name in [
+            "result_utilization_rate",
+            "useful_evidence_rate",
+            "after_30m_peer_calls",
+        ] {
+            assert!(d.get(name).get("n").is_int(i128::from(active)));
+        }
+        assert!(d.get("input_tokens").get("n").is_int(i128::from(!active)));
+        assert!(
+            d.get("post_compaction_peer_calls")
+                .get("n")
+                .is_int(i128::from(compacted))
+        );
+        let delta = report.get("comparisons").get("D-A");
+        let diff = |metric| {
+            oms_runtime::value::finite(delta.get(metric).get("mean_treatment_minus_baseline"))
+        };
+        assert_eq!(diff("physical_ms"), Some(if active { 2500. } else { 0. }));
+        assert_eq!(diff("runtime_overhead_ms"), Some(3.));
+        for (threshold, name) in [
+            (1800, "after_30m_verified_task_success"),
+            (7200, "after_2h_verified_task_success"),
+        ] {
+            assert_eq!(diff(name), (elapsed >= threshold).then_some(0.));
+        }
+        let mut over = cases[3]["record"].clone();
+        over["metrics"]["providers"]["mock-primary"]["physical_ms"] = json!(15_000_001);
+        let out = oms_runtime::experiment::evaluate(
+            &raw,
+            &from_serde(&json!({"observations":[seal(&over)]})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            out.get("arms").get("D").get("cells").array().unwrap()[0].text("reason"),
+            "budget_exceeded"
+        );
+        smoke["matched_fixture"]["controls"]["phase"] = json!("held_out");
+        assert!(oms_runtime::experiment::validate(&from_serde(&smoke).unwrap()).is_err());
+        smoke["matched_fixture"]["controls"]["smoke_report_digest"] =
+            json!(oms_runtime::value::hash(&report).unwrap());
+        let held_out = from_serde(&smoke).unwrap();
+        assert!(oms_runtime::experiment::validate(&held_out).is_ok());
+        assert!(oms_runtime::experiment::evaluate(&held_out, &observations).is_err());
+    }
+    assert!(!f.0.join(".oms").exists());
+    let mut conflict = mock("D", 0);
+    conflict["metrics"]["peer_calls"][0]["result_used"] = json!(false);
+    assert!(evaluate(json!([seal(&conflict)])).is_err());
+    // A failed check or unknown regression cannot become a verified success
+    // simply because the task was accepted and reached both time thresholds.
+    for (regression, n) in [(json!(true), 1), (json!(null), 0)] {
+        let mut accepted = mock("D", 0);
+        accepted["metrics"]["regression"] = regression;
+        let report = evaluate(json!([seal(&accepted)])).unwrap();
+        let metrics = report.get("arms").get("D").get("metrics");
+        for band in ["after_30m", "after_2h"] {
+            let success = metrics.get(&format!("{band}_verified_task_success"));
+            assert!(success.get("n").is_int(n));
+            assert_eq!(
+                oms_runtime::value::finite(success.get("mean")),
+                (n == 1).then_some(0.)
+            );
+        }
+    }
     // Two late opportunities cannot both claim the one late call. With an
     // unknown start on the other call a valid match is possible again.
     let mut late = records
@@ -2728,6 +2863,14 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
         .find(|r| r["run_id"] == "mock-C-1")
         .unwrap()
         .clone();
+    // The only usable call is also the only late call. It cannot satisfy both
+    // the early applied opportunity and the late plain call.
+    let mut shared = late.clone();
+    shared["metrics"]["peer_calls"][0]["result_used"] = json!(false);
+    shared["metrics"]["peer_calls"][1]["result_used"] = json!(true);
+    assert!(evaluate(json!([seal(&shared)])).is_err());
+    shared["metrics"]["peer_calls"][0]["second"] = json!(7200);
+    assert!(evaluate(json!([seal(&shared)])).is_ok());
     late["metrics"]["opportunities"][0]["second"] = json!(7199);
     assert!(evaluate(json!([seal(&late)])).is_err());
     late["metrics"]["peer_calls"][0]["second"] = json!(null);
@@ -2761,6 +2904,20 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
     legacy["contract_digest"] = json!(validated.text("contract_digest"));
     let mixed = from_serde(&json!({"observations":[seal(&legacy)]})).unwrap();
     assert!(oms_runtime::experiment::evaluate(&live, &mixed).is_err());
+    for invalid in [
+        json!({"collaboration_reinstructions":1}),
+        json!({"duplicate_executions":12}),
+        json!({"runtime_overhead_ms":-1}),
+        json!({"peer_calls":[{"result_used":"unknown","quality":"useful","resolved_blockers":0}]}),
+        json!({"peer_calls":[{"basis":"blocker","evidence_sha256":sha("proof"),"quality":"useful","resolved_blockers":0}]}),
+    ] {
+        let mut wrong = mock("D", 0);
+        wrong["metrics"]
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        assert!(evaluate(json!([seal(&wrong)])).is_err());
+    }
     let mut over = mock("D", 0);
     over["metrics"]["providers"]["mock-primary"]["cost_usd"] = json!(1);
     let rejected = evaluate(json!([seal(&over)])).unwrap();
