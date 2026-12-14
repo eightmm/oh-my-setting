@@ -294,7 +294,7 @@ pub(super) fn project(grant: &Grant, session: &str) -> Value {
             ready.push(&c.request_id);
         }
         json!({"request_id":c.request_id,"caller":d.map(|d|&d.caller),"target":c.target,
-          "parent":d.and_then(|d|d.parent.as_ref()),"status":status(c),"acknowledged":d.filter(|d|d.background && !d.dismissed).map(|d|d.acknowledged),"dismissed":d.is_some_and(|d|d.dismissed)})
+          "parent":d.and_then(|d|d.parent.as_ref()),"status":status(c),"background":d.is_some_and(|d|d.background),"acknowledged":d.is_some_and(|d|d.acknowledged),"dismissed":d.is_some_and(|d|d.dismissed)})
     }).collect::<Vec<_>>();
     json!({"enabled":grant.enabled,"available":if grant.enabled{grant.max_calls.saturating_sub(grant.calls.len()+grant.held_returns().len())}else{0},
         "pending":pending(grant),"calls":calls,"ready":ready,

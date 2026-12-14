@@ -239,7 +239,7 @@ fn display(summary: &Value, attempts: &Value, events: Value) -> Value {
             json!({
                 "request_id":link(&v["request_id"]), "parent":link(&v["parent"]),
                 "caller":caller, "target":target, "status":v["status"],
-                "acknowledged":v["acknowledged"]
+                "acknowledged":if v["background"]==true && v["dismissed"]!=true {v["acknowledged"].as_bool()}else{None}
             })
         })
         .collect::<Vec<_>>();
@@ -370,11 +370,18 @@ mod tests {
                 .len(),
             1
         );
-        let grant = json!({"calls":[{"request_id":"private-1","target":"claude:account=private","status":"done","answer":"private"},{"request_id":"private-2","parent":"private-1","caller":"codex","target":"claude","status":"running"}]});
+        let grant = json!({"calls":[
+            {"request_id":"private-3","target":"claude","status":"done","background":true,"acknowledged":false,"dismissed":true},
+            {"request_id":"private-1","target":"claude:account=private","status":"done","answer":"private","acknowledged":false},
+            {"request_id":"private-2","parent":"private-1","caller":"codex","target":"claude","status":"done","background":true,"acknowledged":false}
+        ]});
         let view = display(&grant, &attempts, json!([]));
         assert!(!view.to_string().contains("private"));
         assert_eq!(view["calls"][0]["parent"], view["calls"][1]["request_id"]);
         assert_eq!(view["calls"][1]["target"], "claude");
+        assert_eq!(view["calls"][0]["acknowledged"], false);
+        assert!(view["calls"][1]["acknowledged"].is_null());
+        assert!(view["calls"][2]["acknowledged"].is_null());
         let event = br#"{"schema":1,"action":"collaboration_opportunity","ts":"2026-12-14T01:02:03Z","kind":"verification","status":"delivered","raw":"private"}"#;
         let mut log = event.to_vec();
         log.push(b'\n');
