@@ -1370,11 +1370,16 @@ impl<'a> Panel<'a> {
                 if provider == "antigravity" && same_pane_process {
                     let children = crate::provider_activity::agy_roster(&screen);
                     if !children.is_empty() {
-                        let activity = &mut report["provider_activity"][provider];
-                        if !activity.is_object() {
-                            *activity = json!({"state":"working"});
+                        let observed = &mut report["provider_activity"][provider];
+                        if !observed.is_object() {
+                            let state = if activity.is_some() {
+                                "working"
+                            } else {
+                                "unknown"
+                            };
+                            *observed = json!({"state":state});
                         }
-                        activity["children"] = json!(children);
+                        observed["children"] = json!(children);
                     }
                     let report_current = !self.stop.load(Ordering::Acquire)
                         && report["capacity_stale"] != true
@@ -4127,11 +4132,7 @@ impl<'a> Panel<'a> {
         let turn = oms_panel_core::digest(seed.as_bytes());
         let turn = &turn[..20];
         let locator = assignment_locator(&repo, self.room)?;
-        let prompt = format!(
-            "{} Turn {turn}. {}{locator} Task: {task}",
-            crate::native_children::TASK_PREFIX,
-            STARTUP_PROMPT.trim()
-        );
+        let prompt = peer_prompt(turn, STARTUP_PROMPT.trim(), &locator, task);
         // A single large Codex paste is replaced by an opaque placeholder in the composer.
         require(
             prompt.chars().count() <= CODEX_VISIBLE_PASTE_CHARS,
@@ -8502,16 +8503,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         let task = "Implement the bounded change and run targeted unit checks.";
-        let alternate_prompt = format!(
-            "OMS peer request. Stay within the agreed scope and report the result here. Turn {TURN_ID}. {}{locator} Task: {task}",
-            STARTUP_PROMPT.trim(),
-        );
-        let primary_prompt = format!(
-            "OMS peer request. Stay within the agreed scope and report the result here. Turn {TURN_ID}. Preserve existing permissions. {}{locator} Task: {task}",
-            STARTUP_PROMPT.trim(),
-        );
-        assert!(alternate_prompt.chars().count() <= super::CODEX_VISIBLE_PASTE_CHARS);
-        assert!(primary_prompt.chars().count() <= super::CODEX_VISIBLE_PASTE_CHARS);
+        let prompt = super::peer_prompt(TURN_ID, STARTUP_PROMPT.trim(), &locator, task);
+        assert_eq!(crate::native_children::request_turn(&prompt), Some(TURN_ID));
+        assert!(prompt.chars().count() <= super::CODEX_VISIBLE_PASTE_CHARS);
     }
 
     #[test]
@@ -12177,6 +12171,7 @@ pub(crate) mod tests {
                 let (_, turn) = prompt.split_once(" Turn ").unwrap();
                 let (turn, _) = turn.split_once(". ").unwrap();
                 assert_eq!(turn.len(), 20);
+                assert_eq!(crate::native_children::request_turn(prompt), Some(turn));
                 assert!(turns.insert(turn.to_owned()));
                 assert_eq!(
                     writes[1],

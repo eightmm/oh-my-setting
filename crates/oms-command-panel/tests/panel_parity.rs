@@ -3626,6 +3626,7 @@ fn teams_are_read_only_and_keep_unknown_evidence_and_stable_ids() {
     let rendered = render::teams(&report, 120);
     assert!(rendered.contains("team-a") && rendered.contains("team-b"));
     assert!(rendered.contains("lead-a") && rendered.contains("worker-a"));
+    assert!(!rendered.lines().any(|line| line.starts_with("  Lead ")));
     assert!(rendered.contains("base changed"));
     let mut unsafe_display = report.clone();
     unsafe_display["roots"][0]["teams"][0]["members"][0]["display_name"] = format!(

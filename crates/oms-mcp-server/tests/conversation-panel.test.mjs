@@ -3742,15 +3742,37 @@ test('v46 Lead session workspace renders session bar, copies CLI resume, toggles
   assert.equal(copied.at(-1),'agy --conversation '+sessions.agy);
 });
 
-test('peer history includes observed calls without Plan items',async()=>{
-  const p=await panel(['one'],{...dashboard,collaboration:{
-    sessions:[{harness:'codex',model:'my-model',state:'working'}],
-    calls:[{caller:'claude',target:'codex',status:'done',parent:'abcdef1234567890'}],
-    edges:[{caller:'codex',provider:'antigravity',state:'running'}],
-    opportunities:[{kind:'verification',status:'delivered'}]
-  }},{locale:'en'});
+test('peer history refreshes only the bound snapshot without Plan items',async()=>{
+  const state={key:'b'.repeat(64)};
+  let model='first',label='one',room=main.room;
+  const tools={...inspectionTools(state),
+    oms_panel_work_items:()=>({schema:1,items:[],availability:'unavailable'}),
+    oms_panel_snapshot:a=>({dashboard:{...dashboard,project:label,
+      conversationMain:{...main,room},collaboration:{
+        sessions:[{harness:'codex',model,state:'working'}],
+        calls:[{caller:'claude',target:'codex',status:'done',parent:'abcdef1234567890'}],
+        edges:[{caller:'codex',provider:'antigravity',state:'running'}],
+        opportunities:[{kind:'verification',status:'delivered'}]
+      }}})
+  };
+  const p=await panel(['one','two'],dashboard,{locale:'en',tools});
   await p.open('input',{arguments:{project:'one'}});await settle();
-  const info=p.run('inspectPeers({schema:1,items:[],availability:"unavailable"})');
-  assert.equal(info.count,4);assert.equal(info.unavailable,false);
-  assert.match(p.get('inspect-content').textContent,/Codex · my-model.*Claude → Codex.*abcdef.*Codex → AGY.*verification/);
+  await p.event('inspect-open','click');
+  model='my-model';p.get('inspect-kind').value='peers';await p.event('inspect-kind','change');await settle();
+  const content=p.get('inspect-content');
+  assert.match(content.textContent,/Codex · my-model.*Claude → Codex.*abcdef.*Codex → AGY.*verification/);
+  assert.doesNotMatch(p.get('inspect-status').textContent,/Status unknown/);
+  model='newer';await p.event('inspect-refresh','click');await settle();
+  assert.match(content.textContent,/Codex · newer/);assert.doesNotMatch(content.textContent,/my-model/);
+  assert.deepEqual({...p.calls.filter(c=>c.name==='oms_panel_snapshot').at(-1).args},{project:'one'});
+  model='foreign';label='two';await p.event('inspect-refresh','click');await settle();
+  assert.equal(content.textContent,'');assert.match(p.get('inspect-status').textContent,/Read result unconfirmed/);
+  label='one';room='room-b';await p.event('inspect-refresh','click');await settle();
+  assert.equal(content.textContent,'');
+  room=main.room;p.host.delayTool='oms_panel_snapshot';await p.event('inspect-refresh','click');
+  state.key='d'.repeat(64);p.host.release();await settle();
+  assert.equal(content.textContent,'');assert.match(p.get('inspect-status').textContent,/Read result unconfirmed/);
+  state.key='b'.repeat(64);p.host.delayTool='oms_panel_snapshot';await p.event('inspect-refresh','click');
+  await p.event('inspect-close','click');p.host.release();await settle();
+  assert.equal(content.textContent,'');
 });

@@ -525,7 +525,7 @@ pub(crate) fn claude_in(home: &Path, pid: u32, repo: &Path) -> Option<Vec<Value>
                     if finished.is_some() {
                         "done"
                     } else {
-                        "working"
+                        "unknown"
                     },
                 )
             })
@@ -4111,6 +4111,7 @@ mod tests {
         );
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["title"], "Silent");
+        assert!(rows.iter().all(|child| child["state"] == "unknown"));
         assert_eq!(rows[0]["native_answer"], "");
         assert_eq!(rows[1]["title"], "Reply Only");
         assert_eq!(rows[1]["native_answer"], "latest child reply");

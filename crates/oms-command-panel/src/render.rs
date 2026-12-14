@@ -797,7 +797,7 @@ pub fn calls(report: &Value) -> Vec<Value> {
         if let Some(strategy) =
             matched.and_then(|row| attached_display_strategy(room_id, member, row))
         {
-            // The Room role still controls filtering, grouping, and raw detail.
+            // Keep the recorded Room role for filtering and raw detail.
             call["display_role"] = json!(strategy);
         }
         if let (Some(last_observed), Some(row)) = (tokens_last_observed, matched)
@@ -1764,11 +1764,9 @@ fn project_board_rows(report: &Value, all: &mut Vec<Value>) {
             } else if !worktree.is_empty() {
                 existing["worktree"] = json!(worktree);
                 existing["alias"] = json!(worktree);
-                existing["display_role"] = json!(if raw_role.is_empty() {
-                    "worker"
-                } else {
-                    raw_role
-                });
+                if !raw_role.is_empty() {
+                    existing["display_role"] = json!(raw_role);
+                }
                 existing["refs"]["panel_alias"] = json!(worktree);
                 existing["title"] = json!(task_summary);
             }
@@ -1777,13 +1775,8 @@ fn project_board_rows(report: &Value, all: &mut Vec<Value>) {
             }
             continue;
         }
-        let base_role = match raw_role {
-            "reviewer" => "reviewer",
-            "advisor" => "advisor",
-            _ => "worker",
-        };
         let display_role = if raw_role.is_empty() {
-            base_role
+            "peer"
         } else {
             raw_role
         };
@@ -1798,7 +1791,10 @@ fn project_board_rows(report: &Value, all: &mut Vec<Value>) {
             "attempt": "",
             "tool": tool,
             "task_id": "",
-            "role": base_role,
+            "role": match raw_role {
+                "reviewer" | "advisor" | "worker" => raw_role,
+                _ => "peer",
+            },
             "display_role": display_role,
             "provider": provider,
             "model": text(row, "model"),
@@ -1969,10 +1965,7 @@ fn direct_work<'a>(
     calls
         .iter()
         .filter(|call| {
-            matches!(
-                text(call, "role"),
-                "worker" | "reviewer" | "researcher" | "advisor"
-            ) && call["native_child"] != true
+            call["native_child"] != true
                 && call["joined"] == true
                 && call["completed_task"] != true
                 && !call["returned_at"].is_string()
@@ -3847,9 +3840,9 @@ fn frame_with_capacity(
             } else if nav.attention_only {
                 "  No attention items".to_owned()
             } else if pinned.is_some() {
-                "  No visible lead or worker calls".to_owned()
+                "  No visible peer calls".to_owned()
             } else {
-                "  No recorded calls — press ? for shortcuts or dispatch a worker".to_owned()
+                "  No recorded calls — press ? for shortcuts".to_owned()
             };
             lines.push(card_row_lr(
                 vec![Span::raw(empty, usize::MAX, Some(SGR_MUTED))],
@@ -4137,7 +4130,7 @@ fn render_card_row(
     let (glyph, role_sgr) = role_style(display.role);
     let mut role = display.role.chars();
     let role = role.next().map_or_else(
-        || "Worker".to_owned(),
+        || "Peer".to_owned(),
         |first| format!("{}{}", first.to_uppercase(), role.as_str()),
     );
     let role_cap = if columns >= 40 {
@@ -4433,8 +4426,10 @@ fn call_display(call: &Value) -> CallDisplay<'_> {
     }
 
     let role = match raw_role {
-        "appserver" | "subagent" | "" => "worker",
-        "worker" | "reviewer" => call["display_role"].as_str().unwrap_or(raw_role),
+        "appserver" => "session",
+        "subagent" | "unknown" => "agent",
+        "" => "peer",
+        "worker" | "reviewer" | "peer" => call["display_role"].as_str().unwrap_or(raw_role),
         role => role,
     };
     let runtime_label = |label: &str| {
@@ -5319,7 +5314,9 @@ fn render_provider_rows(
 fn project_agy_roster_match(call: &Value, roster_child: &Value) -> Value {
     let mut projected = call.clone();
     let roster_role = text(roster_child, "role");
-    if !roster_role.is_empty() && matches!(text(call, "role"), "" | "subagent" | "worker") {
+    if !matches!(roster_role, "" | "unknown")
+        && matches!(text(call, "role"), "" | "subagent" | "worker")
+    {
         projected["role"] = json!(roster_role.to_ascii_lowercase());
     }
     let roster_state = text(roster_child, "state");
@@ -6440,7 +6437,7 @@ fn render_help_card(
         ("Click title · 1/2/3", "Read Codex, Claude or AGY chat"),
         ("s", "Choose another Main and confirm the switch"),
         ("L", "Sign in to Codex, Claude or Antigravity"),
-        ("Click worker · c", "Read worker details or latest council"),
+        ("Click call · c", "Read call details or latest council"),
         ("Click weekly · w", "Read weekly usage details"),
         ("U", "Refresh Claude and AGY weekly usage"),
         (
@@ -7917,13 +7914,8 @@ pub fn teams(report: &Value, columns: usize) -> String {
                     .unwrap_or("execution/next actor unreported")
             ));
             for member in rows(&team["members"]) {
-                let branch = if member["role"] == "lead" {
-                    "  Lead"
-                } else {
-                    "    Member"
-                };
                 lines.push(format!(
-                    "{branch} {} / generation {} · {} · {} · parent {}",
+                    "  Member {} / generation {} · {} · {} · parent {}",
                     value(&member["id"]),
                     value(&member["generation"]),
                     value(&member["display_name"]),
@@ -8435,13 +8427,13 @@ mod tests {
             (
                 json!({"participant":"att_1234567890abcdef", "role":"appserver", "title":"Inspect code"}),
                 "Inspect code",
-                "worker",
+                "session",
                 "",
             ),
             (
                 json!({"participant":"native-codex-1234567890abcdef", "native_child":true, "role":"subagent", "title":"Review code"}),
                 "Review code",
-                "worker",
+                "agent",
                 "",
             ),
             (
@@ -8459,7 +8451,7 @@ mod tests {
             (
                 json!({"participant":"native-codex-1234567890abcdef", "alias":"Lin", "native_child":true, "role":"subagent", "title":"Review code"}),
                 "Lin",
-                "worker",
+                "agent",
                 "Review code",
             ),
             (
@@ -8483,7 +8475,7 @@ mod tests {
             (
                 json!({"participant":"native-codex-1234567890abcdef", "native_child":true, "role":"subagent", "title":"Native subagent"}),
                 "work unreported",
-                "worker",
+                "agent",
                 "",
             ),
             (
@@ -8569,9 +8561,9 @@ mod tests {
         let board = board_frame(&report, &nav, 160, 30, &read, false, true);
         let output = board.lines.join("\n");
         for expected in [
-            "Worker     Ada · Inspect code",
+            "Session    Ada · Inspect code",
             "Worker     claude-id · Review code",
-            "Worker     Research",
+            "Agent      Research",
             "working",
             "idle",
             "unknown",
@@ -8625,10 +8617,10 @@ mod tests {
                 "{view:?}: {output}"
             );
             for expected in [
-                "Worker     Ada · Inspect code",
+                "Session    Ada · Inspect code",
                 "Worker     claude-id · Review code",
-                "Worker     Research",
-                "Worker     work unreported",
+                "Agent      Research",
+                "Agent      work unreported",
             ] {
                 assert!(
                     output.contains(expected),
@@ -8640,8 +8632,8 @@ mod tests {
                 "subagent",
                 "111111111111",
                 "222222222222",
-                "Worker     worker",
-                "Worker     Research · Research",
+                "Agent      worker",
+                "Agent      Research · Research",
             ] {
                 assert!(
                     !output.contains(duplicate),
@@ -8652,10 +8644,10 @@ mod tests {
         for graph in [false, true] {
             let output = tree(&calls(&report), &nav, graph, 10).join("\n");
             assert!(
-                output.contains("Ada worker [working] Inspect code"),
+                output.contains("Ada session [working] Inspect code"),
                 "{output}"
             );
-            assert!(output.contains("Research worker [working]"), "{output}");
+            assert!(output.contains("Research agent [working]"), "{output}");
             assert!(
                 !output.contains("appserver") && !output.contains("subagent"),
                 "{output}"
@@ -10887,6 +10879,17 @@ mod tests {
         let items = visible(&report, &nav);
         assert_eq!(text(&items[0], "participant"), "M");
         assert_eq!(text(&items[1], "participant"), "direct");
+        // A direct relationship comes from the recorded attempts and membership.
+        let mut custom = report.clone();
+        custom["room"]["participants"][3]["role"] = json!("investigator");
+        let custom_board = board_frame(&custom, &nav, 160, 34, &read, false, true);
+        let (&row, _) = custom_board
+            .worker_rows
+            .iter()
+            .find(|(_, (id, _))| id == "direct")
+            .unwrap();
+        assert!(custom_board.lines[row - 1].contains("Direct work"));
+        assert!(custom_board.lines[row].contains("Investigator"));
         let mut lifecycle = report.clone();
         let now = 1_800_000_600u64;
         lifecycle["generated_at"] = now.into();
@@ -12016,6 +12019,21 @@ mod tests {
             "{line}"
         );
 
+        let mut unclassified = unique.clone();
+        unclassified["provider_activity"]["antigravity"]["children"] = json!([{
+            "title": "Inspect custody", "role": "unknown", "state": "unknown"
+        }]);
+        let frame = paint(&unclassified);
+        let line = &frame.lines[agy_card_rows(&frame)[0]];
+        assert!(
+            line.contains("Agent") && line.contains("[· unknown]"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("Worker") && !line.contains("[⟳ run]"),
+            "{line}"
+        );
+
         // 2a. Duplicate title in native_children (ambiguous): no carryover onto either row.
         let mut dup_native = base();
         dup_native["native_children"] = json!([
@@ -12028,7 +12046,7 @@ mod tests {
         for row in &agy {
             let line = &frame.lines[*row];
             assert!(line.starts_with("│   "), "{line}");
-            assert!(line.contains("Worker"), "{line}");
+            assert!(line.contains("Agent"), "{line}");
             assert!(!line.contains("Researcher"), "{line}");
             assert!(!line.contains("[⟳ reading]"), "{line}");
             assert!(!line.contains("12s"), "{line}");
@@ -12055,7 +12073,7 @@ mod tests {
         assert_eq!(agy.len(), 1, "{:?}", frame.lines);
         let line = &frame.lines[agy[0]];
         assert!(line.starts_with("│   "), "{line}");
-        assert!(line.contains("Worker"), "{line}");
+        assert!(line.contains("Agent"), "{line}");
         assert!(!line.contains("Researcher"), "{line}");
         assert!(!line.contains("[⟳ reading]"), "{line}");
         assert!(!line.contains("12s"), "{line}");
@@ -12089,7 +12107,7 @@ mod tests {
         assert_eq!(agy.len(), 1, "{:?}", frame.lines);
         let line = &frame.lines[agy[0]];
         assert!(line.starts_with("│ ▸ "), "{line}");
-        assert!(line.contains("Worker"), "{line}");
+        assert!(line.contains("Agent"), "{line}");
         assert!(!line.contains("Researcher"), "{line}");
         assert!(!line.contains("[⟳ reading]"), "{line}");
         assert!(!line.contains("12s"), "{line}");
@@ -12123,7 +12141,7 @@ mod tests {
         assert_eq!(agy.len(), 1, "{:?}", frame.lines);
         let line = &frame.lines[agy[0]];
         assert!(line.starts_with("│   "), "{line}");
-        assert!(line.contains("Worker"), "{line}");
+        assert!(line.contains("Agent"), "{line}");
         assert!(line.contains("[✓ exited]"), "{line}");
         assert!(!line.contains("Researcher"), "{line}");
         assert!(!line.contains("[⟳ reading]"), "{line}");
@@ -12145,7 +12163,7 @@ mod tests {
         assert_eq!(agy.len(), 1, "{:?}", frame.lines);
         let line = &frame.lines[agy[0]];
         assert!(line.starts_with("│   "), "{line}");
-        assert!(line.contains("Worker"), "{line}");
+        assert!(line.contains("Agent"), "{line}");
         assert!(!line.contains("Researcher"), "{line}");
         assert!(!line.contains("[⟳ reading]"), "{line}");
         assert!(!line.contains("12s"), "{line}");
@@ -13108,7 +13126,7 @@ mod tests {
         }
         let main_only_text = frame(&main_only, &nav, 80, 14, &read).join("\n");
         assert!(
-            main_only_text.contains("No visible lead or worker calls"),
+            main_only_text.contains("No visible peer calls"),
             "{main_only_text}"
         );
         let empty_text = frame(&json!({"collection":{"ok":true}}), &nav, 80, 14, &read).join("\n");
@@ -17197,7 +17215,7 @@ mod tests {
                 );
             }
             assert!(
-                !joined.contains("No visible lead or worker calls"),
+                !joined.contains("No visible peer calls"),
                 "{columns}: {joined}"
             );
             assert!(

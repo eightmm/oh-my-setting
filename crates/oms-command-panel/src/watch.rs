@@ -3989,7 +3989,7 @@ fn worker_dock(
         history = if call["tool"] == "panel-council" {
             "No council positions recorded"
         } else {
-            "No result recorded for this worker yet"
+            "No result recorded for this call yet"
         }
         .into();
     }
@@ -12566,7 +12566,7 @@ fi
             // A markerless recovered child proves its presence, with no trusted role.
             let markerless_child = |s: &[String]| {
                 s.iter()
-                    .any(|line| line.contains("Worker") && line.contains("work unreported"))
+                    .any(|line| line.contains("Agent") && line.contains("work unreported"))
             };
             wait_for(stream, screen, rx, "accepted empty roster", &mut |s| {
                 s.iter().any(|line| line.contains("First child fixture")) && !markerless_child(s)
@@ -13082,7 +13082,7 @@ fi
         assert!(
             !q_dock
                 .history
-                .contains("No result recorded for this worker yet"),
+                .contains("No result recorded for this call yet"),
             "{}",
             q_dock.history
         );
@@ -13113,7 +13113,7 @@ fi
         assert!(
             !t_dock
                 .history
-                .contains("No result recorded for this worker yet"),
+                .contains("No result recorded for this call yet"),
             "{}",
             t_dock.history
         );
