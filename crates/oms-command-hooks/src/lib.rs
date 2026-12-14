@@ -18,6 +18,7 @@ mod guards;
 mod handoff;
 mod lifecycle;
 pub mod notify;
+mod observer;
 mod push;
 mod routing;
 mod shell;
@@ -259,10 +260,18 @@ fn pi_hook(tool: &str, stdin: &[u8], ctx: &common::Context<'_>) -> Output {
         "panel-hook" => {
             lifecycle::activity(&v, &repo, ctx);
             if common::event(&v) == "UserPromptSubmit" {
+                // Pi discards session-start output. Its next prompt is the first
+                // boundary that can actually carry unread results.
+                let resumed = common::load(&common::state_path(&repo, &v, ".resume"));
+                let trigger = if resumed["schema"] == 1 && resumed["delivered"] != true {
+                    serde_json::json!({"hook_event_name":"SessionStart","source":resumed["source"],"session_id":common::session(&v)})
+                } else {
+                    serde_json::Value::Null
+                };
                 for hint in [
+                    observer::hint(if trigger.is_null() { &v } else { &trigger }, &repo, ctx),
                     routing::panel_hint(&v, &repo, ctx),
                     routing::collaboration(&v, &repo, ctx),
-                    routing::intake_reminder(&v).to_owned(),
                 ] {
                     if !hint.is_empty() {
                         text.push_str(&hint);
@@ -285,19 +294,12 @@ fn pi_hook(tool: &str, stdin: &[u8], ctx: &common::Context<'_>) -> Output {
                 && common::event(&v) == "SessionStart"
                 && ["startup", "compact", "clear", "resume"].contains(&source)
             {
-                // Context loss re-arms the control-tower hint for the next prompt.
+                // Restore session context once at the next prompt.
                 let _ = common::write(
                     &common::state_path(&repo, &v, ".resume"),
                     &serde_json::json!({"schema":1,"updated_at":ctx.snapshot.now(),"source":source}),
                 );
                 let _ = std::fs::remove_file(common::state_path(&repo, &v, ".hint"));
-                if ["compact", "clear"].contains(&source) {
-                    let line = routing::panel_resume_line(&v, &repo, ctx, source);
-                    if !line.is_empty() {
-                        text.push_str(&line);
-                        text.push('\n');
-                    }
-                }
             }
         }
         _ => {}
@@ -326,7 +328,8 @@ fn dispatch(
     match name {
         "command-guard-hook" => guards::command(args, stdin, ctx),
         "git-move-guard-hook" => guards::git_move(stdin, ctx),
-        "main-write-guard-hook" => guards::main_write(stdin, ctx),
+        // Retired installations may still send PreToolUse until their next refresh.
+        "main-write-guard-hook" => common::empty(),
         "syntax-guard-hook" => syntax::run(stdin, ctx),
         "codex-hud-config" | "codex-usage-config" => config::run(name, args, ctx),
         "codex-hook-bridge" => bridge::run(args, stdin, ctx),
@@ -366,19 +369,6 @@ fn dispatch(
                     .get_or_init(|| AtomicBool::new(false))
             });
             let mut out = dispatch(callback.handler, &args[1..], stdin, &selected, None);
-            if callback.handler == "main-write-guard-hook" && out.0 == 2 {
-                // Codex denies a PreToolUse call only with a non-empty reason; the
-                // exit status is not relied on because the plugin shim exits 0.
-                out = (
-                    0,
-                    common::json_line(&serde_json::json!({"hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": String::from_utf8_lossy(&out.2).trim_end(),
-                    }})),
-                    vec![],
-                );
-            }
             if let Some(trace) = trace {
                 trace.dispatched(
                     out.0,
@@ -460,7 +450,12 @@ mod tests {
             let repo = dir.join(label);
             fs::create_dir_all(repo.join(".git")).unwrap();
             fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-            fs::create_dir_all(repo.join(".oms")).unwrap();
+            fs::create_dir_all(repo.join(".oms/plan")).unwrap();
+            fs::write(
+                repo.join(".oms/plan/tasks.json"),
+                br#"{"goal":"captured goal","tasks":{}}"#,
+            )
+            .unwrap();
             repo
         };
         let cancel = AtomicBool::new(false);
@@ -479,8 +474,8 @@ mod tests {
             payload("hook_event_name").to_string().as_bytes(),
         );
         let direct = String::from_utf8(direct).unwrap();
-        assert!(direct.starts_with("[oms panel] You are a control-tower main."));
-        assert!(direct.contains("[oms intake]"), "{direct}");
+        assert!(direct.contains("captured goal"), "{direct}");
+        assert!(!direct.contains("[oms intake]"), "{direct}");
         assert!(!direct.contains("inspect src/lib.rs"), "{direct}");
         let args = [OsString::from("skill-router")];
         for key in ["hook_event_name", "hookEventName"] {

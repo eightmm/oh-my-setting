@@ -18,7 +18,8 @@ mod lead_plan_context;
 mod lead_turns;
 pub(crate) use lead_turns::LeadTurnCache;
 
-const URI: &str = "ui://oms/conversation-panel/v49.html";
+const URI: &str = "ui://oms/conversation-panel/v50.html";
+const V49: &str = "ui://oms/conversation-panel/v49.html";
 const V48: &str = "ui://oms/conversation-panel/v48.html";
 const V47: &str = "ui://oms/conversation-panel/v47.html";
 const V46: &str = "ui://oms/conversation-panel/v46.html";
@@ -1699,6 +1700,7 @@ impl Server<'_> {
                             | V45
                             | V46
                             | V47
+                            | V49
                             | V48
                     )
                 ) =>

@@ -17,9 +17,12 @@ pub fn run(name: &str, args: &[OsString], raw: &[u8], ctx: &Context<'_>) -> Outp
     match name {
         "telemetry-hook" => {
             telemetry(&v, ctx);
-            empty()
+            crate::observer::after_command(&v, ctx)
         }
-        "fail-ledger-hook" => failure(&v, ctx),
+        "fail-ledger-hook" => {
+            failure(&v, ctx);
+            crate::observer::after_command(&v, ctx)
+        }
         "precompact-handoff" => {
             precompact(&v, args, raw, ctx);
             empty()
@@ -323,13 +326,13 @@ fn open_failures_with(
     }
     fails
 }
-fn failure(v: &Value, ctx: &Context<'_>) -> Output {
+fn failure(v: &Value, ctx: &Context<'_>) {
     if off("OMS_FAIL_LEDGER_HOOK") || v["tool_name"] != "Bash" {
-        return empty();
+        return;
     }
     let raw = text(&v["tool_input"], "command");
     if raw.trim().is_empty() {
-        return empty();
+        return;
     }
     let command = raw
         .replace('\n', " ")
@@ -338,7 +341,7 @@ fn failure(v: &Value, ctx: &Context<'_>) -> Output {
         .collect::<String>();
     let command = normalize_machine(&command);
     let Some(repo) = repo(v, ctx).filter(|r| adopted(r)) else {
-        return empty();
+        return;
     };
     activity(v, &repo, ctx);
     usage(v, &command, &repo, ctx);
@@ -350,11 +353,11 @@ fn failure(v: &Value, ctx: &Context<'_>) -> Output {
                 .is_some_and(|v| !v.is_null() && v != false && v != "")
             || v["tool_input"]["run_in_background"] == true
         {
-            return empty();
+            return;
         }
         let path = env_path("OMS_FAIL_LEDGER").unwrap_or_else(|| repo.join(".oms/failures.jsonl"));
         if !path.metadata().is_ok_and(|m| m.len() > 0) {
-            return empty();
+            return;
         }
         let mut normalized = command.replace(home().to_string_lossy().as_ref(), "~");
         normalized = cached_regex!(r"/(?:hom[e]|User[s])/[A-Za-z0-9._-]+")
@@ -381,10 +384,10 @@ fn failure(v: &Value, ctx: &Context<'_>) -> Output {
                 ctx,
             );
         }
-        return empty();
+        return;
     }
     if v["is_interrupt"] == true {
-        return empty();
+        return;
     }
     let exit = if event(v) == "PostToolUseFailure" {
         cached_regex!(r"^Exit code (\d+)")
@@ -395,10 +398,9 @@ fn failure(v: &Value, ctx: &Context<'_>) -> Output {
         1
     };
     if [0, 130, 141, 143].contains(&exit) || cached_regex!(r"/tmp/claude-\d+/").is_match(&command) {
-        return empty();
+        return;
     }
-    let prior = ledger(&["check", "--cmd", &command], &repo, ctx);
-    let recorded = ledger(
+    let _ = ledger(
         &[
             "record",
             "--cmd",
@@ -411,27 +413,6 @@ fn failure(v: &Value, ctx: &Context<'_>) -> Output {
         &repo,
         ctx,
     );
-    let mut lines = Vec::new();
-    if prior.0 != 0 {
-        for line in String::from_utf8_lossy(&[prior.1, prior.2].concat()).lines() {
-            if line.starts_with("fail-ledger:") && !lines.iter().any(|s| s == line) {
-                lines.push(line.to_owned());
-            }
-        }
-    }
-    for line in String::from_utf8_lossy(&[recorded.1, recorded.2].concat()).lines() {
-        if line.starts_with("fail-ledger:")
-            && line.contains("oms advise")
-            && !lines.iter().any(|s| s == line)
-        {
-            lines.push(line.to_owned());
-        }
-    }
-    if lines.is_empty() {
-        empty()
-    } else {
-        (2, vec![], format!("{}\n", lines.join("\n")).into_bytes())
-    }
 }
 /// Canonical default; `config/usage-families.json` under the source may override it.
 pub(crate) const EMBEDDED_USAGE_FAMILIES: &str = include_str!("usage-families.json");
@@ -720,7 +701,8 @@ pub(crate) fn stop(v: &Value, ctx: &Context<'_>) -> Output {
     {
         match budget(v, &repo, ctx) {
             Ok(Some(reason)) => {
-                let raw = json_line(&json!({"decision":"block","reason":reason}));
+                let raw = json_line(&json!({"systemMessage":reason}));
+                finish_stop(v, &repo, ctx);
                 injection(ctx, &repo, v, "turn-guard", &raw);
                 return out(raw);
             }
@@ -871,16 +853,16 @@ fn budget(v: &Value, repo: &Path, ctx: &Context<'_>) -> Result<Option<String>, S
             })) as u64;
         let latched = state["budget_band"].as_u64().unwrap_or(0);
         let continuing = v["stop_hook_active"] == true || v["stopHookActive"] == true;
-        let block = band >= 4 && band > latched && !continuing;
+        let notify = band >= 4 && latched < 4 && !continuing;
         state["budget_turns"] = json!(turns);
         state["updated_at"] = json!(ctx.snapshot.now());
-        if block {
+        if notify {
             state["budget_band"] = json!(band);
         }
-        Ok((json_line(&state), (block, turns, hours)))
+        Ok((json_line(&state), (notify, turns, hours)))
     })?;
-    let (block, turns, hours) = result;
-    if !block {
+    let (notify, turns, hours) = result;
+    if !notify {
         return Ok(None);
     }
     let captured = on("OMS_CTX_CAPTURE")
@@ -896,10 +878,10 @@ fn budget(v: &Value, repo: &Path, ctx: &Context<'_>) -> Result<Option<String>, S
         ctx,
         repo,
         v,
-        json!({"action":"session_budget","status":"block","turns":turns,"hours":(hours*10.).round_ties_even()/10.,"capture":if captured{"started"}else{"skipped"}}),
+        json!({"action":"session_budget","status":"notice","turns":turns,"hours":(hours*10.).round_ties_even()/10.,"capture":if captured{"started"}else{"skipped"}}),
     );
     Ok(Some(format!(
-        "[oms] session budget: {turns} turns and {hours:.1}h since this session started (budget {turns_cap} turns / {hours_cap}h); a handoff digest capture {}. Land what is verified, summarize the state for the user, and stop; continue only on an explicit go-ahead.",
+        "[oms] session budget: {turns} turns and {hours:.1}h since this session started (budget {turns_cap} turns / {hours_cap}h); a handoff digest capture {}. The configured session threshold was reached.",
         if captured {
             "was started"
         } else {
@@ -1131,6 +1113,10 @@ pub(crate) fn resume(v: &Value, ctx: &Context<'_>) -> Output {
         return empty();
     };
     let mut lines = Vec::new();
+    let advisory = crate::observer::hint(v, &repo, ctx);
+    if !advisory.is_empty() {
+        lines.push(advisory);
+    }
     let mut current_plan_goal = String::new();
     let mut plan_unfinished = false;
     let plan_path = repo.join(".oms/plan/tasks.json");

@@ -97,10 +97,10 @@
       },
       "tool_guard": {
         "status": "partial", "verified": "fixture",
-        "impl": ["crates/oms-command-lifecycle/src/integrations.rs::expected", "crates/oms-command-lifecycle/src/integrations.rs::hooks", "crates/oms-command-hooks/src/guards.rs::command", "crates/oms-command-hooks/src/guards.rs::git_move", "crates/oms-command-hooks/src/guards.rs::main_write"],
-        "test": ["crates/oms-command-lifecycle/tests/native_lifecycle.rs::native_configuration_and_services", "crates/oms-command-hooks/src/guards.rs::merge_and_pull_on_a_protected_branch_need_the_landing_gate", "crates/oms-command-hooks/tests/host_adapter.rs::main_write_guard_refuses_managed_repository_edits_from_a_panel_main_only"],
-        "main_write_guard": {"status": "partial", "covers": ["Edit", "Write", "MultiEdit", "NotebookEdit"], "note": "PreToolUse exit 2; shell writes are not covered."},
-        "limit": "Settings writer registers PreToolUse command and git-move guards on Bash, a PreToolUse Main write guard on Edit|Write|MultiEdit|NotebookEdit (refusing a Claude panel Overall Main inside its managed repository, linked worktrees and submodules; Bash edits remain unchanged), PostToolUse/PostToolUseFailure hooks (fail-ledger on Bash, syntax guard on Edit|Write|MultiEdit; the tool has already run, so these only surface stderr) and observational hooks (UserPromptSubmit, Stop, SessionStart/End, PreCompact, Notification). Per the Claude hooks docs, a PreToolUse hook denies the call by exit 2 or permissionDecision deny; the guard functions return a refusal verdict for supplied payloads and fail open on unparseable input. That is distinct from hook execution failure (cannot start, timeout, exit other than 0 or 2, invalid output), which by default lets the action proceed and blocks only with onFailure=block; OMS writes onFailure=block only when its capability probe or OMS_GUARD_FAIL_CLOSED allows. Fixtures establish no live callback delivery or runtime enforcement."
+        "impl": ["crates/oms-command-lifecycle/src/integrations.rs::expected", "crates/oms-command-lifecycle/src/integrations.rs::hooks", "crates/oms-command-hooks/src/guards.rs::command", "crates/oms-command-hooks/src/guards.rs::git_move"],
+        "test": ["crates/oms-command-lifecycle/tests/native_lifecycle.rs::native_configuration_and_services", "crates/oms-command-hooks/src/guards.rs::merge_and_pull_on_a_protected_branch_need_the_landing_gate"],
+        "main_write_guard": {"status": "unsupported", "covers": [], "note": "Native sessions may edit within host permissions."},
+        "limit": "Settings writer registers PreToolUse command and git-move guards on Bash, PostToolUse/PostToolUseFailure hooks (fail-ledger on Bash, syntax guard on Edit|Write|MultiEdit; the tool has already run and advisories may use additionalContext) and observational hooks (UserPromptSubmit, Stop, SessionStart/End, PreCompact, Notification). Per the Claude hooks docs, a PreToolUse hook denies the call by exit 2 or permissionDecision deny; the guard functions return a refusal verdict for supplied payloads and fail open on unparseable input. That is distinct from hook execution failure (cannot start, timeout, exit other than 0 or 2, invalid output), which by default lets the action proceed and blocks only with onFailure=block; OMS writes onFailure=block only when its capability probe or OMS_GUARD_FAIL_CLOSED allows. Fixtures establish no live callback delivery or runtime enforcement."
       }
     },
     "codex": {
@@ -145,17 +145,17 @@
       "served_model": {"status": "unsupported", "verified": "fixture", "note": "exec --json events carry no model and rollouts hold only the client-resolved model; the route is declared unreported, so a Codex mixed writer is refused before freeze and held before spawn."},
       "tool_guard": {
         "status": "partial", "verified": "fixture",
-        "impl": ["crates/oms-command-lifecycle/src/plugins.rs::native_codex", "crates/oms-command-lifecycle/src/plugins.rs::apply_codex", "crates/oms-command-lifecycle/src/plugins.rs::codex_hooks", "crates/oms-command-hooks/src/guards.rs::main_write"],
-        "test": ["crates/oms-command-lifecycle/tests/native_lifecycle.rs::native_configuration_and_services", "crates/oms-command-hooks/tests/host_adapter.rs::main_write_guard_refuses_managed_repository_edits_from_a_panel_main_only"],
-        "main_write_guard": {"status": "partial", "covers": ["apply_patch"], "note": "PreToolUse permissionDecision deny through oms harness-hook; shell writes are not covered."},
-        "limit": "The Codex plugin hooks.json registers one PreToolUse guard, the Main write guard on apply_patch (refusing a Codex panel Overall Main inside its managed repository, linked worktrees and submodules, including deleted and moved patch paths; workers, delegated children and OMS_MAIN_WRITE_GUARD=0 pass), plus a PostToolUse syntax guard on apply_patch and a Stop turn guard. Shell commands are not pre-checked. Codex may hold a changed plugin hook as untrusted until it is reviewed. Fixtures verify the written file and the callback verdict, not live Codex hook delivery."
+        "impl": ["crates/oms-command-lifecycle/src/plugins.rs::native_codex", "crates/oms-command-lifecycle/src/plugins.rs::apply_codex", "crates/oms-command-lifecycle/src/plugins.rs::codex_hooks"],
+        "test": ["crates/oms-command-lifecycle/tests/native_lifecycle.rs::native_configuration_and_services"],
+        "main_write_guard": {"status": "unsupported", "covers": [], "note": "Native sessions may edit within host permissions."},
+        "limit": "The Codex plugin hooks.json registers PostToolUse syntax checks on apply_patch, Bash telemetry and a non-blocking Stop notice. Shell commands are not pre-checked. Codex may hold a changed plugin hook as untrusted until it is reviewed. Fixtures verify the written file and the callback verdict, not live Codex hook delivery."
       }
     },
     "antigravity": {
       "launch_main": {
         "status": "partial", "verified": "fixture",
         "impl": ["crates/oms-command-panel/src/native_panel.rs::main_capability", "crates/oms-command-panel/src/native_panel.rs::native_command"],
-        "test": ["crates/oms-command-panel/src/native_panel.rs::installed_pi_picker_runs_the_gateway_and_opens_the_owned_codex_lead"],
+        "test": ["crates/oms-command-panel/src/native_panel.rs::installed_pi_picker_runs_only_the_selected_gateway"],
         "limit": "A private tmux fixture covers the antigravity alias, canonical agy launch, literal task argv and Room and Main binding with a stand-in CLI. Live provider compatibility remains unverified. Managed resume is refused."
       },
       "worker_call": {
@@ -189,8 +189,8 @@
       "launch_main": {
         "status": "partial", "verified": "fixture",
         "impl": ["crates/oms-command-panel/src/native_panel.rs::pick_main", "crates/oms-command-panel/src/native_panel.rs::native_command"],
-        "test": ["crates/oms-command-panel/src/native_panel.rs::installed_pi_picker_runs_the_gateway_and_opens_the_owned_codex_lead"],
-        "limit": "A private tmux fixture covers picker membership and order, gateway argv, Codex ownership, Room and Main binding, and automatic Codex lead startup with stand-in CLIs. Live Pi and Codex gateway compatibility remain unverified. Managed resume is refused."
+        "test": ["crates/oms-command-panel/src/native_panel.rs::installed_pi_picker_runs_only_the_selected_gateway"],
+        "limit": "A private tmux fixture covers picker membership and order, gateway argv, Codex ownership, Room and Main binding, and no automatic Codex lead startup with stand-in CLIs. Live Pi and Codex gateway compatibility remain unverified. Managed resume is refused."
       },
       "worker_call": {
         "status": "supported", "verified": "fixture",

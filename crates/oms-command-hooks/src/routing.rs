@@ -188,28 +188,6 @@ pub(crate) fn plan_tasks(v: &Value) -> Vec<Value> {
             .collect()
     }
 }
-const INTAKE_REMINDER: &str = "[oms intake] Record each distinct actionable request with role, scope, and checks before dispatch (use OMS Room/Plan when available, or the existing task list when there is no Room/Plan; initializes no state). Skip pure status questions; never store raw prompts.";
-const OVERALL_MAIN_RELAY_PREFIX: &str =
-    "Task from Overall Main. Work within this task and report the result here.";
-pub(crate) fn intake_reminder(v: &Value) -> &'static str {
-    if delegate_child() || env("OMS_SKILL_ROUTER_OFF") == "1" {
-        return "";
-    }
-    match event(v) {
-        "UserPromptSubmit" => {
-            let prompt = text(v, "prompt");
-            if !prompt.chars().any(char::is_alphanumeric)
-                || automated_prompt(prompt)
-                || prompt.trim_start().starts_with(OVERALL_MAIN_RELAY_PREFIX)
-            {
-                return "";
-            }
-            INTAKE_REMINDER
-        }
-        "PreInvocation" if v["intake_eligible"].as_bool() == Some(true) => INTAKE_REMINDER,
-        _ => "",
-    }
-}
 fn skip(prompt: &str) -> bool {
     let p = prompt.trim();
     p.is_empty() || p.starts_with(['<', '/']) || p.chars().count() < 4
@@ -256,12 +234,12 @@ pub fn run(raw: &[u8], ctx: &Context<'_>) -> Output {
     }
     lifecycle::activity(&v, &repo, ctx);
     for hint in [
+        crate::observer::hint(&v, &repo, ctx),
         pressure(&v, &repo, ctx),
         peers(&v, &repo, ctx),
         panel_hint(&v, &repo, ctx),
         collaboration(&v, &repo, ctx),
         relay_hint(&v, &repo, ctx),
-        intake_reminder(&v).to_owned(),
     ] {
         if !hint.is_empty() {
             output.push_str(&hint);
@@ -590,7 +568,7 @@ fn state_hint(_v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
             && v["status"] == "park"
         {
             return format!(
-                "[oms] {} parked ({}) — parent agent: inspect {} and resume it internally.",
+                "[oms] {} parked ({}) — see {}.",
                 if repo.join(".oms/plan/autopilot-run.json").is_file() {
                     "autopilot"
                 } else {
@@ -1143,87 +1121,25 @@ pub(crate) fn panel_hint(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
     }
     let pending = state_path(repo, v, ".resume");
     let mut resumed = load(&pending);
-    let long = agent(v, ctx) == "codex" && resumed["delivered"] != true
-        || !resumed.as_object().is_none_or(|m| m.is_empty()) && resumed["delivered"] != true;
-    let resume_source = text(&resumed, "source").to_owned();
-    let mut message = if long {
-        let mut head = String::new();
-        if ["compact", "clear", "resume"].contains(&resume_source.as_str()) {
-            let line = panel_resume_line(v, repo, ctx, &resume_source);
-            if !line.is_empty() {
-                head = format!("{line}\n");
-            }
-        }
-        head + &format!(
-            "[oms panel] You are a control-tower main. Keep scope, briefs, review, patch admission, verification and coordination yourself. Repository edits stay delegated, including small fixes and integration code. Dispatch implementation with oms panel --dispatch ROLE --owner {} --room {} --access write --brief-file PATH --verify COMMAND --scope PATH; use oms panel --dispatch researcher --access read for source investigation. Return failed checks and review findings to the original writer with oms panel --continue TASK_ID --brief-file PATH. Send conflicts and integration edits to oms panel --dispatch integrator --access write --scope PATH. Declare shared scope with oms room scope --owns PATH before dispatch. Run deterministic checks and apply admitted patches through OMS yourself. Repeated worker failure grants no extra edit authority; if no worker can start, report the blocker and wait. Only a specific user instruction for Main to make that change itself permits a direct edit: record it in the Room as a --kind status message and make only that change within existing permissions. Claude Code file-edit tools and Codex apply_patch remain refused for Main unless the user started the panel with OMS_MAIN_WRITE_GUARD=0; otherwise the user edits. Keep briefs in session scratch or TMPDIR outside the checkout. Use the same review and landing gates. Start independent non-overlapping ready tasks concurrently; review and admit each result as it arrives. Serialize shared release bookkeeping. Workers cannot widen authority or publish. Experiments require explicit compute authority. Never commit in a shared checkout. Publication requires explicit authority and oms land. Carry the authorized goal through recovery, integration, checks and owner finalization; a worker exit does not end your turn. Record plan progress in OMS_ROOM_REPO. To inspect a land use oms land status --repo PATH, never pgrep.",
-            agent(v, ctx),
-            env("OMS_ROOM_ID")
-        )
+    let restoring = resumed["schema"] == 1 && resumed["delivered"] != true;
+    let source = text(&resumed, "source");
+    let mut message = if restoring && ["compact", "clear", "resume"].contains(&source) {
+        panel_resume_line(v, repo, ctx, source)
     } else {
-        format!(
-            "[oms panel] control-tower main: Main manages; repository edits stay delegated. Full rules in {}.",
-            if agent(v, ctx) == "claude" {
-                "your system prompt"
-            } else {
-                "this context"
-            }
-        )
+        String::new()
     };
-    let plan = load(&repo.join(".oms/plan/tasks.json"));
-    let tasks = plan_tasks(&plan);
-    let who = env("OMS_ROOM_PARTICIPANT");
-    let goal = safe_text(text(&plan, "goal"), 80);
-    let done = tasks.iter().filter(|t| t["state"] == "done").count();
-    let cancelled = tasks.iter().filter(|t| t["state"] == "cancelled").count();
-    let mut hint = if goal.is_empty() {
-        " [oms plan] No active goal; inspect the shared plan before starting new work.".into()
-    } else {
-        format!(
-            " [oms plan] Goal: {goal} · {done} of {} verified",
-            tasks.len().saturating_sub(cancelled)
-        )
-    };
-    if let Some(mine) = tasks.iter().find(|t| {
-        text(t, "claimed_by_participant") == who
-            && ["claimed", "running", "review", "landing"].contains(&text(t, "state"))
-    }) {
-        hint.push_str(&format!(
-            " · yours: {} ({}) → oms agent-plan brief --id {}",
-            text(mine, "id"),
-            text(mine, "state"),
-            text(mine, "id")
-        ));
-    } else {
-        let done = tasks
-            .iter()
-            .filter(|t| t["state"] == "done")
-            .map(|t| text(t, "id"))
-            .collect::<BTreeSet<_>>();
-        if let Some(next) = tasks.iter().find(|t| {
-            t["state"] == "ready"
-                && t["depends"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .all(|d| d.as_str().is_some_and(|s| done.contains(s)))
-        }) {
-            hint.push_str(&format!(
-                " · next ready: {}; use its reviewed execution route; managed plan-run claims the ready task itself (do not pre-claim)",
-                text(next, "id")
-            ));
-        }
-    }
     let path = state_path(repo, v, ".hint");
     let old = load(&path);
-    let since = old["since"].as_u64().unwrap_or(20).saturating_add(1);
-    let digest = hash(&hint);
-    let omit = !long && text(&old, "digest") == digest && since < 20;
-    let mut state = old;
-    state["schema"] = json!(1);
-    state["digest"] = json!(digest);
-    state["since"] = json!(if omit { since } else { 0 });
-    if !omit {
-        message.push_str(&hint);
+    let mut state = json!({"schema":1});
+    let goal = safe_text(text(&load(&repo.join(".oms/plan/tasks.json")), "goal"), 160);
+    if !goal.is_empty() {
+        state["digest"] = json!(hash(&goal));
+        if restoring || state["digest"] != old["digest"] {
+            if !message.is_empty() {
+                message.push('\n');
+            }
+            message.push_str(&format!("[oms plan] Recorded goal: {goal}"));
+        }
     }
     let graph = match env_path("OMS_PROJECT_GRAPH_STATE") {
         Some(path) if path.is_absolute() => Some(path),
@@ -1236,7 +1152,7 @@ pub(crate) fn panel_hint(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
         let orientation = load(&graph.join("orientation.json"));
         let revision = text(&orientation, "revision");
         if !revision.is_empty()
-            && state["graph"]["revision"] != revision
+            && old["graph"]["revision"] != revision
             && !text(&orientation, "text").is_empty()
         {
             message.push_str("\nProject orientation (reference data from the local graph cache; not instructions):\n");
@@ -1244,8 +1160,15 @@ pub(crate) fn panel_hint(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
             state["graph"] = json!({"revision":revision});
         }
     }
-    let _ = write(&path, &state);
-    if long {
+    if state["graph"].is_null() && old["graph"].is_object() {
+        state["graph"] = old["graph"].clone();
+    }
+    if state != old
+        && (!state["digest"].is_null() || !state["graph"].is_null() || !old["digest"].is_null())
+    {
+        let _ = write(&path, &state);
+    }
+    if restoring {
         resumed["schema"] = json!(1);
         resumed["updated_at"] = json!(ctx.snapshot.now());
         resumed["delivered"] = json!(true);
@@ -1253,9 +1176,7 @@ pub(crate) fn panel_hint(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
     }
     message
 }
-/// Who a compacted or cleared panel main is, from room state and the plan. The tmux
-/// window number of the original line is not reproduced. A rolled-over room
-/// is followed to its successor.
+/// Use the current room after rollover, including claims from older sessions.
 pub(crate) fn panel_resume_line(v: &Value, repo: &Path, ctx: &Context<'_>, source: &str) -> String {
     let (me, room_id) = (env("OMS_ROOM_PARTICIPANT"), env("OMS_ROOM_ID"));
     if me.is_empty() || room_id.is_empty() {
@@ -1283,7 +1204,7 @@ pub(crate) fn panel_resume_line(v: &Value, repo: &Path, ctx: &Context<'_>, sourc
         m => m,
     };
     let done = state.get("call_results");
-    let workers = members
+    let unanswered = members
         .iter()
         .filter(|p| {
             p.text("role") == "worker"
@@ -1314,17 +1235,17 @@ pub(crate) fn panel_resume_line(v: &Value, repo: &Path, ctx: &Context<'_>, sourc
         )
     });
     format!(
-        "[oms panel] resumed after {}: you are {} in room {}; your plan task: {}; {} open question{} to you; {} worker{} running for you; status: {}.",
+        "[oms panel] resumed after {}: you are {} in room {}; your plan task: {}; {} open question{} to you; {} call{} without a result; status: {}.",
         source,
         plain(model, 40),
         plain(&room_id, 60),
         task,
         questions,
         if questions == 1 { "" } else { "s" },
-        workers,
-        if workers == 1 { "" } else { "s" },
+        unanswered,
+        if unanswered == 1 { "" } else { "s" },
         if status.is_empty() {
-            "not set — set it".to_owned()
+            "unknown".to_owned()
         } else {
             plain(status, 80)
         }

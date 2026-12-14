@@ -867,6 +867,9 @@ pub(crate) fn run(
                 let artifacts =
                     artifacts.ok_or_else(|| error(2, "dashboard artifact observation missing"))?;
                 let mut report = projection::dashboard(&ctx, &state, artifacts)?;
+                if let Some(summary) = host.collaboration(&ctx.repo, report.get("attempts")) {
+                    report.set("collaboration", summary)?;
+                }
                 code = i32::from(!report.get("collection").get("ok").truth());
                 let panel =
                     projection::panel_snapshot(&ctx.repo, &report, state.get("conversation"));

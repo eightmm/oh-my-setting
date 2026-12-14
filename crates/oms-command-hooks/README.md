@@ -1,10 +1,7 @@
 # oms-command-hooks
 
 Native hook adapters for a trusted installation root and an explicit caller
-directory. This crate is isolated from the root Cargo workspace. It does not
-install hooks or change the dispatcher. Full legacy parity is not established;
-the remaining integration gaps below must be resolved before replacing all
-installed hook surfaces.
+directory. The lifecycle crate owns hook installation and migration.
 
 `owns_hook(name, args)` is a pure command-name classifier. `run_hook` accepts
 argv without the command name and already-read stdin bytes. `run_with_source`
@@ -17,16 +14,16 @@ does not change process-global cwd, environment, signal handlers or toolchains.
 | --- | --- |
 | `command-guard-hook` | JSON command event; refusal on stderr with exit 2; malformed input allows with a diagnostic. `--audit [N]` accepts decimal counts, clamps 0 to 1 and large counts to 1000, and prints the audit view; `--audit --hours H` (1–720) instead counts retained rows in the last H UTC hours by verdict category only (refused, bypassed, noted, other; no rule, command or timestamp text is printed), reports rows with unusable timestamps, and says the window is possibly incomplete or unknown when the 1000-row cap is reached and the oldest dated row is not strictly before the window start. Invoke it as `bash scripts/command-guard-hook.sh --audit --hours H`. |
 | `git-move-guard-hook` | Panel-main command event; moving canonical Git state while calls are live exits 2 on stderr; other events allow. Malformed registry entries remain live. |
-| `main-write-guard-hook` | Panel-main Edit/Write/MultiEdit/NotebookEdit or Codex `apply_patch` event; a target (for a patch, any added, updated, deleted or moved path) inside the managed repository or one of its linked worktrees exits 2 on stderr, or through `harness-hook` prints a Codex PreToolUse `permissionDecision` deny with exit 0. Other paths, Provider Leads, workers and solo sessions allow. `OMS_MAIN_WRITE_GUARD=0` turns it off; malformed input allows with a diagnostic. |
+| `main-write-guard-hook` | Compatibility no-op for a prior installation. Native file permissions apply. Installation retires the exact owned registration. |
 | `syntax-guard-hook` | Edit/Write/MultiEdit/apply_patch event; bounded findings in PostToolUse additionalContext JSON, always exit 0. At most 12 paths and 2 MiB per file. TOML uses oms-toml, JSON uses serde_json; Bash and Python edits use their syntax oracle. |
-| `fail-ledger-hook` | Bash result/failure event; native fail-ledger records or resolves; only prior-context/advisor speech reaches stderr with exit 2. Background and interrupted successes do not resolve. |
+| `fail-ledger-hook` | Claude Bash result/failure events record or resolve a failure. Interrupted and background results do not resolve. Optional peer notices use additionalContext with exit 0. |
 | `resume-hook` | SessionStart event; plain resume text bounded to 4096 bytes, exit 0. Reads task/plan, handoff, failure, land, update, relay and optional memory state. |
-| `telemetry-hook` | JSON lifecycle event; no stdout, exit 0; retained events contain bounded identifiers and reported numeric usage. |
+| `telemetry-hook` | Bounded identifiers and numeric usage, exit 0. Codex Bash PostToolUse can return an advisory in additionalContext. |
 | `precompact-handoff` | JSON event and optional agent argv; adopted repositories only; quiet exit 0 on every path. Includes Antigravity prompt-history capture. |
-| `turn-guard` | Stop event; explicit session caps can emit a JSON block decision while exiting 0. An unavailable budget state emits a systemMessage notice. |
-| `skill-router` | Prompt event; journal and bounded state/collaboration/context/skill hints on stdout, exit 0. A constant stateless `[oms intake]` reminder (record distinct work with role, scope, and checks before dispatch; use OMS Room/Plan when available or the existing task list when not, initializing no state) accompanies non-child `UserPromptSubmit` prompts with an alphanumeric character that are not automation or relay markers, and Antigravity `PreInvocation` only when `"intake_eligible": true` is explicitly forwarded (standalone empty `PreInvocation` stays quiet). Automatic task creation and skill suggestions remain opt-in. |
+| `turn-guard` | Stop records completion and can show a single systemMessage when an explicit session cap is reached. No continuation decision. |
+| `skill-router` | Prompt event with bounded state, peer and context hints, exit 0. Task creation and skill suggestions remain opt-in. No mandatory intake, role or plan. |
 | `pre-push-check` | Git's four-column ref-update stdin; preserves tag/deletion skips, quick/full selection and check-runner exit status. Dirty tracked quick pushes exit 1. `--pre-merge` (the `pre-merge-commit` hook) refuses a merge commit on `main`/`master` unless `OMS_LAND_ACTIVE=1`; other branches pass. |
-| `harness-hook` | Restricted Codex plugin subcommand; forces provider identity in the call context and wraps resume text as SessionStart additionalContext JSON; exit 0. It also serves the Pi extension: `panel-hook` (silent outside a panel main; otherwise presence on every event and panel and collaboration hints on a prompt), `relay` (presence plus turn relay, silent) and `relay-hint` (relay card; in a panel main, SessionStart startup/compact/clear/resume re-arms the control-tower hint and compact/clear add a resume line from room state and the claimed plan task, without the tmux number; the next prompt, whose hint also leads with that line for compact/clear/resume, consumes the marker once). The Pi subcommands read one JSON payload on stdin, run as Codex, stay silent on invalid input and record content-free injection rows for non-empty output. |
+| `harness-hook` | Codex callbacks use event-specific JSON with additionalContext when available. Pi uses panel-hook for presence and prompt hints, relay for silent presence and turn relay, and relay-hint for the next session boundary. After context loss a panel prompt can show the room, open questions and recorded task once. Invalid input stays silent. |
 | `claude-statusline` | At most 256 KiB of JSON; bounded status text, optional ANSI color and cached Git/context readings; invalid input stays silent. |
 | `agy-statusline` | At most 1 MiB of Antigravity `statusLine` JSON; one line with model, context, optional Gemini weekly quota, branch, vim/state and the live strip. Reads `.git/HEAD` directly. Invalid input stays silent. |
 | `oms-hud` | No stdin. `[--repo PATH] [--tmux] [--json] [--compact]`; repo, branch and the live strip (active tasks, unresolved failures, live agents from `.oms/`, at most 2 MiB read, empty when absent). `--tmux` drops `#`, `%` and control characters. |
@@ -37,6 +34,32 @@ does not change process-global cwd, environment, signal handlers or toolchains.
 | `codex-app-notify` | `send REPO TEXT`; quiet best effort, usage errors exit 2. `notify::deliver_codex` separately returns correlated submission/completion/persistence receipts. |
 | `claude-app-notify` | `send [--wakeup] [--consumer HEX32 or --consumer=HEX32] [--] REPO TEXT` (unknown `-…` options exit 2; text after `--` stays literal) prints the delivery receipt. Without `--wakeup` nothing is posted (a post can start a paid turn); with it, a matching enrolled consumer (default: the caller's exported session) and a safe owned native socket are required. |
 | `codex-turn-notify` | Last argv is the turn-complete JSON; quiet best effort, exit 0; ignores notification-chat/headless/subagent turns and writes sanitized OSC notifications to one selected terminal. |
+
+### Collaboration notices
+
+In an adopted checkout, a configured peer grant with available budget enables
+optional advice on the third failure of a command, the first completed check
+after an observed edit, or a confirmed task block. A block requires matching
+command, task ID and successful transition output. Checks require explicit
+success or failure evidence.
+Tool IDs deduplicate callbacks. A successful rerun
+clears its failure count. Elapsed time and token usage never trigger advice.
+`OMS_COLLABORATION_AWARENESS=0` turns suggestions off. The grant controls
+the cooldown (600 seconds by default). No hook launches a peer or wakes a host.
+
+The existing private grant exposes ready request IDs only for the originating
+session. Notices include a retrieval command, never an answer. Delivery of
+the hint leaves the result unacknowledged. SessionStart after compaction or
+resume can restore an unread notice or a count of pending project calls.
+Antigravity's first PreInvocation and Pi's next panel prompt can
+surface ready results. Provider configuration and callback fixtures do not
+establish live delivery.
+
+The observer uses `.oms/hooks/sessions/*.collaboration.json` for bounded
+digests, counters and notice history. Hook events record
+`collaboration_opportunity` with a reason, without a prompt or command.
+Missing policy, an unsafe cache or a busy writer skips the notice.
+The peer runtime retains all authority and durable results.
 
 With `OMS_RESUME_MEMORY=1`, resume recall uses the same objective precedence as
 state: a fresh active task packet, an unfinished Plan, then the project goal.
@@ -128,9 +151,3 @@ Remaining integration/parity gaps:
 - Legacy output wording, transcript extraction details, optional memory
   rendering and all concurrent/crash paths have not received behavioral parity
   testing. Compilation does not establish those contracts.
-
-Implementation-phase verification is limited to the requested offline
-`cargo +1.99.1 check --all-targets` and `cargo +1.99.1 fmt -- --check` commands
-with this manifest. Existing shell/Python suites do not route through the new
-crate; they remain unchanged. No tests were added, deleted or weakened, and no
-runtime, live-app, full-gate or fault-injection tests were run in this phase.

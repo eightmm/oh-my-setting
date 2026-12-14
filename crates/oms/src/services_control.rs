@@ -2657,6 +2657,21 @@ impl oms_command_state::HostServices for ControlServices<'_> {
             crate::services_runtime::PanelSnapshotGroupScope::new(),
         ))
     }
+    fn collaboration(
+        &self,
+        repo: &Path,
+        attempts: &oms_command_state::Value,
+    ) -> Option<oms_command_state::Value> {
+        let load = |key| {
+            serde_json::from_slice::<Value>(
+                &oms_command_state::json::encoded(attempts.get(key)).ok()?,
+            )
+            .ok()
+        };
+        let rows = serde_json::json!({"active":load("active_recent"),"recent":load("recent")});
+        let display = oms_panel_core::consultations::snapshot(repo, &rows);
+        oms_command_state::json::parse(&serde_json::to_vec(&display).ok()?).ok()
+    }
     fn scratch_activity(&self, repo: &Path, stop: &AtomicBool) -> Option<oms_command_state::Value> {
         let display = oms_panel_core::scratch_activity::observe(repo, stop);
         oms_command_state::json::parse(&serde_json::to_vec(&display).ok()?).ok()

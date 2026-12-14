@@ -1,4 +1,4 @@
-//! Read-only links from automatic peer calls to the exact Plan task revision.
+//! Read-only collaboration evidence shared by the terminal and desktop panel.
 use crate::{
     Value,
     state::{LIVE_STATES, TERMINAL_STATES},
@@ -38,6 +38,152 @@ pub fn requester(attempt: &Value) -> Option<&str> {
     attempt["refs"]["consultation_requester"]
         .as_str()
         .filter(|id| provider(id))
+}
+
+fn edges(attempts: &Value, calls: &Value) -> Value {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rows = Vec::new();
+    for row in ["active", "recent"]
+        .into_iter()
+        .flat_map(|k| crate::value::array(&attempts[k]))
+    {
+        let refs = &row["refs"];
+        let (Some(id), Some(state), Some(target)) = (
+            row["attempt_id"].as_str().filter(|v| identifier(v)),
+            row["state"]
+                .as_str()
+                .filter(|v| LIVE_STATES.contains(v) || TERMINAL_STATES.contains(v)),
+            row["provider"].as_str().filter(|v| provider(v)),
+        ) else {
+            continue;
+        };
+        let (caller, tool) = if automatic(row) {
+            if crate::value::array(calls)
+                .iter()
+                .any(|c| c["request_id"] == refs["consultation_request_id"])
+            {
+                continue;
+            }
+            (requester(row), "consult")
+        } else if let Some(
+            tool @ ("peer-ask" | "peer-review" | "peer-delegate" | "consult" | "advise"
+            | "agent-call"),
+        ) = row["tool"].as_str()
+        {
+            (
+                refs["caller_provider"].as_str().filter(|v| provider(v)),
+                tool,
+            )
+        } else {
+            continue;
+        };
+        if let Some(caller) = caller
+            && seen.insert(id)
+        {
+            rows.push(json!({"caller":caller,"provider":target,"tool":tool,"state":state}));
+            if rows.len() == 8 {
+                break;
+            }
+        }
+    }
+    Value::Array(rows)
+}
+
+// A tail read can begin or end inside a record. Neither fragment is evidence.
+fn opportunities(bytes: &[u8], truncated: bool) -> Value {
+    let mut rows = Vec::new();
+    let bytes = if truncated {
+        bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(&[][..], |i| &bytes[i + 1..])
+    } else {
+        bytes
+    };
+    for part in bytes.split_inclusive(|b| *b == b'\n').rev() {
+        if part.len() > 4096
+            || !part.ends_with(b"\n")
+            || !part
+                .windows(b"collaboration_opportunity".len())
+                .any(|s| s == b"collaboration_opportunity")
+        {
+            continue;
+        }
+        let Ok(row) = crate::decode(part, 4096) else {
+            continue;
+        };
+        if row["schema"] == 1
+            && row["action"] == "collaboration_opportunity"
+            && matches!(
+                row["kind"].as_str(),
+                Some(
+                    "repeated_failure"
+                        | "verification"
+                        | "verification_failed"
+                        | "task_blocked"
+                        | "peer_result"
+                        | "peer_pending"
+                )
+            )
+            && matches!(row["status"].as_str(), Some("pending" | "delivered"))
+            && let Some(ts) = row["ts"]
+                .as_str()
+                .filter(|ts| ts.len() <= 40 && chrono::DateTime::parse_from_rfc3339(ts).is_ok())
+        {
+            rows.push(json!({"ts":ts,"kind":row["kind"],"status":row["status"]}));
+            if rows.len() == 3 {
+                break;
+            }
+        }
+    }
+    Value::Array(rows)
+}
+
+/// Repository-level view. No session cursors, response text or authority tokens.
+pub fn snapshot(repo: &std::path::Path, attempts: &Value) -> Value {
+    let summary = oms_command_peer::collaboration(repo, "");
+    let events = oms_safe_fs::Root::open(repo).and_then(|r| {
+        r.read_head_and_tail_os(
+            std::ffi::OsStr::new(".oms/hooks/events.jsonl"),
+            0,
+            16 * 1024,
+            oms_safe_fs::Policy {
+                single_link: true,
+                owner: Some(rustix::process::getuid().as_raw()),
+                max_components: Some(3),
+            },
+        )
+    });
+    let events = events
+        .map(|v| opportunities(&v.tail, v.truncated))
+        .unwrap_or(Value::Null);
+    display(&summary, attempts, events)
+}
+
+fn display(summary: &Value, attempts: &Value, events: Value) -> Value {
+    // IDs are user-chosen. Preserve lineage without exporting request labels.
+    let link = |id: &Value| {
+        id.as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::digest(s.as_bytes())[..16].to_string())
+    };
+    let raw = crate::value::array(&summary["calls"]);
+    let mut latest = raw.iter().rev().collect::<Vec<_>>();
+    latest.sort_by_key(|v| {
+        matches!(
+            v["status"].as_str(),
+            Some("done" | "failed" | "cancelled" | "timed_out")
+        )
+    });
+    let calls=latest.into_iter().take(8).map(|v|{
+        let target = v["target"].as_str().and_then(|t|t.split(':').next()).filter(|v| provider(v));
+        let caller = v["caller"].as_str().filter(|v|provider(v));
+        json!({"request_id":link(&v["request_id"]), "parent":link(&v["parent"]),
+               "caller":caller, "target":target, "status":v["status"],"acknowledged":v["acknowledged"]})
+    }).collect::<Vec<_>>();
+    json!({"enabled":summary["enabled"],"available":summary["available"],"pending":summary["pending"],
+        "cooldownSeconds":summary["cooldownSeconds"],"calls":calls,"callsOmitted":raw.len().saturating_sub(calls.len()),
+        "edges":edges(attempts,&summary["calls"]),"opportunities":events})
 }
 
 const RECENT_PER_TASK: usize = 3;
@@ -106,6 +252,46 @@ impl<'a> History<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repository_graph_requires_observed_endpoints_and_hides_private_data() {
+        let direct = json!({"attempt_id":"ask1","tool":"peer-review","state":"working","provider":"codex",
+            "refs":{"caller_provider":"claude","question":"private","panel_owner":"another"}});
+        let auto = json!({"attempt_id":"ask2","tool":"agent-call","state":"done","provider":"antigravity",
+            "refs":{"consultation_kind":"automatic","consultation_requester":"codex","consultation_request_id":"id","answer":"private"}});
+        let mut no_caller = direct.clone();
+        no_caller["attempt_id"] = json!("ask3");
+        no_caller["refs"]["caller_provider"] = Value::Null;
+        let attempts = json!({"active":[direct],"recent":[direct,no_caller,auto]});
+        assert_eq!(
+            edges(&attempts, &json!([])),
+            json!([
+                {"caller":"claude","provider":"codex","tool":"peer-review","state":"working"},
+                {"caller":"codex","provider":"antigravity","tool":"consult","state":"done"}
+            ])
+        );
+        assert_eq!(
+            edges(&attempts, &json!([{"request_id":"id"}]))
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let grant = json!({"calls":[{"request_id":"private-1","target":"claude:account=private","status":"done","answer":"private"},{"request_id":"private-2","parent":"private-1","caller":"codex","target":"claude","status":"running"}]});
+        let view = display(&grant, &attempts, json!([]));
+        assert!(!view.to_string().contains("private"));
+        assert_eq!(view["calls"][0]["parent"], view["calls"][1]["request_id"]);
+        assert_eq!(view["calls"][1]["target"], "claude");
+        let event = br#"{"schema":1,"action":"collaboration_opportunity","ts":"2026-12-14T01:02:03Z","kind":"verification","status":"delivered","raw":"private"}"#;
+        let mut log = event.to_vec();
+        log.push(b'\n');
+        log.extend_from_slice(event);
+        assert_eq!(
+            opportunities(&log, false),
+            json!([{"ts":"2026-12-14T01:02:03Z","kind":"verification","status":"delivered"}])
+        );
+        assert_eq!(opportunities(&log, true), json!([]));
+    }
+
     #[test]
     fn history_caps_observed_calls_deduplicates_aliases_and_separates_task_revisions() {
         let plan = format!("plan_{}", "a".repeat(32));

@@ -95,32 +95,20 @@ Default: concise, scoped, evidence-driven.
   Preserve required gates; record CI scope/runtime in PROJECT.md. Repeat only
   for changed inputs/failures/unresolved risk; report failed/skipped checks.
 
-## Multi-Agent Work
+## Collaboration
 
-- Choose collaborators by the evidence a task needs. When another perspective
-  could change the next action, Main or a solo session may use an enabled
-  project grant: check `oms consult --auto-status` and send a bounded question
-  with `oms consult --auto --request-id ID --prompt BRIEF`. A Plan worker on
-  the optional peer route can request another perspective and continue with
-  its answer. Verify peer evidence. Honor solo requests. Only the operator
-  enables or extends the budget.
-- One Provider Lead holds Main for scope, admission, verification and publication.
-  New native panels use that provider's Lead as Main; retained sessions and Pi
-  keep their topology. During team work, route edits to managed workers or an
-  assigned Lead within scope and spending limits. A session without a team does
-  its own work. Native children need host-proven leaf isolation. Keep review
-  independent. Leaf Workers cannot delegate or widen authority. Change Main
-  only through the checked swap.
-- Delegate when parallel work, independent review or noisy source reading
-  justifies it within existing authority; keep small lookups local. Reading
-  workers return coverage, gaps and source anchors; their parent checks decisive
-  text. For authorized delegation, load `oms-agent-harness`.
-- Scope briefs; skip unchanged heartbeats, keep user updates.
-- Before substantive work, record every actionable deliverable from the user
-  cumulatively (scope, dependencies, completion, receipt) in the existing Room
-  note or Plan when available, else internal work state; recheck pending items
-  on each new message and on resume. Answer status questions separately. Keep
-  no raw user text; records grant no authority.
+- Work directly or use native planning, tools and subagents as useful.
+  Respect solo requests. Pass only the scope and permissions needed. Keep
+  independent review separate from authorship.
+- If a second opinion could change the next step, check
+  `oms consult --auto-status`. Within an enabled grant, ask a bounded
+  question using `oms consult --auto --async --request-id ID --prompt BRIEF`
+  and continue independent work. Only the operator enables or extends access.
+- Use disjoint write scopes and isolated worktrees for parallel edits.
+  Never transfer owner credentials, approval or publication authority.
+  Existing leases and explicitly scoped assignments remain binding.
+- Track open requests and verification evidence across handoffs. Use
+  summaries, keep raw prompts out of shared state and verify peer claims.
 
 ## Harness
 

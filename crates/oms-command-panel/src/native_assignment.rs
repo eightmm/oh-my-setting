@@ -15,8 +15,7 @@ thread_local! {
     pub(super) static CRASH_AFTER_BINDING_WRITE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
-// Codex leads launch without the provider policy, so the assignment carries it.
-const LEAD_DUTIES: &str = "Integrate only; children: roles/disjoint scopes/checks, read-only research/review/verify, builders assigned paths, no delegate/commit/push/land/install/publish; simple: cheaper supported native model, escalate scope/risk, keep explicit user choice/account/isolation/spend.";
+const ASSIGNMENT_SCOPE: &str = "Work directly within assigned paths and scope. Respect read-only limits, isolation, explicit user choice, account and spend. Keep concurrent writes disjoint. Never transfer leases, approval or publication rights. Report checks.";
 
 pub(super) const PRIMARY_TICKET_LAYOUT: &str = concat!(
     "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t",
@@ -163,7 +162,7 @@ fn assignment_prompt(
         .ok_or_else(|| Error::new("repository cannot be represented in a Room locator"))?;
     // One shell variable keeps the state repository pinned without repeating it.
     let fixed = format!(
-        "{} Turn {turn}. You own this provider's work. {LEAD_DUTIES} `R={}; oms agent-plan --repo \"$R\" evidence-snapshot --id {}; oms panel --repo \"$R\" --results --task-id {} --json`. plan {}, lease {}, Room {room} message {message}; fill return template; model/unknown; report!=accept. Task: ",
+        "{} Turn {turn}. You own this provider's work. {ASSIGNMENT_SCOPE} `R={}; oms agent-plan --repo \"$R\" evidence-snapshot --id {}; oms panel --repo \"$R\" --results --task-id {} --json`. plan {}, lease {}, Room {room} message {message}; fill return template; model/unknown; report!=accept. Task: ",
         crate::native_children::TASK_PREFIX,
         assignment_shell_word(repo),
         assignment_shell_word(text(task, "id")),
@@ -1468,7 +1467,7 @@ mod tests {
         let prompt = build(&repo, brief).unwrap();
         assert!(prompt.chars().count() <= CODEX_VISIBLE_PASTE_CHARS);
         assert!(prompt.starts_with(&format!(
-            "{} Turn {}. You own this provider's work. {LEAD_DUTIES} ",
+            "{} Turn {}. You own this provider's work. {ASSIGNMENT_SCOPE} ",
             crate::native_children::TASK_PREFIX,
             "c".repeat(20)
         )));
@@ -1482,16 +1481,14 @@ mod tests {
         }
         let lower = prompt.to_ascii_lowercase();
         for duty in [
-            "roles",
-            "disjoint scopes",
+            "work directly",
+            "disjoint",
             "checks",
             "read-only",
             "assigned paths",
-            "cheaper supported native model",
+            "publication",
             "explicit user choice",
-            "escalate",
             "scope",
-            "risk",
             "account",
             "isolation",
             "spend",

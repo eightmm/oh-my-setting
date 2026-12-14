@@ -8,18 +8,14 @@ agent, a Grok/GLM route, or a custom adapter.
 
 ## Separate judgment from execution
 
-Overall Main owns the plan, unresolved tradeoffs, patch admission and final
-acceptance. An explicitly authorized Provider Lead may coordinate native
-subagents within inherited scope, tool permissions, provider and spending limits.
-Bundled worker roles and `peer-delegate` launches remain leaves without recursive
-delegation. Calling a worker a lead does not change its contract or host capabilities.
-Keep the current registry and explicit user model choices.
+Choose a route within scope, tool permissions, user preferences and spending
+limits. A role preset grants no authority.
 
 Before an authorized delegation, choose from repository evidence:
 
 | Work | Handling |
 |---|---|
-| File existence, known lookup, syntax or a known small fix | Run the local tool directly. A panel Main routes the fix to a worker. |
+| File existence, known lookup, syntax or a known small fix | Run the local tool directly. |
 | Exploration or documentation research | Bound a read-only brief to the missing fact and require source references; reuse existing findings. |
 | Implementation with known paths, constraints and verifier | Use the routine worker route when substantial enough to justify a worker. |
 | Bounded implementation needing further investigation | Keep the standard worker route; return unresolved decisions to the parent. |

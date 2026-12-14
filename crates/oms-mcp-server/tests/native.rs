@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 const META: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const EXT: &str = "io.modelcontextprotocol/tasks";
-const PANEL_URI: &str = "ui://oms/conversation-panel/v49.html";
+const PANEL_URI: &str = "ui://oms/conversation-panel/v50.html";
 const HOME_URI: &str = "ui://oms/home/v2.html";
 const GRAPH_URI: &str = "ui://oms/project-graph/v2.html";
 // A size budget, not a host limit: it began as 240 KiB when the server stripped indentation, and
@@ -5328,6 +5328,7 @@ fn conversation_panel() {
         json!("ui://oms/conversation-panel/v45.html"),
         json!("ui://oms/conversation-panel/v46.html"),
         json!("ui://oms/conversation-panel/v47.html"),
+        json!("ui://oms/conversation-panel/v49.html"),
         json!("ui://oms/conversation-panel/v48.html"),
     ] {
         let historical = read(&mut c, &historical_uri);

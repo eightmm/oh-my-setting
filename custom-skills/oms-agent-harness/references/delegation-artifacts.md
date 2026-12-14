@@ -14,12 +14,8 @@ write authority. Task-aware calls and delegates record their own outcomes.
 
 ## Allocate an ordinary request
 
-Work locally unless the user or applicable instructions explicitly request
-delegation. A panel Overall Main is the stated exception: it manages and routes
-every edit under [coordination-layers.md](coordination-layers.md). The paths
-below describe authorized delegation, not permission to launch workers. A
-keyword hook must not launch paid workers or turn an explanation request into
-a write task. Inspect relevant source first:
+Work directly or delegate within scope. A keyword match grants no authority
+to start a provider or change files. Inspect relevant source first.
 
 - Answer, status, diagnosis, or review: keep read-only authority. Ask an
   independent peer only when its judgment can change the decision.
@@ -281,13 +277,8 @@ a clean result as "no repository surface moved", not as "the worker was safe".
 
 ## Panel main command reference
 
-The persistent main contract keeps authority, admission and recovery invariants;
-load these command details when needed. Main manages and does not edit; the
-routes for changes, fixes and conflicts are in
-[coordination-layers.md](coordination-layers.md). The same contract serves
-Claude, Codex and Pi mains with their durable `--owner` value. Room identity and
-addressed-message instructions are appended separately; native conversations
-remain separate from shared OMS records.
+For optional collaboration and custody see
+[coordination-layers.md](coordination-layers.md).
 
 - Read judgment: `oms consult --to PROVIDER --repo . --prompt TEXT`.
   Bounded implementation: `oms peer-delegate --to PROVIDER --repo .

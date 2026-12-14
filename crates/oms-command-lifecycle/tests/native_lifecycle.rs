@@ -3395,35 +3395,20 @@ fn doctor_hook_evidence(
         "not_observed",
         json!("plugin_not_declared"),
     );
-    let guards: Vec<_> = baseline["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["section"] == "main write guard")
-        .collect();
-    assert_eq!(guards.len(), 4);
-    assert_eq!(guards[0]["provider"], "claude");
-    assert_eq!(guards[0]["registration"], "registered");
-    assert_eq!(
-        guards[0]["file_tool_coverage"],
-        json!(["Edit", "Write", "MultiEdit", "NotebookEdit"])
+    assert!(!baseline.to_string().contains("main write guard"));
+    let generated: Value = serde_json::from_slice(hooks).unwrap();
+    assert!(generated["hooks"].get("PreToolUse").is_none());
+    assert!(
+        generated["hooks"]["PostToolUse"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["matcher"] == "Bash"
+                && row["hooks"][0]["command"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(" telemetry-hook"))
     );
-    for row in &guards {
-        assert_eq!(row["shell_write_enforcement"], "unsupported");
-        assert_eq!(row["effective_running_main"], "unknown");
-    }
-    assert_eq!(guards[1]["provider"], "codex");
-    // Generated hooks do not load until the plugin is declared enabled.
-    assert_eq!(guards[1]["registration"], "plugin_not_enabled");
-    assert_eq!(guards[1]["file_tool_coverage"], json!(["apply_patch"]));
-    for row in &guards[2..] {
-        assert_eq!(row["registration"], "unsupported");
-        assert!(
-            row["reason"].as_str().is_some_and(|r| !r.is_empty()),
-            "{row}"
-        );
-        assert_eq!(row["file_tool_coverage"], json!([]));
-    }
     assert_eq!(diagnostic(&baseline)["trace"]["status"], "missing");
     assert_eq!(
         diagnostic(&baseline)["configuration"]["plugin_configuration"],
@@ -3438,15 +3423,6 @@ fn doctor_hook_evidence(
     .unwrap();
     let configured_report = report();
     let configured = diagnostic(&configured_report);
-    assert!(
-        configured_report["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["section"] == "main write guard"
-                && row["provider"] == "codex"
-                && row["registration"] == "registered")
-    );
     assert_eq!(
         configured["configuration"]["plugin_configuration"],
         "declared_enabled"
@@ -3718,7 +3694,8 @@ fn doctor_hook_evidence(
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["provider"] == "claude" && row["registration"] == "unavailable")
+            .any(|row| row["section"] == "hook surfaces"
+                && row["message"] == "PreToolUse command-guard-hook: configuration unavailable")
     );
     assert!(!home.join("doctor-provider-invoked").exists());
     fs::write(&codex, original_codex).unwrap();
@@ -4199,8 +4176,8 @@ esac
     )))
     .unwrap();
     native_only(&manifest);
-    assert_eq!(manifest["surfaces"].as_array().unwrap().len(), 14);
-    assert_eq!(manifest["hooks_schema"], 13);
+    assert_eq!(manifest["surfaces"].as_array().unwrap().len(), 13);
+    assert_eq!(manifest["hooks_schema"], 14);
     let settings = home.join(".claude/settings.json");
     let legacy = |script: &str| {
         format!(
@@ -4213,6 +4190,8 @@ esac
         &settings,
         &json!({"custom":true,"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
         {"type":"command","command":legacy("command-guard-hook.sh"),"onFailure":"block"},
+        {"type":"command","command":format!("'{}' main-write-guard-hook",home.join(".local/bin/oms").display())},
+        {"type":"command","command":"custom main-write-guard-hook"},
         {"type":"command","command":"custom-hook"}
     ]}]},"statusLine":{"type":"command","command":format!("python3 '{}'",source.join("scripts/claude-statusline.py").display())}}),
     );
@@ -4221,6 +4200,18 @@ esac
     native_only(&installed);
     assert_eq!(installed["custom"], true);
     assert!(installed.to_string().contains("custom-hook"));
+    assert_eq!(
+        installed
+            .to_string()
+            .matches("main-write-guard-hook")
+            .count(),
+        1
+    );
+    assert!(
+        installed
+            .to_string()
+            .contains("custom main-write-guard-hook")
+    );
     assert!(installed.to_string().contains("onFailure"));
     success(call("install-claude-hooks", &[], &source, &host));
     assert_eq!(read(&settings), installed);
@@ -6457,7 +6448,7 @@ fn doctor_adapter_conformance() {
 }
 
 #[test]
-fn agy_preinvocation_forwards_boolean_intake_intent_only() {
+fn agy_preinvocation_forwards_session_without_user_prompt_or_intake() {
     use oms_command_operations::{StartRequest, create_attempt, load_projection, value::obj};
 
     #[derive(Default)]
@@ -6482,8 +6473,9 @@ fn agy_preinvocation_forwards_boolean_intake_intent_only() {
                 (&v["hook_event_name"], &v["prompt"]),
                 (&json!("PreInvocation"), &json!(""))
             );
-            let body = if v["intake_eligible"].as_bool() == Some(true) {
-                b"[oms intake] reminder\n".to_vec()
+            assert!(v.get("intake_eligible").is_none());
+            let body = if v["session_id"] == "conv-1" {
+                b"peer ready".to_vec()
             } else {
                 Vec::new()
             };
@@ -6521,7 +6513,7 @@ fn agy_preinvocation_forwards_boolean_intake_intent_only() {
             let mut cmd = Command::new(std::env::current_exe().unwrap());
             cmd.args([
                 "--exact",
-                "agy_preinvocation_forwards_boolean_intake_intent_only",
+                "agy_preinvocation_forwards_session_without_user_prompt_or_intake",
                 "--nocapture",
             ])
             .env_remove("OH_MY_SETTING_AGY_HOOKS")
@@ -6567,16 +6559,16 @@ fn agy_preinvocation_forwards_boolean_intake_intent_only() {
         p
     };
 
-    // Short real input emits [oms intake] without echoing or forwarding raw text.
+    // The adapter can return session notices without classifying or forwarding input.
     let (resp, fwd, _) = invoke("preinvocation", pre("conv-1", 1, Some("이어서")), &[]);
     let msg = resp["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
         .unwrap_or("");
     assert!(
-        msg.contains("[oms intake]") && !msg.contains("이어서"),
+        msg.contains("peer ready") && !msg.contains("이어서"),
         "{resp}"
     );
-    assert_eq!(fwd.unwrap()["intake_eligible"], Value::Bool(true));
+    assert_eq!(fwd.unwrap()["session_id"], "conv-1");
 
     // Absent, empty, automated, relay lastUserInput and invocationNum > 1 stay quiet.
     for quiet in [
@@ -6593,7 +6585,7 @@ fn agy_preinvocation_forwards_boolean_intake_intent_only() {
     let (later, fwd, _) = invoke("preinvocation", pre("conv-1", 2, Some("이어서")), &[]);
     assert_eq!((later, fwd), (json!({}), None));
 
-    // Nonzero OMS_HARNESS_DELEGATE_DEPTH suppresses [oms intake] while keeping AGY tracking/observation intact.
+    // Delegated sessions retain AGY tracking.
     fs::create_dir_all(root.join(".oms")).unwrap();
     let flag = AtomicBool::new(false);
     let main = create_attempt(

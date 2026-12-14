@@ -1,8 +1,7 @@
 # Worker Roles
 
-Use one strategy role per leaf Worker. Overall Main and Provider Lead authority
-comes from the assignment; what each layer manages, integrates and produces is
-in [coordination-layers.md](coordination-layers.md). Resolve project override,
+Roles are optional presets for scoped assignments. See
+[coordination-layers.md](coordination-layers.md). Resolve project override,
 then global override, then bundled default:
 
 ```bash
@@ -145,14 +144,8 @@ limits. Leaf Workers return any proposed split to their parent. An explicitly
 assigned native Provider Lead coordinates within the separate boundary in
 [delegation-artifacts.md](delegation-artifacts.md).
 
-For panel tasks, choose the role from source evidence: security-auditor for
-risky authentication, permissions, sensitive data, signals, install, deletion,
-destructive operations, scripts or hooks; verifier before declaring completion
-(original request against final result); architect for structural decisions;
-integrator for merging/conflicts (a panel Main routes these edits here instead
-of making them); performance-engineer when measurement is
-needed; documenter at completion; release-engineer for deployment. Use each
-when its trigger applies, one at a time, rather than invoking every specialty.
+Choose a preset only when it clarifies the brief. Reviewers should be
+independent of the author. Verification still needs actual evidence.
 
 Measurements needing scratch writes use `worker --purpose investigate --access
 write` with a brief and verifier. Scratch stays outside the repository;

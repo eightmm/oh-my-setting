@@ -676,6 +676,7 @@ fn snapshot_inner(
         "room": room,
         "plan": plan,
         "attempts": attempt_lists,
+        "collaboration":crate::consultations::snapshot(repo, &attempt_lists),
         "room_attempts": room_attempts,
         "room_dispatches": room_dispatches,
         "managedScratch": managed_scratch,

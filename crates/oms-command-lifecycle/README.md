@@ -53,7 +53,7 @@ lifecycle implementation as a fallback. `#![forbid(unsafe_code)]` remains enable
 - `install-claude-hooks`: isolated, bounded capability negotiation before global
   receipt/transaction locking; conditional `onFailure` and compact-window
   convergence; adoption/removal of legacy OMS wrapper commands even when their
-  checkout was deleted. Native hook schema 13 is defined in the crate, so hook
+  checkout was deleted. Native hook schema 14 is defined in the crate, so hook
   installation and `doctor --surfaces` need no shell installer or script files.
   Statuslines invoke `oms claude-statusline` and `oms claude-subagent-statusline`.
   Account mode requires a matching effects reservation

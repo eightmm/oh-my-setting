@@ -78,14 +78,13 @@ impl<'a> LeadLaunch<'a> {
 }
 
 pub const PROVIDERS: [&str; 3] = ["codex", "claude", "antigravity"];
-pub const MAIN_WINDOW: &str = "Overall Main";
+pub const MAIN_WINDOW: &str = "Main session";
 
 const STARTUP_PROMPT: &str = include_str!("provider-coordination.txt");
 const REQUESTED_PROVIDER_MODEL: &str = "@oms_provider_requested_model";
 const ALTERNATE_LEAD_TAG: &str = "codex-alternate";
 const ALTERNATE_TASK_INPUT_FORMAT: &str = "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{window_panes}\t.\t#{window_active}\t#{pane_in_mode}\t#{cursor_x}\t#{cursor_y}\t#{pane_current_command}\t.";
 const CODEX_VISIBLE_PASTE_CHARS: usize = 1000;
-const ALTERNATE_STARTUP_PROMPT: &str = "oms list; oms agent-role show --name ROLE. Delegate substantive work to native children. Make only necessary integration or unblocking edits yourself. Role/disjoint scope/checks; native read-only research/review/verify if available; builders edit assigned paths. No child delegate/commit/push/land/install/publish; parent to Main. Simple bounded: cheaper supported native model, escalate on scope/risk, keep user choice/account/isolation/spend. Verify; report evidence/blockers/unverified access/actual model/unknown.";
 const PROVIDER_SPAWN_FORMAT: &str = "#{pane_id}\t#{pane_pid}";
 const ALTERNATE_SPAWN_FORMAT: &str = "#{pane_id}\t#{pane_pid}\t#{window_id}\t#{session_id}";
 const ALTERNATE_PANE_FORMAT: &str =
@@ -141,7 +140,7 @@ fn orchestrator_command(
     if provider == "claude" {
         command.extend(commands::strings(&[
             "--name",
-            "OMS Lead · Claude",
+            "OMS Peer · Claude",
             "--append-system-prompt",
             STARTUP_PROMPT,
         ]));
@@ -1030,7 +1029,7 @@ impl<'a> Panel<'a> {
             None => {
                 require(
                     main["refs"].get("panel_main_lead_provider").is_none(),
-                    "Main Lead coordination marker is incomplete",
+                    "Session coordination marker is incomplete",
                 )?;
                 Ok(None)
             }
@@ -1045,7 +1044,7 @@ impl<'a> Panel<'a> {
                 require(
                     self.is_live_main(&main)
                         && crate::native_panel::main_lead_provider(&main) == Some(provider),
-                    "Main Lead identity is stale or does not match its native harness",
+                    "Session identity is stale or does not match its native harness",
                 )?;
                 Ok(Some(main))
             }
@@ -2852,7 +2851,7 @@ impl<'a> Panel<'a> {
             ]
             .iter()
             .any(|flag| options.has(flag)),
-            "this provider is the Main Lead; use OMS-managed Plan/role dispatch for its work, and the existing Main controls for account or model changes",
+            "this provider is the active session. Work directly or use session controls for account or model changes",
         )?;
         let focus = options.has("focus-orchestrator");
         if self.caller == self.main.id {
@@ -2860,7 +2859,7 @@ impl<'a> Panel<'a> {
         } else {
             require(
                 focus,
-                "only the owning Main Lead may manage provider sessions",
+                "only the owning session may manage provider sessions",
             )?;
             self.require_board(options.get("owner"))?;
         }
@@ -2873,11 +2872,11 @@ impl<'a> Panel<'a> {
                 && self.owner == fresh.owner
                 && self.main == fresh.main
                 && PaneIdentity::sample_with_host(&fresh.main, host, true)? == pane,
-            "Main Lead generation changed; refresh before selecting it again",
+            "Session generation changed; refresh before selecting it again",
         )?;
         fresh.require_membership()?;
         let main = fresh.main_lead_attempt(provider)?.ok_or_else(|| {
-            Error::new("Main Lead identity changed; refresh before selecting it again")
+            Error::new("Session identity changed; refresh before selecting it again")
         })?;
         let refs = &main["refs"];
         let wrapper_pid = pane.pid.to_string();
@@ -2889,7 +2888,7 @@ impl<'a> Panel<'a> {
                 && refs["panel_tmux_server_pid"].as_str() == Some(server_pid.as_str())
                 && refs["panel_tmux_server_identity"] == fresh.session_proof.server_birth
                 && refs["panel_socket_digest"] == fresh.session_proof.socket_digest,
-            "Main Lead process does not match its recorded launch custody",
+            "Session process does not match its recorded launch custody",
         )?;
         tx.check()?;
         if focus {
@@ -4162,7 +4161,9 @@ impl<'a> Panel<'a> {
         let turn = &turn[..20];
         let locator = assignment_locator(&repo, self.room)?;
         let prompt = format!(
-            "Task from Overall Main. Work within this task and report the result here. Turn {turn}. {ALTERNATE_STARTUP_PROMPT}{locator} Task: {task}"
+            "{} Turn {turn}. {}{locator} Task: {task}",
+            crate::native_children::TASK_PREFIX,
+            STARTUP_PROMPT.trim()
         );
         // A single large Codex paste is replaced by an opaque placeholder in the composer.
         require(
@@ -4341,12 +4342,7 @@ impl<'a> Panel<'a> {
                     .map(|proof| assignment_locator(&proof.repo, self.room))
                     .transpose()?
                     .unwrap_or_default();
-                let role_contract = if provider == "codex" {
-                    ALTERNATE_STARTUP_PROMPT
-                } else {
-                    STARTUP_PROMPT.trim()
-                };
-                let prompt = native_lead_prompt(turn, role_contract, &locator, task);
+                let prompt = native_lead_prompt(turn, STARTUP_PROMPT.trim(), &locator, task);
                 if provider == "codex" {
                     self.send_checked(
                         provider,
@@ -7735,7 +7731,7 @@ pub(crate) mod tests {
             turn,
             STARTUP_PROMPT.trim(),
             "",
-            "Verify the assigned geometry fixture and report the evidence.",
+            &"Verify the assigned geometry fixture and report the evidence. ".repeat(18),
         );
         let header = format!(
             "{} Turn {turn}. You own this provider's work.",
@@ -8429,7 +8425,7 @@ pub(crate) mod tests {
         ] {
             let mut expected = vec![program, "--model", model, permission_flag];
             if provider == "claude" {
-                expected.extend(["--name", "OMS Lead · Claude", prompt_option, STARTUP_PROMPT]);
+                expected.extend(["--name", "OMS Peer · Claude", prompt_option, STARTUP_PROMPT]);
             }
             assert_eq!(
                 orchestrator_command(
@@ -8478,7 +8474,7 @@ pub(crate) mod tests {
                     }
                 }
                 if provider == "claude" {
-                    expected.extend(["--name", "OMS Lead · Claude", prompt_option, STARTUP_PROMPT]);
+                    expected.extend(["--name", "OMS Peer · Claude", prompt_option, STARTUP_PROMPT]);
                 }
                 assert_eq!(command.unwrap(), expected);
                 expected.remove(3);
@@ -8540,46 +8536,28 @@ pub(crate) mod tests {
         let forbidden_aliases = [
             "haiku", "sonnet", "opus", "flash", "mini", "gpt-", "gemini-", "claude-", "o3", "o4",
         ];
-        for (name, prompt) in [
-            ("STARTUP_PROMPT", STARTUP_PROMPT.trim()),
-            ("ALTERNATE_STARTUP_PROMPT", super::ALTERNATE_STARTUP_PROMPT),
+        let prompt = STARTUP_PROMPT.trim();
+        let lower = prompt.to_ascii_lowercase();
+        for required in [
+            "work directly",
+            "scope",
+            "permissions",
+            "user model choice",
+            "account",
+            "isolation",
+            "spend",
+            "publication",
+            "report",
+            "actual",
+            "model",
+            "unknown",
         ] {
-            let lower = prompt.to_ascii_lowercase();
-            for required in [
-                "cheaper supported native model",
-                "simple bounded",
-                "escalate",
-                "scope",
-                "risk",
-                "user",
-                "choice",
-                "account",
-                "isolation",
-                "spend",
-                "report",
-                "actual",
-                "model",
-                "unknown",
-            ] {
-                assert!(
-                    lower.contains(required),
-                    "{name} missing required model-cost policy phrase {required:?}: {prompt}"
-                );
-            }
-            for alias in forbidden_aliases {
-                assert!(
-                    !lower.contains(alias),
-                    "{name} must not hardcode unauthenticated model alias {alias:?}: {prompt}"
-                );
-            }
+            assert!(lower.contains(required), "missing {required:?}: {prompt}");
         }
-
-        assert!(
-            super::ALTERNATE_STARTUP_PROMPT.chars().count() <= 517,
-            "ALTERNATE_STARTUP_PROMPT grew past 517 chars ({})",
-            super::ALTERNATE_STARTUP_PROMPT.chars().count(),
-        );
-
+        for alias in forbidden_aliases {
+            assert!(!lower.contains(alias), "hardcoded {alias:?}: {prompt}");
+        }
+        assert!(prompt.chars().count() <= 517);
         let locator = super::assignment_locator(
             std::path::Path::new("/repo/oh-my-setting"),
             "room-20261123-demo",
@@ -8588,11 +8566,11 @@ pub(crate) mod tests {
         let task = "Implement the bounded change and run targeted unit checks.";
         let alternate_prompt = format!(
             "Task from Overall Main. Work within this task and report the result here. Turn {TURN_ID}. {}{locator} Task: {task}",
-            super::ALTERNATE_STARTUP_PROMPT,
+            STARTUP_PROMPT.trim(),
         );
         let primary_prompt = format!(
             "Task from Overall Main. Work within this task and report the result here. Turn {TURN_ID}. You own this provider's work. {}{locator} Task: {task}",
-            super::ALTERNATE_STARTUP_PROMPT,
+            STARTUP_PROMPT.trim(),
         );
         assert!(alternate_prompt.chars().count() <= super::CODEX_VISIBLE_PASTE_CHARS);
         assert!(primary_prompt.chars().count() <= super::CODEX_VISIBLE_PASTE_CHARS);
@@ -10576,7 +10554,7 @@ pub(crate) mod tests {
                         let err = run_with_host(&spy.repo, provider, &opts, &spy, &spy.stop, &host)
                             .unwrap_err();
                         assert!(
-                            err.message.contains("this provider is the Main Lead"),
+                            err.message.contains("this provider is the active session"),
                             "{}",
                             err.message
                         );
@@ -10606,7 +10584,7 @@ pub(crate) mod tests {
                                     true
                                 ),
                                 Err(err) => assert!(
-                                    !err.message.contains("this provider is the Main Lead"),
+                                    !err.message.contains("this provider is the active session"),
                                     "{}",
                                     err.message
                                 ),
@@ -11413,11 +11391,10 @@ pub(crate) mod tests {
                 "claude".into(),
                 "--model".into(),
                 "fixture/claude-model".into(),
-                "--dangerously-skip-permissions".into(),
                 "--effort".into(),
                 "xhigh".into(),
                 "--name".into(),
-                "OMS Lead · Claude".into(),
+                "OMS Peer · Claude".into(),
                 "--append-system-prompt".into(),
                 STARTUP_PROMPT.into(),
             ]));
@@ -12231,11 +12208,8 @@ pub(crate) mod tests {
                 assert_eq!(writes.len(), 3, "{writes:?}");
                 let prompt = &writes[0][5];
                 assert!(prompt.starts_with("Task from Overall Main."));
-                assert!(prompt.contains("Delegate substantive work to native children."));
-                assert!(
-                    prompt
-                        .contains("Make only necessary integration or unblocking edits yourself.")
-                );
+                assert!(prompt.contains("work directly"));
+                assert!(!prompt.contains("Delegate substantive work"));
                 assert!(prompt.contains(&assignment_locator(&spy.repo, ROOM).unwrap()));
                 assert!(prompt.ends_with(literal_tmux_arg(&format!("Task: {TASK}")).as_ref()));
                 assert!(prompt.chars().count() <= CODEX_VISIBLE_PASTE_CHARS);
@@ -13238,7 +13212,7 @@ pub(crate) mod tests {
                 assert!(spy.mutating_calls().is_empty());
             }
 
-            // Matching --account acct-a succeeds ("connected") and submits --task with ALTERNATE_STARTUP_PROMPT.
+            // Matching --account acct-a succeeds ("connected") and submits --task with the compact session context.
             let connected = spy
                 .load()
                 .execute_with_host("codex", Some("acct-a"), None, &host)
@@ -13287,8 +13261,7 @@ pub(crate) mod tests {
             let buffers = spy.calls_named("set-buffer");
             assert_eq!(buffers.len(), 1);
             assert!(buffers[0][5].contains(". You own this provider's work. "));
-            assert!(buffers[0][5].contains(ALTERNATE_STARTUP_PROMPT));
-            assert!(!buffers[0][5].contains(STARTUP_PROMPT.trim()));
+            assert!(buffers[0][5].contains(STARTUP_PROMPT.trim()));
             assert!(buffers[0][5].chars().count() <= CODEX_VISIBLE_PASTE_CHARS);
             assert!(buffers[0][5].contains(&format!(
                 "oms room show --repo '{}' --id '{ROOM}' --exact --json",
@@ -13570,10 +13543,10 @@ pub(crate) mod tests {
             assert_eq!(
                 prompt,
                 &format!(
-                    "Task from Overall Main. Work within this task and report the result here. Turn {turn}. You own this provider's work. {ALTERNATE_STARTUP_PROMPT}{locator} Task: {task}"
+                    "Task from Overall Main. Work within this task and report the result here. Turn {turn}. You own this provider's work. {}{locator} Task: {task}",
+                    STARTUP_PROMPT.trim()
                 )
             );
-            assert!(!prompt.contains(STARTUP_PROMPT.trim()));
             assert!(prompt.chars().count() < CODEX_VISIBLE_PASTE_CHARS);
 
             // Account mismatch refuses before Room/events checks and before any tmux write.
@@ -14074,8 +14047,9 @@ pub(crate) mod tests {
             assert_eq!(packet["account"]["account_id"], "acct-a");
             let locator = assignment_locator(&spy.repo, ROOM).unwrap();
             let full = format!(
-                "{} Turn {turn}. You own this provider's work. {ALTERNATE_STARTUP_PROMPT}{locator} Task: {brief}",
+                "{} Turn {turn}. You own this provider's work. {}{locator} Task: {brief}",
                 crate::native_children::TASK_PREFIX,
+                STARTUP_PROMPT.trim(),
             );
             assert_eq!(packet["payload"], full);
             assert_eq!(
@@ -14196,8 +14170,8 @@ pub(crate) mod tests {
             let (_tmp, spy, host, _codex_a) = primary_codex_fixture("orch-primary-codex-cap");
             let locator = assignment_locator(&spy.repo, ROOM).unwrap();
             let base_len = format!(
-                "Task from Overall Main. Work within this task and report the result here. Turn {}. You own this provider's work. {ALTERNATE_STARTUP_PROMPT}{locator} Task: ",
-                "0".repeat(20)
+                "Task from Overall Main. Work within this task and report the result here. Turn {}. You own this provider's work. {}{locator} Task: ",
+                "0".repeat(20), STARTUP_PROMPT.trim()
             )
             .chars()
             .count();
@@ -14489,8 +14463,7 @@ pub(crate) mod tests {
                 };
                 let prompt = &full;
                 assert!(prompt.contains(STARTUP_PROMPT.trim()));
-                assert!(prompt.chars().count() > CODEX_VISIBLE_PASTE_CHARS);
-                assert!(!prompt.contains(ALTERNATE_STARTUP_PROMPT));
+                assert!(prompt.chars().count() <= CODEX_VISIBLE_PASTE_CHARS);
                 assert!(!prompt.contains("Read-only Room locator"));
                 assert!(prompt.contains(". You own this provider's work. "));
                 assert!(prompt.ends_with(&format!("Task: {task_text}")));

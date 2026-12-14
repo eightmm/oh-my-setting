@@ -25,12 +25,6 @@ pub(crate) fn expected(paths: &Paths) -> Result<Value> {
         ("PreToolUse", "git-move-guard-hook", Some("Bash"), Some(5)),
         ("PreToolUse", "command-guard-hook", Some("Bash"), Some(5)),
         (
-            "PreToolUse",
-            "main-write-guard-hook",
-            Some("Edit|Write|MultiEdit|NotebookEdit"),
-            Some(5),
-        ),
-        (
             "PostToolUse",
             "syntax-guard-hook",
             Some("Edit|Write|MultiEdit"),
@@ -57,7 +51,7 @@ pub(crate) fn expected(paths: &Paths) -> Result<Value> {
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(json!({"schema":1,"hooks_schema":13,"root":paths.source,"surfaces":rows}))
+    Ok(json!({"schema":1,"hooks_schema":14,"root":paths.source,"surfaces":rows}))
 }
 pub(crate) fn native_command(paths: &Paths, verb: &str) -> Result<String> {
     Ok(format!(
@@ -172,7 +166,14 @@ pub(crate) fn owned_hook(command: &str, paths: &Paths, expected: &Value) -> Resu
             return Ok(true);
         }
     }
-    for retired in ["tier-guard-hook.sh", "panel-direct-work-hook.sh"] {
+    if owned_native(command, "main-write-guard-hook", paths) {
+        return Ok(true);
+    }
+    for retired in [
+        "tier-guard-hook.sh",
+        "panel-direct-work-hook.sh",
+        "main-write-guard-hook.sh",
+    ] {
         if owned_entry(command, "bash", retired, paths)? {
             return Ok(true);
         }

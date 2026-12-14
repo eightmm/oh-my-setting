@@ -17,7 +17,8 @@ const SURFACES: &[(&str, &str, &str, &[u64])] = &[
     ("PreCompact", "", "precompact-handoff codex", &[30]),
     ("SessionStart", "", "resume-hook", &[10]),
     ("SessionStart", "", "telemetry-hook", &[5]),
-    ("PreToolUse", "apply_patch", "main-write-guard-hook", &[5]),
+    ("PreToolUse", "apply_patch", "main-write-guard-hook", &[5]), // retirement only
+    ("PostToolUse", "Bash", "telemetry-hook", &[5]),
     ("PostToolUse", "apply_patch", "syntax-guard-hook", &[5]),
     ("PostToolUse", "", "telemetry-hook", &[5]),
     ("SubagentStop", "", "telemetry-hook", &[5]),
@@ -256,9 +257,10 @@ fn verified(raw: &[u8], native: &Path, source: &Path, id: &str) -> bool {
         return false;
     };
     for (event, matcher, action, _) in SURFACES {
-        if ["PostToolUse", "SubagentStop"].contains(event)
-            && matcher.is_empty()
-            && *action == "telemetry-hook"
+        if *action == "main-write-guard-hook"
+            || ["PostToolUse", "SubagentStop"].contains(event)
+                && matcher.is_empty()
+                && *action == "telemetry-hook"
         {
             continue;
         }

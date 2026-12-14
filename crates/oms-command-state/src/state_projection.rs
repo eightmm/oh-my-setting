@@ -2463,6 +2463,13 @@ fn project_panel_dashboard(repo: &Path, report: &Value, conversation: &Value) ->
         }
         let _ = dashboard.set("managedScratch", scratch);
     }
+    // A large history must never displace acceptance, approval or Room rows.
+    if let Some(summary) = report.opt("collaboration")
+        && let (Ok(base), Ok(add)) = (json::encoded(&dashboard), json::encoded(summary))
+        && base.len() + add.len() + 32 <= 52_000
+    {
+        let _ = dashboard.set("collaboration", summary.clone());
+    }
     let observation = build_observation(repo, &dashboard, report);
     let _ = dashboard.set("observation", observation);
     dashboard
@@ -3510,6 +3517,9 @@ mod panel_snapshot_tests {
             "acceptance":{"available":true,"total":3,"counts":{"verified":1},"complete":false},
             "reviews":{"passed":2,"failed":1,"unknown":0},
             "operations":{"available":true,"recent":[{"kind":"review","artifact_id":"review-1","exit":1,"status":"failed"}]}}"#).unwrap();
+        report
+            .set("collaboration", object([("pending", number(1))]))
+            .unwrap();
         let raw = "x".repeat(350_000);
         report
             .set(
@@ -3528,6 +3538,7 @@ mod panel_snapshot_tests {
         let d = projected.get("dashboard");
         assert_eq!(d.text("scope"), "repository");
         assert_eq!(d.text("currentRoom"), "room-b");
+        assert!(d.get("collaboration").get("pending").is_int(1));
         assert_eq!(d.get("main"), &Value::Null);
         assert_eq!(d.get("goal"), &Value::Null);
         assert_eq!(d.text("goalAvailability"), "unavailable");
