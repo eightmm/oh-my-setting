@@ -19,7 +19,7 @@ export HOME="$TMP/home"
 export OMS_LOCK_DIR="$TMP/locks"
 export OMS_LOCK_FORCE_MKDIR=1
 export OMS_CODEX_HOME="$TMP/codex-home"
-unset CODEX_HOME OMS_ADVISOR_PROVIDER OMS_AGENT 2>/dev/null || true
+unset OMS_ADVISOR_PROVIDER OMS_AGENT 2>/dev/null || true
 
 fail() {
   echo "FAIL: $*" >&2
