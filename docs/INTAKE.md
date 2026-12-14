@@ -64,7 +64,10 @@ under `POST /intake/<source>` without adding new top-level verbs or aliases.
 - **Environment-only secrets**: Secrets are read from process environment variables only, validated
   at startup (non-empty, no whitespace or control characters), redacted in diagnostics, and never
   accepted on `argv` or logged. Subprocess `curl` calls receive HTTP auth headers via an exclusive
-  `0600` file inside a verified `0700` temporary directory.
+  `0600` file inside a verified `0700` temporary directory. Each call skips `.curlrc` (`-q`),
+  allows only the endpoint's accepted scheme (`--proto =https`, or `=http` for a loopback URL),
+  and requires TLS 1.2 or later (`--tlsv1.2`). Loopback http calls ignore proxy environment
+  variables (`--noproxy '*'`); https calls still honor them, and CA bundle variables still apply.
 
 ## Linear adapter (`--source linear`)
 
