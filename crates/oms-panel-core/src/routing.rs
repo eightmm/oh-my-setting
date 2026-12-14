@@ -1,5 +1,5 @@
 //! Role allocation and runtime account selection. Access is independent of tier.
-use crate::value::{array, text};
+use crate::value::array;
 use crate::{Error, Result, Value, decode, require};
 pub use native_model::route_family;
 use oms_command_peer::native_model;
@@ -2217,21 +2217,17 @@ impl Accounts {
     pub fn provider(&self, provider: &str) -> Option<&ProviderAccounts> {
         self.providers.get(provider)
     }
-    fn codex_serves_model(home: &Path, model: &str) -> Result<bool> {
+    /// Missing or empty catalogs leave availability unknown. Reject only a
+    /// named model absent from a populated cache, including during ranking.
+    pub fn codex_serves_model(home: &Path, model: &str) -> Result<bool> {
         let root = crate::Store::open(home)?;
-        if let Some(models) = root.json(Path::new("models_cache.json"), 4 * 1024 * 1024, true)? {
-            let models: Vec<_> = array(&models["models"])
-                .iter()
-                .map(|v| text(v, "slug"))
-                .collect();
-            if model != "provider-default"
-                && !models.is_empty()
-                && !models.iter().any(|v| v == model)
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        let Some(cache) = root.json(Path::new("models_cache.json"), 4 * 1024 * 1024, true)? else {
+            return Ok(true);
+        };
+        let rows = array(&cache["models"]);
+        Ok(model == "provider-default"
+            || rows.is_empty()
+            || rows.iter().any(|row| row["slug"] == model))
     }
     /// Pick an account for `provider`. `requested` pins one account (validated,
     /// quota ignored); otherwise rank by bucketed weekly use, then running

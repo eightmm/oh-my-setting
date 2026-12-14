@@ -1,6 +1,7 @@
 //! Pure byte-oriented scanning for outbound content and retained output.
 //! Errors contain no input; callers must withhold content on any error.
 mod patterns;
+pub mod provider_env;
 mod unicode15 {
     // Unicode 15.0 digit ranges, corresponding to CPython 3.12 str.isdigit.
     pub const DIGITS: &[(u32, u32)] = &[

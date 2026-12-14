@@ -4252,6 +4252,33 @@ esac
             .contains("oms main-write-guard-hook --custom")
     );
     assert!(removed.get("statusLine").is_none());
+
+    // Check the real installer against lookalike wrappers and user-owned bare
+    // commands. Neither marketplace nor Cargo metadata proves ownership.
+    let foreign = root.join("foreign-hooks");
+    for directory in [".agents/plugins", "scripts/lib", "crates/oms"] {
+        fs::create_dir_all(foreign.join(directory)).unwrap();
+    }
+    fs::write(foreign.join(".agents/plugins/marketplace.json"), "{}").unwrap();
+    fs::write(foreign.join("scripts/lib/python-entry.sh"), "").unwrap();
+    fs::write(foreign.join("crates/oms/Cargo.toml"), "").unwrap();
+    let foreign_hook =
+        legacy("resume-hook.sh").replace(source.to_str().unwrap(), foreign.to_str().unwrap());
+    let user = json!({"metadata":"keep","hooks":[guard("oms resume-hook"),guard("oms resume-hook --custom"),guard(&foreign_hook)]});
+    let mut mixed = user.clone();
+    mixed["hooks"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, guard(&legacy("resume-hook.sh")));
+    write(&settings, &json!({"hooks":{"SessionStart":[mixed]}}));
+    success(call("install-claude-hooks", &[], &source, &host));
+    let installed = read(&settings);
+    assert_eq!(installed["hooks"]["SessionStart"][0], user);
+    success(call("install-claude-hooks", &[], &source, &host));
+    assert_eq!(read(&settings), installed);
+    success(call("install-claude-hooks", &["--remove"], &source, &host));
+    assert_eq!(read(&settings)["hooks"]["SessionStart"], json!([user]));
+
     write(&settings, &json!({"hooks":[]}));
     assert_ne!(call("install-claude-hooks", &[], &source, &host).0, 0);
     assert_eq!(read(&settings), json!({"hooks":[]}));

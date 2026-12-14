@@ -1,5 +1,7 @@
 # Installing oh-my-setting
 
+After installation, run `oms` in a Git checkout to select one native CLI. The [split Board](TERMINAL-PANEL.md#quick-start) is optional. Use `oms panel --layout split` for the Room and `oms panel --reopen` to reconnect to an existing Board.
+
 Host requirements, profiles and maintenance for Linux, macOS and Windows via WSL2.
 For the one-line install and a summary of changed files, see the [README](../README.md).
 [한국어](INSTALL.ko.md)

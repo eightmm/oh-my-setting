@@ -1,4 +1,4 @@
-use crate::broker::{Broker, SubscriptionBackend, subscription_env};
+use crate::broker::{Broker, SubscriptionBackend};
 use crate::common::*;
 use crate::gateway::Gateway;
 use crate::https::CurlTransport;
@@ -345,19 +345,7 @@ pub(crate) fn run(raw: &[OsString], ctx: &Context<'_>) -> Result<Output> {
     );
     let mut child = Command::new(&argv[0]);
     child.args(&argv[1..]).current_dir(ctx.cwd);
-    subscription_env(&mut child);
-    for name in [
-        concat!("ANTHROPIC_API_", "KEY"),
-        concat!("ANTHROPIC_AUTH_", "TOKEN"),
-        "ANTHROPIC_BASE_URL",
-        concat!("CLAUDE_CODE_OAUTH_", "TOKEN"),
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-    ] {
-        child.env_remove(name);
-    }
+    oms_scrub::provider_env::subscription_env(&mut child);
     child.env("OMS_AGENT", host);
     if host == "pi"
         && std::env::var_os("OMS_BIN").is_none_or(|v| v.is_empty())
@@ -381,8 +369,8 @@ pub(crate) fn run(raw: &[OsString], ctx: &Context<'_>) -> Result<Output> {
             .env("no_proxy", "127.0.0.1,localhost")
             .env("OMS_HARNESS_BRIDGE", "1");
         if host == "claude" {
-            child.env(concat!("ANTHROPIC_AUTH_", "TOKEN"), gateway.capability());
-            child.env("ANTHROPIC_BASE_URL", gateway.url());
+            child.env(oms_scrub::provider_env::CLAUDE_AUTH, gateway.capability());
+            child.env(oms_scrub::provider_env::CLAUDE_URL, gateway.url());
             for name in [
                 "ANTHROPIC_MODEL",
                 "ANTHROPIC_DEFAULT_OPUS_MODEL",

@@ -8,6 +8,12 @@ use crate::{
     },
     parent_only, require, rows, text,
 };
+use oms_command_peer::{
+    admission::{
+        InteractiveCall, InteractiveContext, InteractiveRequest, begin_interactive_with_executor,
+    },
+    process::RootLocator,
+};
 use oms_panel_core::{
     NativeCommand, Store, Value, host, release, routing, services::ExecutionRequest, state,
     terminals,
@@ -505,8 +511,7 @@ pub(crate) fn default_main(
     stop: &AtomicBool,
 ) -> Result<Option<Output>> {
     parent_only()?;
-    let launch_root = if options.has("repo") { repo } else { cwd };
-    let (work_root, is_git) = state::work_repository(launch_root)?;
+    let (work_root, is_git) = state::work_repository(cwd)?;
     if !is_git {
         return Ok(None);
     }
@@ -514,6 +519,44 @@ pub(crate) fn default_main(
         state::repository_for(&work_root, false)? == repo,
         "current repository conflicts with the inherited OMS_ROOM_REPO",
     )?;
+    if options.selects_native_session() {
+        oms_command_peer::admission::interactive_state(repo).map_err(admission_error)?;
+        let capability = if let Some(raw) = std::env::var_os("OMS_PANEL_MAIN") {
+            let Some(capability) = environment_main(&raw)? else {
+                return Ok(None);
+            };
+            capability
+        } else {
+            main_picker_foreground(std::io::stdin().as_fd())?;
+            pick_main(stop)?
+        };
+        // Only the Pi gateway needs a pinned inference preset.
+        let policy = if matches!(capability.transport, MainTransport::CodexGateway) {
+            load_policy(source)?
+        } else {
+            routing::Policy::bundled()?
+        };
+        let main = MainAdmission::admit(capability, &policy, options)?;
+        let execution = state::native_repository(repo, Some(&work_root))?;
+        let store = Store::open(repo)?;
+        let start = store.transaction("panel-main-start", MAIN_ACCOUNT_START_TIMEOUT)?;
+        let session = store.transaction("panel-main-session", Duration::from_millis(100))?;
+        ensure_no_panel_owner(repo, services, stop)?;
+        let mut cmd = native_process(repo, &execution, &main, None, None);
+        let call = register_call(repo, &execution, &main, None, None, services, stop)?;
+        session.check()?;
+        start.check()?;
+        fence_call(&mut cmd, repo, &call, services, stop)?;
+        let status = cmd
+            .spawn()
+            .map(|mut child| {
+                drop(start);
+                wait_with_heartbeat(&mut child, repo, None, services, stop)
+            })
+            .map_err(|err| Error::new(format!("native launch failed: {err}")));
+        call.finish(None, None).map_err(admission_error)?;
+        return Ok(Some((status?, vec![], vec![])));
+    }
     if !wants_split(options) {
         let Some(raw) = std::env::var_os("OMS_PANEL_MAIN") else {
             return Ok(None);
@@ -3783,6 +3826,148 @@ fn swap_exit_dispatched(store: &Store, attempt: &str, room: &str, member: &str) 
     }
 }
 
+fn native_process(
+    repo: &Path,
+    execution: &Path,
+    main: &MainAdmission<'_>,
+    root: Option<RootLocator<'_>>,
+    session: Option<&str>,
+) -> Command {
+    let capability = main.capability;
+    let harness = capability.harness;
+    let resolution = &main.resolution;
+    let argv = native_command(
+        main,
+        repo,
+        root.map(|r| r.room_id),
+        root.map(|r| r.participant),
+        session,
+    );
+    let mut cmd = Command::new(capability.program);
+    cmd.args(&argv[1..])
+        .current_dir(execution)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .env(MAIN_PERMISSIONS_ENV, main.permissions.as_str());
+    if let Some(root) = root {
+        cmd.env("OMS_PANEL_OWNER", &resolution.owner)
+            .env("OMS_PANEL_HARNESS", harness)
+            .env("OMS_ROOM_ID", root.room_id)
+            .env("OMS_ROOM_PARTICIPANT", root.participant)
+            .env("OMS_ROOM_REPO", repo)
+            .env("OMS_PANEL_MAIN_ATTEMPT", root.attempt)
+            .env("OMS_PANEL_RESULTS", "1");
+    } else {
+        for key in [
+            "OMS_PANEL_OWNER",
+            "OMS_PANEL_HARNESS",
+            "OMS_PANEL_SESSION",
+            "OMS_PANEL_MAIN_ATTEMPT",
+            "OMS_PANEL_RESULTS",
+            "OMS_ROOM_ID",
+            "OMS_ROOM_PARTICIPANT",
+            "OMS_ROOM_REPO",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd.env("OMS_PANEL_EXECUTION_ROOT", execution);
+    }
+    cmd.env_remove("OMS_PANEL_AUTO_ORCHESTRATORS")
+        .env_remove(SWAP_SOURCE_ENV);
+    for key in oms_scrub::provider_env::foreign(&resolution.owner) {
+        cmd.env_remove(key);
+    }
+    apply_main_model_env(&mut cmd, harness, resolution.model.as_deref());
+    // The tmux server may have been created by a different CLI. Keep the
+    // Room participant across a swap but let the new CLI supply its own IDs.
+    if matches!(capability.transport, MainTransport::Native(_)) {
+        cmd.env("OMS_AGENT", &resolution.owner)
+            .env("OMS_HOOK_AGENT", &resolution.owner);
+    } else {
+        cmd.env("OMS_AGENT", harness).env_remove("OMS_HOOK_AGENT");
+    }
+    for key in [
+        "OMS_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "AGY_SESSION",
+        "OMS_ATTEMPT_ID",
+        "OMS_PANEL_DISPATCH",
+        "OMS_PANEL_EXPLICIT_TARGET",
+        "OMS_PANEL_ROLE",
+        "OMS_PANEL_PURPOSE",
+        "OMS_PANEL_WORKLOAD",
+        "OMS_PANEL_LABEL",
+        "OMS_ROOM_ADMITTED_PARTICIPANT",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+fn register_call(
+    repo: &Path,
+    execution: &Path,
+    main: &MainAdmission<'_>,
+    root: Option<RootLocator<'_>>,
+    account: Option<&str>,
+    services: &dyn Services,
+    stop: &AtomicBool,
+) -> Result<InteractiveCall> {
+    begin_interactive_with_executor(
+        InteractiveRequest {
+            state_root: repo,
+            provider: &main.resolution.owner,
+            selected_model: main.resolution.model.as_deref(),
+            account,
+            attempt: root.map(|root| root.attempt),
+            resume_session: main.options.get("resume"),
+        },
+        InteractiveContext {
+            contract_repo: execution,
+            execution_repo: execution,
+            root,
+            team: None,
+            task_id: None,
+        },
+        services
+            .physical_executor()
+            .unwrap_or(&oms_command_peer::process::Native),
+        stop,
+    )
+    .map_err(admission_error)
+}
+
+fn fence_call(
+    cmd: &mut Command,
+    repo: &Path,
+    call: &InteractiveCall,
+    services: &dyn Services,
+    stop: &AtomicBool,
+) -> Result<()> {
+    call.fence_with_executor(
+        services
+            .physical_executor()
+            .unwrap_or(&oms_command_peer::process::Native),
+        stop,
+    )
+    .map_err(admission_error)?;
+    cmd.env("OMS_STATE_REPO", repo)
+        .env("OMS_PROVIDER_CALL_ID", call.call_id())
+        .env_remove("OMS_RESUME_SESSION");
+    // Admission can reuse a parent's operation for accounting. Only a checked
+    // campaign reservation lets the new Main inherit that replay key.
+    if std::env::var_os("OMS_CAMPAIGN_MANIFEST_SHA256").is_none()
+        && std::env::var("OMS_OPERATION_ID").as_deref() == Ok(call.operation_id())
+    {
+        cmd.env_remove("OMS_OPERATION_ID");
+    } else {
+        cmd.env("OMS_OPERATION_ID", call.operation_id());
+    }
+    Ok(())
+}
+
 fn run_native(
     repo: &Path,
     main: &MainAdmission<'_>,
@@ -4108,54 +4293,18 @@ fn run_native(
         }
     }
 
-    let argv = native_command(
-        main,
+    let root = RootLocator {
+        attempt: &attempt,
+        participant: &member,
+        room_id: &room_id,
+    };
+    let mut cmd = native_process(
         repo,
-        Some(&room_id),
-        Some(&member),
+        &execution,
+        main,
+        Some(root),
         native_session.as_deref(),
     );
-    let mut cmd = Command::new(capability.program);
-    cmd.args(&argv[1..])
-        .current_dir(&execution)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .env(MAIN_PERMISSIONS_ENV, permissions)
-        .env("OMS_PANEL_OWNER", &resolution.owner)
-        .env("OMS_PANEL_HARNESS", harness)
-        .env("OMS_ROOM_ID", &room_id)
-        .env("OMS_ROOM_PARTICIPANT", &member)
-        .env("OMS_ROOM_REPO", repo)
-        .env("OMS_PANEL_MAIN_ATTEMPT", &attempt)
-        .env("OMS_PANEL_RESULTS", "1");
-    cmd.env_remove("OMS_PANEL_AUTO_ORCHESTRATORS")
-        .env_remove(SWAP_SOURCE_ENV);
-    apply_main_model_env(&mut cmd, harness, resolution.model.as_deref());
-    // The tmux server may have been created by a different CLI. Keep the
-    // Room participant across a swap but let the new CLI supply its own IDs.
-    if matches!(capability.transport, MainTransport::Native(_)) {
-        cmd.env("OMS_AGENT", &resolution.owner)
-            .env("OMS_HOOK_AGENT", &resolution.owner);
-    } else {
-        cmd.env("OMS_AGENT", harness).env_remove("OMS_HOOK_AGENT");
-    }
-    for key in [
-        "OMS_SESSION_ID",
-        "CODEX_THREAD_ID",
-        "CLAUDE_CODE_SESSION_ID",
-        "AGY_SESSION",
-        "OMS_ATTEMPT_ID",
-        "OMS_PANEL_DISPATCH",
-        "OMS_PANEL_EXPLICIT_TARGET",
-        "OMS_PANEL_ROLE",
-        "OMS_PANEL_PURPOSE",
-        "OMS_PANEL_WORKLOAD",
-        "OMS_PANEL_LABEL",
-        "OMS_ROOM_ADMITTED_PARTICIPANT",
-    ] {
-        cmd.env_remove(key);
-    }
     if let Some(receipt) = &receipt {
         for key in receipt.scrub_env {
             cmd.env_remove(key);
@@ -4194,40 +4343,17 @@ fn run_native(
         } else {
             None
         };
-        let call = oms_command_peer::admission::begin_interactive_with_executor(
-            oms_command_peer::admission::InteractiveRequest {
-                state_root: repo,
-                provider: &resolution.owner,
-                selected_model: resolution.model.as_deref(),
-                account: receipt.as_ref().and_then(|r| r.account_id.as_deref()),
-                attempt: Some(&attempt),
-                resume_session: resume,
-            },
-            oms_command_peer::admission::InteractiveContext {
-                contract_repo: &execution,
-                execution_repo: &execution,
-                root: Some(oms_command_peer::process::RootLocator {
-                    attempt: &attempt,
-                    participant: &member,
-                    room_id: &room_id,
-                }),
-                team: None,
-                task_id: None,
-            },
-            services
-                .physical_executor()
-                .unwrap_or(&oms_command_peer::process::Native),
+        let call = register_call(
+            repo,
+            &execution,
+            main,
+            Some(root),
+            receipt.as_ref().and_then(|r| r.account_id.as_deref()),
+            services,
             stop,
-        )
-        .map_err(admission_error)?;
+        )?;
         session_lock.check()?;
-        call.fence_with_executor(
-            services
-                .physical_executor()
-                .unwrap_or(&oms_command_peer::process::Native),
-            stop,
-        )
-        .map_err(admission_error)?;
+        fence_call(&mut cmd, repo, &call, services, stop)?;
         Ok((call, bound))
     })();
     let (call, bound) = match admission {
@@ -4250,18 +4376,6 @@ fn run_native(
             return Err(error);
         }
     };
-    cmd.env("OMS_STATE_REPO", repo)
-        .env("OMS_PROVIDER_CALL_ID", call.call_id())
-        .env_remove("OMS_RESUME_SESSION");
-    // Admission can reuse a parent's operation for accounting. Only a checked
-    // campaign reservation lets the new Main inherit that replay key.
-    if std::env::var_os("OMS_CAMPAIGN_MANIFEST_SHA256").is_none()
-        && std::env::var("OMS_OPERATION_ID").as_deref() == Ok(call.operation_id())
-    {
-        cmd.env_remove("OMS_OPERATION_ID");
-    } else {
-        cmd.env("OMS_OPERATION_ID", call.operation_id());
-    }
     let mut child = match (|| -> Result<Child> {
         if let Some(expected) = &bound {
             require(
@@ -4378,7 +4492,7 @@ fn run_native(
     }
 
     drop(start_lock);
-    let status_code = wait_with_heartbeat(&mut child, repo, &attempt, services, stop);
+    let status_code = wait_with_heartbeat(&mut child, repo, Some(&attempt), services, stop);
     let accounting = call.finish(None, None).map_err(admission_error);
     let settling = AtomicBool::new(false);
     let confirmed_exit = child.try_wait().ok().flatten().is_some();
@@ -4447,7 +4561,7 @@ fn current_session_room(
 fn wait_with_heartbeat(
     child: &mut Child,
     repo: &Path,
-    attempt: &str,
+    attempt: Option<&str>,
     services: &dyn Services,
     stop: &AtomicBool,
 ) -> i32 {
@@ -4461,7 +4575,9 @@ fn wait_with_heartbeat(
                 return status.code().unwrap_or(130);
             }
             Ok(None) => {
-                if last_beat.elapsed() >= Duration::from_secs(60) {
+                if let Some(attempt) = attempt
+                    && last_beat.elapsed() >= Duration::from_secs(60)
+                {
                     let _ = heartbeat_attempt(repo, attempt, services, stop);
                     last_beat = Instant::now();
                 }
@@ -5229,6 +5345,16 @@ fn native_command(
     let full_permissions = capability
         .full_permissions
         .filter(|_| main.permissions == MainPermissions::Full);
+    if main.options.selects_native_session()
+        && room_id.is_none()
+        && matches!(capability.transport, MainTransport::Native(_))
+    {
+        let mut argv = vec![capability.program.into()];
+        if let Some(flag) = full_permissions {
+            argv.push(flag.into());
+        }
+        return argv;
+    }
     let room_inst = match (room_id, member) {
         (Some(id), Some(m)) => format!(
             "\nYou are joined to OMS room {id} as {m}. Use --room {id} for panel actions in this room."
@@ -5776,6 +5902,22 @@ fn pending_window_id(repo: &Path, services: &dyn Services, stop: &AtomicBool) ->
     .filter(|w| crate::commands::valid_target(w, '@'))
 }
 
+fn ensure_no_panel_owner(repo: &Path, services: &dyn Services, stop: &AtomicBool) -> Result<()> {
+    let raw = crate::commands::query(
+        services,
+        NativeCommand::Events,
+        repo,
+        &["list", "--json"],
+        stop,
+    )?;
+    require(
+        !rows(&raw)
+            .iter()
+            .any(|row| row["tool"] == "panel-main" && row["terminal"] != true),
+        "another main is live or unverified; finish it before starting another",
+    )
+}
+
 fn check_legacy_main(
     repo: &Path,
     session: &str,
@@ -5790,19 +5932,7 @@ fn check_legacy_main(
     if let Some((start_lock, sess_lock)) = locks {
         release_dead_mains(repo, start_lock, sess_lock, services, stop)?;
     }
-    let raw = crate::commands::query(
-        services,
-        NativeCommand::Events,
-        repo,
-        &["list", "--json"],
-        stop,
-    )?;
-    require(
-        !rows(&raw)
-            .iter()
-            .any(|row| row["tool"] == "panel-main" && row["terminal"] != true),
-        "another main is live or unverified; finish it before starting another",
-    )?;
+    ensure_no_panel_owner(repo, services, stop)?;
     if session_owner(services, repo, session, stop).is_some() {
         require(
             live_mains(repo, session, None, pending_window, services, stop)? < MAX_LIVE_MAINS,
@@ -9101,6 +9231,27 @@ exec /bin/sleep 30
                 assert_eq!(std::env::var("OMS_OPERATION_ID").unwrap(), operation);
             }
             assert_eq!(pending["phase"], "pending");
+            if std::env::var(CASE).is_ok_and(|case| case.starts_with("standalone-")) {
+                let provider = std::env::var("OMS_AGENT").unwrap();
+                assert_eq!(pending["provider"], provider);
+                assert!(pending["attempt_id"].is_null());
+                for key in [
+                    "OMS_ROOM_ID",
+                    "OMS_ROOM_PARTICIPANT",
+                    "OMS_PANEL_MAIN_ATTEMPT",
+                    "OMS_SESSION_ID",
+                    "AGY_SESSION",
+                    "CODEX_THREAD_ID",
+                    "CLAUDE_CODE_SESSION_ID",
+                ] {
+                    assert!(std::env::var_os(key).is_none(), "inherited {key}");
+                }
+                for key in oms_scrub::provider_env::foreign(&provider) {
+                    assert!(std::env::var_os(key).is_none(), "inherited {key}");
+                }
+                fs::write(repo.join("launched"), provider).unwrap();
+                return;
+            }
             assert_eq!(
                 pending["provider"],
                 std::env::var("OMS_PANEL_OWNER").unwrap()
@@ -9196,6 +9347,9 @@ exec /bin/sleep 30
         }
         let Ok(case) = std::env::var(CASE) else {
             for case in [
+                "standalone-claude",
+                "standalone-codex",
+                "standalone-agy",
                 "plain",
                 "inherited-plain",
                 "alias",
@@ -9225,7 +9379,7 @@ exec /bin/sleep 30
                 let script = format!(
                     "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$OMS_STATE_REPO/.oms/native-argv\"\nOMS_NATIVE_MAIN_TEST_ENTRY=1 exec \"$OMS_NATIVE_MAIN_TEST_EXE\" --exact {NAME} --nocapture\n"
                 );
-                for provider in ["claude", "codex"] {
+                for provider in ["claude", "codex", "agy"] {
                     fs::write(
                         bin.join(provider),
                         if case == "spawn-error" {
@@ -9266,6 +9420,17 @@ exec /bin/sleep 30
                 .env("OMS_NATIVE_MAIN_TEST_ROOT", &repo.0)
                 .env("OMS_NATIVE_MAIN_TEST_EXE", std::env::current_exe().unwrap());
                 match case {
+                    standalone if standalone.starts_with("standalone-") => {
+                        let harness = standalone.strip_prefix("standalone-").unwrap();
+                        cmd.env("OMS_PANEL_MAIN", harness)
+                            .env("OMS_PANEL_MAIN_ATTEMPT", "old")
+                            .env("OMS_ROOM_ID", "old");
+                        for key in oms_scrub::provider_env::foreign(
+                            super::native_provider(harness).unwrap(),
+                        ) {
+                            cmd.env(key, "fixture");
+                        }
+                    }
                     "alias" => {
                         let alias = home.0.join("state-alias");
                         std::os::unix::fs::symlink(&repo.0, &alias).unwrap();
@@ -9344,6 +9509,40 @@ exec /bin/sleep 30
             return;
         };
         let repo = PathBuf::from(std::env::var_os("OMS_NATIVE_MAIN_TEST_ROOT").unwrap());
+        if let Some(harness) = case.strip_prefix("standalone-") {
+            let options = crate::cli::Options::parse(&[]).unwrap();
+            let result = super::default_main(
+                &repo,
+                &repo,
+                &repo,
+                &options,
+                &RealCliParsers,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(result.0, 0);
+            assert_eq!(
+                fs::read_to_string(repo.join("launched")).unwrap(),
+                super::native_provider(harness).unwrap()
+            );
+            assert!(
+                fs::read_to_string(repo.join(".oms/native-argv"))
+                    .unwrap()
+                    .trim()
+                    .is_empty()
+            );
+            for path in [".oms/rooms", ".oms/plan", ".oms/lifecycle/events.jsonl"] {
+                assert!(!repo.join(path).exists(), "unexpected {path}");
+            }
+            let rows = usage_rows(&repo);
+            assert_eq!(
+                rows.iter().filter(|row| row["phase"] == "pending").count(),
+                1
+            );
+            assert_ne!(rows.last().unwrap()["phase"], "pending");
+            return;
+        }
         let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
         let policy =
             oms_panel_core::routing::Policy::load(&source.join("config/panel-routing.json"))

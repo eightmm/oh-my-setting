@@ -516,6 +516,7 @@ fn parse_full(
 
 pub mod attribution;
 mod manifest;
+pub mod rpc;
 mod session_json;
 pub mod trace;
 pub use manifest::{compare_manifests, inspect_manifest, inspection_limit_value};

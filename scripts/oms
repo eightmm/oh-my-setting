@@ -135,7 +135,8 @@ export OMS_NATIVE_OUTCOME="$native_outcome"
 usage() {
   cat <<'EOF_USAGE'
 Usage: oms <tool> [args...]
-       oms                         # terminal control panel (interactive TTY)
+       oms                         # select a native session (interactive TTY)
+       oms panel --layout split    # tmux Board and Room
        oms list [--all]
        oms help
 

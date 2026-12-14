@@ -159,7 +159,7 @@ fn owned_entry(command: &str, executable: &str, script: &str, paths: &Paths) -> 
 }
 /// Shape of the Claude callback installed by schema 13. Callers must also
 /// verify command ownership before retiring it.
-pub fn retired_guard_defaults(event: &str, matcher: &Value, row: &Value) -> bool {
+fn retired_guard_defaults(event: &str, matcher: &Value, row: &Value) -> bool {
     event == "PreToolUse"
         && matcher == "Edit|Write|MultiEdit|NotebookEdit"
         && row["type"] == "command"

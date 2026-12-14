@@ -10,6 +10,7 @@
 //! ends a turn. Read-only rests on the disposable worktree the launch path
 //! requires; the asking-mode check below is defense in depth.
 use crate::{Error, Result};
+use oms_context::rpc::{self, Frame};
 use oms_supervisor::process::{OutputEvent, OutputStream};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -207,6 +208,24 @@ fn capability_names(capabilities: Option<&Value>) -> String {
     }
 }
 
+// ACP v1 also reports the current mode in configOptions. Only the
+// Antigravity mode ID is evidence here. A category or title is display text.
+fn config_mode(options: &Value) -> std::result::Result<Option<&str>, &'static str> {
+    let invalid = "invalid ACP mode option";
+    let mut modes = options
+        .as_array()
+        .ok_or(invalid)?
+        .iter()
+        .filter(|o| o["id"] == "mode");
+    let Some(mode) = modes.next() else {
+        return Ok(None);
+    };
+    if modes.next().is_some() || mode["type"] != "select" {
+        return Err(invalid);
+    }
+    mode["currentValue"].as_str().map(Some).ok_or(invalid)
+}
+
 fn mode_label(mode: &str) -> &'static str {
     match mode {
         ASKING_MODE => ASKING_MODE,
@@ -260,19 +279,10 @@ impl Client {
         }
         self.generation = generation;
         self.phase = Phase::Initializing;
-        // Omitted capabilities are unsupported; fs and terminal are stated
-        // false and no other client capability is advertised.
         self.request(
             INITIALIZE,
             "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {
-                    "fs": {"readTextFile": false, "writeTextFile": false},
-                    "terminal": false
-                },
-                "clientInfo": {"name": "oms", "version": env!("CARGO_PKG_VERSION")}
-            }),
+            rpc::acp_initialize("oms", env!("CARGO_PKG_VERSION")),
         )?;
         Ok(std::mem::take(&mut self.out))
     }
@@ -442,10 +452,10 @@ impl Client {
     }
     fn request(&mut self, id: u64, method: &str, params: Value) -> Result<()> {
         self.outstanding = Some(id);
-        self.emit(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+        self.emit(&rpc::request(id, method, params))
     }
     fn respond(&mut self, id: &Value, result: Value) -> Result<()> {
-        self.emit(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+        self.emit(&rpc::response(id, result))
     }
     fn refuse(&mut self, refusal: Refusal) {
         self.refusal.get_or_insert(refusal);
@@ -463,10 +473,19 @@ impl Client {
             json!({"sessionId": session, "prompt": [{"type": "text", "text": prompt}]}),
         )
     }
-    /// Missing `modes` means the agent has none to report. A non-asking mode
-    /// is switched before any prompt; if that is impossible, none is sent.
-    fn enter_asking_mode(&mut self, modes: Option<&Value>) -> Result<()> {
-        let Some(modes) = modes.filter(|modes| !modes.is_null()) else {
+    /// A config-only agent has no verified mode setter in this transport.
+    fn enter_asking_mode(&mut self, result: &Value) -> Result<()> {
+        let configured = match result.get("configOptions").map(config_mode).transpose() {
+            Ok(mode) => mode.flatten(),
+            Err(error) => return self.violate(error),
+        };
+        let Some(modes) = result.get("modes").filter(|modes| !modes.is_null()) else {
+            if let Some(mode) = configured {
+                if mode != ASKING_MODE {
+                    return self.violate("unsafe ACP mode option; no prompt sent");
+                }
+                self.modes = Some((ASKING_MODE, ASKING_MODE));
+            }
             return self.send_prompt();
         };
         let Some(current) = modes
@@ -480,6 +499,9 @@ impl Client {
             ));
             return Ok(());
         };
+        if configured.is_some_and(|other| other != current) {
+            return self.violate("conflicting ACP mode reports; no prompt sent");
+        }
         self.modes = Some((mode_label(current), mode_label(current)));
         let offered = match modes.get("availableModes") {
             None => current == ASKING_MODE,
@@ -510,8 +532,7 @@ impl Client {
     }
     /// The agent may change its own mode at any time. Leaving the asking mode
     /// mid-turn refuses the turn; an unreadable mode counts as leaving it.
-    fn mode_update(&mut self, update: &Value) -> Result<()> {
-        let mode = update.get("currentModeId").and_then(Value::as_str);
+    fn mode_update(&mut self, mode: Option<&str>) -> Result<()> {
         let observed = mode.map_or("unreadable", mode_label);
         match &mut self.modes {
             Some((_, current)) => *current = observed,
@@ -533,7 +554,10 @@ impl Client {
         }
         if let Some(session) = self.session.clone()
             && self
-                .emit(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}))
+                .emit(&rpc::notification(
+                    "session/cancel",
+                    Some(json!({"sessionId": session})),
+                ))
                 .is_ok()
         {
             self.cancel_sent = true;
@@ -547,40 +571,32 @@ impl Client {
         }
         // Tolerate bounded plain-text logs, but never skip a damaged object
         // that could have contained part of the answer or a permission request.
-        let Ok(value) = serde_json::from_slice::<Value>(raw) else {
-            if raw.trim_ascii_start().starts_with(b"{") || std::str::from_utf8(raw).is_err() {
-                return self.violate("malformed ACP frame");
+        let value = match rpc::object(raw, MAX_INBOUND_FRAME) {
+            Ok(value) => value,
+            Err(_)
+                if !raw.trim_ascii_start().starts_with(b"{")
+                    && std::str::from_utf8(raw).is_ok()
+                    && serde_json::from_slice::<serde::de::IgnoredAny>(raw).is_err() =>
+            {
+                self.junk += 1;
+                if self.junk > MAX_JUNK_LINES {
+                    return self.violate("too many non-protocol ACP stdout lines");
+                }
+                return Ok(());
             }
-            self.junk += 1;
-            if self.junk > MAX_JUNK_LINES {
-                return self.violate("too many non-protocol ACP stdout lines");
-            }
-            return Ok(());
+            Err(_) => return self.violate("malformed ACP frame"),
         };
-        let Some(frame) = value.as_object() else {
-            return self.violate("ACP frame is not a JSON-RPC object");
-        };
-        if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return self.violate("ACP frame is not JSON-RPC 2.0");
-        }
-        let params = frame.get("params").unwrap_or(&Value::Null);
-        match (frame.get("method"), frame.get("id")) {
-            (Some(Value::String(method)), Some(id @ (Value::String(_) | Value::Number(_)))) => {
-                self.agent_request(method, id, params)
-            }
-            (Some(Value::String(method)), None) => self.notification(method, params),
-            (None, Some(Value::Number(id))) => {
+        match rpc::classify(&value, false) {
+            Ok(Frame::Call(method, Some(id), params)) => self.agent_request(method, id, params),
+            Ok(Frame::Call(method, None, params)) => self.notification(method, params),
+            Ok(Frame::Reply(id, outcome)) => {
                 if self.line_start < self.reply_from {
                     return self.violate("ACP response preceded its request");
                 }
                 self.reply_from = reply_from;
-                match (frame.get("result"), frame.get("error")) {
-                    (Some(result), None) => self.response(id.as_u64(), Ok(result)),
-                    (None, Some(error)) => self.response(id.as_u64(), Err(error)),
-                    _ => self.violate("ACP response needs exactly one of result or error"),
-                }
+                self.response(id.as_u64(), outcome)
             }
-            _ => self.violate("unexpected ACP frame shape"),
+            Err(error) => self.violate(error),
         }
     }
 
@@ -595,11 +611,7 @@ impl Client {
     fn agent_request(&mut self, method: &str, id: &Value, params: &Value) -> Result<()> {
         if method != "session/request_permission" {
             // fs/* and terminal/* were advertised unsupported; nothing else exists.
-            return self.emit(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32601, "message": "Method not found"}
-            }));
+            return self.emit(&rpc::method_not_found(id));
         }
         self.own_session(params)?;
         if self.phase != Phase::Prompting
@@ -652,7 +664,14 @@ impl Client {
         let update = params.get("update").unwrap_or(&Value::Null);
         let kind = update.get("sessionUpdate").and_then(Value::as_str);
         if kind == Some("current_mode_update") {
-            return self.mode_update(update);
+            return self.mode_update(update["currentModeId"].as_str());
+        }
+        if kind == Some("config_option_update") {
+            return match config_mode(&update["configOptions"]) {
+                Ok(None) => Ok(()),
+                Ok(mode) => self.mode_update(mode),
+                Err(_) => self.mode_update(None),
+            };
         }
         if self.phase != Phase::Prompting
             || self.line_start < self.reply_from
@@ -715,10 +734,8 @@ impl Client {
                     None => "missing".into(),
                 });
                 self.capabilities = Some(capability_names(result.get("agentCapabilities")));
-                if result.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
-                    self.finish(Terminal::Failed(
-                        "agent did not agree to ACP protocol version 1; no prompt sent".into(),
-                    ));
+                if let Err(error) = rpc::acp_version(result) {
+                    self.finish(Terminal::Failed(format!("{error}; no prompt sent")));
                     return Ok(());
                 }
                 self.phase = Phase::CreatingSession;
@@ -742,10 +759,13 @@ impl Client {
                     return self.violate("session/new returned no usable sessionId");
                 };
                 self.session = Some(session.to_owned());
-                self.enter_asking_mode(result.get("modes"))
+                self.enter_asking_mode(result)
             }
             Phase::SettingMode => {
                 if !result.is_object()
+                    || result.get("configOptions").is_some_and(|options| {
+                        !matches!(config_mode(options), Ok(None | Some(ASKING_MODE)))
+                    })
                     || result
                         .get("currentModeId")
                         .is_some_and(|v| v != ASKING_MODE)
@@ -948,6 +968,33 @@ mod tests {
             {"id": "auto", "name": "Auto"},
             {"id": "plan", "name": "Plan"}
         ]})
+    }
+
+    #[test]
+    fn config_options_cannot_silently_enable_auto_mode() {
+        let option = |mode: &str| json!({"id":"mode","type":"select","currentValue":mode});
+        for (modes, options) in [
+            (Value::Null, json!([option("auto")])),
+            (agy_modes("default"), json!([option("accept-edits")])),
+            (Value::Null, json!([option("default"), option("auto")])),
+        ] {
+            let (mut wire, _) = Wire::new();
+            wire.send(initialized(1)).unwrap();
+            assert!(
+                wire.send(json!({"jsonrpc":"2.0","id":1,"result":{
+                    "sessionId": SESSION,"modes":modes,"configOptions":options
+                }}))
+                .is_err()
+            );
+            assert!(wire.client.violated());
+        }
+        let (mut wire, _) = Wire::prompting();
+        for mode in ["default", "auto"] {
+            wire.send(json!({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":SESSION,"update":{"sessionUpdate":"config_option_update","configOptions":[option(mode)]}
+            }})).unwrap();
+            assert_eq!(wire.client.cancel_sent(), mode == "auto");
+        }
     }
 
     #[test]
@@ -1317,6 +1364,10 @@ mod tests {
         for broken in [
             &b"  {\"jsonrpc\":\"2.0\",\"method\":\"session/update\"\n"[..],
             b"\xff\n",
+            br#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"refusal","stopReason":"end_turn"}}
+"#,
+            br#"{"jsonrpc":"2.0","method":"session/update","id":2,"result":{"stopReason":"end_turn"}}
+"#,
         ] {
             let (mut wire, _) = Wire::prompting();
             wire.send(chunk(SESSION, "partial")).unwrap();

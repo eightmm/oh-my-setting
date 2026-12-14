@@ -1,5 +1,7 @@
 # oh-my-setting 설치
 
+설치한 뒤 Git 저장소에서 `oms`를 실행하고 CLI를 하나 선택한다. Room과 [tmux Board](TERMINAL-PANEL.md#quick-start)는 `oms panel --layout split`으로 시작하고, 기존 Board는 `oms panel --reopen`으로 복원한다.
+
 Linux, macOS, Windows via WSL2의 호스트 요구 사항, 프로필과 유지보수를 다룬다.
 한 줄 설치 명령과 바뀌는 파일의 요약은 [README](../README.ko.md)를 참고한다.
 [English](INSTALL.md)

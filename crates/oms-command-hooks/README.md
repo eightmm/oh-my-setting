@@ -93,9 +93,9 @@ directories created within about 32 days plus `OMS_RELAY_MAX_AGE_SEC` (UTC,
 with no upper bound on future-dated directories). A Codex session resumed
 later than that shows no card.
 
-`assignment` reuses the task crate's complete assignment validation and
-collaboration checks. `surfaces` provides native Claude hook ownership,
-convergence, removal, fail-closed policy and drift-audit helpers. Other modules
+The task crate validates assignments in `oms_command_task::assignment`.
+[Lifecycle integrations](../oms-command-lifecycle/src/integrations.rs) owns Claude
+hook registration, migration and removal. Hook execution modules
 are `bridge`, `common`, `config`, `guards`, `handoff`, `lifecycle`, `notify`,
 `push`, `routing`, `shell`, `statusline` and `syntax`.
 

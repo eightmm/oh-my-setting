@@ -5,6 +5,7 @@ use crate::cli::valid_account_id;
 use crate::{Error, Result, require};
 use oms_panel_core::native::reference::process::Owner;
 use oms_panel_core::{Store, Value, metrics, routing, terminals};
+use oms_scrub::provider_env::{CLAUDE, CLAUDE_CREDENTIALS, CODEX};
 use rustix::fd::OwnedFd;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -15,24 +16,6 @@ use std::time::Duration;
 
 const BINDING_SCHEMA: u64 = 1;
 const MAX_BINDING_BYTES: usize = 65536;
-const CLAUDE_CREDENTIAL_OVERRIDES: &[&str] = &[
-    concat!("ANTHROPIC_API_", "KEY"),
-    concat!("ANTHROPIC_AUTH_", "TOKEN"),
-    concat!("CLAUDE_CODE_OAUTH_", "TOKEN"),
-];
-const CODEX_MAIN_CREDENTIAL_OVERRIDES: &[&str] = &[
-    concat!("CODEX_API_", "KEY"),
-    concat!("CODEX_ACCESS_", "TOKEN"),
-    concat!("OPENAI_API_", "KEY"),
-    "OPENAI_BASE_URL",
-];
-const CLAUDE_MAIN_CREDENTIAL_OVERRIDES: &[&str] = &[
-    "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-];
 const PI_SCRUB_ENV: &[&str] = &["PI_CODING_AGENT_SESSION_DIR"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,7 +348,7 @@ fn check_claude_credentials(
     if default_canon.as_deref() == Some(canon_home) {
         return Ok(());
     }
-    for key in CLAUDE_CREDENTIAL_OVERRIDES {
+    for key in CLAUDE_CREDENTIALS {
         let in_host = host.env_nonempty(key);
         let in_tmux = tmux_env_lines.iter().any(|line| {
             line.split_once('=')
@@ -377,28 +360,6 @@ fn check_claude_credentials(
         )?;
     }
     Ok(())
-}
-
-fn codex_serves_model(home: &Path, model: &str) -> Result<bool> {
-    let root = Store::open(home)?;
-    if let Some(models) = root.json(Path::new("models_cache.json"), 4 * 1024 * 1024, true)? {
-        let slugs: Vec<_> = models["models"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .map(|entry| {
-                entry
-                    .get("slug")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-            })
-            .collect();
-        if model != "provider-default" && !slugs.is_empty() && !slugs.contains(&model) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,15 +392,13 @@ fn build_verified_receipt(
     let claude_observation_identity = (target.role == "orchestrator"
         && target.provider == "claude"
         && pinned
-        && crate::claude_lead_usage::OBSERVATION_OVERRIDES
-            .iter()
-            .all(|key| {
-                !host.env_nonempty(key)
-                    && !tmux_env_lines.iter().any(|row| {
-                        row.split_once('=')
-                            .is_some_and(|(name, value)| name == *key && !value.is_empty())
-                    })
-            }))
+        && CLAUDE.iter().all(|key| {
+            !host.env_nonempty(key)
+                && !tmux_env_lines.iter().any(|row| {
+                    row.split_once('=')
+                        .is_some_and(|(name, value)| name == *key && !value.is_empty())
+                })
+        }))
     .then(|| crate::claude_lead_usage::claude_observation_identity(&canon_home, host.uid()))
     .flatten();
     Ok(AccountSelectionReceipt {
@@ -454,7 +413,11 @@ fn build_verified_receipt(
         codex_home_identity,
         claude_observation_identity,
         claude_auto_observation: None,
-        scrub_env,
+        scrub_env: match target.provider {
+            "codex" => CODEX,
+            "claude" => CLAUDE,
+            _ => scrub_env,
+        },
     })
 }
 
@@ -485,7 +448,7 @@ fn normalized_fresh_codex_readings(
         {
             continue;
         }
-        if !codex_serves_model(&entry.home, model)? {
+        if !routing::Accounts::codex_serves_model(&entry.home, model)? {
             continue;
         }
         eligible += 1;
@@ -695,15 +658,13 @@ pub(crate) fn resolve_claude_spread(
         return Ok(ambient_receipt(target, &[]));
     };
     if host.env_nonempty("CLAUDE_CONFIG_DIR")
-        || crate::claude_lead_usage::OBSERVATION_OVERRIDES
-            .iter()
-            .any(|key| {
-                host.env_nonempty(key)
-                    || tmux_env_lines.iter().any(|row| {
-                        row.split_once('=')
-                            .is_some_and(|(name, value)| name == *key && !value.is_empty())
-                    })
-            })
+        || CLAUDE.iter().any(|key| {
+            host.env_nonempty(key)
+                || tmux_env_lines.iter().any(|row| {
+                    row.split_once('=')
+                        .is_some_and(|(name, value)| name == *key && !value.is_empty())
+                })
+        })
     {
         return Ok(ambient_receipt(target, &[]));
     }
@@ -756,15 +717,12 @@ pub(crate) fn resolve_main_selection(
     tmux_env: &str,
 ) -> Result<AccountSelectionReceipt> {
     let overrides: &[&str] = match provider {
-        "codex" => CODEX_MAIN_CREDENTIAL_OVERRIDES,
-        "claude" => CLAUDE_MAIN_CREDENTIAL_OVERRIDES,
+        "codex" => CODEX,
+        "claude" => CLAUDE,
         _ => return Err(Error::new("--launch --account requires codex or claude")),
     };
-    let claude_keys = CLAUDE_CREDENTIAL_OVERRIDES
-        .iter()
-        .filter(|_| provider == "claude");
     require(
-        overrides.iter().chain(claude_keys).all(|key| {
+        overrides.iter().all(|key| {
             !host.env_nonempty(key)
                 && !tmux_env.lines().any(|line| {
                     line.split_once('=')
@@ -794,7 +752,7 @@ pub(crate) fn resolve_codex_alternate_selection(
     tmux_env_lines: &[&str],
 ) -> Result<AccountSelectionReceipt> {
     require(
-        CODEX_MAIN_CREDENTIAL_OVERRIDES.iter().all(|key| {
+        CODEX.iter().all(|key| {
             !host.env_nonempty(key)
                 && !tmux_env_lines.iter().any(|line| {
                     line.split_once('=')
@@ -803,7 +761,7 @@ pub(crate) fn resolve_codex_alternate_selection(
         }),
         "credential environment overrides the selected Codex account",
     )?;
-    let mut receipt = resolve_selection(
+    resolve_selection(
         host,
         SelectionTarget {
             role: "orchestrator",
@@ -813,9 +771,7 @@ pub(crate) fn resolve_codex_alternate_selection(
         Some(alias),
         tmux_env_lines,
         0,
-    )?;
-    receipt.scrub_env = CODEX_MAIN_CREDENTIAL_OVERRIDES;
-    Ok(receipt)
+    )
 }
 
 fn binding_dir(canon_repo: &Path, state_home: &Path) -> Result<PathBuf> {
@@ -1679,7 +1635,7 @@ mod tests {
         for key in [
             "CLAUDE_CONFIG_DIR",
             "CLAUDE_CODE_USE_VERTEX",
-            CLAUDE_CREDENTIAL_OVERRIDES[0],
+            CLAUDE_CREDENTIALS[0],
         ] {
             host.env_set.insert(key.into());
             ambient(select(&host, &[]).unwrap());
@@ -1738,10 +1694,10 @@ mod tests {
             );
         }
         for (provider, key) in [
-            ("codex", CODEX_MAIN_CREDENTIAL_OVERRIDES[0]),
+            ("codex", CODEX[0]),
             ("codex", concat!("CODEX_ACCESS_", "TOKEN")),
-            ("claude", CLAUDE_CREDENTIAL_OVERRIDES[0]),
-            ("claude", CLAUDE_MAIN_CREDENTIAL_OVERRIDES[0]),
+            ("claude", CLAUDE_CREDENTIALS[0]),
+            ("claude", oms_scrub::provider_env::CLAUDE_URL),
         ] {
             assert!(
                 resolve_main_selection(&host, provider, None, "first", &format!("{key}=fixture"))
@@ -1970,7 +1926,7 @@ mod tests {
         );
 
         // Claude non-default credential overrides in host env and tmux env lines.
-        for key in CLAUDE_CREDENTIAL_OVERRIDES {
+        for key in CLAUDE_CREDENTIALS {
             host.env_set.insert((*key).into());
             assert!(
                 resolve_selection(

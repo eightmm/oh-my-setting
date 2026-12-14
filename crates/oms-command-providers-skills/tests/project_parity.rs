@@ -707,7 +707,7 @@ fn model_probes_overlap_and_keep_report_order() {
     fs::create_dir_all(&bin).unwrap();
     for (name, other) in [("claude", "pi"), ("pi", "claude")] {
         let script = format!(
-            "#!/bin/sh\ncase \"$1\" in\n--version) echo {name}-version;;\n--help) : > \"$PROBE_DIR/{name}\"; n=0; while [ ! -f \"$PROBE_DIR/{other}\" ]; do [ \"$n\" -lt 50 ] || exit 1; /bin/sleep 0.1; n=$((n + 1)); done; echo help;;\n*) exit 2;;\nesac\n"
+            "#!/bin/sh\n[ -z \"${{OPENAI_API_KEY+x}}\" ] || exit 75\ncase \"$1\" in\n--version) echo {name}-version;;\n--help) : > \"$PROBE_DIR/{name}\"; n=0; while [ ! -f \"$PROBE_DIR/{other}\" ]; do [ \"$n\" -lt 50 ] || exit 1; /bin/sleep 0.1; n=$((n + 1)); done; echo help;;\n*) exit 2;;\nesac\n"
         );
         let path = bin.join(name);
         fs::write(&path, script).unwrap();
@@ -741,6 +741,7 @@ fn model_probes_overlap_and_keep_report_order() {
                 ("OMS_LOCK_DIR", utf8(&locks)),
                 ("PATH", utf8(&bin)),
                 ("PROBE_DIR", utf8(tmp.path())),
+                (concat!("OPENAI_API_", "KEY"), "fixture"),
             ],
         );
         assert_eq!(code, 0, "{tool}: {err}\n{out}");

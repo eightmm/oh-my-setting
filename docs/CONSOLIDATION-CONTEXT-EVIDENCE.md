@@ -209,38 +209,16 @@ blob integrity와 restore 가능성을 유지해야 한다.
 
 ## 20. Hook ownership/convergence의 production owner
 
-**현재와 중복.** [Hooks `owned_script`](../crates/oms-command-hooks/src/surfaces.rs#L86)와
-[`converge`](../crates/oms-command-hooks/src/surfaces.rs#L131)는 ownership·migration 로직을 가지지만
-확인된 외부 호출자는 tests다. 실제 설치는
-[Lifecycle `owned_hook`](../crates/oms-command-lifecycle/src/integrations.rs#L166)과
-[`hooks`](../crates/oms-command-lifecycle/src/integrations.rs#L226)가 수행한다.
-따라서 두 live installer가 동시에 돌아간다는 주장은 하지 않는다. Shared surface 설정과
-기존 fixture는 이미 있으나 production 계약과 test helper가 따로 유지된다.
+**CC-05 적용 결과.** [기준 커밋의 중복 구현](https://github.com/eightmm/oh-my-setting/blob/a050de9cf7afdd7ba202f8a545ff22fe0bd07ac7/crates/oms-command-hooks/src/surfaces.rs)을 제거했다.
+실제 등록과 삭제는 [Lifecycle](../crates/oms-command-lifecycle/src/integrations.rs)의
+`owned_setting`과 `hooks`가 처리한다. 설치된 실행 파일의 경로와 이전 설치가 작성한
+형식을 확인한다. 사용자가 작성한 `oms resume-hook`이나 사용자 지정 matcher와
+timeout을 가진 이전 guard는 그대로 둔다.
 
-**Owner/API·경계.** Pure ownership/migration 판정은 기존 `oms-command-hooks::surfaces`에서
-한 계약으로 만들고 Lifecycle이 소비하게 한다. Install/remove/repair의 transaction,
-backup·ownership receipt·capability probe는 Lifecycle owner에 남긴다.
-Public helper를 없앨 경우에도 외부 호환성 확인과 wrapper 단계를 거친다.
-
-**구현 slice.**
-
-1. Native entry, 현재/retired wrapper, foreign hook, timeout/matcher/onFailure,
-   sibling order의 corpus를 live installer fixture로 옮겨 두 구현을 대조한다.
-2. 공통 pure classifier/convergence 함수를 Lifecycle `integrations`에서 호출한다.
-   Live 경로 연결을 확인한 뒤 기존 test-only 기대값을 같은 producer로 검증한다.
-3. 중복 ownership parser만 제거한다. Install lock 밖 capability 준비와 reversible writer를 유지한다.
-
-**테스트·합격 조건.** [Hook surface fixture](../crates/oms-command-hooks/tests/host_adapter.rs#L370)의
-`surface_rows_are_native_and_legacy_rows_migrate_to_them`,
-[Lifecycle integration diagnostics](../crates/oms-command-lifecycle/tests/native_lifecycle.rs#L2848),
-[install lifecycle smoke](../tests/install-lifecycle-smoke.sh)를 확장한다.
-두 번째 convergence는 no-op이고 foreign rows·metadata·sibling order를 보존해야 한다.
-Remove/repair는 OMS가 소유한 항목만 바꾸며, capability 미확인에서 fail-closed 지원을
-가짜로 선언하지 않아야 한다. Test helper만 통과한 결과를 live wiring 완료로 표시하지 않는다.
-
-**의존성.** [CC-05](CALLABLE-CONSOLIDATION-WORK-PACKETS.md#cc-05--hook-ownershipconvergence의-production-owner-정리)를
-따른다. 열린 [#520](https://github.com/eightmm/oh-my-setting/pull/520)의 Main coordination
-내용과 installer 소유권 변경을 섞지 않는다.
+[설치 회귀 테스트](../crates/oms-command-lifecycle/tests/native_lifecycle.rs)의
+`native_configuration_and_services`에서 실제 installer를 두 번 실행한 뒤 제거한다.
+이때 기존 사용자 항목, 순서, 추가 metadata, 이름이 같은 외부 wrapper를 확인한다.
+거래 잠금, 백업, capability probe, rollback은 기존 lifecycle 경로에 남는다.
 
 ## 검증과 완료 판정
 

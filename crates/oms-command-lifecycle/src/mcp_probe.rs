@@ -1,4 +1,5 @@
 use crate::runtime::{self as r, Result};
+use oms_context::rpc::{self, Frame};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -121,39 +122,37 @@ impl<'a> Session<'a> {
             self.check()?;
             if let Some(n) = self.buffer.iter().position(|b| *b == b'\n') {
                 let raw = self.buffer.drain(..=n).collect::<Vec<_>>();
-                let Ok(value) = r::parse(&raw) else { continue };
-                // The Codex app-server dialect may omit the JSON-RPC marker.
-                if self.peer == Peer::Acp && value["jsonrpc"] != "2.0" {
-                    return r::fail("invalid ACP JSON-RPC version");
-                }
-                if value.get("method").is_some() {
-                    // A peer request still needs a response; this client implements none but MCP ping.
-                    if let Some(peer) = value.get("id").filter(|v| v.is_string() || v.is_number()) {
-                        let pong = self.peer == Peer::Mcp && value["method"] == "ping";
-                        self.send(if pong {
-                            json!({"jsonrpc":"2.0","id":peer,"result":{}})
+                let value = match rpc::object(&raw, MAX_BYTES) {
+                    Ok(value) => value,
+                    Err(_) if !raw.trim_ascii_start().starts_with(b"{") => continue,
+                    Err(_) => return r::fail(format!("malformed {} frame", self.label)),
+                };
+                match rpc::classify(&value, self.peer == Peer::Codex) {
+                    Ok(Frame::Call(method, Some(peer), _)) => {
+                        self.send(if self.peer == Peer::Mcp && method == "ping" {
+                            rpc::response(peer, json!({}))
                         } else {
-                            json!({"jsonrpc":"2.0","id":peer,"error":{"code":-32601,"message":"Method not found"}})
+                            rpc::method_not_found(peer)
                         })?;
                     }
-                    continue;
+                    Ok(Frame::Reply(peer, result)) if peer.as_u64() == Some(id) => {
+                        let value = result.map_err(|_| {
+                            r::Error(
+                                2,
+                                format!("{} rejected request; response not printed", self.label),
+                            )
+                        })?;
+                        if !value.is_object() {
+                            return r::fail(format!(
+                                "{} response has no result object",
+                                self.label
+                            ));
+                        }
+                        return Ok(value.clone());
+                    }
+                    Ok(_) => continue,
+                    Err(error) => return r::fail(format!("{}: {error}", self.label)),
                 }
-                if value.get("id").and_then(Value::as_u64) != Some(id) {
-                    continue;
-                }
-                if value.get("error").is_some() {
-                    return r::fail(format!(
-                        "{} rejected request; response not printed",
-                        self.label
-                    ));
-                }
-                return value
-                    .get("result")
-                    .filter(|v| v.is_object())
-                    .cloned()
-                    .ok_or_else(|| {
-                        r::Error(2, format!("{} response has no result object", self.label))
-                    });
             }
             let mut chunk = [0u8; 65536];
             match self.output.read(&mut chunk) {
@@ -238,9 +237,9 @@ pub(crate) fn run(spec: &Value, cwd: &Path, flag: &AtomicBool) -> Result<Value> 
         Err(_) => 15.0,
     };
     let mut io = Session::start(command, Peer::Mcp, Duration::from_secs_f64(seconds), flag)?;
-    io.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"oms-doctor-mcp-probe","version":"1"}}}))?;
+    io.send(rpc::request(1,"initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"oms-doctor-mcp-probe","version":"1"}})))?;
     io.reply(1)?;
-    io.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+    io.send(rpc::notification("notifications/initialized", None))?;
     let mut tools = BTreeMap::<String, String>::new();
     let mut cursor = None;
     for page in 0..20 {
@@ -249,7 +248,7 @@ pub(crate) fn run(spec: &Value, cwd: &Path, flag: &AtomicBool) -> Result<Value> 
             .as_ref()
             .map(|c| json!({"cursor":c}))
             .unwrap_or(json!({}));
-        io.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":params}))?;
+        io.send(rpc::request(id, "tools/list", params))?;
         let result = io.reply(id)?;
         let rows = result["tools"]
             .as_array()
@@ -283,11 +282,16 @@ pub(crate) fn run(spec: &Value, cwd: &Path, flag: &AtomicBool) -> Result<Value> 
 
 pub(crate) fn codex_models(binary: &Path, cwd: &Path, flag: &AtomicBool) -> Result<Value> {
     let mut command = Command::new(binary);
+    oms_scrub::provider_env::subscription_env(&mut command);
     command.arg("app-server").current_dir(cwd);
     let mut io = Session::start(command, Peer::Codex, Duration::from_secs(40), flag)?;
-    io.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"oh-my-setting","title":"oh-my-setting","version":"1"}}}))?;
+    io.send(rpc::request(
+        1,
+        "initialize",
+        json!({"clientInfo":{"name":"oh-my-setting","title":"oh-my-setting","version":"1"}}),
+    ))?;
     io.reply(1)?;
-    io.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+    io.send(rpc::notification("notifications/initialized", None))?;
     let mut rows = Vec::new();
     let mut cursor = None;
     for page in 0..20 {
@@ -296,7 +300,7 @@ pub(crate) fn codex_models(binary: &Path, cwd: &Path, flag: &AtomicBool) -> Resu
             .as_ref()
             .map(|c| json!({"cursor":c}))
             .unwrap_or(json!({}));
-        io.send(json!({"jsonrpc":"2.0","id":id,"method":"model/list","params":params}))?;
+        io.send(rpc::request(id, "model/list", params))?;
         let result = io.reply(id)?;
         for row in result["data"]
             .as_array()
@@ -356,16 +360,13 @@ pub(crate) fn acp_initialize(
         }
     }
     let mut io = Session::start(command, Peer::Acp, bound, flag)?;
-    io.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"oms-doctor-acp-probe","version":"1"}}}))?;
+    io.send(rpc::request(
+        1,
+        "initialize",
+        rpc::acp_initialize("oms-doctor-acp-probe", "1"),
+    ))?;
     let result = io.reply(1)?;
-    let version = result["protocolVersion"]
-        .as_u64()
-        .ok_or_else(|| r::Error(2, "ACP initialize response has no protocol version".into()))?;
-    if version != 1 {
-        return r::fail(format!(
-            "ACP agent selected protocol version {version}; this probe supports only version 1"
-        ));
-    }
+    let version = rpc::acp_version(&result).map_err(|e| r::Error(2, e))?;
     // Do not echo extension metadata, login commands or environment hints in a
     // diagnostic. Preserve the distinction between unreported and empty fields.
     let field = |key: &str, valid: fn(&Value) -> bool| match result.get(key) {
@@ -401,7 +402,7 @@ pub(crate) fn acp_initialize(
             fields.retain(|k, v| matches!(k.as_str(), "id" | "type" | "name") && v.is_string());
         }
     }
-    let mut supported = field("agentCapabilities", Value::is_object)?;
+    let mut supported = result["agentCapabilities"].clone();
     capabilities(&mut supported);
     Ok(json!({
         "protocolVersion":version,

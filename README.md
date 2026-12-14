@@ -17,7 +17,7 @@
 
 | Task | OMS tools and behavior | Guide |
 |---|---|---|
-| **Run a project from the panel** | In a terminal, `oms` starts only the selected Codex, Claude Code, Antigravity (Agy) or gateway-backed Pi session. Main identifies the user-facing session. The Board can reconnect to it and show recorded calls, quota and usage. Codex desktop and ChatGPT Work support interactive control through `@OMS`. Other apps offer read-only views. | [Terminal panel](docs/TERMINAL-PANEL.md) · [Host support](#one-panel-every-host) |
+| **Start a project session** | In a terminal, `oms` starts only the selected Codex, Claude Code, Antigravity (Agy) or gateway-backed Pi session. Main identifies the user-facing session. The optional Board shows recorded calls, quota and usage. Codex desktop and ChatGPT Work support interactive control through `@OMS`. Other apps offer read-only views. | [Terminal panel](docs/TERMINAL-PANEL.md) · [Host support](#one-panel-every-host) |
 | **Work directly or in parallel** | Your CLI can edit, plan and use native tools and subagents. For scoped writes in a separate worktree, use `oms peer-delegate`. Role presets remain available through `oms panel --routes`. | [Native collaboration](docs/NATIVE-COLLABORATION.md) · [Accounts](docs/TERMINAL-PANEL.md#provider-accounts) |
 | **Get independent advice and review** | Use `oms consult --auto --async` within a checkout grant. Explicit requests can use `oms consult` for a conversation, `oms peer-ask --debate 1` to compare answers or `oms peer-review` for a diff review. Check findings against the source. | [Peer collaboration](docs/COMPONENTS.md#asking-other-agents) |
 | **Capture project intent and find affected code** | `oms init` sets up project policy. `PROJECT.md` records the agreed scope, decisions, and verification. `oms graph project` finds symbols, dependencies, and affected paths, and `oms runtime context` builds bounded context for a task. | [Project context](docs/PROJECT-CONTEXT.md) · [Graph guide](docs/GRAPH-ENGINEERING.md#project-graph) |
@@ -84,10 +84,10 @@ The goal of oh-my-setting is one project panel that follows you between agents. 
 
 ### In the terminal
 
-Run `oms` in a foreground terminal with tmux and pick an installed CLI. When
-OMS verifies a running Main, Enter selects **Continue current Main**;
-`oms panel --reopen` restores the Board without the picker, and
-`OMS_PANEL_MAIN` preselects a harness. [Startup and recovery](docs/TERMINAL-PANEL.md#default-main-selection)
+Run `oms` in a terminal and choose one native CLI. `OMS_PANEL_MAIN` can preselect it.
+You can edit, plan and use native subagents without creating a Room or a Plan.
+For a tmux Board with Room ownership, use `oms panel --layout split`.
+`oms panel --reopen` restores that Board. [Startup and recovery](docs/TERMINAL-PANEL.md#default-main-selection)
 
 With a verified managed Codex Main, press `s` on the Board, pick a target such
 as AGY and press `Y`. Eligible Linux hosts also support assisted Claude exit.

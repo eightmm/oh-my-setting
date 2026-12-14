@@ -12616,7 +12616,7 @@ fn provider_reader_rollout_keeps_legacy_intents_and_usage() {
 fn provider_reader_rollout_retains_independent_named_usage() {
     account_isolated(
         "provider_reader_rollout_retains_independent_named_usage",
-        &[],
+        &[(format!("CODEX_{}", "ACCESS_TOKEN"), "foreign".into())],
         |home| {
             use oms_command_telemetry::store::usage;
             let repo = account_repo();
@@ -12629,7 +12629,8 @@ fn provider_reader_rollout_retains_independent_named_usage() {
                 (
                     "codex",
                     concat!(
-                        "#!/bin/sh\n",
+                        "#!/bin/sh\n[ -z \"${CODEX_ACCESS_",
+                        "TOKEN+x}\" ] || exit 75\n",
                         "printf '%s\\n' ",
                         "'{\"type\":\"thread.started\",\"thread_id\":\"fresh-thread\"}' ",
                         "'{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}' ",
@@ -12639,7 +12640,8 @@ fn provider_reader_rollout_retains_independent_named_usage() {
                 (
                     "claude",
                     concat!(
-                        "#!/bin/sh\n",
+                        "#!/bin/sh\n[ -z \"${CODEX_ACCESS_",
+                        "TOKEN+x}\" ] || exit 75\n",
                         "printf '%s\\n' ",
                         "'{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"usage\":{\"input_tokens\":10,\"output_tokens\":3,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}'\n",
                     ),
@@ -12721,8 +12723,18 @@ fn unpinned_claude_selection_skips_homes_a_credential_environment_overrides() {
     let key = format!("ANTHROPIC_{}", "API_KEY");
     account_isolated(
         "unpinned_claude_selection_skips_homes_a_credential_environment_overrides",
-        &[(key, "fixture".into())],
+        &[
+            (key, "fixture".into()),
+            (format!("OPENAI_{}", "API_KEY"), "foreign".into()),
+        ],
         |home| {
+            let stub = home.join("bin/claude");
+            let original = fs::read_to_string(&stub).unwrap();
+            let checks = format!(
+                "#!/bin/sh\n[ -z \"${{OPENAI_{}+x}}\" ] && [ \"$ANTHROPIC_{}\" = fixture ] || exit 75\n",
+                "API_KEY", "API_KEY"
+            );
+            fs::write(stub, checks + &original).unwrap();
             let out = account_delegate(&account_repo(), &["--to", "claude"]);
             assert_eq!(out.0, 0, "{}", message(&out));
             assert_eq!(account_log(home), ["claude|$HOME/.claude"]);

@@ -159,13 +159,7 @@ fn trust(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    for key in [
-        concat!("OPENAI_API_", "KEY"),
-        concat!("CODEX_API_", "KEY"),
-        concat!("CODEX_ACCESS_", "TOKEN"),
-    ] {
-        cmd.env_remove(key);
-    }
+    oms_scrub::provider_env::subscription_env(&mut cmd);
     let Ok(mut child) = cmd.spawn() else {
         return ("unknown".into(), vec![]);
     };

@@ -1916,23 +1916,7 @@ fn antigravity_legacy_claude_default_home_child() {
 }
 
 fn write_login_stubs(root: &Path) {
-    let codex_overrides = [
-        concat!("CODEX_API_", "KEY"),
-        concat!("CODEX_ACCESS_", "TOKEN"),
-        concat!("OPENAI_API_", "KEY"),
-        "OPENAI_BASE_URL",
-    ];
-    let claude_overrides = [
-        concat!("ANTHROPIC_API_", "KEY"),
-        concat!("ANTHROPIC_AUTH_", "TOKEN"),
-        concat!("CLAUDE_CODE_OAUTH_", "TOKEN"),
-        "ANTHROPIC_BASE_URL",
-        "ANTHROPIC_CUSTOM_HEADERS",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-    ];
+    let overrides = oms_scrub::provider_env::foreign("").collect::<Vec<_>>();
     let check_vars = |vars: &[&str]| -> String {
         let mut s = String::from("leaked=\"\"\n");
         for v in vars {
@@ -1944,11 +1928,11 @@ fn write_login_stubs(root: &Path) {
     };
     let codex_script = format!(
         "#!/bin/sh\n{}log=\"$HOME/login-trace.log\"\ndir=\"${{CODEX_HOME:-$HOME/.codex}}\"\ncwd=\"$(pwd -P)\"\nif [ \"$1\" = \"login\" ] && [ \"$2\" = \"status\" ]; then\n  printf 'codex-status|%s|%s|%s|%s\\n' \"$*\" \"${{CODEX_HOME-UNSET}}\" \"$leaked\" \"$cwd\" >> \"$log\"\n  if [ -e \"$HOME/status-code\" ]; then\n    read code < \"$HOME/status-code\"\n    exit \"$code\"\n  fi\n  [ -e \"$dir/ok\" ]\n  exit $?\nfi\nprintf 'codex-login|%s|%s|%s|%s\\n' \"$*\" \"${{CODEX_HOME-UNSET}}\" \"$leaked\" \"$cwd\" >> \"$log\"\nprintf 'STUB_CODEX_OUT\\n'\nprintf 'STUB_CODEX_ERR\\n' >&2\nif [ ! -e \"$HOME/skip-ok\" ]; then\n  : > \"$dir/ok\"\nfi\nexit 0\n",
-        check_vars(&codex_overrides)
+        check_vars(&overrides)
     );
     let claude_script = format!(
         "#!/bin/sh\n{}log=\"$HOME/login-trace.log\"\ndir=\"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}\"\ncwd=\"$(pwd -P)\"\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  printf 'claude-status|%s|%s|%s|%s\\n' \"$*\" \"${{CLAUDE_CONFIG_DIR-UNSET}}\" \"$leaked\" \"$cwd\" >> \"$log\"\n  if [ -e \"$HOME/status-code\" ]; then\n    read code < \"$HOME/status-code\"\n    exit \"$code\"\n  fi\n  [ -e \"$dir/ok\" ]\n  exit $?\nfi\nprintf 'claude-login|%s|%s|%s|%s\\n' \"$*\" \"${{CLAUDE_CONFIG_DIR-UNSET}}\" \"$leaked\" \"$cwd\" >> \"$log\"\nprintf 'STUB_CLAUDE_OUT\\n'\nif [ ! -e \"$HOME/skip-ok\" ]; then\n  : > \"$dir/ok\"\nfi\nexit 0\n",
-        check_vars(&claude_overrides)
+        check_vars(&overrides)
     );
     let agy_script = "#!/bin/sh\nlog=\"$HOME/login-trace.log\"\nprintf 'agy-login|%s|%s|%s|%s\\n' \"$#\" \"$*\" \"${CODEX_HOME-UNSET}\" \"${CLAUDE_CONFIG_DIR-UNSET}\" >> \"$log\"\nprintf 'STUB_AGY_OUT\\n'\nexit 0\n";
     for (name, body) in [
@@ -2021,21 +2005,7 @@ fn login_spawns_provider_strips_overrides_and_refuses_invalid() {
             .env("HOME", root.join("home"))
             .env("XDG_CONFIG_HOME", root.join("home/.config"))
             .env("PATH", root.join("bin"));
-            for var in [
-                concat!("CODEX_API_", "KEY"),
-                concat!("CODEX_ACCESS_", "TOKEN"),
-                concat!("OPENAI_API_", "KEY"),
-                "OPENAI_BASE_URL",
-                concat!("ANTHROPIC_API_", "KEY"),
-                concat!("ANTHROPIC_AUTH_", "TOKEN"),
-                concat!("CLAUDE_CODE_OAUTH_", "TOKEN"),
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_CUSTOM_HEADERS",
-                "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_USE_VERTEX",
-                "CLAUDE_CODE_USE_FOUNDRY",
-                "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-            ] {
+            for var in oms_scrub::provider_env::foreign("") {
                 cmd.env(var, "fixture-override");
             }
             let out = cmd.output().unwrap();

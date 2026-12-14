@@ -368,57 +368,6 @@ fn codex_app_notify_usage_is_native() {
 }
 
 #[test]
-fn surface_rows_are_native_and_legacy_rows_migrate_to_them() {
-    use oms_command_hooks::surfaces;
-    assert_eq!(
-        surfaces::hook_command("syntax-guard-hook.sh"),
-        "oms syntax-guard-hook"
-    );
-    let tmp = TempDir::new("surfaces");
-    let root = tmp.path().join("oms-root");
-    fs::create_dir_all(root.join("scripts/lib")).unwrap();
-    let legacy = format!(
-        "bash {0}/scripts/lib/python-entry.sh bash {0}/scripts/resume-hook.sh",
-        root.display()
-    );
-    let roots = vec![root.clone()];
-    let owned = |c: &str| {
-        surfaces::owned_script(&serde_json::json!({"type":"command","command":c}), &roots)
-    };
-    assert_eq!(owned(&legacy).as_deref(), Some("resume-hook.sh"));
-    assert_eq!(owned("oms resume-hook").as_deref(), Some("resume-hook.sh"));
-    assert_eq!(owned("oms resume-hook --x"), None);
-    assert_eq!(owned("oms unknown-hook"), None);
-    let guard =
-        serde_json::json!({"type":"command","command":"oms main-write-guard-hook","timeout":5});
-    let mut custom = guard.clone();
-    custom["timeout"] = serde_json::json!(9);
-    let mut hooks = serde_json::json!({"SessionStart":[{"hooks":[{"type":"command","command":legacy}]}],
-            "PreToolUse":[{"matcher":"Edit|Write|MultiEdit|NotebookEdit","hooks":[guard,custom,
-                {"type":"command","command":"oms main-write-guard-hook --custom"}]},
-                {"matcher":"Edit","hooks":[guard]}]});
-    let surfaces_cfg = [
-        serde_json::json!({"event":"SessionStart","script":"resume-hook.sh","matcher":null,"timeout":null}),
-    ];
-    surfaces::converge(&mut hooks, &surfaces_cfg, &roots).unwrap();
-    assert_eq!(
-        hooks["SessionStart"][0]["hooks"][0]["command"],
-        "oms resume-hook"
-    );
-    assert!(!hooks.to_string().contains("python-entry"));
-    assert_eq!(
-        hooks["PreToolUse"][0]["hooks"],
-        serde_json::json!([
-            custom, {"type":"command","command":"oms main-write-guard-hook --custom"}
-        ])
-    );
-    assert_eq!(hooks["PreToolUse"][1]["hooks"][0], guard);
-    let retained = hooks["PreToolUse"].clone();
-    surfaces::remove(&mut hooks, &roots);
-    assert_eq!(hooks["PreToolUse"], retained);
-}
-
-#[test]
 fn syntax_guard_reports_json_errors_without_an_interpreter() {
     if !clean_env_child(
         "syntax_guard_reports_json_errors_without_an_interpreter",
@@ -1648,33 +1597,6 @@ fn harness_hook_pi_relay_hint_requires_an_adopted_repo() {
     assert_eq!(harness(&tmp, "relay", &payload), (0, String::new()));
     let (code, out, _) = hook(&tmp, "harness-hook", &["relay-hint"], b"{");
     assert_eq!((code, out.as_str()), (0, ""));
-}
-
-#[test]
-fn oms_root_needs_a_checkout_marker_beyond_the_marketplace_file() {
-    use oms_command_hooks::surfaces;
-    let tmp = TempDir::new("root");
-    let row = |root: &Path| {
-        // An existing entry file rules out the dead-wrapper path, leaving only is_oms_root.
-        fs::create_dir_all(root.join("scripts/lib")).unwrap();
-        fs::write(root.join("scripts/lib/python-entry.sh"), "").unwrap();
-        let cmd = format!(
-            "bash {0}/scripts/lib/python-entry.sh bash {0}/scripts/resume-hook.sh",
-            root.display()
-        );
-        surfaces::owned_script(&serde_json::json!({"type":"command","command":cmd}), &[])
-    };
-    let native = tmp.path().join("native");
-    fs::create_dir_all(native.join(".agents/plugins")).unwrap();
-    fs::write(native.join(".agents/plugins/marketplace.json"), "{}").unwrap();
-    assert_eq!(row(&native), None, "marketplace alone is not enough");
-    fs::create_dir_all(native.join("crates/oms")).unwrap();
-    fs::write(native.join("crates/oms/Cargo.toml"), "").unwrap();
-    assert_eq!(row(&native).as_deref(), Some("resume-hook.sh"));
-    let cargo_only = tmp.path().join("cargo-only");
-    fs::create_dir_all(cargo_only.join("crates/oms")).unwrap();
-    fs::write(cargo_only.join("crates/oms/Cargo.toml"), "").unwrap();
-    assert_eq!(row(&cargo_only), None, "Cargo.toml alone is not enough");
 }
 
 const PANEL_ENV: [(&str, &str); 4] = [

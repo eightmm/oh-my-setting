@@ -959,8 +959,14 @@ pub(crate) fn run_mode(
         resolve_repositories(options, cwd, env_room.as_deref(), default_main)?;
     if default_main
         && let Some(repo) = &repo_opt
-        && let Some(output) =
-            crate::native_panel::default_main(repo, cwd, source, options, services, stop)?
+        && let Some(output) = crate::native_panel::default_main(
+            repo,
+            exec_opt.as_deref().unwrap_or(cwd),
+            source,
+            options,
+            services,
+            stop,
+        )?
     {
         return Ok(output);
     }

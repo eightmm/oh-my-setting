@@ -807,11 +807,7 @@ fn account(args: &Args, ctx: &Context<'_>) -> Result<Output> {
             })
             .ok_or_else(|| error(format!("{label} account is not registered")))?;
         if claude {
-            for var in [
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-            ] {
+            for var in oms_scrub::provider_env::CLAUDE_CREDENTIALS {
                 if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
                     return Err(error(
                         "credential environment overrides the selected Claude account",
@@ -2084,30 +2080,6 @@ fn validate_receipt_links(
     }
     Ok(links)
 }
-const CODEX_LOGIN_OVERRIDES: &[&str] = &[
-    concat!("CODEX_API_", "KEY"),
-    concat!("CODEX_ACCESS_", "TOKEN"),
-    concat!("OPENAI_API_", "KEY"),
-    "OPENAI_BASE_URL",
-];
-const CLAUDE_LOGIN_OVERRIDES: &[&str] = &[
-    concat!("ANTHROPIC_API_", "KEY"),
-    concat!("ANTHROPIC_AUTH_", "TOKEN"),
-    concat!("CLAUDE_CODE_OAUTH_", "TOKEN"),
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-];
-fn login_overrides(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "codex" => CODEX_LOGIN_OVERRIDES,
-        "claude" => CLAUDE_LOGIN_OVERRIDES,
-        _ => &[],
-    }
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LoginTarget {
     provider: &'static str,
@@ -2252,7 +2224,11 @@ fn run_login_with(
         let spec = provider_account_spec(provider)?;
         command.env(spec.env, home_dir);
     }
-    for var in login_overrides(provider) {
+    for var in oms_scrub::provider_env::foreign(if provider == "antigravity" {
+        provider
+    } else {
+        ""
+    }) {
         command.env_remove(var);
     }
     // The child's own exit code is not evidence of sign-in; only the status check below is.
@@ -2552,7 +2528,7 @@ fn login_status_with_timeout(
     if let Some(path) = home {
         command.env(env, path);
     }
-    for var in login_overrides(provider) {
+    for var in oms_scrub::provider_env::foreign("") {
         command.env_remove(var);
     }
     run_login_status_command(command, binary, ctx.interrupted, timeout)

@@ -10,7 +10,6 @@ macro_rules! cached_regex {
     }};
 }
 
-pub mod assignment;
 mod bridge;
 mod common;
 mod config;
@@ -23,7 +22,6 @@ mod push;
 mod routing;
 mod shell;
 mod statusline;
-pub mod surfaces;
 mod syntax;
 mod trace;
 

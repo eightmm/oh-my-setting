@@ -4,7 +4,6 @@
       "name": "oms-ops",
       "source": "custom-skills/oms-ops",
       "enabled": true,
-      "reason": "Let agents maintain the oh-my-setting install, cleanup legacy links, and run doctors from chat.",
       "triggers": [
         "oh-my-setting",
         "설치 상태",
@@ -18,7 +17,6 @@
       "name": "oms-agent-harness",
       "source": "custom-skills/oms-agent-harness",
       "enabled": true,
-      "reason": "Share harness state, graph-guided project work, provider/model routing, independent review, and bounded write delegation.",
       "triggers": [
         "oms state",
         "oms panel status",
@@ -104,7 +102,6 @@
       "name": "oms-spec-interview",
       "source": "custom-skills/oms-spec-interview",
       "enabled": true,
-      "reason": "Interview and write a spec before coding unclear or broad requests.",
       "triggers": [
         "프로젝트 시작",
         "새 프로젝트",
@@ -126,7 +123,6 @@
       "name": "oms-trace",
       "source": "custom-skills/oms-trace",
       "enabled": true,
-      "reason": "Explain an observed failure or anomaly with competing hypotheses, ranked evidence, and a discriminating probe before changing code.",
       "triggers": [
         "원인 추적",
         "원인이 뭐",
@@ -144,7 +140,6 @@
       "source": "custom-skills/oms-slurm",
       "enabled": true,
       "requires": ["sinfo"],
-      "reason": "On Slurm machines, answer cluster questions from the private reference and run jobs through the harness tools instead of re-probing nodes every session.",
       "triggers": [
         "slurm",
         "sbatch",
@@ -166,7 +161,6 @@
       "source": "custom-skills/oms-gpu-workstation",
       "enabled": true,
       "requires": ["nvidia-smi"],
-      "reason": "On local GPU machines, check VRAM first, serialize runs through the tsp queue, and triage OOM systematically.",
       "triggers": [
         "nvidia-smi",
         "vram",
@@ -185,7 +179,6 @@
       "name": "oms-trust-boundary",
       "source": "custom-skills/oms-trust-boundary",
       "enabled": true,
-      "reason": "Review security-sensitive changes and explicit threat models with scoped trust boundaries and negative-path evidence.",
       "triggers": [
         "trust boundary",
         "threat model",
@@ -214,7 +207,6 @@
       "name": "oms-careful",
       "source": "custom-skills/oms-careful",
       "enabled": true,
-      "reason": "Opt into a careful collaboration mode that confirms understanding and plans before editing, explains reasoning and data flow, and separates facts from hedged inference with confidence levels.",
       "triggers": [
         "careful mode",
         "careful collaboration",

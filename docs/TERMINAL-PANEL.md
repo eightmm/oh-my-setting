@@ -22,8 +22,10 @@ It covers startup, navigation, role routing, results, recovery and the contracts
 - [Discussion and results](#discussion-and-results)
 - [Reference](#shared-work-rooms-and-the-graph), [contract and verification](#contract-and-verification), and [recovery](#salvaging-a-stopped-worker)
 
-Run `oms` in a terminal to open the control panel. Native Claude Code, Codex, Agy or Pi keeps
-the conversation pane. The OMS sidebar shows recorded sessions, tasks and peer activity.
+Run `oms` or `oms panel` in a terminal to choose one native CLI in the foreground.
+`OMS_PANEL_MAIN` preselects a harness. Standalone startup needs no tmux, Room or
+Plan. For the Board and a Room, request `oms panel --layout split`. The sections
+below on ownership, panes and switching apply to that explicit managed session.
 `oms --help` and bare `oms` with redirected input/output retain command help. The panel
 uses existing OMS state, authentication and front doors. Without `--repo`, the panel
 resolves the current Git top-level and refuses a non-repository with exit 3; explicit
@@ -51,7 +53,7 @@ never read.
 
 ## Quick start
 
-1. Run `oms panel` from a Git checkout in a foreground terminal with tmux. For a fresh Main, choose an installed harness by number or press Enter for the first choice. Only the selected harness starts. Main means the user-facing session that holds Room custody. It can edit and run checks directly. For a verified running Main, Enter selects **Continue current Main**. Choose the Board option to focus the existing Board. Press `s` there to switch a verified managed Codex Main. Linux hosts with process verification also support assisted Claude switching. Run `oms panel --reopen` in the existing window to restore its Board without the picker.
+1. From a Git checkout run `oms` for native work. For a tmux Board, use `oms panel --layout split` and choose an installed harness. Only that harness starts. In a verified live Room, Enter selects **Continue current Main**. Use `oms panel --reopen` in the existing window to restore its Board.
 2. A landscape tmux window puts the board and any docked peer pane on the left, with the Main session on the right. A portrait window stacks the board, optional peer pane and Main session in that order. See [Layout modes and resizing](#layout-modes-and-resizing).
 3. Weekly quota left sits directly below the Room title. Click the weekly line or press `w` for provider readings, sources and reset times. A dash means the Board has no verified reading. The header shows plan progress for work linked to the current Room.
 4. The control window's **Needs you** inbox lists failed or timed-out calls, calls or mains waiting for approval or input, unanswered broadcasts and patches awaiting admission. Select with arrows or a click; Enter opens the selected chat or result.
@@ -59,7 +61,8 @@ never read.
 6. At a main's exit prompt, `r` resumes or restarts in that pane and Enter closes the window. `F9` switches between chat and board; `F5` opens the control window, and from that window returns to the previous one; `F12` shows panel-wide keys.
 
 ```bash
-oms panel                                # choose a Main or continue the verified one
+oms                                      # one native session
+oms panel --layout split                 # start or continue a Room with its Board
 oms panel --repo . --launch codex         # start a Codex main
 oms panel --repo . --launch agy           # start a fresh Agy main
 oms panel --repo . --results              # read retained results
@@ -111,7 +114,7 @@ prefix is selected by role (for example, `B` for builder and `W` for worker).
 
 ## Starting the sole main
 
-Main is the session connected to the user and the Room. You can work there
+In a Room, Main is the session connected to the user. You can work there
 directly, including while a peer is busy. Only the selected CLI starts.
 OMS keeps a single Room owner for approvals, existing leases and recovery.
 Opening or switching sessions grants no additional publication rights.
@@ -747,7 +750,7 @@ with the selected Main and its Board, and records the checkout on the session.
 
 #### Default main selection
 
-Foreground `oms panel` opens a picker when the managed tmux path is active
+The explicit split Board opens a picker when the managed tmux path is active
 and `OMS_PANEL_MAIN` is unset. For a verified live Main, choice 1 and Enter
 both select **Continue current Main**. Choice 2 focuses the existing Board,
 where a verified managed Codex Main can switch with `s`. An eligible managed

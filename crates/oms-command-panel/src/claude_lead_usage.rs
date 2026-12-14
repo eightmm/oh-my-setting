@@ -10,18 +10,6 @@ use oms_panel_core::native::reference::process::Owner;
 
 pub(crate) const OBSERVATION_SWITCH: &str = "OMS_PANEL_CLAUDE_OBSERVATION";
 pub(crate) const AUTO_OBSERVATION_SWITCH: &str = "OMS_PANEL_CLAUDE_AUTO_OBSERVATION";
-pub(crate) const OBSERVATION_OVERRIDES: &[&str] = &[
-    concat!("ANTHROPIC_API_", "KEY"),
-    concat!("ANTHROPIC_AUTH_", "TOKEN"),
-    concat!("CLAUDE_CODE_OAUTH_", "TOKEN"),
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-];
-
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn claude_observation_identity(_: &std::path::Path, _: u32) -> Option<String> {
     None
@@ -280,7 +268,7 @@ pub(crate) mod linux {
             || env.split(|b| *b == 0).any(|entry| {
                 entry.iter().position(|b| *b == b'=').is_some_and(|pos| {
                     pos + 1 < entry.len()
-                        && super::OBSERVATION_OVERRIDES
+                        && oms_scrub::provider_env::CLAUDE
                             .iter()
                             .any(|key| key.as_bytes() == &entry[..pos])
                 })

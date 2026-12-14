@@ -1,20 +1,12 @@
 use crate::common::*;
 use crate::https::{HttpsResponse, HttpsTransport};
+use oms_context::rpc::{self, Frame};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub(crate) fn subscription_env(command: &mut Command) {
-    for name in [
-        concat!("OPENAI_API_", "KEY"),
-        concat!("CODEX_API_", "KEY"),
-        concat!("CODEX_ACCESS_", "TOKEN"),
-    ] {
-        command.env_remove(name);
-    }
-}
 struct Login {
     bearer: Vec<u8>,
     account: String,
@@ -40,7 +32,7 @@ impl Broker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        subscription_env(&mut command);
+        oms_scrub::provider_env::subscription_env(&mut command);
         let mut child = command.spawn()?;
         let input = child
             .stdin
@@ -63,7 +55,7 @@ impl Broker {
                     Ok(n) if n > 0 && n <= 1024 * 1024 => (),
                     _ => break,
                 }
-                let row = crate::common::json(&line);
+                let row = rpc::object(&line, 1024 * 1024);
                 line.fill(0);
                 match row {
                     Ok(row) if row.get("id").is_some() => {
@@ -109,15 +101,15 @@ impl Broker {
                 .rows
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|_| error("Codex authentication broker timed out or disconnected"))?;
-            if row["id"].as_u64() != Some(self.ident) {
-                continue;
+            if let Frame::Reply(id, reply) = rpc::classify(&row, true).map_err(error)?
+                && id.as_u64() == Some(self.ident)
+            {
+                return reply.cloned().map_err(|_| {
+                    error(format!(
+                        "Codex does not support the required authentication RPC: {method}"
+                    ))
+                });
             }
-            if row.get("error").is_some() {
-                return Err(error(format!(
-                    "Codex does not support the required authentication RPC: {method}"
-                )));
-            }
-            return Ok(row.get("result").cloned().unwrap_or_else(|| json!({})));
         }
     }
     pub fn login(&mut self, refresh: bool) -> Result<()> {
@@ -203,20 +195,30 @@ impl Broker {
         });
         Ok(())
     }
+    pub fn model_pages(&mut self) -> impl Iterator<Item = Result<Value>> + '_ {
+        let mut cursor = Some(Value::Null);
+        std::iter::from_fn(move || {
+            let current = cursor.take()?;
+            let page = self.call("model/list", json!({"cursor":current,"limit":100}));
+            if let Ok(page) = &page {
+                cursor = page
+                    .get("nextCursor")
+                    .filter(|v| !v.is_null() && *v != "")
+                    .cloned();
+            }
+            Some(page)
+        })
+        .take(20)
+    }
     pub fn model(&mut self, name: &str) -> Result<Value> {
-        let mut cursor = Value::Null;
-        for _ in 0..20 {
-            let page = self.call("model/list", json!({"cursor":cursor,"limit":100}))?;
+        for page in self.model_pages() {
+            let page = page?;
             if let Some(rows) = page["data"].as_array() {
                 for row in rows {
                     if row["model"] == name || row["id"] == name {
                         return Ok(row.clone());
                     }
                 }
-            }
-            cursor = page["nextCursor"].clone();
-            if cursor.is_null() || cursor == "" {
-                break;
             }
         }
         Err(error(format!(

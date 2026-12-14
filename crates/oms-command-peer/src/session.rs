@@ -971,6 +971,8 @@ pub(crate) fn run(tool: &str, argv: &[OsString], context: &Context<'_>) -> Resul
             })
             .collect();
         remove_environment.extend(account_remove);
+        remove_environment
+            .extend(oms_scrub::provider_env::foreign(&source.provider).map(OsString::from));
         let usage_repo = crate::usage::state_repository(&repo, &[])?;
         let pending = crate::admission::begin_interactive_with_executor(
             crate::admission::InteractiveRequest {
