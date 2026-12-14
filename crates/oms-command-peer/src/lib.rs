@@ -10,6 +10,7 @@ macro_rules! cached_regex {
     }};
 }
 
+pub mod acp;
 mod auto_consult;
 pub use auto_consult::collaboration;
 mod board;

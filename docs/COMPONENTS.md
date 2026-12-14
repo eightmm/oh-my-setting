@@ -1021,6 +1021,16 @@ worktree. Write is refused unless `ID` appears in
 delegation and patch gate. The adapter remains a trusted host executable, not
 an OS sandbox, and carries no landing, commit, push, or publication authority.
 
+`OMS_PROVIDER_ACP=antigravity` (same comma-list form; `agy` also matches)
+moves read-only Antigravity calls from the CLI print route to one Agent Client
+Protocol v1 stdio session (`agy acp --stdio --sandbox --disable-telemetry`)
+owned by the native reactor: one new session, one text prompt, offered
+`reject_once` for every permission request, and success only on `end_turn`.
+Write, resume, model or effort overrides, typed native output and Team
+channels are refused before launch, as is any other provider in the list.
+ACP v1 reports no invocation usage, so the receipt stays `unknown`. Unset, the
+CLI route is unchanged.
+
 The [terminal panel](TERMINAL-PANEL.md#additional-clis-and-adapters) reuses this
 registry for its read-only CLI inventory and explicit `--dispatch --to` routes.
 Installing an adapter does not require panel-specific provider code and does

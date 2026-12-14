@@ -15,6 +15,8 @@
 //! `install --star` has no native producer and is refused; and
 //! `incoming_lifecycle` needs the incoming revision already staged under
 //! `target/oms-native/<rev>/` (this adapter never builds it).
+#[path = "services_acp.rs"]
+mod acp;
 #[path = "services_incoming.rs"]
 mod incoming;
 #[path = "services_physical.rs"]
@@ -457,6 +459,23 @@ trait OwnedDuplexConsumer {
     fn issuance_stage(&self) -> team_requests::IssuanceStage {
         team_requests::IssuanceStage::Unavailable
     }
+    fn duplex_options(&self) -> oms_supervisor::process::DuplexOptions {
+        team_requests::options()
+    }
+    /// True when interruption is delivered through `tick` so the consumer can
+    /// ask its child to stop before the supervisor does.
+    fn defers_interrupt(&self) -> bool {
+        false
+    }
+    /// Once per supervisor turn while running; `Some` stops the child.
+    fn tick(
+        &mut self,
+        _reactor: &mut Reactor,
+        _job: oms_supervisor::process::JobId,
+        _interrupted: bool,
+    ) -> oms_command_peer::Result<Option<StopReason>> {
+        Ok(None)
+    }
     fn started(
         &mut self,
         reactor: &mut Reactor,
@@ -567,9 +586,9 @@ fn supervise_flags(
     request.cwd = Some(std::fs::canonicalize(job.cwd).map_err(|e| e.to_string())?);
     request.stdin = job.stdin;
     let mut channel = job.channel;
-    if channel.is_some() {
+    if let Some(channel) = &channel {
         request.stdin = None;
-        request.duplex = Some(team_requests::options());
+        request.duplex = Some(channel.duplex_options());
     }
     request.physical_call = job.physical_call;
     let mut remove_environment = job.remove_environment;
@@ -732,9 +751,28 @@ fn supervise_flags(
             heartbeat_failed |= out.0 != 0;
             beat = Instant::now();
         }
-        if interrupted.load(Ordering::Acquire) && !cancelling {
+        let deferred = !channel_failed && channel.as_ref().is_some_and(|c| c.defers_interrupt());
+        if interrupted.load(Ordering::Acquire) && !cancelling && !deferred {
             reactor.stop(id, job.cancel).map_err(|e| e.to_string())?;
             cancelling = true;
+        }
+        if let Some(channel) = &mut channel
+            && !channel_failed
+            && !cancelling
+        {
+            match channel.tick(&mut reactor, id, interrupted.load(Ordering::Acquire)) {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    reactor.stop(id, reason).map_err(|e| e.to_string())?;
+                    cancelling = true;
+                }
+                Err(_) => {
+                    channel_failed = true;
+                    reactor
+                        .stop(id, StopReason::SupervisorError)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
         }
         if let Some(channel) = &channel
             && !channel_failed
@@ -1263,6 +1301,20 @@ impl PeerProcessExecutor for CollabServices<'_> {
             stage.ineligible_call();
         }
         self.team_requests(input, binding, interrupted)
+    }
+    fn execute_acp(
+        &self,
+        input: Invocation,
+        binding: oms_command_peer::acp::LaunchBinding<'_>,
+        interrupted: &AtomicBool,
+    ) -> oms_command_peer::Result<Completed> {
+        #[cfg(target_os = "linux")]
+        if let Some(stage) = &self.protected_stage
+            && let Ok(mut stage) = stage.lock()
+        {
+            stage.ineligible_call();
+        }
+        self.acp(input, binding, interrupted)
     }
 
     fn with_physical_contract(

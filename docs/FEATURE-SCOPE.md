@@ -213,7 +213,7 @@ are separate proposals, not a bundled implementation commitment:
 
 | Proposed slice | Evidence needed before implementation |
 |---|---|
-| Duplex transport and ACP adapter | A named provider workflow that existing bounded CLI transport cannot serve |
+| Duplex transport and ACP adapter | First scope exists as opt-in `OMS_PROVIDER_ACP=antigravity` read calls; widening (write, resume, model selection, other agents) needs a named workflow the current scope cannot serve |
 | Live event observation | A reproducible failure that final output or retained transcript replay cannot diagnose in time |
 | Next-dispatch hold policy | A useful observer signal plus explicit owner policy, with no new stop or approval authority |
 | Per-call context attribution | A concrete context decision that existing manifests and usage receipts cannot answer |

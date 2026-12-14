@@ -909,17 +909,13 @@ struct ConsultExecution<'a> {
     observed: std::sync::Mutex<Option<ConsultLaunch>>,
 }
 
-impl process::Executor for ConsultExecution<'_> {
-    fn execute_provider(
+impl ConsultExecution<'_> {
+    fn observe(
         &self,
-        request: process::Invocation,
         identity: &oms_command_telemetry::store::usage::Identity,
-        direct: bool,
+        result: &Result<process::Completed>,
         interrupted: &AtomicBool,
-    ) -> Result<process::Completed> {
-        let result = self
-            .executor
-            .execute_provider(request, identity, direct, interrupted);
+    ) {
         let mut observed = self.observed.lock().unwrap();
         // A later overflow attempt cannot prove what happened in an earlier
         // unsupervised one under the same grant charge.
@@ -947,6 +943,33 @@ impl process::Executor for ConsultExecution<'_> {
                     }),
             );
         }
+    }
+}
+
+impl process::Executor for ConsultExecution<'_> {
+    fn execute_provider(
+        &self,
+        request: process::Invocation,
+        identity: &oms_command_telemetry::store::usage::Identity,
+        direct: bool,
+        interrupted: &AtomicBool,
+    ) -> Result<process::Completed> {
+        let result = self
+            .executor
+            .execute_provider(request, identity, direct, interrupted);
+        self.observe(identity, &result, interrupted);
+        result
+    }
+
+    fn execute_acp(
+        &self,
+        request: process::Invocation,
+        binding: crate::acp::LaunchBinding<'_>,
+        interrupted: &AtomicBool,
+    ) -> Result<process::Completed> {
+        let identity = binding.identity().clone();
+        let result = self.executor.execute_acp(request, binding, interrupted);
+        self.observe(&identity, &result, interrupted);
         result
     }
 

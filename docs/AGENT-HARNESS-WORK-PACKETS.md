@@ -4,7 +4,7 @@
 2026-11-23 main `051fd3ea`에서 다시 대조해 AH-05의 `tool_guard` 행과 AH-09의 MCP Room
 경로를 정정했다.
 상태: **명세 전용; 아래 패킷은 미구현·미측정**. 예외로 AH-05 1단계의 표 행은
-main `18920ced`의 `tool_guard`로 존재한다.
+main `18920ced`의 `tool_guard`로 존재하고, AH-04는 첫 범위만 구현됐다(6절).
 관련: [provider capability 표](../config/provider-capabilities.json),
 [provider routing과 custom adapter](../custom-skills/oms-agent-harness/references/provider-routing.md),
 [Team provider adapters](TEAM-ORCHESTRATION-ADAPTERS.md),
@@ -153,6 +153,12 @@ adapter golden contract는 수정 없이 통과한다.
 
 [RF-02](RESEARCH-FOLLOWUPS.md)의 계약을 그대로 사용한다. 이 패킷이 더하는 것은 대상
 선정과, RF-02 작성 이후 달라진 protocol 상태의 반영이다.
+
+**구현 상태 (2026-12-14):** 대상은 Antigravity(agy 1.5.30 `initialize` 응답 기준)이고
+workflow는 opt-in `OMS_PROVIDER_ACP`의 read-only `peer-ask` 호출이다. 새 session 하나,
+prompt 하나, Team request와 같은 Reactor duplex 경로로 구현했고 SDK crate는 쓰지 않았다.
+agy가 `sessionCapabilities.resume`을 광고하지만 재개, write, model·effort 선택, v2,
+HTTP는 범위 밖으로 남겨 실행 전에 거절한다. AH-01 등급 승격은 하지 않았다.
 
 - 대상은 현재 `exec-only`이면서 ACP agent 표면을 제공하는 CLI 하나로 정한다.
   선정 근거는 설치된 version의 `initialize` 응답이며 online 목록이 아니다.
