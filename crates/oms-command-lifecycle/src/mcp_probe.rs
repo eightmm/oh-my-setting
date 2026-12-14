@@ -11,6 +11,12 @@ use std::{
 };
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Peer {
+    Mcp,
+    Codex,
+    Acp,
+}
 struct Session<'a> {
     child: Child,
     input: ChildStdin,
@@ -20,7 +26,7 @@ struct Session<'a> {
     deadline: Instant,
     flag: &'a AtomicBool,
     label: &'static str,
-    answers_ping: bool,
+    peer: Peer,
 }
 impl Drop for Session<'_> {
     fn drop(&mut self) {
@@ -35,10 +41,15 @@ impl<'a> Session<'a> {
     /// Starts one newline JSON-RPC peer; its stderr is discarded because it may hold account details.
     fn start(
         mut command: Command,
-        label: &'static str,
+        peer: Peer,
         bound: Duration,
         flag: &'a AtomicBool,
     ) -> Result<Self> {
+        let label = match peer {
+            Peer::Mcp => "MCP server",
+            Peer::Codex => "Codex app-server",
+            Peer::Acp => "ACP agent",
+        };
         command
             .process_group(0)
             .stdin(Stdio::piped())
@@ -61,7 +72,7 @@ impl<'a> Session<'a> {
             deadline: Instant::now() + bound,
             flag,
             label,
-            answers_ping: false,
+            peer,
         };
         for fd in [
             &io.input as &dyn std::os::fd::AsFd,
@@ -111,10 +122,14 @@ impl<'a> Session<'a> {
             if let Some(n) = self.buffer.iter().position(|b| *b == b'\n') {
                 let raw = self.buffer.drain(..=n).collect::<Vec<_>>();
                 let Ok(value) = r::parse(&raw) else { continue };
+                // The Codex app-server dialect may omit the JSON-RPC marker.
+                if self.peer == Peer::Acp && value["jsonrpc"] != "2.0" {
+                    return r::fail("invalid ACP JSON-RPC version");
+                }
                 if value.get("method").is_some() {
                     // A peer request still needs a response; this client implements none but MCP ping.
                     if let Some(peer) = value.get("id").filter(|v| v.is_string() || v.is_number()) {
-                        let pong = self.answers_ping && value["method"] == "ping";
+                        let pong = self.peer == Peer::Mcp && value["method"] == "ping";
                         self.send(if pong {
                             json!({"jsonrpc":"2.0","id":peer,"result":{}})
                         } else {
@@ -222,14 +237,7 @@ pub(crate) fn run(spec: &Value, cwd: &Path, flag: &AtomicBool) -> Result<Value> 
             .clamp(1.0, 120.0),
         Err(_) => 15.0,
     };
-    let mut io = Session::start(
-        command,
-        "MCP server",
-        Duration::from_secs_f64(seconds),
-        flag,
-    )?;
-    // MCP lets the server ping at any time and requires an empty result; ACP defines no ping.
-    io.answers_ping = true;
+    let mut io = Session::start(command, Peer::Mcp, Duration::from_secs_f64(seconds), flag)?;
     io.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"oms-doctor-mcp-probe","version":"1"}}}))?;
     io.reply(1)?;
     io.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
@@ -276,7 +284,7 @@ pub(crate) fn run(spec: &Value, cwd: &Path, flag: &AtomicBool) -> Result<Value> 
 pub(crate) fn codex_models(binary: &Path, cwd: &Path, flag: &AtomicBool) -> Result<Value> {
     let mut command = Command::new(binary);
     command.arg("app-server").current_dir(cwd);
-    let mut io = Session::start(command, "Codex app-server", Duration::from_secs(40), flag)?;
+    let mut io = Session::start(command, Peer::Codex, Duration::from_secs(40), flag)?;
     io.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"oh-my-setting","title":"oh-my-setting","version":"1"}}}))?;
     io.reply(1)?;
     io.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
@@ -347,7 +355,7 @@ pub(crate) fn acp_initialize(
             command.env(key, v);
         }
     }
-    let mut io = Session::start(command, "ACP agent", bound, flag)?;
+    let mut io = Session::start(command, Peer::Acp, bound, flag)?;
     io.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"oms-doctor-acp-probe","version":"1"}}}))?;
     let result = io.reply(1)?;
     let version = result["protocolVersion"]
@@ -358,7 +366,8 @@ pub(crate) fn acp_initialize(
             "ACP agent selected protocol version {version}; this probe supports only version 1"
         ));
     }
-    // Fields are as the agent reported them; null means not reported, and schema defaults are not filled in.
+    // Do not echo extension metadata, login commands or environment hints in a
+    // diagnostic. Preserve the distinction between unreported and empty fields.
     let field = |key: &str, valid: fn(&Value) -> bool| match result.get(key) {
         None => Ok(Value::Null),
         Some(v) if valid(v) => Ok(v.clone()),
@@ -367,13 +376,36 @@ pub(crate) fn acp_initialize(
             format!("ACP initialize response has invalid {key}"),
         )),
     };
+    fn capabilities(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                map.remove("_meta");
+                map.values_mut().for_each(capabilities);
+            }
+            Value::Array(array) => array.iter_mut().for_each(capabilities),
+            _ => {}
+        }
+    }
+    let mut agent = field("agentInfo", |v| {
+        v.is_null() || (v["name"].is_string() && v["version"].is_string())
+    })?;
+    if let Some(info) = agent.as_object_mut() {
+        info.retain(|k, v| matches!(k.as_str(), "name" | "version" | "title") && v.is_string());
+    }
+    let mut methods = field("authMethods", Value::is_array)?;
+    if let Some(methods) = methods.as_array_mut() {
+        for method in methods {
+            let Some(fields) = method.as_object_mut() else {
+                return r::fail("invalid ACP authentication method");
+            };
+            fields.retain(|k, v| matches!(k.as_str(), "id" | "type" | "name") && v.is_string());
+        }
+    }
+    let mut supported = field("agentCapabilities", Value::is_object)?;
+    capabilities(&mut supported);
     Ok(json!({
         "protocolVersion":version,
-        "reported":{
-            "agentCapabilities":field("agentCapabilities", Value::is_object)?,
-            "authMethods":field("authMethods", Value::is_array)?,
-            "agentInfo":field("agentInfo", |v| v.is_null() || v.is_object())?,
-        },
+        "reported":{"agentCapabilities":supported,"authMethods":methods,"agentInfo":agent},
     }))
 }
 

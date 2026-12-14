@@ -400,9 +400,14 @@ mod tests {
 
     #[test]
     fn trace_inherits_only_valid_stored_fields() {
-        let (id, span) = ("1".repeat(32), "2".repeat(16));
+        // Invalid rows may fall back to OMS_TRACEPARENT. Keep this fixture distinct.
+        let mut id = "1".repeat(32);
+        let span = "2".repeat(16);
+        let raw = std::env::var("OMS_TRACEPARENT").unwrap_or_default();
+        if oms_context::trace::parse_traceparent(&raw).is_some_and(|parent| parent.trace_id == id) {
+            id = "4".repeat(32);
+        }
         let base = object([("trace_id", string(&id)), ("span_id", string(&span))]);
-        // Invalid rows fall back to OMS_TRACEPARENT, assumed not to carry these fixture ids.
         for (key, value, valid) in [
             ("parent_span_id", None, true),
             ("parent_span_id", Some(string("3".repeat(16))), true),

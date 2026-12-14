@@ -66,8 +66,11 @@ under `POST /intake/<source>` without adding new top-level verbs or aliases.
   accepted on `argv` or logged. Subprocess `curl` calls receive HTTP auth headers via an exclusive
   `0600` file inside a verified `0700` temporary directory. Each call skips `.curlrc` (`-q`),
   allows only the endpoint's accepted scheme (`--proto =https`, or `=http` for a loopback URL),
-  and requires TLS 1.2 or later (`--tlsv1.2`). Loopback http calls ignore proxy environment
-  variables (`--noproxy '*'`); https calls still honor them, and CA bundle variables still apply.
+  and requires TLS 1.2 or later (`--tlsv1.2`) for HTTPS. Loopback HTTP calls ignore proxy environment
+  variables (`--noproxy '*'`). For `http://localhost`, OMS pins the endpoint port (default 80) to
+  `127.0.0.1` and `::1` with [curl --resolve](https://curl.se/libcurl/c/CURLOPT_RESOLVE.html)
+  (multiple addresses supported since curl 7.59.0), preserving the original `Host` header.
+  HTTPS calls still honor proxy and CA bundle variables.
 
 ## Linear adapter (`--source linear`)
 

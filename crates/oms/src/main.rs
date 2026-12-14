@@ -1349,6 +1349,17 @@ fn check_python_syntax_with_state(
 
 const MCP_HANDOFF_ENV: &str = "OMS_MCP_HANDOFF";
 
+// Older builds sent the default even to uninitialized clients. Such a hint
+// restores the same default without opting a client into notifications.
+fn mcp_resume_hint(value: &str, pid: u32) -> Option<&str> {
+    let (owner, protocol) = value.split_once(':')?;
+    (owner.parse() == Ok(pid)).then_some(match protocol {
+        "2025-06-18" => "",
+        "initialized:2025-06-18" => "2025-06-18",
+        other => other,
+    })
+}
+
 /// Replace this MCP server with the installed build on the same pid and
 /// stdio, carrying the protocol negotiated through `initialize` (empty when
 /// none was, so the new build announces no list changes). Returns only when
@@ -1367,6 +1378,10 @@ fn mcp_handoff(source: &Path, protocol: &str) -> String {
     if current.is_ok_and(|exe| exe == target) {
         return "already the installed build".into();
     }
+    let protocol = match protocol {
+        "2025-06-18" => "initialized:2025-06-18",
+        other => other,
+    };
     // Same argv as the front door, so doctor and later sweeps recognize it.
     let err = std::process::Command::new(&target)
         .arg("--oms-dispatch")
@@ -1891,10 +1906,9 @@ fn dispatch_owned(
         let mut writer = std::io::stdout();
         // A handoff exec keeps this pid, so a value naming another pid was
         // inherited by a nested server and is ignored.
-        let mut resumed = std::env::var(MCP_HANDOFF_ENV).ok().and_then(|value| {
-            let (pid, protocol) = value.split_once(':')?;
-            (pid.parse() == Ok(std::process::id())).then(|| protocol.to_owned())
-        });
+        let mut resumed = std::env::var(MCP_HANDOFF_ENV)
+            .ok()
+            .and_then(|value| mcp_resume_hint(&value, std::process::id()).map(str::to_owned));
         let mut announce = resumed.is_some();
         loop {
             let served = oms_mcp_server::Server::with_executor(
@@ -2408,6 +2422,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mcp_handoff_does_not_infer_initialize_from_an_old_default() {
+        assert_eq!(mcp_resume_hint("42:2025-06-18", 42), Some(""));
+        assert_eq!(
+            mcp_resume_hint("42:initialized:2025-06-18", 42),
+            Some("2025-06-18")
+        );
+        assert_eq!(mcp_resume_hint("42:2025-03-26", 42), Some("2025-03-26"));
+        assert_eq!(mcp_resume_hint("42:2025-03-26", 43), None);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn forwarded_identity_must_match_running_executable() {

@@ -30,6 +30,7 @@ static REQUEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 enum EndpointScheme {
     Https,
     LoopbackHttp,
+    LocalhostHttp(u16),
 }
 
 #[derive(Clone, Debug)]
@@ -72,15 +73,11 @@ impl EndpointUrl {
         }
         if let Some(rest) = raw.strip_prefix("http://") {
             let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-            if authority.is_empty() || authority.contains('@') || !is_loopback_authority(authority)
-            {
-                return Err(
-                    "intake API URL over http is accepted only for loopback addresses".into(),
-                );
-            }
+            let scheme = loopback_http(authority)
+                .ok_or("intake API URL over http is accepted only for loopback addresses")?;
             return Ok(Self {
                 url: raw.to_owned(),
-                scheme: EndpointScheme::LoopbackHttp,
+                scheme,
             });
         }
         Err("intake API URL must use https or loopback http".into())
@@ -92,41 +89,40 @@ impl EndpointUrl {
 
     /// curl options pinning the transfer to the accepted scheme. Loopback http also ignores
     /// ambient proxy variables, which would otherwise carry the cleartext bearer header off-host.
-    pub(crate) fn curl_transport_args(&self) -> &'static [&'static str] {
-        match self.scheme {
-            EndpointScheme::Https => &["--proto", "=https"],
-            EndpointScheme::LoopbackHttp => &["--proto", "=http", "--noproxy", "*"],
+    fn configure_transport(&self, cmd: &mut Command) {
+        if self.scheme == EndpointScheme::Https {
+            cmd.args(["--proto", "=https"]);
+            return;
+        }
+        cmd.args(["--proto", "=http", "--noproxy", "*"]);
+        if let EndpointScheme::LocalhostHttp(port) = self.scheme {
+            // Before curl 7.77, localhost used the system resolver. Keep the URL and Host intact.
+            cmd.arg("--resolve")
+                .arg(format!("localhost:{port}:127.0.0.1,[::1]"));
         }
     }
 }
 
-fn is_loopback_authority(authority: &str) -> bool {
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((ip_part, rest)) = bracketed.split_once(']') else {
-            return false;
-        };
-        if !rest.is_empty() && !rest.strip_prefix(':').is_some_and(valid_port) {
-            return false;
+fn loopback_http(authority: &str) -> Option<EndpointScheme> {
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, p)) if !authority.ends_with(']') => {
+            (host, p.parse::<u16>().ok().filter(|p| *p > 0)?)
         }
-        return ip_part.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
-    }
-    let (host, port_opt) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
+        _ => (authority, 80),
     };
-    if let Some(p) = port_opt
-        && !valid_port(p)
-    {
-        return false;
-    }
     if host.eq_ignore_ascii_case("localhost") {
-        return true;
+        return Some(EndpointScheme::LocalhostHttp(port));
     }
-    host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
-}
-
-fn valid_port(port: &str) -> bool {
-    port.parse::<u16>().is_ok_and(|p| p > 0)
+    let local = if let Some(bracketed) = host.strip_prefix('[') {
+        bracketed
+            .strip_suffix(']')?
+            .parse::<Ipv6Addr>()
+            .ok()?
+            .is_loopback()
+    } else {
+        host.parse::<Ipv4Addr>().ok()?.is_loopback()
+    };
+    local.then_some(EndpointScheme::LoopbackHttp)
 }
 
 struct RequestTempDir {
@@ -728,9 +724,9 @@ pub fn post_json_bearer(
         "-sS".into(),
         "--max-time".into(),
         format!("{secs:.2}").into(),
-    ])
-    .args(endpoint.curl_transport_args())
-    .args([
+    ]);
+    endpoint.configure_transport(&mut cmd);
+    cmd.args([
         std::ffi::OsString::from("--tlsv1.2"),
         "-X".into(),
         "POST".into(),
@@ -786,4 +782,40 @@ pub fn post_json_bearer(
 
     serde_json::from_str::<Value>(json_part.trim())
         .map_err(|_| TransportError::OutcomeUnknown("external API returned invalid JSON".into()))
+}
+
+#[test]
+fn only_plain_localhost_needs_a_resolver_override() {
+    let args = |url| {
+        let mut cmd = Command::new("curl");
+        EndpointUrl::parse(url)
+            .unwrap()
+            .configure_transport(&mut cmd);
+        cmd.get_args()
+            .map(std::ffi::OsStr::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        args("http://LOCALHOST?query"),
+        [
+            "--proto",
+            "=http",
+            "--noproxy",
+            "*",
+            "--resolve",
+            "localhost:80:127.0.0.1,[::1]"
+        ]
+    );
+    for url in ["http://[::1]", "http://[::1]:8080", "http://127.0.0.2:8080"] {
+        assert_eq!(args(url), ["--proto", "=http", "--noproxy", "*"]);
+    }
+    assert_eq!(args("https://localhost:443"), ["--proto", "=https"]);
+    for url in [
+        "http://localhost:0",
+        "http://[::1]:65536",
+        "http://localhost@other",
+        "http://[::2]",
+    ] {
+        assert!(EndpointUrl::parse(url).is_err(), "{url}");
+    }
 }

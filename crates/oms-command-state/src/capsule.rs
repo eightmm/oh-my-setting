@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-pub(crate) const HELP: &str = "Usage: oms run capsule run [--note TEXT] [--config PATH]... [--output PATH]... [--seed N]... [--data NAME]... [--metrics PATH] [--no-ledger] [--ledger PATH] -- COMMAND...\n       oms run capsule list [N] [--json]\n       oms run capsule show ID [--ro-crate]\n       oms run capsule reproduce|verify ID\n       oms run capsule whence FILE\nCapsules are local provenance, never reproduction evidence. Commands execute once.\n--ro-crate prints RO-Crate 1.3 metadata (Process Run Crate 0.6) for the bundle; save it as ro-crate-metadata.json in the bundle directory (.oms/runs/ID/ by default).\n";
+pub(crate) const HELP: &str = "Usage: oms run capsule run [--note TEXT] [--config PATH]... [--output PATH]... [--seed N]... [--data NAME]... [--metrics PATH] [--no-ledger] [--ledger PATH] -- COMMAND...\n       oms run capsule list [N] [--json]\n       oms run capsule show ID [--ro-crate]\n       oms run capsule reproduce|verify ID\n       oms run capsule whence FILE\nCapsules are local provenance, never reproduction evidence. Commands execute once.\n--ro-crate prints RO-Crate 1.3 metadata (Process Run Crate 0.6 when the executable and exit code are recorded). Save it as ro-crate-metadata.json in the bundle directory (.oms/runs/ID/ by default).\n";
 
 pub(crate) fn directory(ctx: &Context<'_>) -> std::path::PathBuf {
     std::env::var_os("OMS_RUNS_DIR")
@@ -1164,15 +1164,8 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
         ("@id", string(&action_id)),
         ("@type", string("CreateAction")),
         ("name", string(format!("Capsule run {id}"))),
-        ("instrument", reference("#source")),
         ("startTime", string(ts)),
     ]);
-    if let Ok(command) = cap.get("command").strings()
-        && !command.is_empty()
-    {
-        let argv = command.into_iter().map(quote).collect::<Vec<_>>();
-        action.set("description", string(argv.join(" ")))?;
-    }
     if let Some(end) = cap
         .get("result")
         .get("duration_s")
@@ -1184,15 +1177,6 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
         .and_then(|end| timestamp(end).ok())
     {
         action.set("endTime", string(end))?;
-    }
-    let mut source = object([
-        ("@id", string("#source")),
-        ("@type", string("SoftwareSourceCode")),
-        ("name", string("Project source tree")),
-    ]);
-    let commit = cap.get("git").text("commit_full");
-    if !["", "none", "no-commit"].contains(&commit) {
-        source.set("version", string(commit))?;
     }
     let note = cap.text("note");
     let mut root = object([
@@ -1212,35 +1196,57 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
             "license",
             string("No license was recorded; reuse terms are unknown."),
         ),
-        ("conformsTo", reference(PROCESS_RUN_CRATE)),
         ("mentions", reference(&action_id)),
     ]);
-    if let Some(value) = references(&parts) {
-        root.set("hasPart", value)?;
+    // Consumers of the process profile may assume success without a status.
+    // Retain the base graph when either the instrument or outcome is unknown.
+    let exit = cap.get("result").get("exit").int().ok();
+    if let Ok(command) = cap.get("command").strings()
+        && let Some(program) = command.first().filter(|s| !s.trim().is_empty())
+    {
+        action.set("instrument", reference("#program"))?;
+        entities.push(object([
+            ("@id", string("#program")),
+            ("@type", string("SoftwareApplication")),
+            ("name", string(program)),
+        ]));
+        let argv = command.into_iter().map(quote).collect::<Vec<_>>();
+        action.set("description", string(argv.join(" ")))?;
     }
-    let mut graph = vec![
-        object([
-            ("@id", string("ro-crate-metadata.json")),
-            ("@type", string("CreativeWork")),
-            ("about", reference("./")),
-            ("conformsTo", reference(RO_CRATE_SPEC)),
-        ]),
-        root,
-        object([
+    if exit.is_some() && action.opt("instrument").is_some() {
+        root.set("conformsTo", reference(PROCESS_RUN_CRATE))?;
+        entities.push(object([
             ("@id", string(PROCESS_RUN_CRATE)),
             ("@type", json::list(["CreativeWork", "Profile"])),
             ("name", string("Process Run Crate")),
             ("version", string("0.6")),
-        ]),
-        source,
-    ];
+        ]));
+    }
+    // HEAD identifies the project baseline even if the command was external
+    // or the working tree had uncommitted changes.
+    let commit = cap.get("git").text("commit_full");
+    if json::hex(commit, 40) || json::hex(commit, 64) {
+        root.set(
+            "mentions",
+            Value::Array(vec![reference(&action_id), reference("#source")]),
+        )?;
+        entities.push(object([
+            ("@id", string("#source")),
+            ("@type", string("SoftwareSourceCode")),
+            ("name", string("Project source at the recorded Git commit")),
+            ("version", string(commit)),
+        ]));
+    }
+    if let Some(value) = references(&parts) {
+        root.set("hasPart", value)?;
+    }
     if let Some(value) = references(&inputs) {
         action.set("object", value)?;
     }
     if let Some(value) = references(&outputs) {
         action.set("result", value)?;
     }
-    if let Ok(code) = cap.get("result").get("exit").int() {
+    if let Some(code) = exit {
         let status = if code == 0 { "Completed" } else { "Failed" };
         action.set(
             "actionStatus",
@@ -1250,7 +1256,16 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
             action.set("error", string(format!("exit status {code}")))?;
         }
     }
-    graph.push(action);
+    let mut graph = vec![
+        object([
+            ("@id", string("ro-crate-metadata.json")),
+            ("@type", string("CreativeWork")),
+            ("about", reference("./")),
+            ("conformsTo", reference(RO_CRATE_SPEC)),
+        ]),
+        root,
+        action,
+    ];
     graph.extend(entities);
     graph.extend(extras);
     Ok(object([
@@ -1364,7 +1379,7 @@ mod tests {
         );
         assert_eq!(
             root.get("mentions"),
-            &reference("#capsule-20261214T010203Z-0123456789ab")
+            &refs(&["#capsule-20261214T010203Z-0123456789ab", "#source"])
         );
         let profile = at("https://w3id.org/ro/wfrun/process/0.6");
         assert_eq!(
@@ -1409,7 +1424,11 @@ mod tests {
         );
         assert_eq!(action.text("startTime"), "2026-12-14T01:02:03Z");
         assert_eq!(action.text("endTime"), "2026-12-14T02:04:08Z");
-        let source = at(action.get("instrument").text("@id"));
+        let program = at(action.get("instrument").text("@id"));
+        assert_eq!(program.text("@type"), "SoftwareApplication");
+        assert_eq!(program.text("name"), "python");
+        assert!(program.opt("version").is_none() && program.opt("softwareVersion").is_none());
+        let source = at("#source");
         assert_eq!(source.text("@type"), "SoftwareSourceCode");
         assert_eq!(source.text("version"), "b".repeat(40));
         assert!(action.opt("agent").is_none() && entity(&out, "#agent").is_none());
@@ -1443,7 +1462,7 @@ mod tests {
         assert_eq!(root.get("hasPart"), &reference("capsule.json"));
         assert!(!root.text("description").is_empty());
         let action = entity(&out, "#capsule-x1").unwrap();
-        for key in ["endTime", "object", "result", "description"] {
+        for key in ["endTime", "object", "result", "description", "instrument"] {
             assert!(action.opt(key).is_none(), "unrecorded {key} was emitted");
         }
         assert_eq!(
@@ -1451,7 +1470,32 @@ mod tests {
             &reference("http://schema.org/FailedActionStatus")
         );
         assert_eq!(action.text("error"), "exit status 2");
-        assert!(entity(&out, "#source").unwrap().opt("version").is_none());
+        assert!(root.opt("conformsTo").is_none() && entity(&out, PROCESS_RUN_CRATE).is_none());
+        assert!(entity(&out, "#source").is_none() && entity(&out, "#program").is_none());
+        assert_eq!(root.get("mentions"), &reference("#capsule-x1"));
+
+        let mut external = sparse.clone();
+        external
+            .set("command", json::list(["/bin/bash", "-c", "exit 2"]))
+            .unwrap();
+        let out = ro_crate(&external, "", &[]).unwrap();
+        assert_eq!(entity(&out, "#program").unwrap().text("name"), "/bin/bash");
+        assert!(entity(&out, "#source").is_none());
+        assert_eq!(
+            entity(&out, "./").unwrap().get("conformsTo"),
+            &reference(PROCESS_RUN_CRATE)
+        );
+
+        external.remove("result");
+        let out = ro_crate(&external, "", &[]).unwrap();
+        assert!(entity(&out, "./").unwrap().opt("conformsTo").is_none());
+        assert!(
+            entity(&out, "#capsule-x1")
+                .unwrap()
+                .opt("actionStatus")
+                .is_none()
+        );
+        assert_eq!(entity(&out, "#program").unwrap().text("name"), "/bin/bash");
 
         let mut undated = sparse.clone();
         undated.remove("ts");
@@ -1513,14 +1557,13 @@ mod tests {
             std::env::var_os("OMS_RUNS_DIR").is_none_or(|v| v.is_empty()),
             "unset OMS_RUNS_DIR to run this test"
         );
-        let root = std::env::temp_dir().join(format!(
-            "oms-capsule-ro-crate-{}-{}",
-            std::process::id(),
-            crate::epoch()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        // open_data refuses symlinked path components, so use the canonical path.
-        let scratch = Scratch(root.canonicalize().unwrap());
+        // Canonicalize the parent for open_data and only clean up a new directory.
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(crate::random_id("oms-capsule-ro-crate-").unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let scratch = Scratch(root);
         let root = &scratch.0;
         let interrupted = AtomicBool::new(false);
         let ctx = Context {

@@ -109,6 +109,17 @@ fn assert_curl_spy_clean(redacted: &[&str]) -> Vec<String> {
             (usize::from(loopback_http), loopback_http),
             "only loopback http calls may pass --noproxy '*' ({url}):\n{call}"
         );
+        if let Some(rest) = url.strip_prefix("http://localhost:") {
+            let port = rest.split_once('/').unwrap().0;
+            assert!(
+                call.contains(&format!(
+                    "ARG:--resolve\nARG:localhost:{port}:127.0.0.1,[::1]\n"
+                )),
+                "localhost must resolve to loopback on both address families:\n{call}"
+            );
+        } else {
+            assert!(!call.contains("ARG:--resolve\n"), "{call}");
+        }
         urls.push(url.to_owned());
     }
     urls
@@ -327,6 +338,7 @@ fn shell_single_quote(p: &Path) -> String {
 #[derive(Clone, Debug)]
 struct RecordedGraphqlCall {
     auth_header: Option<String>,
+    host: Option<String>,
     body: Value,
 }
 
@@ -459,6 +471,7 @@ fn handle_fake_graphql_conn(stream: &mut TcpStream, state: &Arc<Mutex<FakeGraphq
     let headers_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let mut content_len = 0usize;
     let mut auth_header = None;
+    let mut host = None;
     let auth_name = concat!("author", "ization");
     for line in headers_str.split("\r\n").skip(1) {
         if let Some((k, v)) = line.split_once(':') {
@@ -466,6 +479,8 @@ fn handle_fake_graphql_conn(stream: &mut TcpStream, state: &Arc<Mutex<FakeGraphq
                 content_len = v.trim().parse().unwrap_or(0);
             } else if k.trim().eq_ignore_ascii_case(auth_name) {
                 auth_header = Some(v.trim().to_owned());
+            } else if k.trim().eq_ignore_ascii_case("host") {
+                host = Some(v.trim().to_owned());
             }
         }
     }
@@ -484,6 +499,7 @@ fn handle_fake_graphql_conn(stream: &mut TcpStream, state: &Arc<Mutex<FakeGraphq
         let mut st = state.lock().expect("lock fake state");
         st.calls.push(RecordedGraphqlCall {
             auth_header,
+            host,
             body: parsed.clone(),
         });
         if query_str.contains("agentSessionUpdate") {
@@ -1393,7 +1409,9 @@ fn reply_contract_inner(ws: &TempWorkspace) {
     assert_eq!(curl_spy_log().matches("CALL\n").count(), calls_before);
 
     // 3. Retry with identical inputs against live fake API -> query (absent) -> create -> confirmed!
-    let confirmed_json = run_reply_ok(&api.url(), "response", &clean_file, origin_mid);
+    let localhost = format!("localhost:{}", api.addr.port());
+    let local_url = format!("http://{localhost}/graphql");
+    let confirmed_json = run_reply_ok(&local_url, "response", &clean_file, origin_mid);
     assert_eq!(confirmed_json["state"], "confirmed");
     assert_eq!(confirmed_json["delivery_id"], derived_id);
     assert_eq!(
@@ -1402,6 +1420,11 @@ fn reply_contract_inner(ws: &TempWorkspace) {
     );
     let (calls, queries, creates) = api.snapshot();
     assert_eq!((queries, creates), (1, 1));
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.host.as_deref() == Some(localhost.as_str()))
+    );
     let expected_auth = format!("{}{acc_val}", concat!("Bear", "er "));
     assert!(
         calls
@@ -1479,6 +1502,7 @@ fn reply_contract_inner(ws: &TempWorkspace) {
     // 6. Verify child curl argv passed `-q` first, matched `--proto` to the URL scheme, set the
     //    TLS floor, bypassed proxies only for loopback http and never held the access credential.
     let urls = assert_curl_spy_clean(&[&acc_val]);
+    assert!(urls.contains(&local_url));
     assert!(urls.iter().any(|u| u.starts_with("https://")), "{urls:?}");
     assert!(urls.iter().any(|u| u.starts_with("http://")), "{urls:?}");
 

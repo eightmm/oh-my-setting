@@ -3564,7 +3564,7 @@ mod tests {
 
         let (dir, out, _) = fixture(
             "ok",
-            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[{"id":"fixture-login","name":"Fixture"}],"agentInfo":{"name":"fixture-agent","version":"9"}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"_meta":{"data":true}},"authMethods":[{"id":"fixture-login","name":"Fixture","args":["private"]}],"agentInfo":{"name":"fixture-agent","version":"9","_meta":{"data":true}}}}"#,
         );
         assert_eq!(
             out.unwrap(),
@@ -3608,6 +3608,19 @@ mod tests {
             out.unwrap(),
             json!({"protocolVersion":1,"reported":{"agentCapabilities":null,"authMethods":null,"agentInfo":null}})
         );
+        for (name, response) in [
+            ("no_rpc", r#"{"id":1,"result":{"protocolVersion":1}}"#),
+            (
+                "wrong_rpc",
+                r#"{"jsonrpc":"1.0","id":1,"result":{"protocolVersion":1}}"#,
+            ),
+            (
+                "no_version",
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"invalid"}}}"#,
+            ),
+        ] {
+            assert!(fixture(name, response).1.is_err(), "{name}");
+        }
         let (_, out, _) = fixture(
             "version",
             r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2}}"#,
@@ -3649,7 +3662,7 @@ mod tests {
                 ("protocolVersion", json!(1)),
                 (
                     "reported",
-                    json!({"agentCapabilities":null,"authMethods":null,"agentInfo":{"name":"fixture-agent"}}),
+                    json!({"agentCapabilities":null,"authMethods":null,"agentInfo":{"name":"fixture-agent","version":"9"}}),
                 ),
             ] {
                 assert_eq!(row[key], want, "{key}");
@@ -3664,7 +3677,7 @@ mod tests {
         fake_acp_agent(
             &bin,
             "agy",
-            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"fixture-agent"}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"fixture-agent","version":"9"}}}"#,
         );
         let mut path = bin.clone().into_os_string();
         path.push(":/usr/bin:/bin");
