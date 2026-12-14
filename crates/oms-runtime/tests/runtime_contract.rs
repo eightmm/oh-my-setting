@@ -2576,6 +2576,133 @@ fn matched_observation(mut receipt: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
+    if child_test("matched_native_collaboration_replays_long_mock_sessions_without_writes") {
+        return;
+    }
+    use oms_runtime::value::{from_serde, sha};
+    use serde_json::json;
+
+    let f = Fixture::new();
+    let contract = include_str!("../../../docs/examples/native-collaboration.json");
+    let spec: serde_json::Value = serde_json::from_str(contract).unwrap();
+    let raw = from_serde(&spec).unwrap();
+    let contract = oms_runtime::experiment::validate(&raw).unwrap();
+    let digest = contract.text("contract_digest");
+    let mock = |arm: &str, seed: u8| {
+        let peers = matches!(arm, "C" | "D");
+        let adaptive = arm == "D";
+        let mut record = json!({
+            "contract_digest":digest, "arm":arm,"seed":seed,"run_id":format!("mock-{arm}-{seed}"),
+            "source":"mock", "features":{"session":arm != "A", "peer":peers, "observer":adaptive},
+            "controls":{
+                "task_digest":sha("Repair stale cache invalidation and add a regression test."),
+                "scope_digest":sha("cache module and its tests"),
+                "permissions_digest":sha("worktree only"),
+                "model_config_digest":sha("mock-primary-medium, mock-peer-low, account test"),
+                "verifier_digest":sha("hidden-cache-suite"),
+                "starting_revision":"3ca60e1439fa40bc04920f8dd2f8ed7d0ec83188",
+                "starting_tree":"68ae23a4bc8a6f3be697d78a67fe80a247b8a85b",
+                "usage_basis":"mock provider total units v1",
+                "budgets":{"wall_seconds":10800,"calls":100,"tokens":500000,"cost_usd":0}
+            },
+            "outcome":"verified",
+            "metrics":{
+                "verification":true, "regression":false, "elapsed_seconds":7200 + 8 * u32::from(adaptive),
+                "first_response_ms":100, "human_interventions":0,
+                "recovery_attempts":1, "recovered":1, "first_compaction_second":3600,
+                "peer_calls":[], "opportunities":[{"second":1800, "state":"local"}],
+                "providers":{"mock-primary":{"calls":4, "tokens":1200, "cost_usd":0}}
+            }
+        });
+        if adaptive {
+            let m = &mut record["metrics"];
+            m["opportunities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"second":7202,"state":"applied"}));
+            m["peer_calls"] = json!([{"quality":"useful","resolved_blockers":1}]);
+            m["providers"]["mock-peer"] = json!({"calls":1,"tokens":200,"cost_usd":null});
+        }
+        record
+    };
+    let seal = |r: &serde_json::Value| json!({"sha256": matched_hash(r),"record":r});
+    let mut records = ["A", "B", "C", "D"].map(|arm| mock(arm, 0)).to_vec();
+    let mut failed = mock("B", 1);
+    failed["outcome"] = json!("failed");
+    failed["metrics"]["regression"] = json!(true);
+    records.push(failed);
+    let mut held = mock("D", 1);
+    held["metrics"]["elapsed_seconds"] = json!(20000);
+    records.push(held);
+    let observations = records.iter().map(seal).collect::<Vec<_>>();
+    std::fs::write(f.0.join("spec.json"), spec.to_string()).unwrap();
+    std::fs::write(
+        f.0.join("rows.json"),
+        json!({"observations":observations}).to_string(),
+    )
+    .unwrap();
+    let response = f.run(&["experiment", "evaluate", "spec.json", "rows.json"], false);
+    assert_eq!(
+        response.code,
+        0,
+        "{}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+    assert_eq!(report["source"], "mock");
+    assert_eq!(report["arms"]["A"]["cells"][1]["outcome"], "missing");
+    assert_eq!(report["arms"]["D"]["cells"][1]["outcome"], "held");
+    assert_eq!(report["arms"]["C"]["metrics"]["task_success"]["mean"], 1.0);
+    assert_eq!(report["arms"]["C"]["metrics"]["useful_rate"]["n"], 0);
+    assert_eq!(report["arms"]["B"]["metrics"]["regression"]["mean"], 0.5);
+    let d = &report["arms"]["D"]["metrics"];
+    assert_eq!(d["pre_compaction_call_rate"]["mean"], 0.0);
+    assert_eq!(d["post_compaction_call_rate"]["mean"], 1.0);
+    assert_eq!(d["after_2h_call_rate"]["mean"], 1.0);
+    assert_eq!(d["opportunity_applied_rate"]["mean"], 1.0 / 2.0);
+    assert_eq!(d["resolved_blockers"]["mean"], 1.0);
+    assert_eq!(d["recovery_rate"]["mean"], 1.0);
+    assert_eq!(d["tokens"]["mean"], 1400.0);
+    assert_eq!(d["cost_usd"]["n"], 0);
+    let overhead = &report["comparisons"]["D-A"]["elapsed_seconds"];
+    assert_eq!(overhead["n"], 1);
+    assert_eq!(overhead["mean_treatment_minus_baseline"], 8.0);
+    assert!(!f.0.join(".oms").exists());
+    let evaluate = |observations: serde_json::Value| {
+        oms_runtime::experiment::evaluate(
+            &raw,
+            &from_serde(&json!({"observations":observations})).unwrap(),
+        )
+    };
+    let mut over = mock("D", 0);
+    over["metrics"]["providers"]["mock-primary"]["cost_usd"] = json!(1);
+    let rejected = evaluate(json!([seal(&over)])).unwrap();
+    assert_eq!(
+        rejected.get("arms").get("D").get("cells").array().unwrap()[0].text("reason"),
+        "budget_exceeded"
+    );
+    assert!(evaluate(json!([observations[0], observations[0]])).is_err());
+    let mut tampered = observations[0].clone();
+    tampered["record"]["outcome"] = json!("failed");
+    assert!(evaluate(json!([tampered])).is_err());
+    for (path, value) in [
+        ("/arm", json!("A")),
+        ("/seed", json!(3)),
+        ("/source", json!("live")),
+        ("/controls/starting_tree", json!("changed")),
+        ("/features/peer", json!(1)),
+        ("/metrics/recovered", json!(2)),
+        ("/metrics/first_compaction_second", json!(9000)),
+        ("/metrics/providers/mock-peer/tokens", json!(true)),
+    ] {
+        let mut wrong = mock("D", 0);
+        *wrong.pointer_mut(path).unwrap() = value;
+        assert!(evaluate(json!([seal(&wrong)])).is_err(), "{path}");
+    }
+}
+
+#[test]
 fn matched_fixture_rejects_foreign_boolean_and_duplicate_cells() {
     use oms_runtime::value::from_serde;
     use serde_json::json;

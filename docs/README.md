@@ -16,6 +16,7 @@ Choose an OMS guide by task. Follow the linked sections for detailed contracts a
 
 | Your task | Guide | Start with |
 |---|---|---|
+| Choose when to involve a peer | [Native collaboration](NATIVE-COLLABORATION.md) | Scope, recovery, review units and evaluation |
 | Run and coordinate agents | [Terminal panel](TERMINAL-PANEL.md) | [Quick start](TERMINAL-PANEL.md#quick-start) · [Keys](TERMINAL-PANEL.md#keys) |
 | Complete one project autonomously | [Autonomous project engine](AUTONOMOUS-PROJECT-ENGINE.md) | Goal-to-result flow, bounded parallel execution, recovery and acceptance evidence |
 | Review or accept work | [Panel results](TERMINAL-PANEL.md#discussion-and-results) | [Finalize](TERMINAL-PANEL.md#finalize-an-outcome) · [Accept a patch](TERMINAL-PANEL.md#accept-and-publish-a-patch) |

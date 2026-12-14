@@ -1,22 +1,12 @@
 # Feature scope and adoption criteria
 
-OMS coordinates a main agent and bounded workers. Its core owns the path from
-an authorized task through isolated work, review, verification and publication.
-Add a subsystem only when an existing workflow cannot meet a named need.
-
-Original concept review: 2026-11-18, source
-[`189bfdaa`](https://github.com/eightmm/oh-my-setting/commit/189bfdaa28b6b628f0d4d50a4ca3d0df28396b88).
-The role, Main capability and verification-planning corrections below were
-checked against `8527cd07` on 2026-11-22 and again against `051fd3ea` on
-2026-11-23. The native assignment and Main swap boundaries below were corrected
-against `afbf42b2` on 2026-11-23. The queue's
-[latest source review](ORCHESTRATOR-WORK-QUEUE.md#9-2026-11-23-claude-피드백-38개와-현재-source의-대조)
-separates implemented slices from the remaining work; it is not a new full audit.
-This page owns feature scope; the [implementation queue](ORCHESTRATOR-WORK-QUEUE.md)
-owns the remaining work and its admission conditions. Earlier CP/TM/MR/UX/NF
-documents preserve design evidence and acceptance criteria, not parallel queues
-that every agent must complete. A merged design is not an implemented feature;
-an implemented optional feature is not a new default requirement.
+OMS supports native CLI sessions with shared evidence, permission checks,
+isolated worktrees and optional communication across providers. The CLI chooses
+how to plan, edit, use tools and organize its own subagents. Use the
+[native collaboration guide](NATIVE-COLLABORATION.md) for the current flow.
+The [earlier implementation queue](ORCHESTRATOR-WORK-QUEUE.md) and Team designs
+record historical decisions and specific execution contracts. They impose no
+startup steps on an ordinary session.
 
 ## Core behavior
 
@@ -36,91 +26,66 @@ instructions just because they were recorded.
 
 ## Roles and authority
 
-Ordinary work is completed by an existing provider Lead or a bounded direct
-worker. An Overall Main running a team manages only: it plans, assigns, reviews
-and decides, and routes every repository edit to a Lead or worker (see
-[Main policy](TEAM-ORCHESTRATION-MAIN-POLICY.md)); a solo session without a team
-still does its own work. A Team is useful when a task needs several coordinated
-members; a separate Lead or native child is not required for every call. Between
-a Lead and a direct worker, do not choose by size alone: context continuity,
-isolation, independent verification and the result contract determine the useful
-path. Provider sessions and managed Teams remain different execution paths.
+Any native session can work directly within its permissions. Main identifies the
+user-facing session responsible for a Room. It can also edit and run checks when
+other sessions are present. Role labels and provider names confer no authority.
 
-| Concept | Existing responsibility | Do not infer |
-|---|---|---|
-| Overall Main | Root owner for the room and integration target; manages and decides within the user's authority | A provider coordinator can approve or publish on its own, or Main edits the repository itself |
-| Native provider orchestrator | Interactive provider session bound to the current Main | Managed Team admission, hard child limits or verified descendant cleanup |
-| Managed Team Lead | Scoped role submitting requests for the parent to validate | A second root owner or permission to launch arbitrary nested Teams |
-| Direct Worker / reviewer | Main assigns bounded work or independent evidence through the existing parent front door | Parentage from a shared provider, self-acceptance, publication rights or independence from a role name |
-| Panel / dashboard / inbox / runtime views | Projections over domain-owned records | Another mutable task database or an approval from reading a row |
+| Operation | Required boundary |
+|---|---|
+| Native editing, planning and subagents | The host's permissions, user scope, credentials and resource limits apply. |
+| Automatic consultation | The user grants read access to an isolated checkout and a finite set of native targets and calls. |
+| Scoped write delegation | Use a separate worktree and declared paths. Inspect evidence and admit the patch before applying it. |
+| Explicit Plan or Team work | Preserve existing claims, leases, assignment scope, review and recovery rules for those tasks. |
+| Publication | Check authority for the specific action. A peer answer, accepted patch or panel selection cannot authorize publication. |
 
-The native [orchestrator guard](../crates/oms-command-panel/src/orchestrator.rs)
-currently requires a verified Main in an OMS-managed tmux panel, outside a
-managed campaign, with native scheduling recorded as unmanaged. Keep this UX,
-but do not relabel its pane as a managed Team. The
-[Team plan](TEAM-ORCHESTRATION-PLAN.md) keeps direct/single execution available.
+### Optional collaboration
+
+Neither a Plan nor an OMS role is required for `oms consult --auto`.
+Only the user can enable or replace a grant from their terminal with
+`oms consult --allow-auto --share-project --to PROVIDER:model=MODEL --max-calls N`.
+The approved model can read tracked files and their local edits. User defaults
+for timeouts, concurrency, depth and advisory cooldown apply to future grants.
+A checkout grant can override them. `--auto-status` shows the available calls.
+Failures and cancellations consume reservations. A call limit cannot guarantee
+a provider-side billing ceiling.
+
+`oms consult --auto --async --request-id ID --prompt BRIEF` returns a receipt.
+Use `oms consult --result --request-id ID` from the submitting session to read
+and acknowledge a result, or `--cancel` to request cancellation. If the host lacks
+a session ID, pass the same `--session ID` on submission and retrieval.
+`--disable-auto` blocks new automatic calls and requests background cancellation.
+A queued request can resume on identical submission. If the runner disappears
+after claiming it, the outcome stays unknown. Never retry under a fresh ID
+to clear an ambiguous charge.
+
+Supported lifecycle hooks can suggest a peer after repeated command failures
+or a successful check after edits. They can also report ready results at a
+later event. These hints never require a call or block completion. Delivery
+depends on the host event and session identity. OMS does not wake an idle CLI
+for these hints.
 
 ### Panel direction and execution connection
 
-The current [Main capability registry](../crates/oms-command-panel/src/native_panel.rs)
-supports Codex, Claude and AGY native launch, plus Pi through the Codex gateway,
-with one Overall Main per room and integration target. Pi requires the Pi and
-Codex CLIs and the OMS launcher; it is not a separate inference provider. The
-picker filters installed capabilities. Launch support does not imply resume,
-native swap or managed Team support. The picker originated in
-[#286](https://github.com/eightmm/oh-my-setting/pull/286); that PR's original
-three-provider restriction does not describe the current registry.
-The [panel contract](TEAM-ORCHESTRATION-PANEL.md) uses one task list and inspector
-for work Main assigns to direct workers or provider Leads.
-Direct workers belong under their recorded Main;
-native children appear under a Lead only when that relationship is evidenced.
-Provider is a session shortcut/filter attribute, never evidence of parentage.
-Ordinary requests need no Lead/direct chooser. Preserve advanced route choices
-and the different capability, scope, permission and publication checks.
+The [launcher](../crates/oms-command-panel/src/native_panel.rs) starts only the
+selected Codex, Claude or AGY session, or Pi through the Codex gateway. Pi
+requires both CLIs and the OMS launcher. The selected native session uses its
+CLI permissions by default. The [terminal Board](TERMINAL-PANEL.md) and MCP App
+use the same [collaboration projection](../crates/oms-panel-core/src/consultations.rs).
+It shows recorded requests, actual caller and target when known and recent
+opportunity events. It excludes answer text. A shared provider or an open pane
+cannot establish parentage, child activity or completion.
 
-OMS worker assignment remains parent-only. A Lead may request additional OMS
-work from Main; it does not recursively dispatch OMS workers. Authorized native
-children stay within the inherited assignment. Under the
-[coordination contract](../custom-skills/oms-agent-harness/references/coordination-layers.md),
-a Lead delegates substantive work and keeps its own edits to scoped integration
-or unblocking. Without native children, it does the assignment itself and reports
-that limitation. A solo session without a team still does its own work.
-Neither opening a session nor a native completion message grants acceptance.
-The conditional native delegation prompt comes from
-[#284](https://github.com/eightmm/oh-my-setting/pull/284).
+An explicitly requested [provider pane](../crates/oms-command-panel/src/orchestrator.rs)
+retains its tmux ownership and process checks. Opening the current native
+provider reuses that session where supported. A separate pane can accept an
+unbound prompt. The explicit Codex path
+`--orchestrator codex --task-id ID --task TEXT` binds an existing Plan task,
+lease, attempt, checkout and Room participant before sending input. Reconcile
+uncertain delivery against the recorded intent. See [return contracts](#native-assignment-return-contracts)
+for the supported result and review paths. Retained sessions and assignments
+preserve their original custody and history.
 
-This is a target contract, not a completed UI or execution bridge. At `7d9b291`,
-the default renderer groups calls by provider and the Team inspector is a separate
-read-only view. Auto groups active managed calls under
-`Overall Main · Direct work` when Room membership and the lifecycle attempt both
-point to the current live owner in that room. Other rows retain provider activity groups;
-connected panes use `Lead chat [1/2/3]`, with actual parent labels preserved.
-Here, the historical `Direct work` label groups assigned workers; it does not
-authorize the team Main to edit repository files.
-This display correction does not change dispatch, key/mouse targets or ownership,
-and does not implement common task cards or the assignment bridge.
-Native `--orchestrator PROVIDER --task TEXT` without `--task-id` sends an
-unbound task prompt. The explicit Codex path
-`--orchestrator codex --task-id ID --task TEXT` uses the
-[native assignment producer](../crates/oms-command-panel/src/native_assignment.rs):
-it validates or claims the current Main's canonical Plan task, binds its lease,
-attempt, checkout and Room participant, and records a durable send intent before
-input submission. Repeated or uncertain sends reuse that intent; unknown delivery
-does not cause an automatic resend. The existing ordinary Codex Lead is required.
-Its receipt still reports consumption and task completion as unconfirmed,
-write isolation as unmanaged and child cleanup as unsupported. Result artifacts,
-verifier evidence, common task-card consumption and acceptance remain the next
-[#285 P0-B](https://github.com/eightmm/oh-my-setting/pull/285) slices; the other
-providers do not inherit this bound assignment capability from the text path.
-Reuse its Plan/operations/Room/result writers and TM-06A/B/C consumers; do not add
-another queue, task database or scheduler. General native conversation remains an
-unbound session without mandatory Plan/Team registration. Task cards link existing
-Room/attempt/session targets, supported actions and exact candidate/evidence
-references; missing bindings and coverage remain unknown. An uncertain native
-send must be reconciled, not retried through a new direct worker. Session changes
-and read views must preserve selection/drafts and never imply send or execution.
-
-One owner per state transition does not mean one database for all state:
+### State ownership
 
 | Information | Existing owner / relationship |
 |---|---|
@@ -147,7 +112,7 @@ fields do not prove that no work or acceptance criteria remain.
 
 | Capability | Use it when | Keep the boundary |
 |---|---|---|
-| Approved-goal autopilot | The owner has approved a bounded multi-step goal | Reuse the plan/drive/runner hierarchy and existing publication decisions |
+| Approved-goal autopilot | The owner has approved a bounded multi-step goal | Use the approved Plan and existing runner with separate publication decisions |
 | Problem campaigns | Several candidate solutions must be compared using an explicit verifier | Candidate groups and evaluation rounds are not prerequisites for ordinary coding |
 | Execution graphs | A real workflow needs explicit branches or a retained graph run | Avoid another scheduler for a linear task |
 | Research contracts | Baselines, seeds, comparable metrics or dataset provenance matter | Reuse the run ledger; do not require study registration for ordinary tasks |
@@ -193,30 +158,25 @@ explicit capability limits and a native fixture that exercises the claimed
 behavior. Prefer the existing explicit custom-adapter boundary for experiments.
 Do not remove a transport merely because repository-wide usage data is absent.
 
-For the proposed exact model picker, expose the account-scoped catalog and its
-supported effort choices, then apply explicit selection and the required
-capability, data, billing, scope and reviewer-independence constraints. Tiers
-can recommend a profile; they are not a second authoritative model inventory or
-a universal permission rule. The current schema-2 router and role restrictions
-remain in force until a versioned consumer migration. See
-[model selection](TEAM-ORCHESTRATION-MODEL-TIERS.md#5-선택-순서와-재현성).
+For automatic advice the grant pins one model per approved Codex, Claude or
+Antigravity provider. Codex and Claude use `:account=default` unless the grant
+pins another registered account. Antigravity grants omit the account selector.
+An unpinned [automatic call](../crates/oms-command-peer/src/auto_consult/background.rs)
+excludes the known caller and ranks eligible targets by discovery, cooldown and
+recorded seat health. A follow-up stays with the earlier target. Actual model
+availability, quota and effort support still depend on the provider and account.
+Role and tier presets remain available for explicitly routed jobs.
 
-Main swapping is also a capability, not a property of the model picker. The live
-[CollabServices](../crates/oms/src/services_collab.rs) overrides the generic
-unsupported default and calls
-[`native_panel::swap_main_host`](../crates/oms-command-panel/src/native_panel.rs).
-The current physical transition requires the outgoing session to be the Room's
-one OMS-managed Codex Main: a live recorded `panel-main` attempt whose tmux
-pane and verified native wrapper/process custody match it, with an empty idle
-composer. A legacy or pre-custody Main is refused and must be reopened. The
-target must be an installed Main capability whose admission resolves exactly the
-requested configured model. Its guarded handoff
-preserves the owned Room and execution checkout, and carries forward the recorded
-permission mode unless the explicit `OMS_PANEL_MAIN_PERMISSIONS=native` override applies.
-This implements a bounded native path, not every provider-to-provider swap.
-Non-Codex outgoing shutdown and ownership transfer remain CC-09 work with
-provider-specific lifecycle evidence. A quota reading grants no automatic swap
-authority; source wiring alone is not a live host verification result.
+Fresh native Codex and Claude launches normally inherit CLI model and effort
+settings. Named accounts and the Pi gateway retain launch admission checks.
+`--model` and `--reasoning-effort` are separate launch options. Neither option
+grants additional permissions or establishes that a remote model was used.
+
+[Main switching](TERMINAL-PANEL.md#swap-the-main) requires verified session and
+process custody. Managed Codex supports an idle-composer switch. On Linux an
+eligible Claude session supports assisted exit from the Board with readable
+process metadata. AGY, Pi and unsupported Claude hosts use a manual handoff.
+A quota reading cannot authorize a switch.
 
 ## Durable observations and budgets
 
@@ -264,13 +224,12 @@ quality improvement, and static compatibility is not live verification.
 
 ## Consolidation decisions
 
-The queue classifies all 40 follow-up packets as retained work, work absorbed
-into an existing owner, or conditional work. Those labels change scheduling,
-not API compatibility or the evidence needed to retire existing behavior.
+Use the existing authority and lifecycle records for each workflow. Add a
+subsystem only where an existing workflow cannot meet a specific need.
 
 | Expansion excluded from the default plan | Sufficient existing path or condition |
 |---|---|
-| Mandatory Main → provider lead → Team lead → worker, or a Lead/direct chooser for every task | A team Main assigns work to a bounded worker or Lead under the coordination contract; a solo session works directly. A separate Lead or Team is needed only when the execution contract calls for it |
+| Mandatory role hierarchy or per-task route selection | Native work can proceed directly. Use explicit peer or managed job paths when their isolation or evidence is useful. |
 | New authoritative task/approval store, universal router or provider-specific scheduler | Existing Plan/Room/admission owners and caller-specific adapters |
 | Reimplement TeamSpec, route snapshots, context compiler, work inspector or duplex supervision | Reuse current producers; implement only the missing consumer or verified semantic correction |
 | Maintain a fixed vendor model ranking in every document | One current catalog with explicit selection; frozen model tables are historical evaluation inputs |
@@ -290,14 +249,9 @@ coverage. VW-01/03/04 own any remaining classifier or measured verification-cost
 work. Source and fixture presence do not establish the result of a hosted CI run;
 this review does not rerun runtime checks or add a CI/benchmark subsystem.
 
-The review covers the current entrypoint/owner map, seven Team documents, all
-40 follow-up packets and the decisive native callers. It is not a proof that
-every workspace function is redundant or equivalent. No transport or state
-store is removed on the basis of missing usage telemetry.
-
 ## Native assignment return contracts
 
-The ordinary Codex bound-task path now shares a checked
+The optional Codex bound-task path shares a checked
 [assignment/return contract](../crates/oms-panel-core/src/native_contract.rs)
 between the sender, existing native result capture and Results projection. New
 assignments require explicit scope and a parent verifier, freeze exact
@@ -327,8 +281,7 @@ input paths and structured next actions in task, participant and list views, wit
 most 20 bounded typed metadata reads. Unimported input presence is advisory; the
 existing [tick wake](../crates/oms-panel-core/src/tick.rs) only notifies an eligible
 idle Main. Main still chooses import, reconciliation and continuation; approved
-goal-drive/autopilot remains the existing bounded automatic executor. There is no
-new scheduler, permission default, native session control or completion authority.
+goal-drive/autopilot remains the existing bounded automatic executor. Result capture grants no new execution or completion authority.
 Claude and AGY canonical tasks use the managed panel route backed by `plan-run`.
 Standalone canonical work uses `plan-run` directly. The
 [Plan execution guide](TERMINAL-PANEL.md#shared-plan-task-transitions) explains

@@ -9,7 +9,7 @@
 
 <p align="center"><a href="README.ko.md">한국어</a></p>
 
-**oh-my-setting (`oms`)** is a native Rust multi-agent harness that lets **Codex**, **Claude Code**, and **Antigravity** share project rules, task plans, isolated worker worktrees, independent review gates, and verified landings. One **OMS panel** shows that work wherever you run it: in the terminal, and as an MCP App inside the Codex desktop app, ChatGPT Work, Claude Desktop and the Antigravity App.
+**oh-my-setting (`oms`)** is a native-first collaboration control plane written in Rust. Keep using your CLI’s tools, planning and editing. OMS adds session recovery, shared evidence, permission checks and optional cross-provider collaboration.
 
 ---
 
@@ -17,9 +17,9 @@
 
 | Task | OMS tools and behavior | Guide |
 |---|---|---|
-| **Run a project from the panel** | `oms` opens the panel in the terminal; in the Codex desktop app and ChatGPT Work, `@OMS` drives the same Main from chat, and other agent apps show a read-only view ([One panel, every host](#one-panel-every-host)). In the terminal, pick an installed Codex, Claude Code, Antigravity (Agy), or gateway-backed Pi Main. In a managed tmux panel, OMS can open native provider leads in the background and reconnect to a live Main. Board and Detail show weekly quota, token usage, and activity when provider or OMS records support them. | [Terminal panel](docs/TERMINAL-PANEL.md) |
-| **Delegate and route work** | One Lead holds Main responsibility: it assigns scoped work, reviews evidence and decides acceptance without editing the repository itself. New native Main Leads use OMS-managed Plan or role workers directly; native children require host-proven leaf isolation that removes Main authority. Other provider Leads coordinate one assignment each. Retained sessions and gateway-backed Pi keep their existing topology. `oms peer-delegate` isolates builder changes. Inspect role profiles with `oms agent-role` and quota-aware routing with `oms panel --routes`. Use `oms connect-services` to register distinct Codex, Claude, and Pi account homes for routing. Sign in to Codex, Claude Code, or Antigravity from the panel with `L`, or with `oms connect-services --login PROVIDER`; this uses the default account home. | [Main policy](docs/TEAM-ORCHESTRATION-MAIN-POLICY.md) · [Routing](docs/TERMINAL-PANEL.md#roles-and-automatic-allocation) · [Accounts](docs/TERMINAL-PANEL.md#provider-accounts) |
-| **Get independent advice and review** | `oms consult` asks one peer. `oms peer-ask --debate` compares provider responses. `oms peer-review` requests independent diff review. The Overall Main integrates review findings and decides acceptance. | [Peer collaboration](docs/COMPONENTS.md#asking-other-agents) |
+| **Run a project from the panel** | In a terminal, `oms` starts only the selected Codex, Claude Code, Antigravity (Agy) or gateway-backed Pi session. Main identifies the user-facing session. The Board can reconnect to it and show recorded calls, quota and usage. Codex desktop and ChatGPT Work support interactive control through `@OMS`. Other apps offer read-only views. | [Terminal panel](docs/TERMINAL-PANEL.md) · [Host support](#one-panel-every-host) |
+| **Work directly or in parallel** | Your CLI can edit, plan and use native tools and subagents. For scoped writes in a separate worktree, use `oms peer-delegate`. Role presets remain available through `oms panel --routes`. | [Native collaboration](docs/NATIVE-COLLABORATION.md) · [Accounts](docs/TERMINAL-PANEL.md#provider-accounts) |
+| **Get independent advice and review** | Use `oms consult --auto --async` within a checkout grant. Explicit requests can use `oms consult` for a conversation, `oms peer-ask --debate 1` to compare answers or `oms peer-review` for a diff review. Check findings against the source. | [Peer collaboration](docs/COMPONENTS.md#asking-other-agents) |
 | **Capture project intent and find affected code** | `oms init` sets up project policy. `PROJECT.md` records the agreed scope, decisions, and verification. `oms graph project` finds symbols, dependencies, and affected paths, and `oms runtime context` builds bounded context for a task. | [Project context](docs/PROJECT-CONTEXT.md) · [Graph guide](docs/GRAPH-ENGINEERING.md#project-graph) |
 | **Plan, track, and hand off work** | `oms agent-plan` tracks dependencies and review state. `oms inbox` and `oms dashboard` surface work that needs attention. `oms agent-task`, `oms journal`, and `oms session-handoff` preserve resume notes, work history, and session summaries. | [Planning](docs/COMPONENTS.md#plans-and-bounded-autonomy) · [State and handoff](docs/COMPONENTS.md#state-memory-and-handoff) |
 | **Verify and publish changes** | `oms patch-admit` and `oms patch-land` check and apply delegated patches. `oms land` gates a committed change, opens an authorized GitHub pull request and waits for CI; it merges only with `--merge`. `oms draft-pr` publishes a verified HEAD as a draft PR when authorized. | [Verification and release](docs/COMPONENTS.md#verification-and-release) |
@@ -74,24 +74,24 @@ The goal of oh-my-setting is one project panel that follows you between agents. 
 
 | Plugin or marketplace entry | Host | What it adds | How to install | Manifest |
 |---|---|---|---|---|
-| **`oms@oh-my-setting-local`** | Codex desktop, ChatGPT Work (local OMS) | Interactive [MCP App panel](docs/assets/oms-chat-panel.png) plus `@OMS` (`oms-connect`, `oms-project` skills): choose a Main, give it a goal, follow its Leads, and decide approvals from chat | Marketplace: import the repository root catalog and install **OMS** ([guide](docs/DASHBOARD.md#oms-in-codex-and-chatgpt-work)) | [`plugins/oms/plugin.json`](plugins/oms/plugin.json) · [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json) |
+| **`oms@oh-my-setting-local`** | Codex desktop, ChatGPT Work (local OMS) | Interactive [MCP App panel](docs/assets/oms-chat-panel.png) plus `@OMS` (`oms-connect`, `oms-project` skills): select a session, set a goal, follow calls and handle approvals from chat | Marketplace: import the repository root catalog and install **OMS** ([guide](docs/DASHBOARD.md#oms-in-codex-and-chatgpt-work)) | [`plugins/oms/plugin.json`](plugins/oms/plugin.json) · [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json) |
 | **`oms@oms-ssh`** | Codex desktop, ChatGPT Work (remote OMS over SSH) | Same interactive [MCP App panel](docs/assets/oms-chat-panel.png) plus `@OMS` over the `oms-runtime` OpenSSH host alias | Marketplace: import catalog path `plugins/oms-ssh` and install **OMS** ([guide](docs/DASHBOARD.md#oms-in-codex-and-chatgpt-work)) | [`plugins/oms-ssh/oms/plugin.json`](plugins/oms-ssh/oms/plugin.json) · [`plugins/oms-ssh/.agents/plugins/marketplace.json`](plugins/oms-ssh/.agents/plugins/marketplace.json) |
 | **`oms-panel`** (`plugins/oms-app`) | Claude Desktop, Antigravity App 2.34+ | Read-only [MCP App panel](docs/assets/oms-chat-panel.png) (projects, Board, Git and GitHub, usage, command catalog) inline, expanded, or as a side panel where the host and account allow it; checked-in config uses `oms-runtime` SSH | Manual: add `oms-panel` from `mcp_config.json` in Claude Desktop, or install `plugins/oms-app` in Antigravity App ([guide](docs/DASHBOARD.md#claude-and-antigravity)) | [`plugins/oms-app/plugin.json`](plugins/oms-app/plugin.json) · [`plugins/oms-app/mcp_config.json`](plugins/oms-app/mcp_config.json) |
 | **`oms-panel@oh-my-setting`** | Claude Code v2.1.287+ | Read-only `oms-panel` pane beside the transcript (`/oms-panel`), drawn from `oms dashboard --json` | Marketplace: `claude plugin marketplace add eightmm/oh-my-setting`, then `claude plugin install oms-panel@oh-my-setting` at user scope (or local `claude --plugin-dir plugins/claude-code`; [README](plugins/claude-code/README.md)) | [`plugins/claude-code/.claude-plugin/plugin.json`](plugins/claude-code/.claude-plugin/plugin.json) · [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) |
-| **`oh-my-setting@oh-my-setting-local`** | Codex CLI, Codex desktop | Harness hooks (`OMS Hooks`): skill routing, pre-compaction handoff, turn guards, and content-free lifecycle counters | Installer: registered automatically when `codex` is on `PATH` ([install guide](docs/INSTALL.md)) | [`plugins/oh-my-setting/.codex-plugin/plugin.json`](plugins/oh-my-setting/.codex-plugin/plugin.json) · [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json) |
+| **`oh-my-setting@oh-my-setting-local`** | Codex CLI, Codex desktop | Harness hooks (`OMS Hooks`): session handoff, permission checks, optional collaboration hints and lifecycle counters | Installer: registered automatically when `codex` is on `PATH` ([install guide](docs/INSTALL.md)) | [`plugins/oh-my-setting/.codex-plugin/plugin.json`](plugins/oh-my-setting/.codex-plugin/plugin.json) · [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json) |
 | **`oh-my-setting`** (`plugins/antigravity`) | Antigravity CLI, Antigravity IDE | Harness state over MCP: task packet, fail-ledger, handoff digests, and Work Journal | Installer: installed automatically when Antigravity is present ([install guide](docs/INSTALL.md)) | [`plugins/antigravity/plugin.json`](plugins/antigravity/plugin.json) |
 | **`oms-skills@oh-my-setting`** | Claude Code (plugin-only skill setups) | Optional shared `oms-*` skills bundle; requires `oms` installed, and is not needed on normal installs where linked skills would appear twice | Marketplace (manual, optional): `claude plugin marketplace add eightmm/oh-my-setting`, then `claude plugin install oms-skills@oh-my-setting` ([note](docs/COMPONENTS.md#local-skills-and-optional-bundle-operations)) | [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) |
 
 ### In the terminal
 
-Run `oms` in a foreground terminal with tmux and pick an installed Main. When
+Run `oms` in a foreground terminal with tmux and pick an installed CLI. When
 OMS verifies a running Main, Enter selects **Continue current Main**;
 `oms panel --reopen` restores the Board without the picker, and
 `OMS_PANEL_MAIN` preselects a harness. [Startup and recovery](docs/TERMINAL-PANEL.md#default-main-selection)
 
 With a verified managed Codex Main, press `s` on the Board, pick a target such
-as AGY and press `Y`; from an AGY, Claude or Pi Main, exit it and choose the
-next harness at startup. [Main switching](docs/TERMINAL-PANEL.md#swap-the-main)
+as AGY and press `Y`. Eligible Linux hosts also support assisted Claude exit.
+For AGY, Pi and other Claude hosts, exit normally and pick the next CLI at startup. [Main switching](docs/TERMINAL-PANEL.md#swap-the-main)
 
 **Direct work** lists calls Main assigned itself (Enter opens the result),
 **Needs you** links items that wait for input, and `w` shows reported weekly
@@ -100,7 +100,7 @@ Board. [Panel controls](docs/TERMINAL-PANEL.md#keys)
 
 `oms list` shows the everyday commands; `oms list --all` the full catalog. [Command catalog](docs/COMPONENTS.md)
 
-<p align="center"><img src="docs/assets/panel-board.svg" alt="OMS panel board showing weekly quota, goal progress, Overall Main, attention items, and provider-grouped Codex, Claude, and Antigravity activity" width="100%"></p>
+<p align="center"><img src="docs/assets/panel-board.svg" alt="OMS panel board showing weekly quota, goal progress, the Main session, attention items, and provider-grouped Codex, Claude, and Antigravity activity" width="100%"></p>
 
 <details>
 <summary>MCP App, results reader, and dashboard previews</summary>
@@ -123,10 +123,10 @@ Board. [Panel controls](docs/TERMINAL-PANEL.md#keys)
 
 ## How it works
 
-<p align="center"><img src="docs/assets/panel-graph.svg" alt="OMS panel relationships view showing weekly quota, Overall Main, attention items, and parent-linked builder, reviewer, and verifier tasks" width="100%"></p>
+<p align="center"><img src="docs/assets/panel-graph.svg" alt="OMS panel relationships view showing weekly quota, the Main session, attention items, and parent-linked builder, reviewer, and verifier tasks" width="100%"></p>
 
 1. **Agree on the goal.** For a new project, the agent can conduct a short requirements interview. For an existing repository, it reads project policy, source, and retained state first. Record agreed constraints and completion checks in `PROJECT.md`.
-2. **Assign work in parallel.** Give builders distinct path scopes and assign read-only investigation and review separately. Write delegates run in detached Git worktrees under `${XDG_CACHE_HOME:-$HOME/.cache}/oh-my-setting/worktrees` by default.
+2. **Work in the native CLI.** Investigate, edit and run checks directly. When parallel work helps, keep delegated writes in distinct path scopes. By default, `oms peer-delegate` uses detached Git worktrees under `${XDG_CACHE_HOME:-$HOME/.cache}/oh-my-setting/worktrees`.
 3. **Check the result.** Run affected checks and request independent review where the change requires it. Admit a delegated patch against its scope and evidence before applying it.
 4. **Land and hand off.** Use `oms land` to publish the verified change as an authorized pull request; merge with `--merge` only when asked. Record the delivery evidence and remaining work in the journal or handoff so the next session can resume.
 
@@ -147,6 +147,30 @@ Update oh-my-setting and re-run its doctor.
 </details>
 
 ---
+
+### Asking a peer during work
+
+Ordinary work and automatic consultation need no OMS Plan, role or panel.
+To allow read-only questions in one checkout, the user can grant a provider,
+model and call limit from their own terminal. Replace `MODEL` with an available
+model ID. Choose a provider other than the caller. The provider can read tracked files **including local tracked edits**
+in a disposable worktree.
+
+```bash
+oms consult --allow-auto --share-project --to claude:model=MODEL --max-calls 4
+oms consult --auto-status
+```
+
+An agent can submit `oms consult --auto --async --request-id parser-1 --prompt "Which input triggers the parser failure?"`
+and keep working. The same session reads and acknowledges the answer with
+`oms consult --result --request-id parser-1`. If the host supplies no session
+ID, add the same `--session ID` to both commands. Supported hooks can offer a
+brief reminder at a later event. There is no guaranteed wakeup.
+
+Failed and cancelled calls count toward the limit. `oms consult --disable-auto`
+stops new automatic calls and requests cancellation of background calls.
+Explicit Plan, review and publication workflows retain their own checks.
+See [native collaboration](docs/NATIVE-COLLABORATION.md) for limits and recovery.
 
 ## Repository structure
 
@@ -169,6 +193,6 @@ See the [documentation index](docs/README.md) for detailed guides and [CONTRIBUT
 
 - **Local-first and scoped.** OMS coordinates local files and native provider CLIs. Write delegates have a detached worktree and a declared path scope.
 - **Protected outbound data.** Scrubbers check outbound text for secret patterns and mask local paths on supported surfaces. [Security boundary](docs/COMPONENTS.md#security-boundary)
-- **Explicit ownership.** Workers return changes and evidence. The owner controls patch acceptance and acts within the user's publication authority.
+- **Explicit ownership.** Delegated changes return with evidence. Accepting a patch and publishing it require separate authority.
 
 If oh-my-setting helps your workflow, a ⭐ on [GitHub](https://github.com/eightmm/oh-my-setting) is appreciated.

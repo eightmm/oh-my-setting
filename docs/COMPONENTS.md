@@ -784,8 +784,13 @@ preview/import flow for bundles. Automatic draft generation is not required.
 
 ## Asking other agents
 
+For a pre-authorized read-only question, see [native collaboration](NATIVE-COLLABORATION.md).
+A Plan and a panel are optional. The checkout grant covers only the automatic
+consultation operations. Explicit reviews and writes use their own access checks.
+
 | Need | Front door | Result |
 |---|---|---|
+| Background question | `oms consult --auto --async --request-id ID --prompt BRIEF` | Receipt, then `oms consult --result --request-id ID` |
 | One independent read or continued peer thread | `oms consult [--to PROVIDER]` | Threaded answer |
 | Council or debate | `oms peer-ask` | Per-seat artifacts and family count |
 | Diff review | `oms peer-review --gate` | Verdicts plus mechanical backstop |
@@ -3217,35 +3222,9 @@ Antigravity `command(...)` deny rules, so nothing is generated for them.
 
 #### Main write guard
 
-A panel Overall Main manages only
-([Main policy](TEAM-ORCHESTRATION-MAIN-POLICY.md)). This accident-prevention
-hook gates the four Claude native file-edit tools: a PreToolUse hook on
-`Edit`, `Write`, `MultiEdit` and `NotebookEdit` refuses such a call from the
-panel Main when its target is inside the repository the panel manages
-(`OMS_ROOM_REPO`, else the session's directory) or one of that repository's
-linked worktrees. The refusal names the routes: `oms panel --dispatch ROLE
---access write`, `--continue TASK_ID` for a fix and `--dispatch integrator` for
-a conflict. Files outside that repository and sessions without a panel are not checked.
-Dispatched workers (which carry `OMS_PANEL_DISPATCH=1`) and delegated children
-(`OMS_HARNESS_CHILD=1` or `OMS_HARNESS_DELEGATE_DEPTH`, which include Provider
-Leads and managed workers) are allowed. Unmanaged native subagents
-spawned directly by a Claude panel Main inherit Main's environment without those
-markers and are likewise refused. A brief for `--brief-file` is an outside file:
-Main writes it to session scratch or `TMPDIR`, not into the checkout.
-
-The guard judges the edit tool's target path. It covers files in the managed
-repository and in its linked worktrees, and it also covers submodules inside
-them. When the tool payload cannot be parsed, the call passes and the guard
-prints one stderr diagnostic line. Changes made through Bash are not judged
-by this guard. Shell access stays governed by the provider's own shell
-permissions. The guard runs under Claude Code only, as the command guard
-does. A Codex or Antigravity Main relies on its startup contract.
-
-The switch belongs to the person: `OMS_MAIN_WRITE_GUARD=0` in the environment
-`oms panel` was started from turns the guard off for that Main. When the user
-tells a running Main to make one change itself, the user makes it in their own
-shell or restarts the panel with the switch; the Room records the instruction
-either way.
+The former Main-only file editing restriction is retired. Native sessions
+can edit directly within host permissions. Command, Git, lease and approval
+checks remain in force. Old registrations are removed during hook migration.
 
 #### Hook ownership and audits
 
