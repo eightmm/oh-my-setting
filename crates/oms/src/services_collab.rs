@@ -462,6 +462,14 @@ trait OwnedDuplexConsumer {
     fn duplex_options(&self) -> oms_supervisor::process::DuplexOptions {
         team_requests::options()
     }
+    /// Supervision error when `started` fails after spawn. Team text names
+    /// only its issuance stage; private frame detail never leaves the channel.
+    fn start_failure(&self, _error: oms_command_peer::Error) -> String {
+        format!(
+            "Team channel issuance failed; pending intent retained (stage={})",
+            self.issuance_stage().name()
+        )
+    }
     /// True when interruption is delivered through `tick` so the consumer can
     /// ask its child to stop before the supervisor does.
     fn defers_interrupt(&self) -> bool {
@@ -724,12 +732,9 @@ fn supervise_flags(
         observer.started(&reactor, id);
     }
     if let Some(channel) = &mut channel {
-        channel.started(&mut reactor, id).map_err(|_| {
-            format!(
-                "Team channel issuance failed; pending intent retained (stage={})",
-                channel.issuance_stage().name()
-            )
-        })?;
+        channel
+            .started(&mut reactor, id)
+            .map_err(|error| channel.start_failure(error))?;
     }
     let mut stalled_out = job.stalled_out;
     let mut stall = oms_command_peer::process::StallTracker::for_execution(

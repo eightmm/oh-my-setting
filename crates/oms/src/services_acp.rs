@@ -5,7 +5,7 @@ use super::{
     CollabServices, Job, OwnedDuplexConsumer, peer_activity_heartbeat, prelaunch_error,
     supervise_flags,
 };
-use oms_command_peer::acp::{Client, LaunchBinding, MAX_OUTBOUND_FRAME, Terminal};
+use oms_command_peer::acp::{Client, LaunchBinding, MAX_OUTBOUND_FRAME, Refusal, Terminal};
 use oms_command_peer::process::{Completed, Invocation};
 use oms_command_peer::{Error, Result};
 use oms_supervisor::process::{DuplexOptions, JobId, OutputEvent, Reactor, StopReason};
@@ -26,8 +26,8 @@ fn err(message: impl Into<String>) -> Error {
 enum Cause {
     Interrupted,
     Deadline,
-    /// A permission request offered no `reject_once`; the client cancelled.
-    Permission,
+    /// The client refused the turn on its own account and cancelled it.
+    Refused(Refusal),
 }
 impl Cause {
     fn stop(self) -> StopReason {
@@ -41,7 +41,7 @@ impl Cause {
         match self {
             Self::Interrupted => "interrupt",
             Self::Deadline => "deadline",
-            Self::Permission => "permission-without-reject",
+            Self::Refused(refusal) => refusal.name(),
         }
     }
 }
@@ -103,6 +103,9 @@ impl OwnedDuplexConsumer for Channel {
     fn defers_interrupt(&self) -> bool {
         true
     }
+    fn start_failure(&self, error: Error) -> String {
+        format!("ACP channel start failed: {}", error.message)
+    }
     fn started(&mut self, reactor: &mut Reactor, job: JobId) -> Result<()> {
         let generation = reactor
             .snapshot(job)
@@ -147,7 +150,7 @@ impl OwnedDuplexConsumer for Channel {
         if let Some(cause) = cause
             && self
                 .cancel
-                .is_none_or(|(held, _)| held == Cause::Permission)
+                .is_none_or(|(held, _)| matches!(held, Cause::Refused(_)))
         {
             let frames = self.client.cancel();
             // Only an in-flight prompt has a response worth a grace period.
@@ -157,8 +160,11 @@ impl OwnedDuplexConsumer for Channel {
             }
             let until = self.cancel.map_or(now + CANCEL_GRACE, |(_, until)| until);
             self.cancel = Some((cause, until));
-        } else if self.cancel.is_none() && self.client.cancel_sent() && self.client.prompting() {
-            self.cancel = Some((Cause::Permission, now + CANCEL_GRACE));
+        } else if self.cancel.is_none()
+            && self.client.prompting()
+            && let Some(refusal) = self.client.refusal()
+        {
+            self.cancel = Some((Cause::Refused(refusal), now + CANCEL_GRACE));
         }
         self.close_when_finished(reactor, job);
         if let Some((cause, until)) = self.cancel
@@ -200,13 +206,14 @@ impl CollabServices<'_> {
             .take()
             .ok_or_else(|| err("ACP invocation carries no prompt"))?;
         let client = Client::new(&cwd, &prompt, input.max_bytes)?;
-        binding.check(self, stop)?;
         let argv = self
             .resolve_argv(std::mem::take(&mut input.argv))
             .map_err(err)?;
         if let Some(fence) = &input.launch_fence {
             fence.check(stop)?;
         }
+        // Physical-call requalification is the last check before spawn.
+        binding.check(self, stop)?;
         let now = Instant::now();
         let hard_deadline = now
             .checked_add(input.timeout)
@@ -283,11 +290,11 @@ impl CollabServices<'_> {
         } else if let Some((cause, _)) = channel.cancel {
             // A client-requested cancel keeps its cause even when the agent
             // answered `cancelled` and exited on its own; a turn the client
-            // refused for lack of a rejection option is a definite failure.
+            // refused is a definite failure.
             match cause {
                 Cause::Deadline => 124,
                 Cause::Interrupted => 130,
-                Cause::Permission => 1,
+                Cause::Refused(_) => 1,
             }
         } else if done.stop.is_some() && !forced {
             super::stop_code(&done).max(1)
@@ -298,12 +305,13 @@ impl CollabServices<'_> {
         } else {
             75
         };
-        let mut stderr = done
-            .stderr
-            .as_ref()
-            .map_or_else(Vec::new, |s| s.bytes.clone());
+        // Free-form child stderr can repeat session IDs or account details.
+        // Preserve the fact that it was emitted without copying it into artifacts.
+        let mut cues = vec![channel.client.diagnostic()];
+        if done.stderr.as_ref().is_some_and(|s| !s.bytes.is_empty()) {
+            cues.push("child-stderr-withheld".into());
+        }
         if !complete {
-            let mut cues = vec![channel.client.diagnostic()];
             if let Some((cause, _)) = channel.cancel {
                 cues.push(format!("cancel={}", cause.name()));
             }
@@ -316,8 +324,15 @@ impl CollabServices<'_> {
             if !bounded {
                 cues.push("output-limited".into());
             }
-            if !delivered {
-                cues.push("duplex-incomplete".into());
+            // Undelivered frames are distinct from unproven cleanup.
+            let duplex = done.duplex.as_ref().map(|duplex| &duplex.status);
+            if !done.output_complete() || duplex.is_some_and(|status| status.output_closed_early) {
+                cues.push("output-incomplete".into());
+            }
+            if duplex.is_some_and(|status| status.input_broken_pipe) {
+                cues.push("input-broken-pipe".into());
+            } else if duplex.is_none_or(|status| !status.input_drained) {
+                cues.push("input-undrained".into());
             }
             if !done.cleanup_complete() {
                 cues.push("cleanup-incomplete".into());
@@ -327,8 +342,8 @@ impl CollabServices<'_> {
                 done.exit
                     .map_or("none".to_owned(), |exit| exit.shell_code().to_string())
             ));
-            stderr.extend_from_slice(format!("\n{}\n", cues.join("; ")).as_bytes());
         }
+        let stderr = format!("{}\n", cues.join("; ")).into_bytes();
         Ok(Completed {
             code,
             stdout: if complete {
@@ -389,13 +404,27 @@ if [ "$mode" = premature ]; then
   exit 0
 fi
 printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-fixture","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}\n'
-printf '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-fixture","modes":{"currentModeId":"default"}}}\n'
+case "$mode" in
+auto)
+  printf '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-fixture","modes":{"currentModeId":"auto","availableModes":[{"id":"default","name":"Default"},{"id":"auto","name":"Auto"}]}}}\n'
+  IFS= read -r line; note "$line"
+  need "$line" '"method":"session/set_mode"' 19
+  need "$line" '"modeId":"default"' 19
+  printf '{"jsonrpc":"2.0","id":3,"result":{}}\n' ;;
+drain)
+  # The prompt write meets a closed pipe; no terminal response follows.
+  exec 0<&-
+  printf '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-fixture","modes":{"currentModeId":"default"}}}\n'
+  sleep 1; note drained; exit 0 ;;
+*)
+  printf '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-fixture","modes":{"currentModeId":"default"}}}\n' ;;
+esac
 IFS= read -r line; note "$line"
 need "$line" '"method":"session/prompt"' 13
 need "$line" '"sessionId":"sess-fixture"' 13
 need "$line" '"type":"text"' 13
-if [ "$mode" = cancel ]; then
-  kill -USR1 "$PPID"
+if [ "$mode" = cancel ] || [ "$mode" = deadline ]; then
+  [ "$mode" = deadline ] || kill -USR1 "$PPID"
   IFS= read -r line; note "$line"
   need "$line" '"method":"session/cancel"' 17
   printf '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled"}}\n'
@@ -403,6 +432,7 @@ if [ "$mode" = cancel ]; then
   note eof; exit 0
 fi
 printf 'agent log line on stdout\n'
+printf 'agent log line on stderr for sess-fixture\n' >&2
 printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP fixture "}}}}\n'
 printf '{"jsonrpc":"2.0","id":"fs-1","method":"fs/read_text_file","params":{"sessionId":"sess-fixture","path":"/etc/hostname"}}\n'
 IFS= read -r line; note "$line"
@@ -442,6 +472,42 @@ while :; do sleep 1; done
                 std::fs::metadata(path)
                     .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
             })
+    }
+
+    #[test]
+    fn acp_start_failure_is_not_reported_as_a_team_issuance() {
+        use super::super::{Job, supervise_flags};
+        let mut client = super::Client::new(Path::new("/"), b"q", 64).unwrap();
+        client.start(1).unwrap();
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut channel = super::Channel {
+            client,
+            soft_deadline: far,
+            hard_deadline: far,
+            cancel: None,
+            closed: None,
+            shutdown_after_eof: false,
+            spawned: false,
+        };
+        let cwd = std::env::temp_dir();
+        let error = supervise_flags(
+            Job {
+                channel: Some(&mut channel),
+                ..Job::new(
+                    osv(&["/bin/sh", "-c", "sleep 5"]),
+                    &cwd,
+                    std::time::Duration::from_secs(5),
+                    1024,
+                )
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "ACP channel start failed: ACP client already started"
+        );
+        assert!(channel.spawned);
     }
 
     #[test]
@@ -530,7 +596,7 @@ while :; do sleep 1; done
             .parent()
             .unwrap();
         let collab = CollabServices::new(&stop, source).unwrap();
-        let ask = |mode: &str| {
+        let ask_within = |mode: &str, timeout: &str| {
             std::fs::write(root.join("mode"), format!("{mode}\n")).unwrap();
             let args = osv(&[
                 "--providers",
@@ -546,7 +612,7 @@ while :; do sleep 1; done
                 "--no-graph-context",
                 "--allow-no-change",
                 "--print-timeout",
-                "60s",
+                timeout,
             ]);
             let (code, stdout, stderr) = oms_command_peer::run_with_executor(
                 "peer-ask", &args, &repo, source, &stop, &collab,
@@ -563,11 +629,21 @@ while :; do sleep 1; done
             }
             (code, out, log)
         };
+        let ask = |mode: &str| ask_within(mode, "60s");
 
         let (code, out, log) = ask("positive");
         assert_eq!(code, 0, "{out}\n{log}");
         assert!(out.contains("ACP fixture answered"), "{out}");
         assert!(!out.contains("agent log line"), "{out}");
+        // A short digest correlates this session without exposing its ID.
+        assert!(!out.contains("sess-fixture"), "{out}");
+        assert!(out.contains("child-stderr-withheld"), "{out}");
+        assert!(
+            out.contains(
+                "protocolVersion=1; capabilities=loadSession; session_sha256=33f783a17625; mode=default"
+            ),
+            "{out}"
+        );
         assert!(
             log.ends_with("eof\n"),
             "stdin was not closed after end_turn: {log}"
@@ -618,6 +694,40 @@ while :; do sleep 1; done
         assert!(log.ends_with("eof\n"), "{log}");
         assert!(out.contains("supervisor-stopped=ConsumerCutoff"), "{out}");
         assert!(!out.contains("ACP fixture answered"), "{out}");
+
+        // A non-asking mode is switched back before the prompt is sent.
+        let (code, out, log) = ask("auto");
+        assert_eq!(code, 0, "{out}\n{log}");
+        assert!(out.contains("ACP fixture answered"), "{out}");
+        assert!(out.contains("mode=auto->default"), "{out}");
+        let set_mode = log.find("session/set_mode").expect(&log);
+        assert!(set_mode < log.find("session/prompt").expect(&log), "{log}");
+
+        // A prompt written to a closed pipe is an input failure, not unknown cleanup.
+        let (code, out, log) = ask("drain");
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("no terminal prompt response"), "{out}");
+        assert!(out.contains("input-broken-pipe"), "{out}");
+        assert!(!out.contains("cleanup-incomplete"), "{out}");
+        assert!(
+            log.ends_with("drained\n") && !log.contains("session/prompt"),
+            "{log}"
+        );
+
+        // The soft deadline asks the agent to cancel before the hard deadline.
+        let (code, out, log) = ask_within("deadline", "8s");
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("timed out after"), "{out}");
+        assert!(out.contains("stop_reason=cancelled"), "{out}");
+        assert!(out.contains("cancel=deadline"), "{out}");
+        assert!(!out.contains("supervisor-stopped"), "{out}");
+        assert!(log.contains("\"method\":\"session/cancel\""), "{log}");
+        assert!(
+            log.ends_with("eof\n"),
+            "agent was killed instead of answering: {log}"
+        );
+        let calls = usage::load(&repo).unwrap().calls;
+        assert_eq!(calls.last().unwrap().receipt.cleanup_complete, Some(true));
 
         // No offered rejection: the client cancels and bounds its own wait.
         let started = std::time::Instant::now();

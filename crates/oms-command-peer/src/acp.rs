@@ -4,9 +4,11 @@
 //! JSON-RPC 2.0 frames out. The host owns the child, its deadline, the
 //! cancellation grace and cleanup. Wire contract (stable v1 only):
 //! <https://agentclientprotocol.com/protocol/v1/initialization>,
-//! `session-setup`, `prompt-turn`, `tool-calls`, `transports`, `schema`.
-//! Agent-written titles, labels and tool results never grant authority or
-//! success; only the `session/prompt` response's `stopReason` ends a turn.
+//! `session-setup`, `session-modes`, `prompt-turn`, `tool-calls`, `transports`,
+//! `schema`. Agent-written titles, labels and tool results never grant
+//! authority or success; only the `session/prompt` response's `stopReason`
+//! ends a turn. Read-only rests on the disposable worktree the launch path
+//! requires; the asking-mode check below is defense in depth.
 use crate::{Error, Result};
 use oms_supervisor::process::{OutputEvent, OutputStream};
 use serde_json::{Value, json};
@@ -28,7 +30,10 @@ const MAX_SESSION_ID: usize = 256;
 // A non-control session ID can still consist entirely of quotes or backslashes.
 const PROMPT_FRAME_OVERHEAD: usize = 256 + 2 * MAX_SESSION_ID;
 const MAX_JUNK_LINES: usize = 64;
-const MAX_AGENT_TEXT: usize = 200;
+/// The mode agy 1.5.30 advertised from `session/new` as "Ask before edits and
+/// commands, per your permission settings". ACP defines no mode ids, so this
+/// is a traced agent value, not a protocol constant.
+pub const ASKING_MODE: &str = "default";
 
 /// Only the provider launch path lends this; it is not a channel credential.
 pub struct LaunchBinding<'a> {
@@ -96,6 +101,23 @@ impl StopReason {
     }
 }
 
+/// Why the client itself cancelled a turn in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// A permission request offered no `reject_once`.
+    PermissionWithoutReject,
+    /// The agent reported a mode other than the asking mode mid-turn.
+    LeftAskingMode,
+}
+impl Refusal {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PermissionWithoutReject => "permission-without-reject",
+            Self::LeftAskingMode => "left-asking-mode",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Terminal {
     /// The `session/prompt` response carried this stop reason.
@@ -111,6 +133,7 @@ enum Phase {
     Created,
     Initializing,
     CreatingSession,
+    SettingMode,
     Prompting,
     Finished,
 }
@@ -131,22 +154,67 @@ pub struct Client {
     terminal: Option<Terminal>,
     cancel_requested: bool,
     cancel_sent: bool,
+    refusal: Option<Refusal>,
     junk: usize,
     late_updates: usize,
     rejected: usize,
-    agent: Option<String>,
+    protocol: Option<String>,
+    capabilities: Option<String>,
+    modes: Option<(&'static str, &'static str)>,
     out: Vec<Vec<u8>>,
 }
 
 const INITIALIZE: u64 = 0;
 const SESSION_NEW: u64 = 1;
 const SESSION_PROMPT: u64 = 2;
+const SESSION_SET_MODE: u64 = 3;
 
-fn bounded(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_AGENT_TEXT)
-        .collect()
+// Diagnostics are persisted even on success. Keep only known capability names,
+// never agent-controlled labels, values, extension keys or authentication data.
+fn capability_names(capabilities: Option<&Value>) -> String {
+    const NAMES: &[&str] = &[
+        "auth.logout",
+        "auth.status",
+        "loadSession",
+        "mcpCapabilities.http",
+        "mcpCapabilities.sse",
+        "promptCapabilities.audio",
+        "promptCapabilities.embeddedContext",
+        "promptCapabilities.image",
+        "sessionCapabilities.additionalDirectories",
+        "sessionCapabilities.close",
+        "sessionCapabilities.fork",
+        "sessionCapabilities.list",
+        "sessionCapabilities.load",
+        "sessionCapabilities.resume",
+    ];
+    let Some(capabilities) = capabilities else {
+        return "none".into();
+    };
+    let names = NAMES
+        .iter()
+        .copied()
+        .filter(|name| {
+            name.split('.')
+                .try_fold(capabilities, |v, key| v.get(key))
+                .is_some_and(|v| matches!(v, Value::Bool(true) | Value::Object(_)))
+        })
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(",")
+    }
+}
+
+fn mode_label(mode: &str) -> &'static str {
+    match mode {
+        ASKING_MODE => ASKING_MODE,
+        "accept-edits" => "accept-edits",
+        "auto" => "auto",
+        "plan" => "plan",
+        _ => "other",
+    }
 }
 
 impl Client {
@@ -174,10 +242,13 @@ impl Client {
             terminal: None,
             cancel_requested: false,
             cancel_sent: false,
+            refusal: None,
             junk: 0,
             late_updates: 0,
             rejected: 0,
-            agent: None,
+            protocol: None,
+            capabilities: None,
+            modes: None,
             out: Vec::new(),
         })
     }
@@ -268,10 +339,13 @@ impl Client {
     pub fn finished(&self) -> bool {
         self.phase == Phase::Finished
     }
-    /// Whether this client has sent `session/cancel` (by request or because
-    /// a permission request offered no rejection).
+    /// Whether this client has sent `session/cancel` (by request or refusal).
     pub fn cancel_sent(&self) -> bool {
         self.cancel_sent
+    }
+    /// Set once the client cancelled the turn on its own account.
+    pub fn refusal(&self) -> Option<Refusal> {
+        self.refusal
     }
     /// Whether a turn is in flight whose response is worth a cancel grace.
     pub fn prompting(&self) -> bool {
@@ -291,7 +365,10 @@ impl Client {
         .then_some(self.answer.as_str())
     }
 
-    /// Code-owned description of a non-success, plus bounded agent text.
+    /// Code-owned description of the turn and its negotiated evidence
+    /// (protocol version, capability names, session digest and mode).
+    /// The usage receipt has no slot for the ACP session: its only
+    /// session field keys cumulative usage snapshots, which ACP v1 never reports.
     pub fn diagnostic(&self) -> String {
         let mut parts = Vec::new();
         parts.push(match &self.terminal {
@@ -308,6 +385,9 @@ impl Client {
         if self.cancel_sent {
             parts.push("session/cancel sent".into());
         }
+        if let Some(refusal) = self.refusal {
+            parts.push(format!("refused={}", refusal.name()));
+        }
         if self.rejected > 0 {
             parts.push(format!("permission rejected x{}", self.rejected));
         }
@@ -317,8 +397,25 @@ impl Client {
         if self.late_updates > 0 {
             parts.push(format!("ignored {} late update(s)", self.late_updates));
         }
-        if let Some(agent) = &self.agent {
-            parts.push(format!("agent={agent}"));
+        if let Some(protocol) = &self.protocol {
+            parts.push(format!("protocolVersion={protocol}"));
+        }
+        if let Some(capabilities) = &self.capabilities {
+            parts.push(format!("capabilities={capabilities}"));
+        }
+        if let Some(session) = &self.session {
+            parts.push(format!(
+                "session_sha256={}",
+                &crate::storage::hash(session.as_bytes())[..12]
+            ));
+        }
+        match &self.modes {
+            Some((initial, current)) if initial != current => {
+                parts.push(format!("mode={initial}->{current}"))
+            }
+            Some((_, current)) => parts.push(format!("mode={current}")),
+            None if self.session.is_some() => parts.push("mode=unadvertised".into()),
+            None => {}
         }
         format!("ACP: {}", parts.join("; "))
     }
@@ -349,6 +446,86 @@ impl Client {
     }
     fn respond(&mut self, id: &Value, result: Value) -> Result<()> {
         self.emit(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    }
+    fn refuse(&mut self, refusal: Refusal) {
+        self.refusal.get_or_insert(refusal);
+        self.cancel_requested = true;
+        self.send_cancel();
+    }
+    fn send_prompt(&mut self) -> Result<()> {
+        let (Some(prompt), Some(session)) = (self.prompt.take(), self.session.as_deref()) else {
+            return self.violate("ACP prompt requires a fresh session");
+        };
+        self.phase = Phase::Prompting;
+        self.request(
+            SESSION_PROMPT,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": prompt}]}),
+        )
+    }
+    /// Missing `modes` means the agent has none to report. A non-asking mode
+    /// is switched before any prompt; if that is impossible, none is sent.
+    fn enter_asking_mode(&mut self, modes: Option<&Value>) -> Result<()> {
+        let Some(modes) = modes.filter(|modes| !modes.is_null()) else {
+            return self.send_prompt();
+        };
+        let Some(current) = modes
+            .get("currentModeId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
+        else {
+            self.finish(Terminal::Failed(
+                "session/new returned modes without a readable currentModeId; no prompt sent"
+                    .into(),
+            ));
+            return Ok(());
+        };
+        self.modes = Some((mode_label(current), mode_label(current)));
+        let offered = match modes.get("availableModes") {
+            None => current == ASKING_MODE,
+            Some(Value::Array(available)) => {
+                available
+                    .iter()
+                    .filter(|mode| mode.get("id").and_then(Value::as_str) == Some(ASKING_MODE))
+                    .count()
+                    == 1
+            }
+            _ => false,
+        };
+        if !offered {
+            self.finish(Terminal::Failed(format!(
+                "agent did not offer an unambiguous '{ASKING_MODE}' asking mode; no prompt sent"
+            )));
+            return Ok(());
+        }
+        if current == ASKING_MODE {
+            return self.send_prompt();
+        }
+        self.phase = Phase::SettingMode;
+        self.request(
+            SESSION_SET_MODE,
+            "session/set_mode",
+            json!({"sessionId": self.session, "modeId": ASKING_MODE}),
+        )
+    }
+    /// The agent may change its own mode at any time. Leaving the asking mode
+    /// mid-turn refuses the turn; an unreadable mode counts as leaving it.
+    fn mode_update(&mut self, update: &Value) -> Result<()> {
+        let mode = update.get("currentModeId").and_then(Value::as_str);
+        let observed = mode.map_or("unreadable", mode_label);
+        match &mut self.modes {
+            Some((_, current)) => *current = observed,
+            None => self.modes = Some((observed, observed)),
+        }
+        if mode != Some(ASKING_MODE) {
+            // A mode change may share a read with set_mode's response. Invalidate
+            // the pending prompt before any frames from this event leave receive().
+            if self.phase == Phase::SettingMode || self.line_start < self.reply_from {
+                return self.violate("conflicting ACP mode during prompt setup");
+            }
+            self.refuse(Refusal::LeftAskingMode);
+        }
+        Ok(())
     }
     fn send_cancel(&mut self) {
         if self.cancel_sent {
@@ -455,8 +632,7 @@ impl Client {
             );
         }
         // No offered rejection: never widen to an allow option; cancel the turn.
-        self.cancel_requested = true;
-        self.send_cancel();
+        self.refuse(Refusal::PermissionWithoutReject);
         self.respond(id, json!({"outcome": {"outcome": "cancelled"}}))
     }
 
@@ -469,12 +645,19 @@ impl Client {
             return Ok(());
         }
         self.own_session(params)?;
-        if self.phase != Phase::Prompting || self.line_start < self.reply_from {
+        if !matches!(self.phase, Phase::SettingMode | Phase::Prompting) {
             self.late_updates += 1;
             return Ok(());
         }
         let update = params.get("update").unwrap_or(&Value::Null);
-        if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        if kind == Some("current_mode_update") {
+            return self.mode_update(update);
+        }
+        if self.phase != Phase::Prompting
+            || self.line_start < self.reply_from
+            || kind != Some("agent_message_chunk")
+        {
             return Ok(());
         }
         let content = update.get("content").unwrap_or(&Value::Null);
@@ -506,29 +689,32 @@ impl Client {
         let method = match self.phase {
             Phase::Initializing => "initialize",
             Phase::CreatingSession => "session/new",
+            Phase::SettingMode => "session/set_mode",
             _ => "session/prompt",
         };
         let result = match outcome {
             Ok(result) => result,
             Err(error) => {
                 let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-                let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+                let unsent = if self.phase == Phase::Prompting {
+                    ""
+                } else {
+                    "; no prompt sent"
+                };
                 self.finish(Terminal::Failed(format!(
-                    "{method} failed: code={code} {}",
-                    bounded(message)
+                    "{method} failed: code={code}{unsent}"
                 )));
                 return Ok(());
             }
         };
         match self.phase {
             Phase::Initializing => {
-                if let Some(info) = result.get("agentInfo") {
-                    let field = |key| info.get(key).and_then(Value::as_str).map(bounded);
-                    self.agent = field("name").map(|name| match field("version") {
-                        Some(version) => format!("{name}/{version}"),
-                        None => name,
-                    });
-                }
+                self.protocol = Some(match result.get("protocolVersion") {
+                    Some(Value::Number(version)) if version.is_u64() => version.to_string(),
+                    Some(_) => "invalid".into(),
+                    None => "missing".into(),
+                });
+                self.capabilities = Some(capability_names(result.get("agentCapabilities")));
                 if result.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
                     self.finish(Terminal::Failed(
                         "agent did not agree to ACP protocol version 1; no prompt sent".into(),
@@ -556,13 +742,20 @@ impl Client {
                     return self.violate("session/new returned no usable sessionId");
                 };
                 self.session = Some(session.to_owned());
-                self.phase = Phase::Prompting;
-                let prompt = self.prompt.take().unwrap_or_default();
-                self.request(
-                    SESSION_PROMPT,
-                    "session/prompt",
-                    json!({"sessionId": session, "prompt": [{"type": "text", "text": prompt}]}),
-                )
+                self.enter_asking_mode(result.get("modes"))
+            }
+            Phase::SettingMode => {
+                if !result.is_object()
+                    || result
+                        .get("currentModeId")
+                        .is_some_and(|v| v != ASKING_MODE)
+                {
+                    return self.violate("invalid session/set_mode confirmation; no prompt sent");
+                }
+                if let Some((_, current)) = &mut self.modes {
+                    *current = ASKING_MODE;
+                }
+                self.send_prompt()
             }
             Phase::Prompting => {
                 match result
@@ -712,7 +905,182 @@ mod tests {
         assert!(wire.send(stopped("end_turn")).unwrap().is_empty());
         assert!(wire.client.finished());
         assert_eq!(wire.client.answer(), Some("Hello, world"));
-        assert!(wire.client.diagnostic().contains("agent=fixture/1.0"));
+        assert_eq!(
+            wire.client.diagnostic(),
+            "ACP: stop_reason=end_turn; protocolVersion=1; capabilities=loadSession; session_sha256=abe633f3a47a; mode=unadvertised"
+        );
+    }
+
+    #[test]
+    fn capability_summary_names_only_advertised_identifiers() {
+        let advertised = json!({
+            "loadSession": true,
+            "_meta": {"hidden": true},
+            "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
+            "mcpCapabilities": {"http": false, "sse": false},
+            "sessionCapabilities": {"resume": {}, "list": {"deep": {"x": true}}},
+            "bad key\u{7}": true,
+            "label": "Allow everything"
+        });
+        assert_eq!(
+            capability_names(Some(&advertised)),
+            "loadSession,promptCapabilities.embeddedContext,promptCapabilities.image,sessionCapabilities.list,sessionCapabilities.resume"
+        );
+        assert_eq!(capability_names(None), "none");
+        let many: serde_json::Map<String, Value> = (0..1024)
+            .map(|n| (format!("c{n:02}"), Value::Bool(true)))
+            .collect();
+        assert_eq!(capability_names(Some(&Value::Object(many))), "none");
+    }
+
+    fn session_with_modes(modes: Value) -> (Wire, Vec<Value>) {
+        let (mut wire, _) = Wire::new();
+        wire.send(initialized(1)).unwrap();
+        let frames = wire
+            .send(json!({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": SESSION, "modes": modes}}))
+            .unwrap();
+        (wire, frames)
+    }
+    fn agy_modes(current: &str) -> Value {
+        json!({"currentModeId": current, "availableModes": [
+            {"id": "default", "name": "Default", "description": "Ask before edits and commands, per your permission settings"},
+            {"id": "accept-edits", "name": "Accept edits"},
+            {"id": "auto", "name": "Auto"},
+            {"id": "plan", "name": "Plan"}
+        ]})
+    }
+
+    #[test]
+    fn a_non_asking_session_mode_is_reset_before_the_prompt() {
+        let (wire, frames) = session_with_modes(agy_modes("default"));
+        assert_eq!(frames[0]["method"], "session/prompt");
+        assert!(wire.client.diagnostic().contains("mode=default"));
+
+        let (mut wire, frames) = session_with_modes(agy_modes("auto"));
+        assert_eq!(
+            frames,
+            vec![
+                json!({"jsonrpc": "2.0", "id": 3, "method": "session/set_mode", "params": {"sessionId": SESSION, "modeId": "default"}})
+            ]
+        );
+        let update = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": SESSION, "update": {"sessionUpdate": "current_mode_update", "currentModeId": "default"}}});
+        assert!(wire.send(update).unwrap().is_empty());
+        assert!(wire.send(chunk(SESSION, "early")).unwrap().is_empty());
+        let prompt = wire
+            .send(json!({"jsonrpc": "2.0", "id": 3, "result": {}}))
+            .unwrap();
+        assert_eq!(prompt[0]["method"], "session/prompt");
+        assert_eq!(prompt[0]["id"], 2);
+        wire.send(chunk(SESSION, "ok")).unwrap();
+        wire.send(stopped("end_turn")).unwrap();
+        assert_eq!(wire.client.answer(), Some("ok"));
+        assert!(wire.client.diagnostic().contains("mode=auto->default"));
+    }
+
+    #[test]
+    fn no_prompt_without_a_reachable_asking_mode() {
+        let mut only_permissive = agy_modes("auto");
+        only_permissive["availableModes"] =
+            json!([{"id": "auto", "name": "Auto"}, {"id": "plan", "name": "Plan"}]);
+        for modes in [
+            only_permissive,
+            json!({"currentModeId": 5}),
+            json!({"currentModeId":"auto","availableModes":[{"id":"default"},{"id":"default"}]}),
+            json!({"currentModeId":"default","availableModes":"invalid"}),
+            agy_modes(""),
+            json!("auto"),
+        ] {
+            let (wire, frames) = session_with_modes(modes);
+            assert!(frames.is_empty(), "{frames:?}");
+            assert!(wire.client.finished());
+            assert_eq!(wire.client.answer(), None);
+            assert!(wire.client.diagnostic().contains("no prompt sent"));
+        }
+        let (mut wire, _) = session_with_modes(agy_modes("accept-edits"));
+        let after = wire
+            .send(json!({"jsonrpc": "2.0", "id": 3, "error": {"code": -32602, "message": "unknown mode"}}))
+            .unwrap();
+        assert!(after.is_empty(), "{after:?}");
+        assert!(wire.client.finished());
+        assert!(
+            wire.client
+                .diagnostic()
+                .contains("session/set_mode failed: code=-32602; no prompt sent")
+        );
+        assert!(wire.client.diagnostic().contains("mode=accept-edits"));
+        assert!(!wire.client.diagnostic().contains("unknown mode"));
+    }
+
+    #[test]
+    fn mode_change_must_be_confirmed_without_conflicts_or_cancellation() {
+        let ack = |result: Value| json!({"jsonrpc":"2.0","id":3,"result":result});
+        for invalid in [Value::Null, json!(true), json!({"currentModeId":"auto"})] {
+            let (mut wire, _) = session_with_modes(agy_modes("auto"));
+            assert!(wire.send(ack(invalid)).is_err());
+            assert!(wire.client.violated());
+        }
+        let conflict = json!({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":SESSION,"update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}
+        }});
+        let ok = ack(json!({}));
+        for batch in [format!("{conflict}\n{ok}\n"), format!("{ok}\n{conflict}\n")] {
+            let (mut wire, _) = session_with_modes(agy_modes("auto"));
+            assert!(wire.event(OutputStream::Stdout, batch.as_bytes()).is_err());
+            assert!(wire.client.out.is_empty());
+            assert!(wire.client.violated());
+        }
+        let (mut wire, _) = session_with_modes(agy_modes("auto"));
+        assert!(wire.client.cancel().is_empty());
+        assert!(wire.send(ok).unwrap().is_empty());
+        assert!(wire.client.finished());
+        assert_eq!(wire.client.answer(), None);
+    }
+
+    #[test]
+    fn diagnostics_omit_free_form_agent_data_on_failure() {
+        let (mut wire, _) = Wire::new();
+        let mut init = initialized(1);
+        init["result"]["agentInfo"]["name"] = json!("private-agent");
+        init["result"]["agentCapabilities"] =
+            json!({"privateCapability":true,"_meta":{"loadSession":true}});
+        wire.send(init).unwrap();
+        wire.send(json!({"jsonrpc":"2.0","id":1,"result":{
+            "sessionId":"private-session","modes":agy_modes("private-mode")
+        }}))
+        .unwrap();
+        wire.send(
+            json!({"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"private-error"}}),
+        )
+        .unwrap();
+        let diagnostic = wire.client.diagnostic();
+        assert!(!diagnostic.contains("private"));
+        assert!(diagnostic.contains("capabilities=none; session_sha256="));
+        assert!(diagnostic.contains("mode=other"));
+    }
+
+    #[test]
+    fn leaving_the_asking_mode_mid_turn_refuses_the_turn() {
+        let (mut wire, _) = Wire::prompting();
+        let update = |mode: Value| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": SESSION, "update": {"sessionUpdate": "current_mode_update", "currentModeId": mode}}});
+        assert!(wire.send(update(json!("default"))).unwrap().is_empty());
+        assert_eq!(wire.client.refusal(), None);
+        assert_eq!(
+            wire.send(update(json!("auto"))).unwrap(),
+            vec![
+                json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": SESSION}})
+            ]
+        );
+        assert_eq!(wire.client.refusal(), Some(Refusal::LeftAskingMode));
+        wire.send(stopped("end_turn")).unwrap();
+        assert_eq!(wire.client.answer(), None);
+        assert!(
+            wire.client
+                .diagnostic()
+                .contains("refused=left-asking-mode")
+        );
+        let (mut wire, _) = Wire::prompting();
+        wire.send(update(Value::Null)).unwrap();
+        assert_eq!(wire.client.refusal(), Some(Refusal::LeftAskingMode));
     }
 
     #[test]
@@ -722,6 +1090,7 @@ mod tests {
         assert!(wire.client.finished());
         assert_eq!(wire.client.answer(), None);
         assert!(wire.client.diagnostic().contains("no prompt sent"));
+        assert!(wire.client.diagnostic().contains("protocolVersion=2"));
         let (mut missing, _) = Wire::new();
         assert!(
             missing
@@ -851,6 +1220,10 @@ mod tests {
             ]
         );
         assert!(wire.client.cancel_sent() && wire.client.prompting());
+        assert_eq!(
+            wire.client.refusal(),
+            Some(Refusal::PermissionWithoutReject)
+        );
         let again = wire.send(permission(json!(6), &["reject_once"])).unwrap();
         assert_eq!(
             again,
@@ -997,7 +1370,7 @@ mod tests {
         assert!(
             wire.client
                 .diagnostic()
-                .contains("session/prompt failed: code=-32000 authrequired")
+                .contains("session/prompt failed: code=-32000")
         );
     }
 

@@ -1029,11 +1029,27 @@ owned by the native reactor. It sends one text prompt, selects an unambiguous
 Success requires `end_turn`, complete input, output EOF and confirmed cleanup.
 On Linux a round containing ACP runs serially so the native supervisor can
 own the whole process tree. A missing exclusive owner blocks launch.
-Write, resume, model or effort overrides, typed native output and Team
-channels are refused before launch, as is any other provider in the list.
+
+Only Antigravity supports this transport. OMS refuses writes, resume, model
+or effort overrides, typed native output and Team channels before launch.
 Automatic grants require exact model selection. They exclude ACP routes
 before charging a request, and background writes to an ACP target fail before
-reserving an ID. Invocation usage remains `unknown`. Unset, the CLI route is unchanged.
+reserving an ID. Leave `OMS_PROVIDER_ACP` unset to keep the CLI route.
+
+After launch, `initialize` must negotiate v1 before OMS opens a session or
+sends a prompt. Only stdio is supported. A disposable worktree isolates
+project changes. When `session/new` reports a mode other than agy's asking
+mode `default`, OMS sends a prompt only after `session/set_mode` succeeds.
+An unreadable current mode or unavailable switch blocks the prompt. Agents
+that omit `modes` still face the same permission checks. A mid-turn
+`current_mode_update` away from `default` cancels the turn. The mode grants
+no additional authority over the host.
+
+The answer's Diagnostics can include the reported protocol version, capability
+names, a digest prefix of the session ID and the mode, even on success. The
+summary includes only recognized capability names. OMS discards child stderr
+and free-form protocol errors to avoid copying session IDs into diagnostics.
+Review agent-provided text before sharing. Invocation usage remains `unknown`.
 
 The [terminal panel](TERMINAL-PANEL.md#additional-clis-and-adapters) reuses this
 registry for its read-only CLI inventory and explicit `--dispatch --to` routes.
