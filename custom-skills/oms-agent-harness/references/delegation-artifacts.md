@@ -12,50 +12,18 @@ oms peer-delegate --to codex --repo . --prompt "Implement the bounded fix."
 write delegation from the authorized request; no wording classifier selects
 write authority. Task-aware calls and delegates record their own outcomes.
 
-## Allocate an ordinary request
+## Scoped collaboration
 
-Work directly or delegate within scope. A keyword match grants no authority
-to start a provider or change files. Inspect relevant source first.
+Work directly or use the native CLI's planning and subagent features.
+For parallel writes, use disjoint scopes and isolated worktrees. A Room member
+or a native child receives only the authority actually assigned. A bounded
+write lease still requires its verifier and patch admission. Preserve the
+task revision and share only the necessary evidence across session boundaries.
 
-- Answer, status, diagnosis, or review: keep read-only authority. Ask an
-  independent peer only when its judgment can change the decision.
-- Tiny known edit: do it locally; delegation setup can cost more than the edit.
-- Substantial, well-specified routine work: use one-shot `--workload routine`.
-  Keep uncertain decisions with the parent and delegate the resolved portion.
-- A standalone write needs response-driven instructions before patch acceptance,
-  and no existing collaborator can take it: use `--interactive` with an explicit
-  turn cap and `OMS_PEER_TIMEOUT`. Inspect each response/patch before the next
-  turn; do not repeat the whole request.
-- Several dependent implementation steps: use the reviewed autopilot plan;
-  follow [autonomy-loop.md](autonomy-loop.md), not a chain of interactive workers.
-
-Multi-agent runs cost several times the tokens of one loop, so delegation pays
-only for parallel-safe writes, read-only exploration that would bloat the main
-context, independent verification, and permission separation. `peer-delegate
---dry-run` prints an advisory `inline` / `researcher` / `worker` verdict from
-facts (brief size, named paths, overlap with another claimed plan task, whether
-a mechanical check exists; `--json` for a record). It never refuses a delegate
-and is not verification evidence; thresholds are
-`OMS_DELEGATE_ADVICE_SMALL_BYTES` and `OMS_DELEGATE_ADVICE_SMALL_PATHS`.
-
-These roles are provider-neutral. A top-level Claude Code session may allocate
-a Codex worker using the same CLI and reviewed `assignment` as the reverse.
-An OMS worker remains a worker even if its native CLI can spawn agents: return
-a requested split or missing decision to the existing parent. Use shared OMS
-task/lease/artifact references, not a Codex-only conversation identifier, for
-cross-provider coordination. Native app threads remain an optional local UI.
-An explicitly assigned native provider orchestrator may coordinate native
-children within its task scope and effective permissions. Requests to add
-OMS-managed workers go back to Overall Main for the existing dispatch checks.
-
-For each worker, supply the outcome, relevant source paths, constraints/authority,
-verified facts versus uncertainty, a verifier, and a concise return contract.
-Default to fresh context: when native `spawn_agent` offers `fork_turns`, explicitly
-use `"none"`; omitting it may inherit the whole parent context. Use recent turns
-or full history only when requested or necessary, explaining why a brief is
-insufficient. Preserve applicable instructions, not unrelated conversation.
-Let the worker inspect referenced source; add missing context selectively.
-Repair calls remain fresh: retain the original brief and required evidence.
+For an approved one-off assignment, use a short brief with a goal, scope
+and checks. If the result needs iteration, the optional interactive route
+has a turn cap. See [automatic runs](autonomy-loop.md) for an explicitly
+requested unattended task.
 
 ### Write a brief
 
@@ -275,10 +243,7 @@ It is detection, not a sandbox, and these stay outside it:
 Closing those needs process isolation, which a bash harness does not have. Treat
 a clean result as "no repository surface moved", not as "the worker was safe".
 
-## Panel main command reference
-
-For optional collaboration and custody see
-[coordination-layers.md](coordination-layers.md).
+## Optional panel dispatch
 
 - Read judgment: `oms consult --to PROVIDER --repo . --prompt TEXT`.
   Bounded implementation: `oms peer-delegate --to PROVIDER --repo .

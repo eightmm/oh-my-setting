@@ -99,7 +99,6 @@
         "status": "partial", "verified": "fixture",
         "impl": ["crates/oms-command-lifecycle/src/integrations.rs::expected", "crates/oms-command-lifecycle/src/integrations.rs::hooks", "crates/oms-command-hooks/src/guards.rs::command", "crates/oms-command-hooks/src/guards.rs::git_move"],
         "test": ["crates/oms-command-lifecycle/tests/native_lifecycle.rs::native_configuration_and_services", "crates/oms-command-hooks/src/guards.rs::merge_and_pull_on_a_protected_branch_need_the_landing_gate"],
-        "main_write_guard": {"status": "unsupported", "covers": [], "note": "Native sessions may edit within host permissions."},
         "limit": "Settings writer registers PreToolUse command and git-move guards on Bash, PostToolUse/PostToolUseFailure hooks (fail-ledger on Bash, syntax guard on Edit|Write|MultiEdit; the tool has already run and advisories may use additionalContext) and observational hooks (UserPromptSubmit, Stop, SessionStart/End, PreCompact, Notification). Per the Claude hooks docs, a PreToolUse hook denies the call by exit 2 or permissionDecision deny; the guard functions return a refusal verdict for supplied payloads and fail open on unparseable input. That is distinct from hook execution failure (cannot start, timeout, exit other than 0 or 2, invalid output), which by default lets the action proceed and blocks only with onFailure=block; OMS writes onFailure=block only when its capability probe or OMS_GUARD_FAIL_CLOSED allows. Fixtures establish no live callback delivery or runtime enforcement."
       }
     },
@@ -147,7 +146,6 @@
         "status": "partial", "verified": "fixture",
         "impl": ["crates/oms-command-lifecycle/src/plugins.rs::native_codex", "crates/oms-command-lifecycle/src/plugins.rs::apply_codex", "crates/oms-command-lifecycle/src/plugins.rs::codex_hooks"],
         "test": ["crates/oms-command-lifecycle/tests/native_lifecycle.rs::native_configuration_and_services"],
-        "main_write_guard": {"status": "unsupported", "covers": [], "note": "Native sessions may edit within host permissions."},
         "limit": "The Codex plugin hooks.json registers PostToolUse syntax checks on apply_patch, Bash telemetry and a non-blocking Stop notice. Shell commands are not pre-checked. Codex may hold a changed plugin hook as untrusted until it is reviewed. Fixtures verify the written file and the callback verdict, not live Codex hook delivery."
       }
     },
@@ -181,8 +179,7 @@
         "status": "partial", "verified": "fixture",
         "impl": ["crates/oms-command-lifecycle/src/plugins.rs::apply", "crates/oms-command-lifecycle/src/agy_hook.rs::run"],
         "test": ["crates/oms-command-lifecycle/tests/native_lifecycle.rs::agy_surface_probe_exercises_tool_hooks", "crates/oms-command-lifecycle/tests/native_lifecycle.rs::agy_native_calls_reach_panel_attempts"],
-        "main_write_guard": {"status": "unsupported", "covers": [], "note": "The host PreToolUse contract can deny a call, but OMS registers no Main write guard: the surface probe certifies only allow decisions on subagent and workflow tools, and Antigravity's file-edit tool names and path arguments are not certified."},
-        "limit": "The Antigravity plugin writer adds PreToolUse/PostToolUse only for subagent and workflow tool names and only after the surface probe (or explicit opt-in) certifies tool hooks; the callback tracks panel attempts and registers no shell-command or Main write guard. Fixtures use fake binaries; no live delivery or blocking is established."
+        "limit": "The Antigravity plugin writer adds PreToolUse/PostToolUse only for subagent and workflow tool names and only after the surface probe (or explicit opt-in) certifies tool hooks; the callback tracks panel attempts and registers no shell-command guard. Fixtures use fake binaries; no live delivery or blocking is established."
       }
     },
     "pi": {
@@ -215,7 +212,7 @@
       "usage": {"status": "unsupported", "verified": "fixture", "note": "Native output decoding extracts answer text without usage measurements; canonical receipts retain unknowns, and there is no native panel quota/context reader."},
       "handoff": {"status": "unsupported", "verified": "fixture", "note": "Native session-handoff capture has no Pi digest."},
       "served_model": {"status": "unknown", "verified": "fixture", "note": "A completed-turn decoder exists for anthropic-messages and openai-completions, but installed Pi 1.5.2 emits responseModel only on substitution and routes OpenAI through Responses, and Google adapters stamp the request; routes are declared unattested or unreported, so live mixed activation stays blocked."},
-      "tool_guard": {"status": "unsupported", "verified": "fixture", "main_write_guard": {"status": "unsupported", "covers": [], "note": "No tool-call hook surface."}, "note": "Pi hook events only refresh panel presence (pi_hook); native code registers no pre-tool guard for Pi."}
+      "tool_guard": {"status": "unsupported", "verified": "fixture", "note": "Pi supports panel presence and prompt notices. No pre-tool guard is registered."}
     },
     "cursor": {"profile": "exec-only"},
     "grok": {"profile": "exec-only"},

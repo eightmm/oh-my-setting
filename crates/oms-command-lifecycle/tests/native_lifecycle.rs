@@ -4191,6 +4191,9 @@ esac
         &json!({"custom":true,"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
         {"type":"command","command":legacy("command-guard-hook.sh"),"onFailure":"block"},
         {"type":"command","command":format!("'{}' main-write-guard-hook",home.join(".local/bin/oms").display())},
+        {"type":"command","command":legacy("main-write-guard-hook.sh")},
+        {"type":"command","command":"oms main-write-guard-hook"},
+        {"type":"command","command":"oms main-write-guard-hook --custom"},
         {"type":"command","command":"custom main-write-guard-hook"},
         {"type":"command","command":"custom-hook"}
     ]}]},"statusLine":{"type":"command","command":format!("python3 '{}'",source.join("scripts/claude-statusline.py").display())}}),
@@ -4205,7 +4208,7 @@ esac
             .to_string()
             .matches("main-write-guard-hook")
             .count(),
-        1
+        2
     );
     assert!(
         installed
@@ -4227,6 +4230,11 @@ esac
     success(call("install-claude-hooks", &["--remove"], &source, &host));
     let removed = read(&settings);
     assert!(removed.to_string().contains("custom-hook"));
+    assert!(
+        removed
+            .to_string()
+            .contains("oms main-write-guard-hook --custom")
+    );
     assert!(removed.get("statusLine").is_none());
     write(&settings, &json!({"hooks":[]}));
     assert_ne!(call("install-claude-hooks", &[], &source, &host).0, 0);

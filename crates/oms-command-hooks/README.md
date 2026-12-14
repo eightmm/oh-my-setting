@@ -14,8 +14,7 @@ does not change process-global cwd, environment, signal handlers or toolchains.
 | --- | --- |
 | `command-guard-hook` | JSON command event; refusal on stderr with exit 2; malformed input allows with a diagnostic. `--audit [N]` accepts decimal counts, clamps 0 to 1 and large counts to 1000, and prints the audit view; `--audit --hours H` (1–720) instead counts retained rows in the last H UTC hours by verdict category only (refused, bypassed, noted, other; no rule, command or timestamp text is printed), reports rows with unusable timestamps, and says the window is possibly incomplete or unknown when the 1000-row cap is reached and the oldest dated row is not strictly before the window start. Invoke it as `bash scripts/command-guard-hook.sh --audit --hours H`. |
 | `git-move-guard-hook` | Panel-main command event; moving canonical Git state while calls are live exits 2 on stderr; other events allow. Malformed registry entries remain live. |
-| `main-write-guard-hook` | Compatibility no-op for a prior installation. Native file permissions apply. Installation retires the exact owned registration. |
-| `syntax-guard-hook` | Edit/Write/MultiEdit/apply_patch event; bounded findings in PostToolUse additionalContext JSON, always exit 0. At most 12 paths and 2 MiB per file. TOML uses oms-toml, JSON uses serde_json; Bash and Python edits use their syntax oracle. |
+| `syntax-guard-hook` | Edit/Write/MultiEdit/apply_patch event; bounded findings in PostToolUse additionalContext JSON. Findings exit 0. Helper integrity failures still exit 2. At most 12 paths and 2 MiB per file. TOML uses oms-toml, JSON uses serde_json; Bash and Python edits use their syntax oracle. |
 | `fail-ledger-hook` | Claude Bash result/failure events record or resolve a failure. Interrupted and background results do not resolve. Optional peer notices use additionalContext with exit 0. |
 | `resume-hook` | SessionStart event; plain resume text bounded to 4096 bytes, exit 0. Reads task/plan, handoff, failure, land, update, relay and optional memory state. |
 | `telemetry-hook` | Bounded identifiers and numeric usage, exit 0. Codex Bash PostToolUse can return an advisory in additionalContext. |
@@ -42,8 +41,11 @@ optional advice on the third failure of a command, the first completed check
 after an observed edit, or a confirmed task block. A block requires matching
 command, task ID and successful transition output. Checks require explicit
 success or failure evidence.
-Tool IDs deduplicate callbacks. A successful rerun
-clears its failure count. Elapsed time and token usage never trigger advice.
+Tool IDs deduplicate callbacks. The observer counts up to four interleaved
+commands by digest. A successful rerun clears its failure count. During a
+cooldown or while peer work is pending or unread, one recent opportunity
+can wait for the next prompt, resume or compaction. A matching success or
+new edit clears stale advice. Elapsed time and token usage never trigger advice.
 `OMS_COLLABORATION_AWARENESS=0` turns suggestions off. The grant controls
 the cooldown (600 seconds by default). No hook launches a peer or wakes a host.
 

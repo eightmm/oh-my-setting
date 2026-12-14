@@ -1,7 +1,12 @@
 # Native agent-plan domain
 
 This crate owns the schema-3 plan domain and `agent-plan` command in the root
-Rust workspace. Native parent services supply lifecycle, Room, permissions,
+Rust workspace. Use a Plan for explicit shared contracts and durable leases.
+Native sessions and peer consultation work independently. A team can bind
+members directly to the owner. An optional read-only lead retains its restricted
+request channel. Registration alone grants no execution permissions.
+
+Native host services supply lifecycle, Room, permissions,
 verification and publication producers. A successful compilation alone grants
 no task completion, release or publication authority. Legacy source names below
 are historical porting anchors.
@@ -9,8 +14,8 @@ are historical porting anchors.
 ## Entry points and consumers
 
 `Request::parse(&[OsString]) -> Result<Request>` recognizes the existing command
-and option spellings. Options can precede or follow the command. `USAGE` retains
-the existing shell usage text for the parent CLI's help adapter. Path arguments
+and option spellings. Options can precede or follow the command. `USAGE` supplies
+the public CLI help text. Path arguments
 remain OS strings; textual contracts require the same bounded text checks as
 their evidence producers.
 
@@ -31,8 +36,8 @@ The internal consumers have one authority entry point:
 
 | Existing consumer | Native calls / returned contract |
 |---|---|
-| `scripts/plan-from-spec.sh` | `Plan::execute` with `ApplyProposal`; all tasks and the reviewed project contract publish in one plan CAS; exact replay is read-only |
-| `scripts/goal-drive.sh`, `scripts/autopilot.sh` | `Plan::status_snapshot`, `Plan::execute` with `Next`, `RecoverOwner`, `Reclaim`, and `Accept`; schema-1 status retains verified/closed distinction |
+| `oms plan-from-spec` | `Plan::execute` with `ApplyProposal`; all tasks and the reviewed project contract publish in one plan CAS; exact replay is read-only |
+| `oms goal-drive`, `oms autopilot` | `Plan::status_snapshot`, `Plan::execute` with `Next`, `RecoverOwner`, `Reclaim`, and `Accept`; schema-1 status retains verified/closed distinction |
 | [Native panel control](../oms/src/services_control.rs) and [landing](../oms/src/services_landing.rs) | `EvidenceSnapshot`, `Claim`, `Start`, `Review`, `Land`, `Finish`; `json::projection` / `json::receipt_digest` implement the shared landing fence |
 | Room carry / reviewed research | `AcceptResearch`, `ApproveMainResearch`, `AcceptMainResearch`, `Satisfy`; receipt validation rechecks immutable stream prefixes and native ownership |
 | Native runtime/work projections | `Plan::work_status_snapshot(&[&str])` calls the existing `oms-work-inspect` status validator; it cannot grant a mutation |

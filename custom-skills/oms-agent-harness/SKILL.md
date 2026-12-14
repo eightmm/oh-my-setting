@@ -11,7 +11,7 @@ description: >
 Use the native session directly. Planning, native subagents and cross-provider
 calls are optional. Main identifies the session attached to the user. Existing
 Room ownership, assigned scopes, leases and approval checks still apply.
-See [coordination-layers.md](references/coordination-layers.md) for handoffs.
+Transfer active sessions through a checked swap.
 Operate OMS internally. Users give goals, constraints, and authority.
 Never ask users to copy commands, digests, `.oms` paths, or recovery procedures.
 Ask only for material decisions or new authority.
@@ -34,16 +34,16 @@ approvals, commit intents, or publication intents.
 | Panel status in chat | On the installed OMS Core/Full MCP server call `oms_panel_snapshot` with the current trusted project checkout as `repo`. For the standalone `@OMS` connection, use `project` only when it lists aliases. Refresh on request. |
 | Collaboration | Use a live `thread` for continuity. If another perspective would help, inspect `oms consult --auto-status`. Under an enabled grant submit `oms consult --auto --async --request-id ID --prompt BRIEF`. Continue local work and retrieve with `oms consult --result --request-id ID`. See [consultation](references/cross-agent-consultation.md). |
 | Context | Use `oms graph project context --task "..."` when relationships or change impact are unclear; reuse a current pack. Direct search suffices for known local scope. Outline a large file with `oms graph project api PATH` before reading it whole. `oms runtime context --target PATH` supplies bounded source bytes. |
-| Delegation | When authorized: `oms panel --dispatch ROLE`, `oms peer-delegate --to NAME` (one write). For multi-slice terminal panel control-tower work use `oms-panel-orchestrator`. Load [roles.md](references/roles.md), [model-routing.md](references/model-routing.md), [delegation-artifacts.md](references/delegation-artifacts.md) as needed. |
+| Delegation | For approved writes use disjoint paths in isolated worktrees. Check [delegation and admission](references/delegation-artifacts.md), [routing](references/model-routing.md) and `oms panel --results --json` for retained receipts. |
 | Verification and landing | Run local checks directly. For creating a project verification skill, see [verification skill guidance](references/verification-skill.md). `oms peer-review --gate` is for authorized peer review, not every edit. `patch-land` admits/applies worker patches; `oms land` gates a committed worktree and opens a GitHub PR when authorized; it merges and updates only with `--merge`. |
 | Request tracking | Preserve unresolved requests, decisions and evidence across handoffs. Reuse relevant Room notes or Plan records when present. Keep raw prompts private. |
 | Continuity | Journal for history, agent-memory for stable facts, session-handoff for local sessions, runtime capsule for sanitized transfer. See [state-memory.md](references/state-memory.md). |
 | Operations | `oms doctor` for health, `oms update` for install updates, `oms tick` for scheduled repo maintenance. Optional profile/backend/experiment flows and the advisory-verb table use [runtime-core.md](references/runtime-core.md). |
 
 For a status request, keep the interaction read-only. Report the project and
-snapshot time, the observed Main/Room and recorded lead or worker attempts,
+snapshot time, observed sessions and peer calls,
 current task, results and items needing attention. Keep review and evidence
-counts scoped to the repository. Mark unavailable data and unobserved roles.
+counts scoped to the repository. Mark unavailable data and unobserved activity.
 If the snapshot tool is missing, identify the missing connection.
 
 Use `oms list` for entrypoints, command routing for variants,
@@ -87,8 +87,7 @@ projections, not authority.
 - Shared decisions: [shared-projections.md](references/shared-projections.md)
 - Graphs: [graphs.md](references/graphs.md)
 - Plans, failures, recovery: [plans-recovery.md](references/plans-recovery.md)
-- Worker roles: [roles.md](references/roles.md)
-- Main, Lead and Worker duties: [coordination-layers.md](references/coordination-layers.md)
+- Optional profiles: [roles.md](references/roles.md)
 - Consultation: [cross-agent-consultation.md](references/cross-agent-consultation.md)
 - Review/release gates: [review-gates.md](references/review-gates.md)
 - Prior session: [session-handoff.md](references/session-handoff.md)

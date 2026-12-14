@@ -56,10 +56,8 @@ OMS를 활용해 OMS를 발전시키는 개발 방향과, 실제로 추가할 �
 | 분업·독립 검토·지속적인 문맥 보존이 필요함 | 기존 위임·Room·Plan 경로에서 필요한 역할만 선택 |
 | 반복 실행이 승인된 명확한 다단계 목표 | 현재 capability와 한도가 맞는 기존 Autopilot 계약 적용 |
 
-팀 Main은 [계층 계약](../custom-skills/oms-agent-harness/references/coordination-layers.md)에 따라
-계획·배정·검토·종합을 담당한다. Native 도구를 사용할 수 있다는 사실이 팀 Main의 직접 편집이나
-worker의 권한 확대를 허용하지 않는다. 팀 없는 단독 작업과 별도 Lead·Team의 필요성도 같은 계약으로 판단한다.
-모든 provider, Council, Graph 조회 또는 새 Plan을 매 요청마다 호출하는 절차는 만들지 않는다.
+현재 [세션과 협업](NATIVE-COLLABORATION.md)에서는 직접 구현하거나
+독립적인 동료를 선택할 수 있다. 기존 권한, 격리 범위와 작업 소유권은 유지한다.
 
 OMS가 필요한 상황에서 선택되지 않았다면 **미설치 / hook 미도달 / 추천 누락 / 미지원 기능 /
 실행 결함 / native 경로가 더 적절함**을 먼저 구분한다. 이 관측 없이 강제 수준을 높이지 않는다.

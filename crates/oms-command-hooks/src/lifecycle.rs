@@ -840,24 +840,16 @@ fn budget(v: &Value, repo: &Path, ctx: &Context<'_>) -> Result<Option<String>, S
             .unwrap_or(0)
             .saturating_add(1);
         let hours = (now_secs - began) / 3600.;
-        let band = (4.
-            * (if turns_cap > 0 {
-                turns as f64 / turns_cap as f64
-            } else {
-                0.
-            })
-            .max(if hours_cap > 0 {
-                hours / hours_cap as f64
-            } else {
-                0.
-            })) as u64;
+        let reached =
+            turns_cap > 0 && turns >= turns_cap || hours_cap > 0 && hours >= hours_cap as f64;
         let latched = state["budget_band"].as_u64().unwrap_or(0);
         let continuing = v["stop_hook_active"] == true || v["stopHookActive"] == true;
-        let notify = band >= 4 && latched < 4 && !continuing;
+        let notify = reached && latched < 4 && !continuing;
         state["budget_turns"] = json!(turns);
         state["updated_at"] = json!(ctx.snapshot.now());
         if notify {
-            state["budget_band"] = json!(band);
+            // Existing sessions use 4 to mark the threshold notice as delivered.
+            state["budget_band"] = json!(4);
         }
         Ok((json_line(&state), (notify, turns, hours)))
     })?;
@@ -1345,19 +1337,6 @@ pub(crate) fn resume(v: &Value, ctx: &Context<'_>) -> Output {
             lines.push(format!("- failures: {retiring} one-shot hook failure(s), auto-retire on TTL; {stale} stale on an older commit (oms fail-ledger list --unresolved)"));
         }
     }
-    if repo.join(".oms/plan/autopilot-run.json").is_file() {
-        let mut args = vec!["--repo".into(), repo.as_os_str().into(), "shadow".into()];
-        if !session(v).is_empty() {
-            args.extend(["--session".into(), session(v).into()]);
-        }
-        let r = oms_command_autonomy::run("autopilot", &args, &repo, ctx.interrupted);
-        if r.0 == 0 && !r.1.is_empty() {
-            lines.push(format!(
-                "- autopilot: {}",
-                String::from_utf8_lossy(&r.1).trim_end()
-            ));
-        }
-    }
     let update = oms_command_lifecycle::run_with_source(
         "auto-update",
         &["attention".into()],
@@ -1390,7 +1369,7 @@ pub(crate) fn resume(v: &Value, ctx: &Context<'_>) -> Output {
         let _ = std::fs::remove_file(state_path(&repo, v, ".hint"));
     }
     if text(v, "source") == "compact" && !lines.is_empty() {
-        lines.push("- after compaction: the lines above were re-read from .oms state, not from the summary; OMS skills are invoked by name (/oms-<skill>), and oms state shows the rest".into());
+        lines.push("- after compaction: refreshed from .oms state".into());
     }
     if env("OMS_RESUME_MEMORY") == "1" {
         let task_goal = if oms_command_task::packet::current_goal_eligible(&task, freshness) {

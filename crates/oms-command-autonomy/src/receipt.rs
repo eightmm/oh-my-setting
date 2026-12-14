@@ -1478,13 +1478,22 @@ fn fresh(ctx: &Context<'_>, args: &Args) -> Result<Value> {
         args.get("collaboration", "off")? == "auto" || !planning::has_council_options(args),
         "council selection requires --collaboration auto",
     )?;
-    let council = planning::selected_council(args, &Default::default())?;
-    let planner = ctx
-        .services
-        .normalize_provider(args.get("planner", "claude")?)?;
     let worker = ctx
         .services
         .normalize_provider(args.get("worker", "codex")?)?;
+    // A fresh local run can stay on the selected worker transport. Preserve
+    // the historical provider for explicit planner model pins and mixed runs.
+    let default_planner = if args.has("planner-model")
+        || args.has("planner-fallback-model")
+        || args.has("mixed-policy")
+    {
+        "claude"
+    } else {
+        &worker
+    };
+    let planner = ctx
+        .services
+        .normalize_provider(args.get("planner", default_planner)?)?;
     let reviewer = ctx.services.normalize_provider(args.get(
         "reviewer",
         if worker == "codex" { "claude" } else { "codex" },
@@ -1544,8 +1553,14 @@ fn fresh(ctx: &Context<'_>, args: &Args) -> Result<Value> {
         "review-mode",
         if args.flag("draft-pr") || args.flag("unattended") {
             "gate"
-        } else {
+        } else if args.has("milestones")
+            || args.has("reviewer")
+            || args.has("reviewer-model")
+            || args.has("reviewer-fallback-model")
+        {
             "shadow"
+        } else {
+            "off"
         },
     )?;
     let mut row = json!({"schema": 1, "kind": "autopilot-run", "stage": "proposing", "repo": ctx.repo, "spec_sha256": spec.sha256, "providers": {"planner": planner, "worker": worker, "reviewer": reviewer}, "routing": routing, "contract": {"allowed": allowed.join(","), "base": branch, "base_sha": base(ctx, remote, &branch)?, "remote": remote, "max_cycles": args.number("max-cycles", 10, 1, 10)?, "max_writers": args.number("max-writers", 1, 1, 16)?, "initial_tasks": args.number("initial-tasks", 6, 1, 12)?, "replan_tasks": args.number("replan-tasks", 2, 1, 2)?, "auto_repair": args.flag("auto-repair"), "retry_known": args.flag("retry-known"), "review_mode": review_mode, "draft_pr": args.flag("draft-pr"), "allow_verifier_change": args.flag("allow-verifier-change"), "allow_floor_change": args.text("allow-floor-change")?, "collaboration": args.get("collaboration", "off")?}, "proposal": {"path": "", "sha256": ""}, "branch": format!("oms/autopilot-{}", &spec.sha256[..12]), "owner_id": value::random("owner_")?, "updated": value::now()});
@@ -1589,6 +1604,7 @@ fn fresh(ctx: &Context<'_>, args: &Args) -> Result<Value> {
         row["contract"]["mixed_execution"] = frozen;
     }
     if row["contract"]["collaboration"] == "auto" {
+        let council = planning::selected_council(args, &Default::default())?;
         row["contract"]["council"] = value::from_plan(&council.value())?;
     }
     if args.has("milestones") {
@@ -4896,7 +4912,25 @@ mod tests {
                 .is_none()
         );
 
-        let advisory = fresh(&ctx, &parse(&[])).unwrap();
+        let local = fresh(&ctx, &parse(&[])).unwrap();
+        assert_eq!(local["contract"]["review_mode"], "off");
+        assert!(local["contract"].get("council").is_none());
+        assert_eq!(local["providers"]["planner"], local["providers"]["worker"]);
+        let pinned = fresh(
+            &ctx,
+            &parse(&[
+                "--worker",
+                "claude",
+                "--planner",
+                "codex",
+                "--reviewer",
+                "codex",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(pinned["providers"]["planner"], "codex");
+        assert_eq!(pinned["contract"]["review_mode"], "shadow");
+        let advisory = fresh(&ctx, &parse(&["--review-mode", "shadow"])).unwrap();
         assert!(
             advisory["contract"]
                 .get("candidate_review_version")

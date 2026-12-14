@@ -13,8 +13,6 @@ pub mod native_model;
 #[cfg(unix)]
 mod native;
 #[cfg(unix)]
-mod policy;
-#[cfg(unix)]
 mod render;
 #[cfg(unix)]
 mod sort;

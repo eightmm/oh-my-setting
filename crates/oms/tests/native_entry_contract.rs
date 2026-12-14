@@ -1156,24 +1156,16 @@ fn public_agent_role_uses_validated_source_for_all_seven_modes() {
     ] {
         std::fs::create_dir_all(f.0.join(dir)).unwrap();
     }
-    for (name, bytes) in [
-        (
-            "panel-routing.json",
-            include_bytes!("../../oms-command-agent-role/tests/data/panel-routing.json").as_slice(),
-        ),
-        (
-            "role-contracts.json",
-            include_bytes!("../../oms-command-agent-role/tests/data/role-contracts.json")
-                .as_slice(),
-        ),
-    ] {
-        std::fs::write(f.0.join("config").join(name), bytes).unwrap();
-        std::fs::write(
-            data.join("config").join(name),
-            b"invalid data-repository policy",
-        )
-        .unwrap();
-    }
+    std::fs::write(
+        f.0.join("config/role-contracts.json"),
+        include_bytes!("../../../config/role-contracts.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("config/role-contracts.json"),
+        b"invalid data-repository policy",
+    )
+    .unwrap();
     let renders: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../oms-command-agent-role/tests/data/render.json"
     ))

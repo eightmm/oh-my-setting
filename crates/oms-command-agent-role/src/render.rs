@@ -1,5 +1,4 @@
 use regex::Regex;
-use serde_json::Value;
 use std::sync::LazyLock;
 
 static MANDATE: LazyLock<Regex> =
@@ -50,7 +49,6 @@ pub(crate) fn render(
     role: &str,
     text: &str,
     bundled: bool,
-    policy: &Value,
 ) -> Result<String, String> {
     // Source membership is decisive; a same-name project/global override never writes.
     let writable = bundled
@@ -67,13 +65,6 @@ pub(crate) fn render(
     let name = format!("oms-{role}");
     let desc = description(text, role);
     let body = text.trim_end_matches('\n').to_string() + "\n";
-    // Rendering does not use dispatch aliases or catalog upgrades: the canonical
-    // renderer takes the first matching provider in the role's configured tier.
-    let route = policy["roles"]
-        .get(role)
-        .and_then(|row| row["tier"].as_str())
-        .and_then(|tier| policy["tiers"][tier].as_array())
-        .and_then(|routes| routes.iter().find(|route| route["provider"] == provider));
     if provider == "claude" {
         let mut lines = vec![
             "---".into(),
@@ -88,14 +79,6 @@ pub(crate) fn render(
                 }
             ),
         ];
-        if let Some(route) = route {
-            lines.push(format!("model: {}", route["model"].as_str().unwrap()));
-            let effort =
-                crate::native_model::normalized_effort(route["effort"].as_str().unwrap_or(""));
-            if !effort.is_empty() {
-                lines.push(format!("effort: {effort}"));
-            }
-        }
         lines.extend(["---".into(), String::new(), body]);
         return Ok(lines.join("\n"));
     }
@@ -138,16 +121,6 @@ pub(crate) fn render(
         format!("name = {}", quoted(&name)),
         format!("description = {}", quoted(&desc)),
     ];
-    if let Some(route) = route {
-        lines.push(format!(
-            "model = {}",
-            quoted(route["model"].as_str().unwrap())
-        ));
-        let effort = crate::native_model::normalized_effort(route["effort"].as_str().unwrap_or(""));
-        if !effort.is_empty() {
-            lines.push(format!("model_reasoning_effort = {}", quoted(effort)));
-        }
-    }
     lines.push(format!(
         "sandbox_mode = {}",
         quoted(if writable {

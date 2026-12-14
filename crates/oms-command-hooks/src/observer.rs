@@ -11,6 +11,11 @@ struct State {
     edited: bool,
     failed_command: String,
     failures: u32,
+    #[serde(default)]
+    other_failures: Vec<(String, u32)>,
+    // Only a bounded event name and command hash cross a busy turn boundary.
+    #[serde(default)]
+    deferred: Option<(String, String)>,
     last_opportunity: String,
     last_nudge: Option<u64>,
     announced: Vec<String>,
@@ -31,19 +36,58 @@ fn check(command: &str) -> bool {
 
 // The plan engine prints the transition only after saving it. Ignore other
 // checkouts, shell chains and arbitrary output containing the word "blocked".
-fn block_receipt(command: &str, response: &Value) -> bool {
-    let Some(args) = command.strip_prefix("oms agent-plan block --id ") else {
-        return false;
-    };
+fn task_receipt(command: &str, response: &Value) -> Option<&'static str> {
+    let args = command.strip_prefix("oms agent-plan ")?;
     if args.len() > 4096 || args.contains(['|', ';', '&', '\n', '$', '`', '<', '>']) {
-        return false;
+        return None;
     }
-    let Some(words) = shlex::split(args) else {
-        return false;
-    };
-    matches!(words.as_slice(), [id, flag, reason]
-        if identifier(id, 160) && flag == "--reason" && !reason.is_empty()
-        && text(response, "stdout").trim_end() == format!("plan: {id} -> blocked"))
+    let words = shlex::split(args)?;
+    let (action, rest) = words.split_first()?;
+    let (pairs, remainder) = rest.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut fields = std::collections::BTreeMap::new();
+    for [key, value] in pairs {
+        if value.is_empty() || fields.insert(key.as_str(), value.as_str()).is_some() {
+            return None;
+        }
+    }
+    let receipt = text(response, "stdout").trim_end();
+    let allowed = |keys: &[&str]| fields.keys().all(|k| keys.contains(k));
+    let valid = |id: &str| identifier(id, 160);
+    let id = fields.get("--id").copied().filter(|id| valid(id));
+    match action.as_str() {
+        "block"
+            if allowed(&["--id", "--lease-id", "--reason"])
+                && fields.contains_key("--reason")
+                && receipt == format!("plan: {} -> blocked", id?) =>
+        {
+            Some("task_blocked")
+        }
+        "review"
+            if allowed(&["--id", "--lease-id", "--artifact", "--patch"])
+                && receipt == format!("plan: {} -> review", id?) =>
+        {
+            Some("task_review")
+        }
+        "add"
+            if allowed(&[
+                "--id",
+                "--title",
+                "--discovered-from",
+                "--allowed",
+                "--verify",
+            ]) && valid(fields.get("--discovered-from")?) =>
+        {
+            let recorded = receipt.strip_prefix("plan: added ")?.split_once(" (")?.0;
+            (valid(recorded)
+                && fields.get("--id").is_none_or(|v| *v == recorded)
+                && receipt == format!("plan: added {recorded} ({})", fields.get("--title")?))
+            .then_some("task_discovered")
+        }
+        _ => None,
+    }
 }
 
 impl State {
@@ -82,10 +126,17 @@ impl State {
             || response["success"] == false
             || v["success"] == false
             || exit.is_some_and(|n| n != 0);
-        let mut blocked = false;
+        let mut task = None;
         if tool == "Bash" && !command.is_empty() {
             let digest = hash(command);
             if failed {
+                if self
+                    .deferred
+                    .as_ref()
+                    .is_some_and(|(kind, cmd)| kind == "verification" && cmd == &digest)
+                {
+                    self.deferred = None;
+                }
                 // Search and comparison utilities use exit 1 for ordinary results.
                 if exit == Some(1)
                     && matches!(
@@ -96,16 +147,34 @@ impl State {
                     return None;
                 }
                 if self.failed_command != digest {
-                    self.failures = 0;
-                    self.failed_command = digest;
+                    // Keep the previous single-command state readable across upgrades.
+                    let count = self
+                        .other_failures
+                        .iter()
+                        .position(|(cmd, _)| cmd == &digest)
+                        .map_or(0, |index| self.other_failures.remove(index).1);
+                    let previous = std::mem::replace(&mut self.failed_command, digest);
+                    if !previous.is_empty() {
+                        self.other_failures.truncate(2);
+                        self.other_failures.insert(0, (previous, self.failures));
+                    }
+                    self.failures = count;
                 }
                 self.failures = self.failures.saturating_add(1);
             } else if exit == Some(0) || response["success"] == true || v["success"] == true {
-                blocked = block_receipt(command, response);
+                task = task_receipt(command, response);
+                if self
+                    .deferred
+                    .as_ref()
+                    .is_some_and(|(_, cmd)| cmd == &digest)
+                {
+                    self.deferred = None;
+                }
+                self.other_failures.retain(|(cmd, _)| cmd != &digest);
                 if self.failed_command == digest {
                     self.failed_command.clear();
                     self.failures = 0;
-                } else if !blocked && (!self.edited || !check(command)) {
+                } else if task.is_none() && (!self.edited || !check(command)) {
                     return None;
                 }
             } else {
@@ -113,6 +182,7 @@ impl State {
             }
         } else if !failed && matches!(tool, "Edit" | "Write" | "MultiEdit" | "apply_patch") {
             self.edited = true;
+            self.deferred = None;
         } else {
             return None;
         }
@@ -122,8 +192,8 @@ impl State {
         if verifying {
             self.edited = false;
         }
-        if blocked {
-            Some("task_blocked")
+        if task.is_some() {
+            task
         } else if failed && self.failures == 3 {
             Some("repeated_failure")
         } else if verifying {
@@ -143,6 +213,18 @@ impl State {
         projection: &Value,
         now: u64,
     ) -> Option<(&'static str, String)> {
+        // Process evidence before choosing which single notice to deliver.
+        let active = projection["enabled"] == true
+            && projection["available"].as_u64().is_some_and(|n| n > 0);
+        let observation = if active && matches!(event(v), "PostToolUseFailure" | "PostToolUse") {
+            self.tool(v)
+        } else {
+            None
+        };
+        if let Some(kind) = observation {
+            self.last_opportunity = kind.into();
+            self.deferred = Some((kind.into(), hash(text(&v["tool_input"], "command").trim())));
+        }
         let pending = projection["pending"].as_u64().unwrap_or_default();
         let ready: Vec<_> = projection["ready"]
             .as_array()
@@ -201,16 +283,15 @@ impl State {
                 ),
             ));
         }
-        if projection["enabled"] != true
-            || projection["available"].as_u64().unwrap_or(0) == 0
+        if !active
             || pending != 0
             || !ready.is_empty()
-            || !matches!(event(v), "PostToolUseFailure" | "PostToolUse")
+            || !(observation.is_some()
+                || restoring
+                || matches!(event(v), "UserPromptSubmit" | "PreInvocation"))
         {
             return None;
         }
-        let kind = self.tool(v)?;
-        self.last_opportunity = kind.into();
         let cooldown = projection["cooldownSeconds"].as_u64().unwrap_or(600);
         if self
             .last_nudge
@@ -218,18 +299,36 @@ impl State {
         {
             return None;
         }
-        self.last_nudge = Some(now);
-        let reason = match kind {
-            "repeated_failure" => {
-                "The same command failed three times. An independent diagnosis may help."
-            }
-            "task_blocked" => "A task was marked blocked. A peer could explore alternatives.",
-            "verification_failed" => {
-                "A check failed after edits. An independent diagnosis may help."
-            }
-            "verification" => "A check passed after edits. A peer could review edge cases.",
+        let (deferred, _) = self.deferred.take()?;
+        let (kind, reason) = match deferred.as_str() {
+            "repeated_failure" => (
+                "repeated_failure",
+                "The same command failed three times. An independent diagnosis may help.",
+            ),
+            "task_discovered" => (
+                "task_discovered",
+                "A new task was discovered during implementation. A peer could investigate it separately.",
+            ),
+            "task_review" => (
+                "task_review",
+                "A task entered review. An independent check may help.",
+            ),
+            "task_blocked" => (
+                "task_blocked",
+                "A task was marked blocked. A peer could explore alternatives.",
+            ),
+            "verification_failed" => (
+                "verification_failed",
+                "A check failed after edits. An independent diagnosis may help.",
+            ),
+            "verification" => (
+                "verification",
+                "A check passed after edits. A peer could review edge cases.",
+            ),
             _ => return None,
         };
+        self.last_nudge = Some(now);
+        self.last_opportunity = kind.into();
         Some((
             kind,
             format!("[oms] {reason} You can use oms consult --auto --async or continue locally."),
@@ -255,7 +354,7 @@ pub(crate) fn hint(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
         return String::new();
     }
     let mut projection = oms_command_peer::collaboration(repo, sid);
-    if !projection.is_object() {
+    if projection["enabled"] != true {
         return String::new();
     }
     if off("OMS_COLLABORATION_AWARENESS") {
@@ -267,13 +366,14 @@ pub(crate) fn hint(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
     let restoring = event(v) == "SessionStart"
         && matches!(text(v, "source"), "resume" | "compact")
         && projection["pending"].as_u64().is_some_and(|n| n > 0);
-    let tool = matches!(event(v), "PostToolUse" | "PostToolUseFailure")
-        && projection["enabled"] == true
-        && projection["available"].as_u64().is_some_and(|n| n > 0);
-    if !inbox && !restoring && !tool {
+    let path = state_path(repo, v, ".collaboration");
+    let observe = projection["enabled"] == true
+        && projection["available"].as_u64().is_some_and(|n| n > 0)
+        && (matches!(event(v), "PostToolUse" | "PostToolUseFailure") || path.is_file());
+    if !inbox && !restoring && !observe {
         return String::new();
     }
-    let updated = mutate(&state_path(repo, v, ".collaboration"), 8192, false, |raw| {
+    let updated = mutate(&path, 8192, false, |raw| {
         let mut state = if raw.is_empty() {
             State::default()
         } else {
@@ -355,6 +455,52 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_failures_wait_for_the_inbox_and_survive_compaction_once() {
+        let mut state = State::default();
+        let mut busy = policy();
+        busy["pending"] = json!(1);
+        for id in 1..=5 {
+            let mut v = failure(id);
+            if id % 2 == 0 {
+                v["tool_input"]["command"] = json!("cargo check");
+            }
+            assert!(state.observe(&v, &busy, 1).is_none());
+        }
+        let encoded = serde_json::to_string(&state).unwrap();
+        assert!(!encoded.contains("cargo"));
+        let mut state: State = serde_json::from_str(&encoded).unwrap();
+        let compact = json!({"hook_event_name":"SessionStart","source":"compact"});
+        busy["ready"] = json!(["result-1"]);
+        assert_eq!(state.observe(&compact, &busy, 2).unwrap().0, "peer_result");
+        assert_eq!(
+            state.observe(&compact, &policy(), 40).unwrap().0,
+            "repeated_failure"
+        );
+        assert!(state.observe(&compact, &policy(), 900).is_none());
+    }
+
+    #[test]
+    fn matching_success_while_busy_clears_deferred_failure() {
+        let mut state = State::default();
+        let mut busy = policy();
+        busy["ready"] = json!(["result-1"]);
+        assert_eq!(
+            state.observe(&failure(1), &busy, 1).unwrap().0,
+            "peer_result"
+        );
+        for id in [2, 3] {
+            assert!(state.observe(&failure(id), &busy, 2).is_none());
+        }
+        let mut success = failure(4);
+        success["hook_event_name"] = json!("PostToolUse");
+        success["tool_response"] = json!({"exit_code":0});
+        assert!(state.observe(&success, &busy, 3).is_none());
+        let prompt = json!({"hook_event_name":"UserPromptSubmit"});
+        assert!(state.observe(&prompt, &policy(), 4).is_none());
+        assert_eq!(state.failures, 0);
+    }
+
+    #[test]
     fn no_failure_is_inferred_from_delays_interruptions_or_missing_evidence() {
         for patch in [
             json!({"is_interrupt":true}),
@@ -403,6 +549,33 @@ mod tests {
         assert!(state.observe(&event, &policy(), 700).is_none());
         event["tool_use_id"] = json!("b2");
         assert!(state.observe(&event, &policy(), 3).is_none());
+    }
+
+    #[test]
+    fn only_matching_saved_discovery_and_review_generate_advice() {
+        for (cmd, receipt, kind) in [
+            (
+                "add --title 'Check parser' --discovered-from t1",
+                "plan: added t2 (Check parser)",
+                "task_discovered",
+            ),
+            (
+                "review --id t2 --artifact a",
+                "plan: t2 -> review",
+                "task_review",
+            ),
+        ] {
+            let mut event = json!({"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"abc",
+                "tool_input":{"command":format!("oms agent-plan {cmd}")},"tool_response":{"exit_code":0,"stdout":receipt}});
+            let mut state = State::default();
+            assert_eq!(state.observe(&event, &policy(), 10).unwrap().0, kind);
+            assert!(state.observe(&event, &policy(), 900).is_none());
+            assert!(!serde_json::to_string(&state).unwrap().contains("parser"));
+            for extra in [" --id wrong", " --repo other", " && echo done"] {
+                event["tool_input"]["command"] = json!(format!("oms agent-plan {cmd}{extra}"));
+                assert!(State::default().observe(&event, &policy(), 10).is_none());
+            }
+        }
     }
 
     #[test]

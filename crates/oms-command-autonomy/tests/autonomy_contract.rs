@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use oms_command_autonomy::{
-    CommandResult, Invocation, Services, campaign, contract, owns, planning, receipt,
-    run_with_services, selectors, value,
+    CommandResult, Invocation, Services, campaign, contract, owns, receipt, run_with_services,
+    selectors, value,
 };
 use oms_command_plan::storage::Store;
 use serde_json::json;
@@ -3897,18 +3897,8 @@ fn contract_validation_and_read_only_cli_modes() {
 }
 
 #[test]
-fn proposal_json_and_digest_are_strict() {
-    let answer = b"text\n## Output\n{\"tasks\": [{\"id\": \"one\"}]}\n";
-    let row = planning::tasks_from_answer(answer).unwrap();
-    assert_eq!(row["tasks"][0]["id"], "one");
-    for bad in [
-        b"".as_slice(),
-        b"{\"tasks\":[],\"tasks\":[]}",
-        b"[]",
-        &[0xff],
-    ] {
-        assert!(planning::tasks_from_answer(bad).is_err());
-    }
+fn proposal_digest_is_strict() {
+    let row = json!({"tasks":[{"id":"one"}]});
     let raw = value::canonical(&row).unwrap();
     assert!(value::digest(&value::hash(&raw)));
     assert_ne!(

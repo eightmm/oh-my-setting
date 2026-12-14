@@ -6,34 +6,19 @@ Provider transport and model family are different identities. Load
 [provider-routing.md](provider-routing.md) when selecting an installed optional
 agent, a Grok/GLM route, or a custom adapter.
 
-## Separate judgment from execution
+## Native selection
 
-Choose a route within scope, tool permissions, user preferences and spending
-limits. A role preset grants no authority.
+Use native session defaults unless the user has selected a model or effort.
+Check the installed catalog with `oms models`. Treat unobserved capability,
+quota and cost as unknown. A transport, account, model, reasoning effort and
+permission are separate choices.
 
-Before an authorized delegation, choose from repository evidence:
+For automatic consultation, choose from the checkout grant. Use the existing
+session for continuity and a separate model family when independent review
+matters. See [consultation](cross-agent-consultation.md). No classification
+call or Plan is required.
 
-| Work | Handling |
-|---|---|
-| File existence, known lookup, syntax or a known small fix | Run the local tool directly. |
-| Exploration or documentation research | Bound a read-only brief to the missing fact and require source references; reuse existing findings. |
-| Implementation with known paths, constraints and verifier | Use the routine worker route when substantial enough to justify a worker. |
-| Bounded implementation needing further investigation | Keep the standard worker route; return unresolved decisions to the parent. |
-| Architecture, scientific assumptions or security tradeoffs | Resolve the uncertainty in the parent before assigning implementation. |
-
-Do not call a classifier to choose a tool, create three workers because three
-roles exist, or replay the whole conversation. See [roles.md](roles.md) for
-brief and return requirements.
-
-Review at decision points: before committing to a material unresolved plan,
-after the same unresolved failure recurs, and before accepting substantial work.
-First inspect source and existing evidence. A repeat needs a changed hypothesis
-and a discriminating probe; completion needs the requested scope matched to
-fresh verification. Consult a peer only when authorized and a specific missing
-judgment could change the next action. These checkpoints do not enable a
-background advisor or require another model call for routine completion.
-
-## Existing router contract
+## Optional panel presets
 
 Panel dispatch uses each role's capability tier and the configured tier order,
 ordering candidates by weekly quota left. Readings within the 15-point tie band,
@@ -76,78 +61,11 @@ bounded reversible choice, deep by default for debate, frontier only for
 security-auditor or an explicit workload choice. Use high effort for trust-boundary
 or unclear-failure work and low for mechanical edits, within the model's scale.
 
-1. Run `oms models` for cached catalogs and per-model effort scales. Use
-   `--refresh` only when a live probe is needed.
-2. On `peer-delegate` and peer review routes, no `--model` reads
-   `config/panel-routing.json`: the role's tier (`worker` for a write delegate,
-   `researcher` for a read one, `reviewer` or `security-auditor` for review)
-   supplies the first private entry for the selected provider, with its
-   effort; a provider absent from that tier uses its provider default.
-   Shipped Codex entries are exact IDs (light `gpt-6-luna`, routine and deep
-   `gpt-6.2-sol` at medium and high, frontier `gpt-6.2-astra`); Claude entries
-   are CLI aliases. Panel dispatch may pin a newer catalog version of a
-   configured Codex family but never switches Codex family, and missing
-   families are not invented. No price order or cost rank is computed.
-   An effective `--model NAME` is exact and never switches to a catalog entry
-   or provider default. For assigned plan tasks, the reviewed assignment owns
-   that effective route; run-wide model options are defaults for unassigned tasks.
-   `peer-delegate --workload routine` labels a substantial routine task with
-   known paths, constraints and a verifier and must match a frozen Plan
-   assignment; it does not change the route. The parent decides from repository
-   evidence; no extra classifier call or prompt-keyword heuristic runs.
-   A reviewed task `assignment` can select routine work or an exact model per
-   transport; [autonomy-loop.md](autonomy-loop.md) owns its schema and precedence.
-3. `--fallback-model NAME` is an opt-in, one-shot fallback used only for a
-   recognized capacity error. A write attempt that changed its worktree is
-   never retried.
-4. Within delegation authority already granted by the user or applicable
-   instructions, use parallel workers, independent review or scoped reading
-   when they justify their cost. Keep tiny known edits local; retain unresolved
-   scientific, security-sensitive and architectural judgment with Overall Main.
-   Use an OMS delegate for bounded writes. A routine brief needs relevant context
-   and success criteria, not the whole conversation. Native subagents are outside
-   this shell router: an authorized main or Provider Lead chooses their model
-   explicitly when supported; a leaf cannot spawn them.
-   Provider choice is separate: use an already-authorized installed transport,
-   never install, log in, fan out or switch companies merely to find a cheap model.
-5. An unpinned provider-default route may use a bounded distinct catalog model
-   when a model safeguard or unavailable-name error explicitly permits
-   recovery. Policy, auth, permission, context, and verification failures do
-   not route around the result.
-   Only the routable set is a candidate: Codex's known Astra, Sol, Terra and
-   Luna families use their newest numeric version; other providers keep the
-   provider-family newest-generation rule (`oms models` lists the rest apart).
-   Unknown or malformed Codex families are not automatic routes. A previous
-   generation or a model another vendor re-hosts through the CLI runs only
-   when named with `--model`, with a warning; it is never chosen, and
-   `model-doctor` warns when a configured default has fallen outside the set.
-6. Pass `--reasoning-effort` only after checking the selected model's cached
-   scale. Supported values are `auto`, `low`, `medium`, `high`, `xhigh`, `max`,
-   and `ultra`; each provider accepts only its reported subset.
-   `auto` inherits the provider's configured default, except that a Codex
-   read-only seat (council, review, consult) runs at `medium`: on a seeded
-   five-defect audit (gpt-6-sol, three runs each) it matched `high` recall
-   with 60% less input, 42% fewer tool calls and 47% less time. Pass
-   `--reasoning-effort high` for high-risk judgment; write workers keep the
-   configured default. Claude seats keep their default: on the same audit
-   Fable at `medium` found 9/15 against 11/15 for only 17% less cost, and
-   Opus 5.5 showed no saving.
-7. For high-risk review, run `oms model-doctor --strict-diversity`. Provider
-   identity is not model-family independence: Antigravity using Claude and
-   Claude Code using Anthropic remain one family.
-8. The owner still admits patches and runs mechanical verification. Agreement
-   is evidence, not a pass condition.
+Explicit routes retain exact pins. A reviewed Plan uses its frozen assignment.
+A capacity fallback needs authorization. Never reroute to bypass a permission
+or billing restriction. A modified write worktree requires reconciliation.
 
-`autopilot --collaboration auto` uses this generic router for decomposition,
-workers and reviewers, with no extra GPT-generation name allowlist. It freezes
-resolved model/effort routes, preserves explicit selections and still requires
-actual transport capabilities. Planning defaults to Codex, Claude and Antigravity
-with one rebuttal. `--council-providers` explicitly selects unique required seats
-from those native-output transports; `--council-rounds 0..3` selects rebuttals.
-The proposal and run freeze that versioned composition, preserving legacy
-defaults when absent. Unavailable requested seats are never silently removed.
-Its synthesis uses the planner's resolved advisor route;
-other seats keep their own routes. One implementation transport and a different
-gated reviewer remain required. Requested model metadata is not evidence of the
-served model or independent reasoning. This does not configure native app
-subagents or expand a provider's supported access mode.
+A native session may work directly. Use [profiles](roles.md) when a task
+benefits from a preset. For explicit campaigns see
+[the automation contract](autonomy-loop.md). These choices do not set a
+native CLI's subagent defaults.

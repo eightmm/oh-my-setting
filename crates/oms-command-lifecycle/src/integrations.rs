@@ -166,7 +166,10 @@ pub(crate) fn owned_hook(command: &str, paths: &Paths, expected: &Value) -> Resu
             return Ok(true);
         }
     }
-    if owned_native(command, "main-write-guard-hook", paths) {
+    // Older installers used both the PATH command and the owned absolute entry point.
+    if command == "oms main-write-guard-hook"
+        || owned_native(command, "main-write-guard-hook", paths)
+    {
         return Ok(true);
     }
     for retired in [

@@ -57,17 +57,12 @@ impl Fixture {
             fs::create_dir_all(f.0.join(dir)).unwrap();
         }
         fs::write(
-            f.0.join("source/config/panel-routing.json"),
-            include_bytes!("data/panel-routing.json"),
-        )
-        .unwrap();
-        fs::write(
             f.0.join("source/config/role-contracts.json"),
-            include_bytes!("data/role-contracts.json"),
+            include_bytes!("../../../config/role-contracts.json"),
         )
         .unwrap();
         let contracts: Value =
-            serde_json::from_slice(include_bytes!("data/role-contracts.json")).unwrap();
+            serde_json::from_slice(include_bytes!("../../../config/role-contracts.json")).unwrap();
         for role in contracts["roles"].as_object().unwrap().keys() {
             f.write(
                 &format!("source/roles/{role}.md"),
@@ -251,7 +246,7 @@ fn classifier_help_errors_and_interruption() {
         &AtomicBool::new(false),
     );
     assert_eq!(result.0, 0);
-    assert!(result.1.starts_with(b"Usage: agent-role.sh"));
+    assert!(result.1.starts_with(b"Usage: oms agent-role"));
     let f = Fixture::new();
     for (args, message) in [
         (vec!["--bad"], "unknown argument: --bad"),
@@ -566,7 +561,8 @@ fn render_matches_canonical_goldens_for_both_providers_and_scopes() {
 #[test]
 fn every_contract_role_writer_authority_and_surface() {
     let f = Fixture::new();
-    let roles: Value = serde_json::from_slice(include_bytes!("data/role-contracts.json")).unwrap();
+    let roles: Value =
+        serde_json::from_slice(include_bytes!("../../../config/role-contracts.json")).unwrap();
     for role in roles["roles"].as_object().unwrap().keys() {
         for provider in ["claude", "codex", "antigravity"] {
             let output =
@@ -690,7 +686,7 @@ fn every_contract_role_writer_authority_and_surface() {
 }
 
 #[test]
-fn renderer_controls_newlines_empty_and_policy_errors() {
+fn renderer_controls_newlines_empty_and_surface_errors() {
     let f = Fixture::new();
     for body in [
         "",
@@ -728,10 +724,6 @@ fn renderer_controls_newlines_empty_and_policy_errors() {
         1
     );
     assert_eq!(f.ok(&["show", "--name", "custom"]), [0xff]);
-    f.write("source/config/panel-routing.json", "{}");
-    let result = f.call(&["render", "--name", "builder", "--provider", "codex"]);
-    assert_eq!(result.0, 1);
-    assert!(String::from_utf8_lossy(&result.2).contains("unsupported panel routing policy"));
     f.write("source/config/role-contracts.json", "not json");
     assert_eq!(f.call(&["surface"]).0, 1);
 }
@@ -791,75 +783,40 @@ fn git_root_non_git_relative_and_raw_path_bytes() {
 }
 
 #[test]
-fn routing_defaults_order_and_validation_edges() {
+fn rendering_leaves_model_and_effort_to_the_native_session() {
     let f = Fixture::new();
-    let baseline: Value =
-        serde_json::from_slice(include_bytes!("data/panel-routing.json")).unwrap();
-    let apply = |value: &Value| {
-        fs::write(
-            f.0.join("source/config/panel-routing.json"),
-            serde_json::to_vec(value).unwrap(),
-        )
-        .unwrap();
-        f.call(&["render", "--name", "builder", "--provider", "codex"])
-    };
-    for gap in [0, 100] {
-        let mut data = baseline.clone();
-        data["tie_band"]["gap"] = json!(gap);
-        assert_eq!(apply(&data).0, 0);
+    for provider in ["codex", "claude", "antigravity"] {
+        let args = ["render", "--name", "builder", "--provider", provider];
+        let expected = f.ok(&args);
+        let text = String::from_utf8_lossy(&expected);
+        assert!(!text.contains("effort"));
+        if provider == "antigravity" {
+            assert!(text.contains("model: inherit"));
+        } else {
+            assert!(!text.contains("model"));
+        }
+        f.write("source/config/panel-routing.json", "invalid");
+        assert_eq!(f.ok(&args), expected);
+        fs::remove_file(f.0.join("source/config/panel-routing.json")).unwrap();
     }
-    let mut defaults = baseline.clone();
-    for key in ["council", "tie_band"] {
-        defaults.as_object_mut().unwrap().remove(key);
-    }
-    assert_eq!(apply(&defaults), apply(&baseline));
-    let mut data = baseline.clone();
-    data["tiers"]["routine"] = json!([
-        {"provider":"claude","model":"claude-opus-5-5","effort":"high"},
-        {"provider":"codex","model":"gpt-6-astra","effort":"low"}
-    ]);
-    let result = apply(&data);
-    assert_eq!(result.0, 0);
-    assert!(
-        String::from_utf8_lossy(&result.1)
-            .contains("model = \"gpt-6-astra\"\nmodel_reasoning_effort = \"low\"")
-    );
-    let claude = f.ok(&["render", "--name", "builder", "--provider", "claude"]);
-    assert!(String::from_utf8_lossy(&claude).contains("model: claude-opus-5-5\neffort: high\n"));
-    data["tiers"]["routine"].as_array_mut().unwrap().pop();
-    let result = apply(&data);
-    assert_eq!(result.0, 0);
-    assert!(!String::from_utf8_lossy(&result.1).contains("model ="));
+}
+
+#[test]
+fn route_family_and_native_effort_validation() {
+    use oms_command_agent_role::native_model::{valid_role_model, validate_effort};
     for (provider, model, effort) in [
         ("codex", "gpt-6.2-sol", "xhigh"),
         ("codex", "gpt-6.2-astra", "ultra"),
         ("claude", "claude-opus-5-6", "max"),
         ("claude", "claude-sonnet-5-6", "xhigh"),
     ] {
-        let mut data = baseline.clone();
-        data["tiers"]["routine"] = json!([{"provider":provider,"model":model,"effort":effort}]);
-        assert_eq!(apply(&data).0, 0);
-        let rendered = f.ok(&["render", "--name", "builder", "--provider", provider]);
-        let rendered = String::from_utf8_lossy(&rendered);
-        assert!(
-            rendered.contains(model) && rendered.contains(effort),
-            "{rendered}"
-        );
+        assert!(valid_role_model(provider, model));
+        assert!(validate_effort(provider, model, effort).is_ok());
     }
     for model in ["gemini-pro-orchestrator", "gemini-pro-orchestrator-argon"] {
-        let mut data = baseline.clone();
-        data["tiers"]["deep"][2] = json!({"provider":"antigravity","model":model,"access":"read"});
-        assert_eq!(apply(&data).0, 0);
-        data["tiers"]["deep"][2]["effort"] = "high".into();
-        assert_ne!(apply(&data).0, 0);
+        assert!(validate_effort("antigravity", model, "").is_ok());
+        assert!(validate_effort("antigravity", model, "high").is_err());
     }
-    let mut data = baseline.clone();
-    data["tiers"]["deep"][2]["model"] = "gemini-4-hydrogen-xhigh".into();
-    data["tiers"]["deep"][2]["effort"] = "xhigh".into();
-    assert_eq!(apply(&data).0, 0);
-    data["tiers"]["deep"][2]["effort"] = "max".into();
-    assert_ne!(apply(&data).0, 0);
-    // Antigravity base-form routes and Neon/Hydrogen max/ultra refusals work for both forms.
     for (model, effort, ok) in [
         ("gemini-4-carbon", "high", true),
         ("gemini-4-neon", "xhigh", true),
@@ -872,12 +829,13 @@ fn routing_defaults_order_and_validation_edges() {
         ("gemini-4-hydrogen", "ultra", false),
         ("gemini-4-high", "high", false),
     ] {
-        let mut data = baseline.clone();
-        data["tiers"]["deep"][2]["model"] = model.into();
-        data["tiers"]["deep"][2]["effort"] = effort.into();
-        assert_eq!(apply(&data).0 == 0, ok, "{model} {effort}");
+        assert_eq!(
+            valid_role_model("antigravity", model)
+                && validate_effort("antigravity", model, effort).is_ok(),
+            ok,
+            "{model} {effort}"
+        );
     }
-    // Claude latest-model aliases validate and render cleanly, and bundled policy loads.
     for alias in ["opus", "sonnet", "fable", "haiku"] {
         assert_eq!(
             oms_command_agent_role::native_model::route_family("claude", alias),
@@ -886,9 +844,6 @@ fn routing_defaults_order_and_validation_edges() {
         assert!(oms_command_agent_role::native_model::valid_role_model(
             "claude", alias
         ));
-        let mut data = baseline.clone();
-        data["tiers"]["routine"] = json!([{"provider":"claude","model":alias,"effort":"medium"}]);
-        assert_eq!(apply(&data).0, 0, "{alias}");
     }
     assert_eq!(
         oms_command_agent_role::native_model::route_family("antigravity", "gemini-4-carbon"),
@@ -901,209 +856,6 @@ fn routing_defaults_order_and_validation_edges() {
     assert_eq!(
         oms_command_agent_role::native_model::route_family("antigravity", "gemini-4-high"),
         None
-    );
-    let bundled: Value =
-        serde_json::from_slice(include_bytes!("../../../config/panel-routing.json")).unwrap();
-    assert_eq!(apply(&bundled).0, 0);
-    let mut phase2 = baseline.clone();
-    phase2["schema"] = json!(3);
-    phase2["profile"] = json!("phase2");
-    for (tier, entries) in phase2["tiers"].as_object_mut().unwrap() {
-        for (index, entry) in entries.as_array_mut().unwrap().iter_mut().enumerate() {
-            entry["id"] = json!(format!("{tier}-{index}"));
-        }
-    }
-    assert_eq!(apply(&phase2).0, 0);
-    let mut schema3 = phase2.clone();
-    schema3.as_object_mut().unwrap().remove("profile");
-    assert_eq!(apply(&schema3).0, 0);
-    let mut bad_profile = phase2.clone();
-    bad_profile["tiers"]["deep"][2]["model"] = json!("gemini-pro-orchestrator-argon");
-    assert_ne!(apply(&bad_profile).0, 0);
-    let mut duplicate_id = phase2.clone();
-    duplicate_id["tiers"]["deep"][0]["id"] = duplicate_id["tiers"]["routine"][0]["id"].clone();
-    assert_ne!(apply(&duplicate_id).0, 0);
-    let mut misplaced_profile = baseline.clone();
-    misplaced_profile["profile"] = json!("phase2");
-    assert_ne!(apply(&misplaced_profile).0, 0);
-    let mut data = baseline.clone();
-    data["tiers"]["routine"][2]
-        .as_object_mut()
-        .unwrap()
-        .remove("effort");
-    let default_effort = apply(&data);
-    assert_eq!(default_effort.0, 0);
-    assert!(!String::from_utf8_lossy(&default_effort.1).contains("model_reasoning_effort ="));
-    for (pointer, replacement, message) in [
-        ("", json!([]), "unsupported panel routing policy"),
-        ("/schema", json!(4), "unsupported panel routing policy"),
-        (
-            "/auto_review",
-            json!(true),
-            "unsupported panel routing policy",
-        ),
-        (
-            "/tie_band",
-            json!([]),
-            "panel tie band limits must be integer percentages",
-        ),
-        (
-            "/tie_band",
-            json!({"unknown":0}),
-            "panel tie band limits must be integer percentages",
-        ),
-        (
-            "/tie_band/gap",
-            json!(-1),
-            "panel tie band limits must be integer percentages",
-        ),
-        (
-            "/tie_band/gap",
-            json!(101),
-            "panel tie band limits must be integer percentages",
-        ),
-        (
-            "/tie_band/gap",
-            json!(0.0),
-            "panel tie band limits must be integer percentages",
-        ),
-        (
-            "/tie_band/gap",
-            json!("0"),
-            "panel tie band limits must be integer percentages",
-        ),
-        (
-            "/tie_band/gap",
-            json!(true),
-            "panel tie band limits must be integer percentages",
-        ),
-        ("/council", json!({}), "invalid panel council extra routes"),
-        (
-            "/council/extra",
-            json!(null),
-            "invalid panel council extra routes",
-        ),
-        (
-            "/council/extra",
-            json!([{"provider":"antigravity","model":"bad/model","effort":"high"}]),
-            "invalid panel council extra routes",
-        ),
-        (
-            "/council/extra",
-            json!([{"provider":"pi","model":"a/b","effort":"high"},{"provider":"pi","model":"a/c","effort":"high"}]),
-            "invalid panel council extra routes",
-        ),
-        ("/main", json!({}), "invalid panel main routes"),
-        (
-            "/main/codex/provider",
-            json!("claude"),
-            "invalid panel route: main/codex",
-        ),
-        (
-            "/main/codex/model",
-            json!("unversioned"),
-            "invalid panel route: main/codex",
-        ),
-        (
-            "/main/codex/effort",
-            json!("not-an-effort"),
-            "invalid panel route: main/codex",
-        ),
-        (
-            "/main/claude/model",
-            json!("claude-unknown"),
-            "invalid panel route: main/claude",
-        ),
-        ("/tiers", json!({}), "invalid panel tiers"),
-        ("/tiers/routine", json!([]), "invalid panel tier: routine"),
-        ("/tiers/routine", json!(null), "invalid panel tier: routine"),
-        (
-            "/tiers/routine",
-            json!([{"provider":"codex","model":"gpt-6.1-sol","effort":"high"},{"provider":"codex","model":"gpt-6-astra","effort":"high"}]),
-            "duplicate provider in panel tier: routine",
-        ),
-        (
-            "/tiers/deep/2/access",
-            json!("write"),
-            "invalid panel tier: deep",
-        ),
-        (
-            "/tiers/deep/2/model",
-            json!("unversioned"),
-            "invalid panel tier: deep",
-        ),
-        (
-            "/tiers/light/0/public_only",
-            json!(1),
-            "invalid panel tier: light",
-        ),
-        (
-            "/tiers/light/0/access",
-            json!("admin"),
-            "invalid panel tier: light",
-        ),
-        (
-            "/tiers/light/0/model",
-            json!("-a/b"),
-            "invalid panel tier: light",
-        ),
-        (
-            "/tiers/light/0/model",
-            json!("a/"),
-            "invalid panel tier: light",
-        ),
-        (
-            "/tiers/light/0/model",
-            json!("a b/c"),
-            "invalid panel tier: light",
-        ),
-        (
-            "/tiers/light/0/provider",
-            json!("other"),
-            "invalid panel tier: light",
-        ),
-        (
-            "/roles",
-            json!({}),
-            "panel roles must map every role to a tier",
-        ),
-        (
-            "/roles/builder/tier",
-            json!("unknown"),
-            "invalid panel role: builder",
-        ),
-    ] {
-        let mut data = baseline.clone();
-        if let Some(slot) = data.pointer_mut(pointer) {
-            *slot = replacement;
-        } else {
-            let (parent, field) = pointer.rsplit_once('/').unwrap();
-            data.pointer_mut(parent)
-                .unwrap()
-                .as_object_mut()
-                .unwrap()
-                .insert(field.into(), replacement);
-        }
-        let result = apply(&data);
-        assert_eq!(result.0, 1, "{pointer}");
-        assert!(result.1.is_empty());
-        assert!(
-            String::from_utf8_lossy(&result.2).contains(message),
-            "{pointer}: {:?}",
-            result.2
-        );
-    }
-    f.write("source/config/panel-routing.json", "not json");
-    assert_eq!(
-        f.call(&["render", "--name", "builder", "--provider", "codex"])
-            .0,
-        1
-    );
-    fs::remove_file(f.0.join("source/config/panel-routing.json")).unwrap();
-    assert_eq!(
-        f.call(&["render", "--name", "builder", "--provider", "claude"])
-            .0,
-        1
     );
 }
 

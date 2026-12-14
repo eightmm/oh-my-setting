@@ -65,18 +65,19 @@ Choose an OMS guide by task. Follow the linked sections for detailed contracts a
 | [UI/UX and feature design](CONTROL-PLANE-UX-AND-FEATURES.md) | Comparative UX patterns, task flows, feature proposals and measurable acceptance |
 | [Agreed GUI direction](CONTROL-SURFACE-UX.md) | Task/results-first screens, separate relationship views, interactive example and implementation acceptance |
 
-## Overall Main and provider orchestration
+## Earlier orchestration designs and implementation evidence
+
+For the current architecture and migration path see [Native collaboration](NATIVE-COLLABORATION.md).
 
 [Current implementation and reuse audit](ORCHESTRATOR-COMPLETION-AUDIT.md)
 maps the November 18 source to existing PRs, native provider sessions, managed
-Team contracts and the remaining implementation work. Read this before creating
-another Team implementation plan.
+Team contracts and the remaining work at that point.
 
 [Lifecycle implementation packet](ORCHESTRATOR-LIFECYCLE-IMPLEMENTATION.md)
 specifies the missing native consumers for managed Team/write-WIP retirement,
 active cancellation and held-domain recovery, with reusable producers and fixtures.
 
-[Implementation work queue](ORCHESTRATOR-WORK-QUEUE.md) is the current scheduling
+[Implementation work queue](ORCHESTRATOR-WORK-QUEUE.md) was the scheduling
 index for 40 follow-up IDs from PRs #260–#265: 16 retained, nine absorbed into
 existing owner work, and 15 conditional. LC-01–04 remain separate core lifecycle
 work. These IDs are specifications and evidence references, not 40 mandatory

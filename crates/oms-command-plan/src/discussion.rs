@@ -724,11 +724,6 @@ pub fn validate_proposal_for_selection(
     expected_route: Option<(&str, &str)>,
     expected_council: Option<&CouncilComposition>,
 ) -> Result<Option<ValidatedOutput>> {
-    let council = CouncilComposition::retained(proposal)?;
-    require(
-        expected_council.is_none_or(|expected| expected == &council),
-        "discussion council differs from the frozen selection",
-    )?;
     let Some(reference) = proposal.opt("discussion") else {
         require(
             expected_route.is_none()
@@ -738,6 +733,11 @@ pub fn validate_proposal_for_selection(
         )?;
         return Ok(None);
     };
+    let council = CouncilComposition::retained(proposal)?;
+    require(
+        expected_council.is_none_or(|expected| expected == &council),
+        "discussion council differs from the frozen selection",
+    )?;
     json::keys(reference, &["path", "sha256"], &[])?;
     let digest = json::digest(reference.get("sha256"))?;
     require(

@@ -11,18 +11,22 @@ use std::{
 };
 
 const DEFAULT_ID: &str = "oh-my-setting@oh-my-setting-local";
-const SURFACES: &[(&str, &str, &str, &[u64])] = &[
+type Surface = (&'static str, &'static str, &'static str, &'static [u64]);
+const SURFACES: &[Surface] = &[
     ("UserPromptSubmit", "", "skill-router", &[5]),
     ("Stop", "", "turn-guard", &[12]),
     ("PreCompact", "", "precompact-handoff codex", &[30]),
     ("SessionStart", "", "resume-hook", &[10]),
     ("SessionStart", "", "telemetry-hook", &[5]),
-    ("PreToolUse", "apply_patch", "main-write-guard-hook", &[5]), // retirement only
     ("PostToolUse", "Bash", "telemetry-hook", &[5]),
     ("PostToolUse", "apply_patch", "syntax-guard-hook", &[5]),
+    ("SessionEnd", "", "telemetry-hook", &[3, 5]),
+];
+// Ownership evidence only. These callbacks are never required in a native install.
+const RETIRED: &[Surface] = &[
+    ("PreToolUse", "apply_patch", "main-write-guard-hook", &[5]),
     ("PostToolUse", "", "telemetry-hook", &[5]),
     ("SubagentStop", "", "telemetry-hook", &[5]),
-    ("SessionEnd", "", "telemetry-hook", &[3, 5]),
 ];
 fn read_json(path: &Path) -> Result<Value, String> {
     strict_document(&read(path, INPUT_MAX)?)
@@ -257,13 +261,6 @@ fn verified(raw: &[u8], native: &Path, source: &Path, id: &str) -> bool {
         return false;
     };
     for (event, matcher, action, _) in SURFACES {
-        if *action == "main-write-guard-hook"
-            || ["PostToolUse", "SubagentStop"].contains(event)
-                && matcher.is_empty()
-                && *action == "telemetry-hook"
-        {
-            continue;
-        }
         let legacy =
             format!("bash \"${{CLAUDE_PLUGIN_ROOT:-.}}/scripts/harness-hook.sh\" {action}");
         let native = format!("oms harness-hook {action}");
@@ -298,18 +295,21 @@ fn known(event: &str, matcher: &str, hook: &Value, source: &Path) -> bool {
     let plugin = source.join("plugins/oh-my-setting");
     let p = plugin.to_string_lossy();
     let prefix = format!("CLAUDE_PLUGIN_ROOT=\"{p}\" bash \"{p}/scripts/harness-hook.sh\" ");
-    SURFACES.iter().any(|(e, m, action, timeouts)| {
-        *e == event
-            && *m == matcher
-            && hook["timeout"]
-                .as_u64()
-                .is_some_and(|n| timeouts.contains(&n))
-            && (text(hook, "command") == format!("env {prefix}{action}")
-                || text(hook, "command") == format!("oms harness-hook {action}")
-                || *action == "turn-guard"
-                    && text(hook, "command")
-                        == format!("env OMS_TURN_GUARD_MAX_BLOCKS_PER_TURN=0 {prefix}{action}"))
-    })
+    SURFACES
+        .iter()
+        .chain(RETIRED)
+        .any(|(e, m, action, timeouts)| {
+            *e == event
+                && *m == matcher
+                && hook["timeout"]
+                    .as_u64()
+                    .is_some_and(|n| timeouts.contains(&n))
+                && (text(hook, "command") == format!("env {prefix}{action}")
+                    || text(hook, "command") == format!("oms harness-hook {action}")
+                    || *action == "turn-guard"
+                        && text(hook, "command")
+                            == format!("env OMS_TURN_GUARD_MAX_BLOCKS_PER_TURN=0 {prefix}{action}"))
+        })
 }
 pub fn run(args: &[OsString], raw: &[u8], ctx: &Context<'_>) -> Output {
     let mut values = BTreeMap::<String, PathBuf>::new();
@@ -483,4 +483,26 @@ pub fn run(args: &[OsString], raw: &[u8], ctx: &Context<'_>) -> Output {
             format!("codex-hook-bridge: preserved; {e}\n").into_bytes(),
         )
     })
+}
+
+#[cfg(test)]
+#[test]
+fn retired_bridge_rows_require_the_exact_owned_callback() {
+    let row =
+        json!({"type":"command","command":"oms harness-hook main-write-guard-hook","timeout":5});
+    let owned = |hook: &Value| known("PreToolUse", "apply_patch", hook, Path::new("/oms"));
+    assert!(owned(&row));
+    assert!(!known("PreToolUse", "Bash", &row, Path::new("/oms")));
+    for patch in [
+        json!({"timeout":10}),
+        json!({"command":"oms harness-hook main-write-guard-hook --custom"}),
+        json!({"custom":true}),
+    ] {
+        let mut custom = row.clone();
+        custom
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(!owned(&custom));
+    }
 }

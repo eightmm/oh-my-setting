@@ -283,6 +283,7 @@ fn skill_router_detaches_context_pressure_handoff_capture_via_host_services() {
             assert!(!out.contains("migrate to a fresh session"), "{out}");
             assert!(!out.contains("continue in a fresh session"), "{out}");
             assert!(!out.contains("wrap up now"), "{out}");
+            assert!(!out.contains("finish or record"), "{out}");
         } else {
             assert!(!out.contains("native in-session compaction"), "{out}");
         }
@@ -388,8 +389,9 @@ fn surface_rows_are_native_and_legacy_rows_migrate_to_them() {
     assert_eq!(owned("oms resume-hook").as_deref(), Some("resume-hook.sh"));
     assert_eq!(owned("oms resume-hook --x"), None);
     assert_eq!(owned("oms unknown-hook"), None);
-    let mut hooks =
-        serde_json::json!({"SessionStart":[{"hooks":[{"type":"command","command":legacy}]}]});
+    let mut hooks = serde_json::json!({"SessionStart":[{"hooks":[{"type":"command","command":legacy}]}],
+            "PreToolUse":[{"hooks":[{"type":"command","command":"oms main-write-guard-hook"},
+                {"type":"command","command":"oms main-write-guard-hook --custom"}]}]});
     let surfaces_cfg = [
         serde_json::json!({"event":"SessionStart","script":"resume-hook.sh","matcher":null,"timeout":null}),
     ];
@@ -399,6 +401,12 @@ fn surface_rows_are_native_and_legacy_rows_migrate_to_them() {
         "oms resume-hook"
     );
     assert!(!hooks.to_string().contains("python-entry"));
+    assert_eq!(
+        hooks["PreToolUse"][0]["hooks"],
+        serde_json::json!([
+            {"type":"command","command":"oms main-write-guard-hook --custom"}
+        ])
+    );
 }
 
 #[test]
@@ -430,29 +438,18 @@ fn syntax_guard_reports_json_errors_without_an_interpreter() {
 }
 
 #[test]
-fn panel_edits_are_native_even_with_the_retired_guard_installed() {
-    let name = "panel_edits_are_native_even_with_the_retired_guard_installed";
-    if !clean_env_child(name, &PANEL_ENV) {
-        return;
-    }
+fn retired_write_guard_is_not_an_executable_command() {
     let tmp = TempDir::new("native-edit");
-    let repo = git_repo(&tmp);
-    for tool in ["apply_patch", "Write", "Edit", "MultiEdit", "NotebookEdit"] {
-        let payload = serde_json::json!({"hook_event_name":"PreToolUse","cwd":repo,"tool_name":tool,"tool_input":{"file_path":"src/a.rs","command":"*** Begin Patch\n*** Update File: src/a.rs\n*** End Patch"}});
-        assert_eq!(
-            hook(
-                &tmp,
-                "main-write-guard-hook",
-                &[],
-                payload.to_string().as_bytes()
-            ),
-            (0, String::new(), String::new())
-        );
-        assert_eq!(
-            harness(&tmp, "main-write-guard-hook", &payload),
-            (0, String::new())
-        );
-    }
+    let old = "main-write-guard-hook";
+    assert!(!oms_command_hooks::owns_hook(old, &[]));
+    assert_eq!(
+        hook(&tmp, old, &[], b"{}"),
+        (75, String::new(), String::new())
+    );
+    assert_eq!(
+        harness(&tmp, old, &serde_json::json!({})),
+        (0, String::new())
+    );
 }
 
 #[test]

@@ -19,4 +19,4 @@ scholar                true      read      4       off  read
 security-auditor       true      read      4       off  read
 test-designer          true      read      4       off  read
 verifier               true      read      4       off  read
-belt/tools/mcp: claude launch at the contract's own access; delegate-default is the access peer-delegate.sh --role gives a bundled role when no access flag is passed (read for read-only roles; OMS_DELEGATE_ROLE_WRITE=1 restores write)
+belt/tools/mcp: claude launch at the contract's own access; delegate-default is the access oms peer-delegate --role gives a bundled role when no access flag is passed (read for read-only roles; OMS_DELEGATE_ROLE_WRITE=1 restores write)

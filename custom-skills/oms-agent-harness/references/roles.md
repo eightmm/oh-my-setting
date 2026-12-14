@@ -1,7 +1,6 @@
 # Worker Roles
 
-Roles are optional presets for scoped assignments. See
-[coordination-layers.md](coordination-layers.md). Resolve project override,
+Roles are optional presets for scoped assignments. Resolve project override,
 then global override, then bundled default:
 
 ```bash
@@ -16,8 +15,8 @@ success criteria, and expected output.
 `oms agent-role --provider claude|codex|antigravity --name NAME render` prints
 a native subagent definition (Claude `.claude/agents/` markdown, Codex
 `.codex/agents/` TOML, Antigravity `.agents/agents/` markdown) to stdout from
-the same role file. The rendered name is `oms-NAME`. Claude and Codex model
-and effort come from the role's tier in `config/panel-routing.json`. Antigravity
+the same role file. The rendered name is `oms-NAME`. Claude and Codex profiles
+leave model and effort selection to the native harness. Antigravity
 renders `mainAgent: false`, `subagent: true`, and `model: inherit`.
 Antigravity read-only profiles allow `view_file` and `grep_search` with
 `commandExecutionPolicy: off`. Bundled write roles add `replace_file_content`,
@@ -139,13 +138,9 @@ implementation session does not establish independence. Independent verification
 uses the same separation. Select a compatible reusable session or create an
 authorized instance only when needed; the main retains final acceptance.
 
-Each profile returns source or patch evidence, actual checks, and unresolved
-limits. Leaf Workers return any proposed split to their parent. An explicitly
-assigned native Provider Lead coordinates within the separate boundary in
-[delegation-artifacts.md](delegation-artifacts.md).
-
-Choose a preset only when it clarifies the brief. Reviewers should be
-independent of the author. Verification still needs actual evidence.
+Each profile returns evidence, checks and unresolved limits. See
+[scope and authority](delegation-artifacts.md#evidence-and-authority-in-collaboration)
+before expanding any assignment.
 
 Measurements needing scratch writes use `worker --purpose investigate --access
 write` with a brief and verifier. Scratch stays outside the repository;

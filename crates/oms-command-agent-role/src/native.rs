@@ -1,4 +1,4 @@
-use crate::{policy, render, sort, write};
+use crate::{render, sort, write};
 use serde_json::{Map, Value, json};
 use std::{
     ffi::{OsStr, OsString},
@@ -11,7 +11,34 @@ use std::{
 
 type Response = (i32, Vec<u8>, Vec<u8>);
 
-const HELP: &str = "Usage: agent-role.sh [options] <list|show|path|resolve|init>\n\nManage named worker role profiles (.oms/roles/<name>.md; global fallback\n~/.oh-my-setting/local/roles/<name>.md; bundled fallback ROOT/roles). Roles are\ninjected into a delegated worker brief with peer-delegate.sh --role NAME.\n\nOptions:\n  --repo PATH   Repo for project-scoped roles (default: PWD, git-root anchored).\n  --name NAME   Role name ([A-Za-z0-9._-]+). Required for show/path/resolve/init.\n  --provider P  claude, codex, or antigravity; required for render.\n  --global      Use the global role store instead of the repo; resolve/show\n                fall back only to bundled roles.\n  --json        With surface: print JSON instead of the table.\n  -h, --help    Show help.\n\nCommands:\n  surface   Read-only report per bundled role: read_only, tool belt, tool\n            count, MCP on/off (from config/role-contracts.json).\n  list      List available role names (repo, global, bundled; deduped).\n  show      Print the resolved role file (repo, then global, then bundled).\n  path      Print where a role file lives for the chosen scope (may not exist).\n  resolve   Print the first existing role file path (repo, global, bundled);\n            exit 3 if none. Used by peer-delegate.sh --role.\n  init      Create a starter role file at the chosen scope if missing.\n  render    Print a provider-native subagent definition for the resolved role\n            to stdout (--provider claude: .claude/agents/<name>.md format;\n            --provider codex: .codex/agents/<name>.toml format; --provider\n            antigravity: .agents/agents/<name>.md format). Name is\n            oms-<role>; Claude and Codex model/effort come from\n            config/panel-routing.json, while Antigravity sets\n            mainAgent: false, subagent: true, and model: inherit. By\n            default, Claude and Antigravity profiles list read-only tools\n            (Antigravity sets commandExecutionPolicy: off and\n            inheritMcp: false) and Codex profiles emit sandbox_mode\n            set to read-only. Only bundled\n            write roles render edit tools, commandExecutionPolicy:\n            sandbox, or workspace-write. Codex native custom agents\n            inherit the parent sandbox and approval policy. Treat\n            rendered settings as guidance and verify effective access in\n            the launcher. Writes nothing and installs nothing.\n";
+const HELP: &str = "Usage: oms agent-role [options] <list|show|path|resolve|init|surface|render>
+
+Optional profiles can be used with oms peer-delegate --role NAME or rendered
+for a native session. Resolution checks .oms/roles, the global store, then
+the bundled role directory.
+
+Options
+  --repo PATH   Project root (defaults to the Git root when available).
+  --name NAME   Role name ([A-Za-z0-9._-]+), required except for list and surface.
+  --provider P  Required for render. Choose claude, codex or antigravity.
+  --global      Use the global store at ~/.oh-my-setting/local/roles and
+                fall back to bundled roles.
+  --json        Emit JSON for surface.
+  -h, --help    Show help.
+
+Commands
+  list      List available role names.
+  show      Print the resolved role.
+  path      Print the selected scope's path even if the file is missing.
+  resolve   Print the first existing role path. Exit 3 if none exists.
+  init      Create a starter file if missing.
+  surface   Report bundled access, tool counts and MCP defaults.
+  render    Print a native oms-NAME subagent definition without installing it.
+            Claude and Codex use native model and effort defaults. Antigravity
+            sets model to inherit. Only bundled write profiles request edit
+            tools or workspace writes. Local and global overrides request
+            read-only access. Check effective permissions in the launcher.
+";
 
 pub(crate) fn error(code: i32, message: impl AsRef<[u8]>) -> Response {
     let mut err = b"error: ".to_vec();
@@ -308,16 +335,11 @@ pub(crate) fn run(
         Ok(s) => s.replace("\r\n", "\n").replace('\r', "\n"),
         Err(e) => return error(1, e.to_string()),
     };
-    let policy = match policy::load(&source) {
-        Ok(p) => p,
-        Err(e) => return error(1, e),
-    };
     match render::render(
         args.provider.to_str().unwrap(),
         name,
         &text,
         dir == &bundled,
-        &policy,
     ) {
         Ok(body) => ok(body.into_bytes()),
         Err(e) => error(1, e),
@@ -410,7 +432,7 @@ fn surface(source: &Path, as_json: bool) -> Result<Vec<u8>, String> {
         ascii.push('\n');
         Ok(ascii.into_bytes())
     } else {
-        lines.push("belt/tools/mcp: claude launch at the contract's own access; delegate-default is the access peer-delegate.sh --role gives a bundled role when no access flag is passed (read for read-only roles; OMS_DELEGATE_ROLE_WRITE=1 restores write)".into());
+        lines.push("belt/tools/mcp: claude launch at the contract's own access; delegate-default is the access oms peer-delegate --role gives a bundled role when no access flag is passed (read for read-only roles; OMS_DELEGATE_ROLE_WRITE=1 restores write)".into());
         Ok((lines.join("\n") + "\n").into_bytes())
     }
 }

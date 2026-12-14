@@ -122,7 +122,7 @@ LC-01~04는 별도 핵심 연결 작업이다. “흡수”는 동등한 기능�
 
 2026-11-19, main `7d9b291592a926ce389693141d11ef8269eccfcd`에서 확인한 후속 범위다.
 [패널 계약](TEAM-ORCHESTRATION-PANEL.md)은 하나의 작업 흐름 안에서 Main이 배정한 direct
-worker와 필요한 Provider Lead를 구분한다. 팀 Main의 직접 편집을 뜻하지 않는다.
+worker와 필요한 Provider Lead를 구분한다. 현재 세션의 편집 권한은 기존 승인과 파일 범위에 따른다.
 Provider별 분류는 세션 이동·활동 분류이며 배정 관계가 아니다.
 새 작업 큐를 만들지 않고 기존 TM-06과 P0-B/native assignment owner가 아래 순서로 연결한다.
 
@@ -147,16 +147,8 @@ assignment/result/control의 완료를 뜻하지 않는다. Native 배정 설계
 해당 경로가 있음을 확인했다. 이번 문서 변경에서 runtime fixture나 live 수락을 실행한 것은 아니다.
 Read-only 분류는 수락·취소·복구 조작을 새로 활성화하는 데 필요한 증거를 대신하지 않는다.
 
-Main이 역할과 실행 조건을 판단하며 사용자가 매번 native/direct 모드를 선택하지 않는다.
-기존 Lead의 맥락을 이어 쓰는 작은 작업도 유효하고, 큰 작업의 독립 검토를 direct reviewer로
-맡길 수도 있다. Lead는 native loop 안에서 직접 수행·분업하고 OMS-managed 실행이 필요하면
-Main에 요청한다. 현재 [계층 계약](../custom-skills/oms-agent-harness/references/coordination-layers.md)에
-따라 Lead는 substantive work를 native children에게 맡기고 자신의 편집은 scoped integration과
-unblocking으로 제한한다. Native children이 없으면 직접 수행하고 그 제한을 보고한다.
-Lead의 child marker를 제거하거나 parent-only guard를 완화하지 않는다.
-
-새 성능/CI 개선은 이 P0의 예약·사용량·소유권·검증 의미를 유지해야 한다.
-시간이 오래 걸린다는 이유로 checked API, fsync, exact-SHA proof를 생략하지 않는다.
+이전의 고정 역할 배정안은 [native 협업 전환](NATIVE-COLLABORATION.md)으로 대체한다.
+기존 Room과 작업 기록은 실제 권한, 실행 범위와 검증 근거를 확인할 때 사용한다.
 
 ## 3. 패킷별 채택 상태
 
@@ -331,7 +323,6 @@ Provider identity 정리와 family 의미 변경은 별도 diff로 검토한다.
 |---|---|---|
 | Provider probe·capability cache / MR-A, TM-01·07~09 | [model-doctor](../crates/oms-command-providers-skills/src/models.rs)와 [doctor](../crates/oms-command-lifecycle/src/provider_check.rs)의 CLI probe·cache producer를 공유하고 `exact_model_override`를 provider capability 근거로 표시 | 같은 관측 근거의 usability·cache identity·freshness 의미가 두 caller에서 일치. 서로 다른 시각에 읽은 age 숫자의 동일성은 요구하지 않음. Version/help 부분 실패, binary 교체, unknown, probe 미실행을 구별. Exact-model flag 지원을 model entitlement로 확대하지 않음 |
 | DispatchContext / 기존 panel·peer dispatch owner, LC·REL-02 | [peer delegate](../crates/oms-command-peer/src/delegate.rs)와 [panel dispatch](../crates/oms-panel-core/src/dispatch.rs)의 task·parent attempt·Room/member·role/access·기존 route provenance를 typed value에서 env와 attempt refs로 변환 | 현재 단계별 subprocess 경계와 protected binding을 보존하고 두 projection의 동일한 metadata·누락 의미를 확인. Env metadata 자체를 권한으로 사용하지 않음. 일반 context manifest/compiler·graph·raw context 전달로 범위를 확대하지 않음 |
-| Main/Lead/Worker 정책 / 기존 [계층 계약](../custom-skills/oms-agent-harness/references/coordination-layers.md)과 native prompt owner | 이번 문서의 역할 충돌을 정정. 후속은 compact/full prompt가 공유할 책임과 caller별 명령 안내를 구분해 기존 renderer/fixture에 연결 | 팀 Main은 관리, solo session은 직접 작업, Lead의 scoped integration·native-child 부재 예외, leaf의 무위임을 모든 실제 projection에서 보존. Prompt 통일을 runtime guard 구현으로 표시하지 않음 |
 | Provider identity / CC-01; model family / MR-A·MR-C | Identity/alias/discovery는 [CC-01](CALLABLE-CONSOLIDATION-WORK-PACKETS.md#cc-01--provider-identity와-discovery) 범위만 공유. 별도 semantic diff로 [routing family](../crates/oms-panel-core/src/routing.rs)와 producer의 unknown·composite evidence 차이를 정정 | Alias·custom ID·owner cwd discovery를 유지. 같은 model ID의 family 해석을 대조하고 identifier-derived 진단을 verified served-family나 reviewer independence 증거로 승격하지 않음 |
 | 남은 subprocess caller / CC-06·REL-04 | 기존 [Reactor](../crates/oms-supervisor/src/process.rs)를 재사용. Plan Git의 남은 caller부터 연결하고 Broker·Graph·Task는 각 별도 계약으로 진행 | Deadline·cancel·stdin EOF·output cap·exit/signal·소유한 자식 회수를 보존. Task의 inherited stdin/live raw output, Broker framing/backpressure가 동등하기 전 해당 loop를 제거하지 않음 |
 | Account registry / CC-03 → CC-01 | [기존 CC-03](CALLABLE-CONSOLIDATION-WORK-PACKETS.md#cc-03--account-readvalidation-계약-공유)의 bounded decode·schema·ID·home validation만 공통화 | 같은 registry corpus에서 같은 validation. Preview를 실행 account pin으로 바꾸지 않으며 cooldown/retry 재선택·credential env·Claude implicit default·ownership writer 보존 |

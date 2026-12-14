@@ -2671,7 +2671,7 @@ fn help_and_parse_errors() {
     for a in [&["--help"][..], &["-h"], &["list", "--help"]] {
         let (c, o, e) = go(&tmp.0, a);
         assert_eq!((c, e.as_str()), (0, ""), "{a:?}");
-        assert!(o.starts_with("Usage: agent-plan.sh"), "{a:?}");
+        assert!(o.starts_with("Usage: oms agent-plan"), "{a:?}");
     }
     // `--goal` consumes `-h` as its operand, exactly like the shell parser.
     assert_eq!(go(&tmp.0, &["--goal", "-h"]).0, 2);
@@ -5086,6 +5086,26 @@ case \"$*\" in *'rev-parse HEAD'*) if [ -f \"${{0%/*}}/gate\" ]; then printf ent
             .unwrap();
         write(&allowed_spec);
         call(&register, false).unwrap();
+    }
+    // A single direct assignment needs no synthetic intermediate member.
+    let mut direct = spec.clone();
+    let mut member = direct.get("members").array().unwrap()[1].clone();
+    for role in ["worker", "reviewer", "verifier"] {
+        member.set("role", string(role)).unwrap();
+        member.set("logical_parent", string("main-a")).unwrap();
+        direct
+            .set("members", Value::Array(vec![member.clone()]))
+            .unwrap();
+        oms_command_plan::team::TeamSpec::parse(&json::canonical(&direct).unwrap()).unwrap();
+    }
+    for parent in ["worker-a", "foreign", "lead-a"] {
+        member.set("logical_parent", string(parent)).unwrap();
+        direct
+            .set("members", Value::Array(vec![member.clone()]))
+            .unwrap();
+        assert!(
+            oms_command_plan::team::TeamSpec::parse(&json::canonical(&direct).unwrap()).is_err()
+        );
     }
     for (key, bad) in [
         ("logical_parent", string("worker-a")),
