@@ -213,11 +213,13 @@ oms peer-ask --providers antigravity --model provider-default --prompt "..."
 The native reactor owns one `agy acp --stdio` session with one text prompt,
 answers every permission request with the offered `reject_once` option (or
 cancels the turn), and accepts the answer only on `stopReason: end_turn`.
-Write, `OMS_RESUME_SESSION`, model or effort selection (tiered roles resolve a
-model, so pass `--model provider-default`), `--fallback-model`, `--output-json`
-and Team channels are refused before launch; naming another provider in the
-list is refused too.
-The usage receipt stays `unknown` because ACP v1 reports no invocation usage.
+Use `--model provider-default` because tiered roles resolve a model. The
+transport refuses writes, `OMS_RESUME_SESSION`, model or effort selection, a
+different `--fallback-model`, `--output-json` and Team channels before launch.
+It also refuses other providers named in the list.
+Automatic grants skip ACP routes because they require pinned models. An
+incompatible write fails before it can reserve a background request ID.
+The usage receipt stays `unknown` when invocation usage is unavailable.
 
 If a provider is absent or an adapter violates this contract, preserve the
 typed failure. Do not silently route to another provider; choosing a different

@@ -2009,7 +2009,7 @@ impl Transport {
 /// aliases such as `agy` count) moves a named provider's launch from its CLI
 /// print route to the native ACP v1 stdio transport. It never selects or
 /// substitutes a provider.
-fn acp_selected(provider: &str) -> Result<bool> {
+pub(crate) fn acp_selected(provider: &str) -> Result<bool> {
     let named = std::env::var("OMS_PROVIDER_ACP")
         .unwrap_or_default()
         .split(',')
@@ -2022,13 +2022,10 @@ fn acp_selected(provider: &str) -> Result<bool> {
 
 /// First ACP scope: one new read-only session and one text prompt. Anything
 /// else is refused before admission, so no process or usage receipt exists.
-fn acp_scope(
-    route: &Route,
-    prompt: &[u8],
-    write: bool,
-    output_mode: OutputMode<'_>,
-    extra_env: &[(OsString, OsString)],
-) -> Result<()> {
+pub(crate) fn acp_route(route: &Route, write: bool, output_mode: OutputMode<'_>) -> Result<bool> {
+    if !acp_selected(&route.provider)? {
+        return Ok(false);
+    }
     if write {
         return fail("ACP transport is read-only");
     }
@@ -2048,13 +2045,7 @@ fn acp_scope(
     if output_mode.native() || matches!(output_mode, OutputMode::Mixed(_)) {
         return fail("ACP transport does not emit typed native or served-family output");
     }
-    if extra_env
-        .iter()
-        .any(|(key, _)| key == "OMS_TEAM_REQUEST_PROTOCOL")
-    {
-        return fail("Team request channels do not use the ACP transport");
-    }
-    crate::acp::check_prompt(prompt).map(|_| ())
+    Ok(true)
 }
 
 /// The prompt rides as invocation input; the ACP host sends it in
@@ -2820,9 +2811,15 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
     {
         return fail("custom provider does not support write access without explicit opt-in");
     }
-    let acp = acp_selected(&route.provider)?;
+    let acp = acp_route(route, write, output_mode)?;
     if acp {
-        acp_scope(route, prompt.bytes(), write, output_mode, extra_env)?;
+        if extra_env
+            .iter()
+            .any(|(key, _)| key == "OMS_TEAM_REQUEST_PROTOCOL")
+        {
+            return fail("Team request channels do not use the ACP transport");
+        }
+        crate::acp::check_prompt(prompt.bytes())?;
     }
     if route.model != "provider-default"
         && !oms_command_agent_role::native_model::supports_exact_model_override(&route.provider)
@@ -3479,6 +3476,17 @@ pub(crate) fn execute_with_fallback_env<P: crate::request_context::Input + ?Size
     )
 }
 
+/// A retry needs a different physical selector. Check before the first call
+/// because a capacity failure would otherwise leave ACP unable to retry.
+pub(crate) fn distinct_fallback(route: &Route, fallback: &str) -> Result<bool> {
+    let distinct =
+        !fallback.is_empty() && cli_model(route, fallback) != cli_model(route, &route.model);
+    if distinct && acp_selected(&route.provider)? {
+        return fail("ACP transport cannot select a fallback model; no request was sent");
+    }
+    Ok(distinct)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?Sized>(
     route: &mut Route,
@@ -3498,6 +3506,7 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
             return fail("bound reviewer refuses a fallback model; no request was sent");
         }
     }
+    let distinct = distinct_fallback(route, fallback)?;
     if let Some(bound) = panel_bound_tuple() {
         return execute_bound_tuple(
             route,
@@ -3514,14 +3523,6 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
     }
     let extra_env = crate::usage::operation_env(extra_env)?;
     let plan_bound = crate::plan_delegate::has_launch_binding(&extra_env);
-    // A fallback that reaches the CLI as the same selector is not a retry.
-    let distinct =
-        !fallback.is_empty() && cli_model(route, fallback) != cli_model(route, &route.model);
-    // The retry would select a model, which the ACP scope refuses only after
-    // the first call ran; decide it before any launch.
-    if distinct && acp_selected(&route.provider)? {
-        return fail("ACP transport cannot select a fallback model; no request was sent");
-    }
     let write_snapshot = (!plan_bound && write && distinct).then(|| repo_state(context, cwd));
     let result = execute_env_with_output(
         route,
@@ -4915,6 +4916,30 @@ mod bridge_route_tests {
                     if mode == "acp-resume" {
                         return;
                     }
+                    // Refuse a pinned synthesizer during route selection, before
+                    // the other providers in the round have been asked.
+                    let mut args = crate::cli::Args::default();
+                    args.set_flag("synthesis-json");
+                    let synthesis = Target::parse("antigravity:model=gemini-4-carbon").unwrap();
+                    let check = Context {
+                        source: Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                        ..context
+                    };
+                    let error =
+                        crate::peer::call_route("_synthesis", &args, repo, &synthesis, &check)
+                            .unwrap_err();
+                    assert!(error.message.contains("ACP transport"), "{}", error.message);
+                    let mut args = crate::cli::Args::default();
+                    args.set_value("model", "provider-default");
+                    args.set_value("fallback-model", "gemini-4-carbon");
+                    let target = Target::parse("antigravity").unwrap();
+                    let error = crate::peer::call_route("peer-ask", &args, repo, &target, &check)
+                        .unwrap_err();
+                    assert!(
+                        error.message.contains("fallback model"),
+                        "{}",
+                        error.message
+                    );
                     // A host without a native duplex owner refuses after admission
                     // and before any child; the registered call stays unknown.
                     let mut agy = route("antigravity", "provider-default", "");

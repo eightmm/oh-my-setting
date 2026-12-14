@@ -25,7 +25,8 @@ pub const MAX_INBOUND_FRAME: usize = 8 * 1024 * 1024;
 pub const MAX_OUTBOUND_FRAME: usize = 8 * 1024 * 1024;
 const MAX_SESSION_ID: usize = 256;
 // Envelope of the prompt frame around the encoded prompt and session id.
-const PROMPT_FRAME_OVERHEAD: usize = 256 + MAX_SESSION_ID;
+// A non-control session ID can still consist entirely of quotes or backslashes.
+const PROMPT_FRAME_OVERHEAD: usize = 256 + 2 * MAX_SESSION_ID;
 const MAX_JUNK_LINES: usize = 64;
 const MAX_AGENT_TEXT: usize = 200;
 
@@ -121,6 +122,8 @@ pub struct Client {
     phase: Phase,
     generation: u64,
     sequence: u64,
+    line_start: u64,
+    reply_from: u64,
     buffer: Vec<u8>,
     outstanding: Option<u64>,
     session: Option<String>,
@@ -162,6 +165,8 @@ impl Client {
             phase: Phase::Created,
             generation: 0,
             sequence: 0,
+            line_start: 0,
+            reply_from: 1,
             buffer: Vec::new(),
             outstanding: None,
             session: None,
@@ -201,9 +206,10 @@ impl Client {
         Ok(std::mem::take(&mut self.out))
     }
 
-    /// Consumes one ordered output event. `Err` is a protocol violation and the
-    /// host must stop the child; negotiated failures only finish the client.
-    pub fn receive(&mut self, event: &OutputEvent) -> Result<Vec<Vec<u8>>> {
+    /// `next_sequence` is the first event not yet captured by the supervisor.
+    /// A reply to a newly emitted request cannot already be in that backlog.
+    /// On a protocol violation the host must stop the child.
+    pub fn receive(&mut self, event: &OutputEvent, next_sequence: u64) -> Result<Vec<Vec<u8>>> {
         if let Some(Terminal::Violation(message)) = &self.terminal {
             return Err(Error::new(75, message.clone()));
         }
@@ -217,16 +223,20 @@ impl Client {
         if event.stream == OutputStream::Stderr {
             return Ok(Vec::new());
         }
+        let reply_from = next_sequence.max(event.sequence.saturating_add(1));
         for &byte in &event.bytes {
             if byte == b'\n' {
                 let line = std::mem::take(&mut self.buffer);
-                if let Err(error) = self.line(&line) {
+                if let Err(error) = self.line(&line, reply_from) {
                     self.out.clear();
                     return Err(error);
                 }
             } else if self.buffer.len() >= MAX_INBOUND_FRAME {
                 return self.violate("ACP frame exceeds its bound");
             } else {
+                if self.buffer.is_empty() {
+                    self.line_start = event.sequence;
+                }
                 self.buffer.push(byte);
             }
         }
@@ -353,14 +363,17 @@ impl Client {
         }
     }
 
-    fn line(&mut self, raw: &[u8]) -> Result<()> {
+    fn line(&mut self, raw: &[u8], reply_from: u64) -> Result<()> {
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         if raw.iter().all(u8::is_ascii_whitespace) {
             return Ok(());
         }
-        // Non-JSON stdout is never answer text; JSON that is not a JSON-RPC
-        // 2.0 envelope is a violation.
+        // Tolerate bounded plain-text logs, but never skip a damaged object
+        // that could have contained part of the answer or a permission request.
         let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+            if raw.trim_ascii_start().starts_with(b"{") || std::str::from_utf8(raw).is_err() {
+                return self.violate("malformed ACP frame");
+            }
             self.junk += 1;
             if self.junk > MAX_JUNK_LINES {
                 return self.violate("too many non-protocol ACP stdout lines");
@@ -379,11 +392,17 @@ impl Client {
                 self.agent_request(method, id, params)
             }
             (Some(Value::String(method)), None) => self.notification(method, params),
-            (None, Some(Value::Number(id))) => match (frame.get("result"), frame.get("error")) {
-                (Some(result), None) => self.response(id.as_u64(), Ok(result)),
-                (None, Some(error)) => self.response(id.as_u64(), Err(error)),
-                _ => self.violate("ACP response needs exactly one of result or error"),
-            },
+            (None, Some(Value::Number(id))) => {
+                if self.line_start < self.reply_from {
+                    return self.violate("ACP response preceded its request");
+                }
+                self.reply_from = reply_from;
+                match (frame.get("result"), frame.get("error")) {
+                    (Some(result), None) => self.response(id.as_u64(), Ok(result)),
+                    (None, Some(error)) => self.response(id.as_u64(), Err(error)),
+                    _ => self.violate("ACP response needs exactly one of result or error"),
+                }
+            }
             _ => self.violate("unexpected ACP frame shape"),
         }
     }
@@ -406,7 +425,10 @@ impl Client {
             }));
         }
         self.own_session(params)?;
-        if self.phase != Phase::Prompting || self.cancel_requested {
+        if self.phase != Phase::Prompting
+            || self.cancel_requested
+            || self.line_start < self.reply_from
+        {
             return self.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
         }
         let Some(options) = params.get("options").and_then(Value::as_array) else {
@@ -417,7 +439,15 @@ impl Client {
                 .then(|| option.get("optionId").and_then(Value::as_str))
                 .flatten()
         });
-        if let Some(option) = reject {
+        // An ambiguous option ID could also select an allow decision.
+        if let Some(option) = reject
+            && !option.trim().is_empty()
+            && options
+                .iter()
+                .filter(|entry| entry["optionId"] == option)
+                .count()
+                == 1
+        {
             self.rejected += 1;
             return self.respond(
                 id,
@@ -439,7 +469,7 @@ impl Client {
             return Ok(());
         }
         self.own_session(params)?;
-        if self.phase != Phase::Prompting {
+        if self.phase != Phase::Prompting || self.line_start < self.reply_from {
             self.late_updates += 1;
             return Ok(());
         }
@@ -577,12 +607,15 @@ mod tests {
         fn event(&mut self, stream: OutputStream, bytes: &[u8]) -> Result<Vec<Value>> {
             self.sequence += 1;
             self.client
-                .receive(&OutputEvent {
-                    generation: GENERATION,
-                    sequence: self.sequence,
-                    stream,
-                    bytes: bytes.to_vec(),
-                })
+                .receive(
+                    &OutputEvent {
+                        generation: GENERATION,
+                        sequence: self.sequence,
+                        stream,
+                        bytes: bytes.to_vec(),
+                    },
+                    self.sequence + 1,
+                )
                 .map(decode)
         }
         fn send(&mut self, value: Value) -> Result<Vec<Value>> {
@@ -721,7 +754,7 @@ mod tests {
             stream: OutputStream::Stdout,
             bytes: b"{}\n".to_vec(),
         };
-        assert!(wire.client.receive(&foreign).is_err());
+        assert!(wire.client.receive(&foreign, foreign.sequence + 1).is_err());
         let (mut wire, _) = Wire::prompting();
         let gap = OutputEvent {
             generation: GENERATION,
@@ -729,7 +762,7 @@ mod tests {
             stream: OutputStream::Stdout,
             bytes: b"\n".to_vec(),
         };
-        assert!(wire.client.receive(&gap).is_err());
+        assert!(wire.client.receive(&gap, gap.sequence + 1).is_err());
         assert_eq!(wire.client.answer(), None);
     }
 
@@ -743,6 +776,40 @@ mod tests {
         assert_eq!(wire.client.answer(), Some(""));
         assert!(wire.send(stopped("end_turn")).is_err());
         assert_eq!(wire.client.answer(), None);
+
+        // Sending a request is impossible while its triggering output event
+        // is still being parsed, including a response split across events.
+        let new = json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":SESSION}});
+        let (mut wire, _) = Wire::new();
+        wire.send(initialized(1)).unwrap();
+        let premature = format!(
+            "{new}\n{}\n{}\n",
+            chunk(SESSION, "forged"),
+            stopped("end_turn")
+        );
+        assert!(
+            wire.event(OutputStream::Stdout, premature.as_bytes())
+                .is_err()
+        );
+        assert_eq!(wire.client.answer(), None);
+        let (mut wire, _) = Wire::new();
+        let premature = format!("{}\n{{", initialized(1));
+        wire.event(OutputStream::Stdout, premature.as_bytes())
+            .unwrap();
+        assert!(
+            wire.event(OutputStream::Stdout, &format!("{new}\n").as_bytes()[1..])
+                .is_err()
+        );
+
+        let (mut wire, _) = Wire::new();
+        let event = |sequence, row: Value| OutputEvent {
+            generation: GENERATION,
+            sequence,
+            stream: OutputStream::Stdout,
+            bytes: format!("{row}\n").into_bytes(),
+        };
+        wire.client.receive(&event(1, initialized(1)), 3).unwrap();
+        assert!(wire.client.receive(&event(2, new), 3).is_err());
     }
 
     #[test]
@@ -794,6 +861,20 @@ mod tests {
         wire.send(stopped("cancelled")).unwrap();
         assert_eq!(wire.client.answer(), None);
         assert!(wire.client.diagnostic().contains("stop_reason=cancelled"));
+
+        for ambiguous in ["opt-allow_once", ""] {
+            let (mut wire, _) = Wire::prompting();
+            let mut request = permission(json!(7), &["allow_once", "reject_once"]);
+            request["params"]["options"][1]["optionId"] = json!(ambiguous);
+            let reply = wire.send(request).unwrap();
+            assert_eq!(reply[0]["method"], "session/cancel");
+            assert_eq!(
+                reply[1]["result"]["outcome"],
+                json!({"outcome":"cancelled"})
+            );
+            wire.send(stopped("end_turn")).unwrap();
+            assert_eq!(wire.client.answer(), None);
+        }
     }
 
     #[test]
@@ -860,6 +941,16 @@ mod tests {
         assert!(wire.event(OutputStream::Stdout, junk.as_bytes()).is_err());
         let (mut wire, _) = Wire::prompting();
         assert!(wire.event(OutputStream::Stdout, b"[1,2]\n").is_err());
+        for broken in [
+            &b"  {\"jsonrpc\":\"2.0\",\"method\":\"session/update\"\n"[..],
+            b"\xff\n",
+        ] {
+            let (mut wire, _) = Wire::prompting();
+            wire.send(chunk(SESSION, "partial")).unwrap();
+            assert!(wire.event(OutputStream::Stdout, broken).is_err());
+            assert!(wire.send(stopped("end_turn")).is_err());
+            assert_eq!(wire.client.answer(), None);
+        }
         let (mut wire, _) = Wire::prompting();
         assert!(
             wire.event(

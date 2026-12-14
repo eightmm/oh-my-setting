@@ -450,8 +450,14 @@ pub(super) fn prior<'a>(
 
 // An explicit native account is not consent to switch to an API credential.
 // Local CLI configuration and billing remain under the operator's control.
-pub(super) fn billing(limits: Limits, target: &str) -> Result<()> {
-    let keys: &[&str] = match target.split(':').next() {
+pub(super) fn preflight(limits: Limits, target: &str) -> Result<()> {
+    // Grants require an exact model and a typed result, both unavailable
+    // on ACP. Check before charging and again before claiming a queued call.
+    let provider = target.split(':').next();
+    if crate::providers::acp_selected(provider.unwrap_or_default())? {
+        return fail("automatic consultation requires a model pin unavailable over ACP");
+    }
+    let keys: &[&str] = match provider {
         Some("codex") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
         Some("claude") => &[
             "ANTHROPIC_API_KEY",
@@ -517,7 +523,7 @@ pub(super) fn select(
     });
     let target = if let Some(args) = request.filter(|_| pinned.is_none()) {
         let mut eligible: Vec<_> = candidates
-            .filter(|raw| billing(grant.limits, raw).is_ok())
+            .filter(|raw| preflight(grant.limits, raw).is_ok())
             .collect();
         if eligible.len() < 2 {
             eligible.first().copied()
@@ -640,7 +646,7 @@ pub(super) fn resume(
                         && grant.targets.contains(&c.target)
                 })
                 .ok_or_else(|| Error::new(2, "no pending consultation"))?;
-            billing(grant.limits, &call.target)?;
+            preflight(grant.limits, &call.target)?;
             let d = call.delivery.as_mut().unwrap();
             let question = d
                 .queued
@@ -813,7 +819,7 @@ mod tests {
             targets,
             ["pi:model=anthropic/claude-sonnet-5-5:account=default"]
         );
-        assert!(billing(Limits::default(), &targets[0]).is_err());
+        assert!(preflight(Limits::default(), &targets[0]).is_err());
         pi.set_value("to", "pi:model=ambiguous");
         assert!(grant_targets(&pi).is_err());
         let grant = Grant {

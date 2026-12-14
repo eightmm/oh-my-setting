@@ -505,6 +505,8 @@ struct Job<'a> {
     cancel: StopReason,
     physical_call: Option<oms_supervisor::process::PhysicalCall>,
     desktop_main: bool,
+    #[cfg(target_os = "linux")]
+    require_whole_tree: bool,
     /// Fixed supervisor-worker protocol. Keep launch custody until the worker
     /// acknowledges its actual payload spawn, then await its cleanup receipt.
     acknowledge_start: bool,
@@ -533,6 +535,8 @@ impl<'a> Job<'a> {
             cancel: StopReason::Cancelled,
             physical_call: None,
             desktop_main: false,
+            #[cfg(target_os = "linux")]
+            require_whole_tree: false,
             acknowledge_start: false,
             channel: None,
             launch_fence: None,
@@ -621,6 +625,10 @@ fn supervise_flags(
         let _ = allow_whole_tree;
         (Scope::ProcessGroup, Reactor::new())
     };
+    #[cfg(target_os = "linux")]
+    if job.require_whole_tree && scope != Scope::WholeTree {
+        return Err("exclusive child ownership unavailable".into());
+    }
     request.scope = scope;
     if job.acknowledge_start {
         // The inner WholeTree owner has its own two-second TERM grace. Never
@@ -4081,6 +4089,24 @@ mod tests {
                 unreachable!()
             }
         }
+        #[cfg(target_os = "linux")]
+        std::thread::scope(|scope| {
+            let attempt = scope.spawn(|| {
+                supervise(
+                    Job {
+                        require_whole_tree: true,
+                        channel: Some(&mut FixtureChannel { expired: false }),
+                        ..Job::new(sh("exit 0"), dir.path(), Duration::from_secs(1), 1024)
+                    },
+                    &stop,
+                )
+                .unwrap_err()
+            });
+            assert_eq!(
+                attempt.join().unwrap(),
+                "exclusive child ownership unavailable"
+            );
+        });
         let marker = dir.path().join("expired-channel-started");
         let mut argv = sh("printf started > \"$1\"");
         argv.push(marker.as_os_str().to_owned());

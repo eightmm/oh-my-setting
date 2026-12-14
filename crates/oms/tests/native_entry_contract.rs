@@ -10847,6 +10847,32 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
         "--to",
         "claude:model=fixture-model",
     ];
+    // An exact account/model grant must not spend a call on an ACP transport
+    // which cannot select the pinned model or produce a typed answer.
+    let mut acp_grant = grant;
+    acp_grant[6] = "antigravity:model=fixture-model";
+    operator(&acp_grant);
+    let rejected = f.oms_env(
+        &[
+            "consult",
+            "--auto",
+            "--async",
+            "--session",
+            "s1",
+            "--request-id",
+            "acp",
+            "--prompt",
+            "Check the parser.",
+        ],
+        &[("OMS_PROVIDER_ACP", "agy")],
+    );
+    assert_ne!(rejected.0, 0, "{rejected:?}");
+    assert!(
+        rejected.2.contains("no eligible independent peer"),
+        "{rejected:?}"
+    );
+    assert_eq!(status()["charged"], 0);
+    f.ok(&["consult", "--disable-auto"]);
     operator(&[grant.as_slice(), &["--timeout-seconds", "90"]].concat());
     assert_eq!(status()["collaboration"]["limits"]["timeout_seconds"], 90);
     assert_eq!(status()["collaboration"]["cooldownSeconds"], 777);
@@ -11138,6 +11164,12 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
             .count()
     };
     let request = submit("writer", "a.txt", "true");
+    let mut acp = request;
+    acp[7] = "agy";
+    let rejected = f.oms_env(&acp, &[("OMS_PROVIDER_ACP", "antigravity")]);
+    assert_ne!(rejected.0, 0, "{rejected:?}");
+    assert!(rejected.2.contains("read-only"), "{rejected:?}");
+    // Refusal leaves the same ID available for the authorized writer below.
     assert_ne!(f.oms(&submit("broad", ".", "true")).0, 0);
     assert_ne!(f.oms_env(&request, &[("OMS_HARNESS_CHILD", "1")]).0, 0);
     // A pre-existing operation with a tampered prompt cannot supply command

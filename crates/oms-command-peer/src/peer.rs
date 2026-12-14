@@ -814,6 +814,17 @@ fn call_round(
         .executor
         .council_parallelism()
         .clamp(1, COUNCIL_CONCURRENCY);
+    // Linux ACP owns its duplex child directly. A threaded round cannot
+    // establish exclusive subreaper ownership for that call.
+    #[cfg(target_os = "linux")]
+    let parallelism = if routes
+        .iter()
+        .any(|r| providers::acp_selected(&r.provider).unwrap_or(false))
+    {
+        1
+    } else {
+        parallelism
+    };
     for (targets, routes) in targets.chunks(parallelism).zip(routes.chunks(parallelism)) {
         crate::check(context.interrupted)?;
         if targets.len() == 1 {
@@ -1164,6 +1175,8 @@ pub(crate) fn call_route(
     )?;
     apply_target_explicitness(&mut route, args);
     if !dry(args, tool) && !args.has("export-only") {
+        providers::acp_route(&route, args.has("_lead-write"), output_mode(args))?;
+        providers::distinct_fallback(&route, args.get("fallback-model"))?;
         if matches!(output_mode(args), providers::OutputMode::Native) {
             providers::require_native_output(&route.provider)?;
         }

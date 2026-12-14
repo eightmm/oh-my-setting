@@ -14,9 +14,7 @@ use std::time::{Duration, Instant};
 
 /// Bounded wait for the prompt response after `session/cancel`.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
-/// Bounded wait for a natural exit after stdin closes. The stdio transport's
-/// shutdown is "Close stdin, terminate subprocess", so termination after a
-/// terminal response is not a failure.
+/// A child may linger after the protocol and both output streams have ended.
 const EXIT_GRACE: Duration = Duration::from_secs(3);
 
 fn err(message: impl Into<String>) -> Error {
@@ -66,7 +64,7 @@ struct Channel {
     hard_deadline: Instant,
     cancel: Option<(Cause, Instant)>,
     closed: Option<Instant>,
-    forced_exit: bool,
+    shutdown_after_eof: bool,
     spawned: bool,
 }
 
@@ -116,7 +114,18 @@ impl OwnedDuplexConsumer for Channel {
         Self::send(reactor, job, frames)
     }
     fn event(&mut self, reactor: &mut Reactor, job: JobId, event: OutputEvent) -> Result<()> {
-        let frames = self.client.receive(&event)?;
+        // Only setup responses issue another request. A terminal job has
+        // already left the reactor, so no further request can be answered.
+        let next_sequence = if self.client.prompting() || self.client.finished() {
+            event.sequence.saturating_add(1)
+        } else {
+            reactor
+                .snapshot(job)
+                .ok()
+                .and_then(|s| s.duplex)
+                .map_or(u64::MAX, |d| d.next_sequence)
+        };
+        let frames = self.client.receive(&event, next_sequence)?;
         Self::send(reactor, job, frames)?;
         self.close_when_finished(reactor, job);
         Ok(())
@@ -160,7 +169,12 @@ impl OwnedDuplexConsumer for Channel {
         if let Some(closed) = self.closed
             && now >= closed + EXIT_GRACE
         {
-            self.forced_exit = true;
+            // The supervisor may close a pipe during teardown without seeing
+            // EOF. Only accept a forced shutdown after both streams drained.
+            let snapshot = reactor.snapshot(job).map_err(err)?;
+            self.shutdown_after_eof = snapshot.exit.is_none()
+                && snapshot.stdout.eof
+                && snapshot.stderr.as_ref().is_none_or(|s| s.eof);
             return Ok(Some(StopReason::ConsumerCutoff));
         }
         Ok(None)
@@ -206,7 +220,7 @@ impl CollabServices<'_> {
             hard_deadline,
             cancel: None,
             closed: None,
-            forced_exit: false,
+            shutdown_after_eof: false,
             spawned: false,
         };
         let heartbeat = peer_activity_heartbeat(input.heartbeat.as_ref());
@@ -219,6 +233,10 @@ impl CollabServices<'_> {
                 merged: false,
                 physical_call: input.physical_call.take(),
                 channel: Some(&mut channel),
+                // The supervisor worker only supports one-shot stdin. Native
+                // ACP needs an exclusive direct owner throughout the exchange.
+                #[cfg(target_os = "linux")]
+                require_whole_tree: !self.control.supervise_worker().is_empty(),
                 launch_fence: input.launch_fence.as_ref(),
                 plan_services: Some(&self.control),
                 ..Job::new(argv, &cwd, input.timeout, input.max_bytes)
@@ -237,16 +255,27 @@ impl CollabServices<'_> {
                 ));
             }
         };
-        let forced = channel.forced_exit && done.stop == Some(StopReason::ConsumerCutoff);
-        let natural = done.stop.is_none()
-            && done.exit.is_some_and(|exit| exit.shell_code() == 0)
-            && done.output_complete();
+        let forced = channel.shutdown_after_eof
+            && done.stop == Some(StopReason::ConsumerCutoff)
+            && done.exit.is_some_and(|exit| {
+                exit.code == Some(0)
+                    || exit.signal.is_some_and(|number| {
+                        done.signals
+                            .iter()
+                            .any(|s| s.delivered && s.pid == done.pid && s.number == number)
+                    })
+            });
+        let natural = done.stop.is_none() && done.exit.is_some_and(|exit| exit.shell_code() == 0);
+        let delivered = done.duplex.as_ref().is_some_and(|d| {
+            d.status.input_drained && !d.status.input_broken_pipe && !d.status.output_closed_early
+        }) && done.output_complete();
         let bounded =
             !done.stdout.limited && done.stderr.as_ref().is_none_or(|stderr| !stderr.limited);
         let answer = channel.client.answer();
         let complete = answer.is_some()
             && !protocol_failed
             && (natural || forced)
+            && delivered
             && bounded
             && done.cleanup_complete();
         let code = if complete {
@@ -261,7 +290,7 @@ impl CollabServices<'_> {
                 Cause::Permission => 1,
             }
         } else if done.stop.is_some() && !forced {
-            super::stop_code(&done)
+            super::stop_code(&done).max(1)
         } else if !protocol_failed
             && matches!(channel.client.terminal(), Some(Terminal::Stopped(_)))
         {
@@ -286,6 +315,9 @@ impl CollabServices<'_> {
             }
             if !bounded {
                 cues.push("output-limited".into());
+            }
+            if !delivered {
+                cues.push("duplex-incomplete".into());
             }
             if !done.cleanup_complete() {
                 cues.push("cleanup-incomplete".into());
@@ -351,6 +383,11 @@ fi
 IFS= read -r line; note "$line"
 need "$line" '"method":"session/new"' 12
 need "$line" '"mcpServers":[]' 12
+if [ "$mode" = premature ]; then
+  exec 0<&-
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-fixture"}}' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
+  exit 0
+fi
 printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-fixture","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}\n'
 printf '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-fixture","modes":{"currentModeId":"default"}}}\n'
 IFS= read -r line; note "$line"
@@ -387,7 +424,12 @@ printf '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","usage":{"inpu
 if IFS= read -r line; then note "unexpected $line"; exit 16; fi
 note eof
 [ "$mode" != exit ] || exit 3
-if [ "$mode" = linger ]; then while :; do sleep 1; done; fi
+case "$mode" in
+  linger) exec 1>&- 2>&- ;;
+  open) ;;
+  *) exit 0 ;;
+esac
+while :; do sleep 1; done
 "#;
 
     fn osv(items: &[&str]) -> Vec<OsString> {
@@ -550,20 +592,32 @@ if [ "$mode" = linger ]; then while :; do sleep 1; done; fi
         );
         assert!(log.ends_with("eof\n"), "{log}");
 
+        let (code, out, log) = ask("premature");
+        assert_ne!(code, 0, "{out}\n{log}");
+        assert!(!log.contains("session/prompt"), "{log}");
+
         // A nonzero exit after end_turn is not success.
         let (code, out, _) = ask("exit");
         assert_ne!(code, 0, "{out}");
         assert!(out.contains("exit=3"), "{out}");
         assert!(!out.contains("ACP fixture answered"), "{out}");
 
-        // An agent that stays up after stdin closes is terminated; the stdio
-        // shutdown after end_turn is still success.
+        // A child can outlive a complete stdio exchange. The supervisor can
+        // terminate that idle process without truncating either stream.
         let (code, out, log) = ask("linger");
         assert_eq!(code, 0, "{out}\n{log}");
         assert!(out.contains("ACP fixture answered"), "{out}");
         assert!(log.ends_with("eof\n"), "{log}");
         let calls = usage::load(&repo).unwrap().calls;
         assert_eq!(calls.last().unwrap().receipt.cleanup_complete, Some(true));
+
+        // An open output stream at shutdown could still contain a partial
+        // frame or a duplicate response. Cleanup alone cannot prove EOF.
+        let (code, out, log) = ask("open");
+        assert_ne!(code, 0, "{out}\n{log}");
+        assert!(log.ends_with("eof\n"), "{log}");
+        assert!(out.contains("supervisor-stopped=ConsumerCutoff"), "{out}");
+        assert!(!out.contains("ACP fixture answered"), "{out}");
 
         // No offered rejection: the client cancels and bounds its own wait.
         let started = std::time::Instant::now();
