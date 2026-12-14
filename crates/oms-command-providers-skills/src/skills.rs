@@ -801,8 +801,7 @@ fn lexical(path: &Path) -> PathBuf {
     }
     out
 }
-/// Walk `SKILL.md` -> `references/**.md` links; returns linked labels and errors
-/// (parity with `linked_references` in `scripts/validate-skills.py`).
+/// Walk `SKILL.md` -> `references/**.md` links; returns linked labels and errors.
 pub(crate) fn linked_references(
     skill_dir: &Path,
     source: &str,
@@ -959,8 +958,7 @@ pub(crate) fn check_references(
         Err(error(errors.join("; ")))
     }
 }
-/// Claude Code marketplace manifest must offer exactly the enabled custom skills
-/// (parity with `marketplace_errors` in `scripts/validate-skills.py`).
+/// Claude Code marketplace manifest must offer exactly the enabled custom skills.
 pub(crate) fn marketplace_errors(root: &Path) -> Vec<String> {
     let path = root.join(".claude-plugin/marketplace.json");
     if !path.is_file() {

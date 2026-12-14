@@ -555,19 +555,10 @@ fn context(
     }
     structured(row, get)?;
     let trace = get("OMS_TRACEPARENT");
-    let parts: Vec<_> = trace.split('-').collect();
-    if parts.len() == 4
-        && hex(parts[0], 2, 2)
-        && parts[0] != "ff"
-        && hex(parts[1], 32, 32)
-        && parts[1].bytes().any(|b| b != b'0')
-        && hex(parts[2], 16, 16)
-        && parts[2].bytes().any(|b| b != b'0')
-        && hex(parts[3], 2, 2)
-    {
-        row["trace_id"] = parts[1].into();
-        row["parent_span_id"] = parts[2].into();
-        row["trace_flags"] = parts[3].into();
+    if let Some(parent) = oms_context::trace::parse_traceparent(&trace) {
+        row["trace_id"] = parent.trace_id.into();
+        row["parent_span_id"] = parent.parent_id.into();
+        row["trace_flags"] = parent.trace_flags.into();
         row["span_id"] = random_hex::<8>()?.into();
     }
     Ok(())

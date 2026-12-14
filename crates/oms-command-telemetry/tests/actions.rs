@@ -599,6 +599,19 @@ fn validator_matches_corrupt_rows_and_typed_metadata() {
         root.index(event("evt_bad", "call", 0, extra));
         check_code(&root, &["validate"], 1);
     }
+    let ids = format!(
+        ",\"trace_id\":\"{}\",\"span_id\":\"{}\"",
+        "1".repeat(32),
+        "1".repeat(16)
+    );
+    for (rest, code) in [
+        ("", 1),
+        (",\"trace_flags\":\"0F\"", 1),
+        (",\"parent_span_id\":null,\"trace_flags\":\"01\"", 0),
+    ] {
+        root.index(event("evt_trace", "call", 0, &format!("{ids}{rest}")));
+        check_code(&root, &["validate"], code);
+    }
 }
 
 #[test]

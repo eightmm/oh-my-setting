@@ -1,5 +1,7 @@
+use crate::lifecycle::{state, terminal, transition};
 use crate::value::{V, add, obj};
 use chrono::{NaiveDate, NaiveDateTime};
+use oms_context::trace;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
@@ -10,67 +12,6 @@ pub(crate) fn id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-}
-fn state(value: &str) -> bool {
-    matches!(
-        value,
-        "queued"
-            | "starting"
-            | "working"
-            | "waiting_input"
-            | "waiting_approval"
-            | "verifying"
-            | "review"
-            | "blocked"
-            | "done"
-            | "failed"
-            | "cancelled"
-            | "timed_out"
-            | "abandoned"
-    )
-}
-fn terminal(value: &str) -> bool {
-    matches!(
-        value,
-        "done" | "failed" | "cancelled" | "timed_out" | "abandoned"
-    )
-}
-fn transition(old: &str, new: &str) -> bool {
-    match old {
-        "queued" => matches!(
-            new,
-            "starting" | "blocked" | "failed" | "timed_out" | "cancelled"
-        ),
-        "starting" => matches!(
-            new,
-            "working" | "blocked" | "failed" | "timed_out" | "cancelled"
-        ),
-        "working" => matches!(
-            new,
-            "waiting_input"
-                | "waiting_approval"
-                | "verifying"
-                | "review"
-                | "blocked"
-                | "failed"
-                | "timed_out"
-                | "cancelled"
-        ),
-        "waiting_input" | "waiting_approval" => matches!(
-            new,
-            "working" | "blocked" | "failed" | "timed_out" | "cancelled"
-        ),
-        "verifying" => matches!(
-            new,
-            "review" | "working" | "blocked" | "failed" | "timed_out" | "cancelled"
-        ),
-        "review" => matches!(new, "done" | "working" | "blocked" | "failed" | "cancelled"),
-        "blocked" => matches!(
-            new,
-            "working" | "failed" | "timed_out" | "cancelled" | "abandoned"
-        ),
-        _ => false,
-    }
 }
 
 pub(crate) fn stamp(value: &V) -> Option<i64> {
@@ -119,14 +60,6 @@ fn identity(v: &V) -> String {
         }
         _ => format!("invalid:{}", v.py()),
     }
-}
-fn hex(v: &V, len: usize, nonzero: bool) -> bool {
-    v.text().is_some_and(|s| {
-        s.len() == len
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            && (!nonzero || s.bytes().any(|b| b != b'0'))
-    })
 }
 fn validate(row: &V, number: usize) -> Result<(), String> {
     let w = format!("event row {number}");
@@ -235,20 +168,22 @@ fn validate(row: &V, number: usize) -> Result<(), String> {
             }
         }
     }
-    if ["trace_id", "span_id", "parent_span_id", "trace_flags"]
-        .iter()
-        .any(|k| row.has(k))
-        && (!hex(row.get("trace_id"), 32, true)
-            || !hex(row.get("span_id"), 16, true)
-            || !hex(&row.default("trace_flags", "00"), 2, false)
-            || (row.get("parent_span_id") != &V::Null && !hex(row.get("parent_span_id"), 16, true)))
+    let parent = row.get("parent_span_id");
+    if trace::PERSISTED_FIELDS.iter().any(|k| row.has(k))
+        && !trace::persisted_valid(
+            row.get("trace_id").text(),
+            row.get("span_id").text(),
+            (parent != &V::Null).then(|| parent.text().unwrap_or_default()),
+            if row.has("trace_flags") {
+                row.get("trace_flags").text()
+            } else {
+                Some("00")
+            },
+        )
     {
         return Err(format!("{w} has invalid persisted trace context"));
     }
-    if ["traceparent", "tracestate", "baggage"]
-        .iter()
-        .any(|k| row.has(k))
-    {
+    if trace::RAW_FIELDS.iter().any(|k| row.has(k)) {
         return Err(format!("{w} stores forbidden raw trace context"));
     }
     Ok(())
@@ -562,6 +497,17 @@ mod tests {
         assert!(project_values(&[r.clone()]).is_ok());
         r.set("trace_flags", "00");
         assert!(project_values(&[r.clone()]).is_ok());
+        for (key, value) in [
+            ("trace_flags", V::Null),
+            ("trace_flags", "0F".into()),
+            ("parent_span_id", V::from("A".repeat(16))),
+            ("parent_span_id", 1usize.into()),
+            ("span_id", V::from("0".repeat(16))),
+        ] {
+            let mut bad = r.clone();
+            bad.set(key, value);
+            assert!(project_values(&[bad]).is_err(), "accepted {key}");
+        }
         r.set("trace_id", "0".repeat(32));
         assert!(project_values(&[r]).is_err());
     }

@@ -82,8 +82,7 @@ pub fn git_head(repo: &Path) -> String {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|s| {
-            (40..=64).contains(&s.len())
-                && crate::projection::hex(&V::from(s.clone()), s.len(), false)
+            (40..=64).contains(&s.len()) && crate::projection::hex(&V::from(s.clone()), s.len())
         })
         .unwrap_or_default()
 }
@@ -559,11 +558,17 @@ pub fn write_json_atomic(path: &Path, value: &V, mode: u32) -> Result<()> {
 }
 
 pub(crate) fn trace_valid(row: &V) -> bool {
-    use crate::projection::hex;
-    hex(row.get("trace_id"), 32, true)
-        && hex(row.get("span_id"), 16, true)
-        && hex(&row.default("trace_flags", "00"), 2, false)
-        && (row.get("parent_span_id") == &V::Null || hex(row.get("parent_span_id"), 16, true))
+    let parent = row.get("parent_span_id");
+    oms_context::trace::persisted_valid(
+        row.get("trace_id").text(),
+        row.get("span_id").text(),
+        (parent != &V::Null).then(|| parent.text().unwrap_or_default()),
+        if row.has("trace_flags") {
+            row.get("trace_flags").text()
+        } else {
+            Some("00")
+        },
+    )
 }
 fn attach_trace(row: &mut V, previous: Option<&V>) -> Result<()> {
     let inherited = previous.filter(|v| trace_valid(v));
@@ -575,18 +580,8 @@ fn attach_trace(row: &mut V, previous: Option<&V>) -> Result<()> {
         ))
     } else {
         let raw = std::env::var("OMS_TRACEPARENT").unwrap_or_default();
-        let parts: Vec<_> = raw.split('-').collect();
-        if parts.len() == 4
-            && parts[0] != "ff"
-            && crate::projection::hex(&V::from(parts[0]), 2, false)
-            && crate::projection::hex(&V::from(parts[1]), 32, true)
-            && crate::projection::hex(&V::from(parts[2]), 16, true)
-            && crate::projection::hex(&V::from(parts[3]), 2, false)
-        {
-            Some((parts[1].into(), parts[2].into(), parts[3].into()))
-        } else {
-            None
-        }
+        oms_context::trace::parse_traceparent(&raw)
+            .map(|p| (p.trace_id.into(), p.parent_id.into(), p.trace_flags.into()))
     };
     if let Some((trace, parent, flags)) = fields {
         row.set("trace_id", trace);

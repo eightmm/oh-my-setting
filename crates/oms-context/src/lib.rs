@@ -517,6 +517,7 @@ fn parse_full(
 pub mod attribution;
 mod manifest;
 mod session_json;
+pub mod trace;
 pub use manifest::{compare_manifests, inspect_manifest, inspection_limit_value};
 pub use session_json::{SessionJsonError, parse_session_json};
 

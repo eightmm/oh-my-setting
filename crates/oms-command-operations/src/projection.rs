@@ -1,5 +1,7 @@
 use crate::value::{V, add, obj};
 use chrono::{NaiveDate, NaiveDateTime};
+pub(crate) use oms_command_attempt_bundle::lifecycle::{state, terminal, transition};
+use oms_context::trace;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
@@ -10,67 +12,6 @@ pub fn id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-}
-pub(crate) fn state(value: &str) -> bool {
-    matches!(
-        value,
-        "queued"
-            | "starting"
-            | "working"
-            | "waiting_input"
-            | "waiting_approval"
-            | "verifying"
-            | "review"
-            | "blocked"
-            | "done"
-            | "failed"
-            | "cancelled"
-            | "timed_out"
-            | "abandoned"
-    )
-}
-pub(crate) fn terminal(value: &str) -> bool {
-    matches!(
-        value,
-        "done" | "failed" | "cancelled" | "timed_out" | "abandoned"
-    )
-}
-pub(crate) fn transition(old: &str, new: &str) -> bool {
-    match old {
-        "queued" => matches!(
-            new,
-            "starting" | "blocked" | "failed" | "timed_out" | "cancelled"
-        ),
-        "starting" => matches!(
-            new,
-            "working" | "blocked" | "failed" | "timed_out" | "cancelled"
-        ),
-        "working" => matches!(
-            new,
-            "waiting_input"
-                | "waiting_approval"
-                | "verifying"
-                | "review"
-                | "blocked"
-                | "failed"
-                | "timed_out"
-                | "cancelled"
-        ),
-        "waiting_input" | "waiting_approval" => matches!(
-            new,
-            "working" | "blocked" | "failed" | "timed_out" | "cancelled"
-        ),
-        "verifying" => matches!(
-            new,
-            "review" | "working" | "blocked" | "failed" | "timed_out" | "cancelled"
-        ),
-        "review" => matches!(new, "done" | "working" | "blocked" | "failed" | "cancelled"),
-        "blocked" => matches!(
-            new,
-            "working" | "failed" | "timed_out" | "cancelled" | "abandoned"
-        ),
-        _ => false,
-    }
 }
 
 pub fn stamp(value: &V) -> Option<i64> {
@@ -139,12 +80,11 @@ pub(crate) fn identity(v: &V) -> String {
         _ => format!("invalid:{}", v.py()),
     }
 }
-pub(crate) fn hex(v: &V, len: usize, nonzero: bool) -> bool {
+pub(crate) fn hex(v: &V, len: usize) -> bool {
     v.text().is_some_and(|s| {
         s.len() == len
             && s.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            && (!nonzero || s.bytes().any(|b| b != b'0'))
     })
 }
 pub(crate) fn validate(row: &V, number: usize) -> Result<(), String> {
@@ -269,20 +209,10 @@ pub(crate) fn validate(row: &V, number: usize) -> Result<(), String> {
             }
         }
     }
-    if ["trace_id", "span_id", "parent_span_id", "trace_flags"]
-        .iter()
-        .any(|k| row.has(k))
-        && (!hex(row.get("trace_id"), 32, true)
-            || !hex(row.get("span_id"), 16, true)
-            || !hex(&row.default("trace_flags", "00"), 2, false)
-            || (row.get("parent_span_id") != &V::Null && !hex(row.get("parent_span_id"), 16, true)))
-    {
+    if trace::PERSISTED_FIELDS.iter().any(|k| row.has(k)) && !crate::storage::trace_valid(row) {
         return Err(format!("{w} has invalid persisted trace context"));
     }
-    if ["traceparent", "tracestate", "baggage"]
-        .iter()
-        .any(|k| row.has(k))
-    {
+    if trace::RAW_FIELDS.iter().any(|k| row.has(k)) {
         return Err(format!("{w} stores forbidden raw trace context"));
     }
     Ok(())
