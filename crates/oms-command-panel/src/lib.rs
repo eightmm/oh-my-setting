@@ -26,7 +26,6 @@ pub mod navigation;
 mod orchestrator;
 mod provider_activity;
 pub mod reader;
-pub mod recommend;
 pub mod render;
 pub mod usage;
 pub mod wakeup;

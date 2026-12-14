@@ -12,15 +12,7 @@ pub fn write(target: &Path, text: &str) -> Result<usize> {
     if !text.ends_with('\n') {
         body.push(b'\n');
     }
-    publish(target, &body)?;
-    Ok(body.iter().filter(|v| **v == b'\n').count())
-}
-pub(crate) fn publish(target: &Path, body: &[u8]) -> Result<()> {
-    require(
-        body.len() <= 16 * 1024 * 1024 + 1,
-        "export exceeds result reader limit",
-    )?;
-    crate::outbound(body)?;
+    crate::outbound(&body)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -28,10 +20,11 @@ pub(crate) fn publish(target: &Path, body: &[u8]) -> Result<()> {
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(target)
         .map_err(|_| Error::new("--export refuses to replace an existing or unsafe file"))?;
-    file.write_all(body)
+    file.write_all(&body)
         .and_then(|()| file.sync_all())
         .map_err(|_| Error {
             publication_uncertain: true,
             ..Error::new("export may be incomplete; inspect the new file")
-        })
+        })?;
+    Ok(body.iter().filter(|v| **v == b'\n').count())
 }

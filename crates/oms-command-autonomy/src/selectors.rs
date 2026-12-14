@@ -4,8 +4,6 @@ use crate::{Error, Result, require, value};
 use oms_command_plan::storage::Store;
 use regex::Regex;
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::atomic::AtomicBool;
 
 fn read(store: &Store, path: &str) -> Result<String> {
     String::from_utf8(store.read(path, 4 * 1024 * 1024)?)
@@ -219,62 +217,4 @@ pub fn validate_with_continuation(
         }
     }
     Ok(())
-}
-pub fn candidate_only_targets(
-    repo: &Path,
-    command: &str,
-    changed: &[String],
-    interrupted: &AtomicBool,
-) -> Result<Vec<String>> {
-    let words = match oms_command_plan::floor::split(command, true) {
-        Ok(words) => words,
-        Err(_) => return Ok(vec![]),
-    };
-    if words.is_empty()
-        || words
-            .iter()
-            .any(|s| s.chars().any(|c| ";&|()<>$`\n".contains(c)))
-    {
-        return Ok(vec![]);
-    }
-    let (runner, args) = (words[0].as_str(), &words[1..]);
-    let args = if runner == "node" && args.first().is_some_and(|s| s == "--test") {
-        &args[1..]
-    } else if runner == "pytest" {
-        args
-    } else {
-        return Ok(vec![]);
-    };
-    if args.is_empty() {
-        return Ok(vec![]);
-    }
-    let git = oms_command_plan::repository::Git {
-        group_snapshot: None,
-        deadline: None,
-        repo,
-        interrupted,
-        group_resolver: None,
-    };
-    let store = Store::open(repo)?;
-    let mut result = vec![];
-    for arg in args {
-        if runner == "pytest" && ["-q", "-v", "--quiet", "--verbose"].contains(&arg.as_str()) {
-            continue;
-        }
-        let path = arg.split("::").next().unwrap_or("");
-        if crate::contract::path(path).ok().as_deref() != Some(path)
-            || path.contains(['*', '?', '[', ']', '='])
-            || path.starts_with(['-', '~'])
-            || !changed.iter().any(|p| p == path)
-            || store.read(path, 4 * 1024 * 1024).is_err()
-        {
-            return Ok(vec![]);
-        }
-        let listed = git.run(&["ls-tree", "--name-only", "HEAD", "--", path])?;
-        if !listed.is_empty() {
-            return Ok(vec![]);
-        }
-        result.push(format!("{arg} (file added by patch)"));
-    }
-    Ok(result)
 }

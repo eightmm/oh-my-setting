@@ -1,7 +1,7 @@
 # Native run ledger and reconciliation
 
-This isolated crate implements the full local `oms run-ledger` and
-`oms run-reconcile` command families. The owning CLI must register it and
+This isolated crate implements the full local `oms run ledger` and
+`oms run reconcile` command families. The owning CLI must register it and
 inject native services before public routing changes. The temporary child
 workspace and lockfile are for isolated admission; the parent owns root
 workspace/lock registration, documentation, CI and release integration.

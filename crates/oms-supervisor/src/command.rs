@@ -236,7 +236,7 @@ pub fn run_streaming(
         }
         Ok(Parsed::Args(args)) => args,
         Err(e) => {
-            let _ = writeln!(err, "{}agent-supervisor.sh: error: {e}", cli::help(None));
+            let _ = writeln!(err, "{}oms agent-supervisor: error: {e}", cli::help(None));
             return 2;
         }
     };

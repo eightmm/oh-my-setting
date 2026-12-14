@@ -13,7 +13,6 @@ use oms_github::{
     declaration::{self, Declaration, TRACKED_REL},
     freshness::{self, CACHE_REL, Cached, Freshness, LABEL_CHARS, LABELS, TITLE_CHARS},
 };
-use oms_safe_fs::ByteReadOptions;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -25,7 +24,6 @@ use std::{
 mod panel;
 
 const WRITES_REL: &str = ".oms/github/writes.jsonl";
-const PACKET_REL: &str = ".oms/task/current.md";
 const PLAN_REL: &str = ".oms/plan/tasks.json";
 const STATE_MAX: usize = 4 << 20;
 const PLAN_MAX: usize = 16 << 20;
@@ -119,24 +117,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
 }
 
 fn read(root: &Path, rel: &str, max: usize) -> Result<Vec<u8>> {
-    Ok(read_optional(root, rel, max)?.unwrap_or_default())
-}
-
-fn read_optional(root: &Path, rel: &str, max: usize) -> Result<Option<Vec<u8>>> {
-    match storage::root(root)?.read_no_follow(
-        Path::new(rel),
-        ByteReadOptions {
-            missing_ok: false,
-            max_bytes: max,
-        },
-    ) {
-        Ok(raw) => Ok(Some(raw)),
-        Err(oms_safe_fs::ByteError::Missing) => Ok(None),
-        Err(_) => Err(Error::new(
-            2,
-            format!("{rel} is unsafe, unreadable or exceeds its bound"),
-        )),
-    }
+    Ok(storage::read_optional(root, rel, max)?.unwrap_or_default())
 }
 
 fn origin(git: &Git<'_>) -> Result<Slug> {
@@ -176,7 +157,8 @@ fn task_issue(root: &Path, origin: &Slug) -> Result<Option<IssueRef>> {
 }
 
 fn task_issue_evidence(root: &Path, origin: &Slug) -> Result<(Option<IssueRef>, bool)> {
-    let Some(raw) = read_optional(root, PACKET_REL, STATE_MAX)? else {
+    let Some(raw) = storage::read_optional(root, oms_work_inspect::CURRENT_TASK_PATH, STATE_MAX)?
+    else {
         return Ok((None, true));
     };
     let text = String::from_utf8_lossy(&raw);
@@ -201,7 +183,7 @@ fn plan_issues(root: &Path, origin: &Slug) -> Result<Vec<(String, IssueRef)>> {
 
 /// A missing Plan proves no link, while a malformed document cannot prove absence.
 fn plan_issue_evidence(root: &Path, origin: &Slug) -> Result<(Vec<(String, IssueRef)>, bool)> {
-    let Some(raw) = read_optional(root, PLAN_REL, PLAN_MAX)? else {
+    let Some(raw) = storage::read_optional(root, PLAN_REL, PLAN_MAX)? else {
         return Ok((vec![], true));
     };
     let (links, complete) = plan_issue_links(&raw, origin)?;

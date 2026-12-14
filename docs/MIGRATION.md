@@ -1,5 +1,16 @@
 # Migration notes
 
+## Native commands
+
+Replace command-specific shell scripts and `.sh` aliases with `oms <verb>`
+or `scripts/oms <verb>` from a checkout. For example, use `oms state`
+for the old `state.sh` launcher. Only verified native commands can run through
+the dispatcher. Unknown names and missing payloads cannot invoke old scripts.
+The installed hook entrypoints retain their existing names.
+
+See the [command migration table](COMPONENTS.md#command-migration) for grouped
+subcommands and replacements. Historical receipts retain their service IDs.
+
 ## 0.7
 
 Version 0.7 opens the front of the autonomy chain — a vague sentence
@@ -23,9 +34,7 @@ tool. Use the surviving name — the one nearly every caller already used:
 | `oms oms-init` | `oms init` |
 | `oms oms-run` | `oms run` |
 
-Scripts under `scripts/` moved with their verbs (`repo-state.sh` →
-`state.sh`, and so on); anything calling those paths directly needs the new
-filename. Typed data keeps the old labels on purpose: rows already written
+Typed data keeps the old labels on purpose: rows already written
 with `"tool":"oms-run"` stay readable, and `state-verify`'s `runtime-core`
 finding family and `inbox`'s `runtime-core-unavailable` key are consumer
 contracts, not command names.
@@ -116,7 +125,7 @@ unbounded. Nothing migrates automatically; no stored state changes shape.
   active fingerprints, each stating its omission. The full history stays
   on disk; `fail-ledger list` without `--limit` reads all of it.
 - `tsp-queue logs` prints a bounded tail by default; `logs --full <id>`
-  is the old whole-log read, and `oms job-digest` the structured one.
+  is the old whole-log read, and `oms run digest` the structured one.
 
 ### Detection
 
@@ -165,7 +174,7 @@ or publication authority.
 ### Update channels
 
 `config/update-channels.json` is an advisory projection surface read from the
-checkout's own copy (`oms runtime release status`); `scripts/update.sh` never
+checkout's own copy (`oms runtime release status`); `oms update` never
 consults it and `auto_apply` stays false. The `stable` channel names the
 release commit by exact SHA; the promotion that records a new stable lands in
 a follow-up commit, so a checkout sitting exactly on a release commit reads

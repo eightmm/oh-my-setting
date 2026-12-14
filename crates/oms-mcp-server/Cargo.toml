@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.99.1"
 
 [dependencies]
-oms-command-agent-role = { path = "../oms-command-agent-role" }
 oms-command-plan = { path = "../oms-command-plan" }
 oms-context = { path = "../oms-context" }
 oms-reference = { path = "../oms-reference" }

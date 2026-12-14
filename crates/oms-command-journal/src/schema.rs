@@ -46,10 +46,6 @@ pub fn is_valid_verification_status(s: &str) -> bool {
     VERIFICATION_STATUSES.contains(&s)
 }
 
-pub fn allowed_verification_statuses_text() -> String {
-    VERIFICATION_STATUSES.join(", ")
-}
-
 #[derive(Clone, Debug)]
 pub struct ProjectIdentity {
     pub id: String,

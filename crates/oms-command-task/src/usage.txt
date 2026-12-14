@@ -13,7 +13,7 @@ Options:
   --constraint TEXT update: append a Constraints bullet. A bullet of the form
                     "allowed_paths: src/, README.md" or
                     "forbidden_paths: secrets/, *.lock" is read by
-                    change-guard.sh --from-task to scope live edits
+                    oms change-guard --from-task begin to scope live edits
                     (deny beats allow).
   --done TEXT       update: append a Done Criteria bullet.
   --verify CMD      init/update: replace Verify.

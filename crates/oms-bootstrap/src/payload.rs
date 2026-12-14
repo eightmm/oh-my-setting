@@ -88,7 +88,7 @@ impl ValidatedPayload {
         payload.authenticates_current_process()?;
         Ok((source, payload))
     }
-    /// Missing current-revision entries permit the established legacy route;
+    /// Missing current-revision entries return None for discovery and navigation;
     /// every error in a present entry is terminal.
     pub fn load(
         source: &Discovery,

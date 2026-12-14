@@ -1,5 +1,7 @@
 # Phase 2 — adaptive intelligence for single-project execution
 
+> Historical routing proposal. The standalone task recommendation commands and rule table were retired. See [the current behavior](NATIVE-COLLABORATION.md).
+
 Status: implementation handoff / design-only Draft. No default, account, model, or runtime behavior change.
 Baseline: [main 45412fc8](https://github.com/eightmm/oh-my-setting/commit/45412fc89d6d9946ad648e9e09a42ea83de3b6b4), inspected 2026-12-06.
 Prerequisite: [Phase 1 completion PR #873](https://github.com/eightmm/oh-my-setting/pull/873), still open at inspection. Phase 2 develops and measures policy on top of Phase 1; it does not bypass candidate review, receipt reconciliation, or final verification. Multi-project/portfolio, new external adapters, and new UI are deferred. Implement source-only or read-only slices in parallel with Phase 1 only when they cannot change its execution semantics.
@@ -14,7 +16,7 @@ Hard constraints are lexicographic: scope/authority, data destination and access
 
 | Existing owner | Confirmed source / limitation | Phase 2 work |
 |---|---|---|
-| Model tiers/rules | [task routing rules](../config/task-routing-rules.json), [panel routing](../config/panel-routing.json), [routing.rs](../crates/oms-panel-core/src/routing.rs); four light/routine/deep/frontier tiers, risk/kind/size and route snapshots already exist | Extend MR-A/B/D contracts in [model tiers](TEAM-ORCHESTRATION-MODEL-TIERS.md); no replacement ranking or new tier. Revalidate exact resolved model/account/effort, preserve configured/requested/resolved/served distinction. |
+| Model tiers/rules | [task routing rules](https://github.com/eightmm/oh-my-setting/blob/617c183c4a368879daeeb0151af8457ad945dc8e/config/task-routing-rules.json), [panel routing](../config/panel-routing.json), [routing.rs](../crates/oms-panel-core/src/routing.rs); four light/routine/deep/frontier tiers, risk/kind/size and route snapshots already exist | Extend MR-A/B/D contracts in [model tiers](TEAM-ORCHESTRATION-MODEL-TIERS.md); no replacement ranking or new tier. Revalidate exact resolved model/account/effort, preserve configured/requested/resolved/served distinction. |
 | Task assignment | [assignment.rs](../crates/oms-command-task/src/assignment.rs), [runner.rs](../crates/oms-command-autonomy/src/runner.rs) route at baseline lines 398–411 | Reviewed assignment overrides defaults; does not inherit another provider's model. Produce a recommendation before proposal approval, never rewrite an approved assignment or active lease. Current assignment workload is standard/routine, not tier enum. |
 | Review | [review.rs](../crates/oms-command-peer/src/review.rs) lines 105–255, [review depth policy](../config/review-depth.json) | Existing adaptive diff depth chooses automatic zero (ordinary advisory prose), one or two seats, with gate minimum and explicit seat preservation; exact candidate review still needs Phase 1 CR. Extend risk/evidence gates only through existing owner, not a second review engine. |
 | Final review | [receipt.rs](../crates/oms-command-autonomy/src/receipt.rs) lines 1779–1950 | Explicit frozen reviewer route and retained intent; adaptive enabled only for compatible native writer pin. Explicit providers remain explicit, so automatic seat count alone does not dynamically scale final review. Extend frozen policy only for new opt-in contracts after CR/DL; keep replay and post-review acceptance. |
@@ -116,7 +118,7 @@ Current [routing.rs](../crates/oms-panel-core/src/routing.rs) validates schema 2
 
 #### AGY-specific adapter contract (AI-11)
 
-Reuse [native_model.rs](../crates/oms-command-agent-role/src/native_model.rs) and [routing.rs](../crates/oms-panel-core/src/routing.rs) rather than introduce another AGY parser or raw CLI. The native vocabulary accepts low/medium/high/xhigh/max/ultra syntactically; support is per model and account, not per provider. The current native validation rejects max/ultra for versioned Neon/Hydrogen and rejects non-default explicit effort for fixed Orchestrator. Claude also rejects ultra. Do not infer available Codex/Claude/AGY effort combinations solely from vocabulary.
+Reuse [native_model.rs](../crates/oms-command-operations/src/native_model.rs) and [routing.rs](../crates/oms-panel-core/src/routing.rs) rather than introduce another AGY parser or raw CLI. The native vocabulary accepts low/medium/high/xhigh/max/ultra syntactically; support is per model and account, not per provider. The current native validation rejects max/ultra for versioned Neon/Hydrogen and rejects non-default explicit effort for fixed Orchestrator. Claude also rejects ultra. Do not infer available Codex/Claude/AGY effort combinations solely from vocabulary.
 
 | AGY route form | Resolution and evidence |
 |---|---|

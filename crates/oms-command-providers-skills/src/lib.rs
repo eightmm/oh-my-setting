@@ -16,7 +16,6 @@ mod permissions;
 mod project;
 mod reports;
 mod skills;
-mod utilities;
 
 use common::{Context, Output, Result};
 pub use https::HttpsTransport;
@@ -53,11 +52,7 @@ pub fn owns(tool: &str, _args: &[OsString]) -> bool {
             | "remove-project-template"
             | "project-doctor"
             | "project-private"
-            | "detect-project-style"
             | "init"
-            | "generate-slurm-reference"
-            | "agent-ml-context"
-            | "import-agent-result"
     )
 }
 
@@ -108,50 +103,45 @@ fn dispatch(tool: &str, args: &[OsString], ctx: &Context<'_>) -> Result<Output> 
         "remove-project-template" => project::remove(args, ctx),
         "project-doctor" => project::doctor(args, ctx),
         "project-private" => project::privacy(args, ctx),
-        "detect-project-style" => project::detect(args, ctx),
         "init" => project::init(args, ctx),
-        "generate-slurm-reference" => utilities::slurm(args, ctx),
-        "agent-ml-context" => utilities::ml(args, ctx),
-        "import-agent-result" => utilities::import(args, ctx),
         _ => Err(common::error("unsupported providers-skills command")),
     }
 }
 fn usage(tool: &str) -> String {
-    let arguments = match tool {
+    let usage = match tool {
         "provider-permissions" => {
-            "[--check|--print|--apply|--remove] [--profile consult|delegate] [--settings PATH] [--worktree-parent PATH] [--allow-command C] [--allow-toolchains]"
+            "provider-permissions [--check|--print|--apply|--remove] [--profile consult|delegate] [--settings PATH] [--worktree-parent PATH] [--allow-command C] [--allow-toolchains]"
         }
         "connect-services" => {
-            "[--auto|--required] [--data-source-id ID] [--no-github] [--no-notion] | --account PROVIDER:ID [--home PATH] [--first|--last] [--repair|--remove|--verify] | --login PROVIDER[:ID] | --login-menu"
+            "connect-services [--auto|--required] [--data-source-id ID] [--no-github] [--no-notion] | --account PROVIDER:ID [--home PATH] [--first|--last] [--repair|--remove|--verify] | --login PROVIDER[:ID] | --login-menu"
         }
-        "models" => "[--json] [--refresh] [--providers default|auto|all|CSV]",
+        "models" => {
+            "models [--json] [--refresh] [--providers default|auto|all|CSV]\n       oms models doctor --help"
+        }
         "model-doctor" => {
-            "[--json] [--live-models] [--require-all] [--strict-diversity] [--providers default|auto|all|CSV]"
+            "models doctor [--json] [--live-models] [--require-all] [--strict-diversity] [--providers default|auto|all|CSV]"
         }
         "harness" => {
-            "codex|pi|claude --model ID [--effort LEVEL] [--context-window N] [--check|--dry-run] [-- NATIVE_ARGS]"
+            "harness codex|pi|claude --model ID [--effort LEVEL] [--context-window N] [--check|--dry-run] [-- NATIVE_ARGS]"
         }
+        "skill-doctor" => "skill-forge doctor",
         "skill-forge" => {
-            "[--repo PATH] add|admit|validate|link|list|show|remove|status|contracts|preview|import|update|rollback|eval|outdated [ARGS]\nNew project skills require the oms- prefix; legacy names remain readable."
+            "skill-forge doctor | [--repo PATH] add|admit|validate|link|list|show|remove|status|contracts|preview|import|update|rollback|eval|outdated [ARGS]\nNew project skills require the oms- prefix; legacy names remain readable."
         }
         "apply-project-template" => {
-            "[auto|general|ml|slurm] [project_dir] [--full-docs] [--no-private] [--python-ci] [--python-layout] [--package NAME] [files...]"
+            "project apply [auto|general|ml|slurm] [project_dir] [--full-docs] [--no-private] [--python-ci] [--python-layout] [--package NAME] [files...]"
         }
-        "remove-project-template" => "[all|general|ml|slurm] [project_dir] [files...]",
+        "remove-project-template" => {
+            "project remove [all|general|ml|slurm] [project_dir] [files...]"
+        }
         "project-doctor" => {
-            "[--strict] [--contract|--budget|--prompts|--team] [--json] [project_dir]"
+            "project doctor [--strict] [--contract|--budget|--prompts|--team] [--json] [project_dir]"
         }
         "project-private" => {
-            "[status|apply|remove] [--repo PATH] [--path REL] [--check] [--untrack] [--dry-run] [--json]\nEntries live in .git/info/exclude; .gitignore is unchanged."
+            "project private [status|apply|remove] [--repo PATH] [--path REL] [--check] [--untrack] [--dry-run] [--json]\nEntries live in .git/info/exclude; .gitignore is unchanged."
         }
-        "detect-project-style" => "[project_dir]",
-        "init" => "[--repo PATH] [--no-private]",
-        "generate-slurm-reference" => "[--check|--dry-run]",
-        "agent-ml-context" => "[--repo PATH] [--ledger PATH] [--max-bytes N] [--force]",
-        "import-agent-result" => {
-            "--kind KIND --provider NAME --file PATH [--prompt-file PATH] [--repo PATH] [--artifact-dir PATH] [--exit N]"
-        }
-        _ => "",
+        "init" => "init [--repo PATH] [--no-private]",
+        _ => tool,
     };
-    format!("Usage: oms {tool} {arguments}\n")
+    format!("Usage: oms {usage}\n")
 }

@@ -182,7 +182,7 @@ fn project_doctor_checks_slurm_contract_and_notebook_hygiene() {
 }
 
 #[test]
-fn init_prints_feature_readiness_checklist() {
+fn init_reports_state_without_workflow_instructions() {
     let tmp = TempDir::new("init");
     let repo = tmp.path();
     let git_init = Command::new("git")
@@ -194,24 +194,13 @@ fn init_prints_feature_readiness_checklist() {
 
     let (code, out, err) = call("init", &["--no-private"], repo);
     assert_eq!(code, 0, "init failed: out={out}\nerr={err}");
-    assert!(
-        out.contains("Feature readiness: council and panel workers need no PROJECT.md."),
-        "missing feature readiness line:\n{out}"
-    );
+    assert!(out.contains("rules=missing"), "{out}");
+    assert!(!out.contains("agent-plan") && !out.contains("autopilot"));
 }
 
 #[test]
-fn detect_style_handles_missing_and_marker_dirs() {
+fn template_auto_detects_marker_dirs() {
     let tmp = TempDir::new("detect");
-    let absent = tmp.path().join("does-not-exist");
-    let (code, out, err) = call(
-        "detect-project-style",
-        &[absent.to_str().expect("utf8")],
-        tmp.path(),
-    );
-    assert_eq!(code, 0, "detect missing failed: out={out}\nerr={err}");
-    assert_eq!(out.trim(), "general");
-
     let slurm_dir = tmp.path().join("slurm-proj");
     fs::create_dir_all(&slurm_dir).expect("mkdir slurm");
     fs::write(
@@ -238,13 +227,14 @@ fn detect_style_handles_missing_and_marker_dirs() {
         "[project]\nname = \"demo\"\ndependencies = [\"torch\"]\n",
     )
     .expect("write pyproject");
-    let (m_code, m_out, m_err) = call(
-        "detect-project-style",
-        &[ml_dir.to_str().expect("utf8")],
+    let (code, _, err) = call(
+        "apply-project-template",
+        &["auto", ml_dir.to_str().expect("utf8"), "--no-private"],
         tmp.path(),
     );
-    assert_eq!(m_code, 0, "detect ml failed: err={m_err}");
-    assert_eq!(m_out.trim(), "ml");
+    assert_eq!(code, 0, "apply auto ml failed: {err}");
+    let spec = fs::read_to_string(ml_dir.join("PROJECT.md")).unwrap();
+    assert!(spec.contains("## ML Scientific Contract"), "{spec}");
 }
 
 const GOOD_SKILL: &str = "---\nname: demo\ndescription: Demo skill used only by the parity tests for reference checks.\n---\n[a](references/a.md)\n";

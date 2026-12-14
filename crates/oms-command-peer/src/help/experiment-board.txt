@@ -1,10 +1,10 @@
-Usage: oms experiment-board claim  --hypothesis TEXT [--id ID] [--baseline TEXT] [--tags A,B] [--owner NAME] [--force]
-       oms experiment-board start  --id ID [--job JOBID]
-       oms experiment-board touch  --id ID
-       oms experiment-board finish --id ID [--result TEXT] [--next TEXT] [--verdict V] [--tags A,B]
-       oms experiment-board abort  --id ID [--reason TEXT]
-       oms experiment-board list   [--all] [--stale] [--owner NAME] [--json]
-       oms experiment-board show   --id ID
+Usage: oms run board claim  --hypothesis TEXT [--id ID] [--baseline TEXT] [--tags A,B] [--owner NAME] [--force]
+       oms run board start  --id ID [--job JOBID]
+       oms run board touch  --id ID
+       oms run board finish --id ID [--result TEXT] [--next TEXT] [--verdict V] [--tags A,B]
+       oms run board abort  --id ID [--reason TEXT]
+       oms run board list   [--all] [--stale] [--owner NAME] [--json]
+       oms run board show   --id ID
 
 Shared experiment study board so agents do not duplicate runs. Events are
 append-only in .oms/experiments.jsonl; the live view is derived by replay.

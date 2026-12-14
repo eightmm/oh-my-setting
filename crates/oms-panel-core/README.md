@@ -16,13 +16,13 @@ It adds no external dependencies and does not enable
 | `review` | `Candidate`, `CouncilRequest`; `council_metadata`, `council_plan`, `council_execute` |
 | `release` | `MainSwapRequest`; `swap_main`, `release`, `classify`, `heartbeat_fresh`, `identity_gone`, `prove_native_absent` |
 | `salvage` | `SalvageRequest`, `Capture`; `managed`, `capture`, `salvage`, `payload`, `encoding_warnings`, `record_provenance`, `empty_provenance`, `continuation_patch` |
-| `terminals` | `PrivateStore`, `SessionProof`; `open_terminal`, `read_terminal`, `stop_terminal`, `terminal_gone`, `forget_terminal`, `session_proof`, `controller_store`, process identity/signaling and bounded preview helpers |
+| `terminals` | `PrivateStore`, `SessionProof`; `open_terminal`, `read_terminal`, `stop_terminal`, `terminal_gone`, `forget_terminal`, `session_proof`, `controller_store`, process identity and bounded preview helpers |
 | `workspaces` | `list_workspaces`, `workspace_proof`, `open_workspace`, `focus`, `workspace_gone`, `forget_workspace` |
 | `jobs` | `Jobs::{open,run_job,restart_job,poll,interrupt_job,stop_job,list_jobs}`, `job_logs`, `archivable`, `forget_job` |
 | `history` | `capacity`, `transfer`, `archive`, `restore`, `forget_record` |
 | `routing` | `Policy`, `Candidate`, `Route`, `RouteSnapshot`, `ProviderEvidence`, `RoutingInputs`, `Accounts`; allocation, catalog/model-family and quota helpers |
 | `state` | `Snapshot`; acquisition, save/load, main selection and work-report projections |
-| Other projections | `activity`, `cache`, `eventlog`, `export`, `files`, `health`, `host`, `metrics`, `since` |
+| Other projections | `cache`, `eventlog`, `export`, `files`, `health`, `host`, `metrics` |
 
 `Store` and `Transaction` are root reexports of private storage primitives.
 `native` reexports the existing producer crates. There is no CLI parser or TUI

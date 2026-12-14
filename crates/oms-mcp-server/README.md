@@ -186,9 +186,8 @@ non-executable files are ignored; nothing found is an error, not a bare `oms`.
 Embedding callers can implement `CommandExecutor` with
 `serve_with_services` / `Server::with_executor`. The current root host uses a
 supervised staged native process; the trait does not imply in-process dispatch.
-There are 23 literal `argv` descriptors and nine specialized tool handlers.
-Legacy `bash scripts/*.sh` descriptor spellings are converted to native verbs by
-`command.rs`; they do not launch Bash scripts. `oms_peer_start` launches the private
+The 23 fixed `argv` descriptors start with native verbs. `command.rs` passes
+them directly to the host. `oms_peer_start` launches the private
 `peer_owner` process; it receives `Config::oms_program` as an optional fourth
 argument (`SOURCE_ROOT REPO OPERATION [OMS_PROGRAM]`) and resolves the same
 way, so the parent must point `Config::peer_owner` at a native bundled helper.

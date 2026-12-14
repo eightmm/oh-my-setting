@@ -2444,7 +2444,8 @@ pub fn launch(rt: &Runtime<'_>, r: &Request) -> Result<crate::router::Response> 
     if r.has("dry-run") {
         let mut argv = vec![
             std::ffi::OsString::from("oms"),
-            "run-ledger".into(),
+            "run".into(),
+            "ledger".into(),
             "--note".into(),
             note.clone().into(),
         ];

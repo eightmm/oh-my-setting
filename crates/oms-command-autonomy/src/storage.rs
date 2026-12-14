@@ -215,8 +215,7 @@ impl<'a> Context<'a> {
     pub fn parent(&self) -> Result<()> {
         checkpoint(self.interrupted)?;
         let args = vec!["init".into()];
-        oms_command_task::consumers::parent_guard(&args)
-            .map_err(|e| Error::new(e.code, e.to_string()))
+        oms_command_task::parent_guard(&args).map_err(|e| Error::new(e.code, e.to_string()))
     }
     pub fn plan(&self) -> Result<Plan<'_>> {
         let mut req = Request::new(Action::Show);

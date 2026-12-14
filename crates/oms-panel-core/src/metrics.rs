@@ -450,10 +450,6 @@ pub fn five_hour(row: &Value, now: f64) -> Option<(u8, f64)> {
         Some((100 - used, reset - now))
     }
 }
-pub fn quota_bar(left: u8, width: usize) -> String {
-    let count = ((left.min(100) as usize * width + 50) / 100).min(width);
-    format!("{}{}", "#".repeat(count), "-".repeat(width - count))
-}
 pub fn percentile(values: &[f64], percent: u8) -> Option<f64> {
     if values.is_empty() || percent > 100 || values.iter().any(|v| !v.is_finite()) {
         return None;
@@ -1657,11 +1653,6 @@ pub fn codex_rollout(consumer: &str) -> Option<std::path::PathBuf> {
         }
     }
     None
-}
-
-/// Read only the latest complete turn model from a bound Codex rollout.
-pub fn codex_turn_model(path: &std::path::Path, consumer: &str) -> Option<String> {
-    codex_turn_observations(path, consumer)?.0
 }
 
 pub fn codex_turn_observations(

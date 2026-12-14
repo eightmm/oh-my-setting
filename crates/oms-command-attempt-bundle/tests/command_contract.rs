@@ -677,7 +677,7 @@ fn regression_parser_value_and_help_order() {
         let expected = (
             2,
             vec![],
-            format!("{usage}agent-events.sh show: error: {message}\n").into_bytes(),
+            format!("{usage}oms agent-events show: error: {message}\n").into_bytes(),
         );
         if !owned || actual != expected {
             failures.push(format!("{argv:?}"));

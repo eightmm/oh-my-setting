@@ -49,11 +49,6 @@ impl Room<'_> {
         read.check()?;
         Ok(read)
     }
-    /// Read-only preflight, never an append permit. `append` repeats validation
-    /// under its canonical lock and retains producer guards through publication.
-    pub fn validate_event(&self, rows: &[Value], event: &Value, text: &str) -> Result<bool> {
-        self.validate_event_locked(rows, event, text, Carry::No, &mut Vec::new(), false)
-    }
     /// Pure/producer checks run under the same canonical append lock as publication.
     /// Carry is a private typed context, never an ambient environment capability.
     pub(crate) fn validate_event_locked<'s>(
@@ -280,7 +275,7 @@ impl Room<'_> {
                     return Ok(true);
                 }
                 // A carried swap's proof stays in its mutually sealed predecessor.
-                for old in self.predecessors(room_id, true)? {
+                for old in self.sealed_predecessors(room_id)? {
                     if let Some(consumed) = self
                         .snapshot(&old)?
                         .rows
@@ -926,7 +921,7 @@ impl Room<'_> {
         let mut rows = rows.to_vec();
         let mut state = state.clone();
         let mut p = p.clone();
-        for old in self.predecessors(state.text("id"), true)? {
+        for old in self.sealed_predecessors(state.text("id"))? {
             let copied = rows
                 .iter()
                 .find(|r| r["room_event"].text("kind") == "carried")
@@ -1052,7 +1047,7 @@ impl Room<'_> {
         }
         let read = self.operations()?;
         let mut here: BTreeSet<String> = self
-            .predecessors(state.text("id"), true)?
+            .sealed_predecessors(state.text("id"))?
             .into_iter()
             .collect();
         here.insert(state.text("id").to_owned());

@@ -813,9 +813,8 @@ pub(crate) fn resolve_repositories(
         if p.is_absolute() { p } else { cwd.join(p) }
     });
     let optional_git = options.command.is_none()
-        && ((options.has("providers") || options.has("routes")) && explicit_raw.is_none()
-            || (options.has("recommend") && !options.has("diff") && explicit_raw.is_none())
-            || (options.has("recommend-profile") && explicit_raw.is_none()));
+        && (options.has("providers") || options.has("routes"))
+        && explicit_raw.is_none();
     let requires_room_match = selecting_main
         || options.command.is_some()
         || options.has("dispatch")
@@ -977,14 +976,6 @@ pub(crate) fn run_mode(
         })?;
         return crate::managed::run(options, cwd, &repo, source, services, stop);
     }
-    if options.has("recommend") {
-        let exec = exec_opt.unwrap_or_else(|| cwd.to_path_buf());
-        return crate::recommend::run(&exec, source, options, services, stop);
-    }
-    if options.has("recommend-profile") {
-        let exec = exec_opt.unwrap_or_else(|| cwd.to_path_buf());
-        return crate::recommend::profile::run(&exec, source, options, services, stop);
-    }
     if options.managed_plan_task() {
         let repo = repo_opt.ok_or_else(|| Error::new("repository required"))?;
         let execution = exec_opt.ok_or_else(|| Error::new("execution repository required"))?;
@@ -1039,8 +1030,6 @@ pub(crate) fn run_mode(
     }
     let repo = repo_opt;
     let execution = exec_opt;
-    let state_repo = repo.as_deref();
-    let _execution_path = execution.as_deref();
     let repo_req = || {
         repo.clone().ok_or_else(|| Error {
             code: 3,
@@ -1056,7 +1045,6 @@ pub(crate) fn run_mode(
                 ..Error::new("repository required")
             })
     };
-    let _ = state_repo;
     if options.has("providers") {
         let query_repo = repo.as_deref().unwrap_or(cwd);
         let report = query(
@@ -1377,9 +1365,6 @@ pub(crate) fn run_mode(
     }
     if options.has("compare") {
         return comparison(&repo_req()?, options, services, stop);
-    }
-    if options.has("recommend") {
-        return crate::recommend::run(&execution_req()?, source, options, services, stop);
     }
     if options.has("next-attention") {
         return next_attention(&repo_req()?, options, services, stop);

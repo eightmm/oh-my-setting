@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-pub(crate) const HELP: &str = "Usage: oms run capsule run [--note TEXT] [--config PATH]... [--output PATH]... [--seed N]... [--data NAME]... [--metrics PATH] [--no-ledger] [--ledger PATH] -- COMMAND...\n       oms run capsule list [N] [--json]\n       oms run capsule show ID [--ro-crate]\n       oms run capsule reproduce|verify ID\n       oms run capsule whence FILE\nCapsules are local provenance, never reproduction evidence. Commands execute once.\n--ro-crate prints RO-Crate 1.3 metadata (Process Run Crate 0.6 when the executable and outcome are known and successful outputs have recorded hashes). Save it as ro-crate-metadata.json in the bundle directory (.oms/runs/ID/ by default).\n";
+const HELP: &str = "Usage: oms run capsule run [--note TEXT] [--config PATH]... [--output PATH]... [--seed N]... [--data NAME]... [--metrics PATH] [--no-ledger] [--ledger PATH] -- COMMAND...\n       oms run capsule list [N] [--json]\n       oms run capsule show ID [--ro-crate]\n       oms run capsule reproduce|verify ID\n       oms run capsule whence FILE\nCapsules are local provenance, never reproduction evidence. Commands execute once.\n--ro-crate prints RO-Crate 1.3 metadata (Process Run Crate 0.6 when the executable and outcome are known and successful outputs have recorded hashes). Save it as ro-crate-metadata.json in the bundle directory (.oms/runs/ID/ by default).\n";
 
 pub(crate) fn directory(ctx: &Context<'_>) -> std::path::PathBuf {
     std::env::var_os("OMS_RUNS_DIR")
@@ -964,7 +964,7 @@ fn reproduce(ctx: &Context<'_>, cap: &Value) -> Result<String> {
     }
     for row in cap.get("data").array().unwrap_or(&[]) {
         out.push_str(&format!(
-            "# data at capture: {} manifest {}; confirm with: oms data-manifest check --name {}\n",
+            "# data at capture: {} manifest {}; confirm with: oms run manifest check --name {}\n",
             row.text("name"),
             row.text("manifest_sha256")
                 .chars()

@@ -102,7 +102,7 @@ pub fn project(rt: &Runtime<'_>) -> Result<Value> {
     ]))
 }
 pub fn task(rt: &Runtime<'_>) -> Result<Value> {
-    let path = ".oms/task/current.md";
+    let path = oms_work_inspect::CURRENT_TASK_PATH;
     let Some(raw) = rt.bytes(path, crate::storage::MAX_STATE)? else {
         return Ok(absent());
     };
@@ -117,7 +117,7 @@ pub fn task(rt: &Runtime<'_>) -> Result<Value> {
         .map_err(error)?,
     );
     let ct = md::section_text(&body, &["constraint", "제약"]);
-    let mut constraints = md::bullet_items(&ct, false);
+    let mut constraints = md::bullet_items(&ct, true);
     if constraints.is_empty() {
         constraints = ct.lines().map(str::to_owned).collect()
     }
@@ -207,7 +207,11 @@ pub fn task(rt: &Runtime<'_>) -> Result<Value> {
         ),
         (
             "scope",
-            scope(md::parse_scope(constraints.iter().map(String::as_str))),
+            scope(md::parse_scope(
+                constraints
+                    .iter()
+                    .map(|line| oms_work_inspect::task_constraint(line)),
+            )),
         ),
         ("budget", budget),
         ("stale", b(status.get("stale").truth())),

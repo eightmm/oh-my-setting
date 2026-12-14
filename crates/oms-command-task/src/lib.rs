@@ -5,14 +5,13 @@
 
 pub mod assignment;
 mod cli;
-pub mod consumers;
 mod git;
 pub mod json;
 pub mod lifecycle;
 pub mod observe;
 pub mod packet;
 mod process;
-pub mod projection;
+mod projection;
 pub mod services;
 mod storage;
 
@@ -146,6 +145,13 @@ fn line(out: &mut dyn Write, parts: &[&[u8]]) -> Result<()> {
     write(out, b"\n")
 }
 
+/// Parent/worker guard for native internal callers, using the same environment
+/// contract as the public command. No mutation or service invocation occurs.
+pub fn parent_guard(args: &[OsString]) -> Result<()> {
+    let options = cli::parse(args)?;
+    cli::parent_guard(&options)
+}
+
 /// This handler owns malformed and empty invocations as well as every mode.
 pub fn owns(_: &[OsString]) -> bool {
     true
@@ -183,7 +189,7 @@ pub fn run_with_services(
     );
     (code, out, err)
 }
-/// The stored Verify contract declares Bash, matching agent-task.sh's `bash -c`.
+/// The stored Verify contract declares Bash.
 /// User commands inherit environment/stdin, execute in the selected repository,
 /// and stream merged stdout/stderr. No stored command executes in other modes.
 /// `signal` is the parent's observed HUP/INT/TERM number, never installed here.
@@ -615,7 +621,7 @@ fn execute(
     };
     let path = options
         .path("file", cwd)
-        .unwrap_or_else(|| work_root.join(".oms/task/current.md"));
+        .unwrap_or_else(|| work_root.join(oms_work_inspect::CURRENT_TASK_PATH));
     let display_path = if options.has("file") {
         PathBuf::from(OsStr::from_bytes(options.value("file")))
     } else {

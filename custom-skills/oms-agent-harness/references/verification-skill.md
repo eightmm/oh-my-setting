@@ -5,7 +5,7 @@ Adapted from pstack by Lauren Tan (MIT).
 A project verification skill is an ordinary project skill stored with
 `oms skill-forge add`. Give it a prefixed name such as `oms-verify-app` and a
 frontmatter `metadata.verify` contract when `oms skill-forge contracts` should
-list its declared check. See `scripts/skill-forge.sh` for the accepted format.
+list its declared check. See `oms skill-forge` for the accepted format.
 
 ## Write the skill
 

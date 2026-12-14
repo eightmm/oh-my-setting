@@ -78,7 +78,6 @@ oms panel --repo . --host tmux --launch claude
 oms panel --repo . --reopen                # restore a missing Board in the existing tmux window
 oms panel --repo . --json                  # read-only status and role policy
 oms panel --repo . --routes                # read-only role policy
-oms panel --repo . --recommend debug --diff main..HEAD --failed 2   # read-only tier/effort advice
 oms panel --repo . --providers --json      # registered CLI peers; no provider execution
 oms panel --repo . --watch --owner claude  # read-only activity sidebar
 oms panel --repo . --watch --view compact --attention-only
@@ -945,7 +944,7 @@ counts: an unreported, stale or rolled-over window says nothing, and nothing is 
 from token counts. It is an advisory: it changes neither the health level nor any
 session, and starts no swap.
 
-The same line is read once when `peer-delegate.sh` starts a (non-dry-run) dispatch: if the
+The same line is read once when `oms peer-delegate` starts a (non-dry-run) dispatch: if the
 target provider's last reported window (Claude 5-hour or weekly from the HUD cache, Codex
 weekly from its session log) is at or past `OMS_QUOTA_WARN_PCT` and was reported within the
 last 10 minutes, one stderr line names the window, the percentage, the age and the first
@@ -1528,32 +1527,10 @@ For Antigravity on supported Linux hosts, OMS can confirm the full request from
 the current lead's native conversation even if its user header wraps or scrolls
 out of view. Delivery confirmation is separate from task completion.
 
-From the current Main of an unmanaged room, open one separate Codex lead with
-`oms panel --orchestrator codex --lead alternate --account ID`. The primary Codex
-lead must already have a verified account binding. OMS rechecks both configured
-home directories and requires distinct accounts and directory identities. An
-ambient primary or a binding without directory identity cannot establish that
-separation. Opening the alternate leaves the current pane in focus.
-
-From that same Main, use `oms panel --focus-orchestrator codex --lead alternate`
-to focus the alternate. `oms panel --focus-orchestrator codex` still focuses the
-primary. Before focusing the alternate, OMS verifies the exact Room, Main, tmux
-pane and private binding, plus the current identities and mappings of both account
-homes. The slot becomes available when the alternate exits, even if tmux
-retains its dead pane. If the primary closes first, opening a new primary
-requires a verified home distinct from the live alternate's home.
-
-From that same Main, assign one task to the already-open alternate with
-`oms panel --orchestrator codex --lead alternate --account ID --task TEXT`.
-`ID` must match the alternate's pinned account. The alternate needs to be in the
-background with its native composer empty and ready. OMS sends one bracketed paste
-containing the assignment, role instructions and exact read-only Room locator.
-The complete payload may contain up to 1,000 characters, including the assignment
-instructions and locator. OMS withholds Enter if it cannot verify the full draft
-from the pane capture, including when Codex obscures the text, terminal wrapping
-hides a separator, or the capture changes after pasting. A draft may remain in
-the alternate pane. If submission is unconfirmed, inspect that pane before
-trying again.
+Use `oms panel --orchestrator codex --account ID` to pin one Codex session.
+Old rooms can still contain a second Codex pane. OMS leaves it running
+and requires a verified, distinct account and home before opening a new
+primary in that room. Use native tmux controls to access the retained pane.
 
 <details>
 <summary>Quota freshness, model availability, headless routes and account bindings</summary>
@@ -1800,25 +1777,6 @@ queued work. Served account identity stays unknown in the preview.
 Dispatch and council owner defaults use
 `OMS_AGENT`, then Claude's `CLAUDECODE`/`CLAUDE_CODE_ENTRYPOINT` markers, then
 Codex's `CODEX_SANDBOX` marker, otherwise Codex; `--owner` overrides detection.
-
-`oms panel --recommend KIND` (explore, mechanical-edit, implement, debug, design,
-review, summarize) prints the first row of
-[`config/task-routing-rules.json`](../config/task-routing-rules.json) that matches
-the kind, a risk (`low`, `medium`, `high`) and a size (`small`, `medium`, `large`),
-with its tier, effort and reason; `--json` prints the same. Give `--diff RANGE` to
-measure risk (the review gate's risk-path selectors) and size (lines and files,
-bucket limits in the file), or give both `--risk` and `--size`. An optional `categories` map in that file adds
-one-word names (`typo`, `bugfix`, `refactor`) that resolve to a kind plus default risk and
-size, so `--recommend typo` works alone; explicit `--risk`/`--size` or a measured `--diff`
-always override those defaults, and the output shows the category and which axes defaulted.
-Unknown or invalid categories fail before any route is computed. It launches nothing and
-keeps an explicit `--model`, `--reasoning-effort` or `--workload` you pass. With
-`--failed N` (N of 2 or more) it adds a suggestion: raise effort one step, and once
-effort is already `high`, raise the tier; `deep` is the ceiling because frontier is
-reserved for security audits. The table is checked when it loads, in the
-[recommend module](../crates/oms-command-panel/src/recommend.rs) (unknown keys, unreachable rows, missing default row); the thresholds are starting
-points, not measured. Run work you can verify at low effort and re-run only the failures higher.
-
 
 #### Main workflow and briefs
 
@@ -2546,8 +2504,7 @@ Main's native provider session and may start a model turn. Import, reconciliatio
 and Lead dispatch remain explicit Main actions, while approved goal-drive/autopilot
 contracts own their existing bounded automatic execution.
 
-Typed binding currently supports ordinary Codex Leads. For other providers or
-alternate Codex, use the [Plan execution routes](#shared-plan-task-transitions).
+Typed binding supports ordinary Codex sessions. Other providers can use the [Plan execution routes](#shared-plan-task-transitions).
 Explicit `--unbound --task TEXT` permits conversation without canonical task credit.
 
 ### Results reader

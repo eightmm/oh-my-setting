@@ -21,7 +21,7 @@
 | **직접 작업하거나 병렬로 진행하기** | CLI가 직접 계획하고 편집하며 기본 도구와 서브에이전트를 사용합니다. 별도 worktree에서 한정된 범위를 수정하려면 `oms peer-delegate`를 사용합니다. `oms panel --routes`로 역할별 프리셋도 확인할 수 있습니다. | [네이티브 협업](docs/NATIVE-COLLABORATION.md) · [계정](docs/TERMINAL-PANEL.md#provider-accounts) |
 | **독립 자문과 리뷰 받기** | 승인된 체크아웃에서는 `oms consult --auto --async`로 질문합니다. 명시적인 요청에는 대화를 이어가는 `oms consult`, 답변을 비교하는 `oms peer-ask --debate 1`, diff를 검토하는 `oms peer-review`를 쓸 수 있습니다. 받은 의견은 코드와 대조합니다. | [에이전트 협업](docs/COMPONENTS.md#asking-other-agents) |
 | **프로젝트 의도를 기록하고 영향 범위 찾기** | `oms init`으로 프로젝트 정책을 구성하고, 합의한 범위·결정·검증 조건을 `PROJECT.md`에 기록합니다. `oms graph project`로 심볼·의존 관계·영향 경로를 찾고, `oms runtime context`로 필요한 작업 맥락을 제한된 분량으로 구성합니다. | [프로젝트 맥락](docs/PROJECT-CONTEXT.md) · [그래프 안내](docs/GRAPH-ENGINEERING.md#project-graph) |
-| **계획을 추적하고 인수인계하기** | `oms agent-plan`은 의존 관계와 검토 상태를 추적합니다. `oms inbox`와 `oms dashboard`에서 확인이 필요한 일을 찾고, `oms agent-task`, `oms journal`, `oms session-handoff`로 재개 메모·작업 이력·세션 요약을 남깁니다. | [계획](docs/COMPONENTS.md#plans-and-bounded-autonomy) · [상태와 인수인계](docs/COMPONENTS.md#state-memory-and-handoff) |
+| **계획을 추적하고 인수인계하기** | `oms agent-plan`은 의존 관계와 검토 상태를 추적합니다. `oms inbox`와 `oms state dashboard`에서 확인이 필요한 일을 찾고, `oms agent-task`, `oms journal`, `oms session-handoff`로 재개 메모·작업 이력·세션 요약을 남깁니다. | [계획](docs/COMPONENTS.md#plans-and-bounded-autonomy) · [상태와 인수인계](docs/COMPONENTS.md#state-memory-and-handoff) |
 | **변경을 검증하고 게시하기** | `oms patch-admit`과 `oms patch-land`로 위임 패치를 검사하고 적용합니다. `oms land`는 커밋된 변경을 검증한 뒤 승인된 GitHub pull request를 열고 CI 결과를 기다립니다. 병합은 `--merge`를 줄 때만 합니다. `oms draft-pr`는 권한이 승인되면 검증한 HEAD를 draft PR로 게시합니다. | [검증과 릴리스](docs/COMPONENTS.md#verification-and-release) |
 | **OMS 설치와 유지 관리하기** | 필요한 기능 프로필을 선택하고, `oms status`와 `oms doctor`로 구성을 점검합니다. `oms update`로 갱신하고, `oms uninstall`로 관리 대상 설정을 복원합니다. | [설치와 업데이트](docs/INSTALL.ko.md) |
 | **선택 기능으로 작업 확장하기** | `oms runtime`으로 작업 근거, 실험, 지원되는 실행 백엔드를 사용합니다. `oms recipe`와 `oms autopilot`은 명시적으로 선택한 워크플로를 실행합니다. 연구·HPC 도구는 데이터셋 검사, 로컬 큐, 원격 SSH 대상, Slurm 제출과 실행 기록 대조를 지원합니다. `oms harness`는 Pi와 Claude Code에서 Codex 추론을 사용할 수 있는 실험적 브리지를 제공합니다. | [런타임](docs/OMS-RUNTIME.md) · [레시피](docs/RECIPES.md) · [ML과 HPC](docs/COMPONENTS.md#ml-and-hpc-components) · [대체 하네스](docs/CODEX-HARNESSES.md) |
@@ -77,7 +77,7 @@ oh-my-setting의 목표는 어느 에이전트에서 일하든 따라오는 하�
 | **`oms@oh-my-setting-local`** | Codex 데스크톱, ChatGPT Work (로컬 OMS) | 대화형 [MCP App 패널](docs/assets/oms-chat-panel.png)과 `@OMS`(`oms-connect`, `oms-project` 스킬): 대화에서 세션 선택, 목표 전달, 호출 추적, 승인 결정 | 마켓플레이스: 저장소 루트 카탈로그를 가져온 뒤 **OMS** 설치 ([안내](docs/DASHBOARD.md#oms-in-codex-and-chatgpt-work)) | [`plugins/oms/plugin.json`](plugins/oms/plugin.json) · [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json) |
 | **`oms@oms-ssh`** | Codex 데스크톱, ChatGPT Work (SSH 원격 OMS) | `oms-runtime` OpenSSH 호스트 별칭으로 연결하는 동일한 대화형 [MCP App 패널](docs/assets/oms-chat-panel.png)과 `@OMS` | 마켓플레이스: 카탈로그 경로 `plugins/oms-ssh`를 가져온 뒤 **OMS** 설치 ([안내](docs/DASHBOARD.md#oms-in-codex-and-chatgpt-work)) | [`plugins/oms-ssh/oms/plugin.json`](plugins/oms-ssh/oms/plugin.json) · [`plugins/oms-ssh/.agents/plugins/marketplace.json`](plugins/oms-ssh/.agents/plugins/marketplace.json) |
 | **`oms-panel`** (`plugins/oms-app`) | Claude Desktop, Antigravity App 2.34+ | 읽기 전용 [MCP App 패널](docs/assets/oms-chat-panel.png)(프로젝트, Board, Git·GitHub, 사용량, 명령 목록)을 인라인·확장 또는 허용된 환경의 사이드 패널로 표시. 기본 설정은 `oms-runtime` SSH 사용 | 수동: Claude Desktop에 `mcp_config.json`의 `oms-panel` 추가, 또는 Antigravity App에 `plugins/oms-app` 설치 ([안내](docs/DASHBOARD.md#claude-and-antigravity)) | [`plugins/oms-app/plugin.json`](plugins/oms-app/plugin.json) · [`plugins/oms-app/mcp_config.json`](plugins/oms-app/mcp_config.json) |
-| **`oms-panel@oh-my-setting`** | Claude Code v2.1.287+ | `oms dashboard --json`으로 그리는 대화 옆 읽기 전용 `oms-panel` pane (`/oms-panel`) | 마켓플레이스: `claude plugin marketplace add eightmm/oh-my-setting` 실행 후 user 범위로 `claude plugin install oms-panel@oh-my-setting` (또는 로컬 `claude --plugin-dir plugins/claude-code`; [README](plugins/claude-code/README.md)) | [`plugins/claude-code/.claude-plugin/plugin.json`](plugins/claude-code/.claude-plugin/plugin.json) · [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) |
+| **`oms-panel@oh-my-setting`** | Claude Code v2.1.287+ | `oms state dashboard --json`으로 그리는 대화 옆 읽기 전용 `oms-panel` pane (`/oms-panel`) | 마켓플레이스: `claude plugin marketplace add eightmm/oh-my-setting` 실행 후 user 범위로 `claude plugin install oms-panel@oh-my-setting` (또는 로컬 `claude --plugin-dir plugins/claude-code`; [README](plugins/claude-code/README.md)) | [`plugins/claude-code/.claude-plugin/plugin.json`](plugins/claude-code/.claude-plugin/plugin.json) · [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) |
 | **`oh-my-setting@oh-my-setting-local`** | Codex CLI, Codex 데스크톱 | 하네스 훅(`OMS Hooks`): 세션 인수인계, 권한 검사, 선택적 협업 제안, 라이프사이클 카운터 | 설치기: `codex`가 `PATH`에 있으면 자동 등록 ([설치 안내](docs/INSTALL.ko.md)) | [`plugins/oh-my-setting/.codex-plugin/plugin.json`](plugins/oh-my-setting/.codex-plugin/plugin.json) · [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json) |
 | **`oh-my-setting`** (`plugins/antigravity`) | Antigravity CLI, Antigravity IDE | MCP 기반 하네스 상태: 작업 패킷, 실패 원장, 인수인계 요약, Work Journal | 설치기: Antigravity가 있으면 자동 설치 ([설치 안내](docs/INSTALL.ko.md)) | [`plugins/antigravity/plugin.json`](plugins/antigravity/plugin.json) |
 | **`oms-skills@oh-my-setting`** | Claude Code (플러그인 전용 스킬 환경) | 선택적 공유 `oms-*` 스킬 번들. `oms` 설치가 필요하며, 일반 설치에서는 링크된 스킬이 두 번 보이므로 불필요 | 마켓플레이스(수동, 선택): `claude plugin marketplace add eightmm/oh-my-setting` 실행 후 `claude plugin install oms-skills@oh-my-setting` ([참고](docs/COMPONENTS.md#local-skills-and-optional-bundle-operations)) | [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) |
@@ -99,7 +99,7 @@ Room 소유권과 tmux Board가 필요하면 `oms panel --layout split`을 사�
 근거가 없는 값은 미확인으로 둡니다. Board만 보려면 `oms panel --watch`를
 실행합니다. [패널 조작법](docs/TERMINAL-PANEL.md#keys)
 
-`oms list`는 일상 명령을, `oms list --all`은 전체 목록을 보여 줍니다. [명령 목록](docs/COMPONENTS.md)
+`oms list`는 일상 명령을, `oms list --all`은 전체 목록을 보여 줍니다. [명령 목록](docs/COMPONENTS.md) · [명령 변경 안내](docs/COMPONENTS.md#command-migration)
 
 <p align="center"><img src="docs/assets/panel-board.svg" alt="주간 쿼터, 목표 진행률, Main 세션, attention 항목, provider별로 묶인 Codex·Claude·Antigravity 활동을 보여 주는 OMS 패널 보드" width="100%"></p>
 
@@ -114,7 +114,7 @@ Room 소유권과 tmux Board가 필요하면 `oms panel --layout split`을 사�
 
 <p align="center"><img src="docs/assets/panel-results.svg" alt="Summary부터 Transcript 탭, 검증 실패 결과, 완료된 작업 요약을 보여 주는 OMS 패널 결과 리더" width="100%"></p>
 
-- **프로젝트 대시보드 (`oms dashboard`)**에서 목표, 계획 준비 상태, 최근 시도, 다음 명령을 확인합니다. [대시보드 안내](docs/DASHBOARD.md)
+- **프로젝트 대시보드 (`oms state dashboard`)**에서 목표, 계획 준비 상태, 최근 시도, 다음 명령을 확인합니다. [대시보드 안내](docs/DASHBOARD.md)
 
 <p align="center"><img src="docs/assets/dashboard.svg" alt="관측 상태, 목표, 계획, 라이프사이클 시도, 아티팩트 기록, 리뷰 게이트와 수락 기준을 보여 주는 OMS 대시보드" width="100%"></p>
 

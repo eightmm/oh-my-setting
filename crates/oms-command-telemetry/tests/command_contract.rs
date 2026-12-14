@@ -52,7 +52,7 @@ fn help_and_validation_order_do_not_read() {
         let result = oms_command_telemetry::run(&args(&items), &root.0, &AtomicBool::new(false));
         assert_eq!(result.0, 0);
         assert!(result.2.is_empty());
-        assert!(result.1.starts_with(b"Usage: artifact-index.sh"));
+        assert!(result.1.starts_with(b"Usage: oms artifact-index"));
     }
     for items in [
         vec!["telemetry", "--waste"],

@@ -24,7 +24,7 @@ or whatever the project already uses), and OMS records that it ran.
    replicates are treated.
 4. **Split keys**: scaffold, cluster or target keys come from a script. Keep
    that script in the repo, record its path beside the manifest, and register
-   the computed keys with `oms data-manifest` so `leakage` checks the declared
+   the computed keys with `oms run manifest` so `leakage` checks the declared
    key. A random split of a congeneric series is not a held-out test.
 5. **Poses**: report physical validity (bond lengths, clashes, chirality,
    for example a PoseBusters pass rate) beside RMSD. A low RMSD on an invalid

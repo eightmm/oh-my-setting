@@ -629,7 +629,7 @@ pub fn coverage(rt: &Runtime<'_>, base: &Value) -> Result<Value> {
                     ),
                     ("scope_digest", task.get("verify_digest").clone()),
                     ("support", string("fresh-task-gate")),
-                    ("source", string(".oms/task/current.md")),
+                    ("source", string(oms_work_inspect::CURRENT_TASK_PATH)),
                     ("_ordinal", number(artifacts.len() + bindings.len() + 1)),
                 ]));
             }

@@ -1,5 +1,7 @@
 # AD-01–04 — finish bounded active routing
 
+> Historical routing proposal. The standalone task recommendation commands and rule table were retired. See [the current behavior](NATIVE-COLLABORATION.md).
+
 Status: implementation assignment, not an implementation, model default change or promotion authorization.
 Baseline [main f47ab840](https://github.com/eightmm/oh-my-setting/commit/f47ab840de63e4545067857edbdaf983ca988ba5), 2026-12-13 KST. #950 is open: it changes profile, routing/enumerate, dispatch, budget and outcomes. Inspect its merge/status and use that implementation; do not edit competing branches. Rebase to verified current main before code work.
 
@@ -17,7 +19,7 @@ Fixtures: exact pin excludes T2; duplicate pool counted once; stale/invalid capa
 
 ## AD-02 — task-profile-driven plan choice
 
-After AD-01 and #950 reviewed budget projection: connect [recommend/profile.rs](../crates/oms-command-panel/src/recommend/profile.rs) to existing planning/adaptive decisions. L0 deterministic operations do not consume an LLM; L1–2 low-risk bounded tasks prefer single; L3–4 ordinary/hard implementation choose single with eligible escalation; L5–6 or protected changes choose independent critique/review when required. These are initial policy rules, not hardcoded universal provider names. Risk, user pin, permissions, explicit review floor, capability, confidence/unknown and cost constraints override complexity; risk monotone. Existing candidate and whole-goal gate floors are immutable. No additional inference to classify in shadow.
+After AD-01 and #950 reviewed budget projection: connect [recommend/profile.rs](https://github.com/eightmm/oh-my-setting/blob/617c183c4a368879daeeb0151af8457ad945dc8e/crates/oms-command-panel/src/recommend/profile.rs) to existing planning/adaptive decisions. L0 deterministic operations do not consume an LLM; L1–2 low-risk bounded tasks prefer single; L3–4 ordinary/hard implementation choose single with eligible escalation; L5–6 or protected changes choose independent critique/review when required. These are initial policy rules, not hardcoded universal provider names. Risk, user pin, permissions, explicit review floor, capability, confidence/unknown and cost constraints override complexity; risk monotone. Existing candidate and whole-goal gate floors are immutable. No additional inference to classify in shadow.
 
 Produce Single / Cascade / Critique advisory decision with ordered approved tuples and reason codes from existing rules; separate advisory from authorization. Bounded-active only under a reviewed frozen policy. Critique uses existing read-only seats, not a new Council or duplicate author. First route must remain exact at native preflight. Shadow logs decision vs actual without altering argv, state, charges or adding provider calls. Council schema-3 support, if necessary, is a separate compatibility slice after exact seat dedup and independent-family eligibility; do not enable it by removing the refusal. Test risk floors, explicit pin/solo, AGY Hydrogen→Neon→Carbon, Argon excluded from all new routes, fixed Orchestrator distinct, stale profile, unknown cost, no-model path, old config parity.
 

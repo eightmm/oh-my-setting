@@ -214,7 +214,7 @@ The trusted source root supplies:
 - `config/panel-routing.json`
 - `config/role-contracts.json`
 - `config/review-depth.json`
-- `roles/*.md`, through `oms-command-agent-role` resolution
+- `roles/*.md`, via the shared peer profile reader
 
 Bundled view defaults live only in `assets/`, embedded with `include_str!`.
 The optional `scripts/lib/artifact_view_assets/` directory under the trusted

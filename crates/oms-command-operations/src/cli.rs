@@ -148,9 +148,9 @@ fn resolve<'a>(raw: &str, candidates: &'a [&'a str]) -> Result<&'a str> {
 }
 pub fn parse(app: App, raw: &[OsString]) -> std::result::Result<Args, CommandResult> {
     let program = if app == App::Events {
-        "agent-events.sh"
+        "oms agent-events"
     } else {
-        "approval-inbox.sh"
+        "oms approval-inbox"
     };
     let mut command = String::new();
     let mut values: BTreeMap<String, Vec<OsString>> = BTreeMap::new();

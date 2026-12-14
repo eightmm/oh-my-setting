@@ -41,7 +41,7 @@ The separate **oms-skills** entry provides the optional skills.
 
 ## What it does and does not do
 
-- The only process it starts is `oms dashboard --repo <session directory> --json`.
+- The only process it starts is `oms state dashboard --repo <session directory> --json`.
 - It never runs a command named in the projection. Next actions are drawn as
   text for the person to run.
 - It sends nothing to Claude and prints nothing in the transcript.
@@ -86,6 +86,6 @@ Live check, in a repository with OMS state:
 1. `claude --plugin-dir plugins/claude-code`, then `/plugin` lists `oms-panel` as an active mod.
 2. `/oms-panel` opens the pane, and the header shows this repository, branch and HEAD.
 3. Keys `1` to `4` switch tabs and `r` refreshes. The tab row fits the pane width.
-4. The pane content matches `oms dashboard --repo .` for the same snapshot.
+4. The pane content matches `oms state dashboard --repo .` for the same snapshot.
 5. With `oms` off `PATH`, the pane shows `OMS UNAVAILABLE` and the session keeps working.
-6. After Esc, no further `oms dashboard` process starts.
+6. After Esc, no further `oms state dashboard` process starts.

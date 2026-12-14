@@ -276,7 +276,7 @@ curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.
 ```
 
 On an existing install, the equivalent repair is
-`~/.oh-my-setting/scripts/connect-services.sh --required`; add
+`oms connect-services --required`; add
 `--data-source-id ID` only to resolve ambiguous discovery. `--required` makes
 an incomplete login or target selection fail visibly. The installer's default
 `auto` mode instead prints exact follow-up commands and continues when no

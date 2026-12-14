@@ -62,9 +62,8 @@ for `bwrap` in an AppArmor profile or set
 Use **WSL2**, not WSL1. Keep both the repository and `~/.oh-my-setting`
 on the Linux filesystem, along with your WSL home; do not use `/mnt/c`.
 Install and run provider CLIs inside WSL, using the Linux requirements above.
-Native Windows (Git Bash/MSYS2/Cygwin) is unsupported and OMS refuses to run;
-`scripts/install-tools.sh` and `scripts/doctor.sh` also refuse it when run
-directly; the managed artifact catalog has no native Windows target.
+OMS refuses to run on native Windows (Git Bash/MSYS2/Cygwin). The managed
+artifact catalog has no native Windows target.
 
 <details>
 <summary>Remove a legacy native Windows installation</summary>

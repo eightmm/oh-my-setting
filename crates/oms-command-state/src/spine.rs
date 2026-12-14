@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-pub(crate) const HELP: &str = "Usage: oms run new [--note TEXT]\n       oms run current\n       oms run link --tool NAME --event NAME [--path PATH] [--run-id ID] [--detail TEXT] [--agent NAME]\n       oms run show ID\n       oms run ls [N] [--open]\n       oms run close [ID] [--note TEXT]\n       oms run diff ID ID\n       oms run timeline [--since ISO8601|--today] [--limit N] [--agent NAME] [--tool NAME] [--json]\n       oms run validate [--dir DIR]\n       oms run capsule|checkpoints|claims|figure ...\n";
+const HELP: &str = "Usage: oms run ledger|reconcile|queue|digest|board|manifest|report --help\n       oms run new [--note TEXT]\n       oms run current\n       oms run link --tool NAME --event NAME [--path PATH] [--run-id ID] [--detail TEXT] [--agent NAME]\n       oms run show ID\n       oms run ls [N] [--open]\n       oms run close [ID] [--note TEXT]\n       oms run diff ID ID\n       oms run timeline [--since ISO8601|--today] [--limit N] [--agent NAME] [--tool NAME] [--json]\n       oms run validate [--dir DIR]\n       oms run capsule|checkpoints|claims|figure ...\n";
 const POINTER: &str = ".oms/runs/CURRENT";
 
 pub(crate) fn index(ctx: &Context<'_>) -> PathBuf {

@@ -896,7 +896,10 @@ fn observe(
             .is_some_and(|base| hex(base, 40) || hex(base, 64));
     let pushed = row.get("push").get("rc") == &0usize.into()
         && row.get("push").get("head_branch").text() == Some(head_branch.as_str())
-        && crate::helpers::recorded_base(&row).ok().flatten().is_some();
+        && crate::delivery::recorded_base(&row)
+            .ok()
+            .flatten()
+            .is_some();
     let full_gate = oms_command_plan::floor::split(gate, false)
         .is_ok_and(|words| words == ["bash", "scripts/check.sh", "--parallel"]);
     let identity_intact = matches_checkout(

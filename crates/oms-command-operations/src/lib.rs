@@ -9,6 +9,7 @@ mod events;
 mod help;
 mod incremental;
 pub mod lock;
+pub mod native_model;
 pub mod observation;
 pub mod peer_operations;
 pub mod projection;

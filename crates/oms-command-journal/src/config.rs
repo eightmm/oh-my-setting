@@ -42,11 +42,6 @@ impl NotionSettings {
             &self.database_id
         }
     }
-
-    pub fn is_configured(&self) -> bool {
-        !self.target_id().is_empty()
-            && (!self.auth_value.is_empty() || self.transport == "ntn" || self.auth_mode == "ntn")
-    }
 }
 
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
@@ -229,9 +224,7 @@ pub fn set_journal_language(language: &str) -> Result<PathBuf, String> {
 pub fn notion_access_env_var_name() -> &'static str {
     concat!("OMS_WORK_JOURNAL_NOTION_", "TOK", "EN")
 }
-pub fn notion_fallback_env_var_name() -> &'static str {
-    concat!("NOTION_", "TOK", "EN")
-}
+
 fn env_or_config(environment: &str, object: &Map, name: &str) -> String {
     std::env::var(environment)
         .ok()

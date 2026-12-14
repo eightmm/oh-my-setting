@@ -474,7 +474,7 @@ fn prompts(args: &Args, root: &Path) -> Result<Output> {
             files.push(json!({"path":path,"injection":kind,"words":words,"bytes":raw.len(),"emphasis":emphasis}));
         }
     }
-    let providers=["claude","codex","antigravity"].iter().map(|s|json!({"provider":s,"delivery":"link.sh","global_words":global_words,"with_largest_project_templates_words":null})).collect::<Vec<_>>();
+    let providers=["claude","codex","antigravity"].iter().map(|s|json!({"provider":s,"delivery":"oms link","global_words":global_words,"with_largest_project_templates_words":null})).collect::<Vec<_>>();
     let coverage = json!({
         "basis":"source-file-inventory",
         "sources":sources,

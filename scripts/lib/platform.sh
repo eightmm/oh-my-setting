@@ -268,10 +268,10 @@ oms_native_stage() {  # oms_native_stage ROOT
 }
 
 # oms_native_route POLICY ROOT VERB [ARG...]
-# Execs the verified native `oms VERB ARG...` when the payload selects VERB.
+# Execs native dispatch, which validates the payload and checks ownership.
 # Auto-stages a missing payload when cargo is available (unless disabled via
 # OMS_NATIVE_NO_AUTO_STAGE=1) and quarantines corrupt entries on `doctor --repair`.
-# Returns 0 with OMS_NATIVE_OUTCOME (absent|declined|unverified) when unresolved
+# Returns 0 with OMS_NATIVE_OUTCOME (absent|unverified) when unresolved
 # under recover/hook or when unbuilt without cargo; returns 2 under strict corruption.
 # shellcheck disable=SC2034 # OMS_NATIVE_OUTCOME is the caller's result.
 oms_native_route() {
@@ -309,29 +309,10 @@ oms_native_route() {
       esac
       ;;
   esac
+  # Only hooks need a silent no-op when the host names an unsupported callback.
   if [ "$policy" = hook ]; then
-    "$OMS_NATIVE_BINARY" --oms-select "$OMS_NATIVE_ROOT" "$OMS_NATIVE_REVISION" -- "$@" </dev/null >/dev/null 2>&1 || status=$?
-  else
-    "$OMS_NATIVE_BINARY" --oms-select "$OMS_NATIVE_ROOT" "$OMS_NATIVE_REVISION" -- "$@" </dev/null >/dev/null || status=$?
+    "$OMS_NATIVE_BINARY" --oms-select "$OMS_NATIVE_ROOT" "$OMS_NATIVE_REVISION" -- "$@" </dev/null >/dev/null 2>&1 || return 0
   fi
-  case "$status" in
-    0)
-      unset OMS_NATIVE_OUTCOME OMS_NATIVE_DISPATCHED
-      exec "$OMS_NATIVE_BINARY" --oms-dispatch "$OMS_NATIVE_ROOT" "$OMS_NATIVE_REVISION" -- "$@"
-      ;;
-    75) OMS_NATIVE_OUTCOME=declined; return 0 ;;
-  esac
-  OMS_NATIVE_OUTCOME=unverified
-  [ "$status" -lt 128 ] || return "$status"
-  [ "$policy" = strict ] && return "$status"
-  return 0
-}
-
-# Direct launchers have no fallback. A declined selector must never make a
-# command look successful. A selected command replaces the process in route.
-oms_native_launch() {  # oms_native_launch POLICY ROOT VERB [ARG...]
-  oms_bash_enter
-  oms_native_route "$@" || return $?
-  echo "error: native payload unavailable for $3 (${OMS_NATIVE_OUTCOME:-unknown}); stage with cargo or run oms doctor --repair" >&2
-  return 2
+  unset OMS_NATIVE_OUTCOME OMS_NATIVE_DISPATCHED
+  exec "$OMS_NATIVE_BINARY" --oms-dispatch "$OMS_NATIVE_ROOT" "$OMS_NATIVE_REVISION" -- "$@"
 }

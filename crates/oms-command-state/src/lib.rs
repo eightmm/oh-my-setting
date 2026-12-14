@@ -5,7 +5,6 @@ mod archive;
 mod capsule;
 mod checkpoints;
 mod claims;
-pub mod deps;
 mod failures;
 mod fleet;
 mod gc;
@@ -30,11 +29,6 @@ pub type Output = (i32, Vec<u8>, Vec<u8>);
 pub use failures::{observe_task_verification, task_failure_candidates};
 
 /// Read-only plan status directly from the plan engine, sharing `oms state`'s collector path.
-pub fn plan_status(repo: &Path, interrupted: &AtomicBool) -> Result<Value> {
-    plan_status_with_host(repo, interrupted, &NoHostServices)
-}
-
-/// Like `plan_status`, using explicit host plan services.
 pub fn plan_status_with_host(
     repo: &Path,
     interrupted: &AtomicBool,
@@ -50,12 +44,8 @@ pub const COMMANDS: &[&str] = &[
     "lease",
     "inbox",
     "dashboard",
-    "deps",
     "fail-ledger",
     "run",
-    "run-capsule",
-    "run-checkpoints",
-    "run-claims",
     "tsp-queue",
     "recipe",
 ];
@@ -168,15 +158,11 @@ pub fn run_with_host(
         let context = Context::new(cwd, interrupted)?;
         match tool {
             "lease" => lease::run(args, &context),
-            "run-checkpoints" => checkpoints::run(args, &context),
             "fail-ledger" => failures::run(args, &context, host),
-            "deps" => deps::run(args, &context),
             "state" | "state-verify" | "inbox" | "dashboard" => {
                 state::run(tool, args, &context, host)
             }
             "gc" => gc::run(args, &context, host),
-            "run-capsule" => capsule::run(args, &context, services),
-            "run-claims" => claims::run(args, &context),
             "tsp-queue" => queue::run(args, &context, services, host),
             "recipe" => recipe::run(args, &context, services),
             "run" => match args.first().and_then(|s| s.to_str()) {
@@ -199,17 +185,6 @@ pub fn run_with_host(
 }
 
 /// Supply the canonical parent-owned runtime envelope without launching another CLI.
-pub fn run_with_runtime(
-    tool: &str,
-    args: &[OsString],
-    cwd: &Path,
-    interrupted: &AtomicBool,
-    runtime: &Value,
-) -> Output {
-    run_with_runtime_host(tool, args, cwd, interrupted, runtime, &NoHostServices)
-}
-
-/// Like `run_with_runtime`, with host hooks for plan services and task status.
 pub fn run_with_runtime_host(
     tool: &str,
     args: &[OsString],
@@ -228,24 +203,6 @@ pub fn run_with_runtime_host(
         state::run(tool, args, &ctx, host)
     })();
     result.unwrap_or_else(|e| (e.code, vec![], format!("error: {e}\n").into_bytes()))
-}
-
-/// Command help is available without opening a repository or acquiring a lock.
-pub fn usage(tool: &str) -> Option<&'static str> {
-    match tool {
-        "run" => Some(spine::HELP),
-        "run-capsule" => Some(capsule::HELP),
-        "run-claims" => Some(claims::HELP),
-        "deps" => Some(deps::HELP),
-        "state" | "state-verify" | "inbox" | "dashboard" => Some(state::HELP),
-        "gc" => Some(gc::HELP),
-        "recipe" => Some(recipe::HELP),
-        "tsp-queue" => Some(queue::HELP),
-        "lease" => Some(lease::HELP),
-        "run-checkpoints" => Some(checkpoints::HELP),
-        "fail-ledger" => Some(failures::HELP),
-        _ => None,
-    }
 }
 
 fn parent_only() -> Result<()> {

@@ -3540,6 +3540,57 @@ fn change_guard_lifecycle() {
     assert_eq!(code, 0, "{err}");
     let (_, out3, _) = iso.run("change-guard", &repo, &["status"]);
     assert!(out3.starts_with("change-guard: inactive"), "{out3}");
+
+    let legacy = repo.join(".oms/agent-task.md");
+    let current = repo.join(".oms/task/current.md");
+    fs::create_dir_all(current.parent().unwrap()).unwrap();
+    let stamped = oms_command_task::packet::append(
+        b"",
+        "Constraints",
+        b"agent",
+        b"forbidden_paths: a.txt",
+        "2026-12-14T00:00:00Z",
+        300,
+        100,
+    );
+    let plain = b"## Constraints\n- forbidden_paths: a.txt\n";
+    for path in [&legacy, &current] {
+        for body in [plain.as_slice(), &stamped] {
+            fs::write(path, body).unwrap();
+            let (code, _, err) = iso.run(
+                "change-guard",
+                &repo,
+                &["--from-task", "--allow", "a.txt", "begin"],
+            );
+            assert_eq!(code, 0, "{err}");
+            fs::write(repo.join("a.txt"), "two\n").unwrap();
+            let (code, out, err) = iso.run("change-guard", &repo, &["--strict", "check"]);
+            assert_eq!(code, 1, "{path:?} {out} {err}");
+            assert!(out.contains("in forbidden scope: a.txt"), "{out}");
+            fs::write(repo.join("a.txt"), "one\n").unwrap();
+            assert_eq!(iso.run("change-guard", &repo, &["end"]).0, 0);
+        }
+    }
+    // The current packet wins, and malformed annotations are not scope declarations.
+    fs::write(&legacy, plain).unwrap();
+    fs::write(
+        &current,
+        "## Constraints\n- 2026-13-14T00:00:00Z [agent] forbidden_paths: a.txt\n",
+    )
+    .unwrap();
+    assert_eq!(
+        iso.run("change-guard", &repo, &["--from-task", "begin"]).0,
+        0
+    );
+    fs::write(repo.join("a.txt"), "two\n").unwrap();
+    assert_eq!(iso.run("change-guard", &repo, &["--strict", "check"]).0, 0);
+    assert_eq!(iso.run("change-guard", &repo, &["end"]).0, 0);
+    fs::remove_file(&current).unwrap();
+    std::os::unix::fs::symlink(&legacy, &current).unwrap();
+    assert_eq!(
+        iso.run("change-guard", &repo, &["--from-task", "begin"]).0,
+        2
+    );
 }
 
 impl Isolated {

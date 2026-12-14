@@ -612,18 +612,6 @@ pub fn text(pack: &Value) -> String {
 
 /// The canonical runtime compiler owns phase selection, source slicing and the
 /// evidence-envelope digest. Its producer services remain supplied by the host.
-pub fn compile_bundle_with_services(
-    repo: &Path,
-    state_repo: &Path,
-    pack: &Value,
-    max_bytes: usize,
-    services: &dyn oms_runtime::Services,
-    cancel: &AtomicBool,
-) -> Result<Value> {
-    compile_bundle_with_host(repo, state_repo, pack, max_bytes, None, services, cancel)
-}
-
-/// Compile a runtime context bundle using an optional host-supplied install root.
 pub fn compile_bundle_with_host(
     repo: &Path,
     state_repo: &Path,
@@ -687,14 +675,6 @@ impl oms_runtime::Services for LocalRuntime<'_> {
             })?,
         })
     }
-}
-pub fn compile_bundle(
-    repo: &Path,
-    pack: &Value,
-    max_bytes: usize,
-    cancel: &AtomicBool,
-) -> Result<Value> {
-    compile_bundle_with_root(repo, pack, max_bytes, None, cancel)
 }
 
 pub fn compile_bundle_with_root(

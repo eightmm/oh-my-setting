@@ -1,4 +1,4 @@
-usage: agent-events.sh show [-h] --attempt ATTEMPT [--json] [--bundle]
+usage: oms agent-events show [-h] --attempt ATTEMPT [--json] [--bundle]
                             [--transcript PATH]
 
 options:

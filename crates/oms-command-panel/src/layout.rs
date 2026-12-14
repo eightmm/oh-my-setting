@@ -1,4 +1,4 @@
-use crate::{Error, Result, require};
+use crate::{Error, Result};
 
 pub const BOARD_SHARE: usize = 28;
 pub const BOARD_HEIGHT_SHARE: usize = 45;
@@ -57,13 +57,6 @@ pub fn split_cells(stored: Option<usize>, total: usize) -> usize {
     stored
         .unwrap_or(total * BOARD_SHARE / 100)
         .clamp(MIN_BOARD, total - NATIVE_MIN)
-}
-pub fn parse_split(value: &str) -> Result<usize> {
-    let value = value
-        .parse::<usize>()
-        .map_err(|_| Error::new("invalid panel split"))?;
-    require((1..=10000).contains(&value), "panel split out of range")?;
-    Ok(value)
 }
 pub fn dimensions() -> (usize, usize) {
     rustix::termios::tcgetwinsize(std::io::stdout())

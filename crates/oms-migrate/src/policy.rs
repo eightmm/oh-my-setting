@@ -31,7 +31,7 @@ const LAYERS: &[(Layer, &[&str])] = &[
     ]),
     (Service, &["oms-bootstrap", "oms-reference", "oms-runtime", "oms-supervisor"]),
     (Command, &[
-        "oms-command-agent-role", "oms-command-attempt-bundle", "oms-command-autonomy",
+        "oms-command-attempt-bundle", "oms-command-autonomy",
         "oms-command-experiment", "oms-command-failure", "oms-command-graph",
         "oms-command-hooks", "oms-command-input", "oms-command-intake", "oms-command-job-digest",
         "oms-command-journal", "oms-command-landing", "oms-command-lifecycle",
@@ -92,25 +92,6 @@ const HOOK_LAUNCHERS: &[&str] = &[
 // The frontdoor must authenticate an executable before running it. The checker
 // builds/tests that executable, and release packaging stages its native payload.
 const BUILD_ENTRYPOINTS: &[&str] = &["oms", "check.sh", "package-native-release.sh"];
-const NATIVE_LAUNCHER: &str = r#"#!/usr/bin/env bash
-[ "${BASH_VERSINFO[0]:-0}" -ge 5 ] || { echo "error: oh-my-setting needs Bash 5 or newer (running ${BASH_VERSION:-unknown}); on macOS run: brew install bash, then rerun" >&2; exit 1; }
-set -euo pipefail
-case "${OMS_PLATFORM_OVERRIDE:-$(uname -s)}:$(uname -s):${OSTYPE:-}" in
-  windows:*|Windows:*|WINDOWS:*|MINGW*|MSYS*|CYGWIN*|*:MINGW*|*:MSYS*|*:CYGWIN*|*:msys*|*:cygwin*|*:win32)
-    echo 'native Windows (Git Bash/MSYS2/Cygwin) is not supported; install inside WSL2 with the repository and home on the Linux filesystem (not /mnt/c).' >&2
-    exit 1 ;;
-esac
-script_dir="${BASH_SOURCE[0]%/*}"
-[ "$script_dir" != "${BASH_SOURCE[0]}" ] || script_dir=.
-ROOT="$(cd "$script_dir/.." && pwd -P)"
-if [ "${OMS_NATIVE_DISPATCHED:-}" = 1 ] || [ "${OMS_NATIVE_OUTCOME:-}" = absent ] || [ "${OMS_NATIVE_OUTCOME:-}" = unverified ]; then
-  echo "error: native payload unavailable for @VERB@; stage with cargo or run oms doctor --repair" >&2
-  exit 2
-fi
-# shellcheck source=scripts/lib/platform.sh
-. "$ROOT/scripts/lib/platform.sh"
-oms_native_launch "@POLICY@" "$ROOT" "@VERB@" "$@"
-"#;
 const HOOK_LAUNCHER: &str = r#"#!/usr/bin/env bash
 [ "${BASH_VERSINFO[0]:-0}" -ge 5 ] || exit 0
 set -euo pipefail
@@ -333,31 +314,13 @@ fn native_launcher_violation(path: &str, text: &str, executable: bool) -> Option
     if !native_launcher_source(path, text.as_bytes(), executable) {
         return None;
     }
-    let verb = name.strip_suffix(".sh").filter(|name| {
-        name.as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    });
-    let expected = verb.map(|verb| {
-        if HOOK_LAUNCHERS.contains(&verb) {
-            HOOK_LAUNCHER.replace("@VERB@", verb)
-        } else {
-            let policy = if matches!(verb, "doctor" | "uninstall") {
-                "recover"
-            } else {
-                "strict"
-            };
-            NATIVE_LAUNCHER
-                .replace("@VERB@", verb)
-                .replace("@POLICY@", policy)
-        }
-    });
+    let expected = name
+        .strip_suffix(".sh")
+        .filter(|verb| HOOK_LAUNCHERS.contains(verb))
+        .map(|verb| HOOK_LAUNCHER.replace("@VERB@", verb));
     (expected.as_deref() != Some(text)).then(|| {
         format!(
-            "{path}:1: native command launcher must match its reviewed body and filename verb; keep runtime logic in Rust and preserve strict/recover/hook behavior"
+            "{path}:1: native command launcher must be a reviewed hook with matching body and filename verb; use scripts/oms for commands"
         )
     })
 }

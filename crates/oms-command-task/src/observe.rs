@@ -243,25 +243,7 @@ pub fn scan_text(raw: &[u8]) -> BTreeMap<String, String> {
     }
     ran
 }
-pub fn scan(raw: &[u8]) -> oms_context::Json {
-    let counts = scan_text(raw);
-    crate::json::object([
-        (
-            "runners",
-            oms_context::Json::Array(counts.keys().map(crate::json::string).collect()),
-        ),
-        (
-            "zero",
-            oms_context::Json::Array(
-                counts
-                    .iter()
-                    .filter(|(_, v)| *v == "0")
-                    .map(|(name, _)| crate::json::string(name))
-                    .collect(),
-            ),
-        ),
-    ])
-}
+
 /// Version extraction follows the first stdout+stderr line; a caller must
 /// supply actual bounded `--version` output, not a claimed version string.
 pub fn version(stdout: &[u8], stderr: &[u8]) -> Option<String> {
@@ -397,25 +379,4 @@ pub fn note_lines(output: &[u8], fingerprint: &Fingerprint) -> VerifyObservation
         lines,
         zero_runners,
     }
-}
-/// Extract an actual verify run's output from existing review/admission reports.
-pub fn verify_output(text: &str) -> Option<&str> {
-    if text.starts_with("# gate verify") {
-        let start = text.find("\n## Output\n")? + "\n## Output\n".len();
-        let body = &text[start..];
-        let end = [body.find("\n\n## Exit\n"), body.find("\n\n## Timeout\n")]
-            .into_iter()
-            .flatten()
-            .min();
-        return Some(end.map_or(body, |end| &body[..end]));
-    }
-    let marker = "\n## Verify output (tail)\n";
-    let start = text.find(marker)? + marker.len();
-    let body = &text[start..];
-    let from = body.find("```").map_or(2, |i| i + 3);
-    let end = body
-        .get(from..)
-        .and_then(|s| s.find("\n```\n"))
-        .map(|i| i + from);
-    Some(end.map_or(body, |i| &body[..i]))
 }

@@ -118,25 +118,6 @@ impl Fixture {
     fn guarded_tools(&self) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let bin = self.tool_path();
-        let source = std::env::var_os("OMS_CONTRACT_REPO")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
-        for name in [
-            "agent-task.sh",
-            "runtime.sh",
-            "artifact-index.sh",
-            "agent-role.sh",
-            "input.sh",
-            "agent-events.sh",
-            "job-digest.sh",
-            "lib/platform.sh",
-        ] {
-            std::fs::copy(
-                source.join("scripts").join(name),
-                self.0.join("scripts").join(name),
-            )
-            .unwrap();
-        }
         std::fs::write(
             bin.join("python3"),
             "#!/bin/sh\n: > \"$OMS_TEST_PREFLIGHT\"\nexit 99\n",
@@ -325,7 +306,7 @@ fn native_state_views_use_fresh_canonical_runtime_evidence() {
     assert_eq!(state["runtime"]["healthy"], true);
     assert_eq!(state["runtime"]["criteria"], canonical["criteria"]);
     assert_eq!(state["runtime"]["next_actions"], canonical["next_actions"]);
-    let dashboard = run(&["dashboard", "--repo", path, "--json"]);
+    let dashboard = run(&["state", "dashboard", "--repo", path, "--json"]);
     assert_eq!(dashboard["acceptance"]["criteria"], canonical["criteria"]);
     // Each command reads current producers, not the preceding rendered envelope.
     std::fs::write(&project, "# Project\n\n## Acceptance\n- A revised canonical criterion is visible.\n- Another criterion is visible.\n").unwrap();
@@ -363,10 +344,17 @@ fn native_state_views_use_fresh_canonical_runtime_evidence() {
         assert_eq!(state["runtime"]["objective"], objective);
         assert_eq!(state["task"]["goal"], "Packet objective");
         assert_eq!(
-            run(&["dashboard", "--repo", path, "--json"])["goal"],
+            run(&["state", "dashboard", "--repo", path, "--json"])["goal"],
             objective
         );
-        let panel = run(&["dashboard", "--repo", path, "--json", "--panel-snapshot"]);
+        let panel = run(&[
+            "state",
+            "dashboard",
+            "--repo",
+            path,
+            "--json",
+            "--panel-snapshot",
+        ]);
         assert_eq!(panel["dashboard"]["goal"], expected);
         assert_eq!(std::fs::read_to_string(&packet).unwrap(), raw);
         assert_eq!(std::fs::read_to_string(&plan).unwrap(), active_plan);
@@ -428,7 +416,7 @@ fn public_entry_dispatches_without_python() {
 }
 
 #[test]
-fn dispatch_owns_runtime_subcommands_and_leaves_unowned_tools_to_legacy() {
+fn dispatch_owns_runtime_subcommands_and_rejects_unowned_tools() {
     let f = Fixture::new();
     let owned = Command::new(f.binary())
         .arg("--oms-dispatch")
@@ -539,7 +527,6 @@ fn public_source_symlink_and_copy_use_native_without_interpreter() {
         for args in [
             vec!["runtime", "experiment", "template", "--help"],
             vec!["artifact-index", "telemetry", "--help"],
-            vec!["agent-role", "--help"],
             vec!["input", "attach", "file", "--help"],
             vec!["agent-events", "show", "--bundle", "--help"],
         ] {
@@ -785,12 +772,24 @@ fn foreign_git_environment_does_not_choose_payload() {
 }
 
 #[test]
-fn missing_revision_uses_legacy_but_corrupt_present_entry_fails() {
+fn absent_corrupt_and_declined_payloads_never_execute_shell_files() {
     use std::os::unix::fs::symlink;
     let f = Fixture::new();
     let bin = f.tool_path();
-    std::fs::write(f.0.join("scripts/agent-task.sh"), "").unwrap();
-    std::fs::write(f.0.join("scripts/runtime.sh"), "printf 'legacy\\n'\n").unwrap();
+    let rogue = f.0.join("scripts/runtime.sh");
+    std::fs::write(&rogue, "echo unexpected\n").unwrap();
+    symlink(&rogue, f.0.join("scripts/custom.sh")).unwrap();
+    exact(
+        Command::new("bash")
+            .arg(f.0.join("scripts/oms"))
+            .arg("custom")
+            .env("PATH", &bin)
+            .output()
+            .unwrap(),
+        2,
+        b"",
+        b"error: unknown tool: custom (run: oms list --all)\n",
+    );
     let current = f.binary().parent().unwrap().to_path_buf();
     let old = current.with_file_name("2222222222222222222222222222222222222222");
     std::fs::rename(&current, &old).unwrap();
@@ -803,12 +802,9 @@ fn missing_revision_uses_legacy_but_corrupt_present_entry_fails() {
             .unwrap()
     };
     let out = call();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(out.stdout, b"legacy\n");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("native payload unavailable"));
     symlink(&old, &current).unwrap();
     let out = call();
     assert_eq!(out.status.code(), Some(2));
@@ -1143,174 +1139,6 @@ fn public_telemetry_normal_and_grouped_match_canonical_goldens() {
 }
 
 #[test]
-fn public_agent_role_uses_validated_source_for_all_seven_modes() {
-    let f = Fixture::new();
-    let bin = f.guarded_tools();
-    let data = f.0.join("data");
-    for dir in [
-        "roles",
-        "config",
-        "data/roles",
-        "data/config",
-        "data/.oms/roles",
-    ] {
-        std::fs::create_dir_all(f.0.join(dir)).unwrap();
-    }
-    std::fs::write(
-        f.0.join("config/role-contracts.json"),
-        include_bytes!("../../../config/role-contracts.json"),
-    )
-    .unwrap();
-    std::fs::write(
-        data.join("config/role-contracts.json"),
-        b"invalid data-repository policy",
-    )
-    .unwrap();
-    let renders: serde_json::Value = serde_json::from_slice(include_bytes!(
-        "../../oms-command-agent-role/tests/data/render.json"
-    ))
-    .unwrap();
-    let role = &renders[0];
-    std::fs::write(f.0.join("roles/builder.md"), role["text"].as_str().unwrap()).unwrap();
-    std::fs::write(data.join("roles/builder.md"), b"wrong source root\n").unwrap();
-    std::fs::write(f.0.join("global/global.md"), b"global\n").unwrap();
-    std::fs::write(data.join(".oms/roles/project.md"), b"project\n").unwrap();
-    let before = files(&data);
-    exact(
-        f.public(&bin)
-            .args(["agent-role", "list"])
-            .output()
-            .unwrap(),
-        0,
-        b"builder\nglobal\nproject\n",
-        b"",
-    );
-    exact(
-        f.public(&bin)
-            .args(["agent-role", "show", "--name", "builder"])
-            .output()
-            .unwrap(),
-        0,
-        role["text"].as_str().unwrap().as_bytes(),
-        b"",
-    );
-    for (mode, path) in [
-        ("path", data.join(".oms/roles/builder.md")),
-        ("resolve", f.0.join("roles/builder.md")),
-    ] {
-        exact(
-            f.public(&bin)
-                .args(["agent-role", mode, "--name", "builder"])
-                .output()
-                .unwrap(),
-            0,
-            format!("{}\n", path.display()).as_bytes(),
-            b"",
-        );
-    }
-    for provider in ["claude", "codex"] {
-        exact(
-            f.public(&bin)
-                .args([
-                    "agent-role",
-                    "render",
-                    "--name",
-                    "builder",
-                    "--provider",
-                    provider,
-                ])
-                .output()
-                .unwrap(),
-            0,
-            role[format!("{provider}-bundled")]
-                .as_str()
-                .unwrap()
-                .as_bytes(),
-            b"",
-        );
-    }
-    for (extra, expected) in [
-        (
-            &[][..],
-            include_bytes!("../../oms-command-agent-role/tests/data/surface.txt").as_slice(),
-        ),
-        (
-            &["--json"][..],
-            include_bytes!("../../oms-command-agent-role/tests/data/surface.json").as_slice(),
-        ),
-    ] {
-        exact(
-            f.public(&bin)
-                .args(["agent-role", "surface"])
-                .args(extra)
-                .output()
-                .unwrap(),
-            0,
-            expected,
-            b"",
-        );
-    }
-    assert_eq!(files(&data), before);
-    for store in [data.join(".oms/roles"), f.0.join("global")] {
-        let target = store.join("builder.md");
-        std::fs::write(&target, role["text"].as_str().unwrap()).unwrap();
-        for provider in ["claude", "codex"] {
-            exact(
-                f.public(&bin)
-                    .args([
-                        "agent-role",
-                        "render",
-                        "--name",
-                        "builder",
-                        "--provider",
-                        provider,
-                    ])
-                    .output()
-                    .unwrap(),
-                0,
-                role[format!("{provider}-override")]
-                    .as_str()
-                    .unwrap()
-                    .as_bytes(),
-                b"",
-            );
-        }
-        std::fs::remove_file(target).unwrap();
-    }
-    let target = data.join(".oms/roles/new.md");
-    exact(
-        f.public(&bin)
-            .args(["agent-role", "init", "--name", "new"])
-            .output()
-            .unwrap(),
-        0,
-        format!("role: created {}\n", target.display()).as_bytes(),
-        b"",
-    );
-    let mut expected = before;
-    expected.insert(PathBuf::from(".oms/.gitignore"), b"*\n".to_vec());
-    expected.insert(PathBuf::from(".oms/roles/new.md"), b"# Role: new\n\nYou are acting as the \"new\" role for this task.\n\n## Mandate\n\n- Describe what this role does and does not do.\n\n## Rules\n\n- One actionable rule per line.\n\n## Output\n\n- State what the role must produce.\n".to_vec());
-    assert_eq!(files(&data), expected);
-    exact(
-        f.public(&bin)
-            .args(["agent-role", "init", "--name", "new"])
-            .output()
-            .unwrap(),
-        2,
-        b"",
-        format!(
-            "error: role already exists: {}\nhint: run `oms agent-role --help` for usage\n",
-            target.display()
-        )
-        .as_bytes(),
-    );
-    exact(f.public(&bin).args(["agent-role", "init", "--global", "--name", "denied"]).env("OMS_HARNESS_CHILD", "1").output().unwrap(), 2, b"", b"error: a harness child cannot mutate parent-owned host or global state; return the request to the parent agent\nhint: run `oms agent-role --help` for usage\n");
-    assert!(!f.0.join("global/denied.md").exists());
-    exact(f.command(&bin, &PathBuf::from(env!("CARGO_BIN_EXE_oms"))).args(["agent-role", "--help"]).env("OMS_SOURCE_ROOT", &f.0).output().unwrap(), 2, b"", b"error: agent-role requires validated native source metadata\nhint: run `oms agent-role --help` for usage\n");
-    assert!(!f.0.join("preflight").exists());
-}
-
-#[test]
 fn public_input_snapshots_and_cli_goldens_stay_native_for_parents() {
     let f = Fixture::new();
     let bin = f.guarded_tools();
@@ -1521,7 +1349,7 @@ fn public_attempt_bundle_matches_canonical_json_and_text() {
         include_bytes!("../../oms-command-attempt-bundle/src/help.txt"),
         b"",
     );
-    exact(f.public(&bin).args(["agent-events", "show", "--bundle"]).output().unwrap(), 2, b"", b"usage: agent-events.sh show [-h] --attempt ATTEMPT [--json] [--bundle]\n                            [--transcript PATH]\nagent-events.sh show: error: the following arguments are required: --attempt\nhint: run `oms agent-events --help` for usage\n");
+    exact(f.public(&bin).args(["agent-events", "show", "--bundle"]).output().unwrap(), 2, b"", b"usage: oms agent-events show [-h] --attempt ATTEMPT [--json] [--bundle]\n                            [--transcript PATH]\noms agent-events show: error: the following arguments are required: --attempt\nhint: run `oms agent-events --help` for usage\n");
     assert_eq!(files(&data), before);
     assert!(!f.0.join("preflight").exists());
 }
@@ -1536,6 +1364,14 @@ fn selection_is_inert_and_unowned_dispatch_reports_error() {
     std::fs::write(data.join(".oms/inputs"), b"must never be read as state").unwrap();
     let before = files(&data);
     for (argv, dispatch_err) in [
+        (
+            vec!["slurm-lint.sh".into(), "--help".into()],
+            b"error: unknown tool: slurm-lint.sh (run: oms list --all)\n".as_slice(),
+        ),
+        (
+            vec!["harness-hook.sh".into()],
+            b"error: unknown tool: harness-hook.sh (run: oms list --all)\n".as_slice(),
+        ),
         (
             vec![std::ffi::OsString::from("")],
             b"error: unknown tool:  (run: oms list --all)\n".as_slice(),
@@ -1601,18 +1437,16 @@ fn selection_is_inert_and_unowned_dispatch_reports_error() {
             "show",
             "template",
         ],
-        vec!["job-digest", "123", "missing.log"],
-        vec!["slurm-lint"],
-        vec!["slurm-lint", "missing.sh"],
-        vec!["slurm-lint", "--template"],
-        vec!["slurm-lint", "--snapshot"],
-        vec!["slurm-lint.sh", "--unknown"],
+        vec!["run", "digest", "123", "missing.log"],
+        vec!["slurm", "lint"],
+        vec!["slurm", "lint", "missing.sh"],
+        vec!["slurm", "lint", "--template"],
+        vec!["slurm", "lint", "--snapshot"],
+        vec!["slurm", "lint", "--unknown"],
         vec!["artifact-index", "telemetry", "--repo", "absent"],
         vec!["artifact-index", "telemetry", "--by", "bad"],
         vec!["artifact-index", "telemetry", "--waste"],
         vec!["artifact-index", "list"],
-        vec!["agent-role", "init", "--name", "never-created"],
-        vec!["agent-role", "surface"],
         vec!["input", "--help"],
         vec!["input", "attach", "terminal"],
         vec!["input", "list"],
@@ -1694,36 +1528,22 @@ fn selection_is_inert_and_unowned_dispatch_reports_error() {
 }
 
 #[test]
-fn public_owned_status_75_and_stream_failures_never_retry() {
-    use std::os::unix::fs::PermissionsExt;
+fn public_owned_status_and_stream_failures_never_retry() {
     let f = Fixture::new();
     let bin = f.guarded_tools();
-    std::fs::remove_file(bin.join("sort")).unwrap();
-    std::fs::write(bin.join("sort"), "#!/bin/sh\nexit 75\n").unwrap();
-    std::fs::set_permissions(bin.join("sort"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    exact(
-        f.public(&bin)
-            .args(["agent-role", "list"])
-            .output()
-            .unwrap(),
-        75,
-        b"",
-        b"error: agent-role list sort failed (exit 75)\n",
-    );
-    exact(
-        f.public(&bin)
-            .args(["agent-role", "show"])
-            .output()
-            .unwrap(),
-        2,
-        b"",
-        b"error: show requires --name\nhint: run `oms agent-role --help` for usage\n",
-    );
+    let output = f
+        .public(&bin)
+        .args(["run", "ledger", "--", "bash", "-c", "exit 75"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(75), "{output:?}");
+    let rows = std::fs::read_to_string(f.0.join("data/docs/EXPERIMENTS.jsonl")).unwrap();
+    assert_eq!(rows.lines().count(), 1);
     exact(f.public(&bin).args(["runtime", "failure", "classify"]).output().unwrap(), 2, b"", b"usage: oms runtime failure classify [-h] [--repo REPO] [--pretty]\n                                    [--exit EXIT] [--code CODE]\n                                    text\noms runtime failure classify: error: the following arguments are required: text\nhint: run `oms runtime --help` for usage\n");
     if std::path::Path::new("/dev/full").exists() {
         for (args, stderr) in [
-            (&["agent-role", "--help"][..], false),
-            (&["agent-role", "show"][..], true),
+            (&["state", "--help"][..], false),
+            (&["state", "--invalid"][..], true),
         ] {
             let mut command = f.public(&bin);
             command.args(args);
@@ -1936,12 +1756,12 @@ fn public_job_digest_routes_all_leaf_arguments_without_python_or_writes() {
         let (code, expected, mut error) =
             oms_command_job_digest::run(&argv, &data, &std::sync::atomic::AtomicBool::new(false));
         if code == 2 {
-            error.extend_from_slice(b"hint: run `oms job-digest --help` for usage\n");
+            error.extend_from_slice(b"hint: run `oms run digest --help` for usage\n");
         }
         for child in ["0", "1"] {
             let mut output = f
                 .public(&bin)
-                .arg("job-digest")
+                .args(["run", "digest"])
                 .args(&args)
                 .env("OMS_HARNESS_CHILD", child)
                 .output()
@@ -1964,7 +1784,7 @@ fn public_job_digest_routes_all_leaf_arguments_without_python_or_writes() {
         );
         let mut output = f
             .public(&bin)
-            .args([OsString::from("job-digest"), raw])
+            .args([OsString::from("run"), OsString::from("digest"), raw])
             .output()
             .unwrap();
         assert!(
@@ -1980,7 +1800,7 @@ fn public_job_digest_routes_all_leaf_arguments_without_python_or_writes() {
     let before = files(&data);
     exact(
         f.private(&bin, "--oms-select")
-            .args(["job-digest", "123", "missing.log"])
+            .args(["run", "digest", "123", "missing.log"])
             .output()
             .unwrap(),
         0,
@@ -1997,12 +1817,6 @@ fn public_slurm_lint_preserves_static_modes_source_roots_and_raw_arguments() {
     use std::os::unix::ffi::OsStringExt;
     let f = Fixture::new();
     let bin = f.guarded_tools();
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    std::fs::copy(
-        source.join("scripts/slurm-lint.sh"),
-        f.0.join("scripts/slurm-lint.sh"),
-    )
-    .unwrap();
     let data = f.0.join("data");
     for root in [&f.0, &data] {
         std::fs::create_dir(root.join("templates")).unwrap();
@@ -2043,7 +1857,7 @@ fn public_slurm_lint_preserves_static_modes_source_roots_and_raw_arguments() {
             &std::sync::atomic::AtomicBool::new(false),
         );
         if code == 2 {
-            error.extend_from_slice(b"hint: run `oms slurm-lint --help` for usage\n");
+            error.extend_from_slice(b"hint: run `oms slurm lint --help` for usage\n");
         }
         (code, output, error)
     };
@@ -2075,7 +1889,7 @@ fn public_slurm_lint_preserves_static_modes_source_roots_and_raw_arguments() {
         }
         exact(
             f.public(&bin)
-                .arg("slurm-lint")
+                .args(["slurm", "lint"])
                 .args(&argv)
                 .env_remove("OH_MY_SETTING_SLURM_REF")
                 .output()
@@ -2085,16 +1899,12 @@ fn public_slurm_lint_preserves_static_modes_source_roots_and_raw_arguments() {
             &error,
         );
     }
-    for (verb, args) in [
-        ("slurm-lint.sh", vec!["--template"]),
-        ("slurm-lint", vec!["--template"]),
-        ("slurm-lint.sh", vec!["--unknown"]),
-    ] {
+    for args in [["--template"], ["--unknown"]] {
         let argv: Vec<_> = args.iter().map(OsString::from).collect();
         let (code, expected, error) = reference(&argv);
         exact(
             f.public(&bin)
-                .arg(verb)
+                .args(["slurm", "lint"])
                 .args(argv)
                 .env("OMS_HARNESS_CHILD", "1")
                 .output()
@@ -2128,7 +1938,7 @@ fn public_slurm_lint_preserves_static_modes_source_roots_and_raw_arguments() {
             }
             let mut command = f.public(&bin);
             command
-                .arg("slurm-lint")
+                .args(["slurm", "lint"])
                 .args(args)
                 .env_remove("OH_MY_SETTING_SLURM_REF");
             if let Some(value) = setting {
@@ -2139,20 +1949,20 @@ fn public_slurm_lint_preserves_static_modes_source_roots_and_raw_arguments() {
     }
     exact(
         f.command(&bin, &PathBuf::from(env!("CARGO_BIN_EXE_oms")))
-            .args(["slurm-lint", "--template"]).env("OMS_SOURCE_ROOT", &f.0)
+            .args(["slurm", "lint", "--template"]).env("OMS_SOURCE_ROOT", &f.0)
             .output().unwrap(),
-        2, b"", b"error: slurm-lint requires validated native source metadata\nhint: run `oms slurm-lint --help` for usage\n",
+        2, b"", b"error: slurm-lint requires validated native source metadata\nhint: run `oms slurm lint --help` for usage\n",
     );
     std::fs::remove_file(f.0.join("templates/slurm-job.sh")).unwrap();
     exact(
         f.public(&bin)
-            .args(["slurm-lint", "--template"])
+            .args(["slurm", "lint", "--template"])
             .output()
             .unwrap(),
         2,
         b"",
         format!(
-            "error: template missing: {}\nhint: run `oms slurm-lint --help` for usage\n",
+            "error: template missing: {}\nhint: run `oms slurm lint --help` for usage\n",
             f.0.join("templates/slurm-job.sh").display()
         )
         .as_bytes(),
@@ -2292,12 +2102,12 @@ fn newly_wired_wave3_families_select_and_dispatch_without_python() {
         vec!["graph", "--help"],
         vec!["land", "--help"],
         vec!["state", "--help"],
-        vec!["run-ledger", "--help"],
+        vec!["run", "ledger", "--help"],
         vec!["peer-ask", "--help"],
         vec!["models", "--help"],
         vec!["panel", "--help"],
         vec!["agent-supervisor", "--help"],
-        vec!["slurm-submit", "--help"],
+        vec!["slurm", "submit", "--help"],
         vec!["runtime", "envelope", "--help"],
         vec!["runtime", "--help"],
         vec!["runtime", "--version"],
@@ -2342,11 +2152,7 @@ fn newly_wired_wave3_families_select_and_dispatch_without_python() {
         b"",
         b"error: unknown tool: linear (run: oms list --all)\n",
     );
-    for hook in [
-        "command-guard-hook",
-        "command-guard-hook.sh",
-        "harness-hook.sh",
-    ] {
+    for hook in ["command-guard-hook", "harness-hook"] {
         exact(
             f.private(&bin, "--oms-select").arg(hook).output().unwrap(),
             0,
@@ -8505,7 +8311,8 @@ fn canonical_views_show_only_proven_scratch_records_outside_canonical_attempts()
         assert!(matches!(code, 0 | 1), "{err}");
         serde_json::from_str::<serde_json::Value>(&out).unwrap_or_else(|_| panic!("{err}: {out}"))
     };
-    let dashboard = || read(&["dashboard", "--json", "--panel-snapshot"])["dashboard"].clone();
+    let dashboard =
+        || read(&["state", "dashboard", "--json", "--panel-snapshot"])["dashboard"].clone();
     let current = dashboard();
     assert_eq!(current["goal"], "Live plan goal");
     assert_eq!(current["goalAvailability"], "available");
@@ -8540,7 +8347,7 @@ fn canonical_views_show_only_proven_scratch_records_outside_canonical_attempts()
     assert_eq!(&state_json["managedScratch"], scratch_only);
     assert_eq!(state_json["runtime"]["objective"]["text"], "Live plan goal");
     assert_eq!(state_json["runtime"]["objective"]["source"], "plan");
-    let dash_json = read(&["dashboard", "--json"]);
+    let dash_json = read(&["state", "dashboard", "--json"]);
     assert_eq!(&dash_json["managedScratch"], scratch_only);
     assert_eq!(dash_json["goal"]["text"], "Live plan goal");
     let text = host.oms(&["state"]).1;

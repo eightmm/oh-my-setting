@@ -5,7 +5,7 @@ independent copy of the current Git worktree. It also searches local conversatio
 text, keeps exact bookmarks, compares fork files and artifact hashes, and exposes
 file restore and conversation restore as separate actions.
 
-The entrypoint is `scripts/session.sh`. Reports are JSON; `--json` is accepted for
+The `oms session` command returns JSON. `--json` is accepted for
 consistency with other OMS commands. Native interactive launches inherit the
 terminal, so an applied launch can print native UI output before its final report.
 No action embeds a transcript, uploads one, rewrites native JSONL, or silently
@@ -115,7 +115,7 @@ oms session forks --repo .
 The dry run checks installed native capabilities and reports what file state
 would be copied. Applying first creates an ordinary OMS checkpoint, then creates
 a detached scratch worktree at that checkpoint's HEAD using
-`scratch-worktree.sh`. It applies the saved index patch with `git apply --index`,
+`oms scratch-worktree`. It applies the saved index patch with `git apply --index`,
 then the unstaged patch, and finally the bounded untracked archive. Staging stays
 staging. Source files, source HEAD, and the source native transcript are not
 changed by OMS's fork preparation.
@@ -220,7 +220,7 @@ oms session restore conversation --provider pi --session NATIVE_ID --repo .
 oms session restore conversation --provider pi --session NATIVE_ID --repo . --apply
 ```
 
-`restore files` delegates to `checkpoint.sh`. A tracked restore requires the same
+`restore files` delegates to `oms checkpoint`. A tracked restore requires the same
 HEAD as checkpoint creation, verifies the saved patches, creates an automatic
 recovery checkpoint, and then restores the saved index/worktree state. It never
 moves HEAD or rewrites a conversation. Captured untracked files are restored only

@@ -327,14 +327,7 @@ impl Server<'_> {
             .as_array()
             .unwrap()
             .iter()
-            .skip(1)
-            .map(|v| {
-                let s = v.as_str().unwrap();
-                s.strip_prefix("scripts/")
-                    .and_then(|s| s.strip_suffix(".sh"))
-                    .unwrap_or(s)
-                    .to_owned()
-            })
+            .map(|v| v.as_str().unwrap().to_owned())
             .collect();
         if tool["name"] == "oms_journal" && args["view"] == "blockers" {
             argv.push("--blockers".into());

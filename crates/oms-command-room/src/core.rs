@@ -86,13 +86,6 @@ pub enum Selection {
     Ambiguous,
     Bound { room: String, participant: String },
 }
-#[derive(Clone, Debug)]
-pub struct LineageEntry {
-    pub id: String,
-    pub calls: Vec<Value>,
-    pub publications: Value,
-    pub call_seqs: Value,
-}
 #[derive(Clone, Copy)]
 pub(crate) enum Carry<'a> {
     No,
@@ -340,9 +333,6 @@ impl<'a> Room<'a> {
     pub fn same_room(&self, a: &str, b: &str) -> Result<bool> {
         Ok(a == b || !a.is_empty() && !b.is_empty() && self.resolve(a)? == self.resolve(b)?)
     }
-    pub fn sealed_predecessors(&self, id: &str) -> Result<Vec<String>> {
-        self.predecessors(id, true)
-    }
     pub(crate) fn bound(&self, id: &str) -> Result<bool> {
         self.session
             .room
@@ -350,7 +340,7 @@ impl<'a> Room<'a> {
             .map(|r| self.same_room(r, id))
             .unwrap_or(Ok(false))
     }
-    pub(crate) fn predecessors(&self, id: &str, sealed: bool) -> Result<Vec<String>> {
+    pub fn sealed_predecessors(&self, id: &str) -> Result<Vec<String>> {
         let mut out = Vec::new();
         let mut current = id.to_owned();
         let mut seen = BTreeSet::from([current.clone()]);
@@ -358,26 +348,19 @@ impl<'a> Room<'a> {
             let Some(old) = self.predecessor(&current)? else {
                 return Ok(out);
             };
-            if seen.contains(&old) {
-                if sealed {
-                    return Err(Error::new("structured result lineage is not sealed"));
-                }
-                return Ok(out);
+            if !seen.insert(old.clone()) {
+                return Err(Error::new("structured result lineage is not sealed"));
             }
-            if sealed {
-                match self.tail_successor(&old)? {
-                    None => {
-                        if project(&self.snapshot(&current)?.rows)?.flag("carried") {
-                            return Err(Error::new("structured result lineage is unreadable"));
-                        }
-                        return Ok(out);
+            match self.tail_successor(&old)? {
+                None => {
+                    if project(&self.snapshot(&current)?.rows)?.flag("carried") {
+                        return Err(Error::new("structured result lineage is unreadable"));
                     }
-                    Some(next)
-                        if next == current && crate::carry::successor_id(&old) == current => {}
-                    _ => return Err(Error::new("structured result lineage is not sealed")),
+                    return Ok(out);
                 }
+                Some(next) if next == current && crate::carry::successor_id(&old) == current => {}
+                _ => return Err(Error::new("structured result lineage is not sealed")),
             }
-            seen.insert(old.clone());
             out.push(old.clone());
             current = old;
         }
@@ -389,20 +372,11 @@ impl<'a> Room<'a> {
     }
     pub(crate) fn structured_rows(&self, id: &str, rows: &[Value]) -> Result<Vec<Value>> {
         let mut out = Vec::new();
-        for old in self.predecessors(id, true)?.iter().rev() {
+        for old in self.sealed_predecessors(id)?.iter().rev() {
             out.extend(structured_of(&self.snapshot(old)?.rows)?);
         }
         out.extend(structured_of(rows)?);
         Ok(out)
-    }
-    pub fn structured_events(&self, id: &str) -> Result<Vec<Value>> {
-        let id = self.resolve(id)?;
-        let snap = self.snapshot(&id)?;
-        Ok(self
-            .structured_rows(&id, &snap.rows)?
-            .into_iter()
-            .map(|r| r["room_event"].clone())
-            .collect())
     }
     pub fn result_participant(&self, state: &Value, who: &str) -> Result<Value> {
         if state
@@ -412,7 +386,7 @@ impl<'a> Room<'a> {
         {
             return Ok(member(state, who)?.clone());
         }
-        for old in self.predecessors(state.text("id"), true)? {
+        for old in self.sealed_predecessors(state.text("id"))? {
             let before = project(&self.snapshot(&old)?.rows)?;
             if before
                 .list("participants")
@@ -431,7 +405,7 @@ impl<'a> Room<'a> {
     ) -> Result<BTreeMap<String, Value>> {
         let mut wanted = mids.clone();
         let mut out = BTreeMap::new();
-        for old in self.predecessors(state.text("id"), true)? {
+        for old in self.sealed_predecessors(state.text("id"))? {
             if wanted.is_empty() {
                 break;
             }
@@ -1438,87 +1412,11 @@ impl<'a> Room<'a> {
         state.set("messages", messages);
         Ok(())
     }
-    pub fn sealed_swaps(&self, id: &str) -> Result<Vec<Value>> {
-        Ok(self.status(id, true)?.list("swaps").to_vec())
-    }
-    pub fn lineage(&self, state: &Value) -> Result<Vec<LineageEntry>> {
-        let mut out = Vec::new();
-        for old in self.predecessors(state.text("id"), true)? {
-            let before = self.status(&old, true)?;
-            let mut calls = Vec::new();
-            let mut seqs = obj([]);
-            for p in before.list("participants") {
-                if p.text("parent").is_empty() {
-                    continue;
-                }
-                seqs.set(p.text("participant"), p["seq"].clone());
-                let r = &before["call_results"][p.text("participant")];
-                if r.is_null() {
-                    continue;
-                }
-                let mut call = p.clone();
-                call.set(
-                    "state",
-                    if r["exit"].as_i64() == Some(0) {
-                        "done"
-                    } else {
-                        "failed"
-                    },
-                );
-                call.set("ended", r["ts"].clone());
-                call.set("exit", r["exit"].clone());
-                call.set("read", r["read"].clone());
-                call.set("attempt", Value::Null);
-                call.set("title", p["label"].clone());
-                call.set("_predecessor", old.clone());
-                calls.push(call);
-            }
-            out.push(LineageEntry {
-                id: old,
-                calls,
-                publications: before["publications"].clone(),
-                call_seqs: seqs,
-            });
-        }
-        Ok(out)
-    }
-    pub fn predecessor_calls(
-        &self,
-        state: &Value,
-        chain: Option<&[LineageEntry]>,
-    ) -> Result<Vec<Value>> {
-        let loaded = if chain.is_none() {
-            self.lineage(state)?
-        } else {
-            Vec::new()
-        };
-        let chain = chain.unwrap_or(&loaded);
-        let here: BTreeSet<_> = state
-            .list("participants")
-            .iter()
-            .map(|p| p.text("participant"))
-            .collect();
-        let mut calls: BTreeMap<String, Value> = BTreeMap::new();
-        for e in chain {
-            for c in &e.calls {
-                if !here.contains(c.text("participant")) {
-                    calls
-                        .entry(c.text("participant").to_owned())
-                        .or_insert_with(|| c.clone());
-                }
-            }
-        }
-        let mut calls = calls.into_values().collect::<Vec<_>>();
-        calls.sort_by(|a, b| {
-            (b.text("ended"), b.number("seq")).cmp(&(a.text("ended"), a.number("seq")))
-        });
-        Ok(calls)
-    }
     pub(crate) fn prior_publication(&self, state: &Value, target: &str) -> Result<Option<Value>> {
         if let Some(p) = state["publications"].get(target) {
             return Ok(Some(p.clone()));
         }
-        for old in self.predecessors(state.text("id"), true)? {
+        for old in self.sealed_predecessors(state.text("id"))? {
             let before = project(&self.snapshot(&old)?.rows)?;
             if let Some(p) = before["publications"].get(target) {
                 return Ok(Some(p.clone()));
@@ -2217,55 +2115,6 @@ impl<'a> Room<'a> {
             }
         }
         Ok(sent)
-    }
-    pub fn read_call_mail(
-        &self,
-        id: &str,
-        who: &str,
-        consumed: Option<&[String]>,
-    ) -> Result<Value> {
-        if self.session.child
-            || self.session.participant.as_deref() != Some(who)
-            || self.session.admitted_participant.as_deref() != Some(who)
-        {
-            return Err(Error::new(
-                "read-call mail consumption requires the admitted parent dispatcher",
-            ));
-        }
-        let id = self.resolve(id)?;
-        if !self.bound(&id)? {
-            return Err(Error::new(
-                "read-call mail does not belong to the inherited room",
-            ));
-        }
-        let state = project(&self.snapshot(&id)?.rows)?;
-        let p = member(&state, who)?;
-        if p.text("role") == "main" || p.text("parent").is_empty() {
-            return Err(Error::new(
-                "read-call mail requires an admitted child participant",
-            ));
-        }
-        let Some(consumed) = consumed else {
-            return Ok(self.updates(&id, who, "", 8192, 50)?["turns"].clone());
-        };
-        if consumed.len() > MAX_MESSAGES {
-            return Err(Error::new(
-                "read-call consumption requires bounded captured message ids",
-            ));
-        }
-        for mid in consumed {
-            identifier(mid, "message")?;
-        }
-        let captured: BTreeSet<_> = consumed.iter().map(String::as_str).collect();
-        let selected = unread_messages(&state, who)?
-            .iter()
-            .filter(|m| captured.contains(m.text("id")))
-            .map(|m| m.text("id").to_owned())
-            .collect::<Vec<_>>();
-        if !selected.is_empty() {
-            self.acknowledge(&id, who, &selected)?;
-        }
-        Ok(selected.len().into())
     }
 }
 fn classify_room_header<'v>(

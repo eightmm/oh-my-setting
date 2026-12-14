@@ -256,7 +256,7 @@ pub(crate) fn run(argv: &[OsString], context: &Context<'_>) -> Result<Output> {
         &["replace"],
     )?;
     if args.has("help") {
-        return Ok(out(b"Usage: oms artifact-view [--repo PATH] build --input FILE | capsules ID... | remote --host HOST --remote-root PATH --input FILE | import-events FILE | events [--view ID] | list\nBuild: --output relative.html --title TEXT --molecule-js FILE --replace\n".to_vec()));
+        return Ok(out(b"Usage: oms run report [--repo PATH] build --input FILE | capsules ID... | remote --host HOST --remote-root PATH --input FILE | import-events FILE | events [--view ID] | list\nBuild: --output relative.html --title TEXT --molecule-js FILE --replace\n".to_vec()));
     }
     let repo = storage::repository(context, &args.path("repo", context.cwd))?;
     let directory = Path::new(".oms/artifact-views");

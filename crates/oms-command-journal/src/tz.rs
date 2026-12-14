@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use chrono::{
-    DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone as _, Timelike,
-    Utc, Weekday,
+    DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeZone as _, Timelike, Utc,
+    Weekday,
 };
 use std::fs;
 use std::path::Path;
@@ -814,27 +814,6 @@ pub fn current_utc_now() -> DateTime<Utc> {
         .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"))
 }
 
-pub fn format_hhmm(dt: DateTime<Utc>, tz: &TimeZoneSpec) -> String {
-    let naive = tz.to_local_naive(dt);
-    format!("{:02}:{:02}", naive.hour(), naive.minute())
-}
-
 pub fn naive_date_to_string(d: NaiveDate) -> String {
     format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
-}
-
-pub fn make_utc_datetime(
-    year: i32,
-    month: u32,
-    day: u32,
-    h: u32,
-    m: u32,
-    s: u32,
-) -> Option<DateTime<Utc>> {
-    let d = NaiveDate::from_ymd_opt(year, month, day)?;
-    let t = NaiveTime::from_hms_opt(h, m, s)?;
-    Some(DateTime::<Utc>::from_naive_utc_and_offset(
-        NaiveDateTime::new(d, t),
-        Utc,
-    ))
 }

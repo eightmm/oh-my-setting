@@ -523,30 +523,6 @@ pub fn journal_storage(repo_root: &Path) -> StorageHealth {
     storage_health(repo_root, false, None)
 }
 
-/// Reports verified archived events in months strictly before `before_month`.
-/// The archive count can still succeed when the storage measurement fails.
-pub fn journal_storage_with_cold_count(
-    repo_root: &Path,
-    before_month: &str,
-) -> (StorageHealth, usize) {
-    let (health, observed) = measure_storage_health(repo_root, false, None);
-    let manifest = observed.map(|observed| observed.manifest).or_else(|| {
-        replay_snapshot(&repo_root.join(".oms/work-journal"))
-            .ok()
-            .map(|(manifest, _, _)| manifest)
-    });
-    let count = manifest.map_or(0, |manifest| {
-        // Replay verifies that each segment contains exactly this count and month.
-        manifest
-            .segments
-            .iter()
-            .filter(|entry| entry.month.as_str() < before_month)
-            .map(|entry| entry.count)
-            .sum()
-    });
-    (health, count)
-}
-
 /// State also reports how many live rows a seal dry-run at `now` would move. The
 /// storage measurement may fail independently of replay, so its fallback applies
 /// seal's storage gate before counting, without repeating a successful replay.
@@ -559,7 +535,7 @@ pub fn journal_storage_with_unsealed_count(
     let count = crate::tz::checked_timezone(timezone_name)
         .ok()
         .and_then(|tz| {
-            let live = observed.and_then(|observed| observed.live).or_else(|| {
+            let live = observed.or_else(|| {
                 let (manifest, _, live) =
                     replay_snapshot(&repo_root.join(".oms/work-journal")).ok()?;
                 // Seal tolerates an incomplete tail, but no other unhealthy storage.
@@ -583,19 +559,14 @@ pub(crate) fn storage_health(
     measure_storage_health(repo_root, allow_incomplete, verified).0
 }
 
-struct StorageObservation {
-    manifest: ColdManifest,
-    live: Option<Vec<u8>>,
-}
-
 fn measure_storage_health(
     repo_root: &Path,
     allow_incomplete: bool,
     verified: Option<&ColdManifest>,
-) -> (StorageHealth, Option<StorageObservation>) {
+) -> (StorageHealth, Option<Vec<u8>>) {
     let root = repo_root.join(".oms/work-journal");
     let mut health=StorageHealth{healthy:true,threshold_note:"Review prior-month sealing with `oms journal seal` (dry-run); run `oms journal seal --apply` to seal.".into(),..Default::default()};
-    let result = (|| -> Result<Option<StorageObservation>, String> {
+    let result = (|| -> Result<Option<Vec<u8>>, String> {
         health.present = match fs::symlink_metadata(&root) {
             Ok(_) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -684,16 +655,18 @@ fn measure_storage_health(
                 }
             }
         }
+        let replayed;
         let (manifest, live) = if let Some(verified) = verified {
-            (verified.clone(), None)
+            (verified, None)
         } else {
             let (manifest, _, live) = replay_snapshot(&root)?;
-            (manifest, Some(live))
+            replayed = manifest;
+            (&replayed, Some(live))
         };
         health.cold_segments = manifest.segments.len();
         health.cold_events = manifest.segments.iter().map(|s| s.count).sum();
         health.has_cold_segments = !manifest.segments.is_empty();
-        Ok(Some(StorageObservation { manifest, live }))
+        Ok(live)
     })();
     let observed = match result {
         Ok(observed) => observed,

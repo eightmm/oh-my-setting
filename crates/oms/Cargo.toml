@@ -31,7 +31,6 @@ oms-panel-core = { path = "../oms-panel-core" }
 oms-reference = { path = "../oms-reference" }
 oms-runtime = { path = "../oms-runtime" }
 oms-supervisor = { path = "../oms-supervisor" }
-oms-command-agent-role = { path = "../oms-command-agent-role" }
 oms-command-attempt-bundle = { path = "../oms-command-attempt-bundle" }
 oms-command-experiment = { path = "../oms-command-experiment" }
 oms-command-input = { path = "../oms-command-input" }

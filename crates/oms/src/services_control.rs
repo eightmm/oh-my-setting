@@ -1169,7 +1169,11 @@ impl<'a> ControlServices<'a> {
             return Err(autonomy_error(2, "invalid native command prefix or verb"));
         }
         let mut argv = self.native.clone();
-        argv.push(command.tool.clone().into());
+        argv.extend(
+            crate::registry::spelling(&command.tool)
+                .split_ascii_whitespace()
+                .map(OsString::from),
+        );
         argv.extend(command.args.iter().cloned());
         let mut spawn = Spawn::new(scope, argv, command.wall, command.output_limit)
             .cwd(&command.cwd)
@@ -2285,12 +2289,7 @@ impl oms_command_landing::Services for ControlServices<'_> {
         repo: &Path,
         fingerprint: &str,
     ) -> oms_command_landing::Result<oms_command_landing::V> {
-        crate::services_landing::failure_report(
-            crate::registry::PUBLIC,
-            repo,
-            fingerprint,
-            self.interrupted,
-        )
+        crate::services_landing::failure_report(repo, fingerprint, self.interrupted)
     }
     fn review_findings(&self, repo: &Path) -> oms_command_landing::Result<oms_command_landing::V> {
         crate::services_landing::review_findings(repo, self.interrupted)

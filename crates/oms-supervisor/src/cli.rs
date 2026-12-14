@@ -102,7 +102,7 @@ fn options(command: &str) -> Vec<(&'static str, Option<&'static str>)> {
     values
 }
 pub(crate) fn help(command: Option<&str>) -> String {
-    let mut out = String::from("usage: agent-supervisor.sh [--repo REPO] ");
+    let mut out = String::from("usage: oms agent-supervisor [--repo REPO] ");
     if let Some(command) = command {
         out.push_str(command);
         for (name, value) in options(command) {

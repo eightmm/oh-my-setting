@@ -28,8 +28,8 @@ Options:
   --to PROVIDER        Registered write-capable agent transport. Required;
                        inspect `oms models` for detected agents.
   --prompt TEXT        Short task brief.
-  --role NAME          Prepend a reusable strategy profile (oms agent-role:
-                       repo, global, then bundled fallback) to the worker brief.
+  --role NAME          Prepend a profile from .oms/roles, the global roles
+                       directory or the bundled profiles, in that order.
                        A bound Plan delegation preserves its frozen role.
                        A bundled role the
                        contract marks read_only launches with --read-only

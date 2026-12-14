@@ -221,7 +221,7 @@ pub fn plan(rt: &Runtime<'_>, request: &ContextRequest) -> Result<Value> {
     for (path, reason, priority, policy, class) in [
         ("PROJECT.md", "project contract", 125, "head", ""),
         (
-            ".oms/task/current.md",
+            oms_work_inspect::CURRENT_TASK_PATH,
             "active task packet",
             100,
             "tail",
@@ -446,7 +446,7 @@ pub fn plan(rt: &Runtime<'_>, request: &ContextRequest) -> Result<Value> {
             || candidate.path.file_name().is_some_and(|s| s == "AGENTS.md")
         {
             "contract"
-        } else if candidate.label == ".oms/task/current.md" {
+        } else if candidate.label == oms_work_inspect::CURRENT_TASK_PATH {
             "task"
         } else {
             "retrieved"

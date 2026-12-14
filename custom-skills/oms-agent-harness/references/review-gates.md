@@ -26,7 +26,7 @@ affected-only push run request one with `gh workflow run test.yml --ref TARGET`
 or `oms land --ci-full`), or an explicit full local gate (option). Skipped CI or an affected-only gate does not authorize an
 installation refresh. `oms land` owns that sequence; do not precede it with
 another full gate or add a separate verification-cache authority. A direct Git
-push retains the installed hook. `install-hooks.sh --quick` is only appropriate when required
+push retains the installed hook. `oms install-hooks --quick` is only appropriate when required
 branch-protection checks enforce the risk-based CI `gate`; mere workflow presence
 is not that guarantee. Hook installation resolves Git's hooks path, including
 linked worktrees and explicit `core.hooksPath` configuration.

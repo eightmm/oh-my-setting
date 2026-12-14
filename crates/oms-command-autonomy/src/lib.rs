@@ -6,7 +6,6 @@
 #![forbid(unsafe_code)]
 
 pub mod adaptive;
-pub mod advisory;
 pub mod campaign;
 pub mod campaign_usage;
 mod candidate;
@@ -35,12 +34,7 @@ pub mod verify;
 use cli::Args;
 pub use conflicts::{CombinedOutcome, verify_combined};
 pub use github::check_reviewed_project_issue;
-pub use oms_command_plan::{completion, decision, retirement};
-pub use oms_command_task::{
-    consumers as task_consumers, observe as verify_observe, packet as handoff_packet,
-    state_fingerprint,
-};
-pub use oms_work_inspect as work_inspect;
+
 pub use services::{
     BoundReviewRequest, BoundReviewRun, Invocation, JournalEvent, LocalServices, ModelRoute,
     PlannedLaunch, Services, StrictRouteRequest, StrictRouteShadow,

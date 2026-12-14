@@ -104,6 +104,22 @@ fn status_sum(left: &str, right: &str) -> String {
     String::from_utf8(sum).unwrap()
 }
 
+pub const CURRENT_TASK_PATH: &str = ".oms/task/current.md";
+
+/// Strip the agent-task timestamp and label from a raw or parsed constraint bullet.
+pub fn task_constraint(line: &str) -> &str {
+    let line = line.strip_prefix("- ").unwrap_or(line);
+    if let Some((stamp, note)) = line.split_once(" [")
+        && stamp.len() == 20
+        && chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M:%SZ").is_ok()
+        && let Some((label, text)) = note.split_once("] ")
+        && !label.contains(']')
+    {
+        return text;
+    }
+    line
+}
+
 /// Validate a present `agent-task status --json` snapshot for a native envelope.
 /// Preserves unknown fields, number spellings and escaped-surrogate WTF-8 strings.
 /// Raw input bytes must be valid UTF-8 (matching `run_output(..., text=True)`).

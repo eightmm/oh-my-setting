@@ -1,8 +1,8 @@
-Usage: oms data-manifest create --name NAME --split LABEL=FILE [options]
-       oms data-manifest check --name NAME
-       oms data-manifest leakage --name NAME [--show-examples]
-       oms data-manifest list [--json]
-       oms data-manifest show --name NAME
+Usage: oms run manifest create --name NAME --split LABEL=FILE [options]
+       oms run manifest check --name NAME
+       oms run manifest leakage --name NAME [--show-examples]
+       oms run manifest list [--json]
+       oms run manifest show --name NAME
 
 Fingerprint dataset splits to catch data drift and train/eval leakage.
 Stores only content hashes, row counts, and ID-set hashes under

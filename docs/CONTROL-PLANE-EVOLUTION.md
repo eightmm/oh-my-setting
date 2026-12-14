@@ -27,7 +27,7 @@ CP-06/07의 UX는 실제 사용 문제에 맞춰 선택하고 CP-11~15는 필요
 
 ### 현황 정정: native 관측이 전혀 없는 것은 아니다
 
-`oms dashboard`는 의도적으로 OMS-managed 기록만 보여준다. 그러나 panel에는 이미
+`oms state dashboard`는 의도적으로 OMS-managed 기록만 보여준다. 그러나 panel에는 이미
 Claude/Codex native subagent와 사용량을 제한적으로 읽는 경로가 있다.
 따라서 “native discovery를 처음부터 새로 구현”하는 계획은 부정확하다.
 **기존 읽기 경로의 범위·identity·신선도·부분 실패를 명시하고 확장하는 것이 출발점이다.**
@@ -271,7 +271,7 @@ CP-11/12의 통과만으로 승인하지 않는다. 별도 threat model과 사�
 
 ### CP-14 — 연구/HPC job–attempt 연결
 
-기존 runtime backend와 `oms job-digest` 결과를 재사용한다.
+기존 runtime backend와 `oms run digest` 결과를 재사용한다.
 필요한 것은 관측·근거의 연결이지 Slurm 제출/재제출/취소를 수행하는 새 scheduler가 아니다.
 
 - [ ] Cluster/job identity와 attempt/experiment reference를 명시적으로 연결하고 job 번호 재사용을 구분한다.

@@ -38,7 +38,7 @@ OMS recognizes these built-in transports when their executables are on PATH:
 Physical discovery only resolves an executable. Automatic routing additionally
 requires a bounded `--version`/`--help` usability probe; a hanging or stale shim
 stays visible as broken but never enters a provider pool. `oms models` does not
-execute a CLI and reports `usable: null`; `--refresh` and `model-doctor` perform
+execute a CLI and reports `usable: null`; `--refresh` and `oms models doctor` perform
 the bounded probe. Documented local model catalogs refresh on explicit
 `--refresh`, and `oms tick` refreshes installed catalogs older than 7 days at
 most once a day.
@@ -47,7 +47,7 @@ starts an inference request.
 
 ```bash
 oms models --providers auto
-oms model-doctor --providers auto --json
+oms models doctor --providers auto --json
 oms consult --to grok --prompt 'Check this design assumption.'
 oms consult --to opencode:model=zai/glm-4.7 --prompt 'Review this plan.'
 oms consult --to deepseek --prompt 'Review the ownership boundary.'

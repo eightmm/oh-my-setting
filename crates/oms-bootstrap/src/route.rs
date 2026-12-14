@@ -35,31 +35,6 @@ pub enum Navigation {
     Help,
     List,
 }
-pub struct LegacyCommand {
-    pub source: Discovery,
-    pub args: Vec<OsString>,
-    pub tool: OsString,
-    pub target: PathBuf,
-    pub replace_process: bool,
-}
-impl LegacyCommand {
-    /// This returns a checked script path only. The owner must establish its
-    /// Bash 5 contract before executing it. No lifecycle producer is
-    /// implemented by a fallback in this library.
-    pub fn checked_target(&self) -> Result<PathBuf, Error> {
-        self.source.check()?;
-        let mut name = self.tool.clone();
-        name.push(".sh");
-        let path = Path::new("scripts").join(name);
-        if !self.source.root.exists(&path)? {
-            return Err(unknown_tool(&self.tool));
-        }
-        let file = self.source.root.file(&path, false)?;
-        file.check()?;
-        Ok(file.path())
-    }
-}
-
 pub enum Route {
     Navigation {
         kind: Navigation,
@@ -67,11 +42,6 @@ pub enum Route {
     },
     Native {
         args: Vec<OsString>,
-    },
-    Legacy {
-        args: Vec<OsString>,
-        tool: OsString,
-        replace_process: bool,
     },
 }
 pub struct Prepared {
@@ -113,28 +83,6 @@ impl Prepared {
         }
         Ok(adapter.navigation(args, self.source.source_root()))
     }
-    pub fn into_legacy(self) -> Result<LegacyCommand, Error> {
-        let Route::Legacy {
-            args,
-            tool,
-            replace_process,
-        } = self.route
-        else {
-            return Err(Error::integrity("frontdoor route is not legacy"));
-        };
-        let mut name = tool.clone();
-        name.push(".sh");
-        let target = self.source.scripts().join(name);
-        let command = LegacyCommand {
-            source: self.source,
-            args,
-            tool,
-            target,
-            replace_process,
-        };
-        command.checked_target()?;
-        Ok(command)
-    }
     /// For a separate trusted launcher, selection happens before exec. The
     /// payload action's exit status is final and never controls fallback.
     pub fn into_native_exec(self) -> Result<crate::CheckedExec, Error> {
@@ -162,37 +110,17 @@ impl Frontdoor {
         platform()?;
         let source = discover(entry, None)?;
         let route = select(args, terminal, adapter)?;
-        let payload = if matches!(route, Route::Navigation { .. } | Route::Native { .. }) {
-            ValidatedPayload::load_frontdoor(&source, inventory)?
-        } else {
-            None
-        };
-        // Missing payloads retain the staged rollout's legacy behavior. Help
-        // and list can always use the authenticated embedding registry.
-        let route = if payload.is_none() {
-            if let Route::Native { args } = route {
-                legacy(&args)?
-            } else {
-                route
-            }
-        } else {
-            route
-        };
-        let prepared = Prepared {
+        let payload = ValidatedPayload::load_frontdoor(&source, inventory)?;
+        if payload.is_none() && matches!(route, Route::Native { .. }) {
+            return Err(Error::integrity(
+                "native payload unavailable; run oms doctor --repair",
+            ));
+        }
+        Ok(Prepared {
             source,
             payload,
             route,
-        };
-        if let Route::Legacy { tool, .. } = &prepared.route {
-            let mut name = tool.clone();
-            name.push(".sh");
-            let path = Path::new("scripts").join(name);
-            if !prepared.source.root.exists(&path)? {
-                return Err(unknown_tool(tool));
-            }
-            prepared.source.root.file(&path, false)?;
-        }
-        Ok(prepared)
+        })
     }
 }
 
@@ -209,7 +137,7 @@ fn select(
             if adapter.owns_native(&panel) {
                 Ok(Route::Native { args: panel })
             } else {
-                legacy(&panel)
+                Err(unknown_tool(&panel[0]))
             }
         } else {
             Ok(Route::Navigation {
@@ -239,17 +167,12 @@ fn select(
         output.extend_from_slice(args[0].as_bytes());
         return Err(Error::bytes(2, output));
     }
-    let tool = OsStr::from_bytes(first.strip_suffix(b".sh").unwrap_or(first));
-    if !adapter.is_public(tool) {
-        return Err(unknown_tool(tool));
+    if !adapter.is_public(&args[0]) || !adapter.owns_native(args) {
+        return Err(unknown_tool(&args[0]));
     }
-    let mut normalized = args.to_vec();
-    normalized[0] = tool.to_owned();
-    if adapter.owns_native(&normalized) {
-        Ok(Route::Native { args: normalized })
-    } else {
-        legacy(&normalized)
-    }
+    Ok(Route::Native {
+        args: args.to_vec(),
+    })
 }
 pub fn unknown_tool(tool: &OsStr) -> Error {
     let mut output = b"error: unknown tool: ".to_vec();
@@ -257,19 +180,6 @@ pub fn unknown_tool(tool: &OsStr) -> Error {
     output.extend_from_slice(b" (run: oms list --all)");
     Error::bytes(2, output)
 }
-fn legacy(args: &[OsString]) -> Result<Route, Error> {
-    let tool = args
-        .first()
-        .ok_or_else(|| Error::integrity("missing legacy tool"))?
-        .clone();
-    let replace_process = matches!(tool.as_bytes(), b"panel" | b"harness");
-    Ok(Route::Legacy {
-        args: args[1..].to_vec(),
-        tool,
-        replace_process,
-    })
-}
-
 fn platform() -> Result<(), Error> {
     fn windows(value: &OsStr) -> bool {
         let bytes = value.as_bytes();
@@ -396,17 +306,8 @@ mod tests {
             Route::Native { args } => assert_eq!(args, [OsString::from("panel")]),
             _ => panic!("owned panel must be native"),
         }
-        match select(&[], TTY, &Panel(false)).unwrap() {
-            Route::Legacy {
-                tool,
-                replace_process,
-                ..
-            } => {
-                assert_eq!(tool, "panel");
-                assert!(replace_process);
-            }
-            _ => panic!("unowned panel stays legacy"),
-        }
+        assert!(select(&[], TTY, &Panel(false)).is_err());
+        assert!(select(&["panel.sh".into()], TTY, &Panel(true)).is_err());
         let pipe = Terminal {
             stdin: true,
             stdout: false,

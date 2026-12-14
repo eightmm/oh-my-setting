@@ -8,7 +8,7 @@ description: Improve OMS when the user requests a repository improvement round; 
 Use this template for the OMS repository, not as a default skill in every project.
 Start with the user's scope and current Git state. Reuse a current inbox;
 request `oms inbox` only when project state is needed. Use `oms doctor` for
-installation problems and `oms state-verify` for state inconsistencies, not
+installation problems and `oms state verify` for state inconsistencies, not
 as mandatory preambles to every edit.
 
 ## Choose work from evidence

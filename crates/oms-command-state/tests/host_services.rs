@@ -3232,7 +3232,7 @@ fn state_projects_stale_task_packet_and_bounded_dated_plan() {
 
     // Active attempts outrank newer review attempts in active_latest and activeAttempts,
     // and HostServices::scratch_activity projects worktree-labeled scratch attempts into
-    // both `oms state` and `oms dashboard --json --panel-snapshot`.
+    // both `oms state` and `oms state dashboard --json --panel-snapshot`.
     {
         use oms_command_operations::{new_event, value::obj};
         let mut raw_events = Vec::new();

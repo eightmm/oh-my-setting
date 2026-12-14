@@ -4,7 +4,6 @@
 compile_error!("OMS panel supports Linux, WSL2 and macOS");
 
 mod acceptance;
-pub mod activity;
 pub mod board;
 pub mod cache;
 pub mod consultations;
@@ -29,7 +28,6 @@ pub mod routing;
 pub mod salvage;
 pub mod scratch_activity;
 pub mod services;
-pub mod since;
 pub mod state;
 mod storage;
 pub mod teams;

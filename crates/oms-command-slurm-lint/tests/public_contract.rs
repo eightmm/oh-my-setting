@@ -53,7 +53,7 @@ fn arguments_template_roots_and_interrupt_have_exact_results() {
     assert!(owns(&args(&["--nonsense"])));
     let help = fixture.call(&["--help"]);
     assert_eq!(help.0, 0);
-    assert!(help.1.starts_with(b"Usage: slurm-lint.sh"));
+    assert!(help.1.starts_with(b"Usage: oms slurm lint"));
     assert!(help.2.is_empty());
     assert_result(fixture.call(&[]), 2, b"", &help.1);
     for (values, error) in [

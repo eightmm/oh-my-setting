@@ -19,15 +19,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-pub fn run(
-    repo: &Path,
-    options: &Options,
-    services: &dyn Services,
-    interrupted: &AtomicBool,
-) -> Result<Output> {
-    run_with_source(repo, Path::new(""), options, services, interrupted)
-}
-
 pub(crate) fn run_with_source(
     repo: &Path,
     source: &Path,
@@ -37,16 +28,6 @@ pub(crate) fn run_with_source(
 ) -> Result<Output> {
     let mut output = std::io::stdout().lock();
     run_with_source_writer(repo, source, options, services, interrupted, &mut output)
-}
-/// Watch output is streamed rather than retained in an unbounded command result.
-pub fn run_with_writer(
-    repo: &Path,
-    options: &Options,
-    services: &dyn Services,
-    interrupted: &AtomicBool,
-    output: &mut dyn Write,
-) -> Result<Output> {
-    run_with_source_writer(repo, Path::new(""), options, services, interrupted, output)
 }
 
 fn run_with_source_writer(
@@ -10611,7 +10592,14 @@ mod tests {
                 );
             }
             crate::agy_child_chat::reset_all_agy_counters();
-            let result = super::run(&repo, &options, &services, &interrupted).unwrap();
+            let result = super::run_with_source(
+                &repo,
+                std::path::Path::new(""),
+                &options,
+                &services,
+                &interrupted,
+            )
+            .unwrap();
             let foreground = agy_watch_counters();
             let observed = PROVIDER_COUNTERS.lock().unwrap();
             let counts = foreground

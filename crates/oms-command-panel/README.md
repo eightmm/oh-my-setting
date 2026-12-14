@@ -17,8 +17,6 @@ that prefix for its launch and watch commands.
 must identify an executable file (bare command names are checked on `PATH`).
 The override is passed through verbatim after validation and does not override
 interactive panel reentry.
-Native dispatcher, hooks, lifecycle, landing and Pi harness integration paths
-receive the same high-risk recommendation as their legacy script counterparts.
 
 Wave 3 hosts must supply the real source root when a legacy script is intended,
 install sibling binaries together or expose `oms` on `PATH`, and retain the
@@ -29,7 +27,7 @@ resolution and process creation remains subject to ordinary OS spawn behavior.
 
 Resolution regressions live in `tests/support/executable_resolution.rs` and run
 as library tests with isolated subprocess environments and temporary Git repos.
-`tests/panel_parity.rs` retains the end-to-end recommendation and CLI contracts.
+`tests/panel_parity.rs` covers the CLI and routing contracts.
 
 Interactive Main registers a physical intent and pending usage through peer's
 typed admission producer immediately before its inline spawn. Campaign soft
@@ -138,14 +136,9 @@ The [panel contract](../../docs/TEAM-ORCHESTRATION-PANEL.md) describes the
 task-first view, native assignment binding and shared result inspector planned
 on top of the existing task, Room, attempt and result records.
 
-On a foreground terminal with tmux available, bare `oms panel` opens a split
-board and offers installed Codex, Claude, AGY, and Pi Main harnesses for the
-current repository. Pi requires the Codex CLI and uses the Codex gateway.
-If its managed Main already exists, it reopens that pane
-and restores its board if needed without asking again. After a fresh Main starts,
-available provider orchestrators open or reconnect in background after the Main
-and room are verified. Missing or failing providers do not prevent use of Main.
-Codex and AGY orchestrators start idle; role guidance accompanies assignments.
+In an interactive terminal, `oms panel` launches one selected native CLI.
+Pi uses the Codex gateway. To start or reopen a Room with the tmux Board,
+use `oms panel --layout split`. A fresh Room starts only the chosen provider.
 Use `oms panel --watch` for a standalone board. Non-terminal invocations keep the
 watcher output path.
 
@@ -154,18 +147,12 @@ A fresh managed Codex or Claude Main can select a configured account with
 `oms panel --launch claude --account ID`. When a Main is already open, the
 requested account must match its verified launch binding.
 
-The managed Main can open provider orchestrators with
+To open another provider explicitly, use
 `oms panel --orchestrator PROVIDER --room ROOM`. Use that command with
 `--task TEXT` to submit a one-line assignment to an idle, connected provider.
-The Main contract is management only: Main plans, assigns, reviews evidence
-and decides acceptance, and sends every repository edit to a worker or Lead
-unless the user tells it to make a change itself. Provider orchestrators lead
-one assignment each, delegate substantive implementation to scoped workers and
-keep their own edits to integration and unblocking. Research, review and verification use the provider's read-only
-controls where available. Native child records report effective access as
-unverified. Set `OMS_PANEL_MAIN_PERMISSIONS=native` for new Main and
-orchestrator launches to use provider permission settings without OMS adding
-bypass flags. This includes automatic leads and Codex's alternate lead.
+The active session can edit directly and use its native subagents. Native
+child records report effective access as unverified. New sessions inherit
+provider permissions by default (`OMS_PANEL_MAIN_PERMISSIONS=native`).
 The board can dock that provider's existing native input pane without restarting
 the conversation. Only live panes from the selected repository and Room can
 receive board usage refreshes. Native provider scheduling is outside OMS campaign
@@ -296,8 +283,7 @@ physical state repository/Room, or changes to the reviewed task, scope, verifier
 or frozen model refuse dispatch. Existing graph packs and managed calls without a
 context pack retain their behavior. See the [explicit selection mapping](../oms-mcp-server/README.md#reviewed-lead-findings-for-a-plan-task).
 
-The alternate Codex Lead remains outside the native task binding. Direct
-`--dispatch ROLE --task-id TASK` labels managed work but is not an issued Plan
+Direct `--dispatch ROLE --task-id TASK` labels managed work but is not an issued Plan
 lease; use `plan-run` when the canonical Plan lifecycle is required.
 Explicit `--unbound --task TEXT` is conversation without task credit. Main
 chooses import, review and the next round; the existing bounded tick wake can send

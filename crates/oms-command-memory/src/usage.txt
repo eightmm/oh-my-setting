@@ -1,4 +1,4 @@
-Usage: agent-memory.sh [options] COMMAND [TEXT]
+Usage: oms agent-memory [options] COMMAND [TEXT]
 
 Maintain harness-owned memory shared by Codex, Claude Code, and Antigravity.
 Project memory defaults to REPO/.oms/memory/shared.md. Global memory defaults to

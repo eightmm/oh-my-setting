@@ -723,14 +723,6 @@ pub(crate) fn provider_trace(row: &V) -> Option<(OsString, OsString)> {
     oms_context::trace::parse_traceparent(&header)?;
     Some(("OMS_TRACEPARENT".into(), header.into()))
 }
-#[allow(dead_code)]
-pub(crate) fn verify(
-    command: &str,
-    cwd: &Path,
-    context: &Context<'_>,
-) -> Result<process::Completed> {
-    verify_env(command, cwd, &[], context)
-}
 
 pub(crate) fn verify_env(
     command: &str,
@@ -1585,21 +1577,7 @@ fn run_bound(
         prompt.push_str(&format!("Allowed paths: {}\n", scope.join(", ")));
     }
     if args.has("role") {
-        let (code, bytes, _) = oms_command_agent_role::run_with_source(
-            &[
-                "show".into(),
-                "--name".into(),
-                args.get("role").into(),
-                "--repo".into(),
-                repo.as_os_str().into(),
-            ],
-            &repo,
-            context.source,
-            context.interrupted,
-        );
-        if code != 0 {
-            return fail("role profile could not be resolved");
-        }
+        let bytes = peer::role_profile(&repo, args.get("role"), context, false)?;
         prompt.push_layer("contract", &String::from_utf8_lossy(&bytes));
     }
     if carried.is_some() {

@@ -17,9 +17,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const HELP: &str = r#"Usage: job-digest.sh <logfile>
-       job-digest.sh <slurm-job-id> [logfile]
-       job-digest.sh --metrics FILE [logfile | slurm-job-id [logfile]]
+const HELP: &str = r#"Usage: oms run digest <logfile>
+       oms run digest <slurm-job-id> [logfile]
+       oms run digest --metrics FILE [logfile | slurm-job-id [logfile]]
 
 Emit a compact markdown digest of a training/Slurm run: sacct summary (job id
 mode), error-pattern hits, the last Python traceback, and the log tail.

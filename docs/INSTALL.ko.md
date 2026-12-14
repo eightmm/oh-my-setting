@@ -60,7 +60,6 @@ WSL1이 아닌 **WSL2**를 사용한다. 저장소와 `~/.oh-my-setting`, WSL �
 모두 Linux 파일시스템 안에 둔다. `/mnt/c`는 사용하지 않는다. provider CLI도
 WSL 안에 설치하고 실행하며 위 Linux 요구 사항을 따른다.
 네이티브 Windows(Git Bash/MSYS2/Cygwin)는 지원하지 않으며 OMS 실행을 거부한다.
-`scripts/install-tools.sh`와 `scripts/doctor.sh`를 직접 실행해도 거부하며,
 관리 도구의 배포 목록에는 네이티브 Windows 대상이 없다.
 
 <details>

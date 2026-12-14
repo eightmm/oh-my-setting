@@ -24,8 +24,6 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYST
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com
 export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
 
-FL="$ROOT/scripts/fail-ledger.sh"
-
 make_repo() {
   local dir="$1"
   mkdir -p "$dir"
@@ -39,26 +37,26 @@ make_repo() {
 
 ledger_repo="$TMP/ledger-repo"
 make_repo "$ledger_repo"
-"$FL" --repo "$ledger_repo" record --kind cmd --cmd "peer-ask seat codex" --exit 124 \
+"$ROOT/scripts/oms" fail-ledger --repo "$ledger_repo" record --kind cmd --cmd "peer-ask seat codex" --exit 124 \
   --summary "codex ask seat returned no answer (exit 124)" \
   --next "check the provider CLI, raise OMS_PEER_TIMEOUT, or drop the seat" \
   >/dev/null 2>&1 || fail "seat record failed"
 
-rc=0; "$FL" --repo "$ledger_repo" check --cmd "peer-ask seat codex" >/dev/null 2>&1 || rc=$?
+rc=0; "$ROOT/scripts/oms" fail-ledger --repo "$ledger_repo" check --cmd "peer-ask seat codex" >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 3 ] || fail "unchanged state should report the unresolved seat, got $rc"
 
 printf 'change\n' >> "$ledger_repo/file.txt"
 git -C "$ledger_repo" add file.txt
 git -C "$ledger_repo" commit -q -m change
 
-rc=0; "$FL" --repo "$ledger_repo" check --cmd "peer-ask seat codex" >/dev/null 2>&1 || rc=$?
+rc=0; "$ROOT/scripts/oms" fail-ledger --repo "$ledger_repo" check --cmd "peer-ask seat codex" >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 0 ] || fail "the plain repo-command read should clear on git change, got $rc"
 
-rc=0; "$FL" --repo "$ledger_repo" check --cmd "peer-ask seat codex" --ignore-state \
+rc=0; "$ROOT/scripts/oms" fail-ledger --repo "$ledger_repo" check --cmd "peer-ask seat codex" --ignore-state \
   >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 3 ] || fail "--ignore-state must keep seat history visible across git changes, got $rc"
 
-rc=0; "$FL" --repo "$ledger_repo" list --ignore-state >/dev/null 2>&1 || rc=$?
+rc=0; "$ROOT/scripts/oms" fail-ledger --repo "$ledger_repo" list --ignore-state >/dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] || fail "--ignore-state outside check must be rejected"
 
 # --- 3. The call site consumes and clears the history -----------------------
@@ -74,7 +72,7 @@ echo "inside the wall. Risk: none observed. Next: clear the seat's history."
 EOF
 chmod +x "$proj/bin/codex"
 
-"$FL" --repo "$proj" record --kind cmd --cmd "peer-ask seat codex" --exit 124 \
+"$ROOT/scripts/oms" fail-ledger --repo "$proj" record --kind cmd --cmd "peer-ask seat codex" --exit 124 \
   --summary "codex ask seat returned no answer (exit 124)" \
   --next "check the provider CLI, raise OMS_PEER_TIMEOUT, or drop the seat" \
   >/dev/null 2>&1 || fail "seat record failed"
@@ -83,7 +81,7 @@ run_ask() {
   local seat_home="$proj/home"
   HOME="$seat_home" NVM_DIR="$seat_home/.nvm" PATH="$proj/bin:/usr/bin:/bin" \
     OMS_PEER_TIMEOUT=60 OMS_PEER_KILL_AFTER=1 \
-    "$ROOT/scripts/peer-ask.sh" --repo "$proj" --artifact-dir "$proj/artifacts" \
+    "$ROOT/scripts/oms" peer-ask --repo "$proj" --artifact-dir "$proj/artifacts" \
     --providers codex --no-memory --no-task --no-ml-context \
     --prompt "Seat reliability check" > "$proj/out" 2> "$proj/err"
 }
@@ -94,7 +92,7 @@ grep -q "codex ask seat has unresolved no-answer history" "$proj/err" ||
 grep -q "seat-health: unresolved no-answer history" "$proj/artifacts"/*.md ||
   fail "the artifact must carry the pre-call seat-health line"
 
-rc=0; "$FL" --repo "$proj" check --cmd "peer-ask seat codex" --ignore-state \
+rc=0; "$ROOT/scripts/oms" fail-ledger --repo "$proj" check --cmd "peer-ask seat codex" --ignore-state \
   >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 0 ] || fail "a seat that answered must auto-resolve its history, got $rc"
 

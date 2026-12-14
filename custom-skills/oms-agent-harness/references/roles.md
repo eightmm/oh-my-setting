@@ -1,34 +1,10 @@
-# Worker Roles
+# Optional role profiles
 
-Roles are optional presets for scoped assignments. Resolve project override,
-then global override, then bundled default:
-
-```bash
-oms agent-role --repo . --name repo-auditor resolve
-```
-
-Standard roles: `repo-auditor`, `implementation-worker`, `test-designer`,
-`patch-reviewer`, and `decision-advisor`. Prepend the resolved role text to a
-native subagent brief; the parent still supplies task, paths, constraints,
-success criteria, and expected output.
-
-`oms agent-role --provider claude|codex|antigravity --name NAME render` prints
-a native subagent definition (Claude `.claude/agents/` markdown, Codex
-`.codex/agents/` TOML, Antigravity `.agents/agents/` markdown) to stdout from
-the same role file. The rendered name is `oms-NAME`. Claude and Codex profiles
-leave model and effort selection to the native harness. Antigravity
-renders `mainAgent: false`, `subagent: true`, and `model: inherit`.
-Antigravity read-only profiles allow `view_file` and `grep_search` with
-`commandExecutionPolicy: off`. Bundled write roles add `replace_file_content`,
-`write_to_file`, and `run_command` under `commandExecutionPolicy: sandbox`.
-Local and global overrides render read-only for all three providers.
-The command prints the definition without writing or installing it. A rendered
-access setting expresses the requested boundary. Codex native children inherit
-the parent's sandbox and approval settings, so verify the effective permissions
-before relying on a read-only boundary.
-
-Put task-specific behavior directly in the brief; do not launch another model
-to generate instructions. Roles specialize the task, never its authority.
+Use a role when a scoped peer assignment benefits from a reusable brief.
+For `--role NAME`, OMS reads the first matching `NAME.md` in the project's
+`.oms/roles`, the user's `~/.oh-my-setting/local/roles` (or
+`OH_MY_SETTING_ROLES_DIR`), then the installed `roles` directory.
+Native subagent setup stays with the harness. Role text grants no permissions.
 Use `oms consult --to PROVIDER` for an independent read, or
 `oms peer-delegate --to PROVIDER --read-only --role repo-auditor` for a clean-HEAD audit.
 
@@ -75,8 +51,7 @@ create a paid seat merely to run a deterministic verification command.
 
 ## Built-in task strategies
 
-A role is a task mandate, not an agent instance, provider or model. Select a
-bundled profile with `oms agent-role --repo . --name builder resolve` or
+Select a profile with
 `oms peer-delegate --role builder` within existing delegation authority. Role
 selection alone neither starts a permanent instance nor grants execution or
 publication authority. Project and global overrides retain precedence.
@@ -147,13 +122,11 @@ write` with a brief and verifier. Scratch stays outside the repository;
 repository patches fail, and findings await owner finalization as `completed`,
 never `accepted`. Builders write experiment scripts/configs; only the main
 authorizes launches within the user's paid-compute authority. A worker reports
-finished outputs; `oms job-digest` condenses training/Slurm logs. Wait with one
+finished outputs; `oms run digest` condenses training/Slurm logs. Wait with one
 background wait or notification, not repeated polls.
 
-Panel `advisor` and `reviewer` dispatches load `roles/advisor.md` and
-`roles/reviewer.md` through the same project override, global override, bundled
-default resolver used by `oms agent-role`, except review gates: `peer-review --gate`
-uses `agent-role --global` resolution (global override, then bundled default),
+Panel `advisor` and `reviewer` dispatches use the same profile lookup.
+`peer-review --gate` searches user profiles then installed defaults,
 excluding worker-mutable project reviewer profiles. The standalone advisor defaults to
 `decision-advisor`; select `--strategy advisor` when the panel strategy is
 desired.

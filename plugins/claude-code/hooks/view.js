@@ -57,17 +57,17 @@ export function parseDashboard(result) {
   const exitCode = isObject(result) ? result.exitCode : undefined
   // 0 = every source collected, 1 = degraded view; both print the projection.
   if (exitCode !== 0 && exitCode !== 1) {
-    return { status: 'error', message: 'oms dashboard exited with status ' + shown(exitCode) }
+    return { status: 'error', message: 'oms state dashboard exited with status ' + shown(exitCode) }
   }
   const stdout = typeof result.stdout === 'string' ? result.stdout : ''
   if (stdout.length > MAX_STDOUT_CHARS) {
-    return { status: 'error', message: 'oms dashboard output is larger than 4 MiB; not shown' }
+    return { status: 'error', message: 'oms state dashboard output is larger than 4 MiB; not shown' }
   }
   let report
   try {
     report = JSON.parse(stdout)
   } catch {
-    return { status: 'error', message: 'oms dashboard did not print JSON' }
+    return { status: 'error', message: 'oms state dashboard did not print JSON' }
   }
   if (!isObject(report) || report.schema !== SCHEMA || report.kind !== KIND) {
     const schema = isObject(report) ? shown(report.schema) : 'unknown'
@@ -82,11 +82,11 @@ export function parseDashboard(result) {
 
 // Lines above the tab body: where the snapshot is from and what failed to collect.
 export function headerLines(snapshot) {
-  if (!snapshot || snapshot.status === 'empty') return [line('no snapshot yet: press r to read oms dashboard', 'dim')]
+  if (!snapshot || snapshot.status === 'empty') return [line('no snapshot yet: press r to read oms state dashboard', 'dim')]
   if (snapshot.status === 'error') {
     return [
       line('OMS UNAVAILABLE: ' + clean(snapshot.message), 'error'),
-      line('check: oms dashboard --json', 'dim'),
+      line('check: oms state dashboard --json', 'dim'),
     ]
   }
   const report = snapshot.report
