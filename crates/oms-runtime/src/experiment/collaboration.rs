@@ -21,14 +21,15 @@ const METRICS: &[&str] = &[
     "useful_rate",
     "unnecessary_rate",
     "resolved_blockers",
+    "recovery_attempts",
+    "recovered",
     "recovery_rate",
+    "external_calls",
     "opportunities",
     "opportunity_call_rate",
     "opportunity_applied_rate",
-    "pre_compaction_call_rate",
-    "post_compaction_call_rate",
-    "after_30m_call_rate",
-    "after_2h_call_rate",
+    "after_30m_task_success",
+    "after_2h_task_success",
 ];
 
 fn count(value: &Value) -> Result<u64> {
@@ -94,12 +95,59 @@ fn rate(n: usize, total: usize) -> Value {
     numeric((total != 0).then(|| n as f64 / total as f64))
 }
 
-fn peer_metrics(m: &Value, out: &mut Value, enabled: bool) -> Result<()> {
+const WINDOWS: [&str; 4] = ["pre_compaction", "post_compaction", "after_30m", "after_2h"];
+
+#[derive(Default, Clone, Copy)]
+struct Window {
+    opportunities: usize,
+    called: usize,
+    applied: usize,
+    external: usize,
+}
+
+fn peer_metrics(
+    m: &Value,
+    out: &mut Value,
+    enabled: bool,
+    mut remaining: BTreeMap<&str, u64>,
+) -> Result<()> {
     let calls = m.get("peer_calls").array()?;
     require(
         (enabled || calls.is_empty()) && calls.len() as u64 <= count(out.get("calls"))?,
         "unexpected peer calls",
     )?;
+    let end = count(m.get("elapsed_seconds"))?;
+    let compaction = match m.get("first_compaction_second") {
+        Value::Null => None,
+        v => Some(count(v)?),
+    };
+    require(
+        compaction.is_none_or(|t| t <= end),
+        "invalid compaction time",
+    )?;
+    let include = |t| {
+        [
+            compaction.is_some_and(|c| t < c),
+            compaction.is_some_and(|c| t >= c),
+            t >= 1800,
+            t >= 7200,
+        ]
+    };
+    let mut windows = [Window::default(); WINDOWS.len()];
+    let mut all = Window::default();
+    let primary = match m.get("primary_provider") {
+        Value::Null => None,
+        v => {
+            let name = v.str()?;
+            require(
+                remaining.get(name).is_some_and(|n| *n > 0),
+                "missing primary usage",
+            )?;
+            Some(name)
+        }
+    };
+    let mut providers_known = true;
+    let mut timing_known = true;
     let mut useful = 0;
     let mut unnecessary = 0;
     let mut resolved = 0u128;
@@ -111,63 +159,98 @@ fn peer_metrics(m: &Value, out: &mut Value, enabled: bool) -> Result<()> {
             _ => return Err(error("invalid peer assessment")),
         }
         resolved += u128::from(count(call.get("resolved_blockers"))?);
+        // A delayed peer request can start in a different window from the
+        // opportunity that prompted it. Never substitute the opportunity time.
+        let second = match call.get("second") {
+            Value::Null => None,
+            v => Some(count(v)?),
+        };
+        require(second.is_none_or(|t| t <= end), "peer call outside session")?;
+        if call.get("provider") == &Value::Null {
+            providers_known = false;
+            continue;
+        }
+        let provider = call.get("provider").str()?;
+        let available = remaining
+            .get_mut(provider)
+            .ok_or_else(|| error("missing peer usage"))?;
+        *available = available
+            .checked_sub(1)
+            .ok_or_else(|| error("peer calls exceed provider usage"))?;
+        let Some(primary) = primary else {
+            providers_known = false;
+            continue;
+        };
+        if primary != provider {
+            all.external += 1;
+            if let Some(t) = second {
+                for (window, hit) in windows.iter_mut().zip(include(t)) {
+                    window.external += usize::from(hit);
+                }
+            } else {
+                timing_known = false;
+            }
+        }
     }
     out.set("peer_calls", number(calls.len()))?;
     out.set("resolved_blockers", number(resolved))?;
+    if providers_known {
+        out.set("external_calls", number(all.external))?;
+    }
     if useful + unnecessary == calls.len() {
         out.set("useful_rate", rate(useful, calls.len()))?;
         out.set("unnecessary_rate", rate(unnecessary, calls.len()))?;
     }
 
-    let end = count(m.get("elapsed_seconds"))?;
-    let compaction = match m.get("first_compaction_second") {
-        Value::Null => None,
-        v => Some(count(v)?),
-    };
-    require(
-        compaction.is_none_or(|t| t <= end),
-        "invalid compaction time",
-    )?;
-    let mut windows = [(0usize, 0usize); 5];
-    let mut applied = 0;
     for event in m.get("opportunities").array()? {
         let t = count(event.get("second"))?;
         require(t <= end, "opportunity outside session")?;
-        let called = match event.text("state") {
-            "local" => false,
-            "called" => true,
-            "applied" => {
-                applied += 1;
-                true
-            }
-            _ => return Err(error("invalid opportunity state")),
-        };
-        let include = [
-            true,
-            compaction.is_some_and(|c| t < c),
-            compaction.is_some_and(|c| t >= c),
-            t >= 1800,
-            t >= 7200,
-        ];
-        for ((n, total), _) in windows.iter_mut().zip(include).filter(|(_, yes)| *yes) {
-            *total += 1;
-            *n += usize::from(called);
+        let state = event.text("state");
+        require(
+            matches!(state, "local" | "called" | "applied"),
+            "invalid opportunity state",
+        )?;
+        for (window, _) in std::iter::once((&mut all, true))
+            .chain(windows.iter_mut().zip(include(t)))
+            .filter(|(_, hit)| *hit)
+        {
+            window.opportunities += 1;
+            window.called += usize::from(state != "local");
+            window.applied += usize::from(state == "applied");
         }
     }
-    require(windows[0].0 <= calls.len(), "opportunity without peer call")?;
-    out.set("opportunities", number(windows[0].1))?;
-    out.set("opportunity_applied_rate", rate(applied, windows[0].1))?;
-    for (name, (n, total)) in [
-        "opportunity_call_rate",
-        "pre_compaction_call_rate",
-        "post_compaction_call_rate",
-        "after_30m_call_rate",
-        "after_2h_call_rate",
-    ]
-    .into_iter()
-    .zip(windows)
-    {
-        out.set(name, rate(n, total))?;
+    require(all.called <= calls.len(), "opportunity without peer call")?;
+    out.set("opportunities", number(all.opportunities))?;
+    out.set("opportunity_call_rate", rate(all.called, all.opportunities))?;
+    out.set(
+        "opportunity_applied_rate",
+        rate(all.applied, all.opportunities),
+    )?;
+
+    // Only the pre-compaction interval can close before the session ends.
+    let mut reached = include(end);
+    reached[0] = compaction.is_some_and(|c| c > 0);
+    for ((name, w), observed) in WINDOWS.into_iter().zip(windows).zip(reached) {
+        out.set(
+            &format!("{name}_call_rate"),
+            rate(w.called, w.opportunities),
+        )?;
+        out.set(
+            &format!("{name}_applied_rate"),
+            rate(w.applied, w.opportunities),
+        )?;
+        if observed {
+            out.set(&format!("{name}_opportunities"), number(w.opportunities))?;
+            if providers_known && timing_known {
+                out.set(&format!("{name}_external_calls"), number(w.external))?;
+            }
+            if name.starts_with("after_") {
+                out.set(
+                    &format!("{name}_task_success"),
+                    out.get("task_success").clone(),
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -191,24 +274,35 @@ fn measurements(row: &Value, enabled: bool, caps: &Value) -> Result<Option<Value
     if let Some(ms) = m.opt("first_response_ms").filter(|v| **v != Value::Null) {
         out.set("first_response_ms", number(amount(ms)?))?;
     }
-    let attempts = count(m.get("recovery_attempts"))?;
-    let recovered = count(m.get("recovered"))?;
-    require(recovered <= attempts, "invalid recovery counts")?;
-    if attempts > 0 {
-        out.set("recovery_rate", number(recovered as f64 / attempts as f64))?;
+    if !matches!(
+        (m.opt("recovery_attempts"), m.opt("recovered")),
+        (Some(Value::Null), Some(Value::Null))
+    ) {
+        let attempts = count(m.get("recovery_attempts"))?;
+        let recovered = count(m.get("recovered"))?;
+        require(recovered <= attempts, "invalid recovery counts")?;
+        out.set("recovery_attempts", number(attempts))?;
+        out.set("recovered", number(recovered))?;
+        if attempts > 0 {
+            out.set("recovery_rate", number(recovered as f64 / attempts as f64))?;
+        }
     }
     let providers = m.get("providers").object()?;
     require(!providers.is_empty(), "provider coverage required")?;
+    let mut usage_counts = BTreeMap::new();
     let mut calls = 0u64;
     let mut units = 0u128;
     let mut cost = 0.0;
     let mut units_complete = true;
     let mut cost_complete = true;
     for (provider, usage) in providers {
-        id(std::str::from_utf8(provider).map_err(error)?)?;
+        let name = std::str::from_utf8(provider).map_err(error)?;
+        id(name)?;
         keys(usage, &["calls", "tokens", "cost_usd"], &[])?;
+        let physical = count(usage.get("calls"))?;
+        usage_counts.insert(name, physical);
         calls = calls
-            .checked_add(count(usage.get("calls"))?)
+            .checked_add(physical)
             .ok_or_else(|| error("call count overflow"))?;
         match usage.get("tokens") {
             Value::Null => units_complete = false,
@@ -221,7 +315,7 @@ fn measurements(row: &Value, enabled: bool, caps: &Value) -> Result<Option<Value
     }
     require(calls > 0 && cost.is_finite(), "invalid provider totals")?;
     out.set("calls", number(calls))?;
-    peer_metrics(m, &mut out, enabled)?;
+    peer_metrics(m, &mut out, enabled, usage_counts)?;
     // A partial sum can disprove a cap. Only complete totals can support a delta.
     if count(m.get("elapsed_seconds"))? > count(caps.get("wall_seconds"))?
         || calls > count(caps.get("calls"))?
@@ -298,6 +392,17 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
         }
         cells[arm].insert(key, cell);
     }
+    let mut metrics: Vec<_> = METRICS.iter().copied().map(String::from).collect();
+    for name in WINDOWS {
+        for suffix in [
+            "opportunities",
+            "call_rate",
+            "applied_rate",
+            "external_calls",
+        ] {
+            metrics.push(format!("{name}_{suffix}"));
+        }
+    }
     let mut arms = empty();
     let mut measured: [BTreeMap<String, Value>; 4] = Default::default();
     for (i, name) in ARMS.iter().enumerate() {
@@ -313,7 +418,7 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
             reports.push(cell);
         }
         let mut summary = empty();
-        for metric in METRICS {
+        for metric in &metrics {
             let values = measured[i]
                 .values()
                 .filter_map(|r| finite(r.get("metrics").get(metric)))
@@ -331,7 +436,7 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
     let mut comparisons = empty();
     for (left, right) in [(0, 1), (0, 2), (0, 3), (1, 2), (2, 3)] {
         let mut report = empty();
-        for metric in METRICS {
+        for metric in &metrics {
             report.set(
                 metric,
                 paired_summary([&measured[left], &measured[right]], seeds, metric)?,

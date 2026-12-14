@@ -2621,7 +2621,9 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"second":7202,"state":"applied"}));
-            m["peer_calls"] = json!([{"quality":"useful","resolved_blockers":1}]);
+            m["primary_provider"] = json!("mock-primary");
+            m["peer_calls"] = json!([{"quality":"useful","resolved_blockers":1,
+                "provider":"mock-peer","second":7202}]);
             m["providers"]["mock-peer"] = json!({"calls":1,"tokens":200,"cost_usd":null});
         }
         record
@@ -2631,7 +2633,29 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
     let mut failed = mock("B", 1);
     failed["outcome"] = json!("failed");
     failed["metrics"]["regression"] = json!(true);
+    failed["metrics"]["elapsed_seconds"] = json!(1800);
+    failed["metrics"]["first_compaction_second"] = json!(null);
+    failed["metrics"]["recovery_attempts"] = json!(0);
+    failed["metrics"]["recovered"] = json!(0);
     records.push(failed);
+    // The earlier opportunity led to an external call at compaction. The late
+    // call is on the same provider and must not count as external usage.
+    let mut delayed = mock("C", 1);
+    let m = &mut delayed["metrics"];
+    m["primary_provider"] = json!("mock-primary");
+    m["providers"]["mock-peer"] = json!({"calls":1,"tokens":200,"cost_usd":0});
+    m["opportunities"] = json!([
+        {"second":1799,"state":"applied"},
+        {"second":3600,"state":"local"},
+        {"second":7200,"state":"called"}
+    ]);
+    m["peer_calls"] = json!([
+        {"second":3600,"provider":"mock-peer","quality":"unknown","resolved_blockers":0},
+        {"second":7200,"provider":"mock-primary","quality":"unknown","resolved_blockers":0}
+    ]);
+    m["recovery_attempts"] = json!(null);
+    m["recovered"] = json!(null);
+    records.push(delayed);
     let mut held = mock("D", 1);
     held["metrics"]["elapsed_seconds"] = json!(20000);
     records.push(held);
@@ -2656,10 +2680,32 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
     assert_eq!(report["arms"]["C"]["metrics"]["task_success"]["mean"], 1.0);
     assert_eq!(report["arms"]["C"]["metrics"]["useful_rate"]["n"], 0);
     assert_eq!(report["arms"]["B"]["metrics"]["regression"]["mean"], 0.5);
+    let b = &report["arms"]["B"]["metrics"];
+    assert_eq!(b["after_30m_task_success"]["mean"], 0.5);
+    assert_eq!(b["after_2h_task_success"]["n"], 1);
+    assert_eq!(b["recovery_attempts"]["n"], 2);
+    assert_eq!(b["recovery_rate"]["n"], 1);
+    assert_eq!(b["pre_compaction_opportunities"]["n"], 1);
+    let c = &report["arms"]["C"];
+    assert_eq!(c["metrics"]["recovery_attempts"]["n"], 1);
+    assert_eq!(c["metrics"]["post_compaction_opportunities"]["n"], 2);
+    assert_eq!(c["metrics"]["post_compaction_call_rate"]["n"], 1);
+    let delayed = &c["cells"][1]["metrics"];
+    assert_eq!(delayed["pre_compaction_applied_rate"], 1.0);
+    assert_eq!(delayed["pre_compaction_external_calls"], 0);
+    assert_eq!(delayed["post_compaction_external_calls"], 1);
+    assert_eq!(delayed["post_compaction_applied_rate"], 0.0);
+    assert_eq!(delayed["after_30m_opportunities"], 2);
+    assert_eq!(delayed["after_2h_external_calls"], 0);
+    assert_eq!(delayed["after_2h_call_rate"], 1.0);
     let d = &report["arms"]["D"]["metrics"];
     assert_eq!(d["pre_compaction_call_rate"]["mean"], 0.0);
     assert_eq!(d["post_compaction_call_rate"]["mean"], 1.0);
     assert_eq!(d["after_2h_call_rate"]["mean"], 1.0);
+    assert_eq!(d["after_2h_applied_rate"]["mean"], 1.0);
+    let paired = &report["comparisons"]["D-C"]["after_2h_external_calls"];
+    assert_eq!(paired["n"], 1);
+    assert_eq!(paired["mean_treatment_minus_baseline"], 1.0);
     assert_eq!(d["opportunity_applied_rate"]["mean"], 1.0 / 2.0);
     assert_eq!(d["resolved_blockers"]["mean"], 1.0);
     assert_eq!(d["recovery_rate"]["mean"], 1.0);
@@ -2675,6 +2721,35 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
             &from_serde(&json!({"observations":observations})).unwrap(),
         )
     };
+    let mut legacy = mock("D", 0);
+    legacy["metrics"]
+        .as_object_mut()
+        .unwrap()
+        .remove("primary_provider");
+    legacy["metrics"]["peer_calls"] = json!([{"quality":"useful","resolved_blockers":1}]);
+    let report = evaluate(json!([seal(&legacy)])).unwrap();
+    let summary = report.get("arms").get("D").get("metrics");
+    assert!(summary.get("external_calls").get("n").is_int(0));
+    assert!(
+        summary
+            .get("post_compaction_external_calls")
+            .get("n")
+            .is_int(0)
+    );
+    assert!(
+        summary
+            .get("post_compaction_applied_rate")
+            .get("n")
+            .is_int(1)
+    );
+    // Even a matching contract digest cannot mix mock data into a live study.
+    let mut live = spec.clone();
+    live["matched_fixture"]["source"] = json!("live");
+    let live = from_serde(&live).unwrap();
+    let validated = oms_runtime::experiment::validate(&live).unwrap();
+    legacy["contract_digest"] = json!(validated.text("contract_digest"));
+    let mixed = from_serde(&json!({"observations":[seal(&legacy)]})).unwrap();
+    assert!(oms_runtime::experiment::evaluate(&live, &mixed).is_err());
     let mut over = mock("D", 0);
     over["metrics"]["providers"]["mock-primary"]["cost_usd"] = json!(1);
     let rejected = evaluate(json!([seal(&over)])).unwrap();
@@ -2693,6 +2768,11 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
         ("/controls/starting_tree", json!("changed")),
         ("/features/peer", json!(1)),
         ("/metrics/recovered", json!(2)),
+        ("/metrics/recovered", json!(null)),
+        ("/metrics/peer_calls/0/second", json!(7209)),
+        ("/metrics/peer_calls/0/provider", json!("unmetered")),
+        ("/metrics/primary_provider", json!("unmetered")),
+        ("/metrics/providers/mock-peer/calls", json!(0)),
         ("/metrics/first_compaction_second", json!(9000)),
         ("/metrics/providers/mock-peer/tokens", json!(true)),
     ] {
