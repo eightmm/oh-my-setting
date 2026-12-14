@@ -107,10 +107,10 @@ a Task. Its `taskId` is the existing durable peer operation ID.
   and CLI completion, `tasks/get` remains `working` with `cancellation_requested`.
   Only an observed cancellation plus operation exit yields `cancelled`; a late
   request alone never relabels a normal completion. Partial artifacts are retained.
-  Legacy/native Windows operations refuse cancellation explicitly without changing
-  their execution state. Normal start/read behavior remains available there.
-- `tasks/update` refuses because OMS peer operations never enter
-  `input_required`.
+  A terminal or unsupervised (legacy) operation is acknowledged with no cancellation
+  receipt and its execution state unchanged; start/read still work there.
+- `tasks/update` acknowledges a known task whose `inputResponses` is an object and
+  ignores every key: OMS peer operations never request input. Other values are -32602.
 - There is no task list and no second task store. Use `oms_peer_operations` for
   the existing bounded operation inventory.
 

@@ -721,6 +721,17 @@ pub trait Executor: Sync {
     ) -> Result<Completed> {
         Err(Error::new(75, "native Team request channel unavailable"))
     }
+    /// One read-only ACP v1 stdio session and prompt; the prompt is the
+    /// invocation input. Hosts without a native duplex owner refuse before
+    /// any child starts.
+    fn execute_acp(
+        &self,
+        _request: Invocation,
+        _binding: crate::acp::LaunchBinding<'_>,
+        _interrupted: &AtomicBool,
+    ) -> Result<Completed> {
+        Err(Error::new(75, "native ACP channel unavailable"))
+    }
     /// Actual provider launch boundary. Observers may bind this typed identity
     /// to the native process they supervise. Generic executors are unchanged.
     fn execute_provider(

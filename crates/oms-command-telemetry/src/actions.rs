@@ -3,6 +3,7 @@ use crate::{
     Options,
     value::{self, V, display, equal, obj},
 };
+use oms_context::trace;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -768,31 +769,20 @@ fn validate(root: &Root, raw: &[u8]) -> Result<(i32, Vec<u8>)> {
         if r["soul_sha256"] != V::Null && !r["soul_sha256"].text().is_some_and(valid_digest) {
             bad("invalid soul_sha256".into());
         }
-        if ["traceparent", "tracestate", "baggage"]
-            .iter()
-            .any(|k| r.get(k).is_some())
-        {
+        if trace::RAW_FIELDS.iter().any(|k| r.get(k).is_some()) {
             bad("raw trace propagation headers must not be persisted".into());
         }
-        if ["trace_id", "span_id", "parent_span_id", "trace_flags"]
-            .iter()
-            .any(|k| r.get(k).is_some())
+        // Telemetry requires trace_flags; attempt ledgers read an absent value as 00.
+        let parent = &r["parent_span_id"];
+        if trace::PERSISTED_FIELDS.iter().any(|k| r.get(k).is_some())
+            && !trace::persisted_valid(
+                r["trace_id"].text(),
+                r["span_id"].text(),
+                (*parent != V::Null).then(|| parent.text().unwrap_or_default()),
+                r["trace_flags"].text(),
+            )
         {
-            let hex = |k: &str, n: usize, nonzero: bool| {
-                r[k].text().is_some_and(|s| {
-                    s.len() == n
-                        && s.bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                        && (!nonzero || s.bytes().any(|b| b != b'0'))
-                })
-            };
-            if !(hex("trace_id", 32, true)
-                && hex("span_id", 16, true)
-                && hex("trace_flags", 2, false)
-                && (r["parent_span_id"] == V::Null || hex("parent_span_id", 16, true)))
-            {
-                bad("invalid persisted trace context".into());
-            }
+            bad("invalid persisted trace context".into());
         }
         let id = text(&r, "event_id");
         if id.is_empty() {

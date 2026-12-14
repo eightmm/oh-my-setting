@@ -90,14 +90,15 @@ pub fn agent() -> String {
 }
 
 pub fn trace(row: &mut Value, previous: Option<&Value>) -> Result<()> {
-    fn nonzero(raw: &str, size: usize) -> bool {
-        json::hex(raw, size) && raw.bytes().any(|b| b != b'0')
-    }
+    use oms_context::trace;
+    // Inheritance treats a present non-text parent_span_id, including null, as invalid.
     let persisted = previous.filter(|r| {
-        nonzero(r.text("trace_id"), 32)
-            && nonzero(r.text("span_id"), 16)
-            && (r.opt("trace_flags").is_none() || json::hex(r.text("trace_flags"), 2))
-            && (r.opt("parent_span_id").is_none() || nonzero(r.text("parent_span_id"), 16))
+        trace::persisted_valid(
+            Some(r.text("trace_id")),
+            Some(r.text("span_id")),
+            r.opt("parent_span_id").map(|v| v.str().unwrap_or_default()),
+            r.opt("trace_flags").map_or(Some("00"), |v| v.str().ok()),
+        )
     });
     let (id, parent, flags) = if let Some(old) = persisted {
         (
@@ -110,17 +111,14 @@ pub fn trace(row: &mut Value, previous: Option<&Value>) -> Result<()> {
         )
     } else {
         let raw = std::env::var("OMS_TRACEPARENT").unwrap_or_default();
-        let parts: Vec<_> = raw.split('-').collect();
-        if parts.len() != 4
-            || !json::hex(parts[0], 2)
-            || parts[0] == "ff"
-            || !nonzero(parts[1], 32)
-            || !nonzero(parts[2], 16)
-            || !json::hex(parts[3], 2)
-        {
+        let Some(parent) = trace::parse_traceparent(&raw) else {
             return Ok(());
-        }
-        (parts[1].into(), parts[2].into(), parts[3].into())
+        };
+        (
+            parent.trace_id.into(),
+            parent.parent_id.into(),
+            parent.trace_flags.into(),
+        )
     };
     row.set("trace_id", string(id))?;
     row.set("span_id", string(&random_id("")?[..16]))?;
@@ -393,5 +391,43 @@ pub fn display(value: &Value) -> String {
         Value::String(_) => value.str().unwrap_or("").into(),
         _ => String::from_utf8(json::default_bytes(value, false).unwrap_or_default())
             .unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_inherits_only_valid_stored_fields() {
+        // Invalid rows may fall back to OMS_TRACEPARENT. Keep this fixture distinct.
+        let mut id = "1".repeat(32);
+        let span = "2".repeat(16);
+        let raw = std::env::var("OMS_TRACEPARENT").unwrap_or_default();
+        if oms_context::trace::parse_traceparent(&raw).is_some_and(|parent| parent.trace_id == id) {
+            id = "4".repeat(32);
+        }
+        let base = object([("trace_id", string(&id)), ("span_id", string(&span))]);
+        for (key, value, valid) in [
+            ("parent_span_id", None, true),
+            ("parent_span_id", Some(string("3".repeat(16))), true),
+            ("trace_flags", Some(string("01")), true),
+            ("trace_id", Some(string("A".repeat(32))), false),
+            ("trace_id", Some(string("0".repeat(32))), false),
+            ("span_id", Some(string("0".repeat(16))), false),
+            ("parent_span_id", Some(string("0".repeat(16))), false),
+            ("parent_span_id", Some(Value::Null), false),
+            ("trace_flags", Some(string("0F")), false),
+        ] {
+            let mut previous = base.clone();
+            if let Some(value) = value {
+                previous.set(key, value).unwrap();
+            }
+            let mut row = object([]);
+            trace(&mut row, Some(&previous)).unwrap();
+            let inherited = row.text("trace_id") == previous.text("trace_id")
+                && row.text("parent_span_id") == previous.text("span_id");
+            assert_eq!(inherited, valid, "{key}");
+        }
     }
 }

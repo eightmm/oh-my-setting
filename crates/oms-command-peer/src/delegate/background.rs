@@ -266,6 +266,9 @@ pub(crate) fn run(argv: &[OsString], ctx: &Context<'_>) -> Result<Output> {
         }
         return inspect(&repo, &op, &id, &args, ctx);
     }
+    if crate::providers::acp_selected(&target.provider)? {
+        return fail("ACP transport is read-only");
+    }
     let meta = json!({"schema":1,"operation":op,"kind":"delegate","targets":[target.provider],
         "started_at":now(),"session":owner,"digest":pin,"answer_storage":"operation","cancellation_supported":true});
     let submitter = format!("{}\n", std::process::id()).into_bytes();

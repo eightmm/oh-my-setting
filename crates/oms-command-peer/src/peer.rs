@@ -814,6 +814,17 @@ fn call_round(
         .executor
         .council_parallelism()
         .clamp(1, COUNCIL_CONCURRENCY);
+    // Linux ACP owns its duplex child directly. A threaded round cannot
+    // establish exclusive subreaper ownership for that call.
+    #[cfg(target_os = "linux")]
+    let parallelism = if routes
+        .iter()
+        .any(|r| providers::acp_selected(&r.provider).unwrap_or(false))
+    {
+        1
+    } else {
+        parallelism
+    };
     for (targets, routes) in targets.chunks(parallelism).zip(routes.chunks(parallelism)) {
         crate::check(context.interrupted)?;
         if targets.len() == 1 {
@@ -909,17 +920,13 @@ struct ConsultExecution<'a> {
     observed: std::sync::Mutex<Option<ConsultLaunch>>,
 }
 
-impl process::Executor for ConsultExecution<'_> {
-    fn execute_provider(
+impl ConsultExecution<'_> {
+    fn observe(
         &self,
-        request: process::Invocation,
         identity: &oms_command_telemetry::store::usage::Identity,
-        direct: bool,
+        result: &Result<process::Completed>,
         interrupted: &AtomicBool,
-    ) -> Result<process::Completed> {
-        let result = self
-            .executor
-            .execute_provider(request, identity, direct, interrupted);
+    ) {
         let mut observed = self.observed.lock().unwrap();
         // A later overflow attempt cannot prove what happened in an earlier
         // unsupervised one under the same grant charge.
@@ -947,6 +954,33 @@ impl process::Executor for ConsultExecution<'_> {
                     }),
             );
         }
+    }
+}
+
+impl process::Executor for ConsultExecution<'_> {
+    fn execute_provider(
+        &self,
+        request: process::Invocation,
+        identity: &oms_command_telemetry::store::usage::Identity,
+        direct: bool,
+        interrupted: &AtomicBool,
+    ) -> Result<process::Completed> {
+        let result = self
+            .executor
+            .execute_provider(request, identity, direct, interrupted);
+        self.observe(identity, &result, interrupted);
+        result
+    }
+
+    fn execute_acp(
+        &self,
+        request: process::Invocation,
+        binding: crate::acp::LaunchBinding<'_>,
+        interrupted: &AtomicBool,
+    ) -> Result<process::Completed> {
+        let identity = binding.identity().clone();
+        let result = self.executor.execute_acp(request, binding, interrupted);
+        self.observe(&identity, &result, interrupted);
         result
     }
 
@@ -1141,6 +1175,8 @@ pub(crate) fn call_route(
     )?;
     apply_target_explicitness(&mut route, args);
     if !dry(args, tool) && !args.has("export-only") {
+        providers::acp_route(&route, args.has("_lead-write"), output_mode(args))?;
+        providers::distinct_fallback(&route, args.get("fallback-model"))?;
         if matches!(output_mode(args), providers::OutputMode::Native) {
             providers::require_native_output(&route.provider)?;
         }

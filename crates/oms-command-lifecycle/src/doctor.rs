@@ -956,6 +956,37 @@ fn providers(paths: &Paths, options: &Options) -> Result<crate::Output> {
     }
     r::json(&table)
 }
+const ACP_BOUND: Duration = Duration::from_secs(20);
+/// Only CLIs that ship their own ACP stdio server; third-party adapters are never launched.
+/// Returns the canonical provider id (`agy` is accepted as elsewhere), binary and arguments.
+fn acp_command(provider: &str) -> Result<(&'static str, &'static str, &'static [&'static str])> {
+    match provider {
+        "antigravity" | "agy" => Ok((
+            "antigravity",
+            "agy",
+            &["acp", "--stdio", "--disable-telemetry"],
+        )),
+        // Documented by the Gemini CLI ACP guide; not yet verified by OMS.
+        "gemini" => Ok(("gemini", "gemini", &["--acp"])),
+        "codex" | "claude" | "pi" => r::fail(format!(
+            "{provider} ships no native ACP server; third-party adapters are not launched"
+        )),
+        _ => r::fail("--acp-probe supports antigravity or gemini"),
+    }
+}
+fn acp_probe(paths: &Paths, options: &Options, flag: &AtomicBool) -> Result<crate::Output> {
+    let (provider, binary, args) = acp_command(options.get("--acp-probe").unwrap_or_default())?;
+    let program = r::find(binary, &paths.cwd)
+        .ok_or_else(|| r::Error(2, format!("{binary} is not installed on PATH")))?;
+    let scratch = r::Scratch::new()?;
+    let result = crate::mcp_probe::acp_initialize(&program, args, &scratch.0, ACP_BOUND, flag)?;
+    r::json(&json!({
+        "schema":1,"kind":"oms-doctor-acp-probe","provider":provider,
+        "command":std::iter::once(binary).chain(args.iter().copied()).collect::<Vec<_>>(),
+        "requests":["initialize"],"bound_seconds":ACP_BOUND.as_secs(),
+        "protocolVersion":result["protocolVersion"],"reported":result["reported"],
+    }))
+}
 fn tool_lock(paths: &Paths) -> Result<Vec<Value>> {
     let explicit = std::env::var_os("OH_MY_SETTING_TOOL_LOCK").map(PathBuf::from);
     let path = explicit
@@ -2157,6 +2188,9 @@ pub(crate) fn run(
             return crate::adapter_conformance::run(paths, options, flag);
         }
         return providers(paths, options);
+    }
+    if options.has("--acp-probe") {
+        return acp_probe(paths, options, flag);
     }
     if options.has("--repair") {
         r::child_guard()?;
@@ -3421,5 +3455,302 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "mode {mode} failed");
         }
+    }
+
+    /// Its stdin conversation runs as a bash job-control job with its own process group, so the
+    /// probe's group kill spares it and it records every line it receives until EOF.
+    fn fake_acp_agent(dir: &Path, name: &str, reply: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join(name);
+        let body = if reply.is_empty() {
+            "#!/bin/sh\nexec sleep 30\n".to_owned()
+        } else {
+            concat!(
+                "#!/bin/bash\n",
+                "here=${0%/*}\n",
+                "printf '%s\\n' \"$PWD\" > \"$here/cwd.txt\"\n",
+                "cd \"$here\" || exit 3\n",
+                "printf '%s\\n' \"$*\" > args.txt\n",
+                "env > env.txt\n",
+                "exec 3<&0\n",
+                "set -m\n",
+                "{\n",
+                "  IFS= read -r line || exit 3\n",
+                "  printf '%s\\n' \"$line\" >> sent.txt\n",
+                "  printf '%s\\n' 'not json' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}' ",
+                "'{\"jsonrpc\":\"2.0\",\"id\":\"c1\",\"method\":\"fs/read_text_file\",\"params\":{}}' ",
+                "'{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}'\n",
+                "  echo 'account detail' >&2\n",
+                "  printf '%s\\n' 'REPLY'\n",
+                "  while IFS= read -r line; do printf '%s\\n' \"$line\" >> sent.txt; done\n",
+                "  : > done\n",
+                "} <&3 &\n",
+                "wait\n",
+            )
+            .replace("REPLY", reply)
+        };
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// Every line the probe sent, read once the fake agent's recorder has seen EOF.
+    fn acp_recorded(dir: &Path) -> Vec<Value> {
+        let started = Instant::now();
+        while !dir.join("done").exists() {
+            assert!(started.elapsed() < Duration::from_secs(10), "no EOF");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = fs::read_to_string(dir.join("sent.txt")).unwrap();
+        let sent = sent
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>();
+        let refuse = |id: Value| json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}});
+        // ACP defines no ping, so it is refused like any other agent request.
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!(sent[0]["method"], "initialize");
+        assert_eq!(sent[1..], [refuse(json!("c1")), refuse(json!(7))]);
+        sent
+    }
+
+    #[test]
+    fn acp_probe_sends_only_initialize_and_bounds_the_agent() {
+        let ok = |args: &[&str]| {
+            crate::cli::parse("doctor", &args.iter().map(Into::into).collect::<Vec<_>>()).is_ok()
+        };
+        assert!(ok(&["--acp-probe", "antigravity", "--json"]));
+        assert!(!ok(&["--acp-probe", "agy", "--mcp"]));
+        assert!(!ok(&["--acp-probe", "agy", "--live-models"]));
+        assert!(!ok(&["--acp-probe", "agy", "--repo", "."]));
+        for provider in ["codex", "claude", "pi", "codex-acp"] {
+            assert!(acp_command(provider).is_err(), "{provider}");
+        }
+        let agy = (
+            "antigravity",
+            "agy",
+            &["acp", "--stdio", "--disable-telemetry"][..],
+        );
+        assert_eq!(acp_command("antigravity").unwrap(), agy);
+        assert_eq!(acp_command("agy").unwrap(), agy);
+        assert_eq!(
+            acp_command("gemini").unwrap(),
+            ("gemini", "gemini", &["--acp"][..])
+        );
+
+        let scratch = r::Scratch::new().unwrap();
+        let fixture = |name: &str, reply: &str| {
+            let dir = scratch.0.join(name);
+            fs::create_dir(&dir).unwrap();
+            let script = fake_acp_agent(&dir, "agent", reply);
+            let argv = std::iter::once(script.to_str().unwrap())
+                .chain(agy.2.iter().copied())
+                .collect::<Vec<_>>();
+            let started = Instant::now();
+            // bash reads the script as data, so a fork elsewhere in this process cannot make it busy.
+            let out = crate::mcp_probe::acp_initialize(
+                Path::new("/bin/bash"),
+                &argv,
+                &dir,
+                Duration::from_secs(if reply.is_empty() { 1 } else { 30 }),
+                &AtomicBool::new(false),
+            );
+            let elapsed = started.elapsed();
+            if !reply.is_empty() {
+                acp_recorded(&dir);
+            }
+            (dir, out, elapsed)
+        };
+
+        let (dir, out, _) = fixture(
+            "ok",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"_meta":{"data":true}},"authMethods":[{"id":"fixture-login","name":"Fixture","args":["private"]}],"agentInfo":{"name":"fixture-agent","version":"9","_meta":{"data":true}}}}"#,
+        );
+        assert_eq!(
+            out.unwrap(),
+            json!({"protocolVersion":1,"reported":{"agentCapabilities":{"loadSession":true},"authMethods":[{"id":"fixture-login","name":"Fixture"}],"agentInfo":{"name":"fixture-agent","version":"9"}}})
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("args.txt")).unwrap(),
+            "acp --stdio --disable-telemetry\n"
+        );
+        let sent = acp_recorded(&dir);
+        assert_eq!(sent[0]["params"]["protocolVersion"], 1);
+        assert_eq!(
+            sent[0]["params"]["clientCapabilities"],
+            json!({"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false})
+        );
+        let allowed = [
+            "HOME",
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "PWD",
+            "OLDPWD",
+            "SHLVL",
+            "_",
+        ];
+        for line in fs::read_to_string(dir.join("env.txt")).unwrap().lines() {
+            let key = line.split('=').next().unwrap();
+            assert!(allowed.contains(&key), "forwarded {key}");
+        }
+
+        let (_, out, _) = fixture(
+            "bare",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+        );
+        assert_eq!(
+            out.unwrap(),
+            json!({"protocolVersion":1,"reported":{"agentCapabilities":null,"authMethods":null,"agentInfo":null}})
+        );
+        for (name, response) in [
+            ("no_rpc", r#"{"id":1,"result":{"protocolVersion":1}}"#),
+            (
+                "wrong_rpc",
+                r#"{"jsonrpc":"1.0","id":1,"result":{"protocolVersion":1}}"#,
+            ),
+            (
+                "no_version",
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"invalid"}}}"#,
+            ),
+        ] {
+            assert!(fixture(name, response).1.is_err(), "{name}");
+        }
+        let (_, out, _) = fixture(
+            "version",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2}}"#,
+        );
+        assert!(out.unwrap_err().1.contains("protocol version 2"));
+        let (_, out, _) = fixture(
+            "rejected",
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"account detail"}}"#,
+        );
+        let err = out.unwrap_err();
+        assert!(
+            err.1.contains("rejected") && !err.1.contains("account"),
+            "{err:?}"
+        );
+        let (_, out, elapsed) = fixture("hung", "");
+        assert_eq!(out.unwrap_err().0, 124);
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    }
+
+    #[test]
+    fn acp_probe_doctor_surface_prints_the_canonical_envelope() {
+        if let Some(bin) = std::env::var_os("OMS_DOCTOR_ACP_PROBE_TEST") {
+            let bin = PathBuf::from(bin);
+            // PATH holds only the fixture and system directories, so a real agy never runs.
+            assert_eq!(r::find("agy", &bin), Some(bin.join("agy")));
+            let args = ["--acp-probe", "agy", "--json"].map(std::ffi::OsString::from);
+            let out = crate::run_with_source("doctor", &args, &bin, &bin, &AtomicBool::new(false));
+            assert_eq!(out.0, 0, "{}", String::from_utf8_lossy(&out.2));
+            let row = r::parse(&out.1).unwrap();
+            for (key, want) in [
+                ("schema", json!(1)),
+                ("kind", json!("oms-doctor-acp-probe")),
+                ("provider", json!("antigravity")),
+                (
+                    "command",
+                    json!(["agy", "acp", "--stdio", "--disable-telemetry"]),
+                ),
+                ("requests", json!(["initialize"])),
+                ("protocolVersion", json!(1)),
+                (
+                    "reported",
+                    json!({"agentCapabilities":null,"authMethods":null,"agentInfo":{"name":"fixture-agent","version":"9"}}),
+                ),
+            ] {
+                assert_eq!(row[key], want, "{key}");
+            }
+            fs::write(bin.join("child-ran"), "").unwrap();
+            return;
+        }
+        let scratch = r::Scratch::new().unwrap();
+        let bin = scratch.0.join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(scratch.0.join("home")).unwrap();
+        fake_acp_agent(
+            &bin,
+            "agy",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"fixture-agent","version":"9"}}}"#,
+        );
+        let mut path = bin.clone().into_os_string();
+        path.push(":/usr/bin:/bin");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "doctor::tests::acp_probe_doctor_surface_prints_the_canonical_envelope",
+            "--nocapture",
+        ]);
+        for (key, _) in std::env::vars_os() {
+            if key.to_str().is_some_and(|k| k.starts_with("OMS_")) {
+                child.env_remove(key);
+            }
+        }
+        let out = child
+            .env("OMS_DOCTOR_ACP_PROBE_TEST", &bin)
+            .env("PATH", path)
+            .env("HOME", scratch.0.join("home"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(bin.join("child-ran").exists(), "child test did not run");
+        acp_recorded(&bin);
+        let cwd = fs::read_to_string(bin.join("cwd.txt")).unwrap();
+        assert!(
+            cwd.contains("/oms-lifecycle-") && !Path::new(cwd.trim()).starts_with(&scratch.0),
+            "{cwd}"
+        );
+    }
+
+    #[test]
+    fn mcp_probe_answers_ping_with_an_empty_result() {
+        let scratch = r::Scratch::new().unwrap();
+        let script = scratch.0.join("server.sh");
+        fs::write(
+            &script,
+            concat!(
+                "IFS= read -r line || exit 3\n",
+                "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}' ",
+                "'{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"roots/list\"}'\n",
+                "IFS= read -r line || exit 3\n",
+                "printf '%s\\n' \"$line\" > answers.txt\n",
+                "IFS= read -r line || exit 3\n",
+                "printf '%s\\n' \"$line\" >> answers.txt\n",
+                "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\n",
+                "IFS= read -r line && IFS= read -r line || exit 3\n",
+                "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"fixture\"}]}}'\n",
+                "while IFS= read -r line; do :; done\n",
+            ),
+        )
+        .unwrap();
+        let spec = json!({"command":"/bin/sh","args":[script]});
+        let tools = crate::mcp_probe::run(&spec, &scratch.0, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            tools.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["fixture"]
+        );
+        let answers = fs::read_to_string(scratch.0.join("answers.txt")).unwrap();
+        let answers = answers
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            answers,
+            [
+                json!({"jsonrpc":"2.0","id":"p1","result":{}}),
+                json!({"jsonrpc":"2.0","id":5,"error":{"code":-32601,"message":"Method not found"}}),
+            ]
+        );
     }
 }

@@ -1,6 +1,7 @@
 # 후속 연구: 구현 경계와 검증 계약
 
 **상태: DESIGN ONLY — 아래 기능은 이 문서로 구현되거나 활성화되지 않는다.**
+예외로 RF-02는 첫 범위만 구현됐다(5절의 구현 상태).
 조사일은 2026-11-17, OMS 코드 기준은
 `3cdd3e74f22d286d4a779013f62c11ee537e9ecf`다. `RF-*`는 제안 PR 단위이며
 필드와 API 이름도 설계상의 이름이다. 현재 사용할 수 있는 명령이나 설정으로
@@ -99,6 +100,34 @@ SDK 채널을 쓸 경우 producer가 consumer보다 빨라도 모든 내부 queu
   새 mode에서만 필요한 fixture를 가까운 supervisor/peer suite에 추가한다.
 
 ## 5. RF-02 — 선택적 ACP v1 provider 하나
+
+**구현 상태 (2026-12-14):** 첫 범위만 구현됐다. `OMS_PROVIDER_ACP=antigravity`를
+명시하면 Antigravity read 호출이 CLI print 경로 대신 `agy acp --stdio --sandbox
+--disable-telemetry` stdio session 하나와 text prompt 하나로 실행된다
+([acp.rs](../crates/oms-command-peer/src/acp.rs) 순수 상태 기계,
+[services_acp.rs](../crates/oms/src/services_acp.rs) host driver, Team request와 같은
+supervisor duplex loop). 읽기 호출은 일회용 worktree로 프로젝트 변경을 격리한다.
+모드 검사는 추가 보호 수단이다. `default`는 agy 1.5.30이 보고한 승인 요청 모드다.
+`session/new`가 다른 모드를 보고하면 `session/set_mode`로 `default` 전환에 성공한 뒤에만
+prompt를 보낸다. 현재 모드를 읽을 수 없거나 전환이 불가능하면 prompt를 보내지 않는다.
+`modes`가 생략되면 전환 없이 진행하며 권한 검사는 그대로 적용한다. Turn 도중
+`current_mode_update`가 다른 모드나 판독 불가한 값을 보고하면 취소한다. 권한 요청에는
+모호하지 않은 `reject_once`만 선택하며 없으면 취소한다. 모드 이름이나 option 문구로
+권한을 부여하지 않는다. 성공하려면 `end_turn`, 입력 전달, 출력 EOF와 정리 완료가 모두
+확인돼야 한다.
+
+성공한 답의 Diagnostics에도 `protocolVersion`, agent가 보고한 capability 이름 요약,
+ACP `sessionId`의 해시 앞부분과 모드를 기록한다. 요약에서 capability 값과 `_meta`를
+제외하며 민감정보 검사로 일부 진단이 가려질 수 있다. 공유 전에는 agent가 제공한
+문구를 검토한다. OMS가 이 경로에서 호출별 사용량을 확인할 수 없어 receipt는
+`unknown`으로 남는다. `cumulative.session_id`는 누적 사용량의 차분 계산에 쓰는 키라
+ACP session ID를 그 필드에 저장하지 않는다.
+
+Write, session resume, model·effort 선택(ACP `configOptions` 값과 OMS selector의 대응이
+미검증), typed native 출력과 Team channel은 실행 전에 거절한다. 지원 대상은
+Antigravity의 stdio뿐이다. 자식 프로세스를 시작한 뒤 `initialize`에서 v1에 합의하지
+못하면 session과 prompt 없이 종료한다. HTTP transport는 지원하지 않는다.
+설치된 agy의 실제 종료·응답 동작은 별도 live smoke가 판정한다.
 
 ### 제안 계약
 

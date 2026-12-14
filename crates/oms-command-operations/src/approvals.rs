@@ -4,6 +4,7 @@ use crate::projection::{self, identity};
 use crate::storage::{self, append_row, approval_path, read_rows};
 use crate::value::{V, add, obj};
 use crate::{Result, checkpoint, digest, line, now, now_seconds, print_json, safe, stamp_at, uuid};
+use oms_context::trace;
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -125,19 +126,12 @@ pub fn approval_projection(rows: &[V], repo: &Path) -> Result<Vec<V>> {
         if !state.text().is_some_and(self::state) {
             return Err(format!("approval row {number} has invalid state"));
         }
-        if ["trace_id", "span_id", "parent_span_id", "trace_flags"]
-            .iter()
-            .any(|s| row.has(s))
-            && !storage::trace_valid(row)
-        {
+        if trace::PERSISTED_FIELDS.iter().any(|s| row.has(s)) && !storage::trace_valid(row) {
             return Err(format!(
                 "approval row {number} has invalid persisted trace context"
             ));
         }
-        if ["traceparent", "tracestate", "baggage"]
-            .iter()
-            .any(|s| row.has(s))
-        {
+        if trace::RAW_FIELDS.iter().any(|s| row.has(s)) {
             return Err(format!(
                 "approval row {number} stores forbidden raw trace context"
             ));
@@ -186,9 +180,7 @@ pub fn approval_projection(rows: &[V], repo: &Path) -> Result<Vec<V>> {
             if values.get("base_sha").truth() && !git_id(&values.get("base_sha").py()) {
                 return Err(format!("approval row {number} has invalid base_sha"));
             }
-            if values.get("patch_sha").truth()
-                && !projection::hex(values.get("patch_sha"), 64, false)
-            {
+            if values.get("patch_sha").truth() && !projection::hex(values.get("patch_sha"), 64) {
                 return Err(format!("approval row {number} has invalid patch_sha"));
             }
             let parameters = row.default("parameters", obj([]));
@@ -302,7 +294,7 @@ pub fn approval_projection(rows: &[V], repo: &Path) -> Result<Vec<V>> {
     Ok(projected)
 }
 fn git_id(s: &str) -> bool {
-    (40..=64).contains(&s.len()) && projection::hex(&V::from(s), s.len(), false)
+    (40..=64).contains(&s.len()) && projection::hex(&V::from(s), s.len())
 }
 pub fn approval_effective_state(row: &V, at: Option<f64>) -> Result<String> {
     let state = row.get("state").or("unknown").py();
@@ -632,7 +624,7 @@ fn request(
         return Err("base-sha must be a Git object id".into());
     }
     let patch = args.string("patch-sha");
-    if !patch.is_empty() && !projection::hex(&V::from(patch.clone()), 64, false) {
+    if !patch.is_empty() && !projection::hex(&V::from(patch.clone()), 64) {
         return Err("patch-sha must be 64 lowercase hex characters".into());
     }
     values.set("base_sha", base);

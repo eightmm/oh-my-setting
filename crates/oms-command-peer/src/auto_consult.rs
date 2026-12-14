@@ -1326,7 +1326,7 @@ pub(crate) fn can_extend(repo: &Path, first: &str, second: &str) -> Result<bool>
             t.split(':')
                 .next()
                 .is_some_and(|p| p != first && p != second)
-                && background::billing(grant.limits, t).is_ok()
+                && background::preflight(grant.limits, t).is_ok()
         }))
 }
 
@@ -1554,6 +1554,7 @@ fn automatic(
             t.split(':')
                 .next()
                 .is_some_and(|p| p != responder && (helper == "auto" || p == helper))
+                && background::preflight(grant.limits, t).is_ok()
         }) {
             return fail("select a different helper in the project grant");
         }
@@ -1636,7 +1637,7 @@ fn automatic(
         }
         if args.has("async") {
             if background::queued(call) {
-                background::billing(grant.limits, &call.target)?;
+                background::preflight(grant.limits, &call.target)?;
                 // A previous host may have exited after the durable charge,
                 // before handing off. The runner consumes the brief once.
                 context.executor.detach_consultation(repo, &grant.id, id)?;
@@ -1652,7 +1653,7 @@ fn automatic(
     if grant.calls.iter().any(|c| c.fingerprint == fingerprint) {
         return fail("this consultation already has a request id");
     }
-    background::billing(grant.limits, &target)?;
+    background::preflight(grant.limits, &target)?;
     let parent = origin.and_then(|o| background::root(&grant, o.root_attempt_id));
     let commit = if let Some(parent) = parent.filter(|_| grant.limits.committed_only) {
         Some(

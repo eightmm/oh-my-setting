@@ -4,7 +4,7 @@
 2026-11-23 main `051fd3ea`에서 다시 대조해 AH-05의 `tool_guard` 행과 AH-09의 MCP Room
 경로를 정정했다.
 상태: **명세 전용; 아래 패킷은 미구현·미측정**. 예외로 AH-05 1단계의 표 행은
-main `18920ced`의 `tool_guard`로 존재한다.
+main `18920ced`의 `tool_guard`로 존재하고, AH-04는 첫 범위만 구현됐다(6절).
 관련: [provider capability 표](../config/provider-capabilities.json),
 [provider routing과 custom adapter](../custom-skills/oms-agent-harness/references/provider-routing.md),
 [Team provider adapters](TEAM-ORCHESTRATION-ADAPTERS.md),
@@ -151,8 +151,18 @@ adapter golden contract는 수정 없이 통과한다.
 
 ## 6. AH-04 — ACP v1 client 하나 (조건부, RF-02 활성화)
 
-[RF-02](RESEARCH-FOLLOWUPS.md)의 계약을 그대로 사용한다. 이 패킷이 더하는 것은 대상
+[RF-02](RESEARCH-FOLLOWUPS.md#5-rf-02--선택적-acp-v1-provider-하나)의 계약을 그대로 사용한다. 이 패킷이 더하는 것은 대상
 선정과, RF-02 작성 이후 달라진 protocol 상태의 반영이다.
+
+**구현 상태 (2026-12-14):** 대상은 Antigravity(agy 1.5.30 `initialize` 응답 기준)이고
+workflow는 opt-in `OMS_PROVIDER_ACP`의 read-only `peer-ask` 호출이다. 새 session 하나,
+prompt 하나, Team request와 같은 Reactor duplex 경로로 구현했고 SDK crate는 쓰지 않았다.
+agy가 `sessionCapabilities.resume`을 광고해도 재개, write, model·effort 선택은 실행 전에
+거절한다. 자식 프로세스를 시작한 뒤 `initialize`에서 v1에 합의하지 못하면 session과
+prompt 없이 종료한다. HTTP transport는 지원하지 않는다. 읽기 호출은 일회용 worktree로
+격리한다. agy가 다른 모드를 보고하면 `session/set_mode`를 통해 승인 요청 모드
+`default`로 전환한 뒤에만 prompt를 보낸다. 모드 정보가 없어도 권한 검사는 유지한다.
+진단에서 세션을 구분할 때는 ID의 해시 앞부분만 사용한다. AH-01 등급은 유지한다.
 
 - 대상은 현재 `exec-only`이면서 ACP agent 표면을 제공하는 CLI 하나로 정한다.
   선정 근거는 설치된 version의 `initialize` 응답이며 online 목록이 아니다.

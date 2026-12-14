@@ -55,9 +55,14 @@ fn make_secrets(entries: &[(&str, &str)]) -> SecretStore {
     store
 }
 
-fn assert_curl_spy_clean(redacted: &[&str]) {
+fn curl_spy_log() -> String {
     let argv_log_path = std::env::var("OMS_TEST_CURL_LOG").expect("curl log env");
-    let logged = fs::read_to_string(argv_log_path).expect("read curl argv log");
+    fs::read_to_string(argv_log_path).expect("read curl argv log")
+}
+
+/// Returns each call's target URL so callers can assert which schemes were exercised.
+fn assert_curl_spy_clean(redacted: &[&str]) -> Vec<String> {
+    let logged = curl_spy_log();
     let call_count = logged.matches("CALL\n").count();
     assert!(call_count >= 1, "curl spy must observe child calls");
     assert_eq!(
@@ -69,6 +74,55 @@ fn assert_curl_spy_clean(redacted: &[&str]) {
     for secret in redacted {
         assert!(!logged.contains(secret), "secret leaked into curl argv");
     }
+    let mut urls = Vec::new();
+    for call in logged.split("CALL\n").skip(1) {
+        let url = call
+            .rsplit_once("ARG:--\nARG:")
+            .map(|(_, rest)| rest.trim_end_matches('\n'))
+            .expect("curl call ends with -- URL");
+        let loopback_http = !url.starts_with("https://");
+        let proto = if loopback_http {
+            assert!(
+                ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+                    .iter()
+                    .any(|p| url.starts_with(p)),
+                "curl ran for a non-loopback http URL: {url}"
+            );
+            "=http"
+        } else {
+            "=https"
+        };
+        assert_eq!(call.matches("ARG:--proto\n").count(), 1, "{call}");
+        assert!(
+            call.contains(&format!("ARG:--proto\nARG:{proto}\n")),
+            "curl call for {url} must pass --proto {proto}:\n{call}"
+        );
+        assert!(
+            call.contains("ARG:--tlsv1.2\n"),
+            "curl call for {url} must pass --tlsv1.2:\n{call}"
+        );
+        assert_eq!(
+            (
+                call.matches("ARG:--noproxy\n").count(),
+                call.contains("ARG:--noproxy\nARG:*\n")
+            ),
+            (usize::from(loopback_http), loopback_http),
+            "only loopback http calls may pass --noproxy '*' ({url}):\n{call}"
+        );
+        if let Some(rest) = url.strip_prefix("http://localhost:") {
+            let port = rest.split_once('/').unwrap().0;
+            assert!(
+                call.contains(&format!(
+                    "ARG:--resolve\nARG:localhost:{port}:127.0.0.1,[::1]\n"
+                )),
+                "localhost must resolve to loopback on both address families:\n{call}"
+            );
+        } else {
+            assert!(!call.contains("ARG:--resolve\n"), "{call}");
+        }
+        urls.push(url.to_owned());
+    }
+    urls
 }
 
 fn clean_child_cmd(cmd: &mut Command, home: &Path, path_env: &OsStr) {
@@ -284,6 +338,7 @@ fn shell_single_quote(p: &Path) -> String {
 #[derive(Clone, Debug)]
 struct RecordedGraphqlCall {
     auth_header: Option<String>,
+    host: Option<String>,
     body: Value,
 }
 
@@ -416,6 +471,7 @@ fn handle_fake_graphql_conn(stream: &mut TcpStream, state: &Arc<Mutex<FakeGraphq
     let headers_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let mut content_len = 0usize;
     let mut auth_header = None;
+    let mut host = None;
     let auth_name = concat!("author", "ization");
     for line in headers_str.split("\r\n").skip(1) {
         if let Some((k, v)) = line.split_once(':') {
@@ -423,6 +479,8 @@ fn handle_fake_graphql_conn(stream: &mut TcpStream, state: &Arc<Mutex<FakeGraphq
                 content_len = v.trim().parse().unwrap_or(0);
             } else if k.trim().eq_ignore_ascii_case(auth_name) {
                 auth_header = Some(v.trim().to_owned());
+            } else if k.trim().eq_ignore_ascii_case("host") {
+                host = Some(v.trim().to_owned());
             }
         }
     }
@@ -441,6 +499,7 @@ fn handle_fake_graphql_conn(stream: &mut TcpStream, state: &Arc<Mutex<FakeGraphq
         let mut st = state.lock().expect("lock fake state");
         st.calls.push(RecordedGraphqlCall {
             auth_header,
+            host,
             body: parsed.clone(),
         });
         if query_str.contains("agentSessionUpdate") {
@@ -1307,8 +1366,52 @@ fn reply_contract_inner(ws: &TempWorkspace) {
     assert_eq!(unknown_json["state"], "outcome_unknown");
     let derived_id = unknown_json["delivery_id"].as_str().unwrap().to_owned();
 
+    // 2b. An https endpoint reaches curl with `--proto =https --tlsv1.2` and keeps proxy support
+    //     (checked in step 6); non-loopback http endpoints are refused at startup before any curl
+    //     call.
+    let tls_res = oms_command_intake::post_json_bearer(
+        &EndpointUrl::parse(&format!("https://127.0.0.1:{closed_port}/graphql")).unwrap(),
+        &SecretValue::from_env(ENV_ACCESS_CRED).unwrap(),
+        &json!({ "query": "query { viewer { id } }" }),
+        Duration::from_secs(2),
+        &AtomicBool::new(false),
+    );
+    assert!(
+        matches!(tls_res, Err(TransportError::OutcomeUnknown(_))),
+        "{tls_res:?}"
+    );
+    let calls_before = curl_spy_log().matches("CALL\n").count();
+    for plain_url in [
+        "http://example.com/graphql",
+        "http://127.0.0.1.example.com/graphql",
+    ] {
+        let mut args = split_args(
+            "reply --source linear --room r1 --participant main --session sess-plain --kind thought",
+        );
+        args.extend(os_args(&[
+            "--repo",
+            ws.repo.to_str().unwrap(),
+            "--text-file",
+            clean_file.to_str().unwrap(),
+        ]));
+        let (code, out, err) = run_intake_subproc(
+            &ws.home,
+            &args,
+            &[(ENV_ACCESS_CRED, &acc_val), (ENV_LINEAR_API_URL, plain_url)],
+        );
+        assert_eq!(code, 2, "{plain_url}: {err}");
+        assert!(out.is_empty());
+        assert!(
+            err.contains("intake API URL over http is accepted only for loopback addresses"),
+            "{plain_url}: {err}"
+        );
+    }
+    assert_eq!(curl_spy_log().matches("CALL\n").count(), calls_before);
+
     // 3. Retry with identical inputs against live fake API -> query (absent) -> create -> confirmed!
-    let confirmed_json = run_reply_ok(&api.url(), "response", &clean_file, origin_mid);
+    let localhost = format!("localhost:{}", api.addr.port());
+    let local_url = format!("http://{localhost}/graphql");
+    let confirmed_json = run_reply_ok(&local_url, "response", &clean_file, origin_mid);
     assert_eq!(confirmed_json["state"], "confirmed");
     assert_eq!(confirmed_json["delivery_id"], derived_id);
     assert_eq!(
@@ -1317,6 +1420,11 @@ fn reply_contract_inner(ws: &TempWorkspace) {
     );
     let (calls, queries, creates) = api.snapshot();
     assert_eq!((queries, creates), (1, 1));
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.host.as_deref() == Some(localhost.as_str()))
+    );
     let expected_auth = format!("{}{acc_val}", concat!("Bear", "er "));
     assert!(
         calls
@@ -1391,8 +1499,12 @@ fn reply_contract_inner(ws: &TempWorkspace) {
             .contains("state=confirmed (replayed)")
     );
 
-    // 6. Verify child curl argv passed `-q` first and never held the access credential.
-    assert_curl_spy_clean(&[&acc_val]);
+    // 6. Verify child curl argv passed `-q` first, matched `--proto` to the URL scheme, set the
+    //    TLS floor, bypassed proxies only for loopback http and never held the access credential.
+    let urls = assert_curl_spy_clean(&[&acc_val]);
+    assert!(urls.contains(&local_url));
+    assert!(urls.iter().any(|u| u.starts_with("https://")), "{urls:?}");
+    assert!(urls.iter().any(|u| u.starts_with("http://")), "{urls:?}");
 
     // 7. Full CLI parser round-trip for `oms intake serve` (port 0) and `oms intake reply`.
     let cli_sig = runtime_sig_val();

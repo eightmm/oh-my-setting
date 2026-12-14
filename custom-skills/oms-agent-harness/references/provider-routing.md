@@ -203,6 +203,34 @@ through `peer-delegate`; the allowlist does not grant commit, push, landing, or
 publication authority. Unknown executables without the `oms-agent-adapter-`
 marker are never discovered.
 
+Antigravity can instead run read-only calls over Agent Client Protocol v1:
+
+```bash
+export OMS_PROVIDER_ACP=antigravity
+oms peer-ask --providers antigravity --model provider-default --prompt "..."
+```
+
+The native reactor owns one `agy acp --stdio --sandbox --disable-telemetry`
+session with one text prompt. If `initialize` reports a protocol version
+other than 1, the child gets no session or prompt. Only stdio is supported.
+Use `--model provider-default` because tiered roles resolve a model. The
+transport refuses writes, `OMS_RESUME_SESSION`, model or effort selection, a
+different `--fallback-model`, `--output-json` and Team channels before launch.
+Other providers named in `OMS_PROVIDER_ACP` cannot use this transport.
+Automatic grants skip ACP routes because they require pinned models. An
+incompatible write fails before it can reserve a background request ID.
+
+Read calls use a disposable worktree. When agy advertises another mode,
+OMS requires a successful `session/set_mode` to its asking mode `default`
+before prompting. If modes are unadvertised, worktree isolation and permission
+checks still apply. Leaving `default` mid-turn cancels the turn. OMS selects
+an unambiguous `reject_once` or cancels. Success requires `end_turn`, complete
+I/O and confirmed cleanup. Mode labels grant no authority.
+
+Check the answer's Diagnostics for the reported protocol version, capability
+names, session digest prefix and mode. Redaction can withhold details. Review
+agent-supplied text before sharing. Invocation usage stays `unknown`.
+
 If a provider is absent or an adapter violates this contract, preserve the
 typed failure. Do not silently route to another provider; choosing a different
 agent can change cost, policy, data exposure, and model-family independence.

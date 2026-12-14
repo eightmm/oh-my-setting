@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-pub(crate) const HELP: &str = "Usage: oms run capsule run [--note TEXT] [--config PATH]... [--output PATH]... [--seed N]... [--data NAME]... [--metrics PATH] [--no-ledger] [--ledger PATH] -- COMMAND...\n       oms run capsule list [N] [--json]\n       oms run capsule show|reproduce|verify ID\n       oms run capsule whence FILE\nCapsules are local provenance, never reproduction evidence. Commands execute once.\n";
+pub(crate) const HELP: &str = "Usage: oms run capsule run [--note TEXT] [--config PATH]... [--output PATH]... [--seed N]... [--data NAME]... [--metrics PATH] [--no-ledger] [--ledger PATH] -- COMMAND...\n       oms run capsule list [N] [--json]\n       oms run capsule show ID [--ro-crate]\n       oms run capsule reproduce|verify ID\n       oms run capsule whence FILE\nCapsules are local provenance, never reproduction evidence. Commands execute once.\n--ro-crate prints RO-Crate 1.3 metadata (Process Run Crate 0.6 when the executable and exit code are recorded). Save it as ro-crate-metadata.json in the bundle directory (.oms/runs/ID/ by default).\n";
 
 pub(crate) fn directory(ctx: &Context<'_>) -> std::path::PathBuf {
     std::env::var_os("OMS_RUNS_DIR")
@@ -319,11 +319,15 @@ pub(crate) fn run(
         &[
             "note", "config", "output", "seed", "data", "metrics", "ledger",
         ],
-        &["no-ledger", "json"],
+        &["no-ledger", "json", "ro-crate"],
     )?;
     if opts.flag("help") {
         return Ok(success(HELP));
     }
+    require(
+        !opts.flag("ro-crate") || action == "show",
+        "--ro-crate applies only to show",
+    )?;
     if action == "run" {
         require(opts.pos.is_empty(), "run takes options before --")?;
         let command = split
@@ -592,8 +596,19 @@ pub(crate) fn run(
         }
         "show" | "verify" | "reproduce" => {
             require(opts.pos.len() == 1, "action requires one capsule id")?;
-            let (capsule, _) = load(ctx, &opts.pos[0])?;
+            let (capsule, digest) = load(ctx, &opts.pos[0])?;
             match action {
+                "show" if opts.flag("ro-crate") => {
+                    let bundle = directory(ctx).join(&opts.pos[0]);
+                    let files = BUNDLE_FILES
+                        .iter()
+                        .filter_map(|&(name, ..)| {
+                            let meta = bundle.join(name).symlink_metadata().ok()?;
+                            meta.is_file().then_some((name, meta.len()))
+                        })
+                        .collect::<Vec<_>>();
+                    json_output(0, &ro_crate(&capsule, &digest, &files)?)
+                }
                 "show" => json_output(0, &capsule),
                 "verify" => {
                     let (current, _) = git(ctx)?;
@@ -969,4 +984,633 @@ fn reproduce(ctx: &Context<'_>, cap: &Value) -> Result<String> {
     );
     out.push('\n');
     Ok(out)
+}
+
+// Process Run Crate 0.6 extends RO-Crate 1.3, so the base spec follows the profile.
+const RO_CRATE_CONTEXT: &str = "https://w3id.org/ro/crate/1.3/context";
+const RO_CRATE_SPEC: &str = "https://w3id.org/ro/crate/1.3";
+const PROCESS_RUN_CRATE: &str = "https://w3id.org/ro/wfrun/process/0.6";
+const BUNDLE_FILES: [(&str, &str, &str); 6] = [
+    ("capsule.json", "OMS run capsule record", "application/json"),
+    (
+        "output.log",
+        "Merged stdout and stderr of the command",
+        "text/plain",
+    ),
+    (
+        "uncommitted.diff",
+        "Uncommitted changes against the recorded commit",
+        "",
+    ),
+    (
+        "env.conda.yml",
+        "Conda environment export without builds or prefix",
+        "application/yaml",
+    ),
+    ("env.uv.lock", "Copy of the project uv.lock", ""),
+    (
+        "env.freeze.txt",
+        "pip freeze of the project interpreter",
+        "text/plain",
+    ),
+];
+
+fn reference(id: &str) -> Value {
+    object([("@id", string(id))])
+}
+
+fn references(ids: &[String]) -> Option<Value> {
+    match ids {
+        [] => None,
+        [id] => Some(reference(id)),
+        _ => Some(Value::Array(ids.iter().map(|id| reference(id)).collect())),
+    }
+}
+
+/// Only a full 64-hex digest is a schema.org `sha256`; a recorded prefix becomes a
+/// labelled identifier so consumers never compare it as a whole-file hash.
+fn digest(entity: &mut Value, raw: &str) -> Result<Option<Value>> {
+    if json::hex(raw, 64) {
+        entity.set("sha256", string(raw))?;
+        return Ok(None);
+    }
+    if raw.is_empty() || raw.len() >= 64 || !json::hex(raw, raw.len()) {
+        return Ok(None);
+    }
+    let id = format!(
+        "#{}-sha256-prefix",
+        entity.text("@id").trim_start_matches('#')
+    );
+    entity.set("identifier", reference(&id))?;
+    Ok(Some(object([
+        ("@id", string(&id)),
+        ("@type", string("PropertyValue")),
+        (
+            "name",
+            string(format!("SHA-256 prefix ({} hex digits)", raw.len())),
+        ),
+        ("propertyID", string("sha256-prefix")),
+        ("value", string(raw)),
+    ])))
+}
+
+/// Recorded paths are relative to the capture cwd or absolute, never to the bundle
+/// root that `localPath` resolves against, so the original path of a `#`-renamed
+/// entity goes in `alternateName` as Process Run Crate prescribes.
+fn local_file(id: &str, path: &str) -> Value {
+    object([
+        ("@id", string(id)),
+        ("@type", string("File")),
+        (
+            "name",
+            string(
+                Path::new(path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(path),
+            ),
+        ),
+        ("alternateName", string(path)),
+    ])
+}
+
+/// RO-Crate metadata whose root is the capsule bundle directory. `files` lists the
+/// bundle files present with their byte sizes; `sha256` is the full digest of
+/// capsule.json. The recorded cwd, interpreter and host name are not exported, nor
+/// the agent label, which names a tool rather than the Person or Organization the
+/// profile's `agent` expects. Config and output paths and the note are exported
+/// verbatim, argv shell-quoted.
+fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
+    let id = cap.text("id");
+    let ts = cap.text("ts");
+    let start =
+        crate::parse_timestamp(ts).ok_or_else(|| error(2, "capsule has no ISO 8601 timestamp"))?;
+    let action_id = format!("#capsule-{id}");
+    let (mut entities, mut extras, mut parts) = (Vec::new(), Vec::new(), Vec::new());
+    for &(name, size) in files {
+        let Some(&(_, description, format)) = BUNDLE_FILES.iter().find(|f| f.0 == name) else {
+            continue;
+        };
+        let mut file = object([
+            ("@id", string(name)),
+            ("@type", string("File")),
+            ("name", string(name)),
+            ("description", string(description)),
+            ("contentSize", string(size.to_string())),
+        ]);
+        if !format.is_empty() {
+            file.set("encodingFormat", string(format))?;
+        }
+        let recorded = match name {
+            "capsule.json" => sha256,
+            "uncommitted.diff" => cap.get("git").text("diff_sha256"),
+            "env.conda.yml" => cap.get("env").get("conda").text("export_sha256"),
+            "env.freeze.txt" => cap.get("env").text("freeze_sha256"),
+            _ => "",
+        };
+        extras.extend(digest(&mut file, recorded)?);
+        parts.push(name.to_owned());
+        entities.push(file);
+    }
+    let mut inputs = Vec::new();
+    for (i, row) in cap.get("configs").array().unwrap_or(&[]).iter().enumerate() {
+        if row.text("path").is_empty() {
+            continue;
+        }
+        let mut file = local_file(&format!("#config-{i}"), row.text("path"));
+        extras.extend(digest(&mut file, row.text("sha256"))?);
+        inputs.push(file.text("@id").to_owned());
+        entities.push(file);
+    }
+    for (i, seed) in cap
+        .get("seeds")
+        .strings()
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+    {
+        inputs.push(format!("#seed-{i}"));
+        entities.push(object([
+            ("@id", string(format!("#seed-{i}"))),
+            ("@type", string("PropertyValue")),
+            ("name", string("seed")),
+            ("value", string(seed)),
+        ]));
+    }
+    let mut outputs: Vec<String> = parts
+        .iter()
+        .filter(|p| *p == "output.log")
+        .cloned()
+        .collect();
+    for (i, row) in cap.get("outputs").array().unwrap_or(&[]).iter().enumerate() {
+        if !matches!(row.get("exists"), Value::Bool(true)) || row.text("path").is_empty() {
+            continue;
+        }
+        let mut file = local_file(&format!("#output-{i}"), row.text("path"));
+        if matches!(row.get("hashed"), Value::Bool(true)) {
+            if let Ok(size) = row.get("size").int() {
+                file.set("contentSize", string(size.to_string()))?;
+            }
+            extras.extend(digest(&mut file, row.text("sha256"))?);
+        } else {
+            // Capture hashes only regular files, so an unhashed output may be a
+            // directory whose recorded size is not a content size.
+            file.set("@type", string("CreativeWork"))?;
+        }
+        outputs.push(file.text("@id").to_owned());
+        entities.push(file);
+    }
+    let mut action = object([
+        ("@id", string(&action_id)),
+        ("@type", string("CreateAction")),
+        ("name", string(format!("Capsule run {id}"))),
+        ("startTime", string(ts)),
+    ]);
+    if let Some(end) = cap
+        .get("result")
+        .get("duration_s")
+        .int()
+        .ok()
+        .and_then(|d| i64::try_from(d).ok())
+        .filter(|d| *d >= 0)
+        .and_then(|d| start.checked_add(d))
+        .and_then(|end| timestamp(end).ok())
+    {
+        action.set("endTime", string(end))?;
+    }
+    let note = cap.text("note");
+    let mut root = object([
+        ("@id", string("./")),
+        ("@type", string("Dataset")),
+        ("name", string(format!("OMS run capsule {id}"))),
+        (
+            "description",
+            string(if note.is_empty() {
+                "Local provenance of one command run recorded by oms run capsule."
+            } else {
+                note
+            }),
+        ),
+        ("datePublished", string(ts)),
+        (
+            "license",
+            string("No license was recorded; reuse terms are unknown."),
+        ),
+        ("mentions", reference(&action_id)),
+    ]);
+    // Consumers of the process profile may assume success without a status.
+    // Retain the base graph when either the instrument or outcome is unknown.
+    let exit = cap.get("result").get("exit").int().ok();
+    if let Ok(command) = cap.get("command").strings()
+        && let Some(program) = command.first().filter(|s| !s.trim().is_empty())
+    {
+        action.set("instrument", reference("#program"))?;
+        entities.push(object([
+            ("@id", string("#program")),
+            ("@type", string("SoftwareApplication")),
+            ("name", string(program)),
+        ]));
+        let argv = command.into_iter().map(quote).collect::<Vec<_>>();
+        action.set("description", string(argv.join(" ")))?;
+    }
+    if exit.is_some() && action.opt("instrument").is_some() {
+        root.set("conformsTo", reference(PROCESS_RUN_CRATE))?;
+        entities.push(object([
+            ("@id", string(PROCESS_RUN_CRATE)),
+            ("@type", json::list(["CreativeWork", "Profile"])),
+            ("name", string("Process Run Crate")),
+            ("version", string("0.6")),
+        ]));
+    }
+    // HEAD identifies the project baseline even if the command was external
+    // or the working tree had uncommitted changes.
+    let commit = cap.get("git").text("commit_full");
+    if json::hex(commit, 40) || json::hex(commit, 64) {
+        root.set(
+            "mentions",
+            Value::Array(vec![reference(&action_id), reference("#source")]),
+        )?;
+        entities.push(object([
+            ("@id", string("#source")),
+            ("@type", string("SoftwareSourceCode")),
+            ("name", string("Project source at the recorded Git commit")),
+            ("version", string(commit)),
+        ]));
+    }
+    if let Some(value) = references(&parts) {
+        root.set("hasPart", value)?;
+    }
+    if let Some(value) = references(&inputs) {
+        action.set("object", value)?;
+    }
+    if let Some(value) = references(&outputs) {
+        action.set("result", value)?;
+    }
+    if let Some(code) = exit {
+        let status = if code == 0 { "Completed" } else { "Failed" };
+        action.set(
+            "actionStatus",
+            reference(&format!("http://schema.org/{status}ActionStatus")),
+        )?;
+        if code != 0 {
+            action.set("error", string(format!("exit status {code}")))?;
+        }
+    }
+    let mut graph = vec![
+        object([
+            ("@id", string("ro-crate-metadata.json")),
+            ("@type", string("CreativeWork")),
+            ("about", reference("./")),
+            ("conformsTo", reference(RO_CRATE_SPEC)),
+        ]),
+        root,
+        action,
+    ];
+    graph.extend(entities);
+    graph.extend(extras);
+    Ok(object([
+        ("@context", string(RO_CRATE_CONTEXT)),
+        ("@graph", Value::Array(graph)),
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(value: serde_json::Value) -> Value {
+        json::parse(value.to_string().as_bytes()).unwrap()
+    }
+
+    fn full() -> Value {
+        parse(serde_json::json!({
+            "schema": 1,
+            "id": "20261214T010203Z-0123456789ab",
+            "ts": "2026-12-14T01:02:03Z",
+            "agent": "codex",
+            "cwd": "/work/project",
+            "note": "baseline sweep",
+            "git": {
+                "commit_full": "b".repeat(40),
+                "commit_short": "bbbbbbb",
+                "branch": "main",
+                "dirty": 1,
+                "diff_sha256": "c".repeat(16),
+                "diff_file": "uncommitted.diff",
+            },
+            "env": {
+                "interpreter": "/work/project/.venv/bin/python",
+                "host": "gpu-node7",
+                "freeze_sha256": "d".repeat(64),
+                "conda": null,
+            },
+            "configs": [{"path": "conf/train.json", "sha256": "e".repeat(32), "params_status": "recorded"}],
+            "outputs": [
+                {"path": "out/model.pt", "exists": true, "hashed": true, "size": 2048, "sha256": "f".repeat(64)},
+                {"path": "out/missing.pt", "exists": false, "hashed": false},
+                {"path": "ckpts", "exists": true, "hashed": false, "size": 4096},
+            ],
+            "seeds": ["7"],
+            "command": ["python", "train.py", "--tag", "two words"],
+            "log_file": "output.log",
+            "result": {"exit": 0, "duration_s": 3725, "metrics": null},
+        }))
+    }
+
+    const FILES: [(&str, u64); 4] = [
+        ("capsule.json", 321),
+        ("output.log", 12),
+        ("uncommitted.diff", 40),
+        ("env.freeze.txt", 64),
+    ];
+
+    fn entity<'a>(metadata: &'a Value, id: &str) -> Option<&'a Value> {
+        metadata
+            .get("@graph")
+            .array()
+            .unwrap()
+            .iter()
+            .find(|e| e.text("@id") == id)
+    }
+
+    fn text_of(value: &Value) -> String {
+        String::from_utf8(json::canonical(value).unwrap()).unwrap()
+    }
+
+    fn refs(ids: &[&str]) -> Value {
+        Value::Array(ids.iter().map(|id| reference(id)).collect())
+    }
+
+    #[test]
+    fn ro_crate_projects_capsule_onto_process_run_crate() {
+        let capsule_sha = "9".repeat(64);
+        let out = ro_crate(&full(), &capsule_sha, &FILES).unwrap();
+        let at = |id| entity(&out, id).unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!(
+            out.text("@context"),
+            "https://w3id.org/ro/crate/1.3/context"
+        );
+
+        let descriptor = at("ro-crate-metadata.json");
+        assert_eq!(descriptor.text("@type"), "CreativeWork");
+        assert_eq!(descriptor.get("about"), &reference("./"));
+        assert_eq!(
+            descriptor.get("conformsTo"),
+            &reference("https://w3id.org/ro/crate/1.3")
+        );
+
+        let root = at("./");
+        assert_eq!(root.text("@type"), "Dataset");
+        assert_eq!(root.text("description"), "baseline sweep");
+        assert_eq!(root.text("datePublished"), "2026-12-14T01:02:03Z");
+        assert!(!root.text("name").is_empty() && !root.text("license").is_empty());
+        assert_eq!(
+            root.get("conformsTo"),
+            &reference("https://w3id.org/ro/wfrun/process/0.6")
+        );
+        assert_eq!(
+            root.get("hasPart"),
+            &refs(&[
+                "capsule.json",
+                "output.log",
+                "uncommitted.diff",
+                "env.freeze.txt"
+            ])
+        );
+        assert_eq!(
+            root.get("mentions"),
+            &refs(&["#capsule-20261214T010203Z-0123456789ab", "#source"])
+        );
+        let profile = at("https://w3id.org/ro/wfrun/process/0.6");
+        assert_eq!(
+            profile.get("@type").strings().unwrap(),
+            ["CreativeWork", "Profile"]
+        );
+
+        assert_eq!(at("capsule.json").text("sha256"), capsule_sha);
+        assert_eq!(at("capsule.json").text("contentSize"), "321");
+        assert_eq!(at("env.freeze.txt").text("sha256"), "d".repeat(64));
+        assert!(at("output.log").opt("sha256").is_none());
+        assert!(at("output.log").opt("identifier").is_none());
+
+        // Recorded 16- and 32-hex prefixes are labelled, never schema.org sha256.
+        for (id, prefix) in [
+            ("uncommitted.diff", "c".repeat(16)),
+            ("#config-0", "e".repeat(32)),
+        ] {
+            let file = at(id);
+            assert!(file.opt("sha256").is_none(), "{id} prefix shown as sha256");
+            let pv = at(file.get("identifier").text("@id"));
+            assert_eq!(pv.text("@type"), "PropertyValue");
+            assert_eq!(pv.text("propertyID"), "sha256-prefix");
+            assert_eq!(pv.text("value"), prefix);
+        }
+        assert_eq!(at("#config-0").text("alternateName"), "conf/train.json");
+        assert!(!text_of(&out).contains("localPath"));
+        assert_eq!(at("#output-0").text("sha256"), "f".repeat(64));
+        assert_eq!(at("#output-0").text("contentSize"), "2048");
+        assert!(entity(&out, "#output-1").is_none());
+        // An unhashed output may be a directory: no File type, size or digest.
+        let unhashed = at("#output-2");
+        assert_eq!(unhashed.text("@type"), "CreativeWork");
+        assert_eq!(unhashed.text("alternateName"), "ckpts");
+        assert!(unhashed.opt("contentSize").is_none() && unhashed.opt("sha256").is_none());
+
+        let action = at("#capsule-20261214T010203Z-0123456789ab");
+        assert_eq!(action.text("@type"), "CreateAction");
+        assert_eq!(
+            action.text("description"),
+            "'python' 'train.py' '--tag' 'two words'"
+        );
+        assert_eq!(action.text("startTime"), "2026-12-14T01:02:03Z");
+        assert_eq!(action.text("endTime"), "2026-12-14T02:04:08Z");
+        let program = at(action.get("instrument").text("@id"));
+        assert_eq!(program.text("@type"), "SoftwareApplication");
+        assert_eq!(program.text("name"), "python");
+        assert!(program.opt("version").is_none() && program.opt("softwareVersion").is_none());
+        let source = at("#source");
+        assert_eq!(source.text("@type"), "SoftwareSourceCode");
+        assert_eq!(source.text("version"), "b".repeat(40));
+        assert!(action.opt("agent").is_none() && entity(&out, "#agent").is_none());
+        assert_eq!(action.get("object"), &refs(&["#config-0", "#seed-0"]));
+        assert_eq!(at("#seed-0").text("value"), "7");
+        assert_eq!(
+            action.get("result"),
+            &refs(&["output.log", "#output-0", "#output-2"])
+        );
+        assert_eq!(
+            action.get("actionStatus"),
+            &reference("http://schema.org/CompletedActionStatus")
+        );
+        assert!(action.opt("error").is_none());
+
+        let text = text_of(&out);
+        assert!(!text.contains("/work/project") && !text.contains("gpu-node7"));
+    }
+
+    #[test]
+    fn ro_crate_omits_fields_the_capsule_did_not_record() {
+        let sparse = parse(serde_json::json!({
+            "schema": 1,
+            "id": "x1",
+            "ts": "2026-12-14T01:02:03Z",
+            "git": {"commit_full": "none", "diff_sha256": ""},
+            "result": {"exit": 2},
+        }));
+        let out = ro_crate(&sparse, &"9".repeat(64), &[("capsule.json", 10)]).unwrap();
+        let root = entity(&out, "./").unwrap();
+        assert_eq!(root.get("hasPart"), &reference("capsule.json"));
+        assert!(!root.text("description").is_empty());
+        let action = entity(&out, "#capsule-x1").unwrap();
+        for key in ["endTime", "object", "result", "description", "instrument"] {
+            assert!(action.opt(key).is_none(), "unrecorded {key} was emitted");
+        }
+        assert_eq!(
+            action.get("actionStatus"),
+            &reference("http://schema.org/FailedActionStatus")
+        );
+        assert_eq!(action.text("error"), "exit status 2");
+        assert!(root.opt("conformsTo").is_none() && entity(&out, PROCESS_RUN_CRATE).is_none());
+        assert!(entity(&out, "#source").is_none() && entity(&out, "#program").is_none());
+        assert_eq!(root.get("mentions"), &reference("#capsule-x1"));
+
+        let mut external = sparse.clone();
+        external
+            .set("command", json::list(["/bin/bash", "-c", "exit 2"]))
+            .unwrap();
+        let out = ro_crate(&external, "", &[]).unwrap();
+        assert_eq!(entity(&out, "#program").unwrap().text("name"), "/bin/bash");
+        assert!(entity(&out, "#source").is_none());
+        assert_eq!(
+            entity(&out, "./").unwrap().get("conformsTo"),
+            &reference(PROCESS_RUN_CRATE)
+        );
+
+        external.remove("result");
+        let out = ro_crate(&external, "", &[]).unwrap();
+        assert!(entity(&out, "./").unwrap().opt("conformsTo").is_none());
+        assert!(
+            entity(&out, "#capsule-x1")
+                .unwrap()
+                .opt("actionStatus")
+                .is_none()
+        );
+        assert_eq!(entity(&out, "#program").unwrap().text("name"), "/bin/bash");
+
+        let mut undated = sparse.clone();
+        undated.remove("ts");
+        assert!(ro_crate(&undated, "", &[]).is_err());
+    }
+
+    #[test]
+    fn ro_crate_graph_is_flat_and_references_resolve() {
+        let external = [
+            "https://w3id.org/ro/crate/1.3",
+            "http://schema.org/CompletedActionStatus",
+            "http://schema.org/FailedActionStatus",
+        ];
+        for (capsule, files) in [
+            (full(), &FILES[..]),
+            (
+                parse(serde_json::json!({"schema": 1, "id": "x2", "ts": "2026-12-14T01:02:03Z"})),
+                &[][..],
+            ),
+        ] {
+            let out = ro_crate(&capsule, &"9".repeat(64), files).unwrap();
+            let graph = out.get("@graph").array().unwrap();
+            let ids: Vec<&str> = graph.iter().map(|e| e.text("@id")).collect();
+            for entity in graph {
+                for (key, value) in entity.object().unwrap() {
+                    let values = match value {
+                        Value::Array(items) => items.as_slice(),
+                        other => std::slice::from_ref(other),
+                    };
+                    for value in values.iter().filter(|v| v.object().is_ok()) {
+                        let target = value.text("@id");
+                        assert_eq!(
+                            value.object().unwrap().len(),
+                            1,
+                            "nested node in {}",
+                            String::from_utf8_lossy(key)
+                        );
+                        assert!(
+                            ids.contains(&target) || external.contains(&target),
+                            "dangling reference {target}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn show_ro_crate_cli_refuses_other_actions_and_skips_symlinks() {
+        // directory() honors OMS_RUNS_DIR; the fixture must never land in a real runs dir.
+        assert!(
+            std::env::var_os("OMS_RUNS_DIR").is_none_or(|v| v.is_empty()),
+            "unset OMS_RUNS_DIR to run this test"
+        );
+        // Canonicalize the parent for open_data and only clean up a new directory.
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(crate::random_id("oms-capsule-ro-crate-").unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let scratch = Scratch(root);
+        let root = &scratch.0;
+        let interrupted = AtomicBool::new(false);
+        let ctx = Context {
+            runtime: None,
+            cwd: root.clone(),
+            repo: root.clone(),
+            state_repo: root.clone(),
+            interrupted: &interrupted,
+        };
+        let call = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            run(&args, &ctx, &mut oms_command_runs::NoServices)
+        };
+        for args in [
+            &["list", "--ro-crate"][..],
+            &["verify", "x3", "--ro-crate"],
+            &["reproduce", "x3", "--ro-crate"],
+            &["whence", "out.bin", "--ro-crate"],
+            &["run", "--ro-crate", "--", "true"],
+        ] {
+            let refused = call(args).unwrap_err();
+            assert_eq!(
+                refused.message, "--ro-crate applies only to show",
+                "{args:?}"
+            );
+        }
+
+        let bundle = root.join(".oms/runs/x3");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let capsule = r#"{"schema":1,"id":"x3","ts":"2026-12-14T01:02:03Z","result":{"exit":0}}"#;
+        std::fs::write(bundle.join("capsule.json"), capsule).unwrap();
+        std::fs::write(bundle.join("output.log"), "ok\n").unwrap();
+        std::fs::write(root.join("freeze.txt"), "pkg==1\n").unwrap();
+        std::os::unix::fs::symlink(root.join("freeze.txt"), bundle.join("env.freeze.txt")).unwrap();
+        let (code, stdout, _) = call(&["show", "x3", "--ro-crate"]).unwrap();
+        assert_eq!(code, 0);
+        let out = json::parse(&stdout).unwrap();
+        let file = entity(&out, "capsule.json").unwrap();
+        assert_eq!(
+            file.text("sha256"),
+            "d65da440151c037a7ab57666b31f51c99440156c38f50e1015f585f0b8274569"
+        );
+        assert_eq!(file.text("contentSize"), "70");
+        assert_eq!(
+            entity(&out, "./").unwrap().get("hasPart"),
+            &refs(&["capsule.json", "output.log"])
+        );
+        assert!(entity(&out, "env.freeze.txt").is_none());
+    }
 }

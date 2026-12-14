@@ -510,7 +510,7 @@ Doctor also projects the saved tool capability selection. It reports missing,
 invalid and unreadable receipts explicitly and includes only bounded selection
 fields, never the receipt path or extra contents. This selection is separate
 from the installation component profile and repository runtime configuration.
-On Linux, the `mcp servers` section inspects the current user's running `oms mcp-server` processes in `/proc` read-only and warns when any still serves an older native build than the installed revision (other platforms report an `info` row). After a successful `oms install` or `oms update`, the same scan sends one signal to each idle stale server. A server that catches SIGUSR1 receives it and re-executes the installed build on the same pid and stdio between requests. It keeps the negotiated legacy protocol; modern requests carry their own metadata, and `tools` and `resources` `list_changed` notifications let every host keep its connection while refreshing those lists. An older server receives TERM only when its host is Claude Code or the `agy` CLI, both of which redial on the next call. Codex 0.172 does not redial, and Antigravity's `language_server` was not probed (#505). Busy servers and older servers on those hosts stay running, and `oms doctor` keeps listing them.
+On Linux, the `mcp servers` section inspects the current user's running `oms mcp-server` processes in `/proc` read-only and warns when any still serves an older native build than the installed revision (other platforms report an `info` row). After a successful `oms install` or `oms update`, the same scan sends one signal to each idle stale server. A server that catches SIGUSR1 receives it and re-executes the installed build on the same pid and stdio between requests. It keeps the negotiated legacy protocol; modern requests carry their own metadata. Every host keeps its connection; a session that negotiated through `initialize` also gets `tools` and `resources` `list_changed` notifications to refresh those lists, and a modern-only session gets none. Older builds also handed off an unnegotiated default as `2025-06-18`. On the first upgrade an ambiguous hint keeps that version without triggering notifications. An older server receives TERM only when its host is Claude Code or the `agy` CLI, both of which redial on the next call. Codex 0.172 does not redial, and Antigravity's `language_server` was not probed (#505). Busy servers and older servers on those hosts stay running, and `oms doctor` keeps listing them.
 
 
 ### Workspace and installation status
@@ -1020,6 +1020,36 @@ worktree. Write is refused unless `ID` appears in
 `OMS_PROVIDER_WRITE_ADAPTERS`, then still returns through the normal isolated
 delegation and patch gate. The adapter remains a trusted host executable, not
 an OS sandbox, and carries no landing, commit, push, or publication authority.
+
+`OMS_PROVIDER_ACP=antigravity` (same comma-list form; `agy` also matches)
+moves read-only Antigravity calls from the CLI print route to one Agent Client
+Protocol v1 stdio session (`agy acp --stdio --sandbox --disable-telemetry`)
+owned by the native reactor. It sends one text prompt, selects an unambiguous
+`reject_once` for any permission request and cancels if none is available.
+Success requires `end_turn`, complete input, output EOF and confirmed cleanup.
+On Linux a round containing ACP runs serially so the native supervisor can
+own the whole process tree. A missing exclusive owner blocks launch.
+
+Only Antigravity supports this transport. OMS refuses writes, resume, model
+or effort overrides, typed native output and Team channels before launch.
+Automatic grants require exact model selection. They exclude ACP routes
+before charging a request, and background writes to an ACP target fail before
+reserving an ID. Leave `OMS_PROVIDER_ACP` unset to keep the CLI route.
+
+After launch, `initialize` must negotiate v1 before OMS opens a session or
+sends a prompt. Only stdio is supported. A disposable worktree isolates
+project changes. When `session/new` reports a mode other than agy's asking
+mode `default`, OMS sends a prompt only after `session/set_mode` succeeds.
+An unreadable current mode or unavailable switch blocks the prompt. Agents
+that omit `modes` still face the same permission checks. A mid-turn
+`current_mode_update` away from `default` cancels the turn. The mode grants
+no additional authority over the host.
+
+The answer's Diagnostics can include the reported protocol version, capability
+names, a digest prefix of the session ID and the mode, even on success. The
+summary includes only recognized capability names. OMS discards child stderr
+and free-form protocol errors to avoid copying session IDs into diagnostics.
+Review agent-provided text before sharing. Invocation usage remains `unknown`.
 
 The [terminal panel](TERMINAL-PANEL.md#additional-clis-and-adapters) reuses this
 registry for its read-only CLI inventory and explicit `--dispatch --to` routes.
@@ -2897,6 +2927,14 @@ ML/Slurm workflows use local-first experiment controls:
   `oms run diff` shows a `data:NAME` line; neither re-reads the split files, so
   `oms data-manifest check --name NAME` remains the drift check. Manifests
   store no check or leakage verdict, so the capsule records none.
+  `show ID --ro-crate` prints RO-Crate 1.3 JSON-LD (Process Run Crate 0.6)
+  rooted at the bundle directory, writing nothing. Save it there as
+  `ro-crate-metadata.json`. The recorded executable identifies the instrument.
+  Without the executable or exit code, the export omits the Process Run profile. The source revision
+  is separate from the program version. Only full digests become `sha256`; recorded
+  prefixes are labelled `sha256-prefix`. The export excludes separate metadata
+  for cwd, interpreter, host and agent label. Config and output paths, notes
+  and command arguments may contain sensitive data. Review before sharing.
 - `oms run-ledger top` ranks under a metric contract when one exists. An optional,
   git-tracked `metric-contract.json` beside the ledger declares per metric its
   `direction` (`max` or `min`), `unit`, `split`, `aggregation`, `eval_command` and
@@ -3372,6 +3410,25 @@ stderr discarded, and its process group is always terminated. A failed probe exi
 records nothing. Limits: the server is not sandboxed and may use the network itself, and
 a changed server binary that lists identical tools is not detected.
 [Native MCP probe](../crates/oms-command-lifecycle/src/mcp_probe.rs).
+
+`oms doctor --acp-probe antigravity|gemini [--json]` (`agy` is accepted for
+`antigravity`) starts that CLI's own Agent Client Protocol stdio server
+(`agy acp --stdio --disable-telemetry`, `gemini --acp`) and sends one ACP v1
+`initialize`. It prints JSON (`kind: oms-doctor-acp-probe`) with the canonical
+`provider`, the negotiated `protocolVersion`, and under `reported` the
+`agentCapabilities`, `authMethods` and `agentInfo` fields. Missing fields are
+`null`. Capabilities omit `_meta`, authentication methods expose only text
+IDs, types and names, and agent information contains name, version and optional
+title. The values come from the local agent. Review them before sharing. It never sends
+`session/new`, `session/prompt` or `authenticate`, and it answers any agent request
+with JSON-RPC `-32601` (ACP defines no `ping`). The agent runs from private scratch
+with a 20-second deadline. Its environment keeps only `HOME`, `PATH`, `LANG`,
+`LC_ALL`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and
+`XDG_CACHE_HOME`, each only when set, so no `OMS_*` variable reaches it. Its stderr
+is discarded and its process group is always terminated. A failure exits nonzero
+with a short message. `gemini --acp` is documented by Gemini CLI but not yet
+verified by OMS. This probe rejects Codex, Claude Code, Pi and third-party
+adapters. The selected executable can use its own login and network access.
 
 `oms doctor --providers [--json]` is a standalone read-only matrix of what OMS supports
 per provider and per function (launch a main, worker call, observe, resume, send,

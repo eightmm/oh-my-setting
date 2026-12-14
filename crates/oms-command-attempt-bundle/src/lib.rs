@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod bundle;
 mod diagnostic;
+pub mod lifecycle;
 mod projection;
 mod render;
 mod source;

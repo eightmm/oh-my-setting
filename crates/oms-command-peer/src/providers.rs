@@ -2005,6 +2005,64 @@ impl Transport {
         Ok(path)
     }
 }
+/// `OMS_PROVIDER_ACP` (comma list, parsed like `OMS_PROVIDER_WRITE_ADAPTERS`;
+/// aliases such as `agy` count) moves a named provider's launch from its CLI
+/// print route to the native ACP v1 stdio transport. It never selects or
+/// substitutes a provider.
+pub(crate) fn acp_selected(provider: &str) -> Result<bool> {
+    let named = std::env::var("OMS_PROVIDER_ACP")
+        .unwrap_or_default()
+        .split(',')
+        .any(|name| canonical_provider(&name.split_whitespace().collect::<String>()) == provider);
+    if named && !crate::acp::verified_agent(provider) {
+        return fail("provider has no verified native ACP v1 agent; unset it in OMS_PROVIDER_ACP");
+    }
+    Ok(named)
+}
+
+/// First ACP scope: one new read-only session and one text prompt. Anything
+/// else is refused before admission, so no process or usage receipt exists.
+pub(crate) fn acp_route(route: &Route, write: bool, output_mode: OutputMode<'_>) -> Result<bool> {
+    if !acp_selected(&route.provider)? {
+        return Ok(false);
+    }
+    if write {
+        return fail("ACP transport is read-only");
+    }
+    // The mapping from an OMS model/effort selector to an agent's ACP
+    // `configOptions` value is unverified; the receipt must not name a model
+    // the session did not select.
+    if route.model != "provider-default"
+        || !crate::native_model::normalized_effort(&route.effort).is_empty()
+    {
+        return fail(
+            "ACP transport cannot select a model or effort; use --model provider-default without --reasoning-effort",
+        );
+    }
+    if nonempty_env("OMS_RESUME_SESSION").is_some() {
+        return fail("ACP transport does not resume sessions");
+    }
+    if output_mode.native() || matches!(output_mode, OutputMode::Mixed(_)) {
+        return fail("ACP transport does not emit typed native or served-family output");
+    }
+    Ok(true)
+}
+
+/// The prompt rides as invocation input; the ACP host sends it in
+/// `session/prompt` instead of writing it to stdin.
+fn acp_transport(cwd: &Path, prompt: &[u8]) -> Transport {
+    let mut cmd = Transport {
+        argv: vec![binary_path("antigravity").into_os_string()],
+        selected_effort: None,
+        input: Some(prompt.to_vec()),
+        environment: Vec::new(),
+        scratch: None,
+    };
+    cmd.args(&crate::acp::AGENT_ARGS);
+    cmd.option("--add-dir", cwd);
+    cmd
+}
+
 fn transport(
     route: &Route,
     prompt: &[u8],
@@ -2753,6 +2811,16 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
     {
         return fail("custom provider does not support write access without explicit opt-in");
     }
+    let acp = acp_route(route, write, output_mode)?;
+    if acp {
+        if extra_env
+            .iter()
+            .any(|(key, _)| key == "OMS_TEAM_REQUEST_PROTOCOL")
+        {
+            return fail("Team request channels do not use the ACP transport");
+        }
+        crate::acp::check_prompt(prompt.bytes())?;
+    }
     if route.model != "provider-default"
         && !oms_command_agent_role::native_model::supports_exact_model_override(&route.provider)
     {
@@ -2786,7 +2854,11 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
         .flatten()
         .filter(|secs| *secs > 0)
         .map(Duration::from_secs);
-    let mut transport = transport(route, prompt.bytes(), cwd, write, timeouts.wall)?;
+    let mut transport = if acp {
+        acp_transport(cwd, prompt.bytes())
+    } else {
+        transport(route, prompt.bytes(), cwd, write, timeouts.wall)?
+    };
     let mut write_partials = false;
     let stream = if route.provider == "claude" {
         match output_mode {
@@ -3146,6 +3218,15 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
                         },
                         context.interrupted,
                     )
+                } else if acp {
+                    context.executor.execute_acp(
+                        invocation,
+                        crate::acp::LaunchBinding {
+                            pending: &pending_usage,
+                            attempt: &attempt,
+                        },
+                        context.interrupted,
+                    )
                 } else {
                     if let OutputMode::Candidate(call) = output_mode {
                         call.launched_cleanup.set(Some(false));
@@ -3198,7 +3279,7 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
                     &result.stdout,
                 );
         }
-        let (decoded, terminal) = if team_protocol.is_some() {
+        let (decoded, terminal) = if team_protocol.is_some() || acp {
             (
                 String::from_utf8_lossy(&result.stdout).into_owned(),
                 result.complete,
@@ -3237,7 +3318,7 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
         };
         if let OutputMode::Terminal(slot) = output_mode {
             slot.replace(
-                (team_protocol.is_none() && terminal)
+                (team_protocol.is_none() && !acp && terminal)
                     .then(|| terminal_answer(&route.provider, &result.stdout))
                     .flatten(),
             );
@@ -3247,7 +3328,10 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
             || account_home
                 .as_ref()
                 .is_some_and(|home| home.sha256.is_some());
-        let accounting = if home_changed {
+        // ACP v1 `PromptResponse` carries only `stopReason`; `usage_update`
+        // reports context-window size, not invocation usage. Agent text must
+        // never be parsed as a print-mode usage envelope.
+        let accounting = if home_changed || acp {
             crate::usage::finish_unobserved(
                 &usage_repo,
                 usage_receipt,
@@ -3296,6 +3380,7 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
                 && terminal
                 && account_observed
                 && team_protocol.is_none()
+                && !acp
                 && !write)
                 .then(|| crate::lead_observation::observe(&route.provider, &result.stdout))
                 .flatten();
@@ -3391,6 +3476,17 @@ pub(crate) fn execute_with_fallback_env<P: crate::request_context::Input + ?Size
     )
 }
 
+/// A retry needs a different physical selector. Check before the first call
+/// because a capacity failure would otherwise leave ACP unable to retry.
+pub(crate) fn distinct_fallback(route: &Route, fallback: &str) -> Result<bool> {
+    let distinct =
+        !fallback.is_empty() && cli_model(route, fallback) != cli_model(route, &route.model);
+    if distinct && acp_selected(&route.provider)? {
+        return fail("ACP transport cannot select a fallback model; no request was sent");
+    }
+    Ok(distinct)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?Sized>(
     route: &mut Route,
@@ -3410,6 +3506,7 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
             return fail("bound reviewer refuses a fallback model; no request was sent");
         }
     }
+    let distinct = distinct_fallback(route, fallback)?;
     if let Some(bound) = panel_bound_tuple() {
         return execute_bound_tuple(
             route,
@@ -3426,9 +3523,6 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
     }
     let extra_env = crate::usage::operation_env(extra_env)?;
     let plan_bound = crate::plan_delegate::has_launch_binding(&extra_env);
-    // A fallback that reaches the CLI as the same selector is not a retry.
-    let distinct =
-        !fallback.is_empty() && cli_model(route, fallback) != cli_model(route, &route.model);
     let write_snapshot = (!plan_bound && write && distinct).then(|| repo_state(context, cwd));
     let result = execute_env_with_output(
         route,
@@ -3831,8 +3925,16 @@ mod bridge_route_tests {
             .env("PATH", fixture.0.join("bin"))
             .env(
                 "OMS_RESUME_SESSION",
-                if mode == "resume" {
+                if matches!(mode, "resume" | "acp-resume") {
                     "fixture-session"
+                } else {
+                    ""
+                },
+            )
+            .env(
+                "OMS_PROVIDER_ACP",
+                if mode.starts_with("acp") {
+                    "other, agy ,fixture"
                 } else {
                     ""
                 },
@@ -4615,6 +4717,285 @@ mod bridge_route_tests {
             },
         );
     }
+    #[test]
+    fn acp_selection_refuses_out_of_scope_requests_before_admission() {
+        for mode in ["acp", "acp-resume"] {
+            isolated_transport(
+                "acp_selection_refuses_out_of_scope_requests_before_admission",
+                mode,
+                |repo, cwd| {
+                    use oms_command_telemetry::store::usage::{self, Phase, Usage};
+                    #[derive(Default)]
+                    struct Host(Capture, Mutex<Vec<Invocation>>);
+                    impl Executor for Host {
+                        fn with_physical_contract(
+                            &self,
+                            attempt: &crate::process::PhysicalAttempt<'_>,
+                            deadline: std::time::Instant,
+                            stop: &AtomicBool,
+                            register: crate::process::RegisterPhysical<'_>,
+                        ) -> Result<()> {
+                            self.0
+                                .with_physical_contract(attempt, deadline, stop, register)
+                        }
+                        fn execute(
+                            &self,
+                            request: Invocation,
+                            stop: &AtomicBool,
+                        ) -> Result<Completed> {
+                            self.0.execute(request, stop)
+                        }
+                        fn execute_acp(
+                            &self,
+                            request: Invocation,
+                            binding: crate::acp::LaunchBinding<'_>,
+                            _: &AtomicBool,
+                        ) -> Result<Completed> {
+                            assert_eq!(
+                                request.physical_call.as_ref().map(|c| c.id()),
+                                Some(binding.identity().call_id.as_str())
+                            );
+                            self.1.lock().unwrap().push(request);
+                            // A print-mode usage envelope as answer text must stay text.
+                            Ok(Completed {
+                                code: 0,
+                                stdout: br#"{"conversation_id":"c","status":"SUCCESS","response":"r","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1,"cache_read_tokens":0,"thinking_tokens":0,"total_tokens":2}}"#.to_vec(),
+                                stderr: Vec::new(),
+                                complete: true,
+                                stalled: None,
+                                cleanup_complete: Some(true),
+                                owned_cleanup: None,
+                                elapsed: Duration::ZERO,
+                            })
+                        }
+                    }
+                    let route = |provider: &str, model: &str, effort: &str| Route {
+                        provider: provider.into(),
+                        model: model.into(),
+                        effort: effort.into(),
+                        explicit: true,
+                        account: String::new(),
+                        account_pinned: false,
+                        public_research: false,
+                    };
+                    let stop = AtomicBool::new(false);
+                    let capture = Capture::default();
+                    let context = Context {
+                        cwd,
+                        source: repo,
+                        interrupted: &stop,
+                        executor: &capture,
+                        heartbeat: None,
+                    };
+                    let team: [(OsString, OsString); 1] = [(
+                        "OMS_TEAM_REQUEST_PROTOCOL".into(),
+                        "oms-team-request-v1".into(),
+                    )];
+                    type Refusal<'a> = (
+                        Route,
+                        &'a [u8],
+                        bool,
+                        &'a [(OsString, OsString)],
+                        OutputMode<'a>,
+                        &'a str,
+                    );
+                    let refusals: Vec<Refusal<'_>> = if mode == "acp-resume" {
+                        vec![(
+                            route("antigravity", "provider-default", ""),
+                            b"q",
+                            false,
+                            &[],
+                            OutputMode::Legacy,
+                            "does not resume",
+                        )]
+                    } else {
+                        vec![
+                            (
+                                route("antigravity", "provider-default", ""),
+                                b"q",
+                                true,
+                                &[],
+                                OutputMode::Legacy,
+                                "read-only",
+                            ),
+                            (
+                                route("antigravity", "gemini-4-carbon", ""),
+                                b"q",
+                                false,
+                                &[],
+                                OutputMode::Legacy,
+                                "cannot select a model",
+                            ),
+                            (
+                                route("antigravity", "provider-default", "high"),
+                                b"q",
+                                false,
+                                &[],
+                                OutputMode::Legacy,
+                                "cannot select a model or effort",
+                            ),
+                            (
+                                route("antigravity", "provider-default", ""),
+                                b"\xff",
+                                false,
+                                &[],
+                                OutputMode::Legacy,
+                                "UTF-8",
+                            ),
+                            (
+                                route("antigravity", "provider-default", ""),
+                                b"q",
+                                false,
+                                &[],
+                                OutputMode::Native,
+                                "typed native",
+                            ),
+                            (
+                                route("antigravity", "provider-default", ""),
+                                b"q",
+                                false,
+                                &team,
+                                OutputMode::Legacy,
+                                "Team request channels",
+                            ),
+                            (
+                                route("fixture", "provider-default", ""),
+                                b"q",
+                                false,
+                                &[],
+                                OutputMode::Legacy,
+                                "no verified native ACP v1 agent",
+                            ),
+                        ]
+                    };
+                    for (mut route, prompt, write, extra, output, expected) in refusals {
+                        let error = execute_env_with_output(
+                            &mut route,
+                            prompt,
+                            cwd,
+                            write,
+                            12.into(),
+                            repo,
+                            extra,
+                            output,
+                            &context,
+                        )
+                        .unwrap_err();
+                        assert_eq!(error.code, 2, "{}", error.message);
+                        assert!(error.message.contains(expected), "{}", error.message);
+                    }
+                    // A capacity retry would select a model after a real call.
+                    let error = execute_with_fallback_output(
+                        &mut route("antigravity", "provider-default", ""),
+                        "gemini-4-carbon",
+                        b"q".as_slice(),
+                        cwd,
+                        false,
+                        12.into(),
+                        repo,
+                        &[],
+                        OutputMode::Legacy,
+                        &context,
+                    )
+                    .unwrap_err();
+                    assert_eq!(error.code, 2, "{}", error.message);
+                    assert!(
+                        error.message.contains("fallback model"),
+                        "{}",
+                        error.message
+                    );
+                    assert!(
+                        capture.0.lock().unwrap().is_empty(),
+                        "no process before admission"
+                    );
+                    assert!(
+                        capture.1.lock().unwrap().is_empty(),
+                        "no physical registration"
+                    );
+                    assert!(usage::load(repo).unwrap().calls.is_empty());
+                    if mode == "acp-resume" {
+                        return;
+                    }
+                    // Refuse a pinned synthesizer during route selection, before
+                    // the other providers in the round have been asked.
+                    let mut args = crate::cli::Args::default();
+                    args.set_flag("synthesis-json");
+                    let synthesis = Target::parse("antigravity:model=gemini-4-carbon").unwrap();
+                    let check = Context {
+                        source: Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                        ..context
+                    };
+                    let error =
+                        crate::peer::call_route("_synthesis", &args, repo, &synthesis, &check)
+                            .unwrap_err();
+                    assert!(error.message.contains("ACP transport"), "{}", error.message);
+                    let mut args = crate::cli::Args::default();
+                    args.set_value("model", "provider-default");
+                    args.set_value("fallback-model", "gemini-4-carbon");
+                    let target = Target::parse("antigravity").unwrap();
+                    let error = crate::peer::call_route("peer-ask", &args, repo, &target, &check)
+                        .unwrap_err();
+                    assert!(
+                        error.message.contains("fallback model"),
+                        "{}",
+                        error.message
+                    );
+                    // A host without a native duplex owner refuses after admission
+                    // and before any child; the registered call stays unknown.
+                    let mut agy = route("antigravity", "provider-default", "");
+                    let error =
+                        execute_env(&mut agy, b"question", cwd, false, 12, repo, &[], &context)
+                            .unwrap_err();
+                    assert_eq!(error.code, 75);
+                    assert!(error.message.contains("native ACP channel unavailable"));
+                    assert!(capture.0.lock().unwrap().is_empty());
+                    // Registration and its pre-launch requalification.
+                    assert_eq!(capture.1.lock().unwrap().len(), 2);
+                    let calls = usage::load(repo).unwrap().calls;
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0].receipt.phase, Phase::Unknown);
+
+                    let host = Host::default();
+                    let context = Context {
+                        executor: &host,
+                        ..context
+                    };
+                    let result = execute_env(
+                        &mut agy,
+                        "question \u{e9}".as_bytes(),
+                        cwd,
+                        false,
+                        12,
+                        repo,
+                        &[],
+                        &context,
+                    )
+                    .unwrap();
+                    let launched = host.1.lock().unwrap();
+                    assert_eq!(launched.len(), 1, "one ACP launch, no CLI provider call");
+                    assert!(host.0.0.lock().unwrap().is_empty());
+                    let mut argv = vec!["agy".into()];
+                    argv.extend(crate::acp::AGENT_ARGS.map(OsString::from));
+                    argv.extend(["--add-dir".into(), cwd.as_os_str().to_owned()]);
+                    assert_eq!(launched[0].argv, argv);
+                    assert_eq!(
+                        launched[0].input.as_deref(),
+                        Some("question \u{e9}".as_bytes())
+                    );
+                    assert_eq!(result.code, 0);
+                    assert!(result.complete);
+                    assert!(result.stdout.starts_with(b"{\"conversation_id\""));
+                    let calls = usage::load(repo).unwrap().calls;
+                    assert_eq!(calls.len(), 2);
+                    assert_eq!(calls[1].receipt.phase, Phase::Unknown);
+                    assert_eq!(calls[1].receipt.usage, Usage::default());
+                    assert_eq!(calls[1].tokens, None);
+                    assert_eq!(calls[1].receipt.cleanup_complete, Some(true));
+                },
+            );
+        }
+    }
+
     #[test]
     fn antigravity_receipt_requires_successful_process_exit() {
         isolated_transport(
@@ -5836,6 +6217,15 @@ mod bridge_route_tests {
             assert!(!tier_agy.explicit);
             let tier_agy_override = resolve_route(source, "agy", "", "medium", "reviewer").unwrap();
             assert_eq!(tier_agy_override.model, "gemini-4-carbon");
+            // The first ACP scope accepts only this route shape; tiered roles
+            // need an explicit provider-default model.
+            let acp = resolve_route(source, "agy", "provider-default", "auto", "advisor").unwrap();
+            assert_eq!(
+                (acp.model.as_str(), acp.effort.as_str()),
+                ("provider-default", "")
+            );
+            let tiered = resolve_route(source, "agy", "", "auto", "advisor").unwrap();
+            assert_ne!(tiered.model, "provider-default");
             assert_eq!(tier_agy_override.effort, "medium");
             let route = resolve_route(source, "agy", "custom", "high", "worker").unwrap();
             assert_eq!(route.provider, "antigravity");
