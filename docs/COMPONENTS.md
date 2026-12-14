@@ -2897,6 +2897,12 @@ ML/Slurm workflows use local-first experiment controls:
   `oms run diff` shows a `data:NAME` line; neither re-reads the split files, so
   `oms data-manifest check --name NAME` remains the drift check. Manifests
   store no check or leakage verdict, so the capsule records none.
+  `show ID --ro-crate` prints RO-Crate 1.3 JSON-LD (Process Run Crate 0.6)
+  rooted at the bundle directory, writing nothing; save it there as
+  `ro-crate-metadata.json`. Only full digests become `sha256`; recorded
+  prefixes are labelled `sha256-prefix`. The recorded cwd, interpreter, host and
+  agent label stay out; config and output paths (as `alternateName`) and the
+  note are exported verbatim, argv shell-quoted.
 - `oms run-ledger top` ranks under a metric contract when one exists. An optional,
   git-tracked `metric-contract.json` beside the ledger declares per metric its
   `direction` (`max` or `min`), `unit`, `split`, `aggregation`, `eval_command` and
