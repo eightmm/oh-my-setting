@@ -9,6 +9,7 @@ use oms_command_panel::native_panel::{
 use oms_command_panel::render;
 use serde_json::json;
 use std::ffi::OsString;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -63,9 +64,15 @@ fn normalizes_display_names_and_slugs() {
 }
 
 fn scratch(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("oms-agy-model-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let d = std::env::temp_dir().join(format!(
+        "oms-agy-model-{}-{tag}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
     d
 }
 
@@ -371,8 +378,16 @@ impl oms_panel_core::Services for CatalogServices {
 /// Child entry for `--routes` / `--dispatch --dry-run` under a configurable owner (per-process env).
 #[test]
 fn child_routes() {
-    if std::env::var_os("OMS_AGY_ROUTES").is_none() {
+    let Some(home) = std::env::var_os("OMS_AGY_ROUTES") else {
         return;
+    };
+    assert_eq!(std::env::var_os("HOME").as_ref(), Some(&home));
+    assert_eq!(
+        std::env::var_os("XDG_CONFIG_HOME").unwrap(),
+        Path::new(&home).join("cfg")
+    );
+    for key in ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR"] {
+        assert!(std::env::var_os(key).is_none(), "inherited {key}");
     }
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     if let Ok(cli_owner) = std::env::var("OMS_AGY_CLI_OWNER")
@@ -439,12 +454,19 @@ fn routes_resolves_agy_reviewer_and_security_auditor() {
             .env_remove("OMS_AGENT")
             .env_remove("OMS_AGY_CLI_OWNER")
             .env_remove("OMS_ROOM_ID")
+            .env_remove("OMS_ROOM_REPO")
             .env_remove("OMS_ROOM_PARTICIPANT")
             .env_remove("OMS_PANEL_MAIN_ATTEMPT")
             .env_remove("OMS_AGY_SIMULATE_SUCCESSION")
             .env("HOME", &d)
             .env("XDG_CONFIG_HOME", d.join("cfg"))
-            .env("OMS_AGY_ROUTES", "1")
+            .env("XDG_STATE_HOME", d.join(".state"))
+            .env("XDG_CACHE_HOME", d.join(".cache"))
+            .env("OMS_HUD_CACHE_DIR", d.join("hud"))
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env("OMS_AGY_ROUTES", &d)
             .env("OMS_PANEL_OWNER", env_owner)
             .env("OMS_ANTIGRAVITY_SETTINGS", settings);
         if let Some(owner) = cli_owner {
@@ -459,6 +481,11 @@ fn routes_resolves_agy_reviewer_and_security_auditor() {
         }
         let out = cmd.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let raw = text
             .lines()
             .find_map(|l| l.split_once("ROUTES:").map(|(_, r)| r))

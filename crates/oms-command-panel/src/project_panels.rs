@@ -732,7 +732,7 @@ fn open_existing_subdir_nofollow_at(
 fn ensure_subdir_nofollow_at(
     parent_fd: &OwnedFd,
     name: &OsStr,
-    create_mode: u32,
+    create_mode: fs::RawMode,
     label: &str,
 ) -> Result<(OwnedFd, bool)> {
     let created = match fs::mkdirat(parent_fd, name, Mode::from_raw_mode(create_mode)) {
@@ -849,7 +849,7 @@ fn write_regular_file_atomic_at(
     name: &OsStr,
     before: Option<&Stat>,
     bytes: &[u8],
-    mode: u32,
+    mode: fs::RawMode,
     label: &str,
 ) -> Result<Stat> {
     let clean_mode = mode & 0o777;

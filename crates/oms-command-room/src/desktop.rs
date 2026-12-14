@@ -690,8 +690,22 @@ impl Room<'_> {
         open: bool,
     ) -> Result<Value> {
         self.check_desktop_consumer(id, consumer)?;
+        // A competing open can append during discovery or the exact owner read.
+        // Match append's lock order and release both guards before entering it.
+        let writer = if open {
+            let store = self.storage()?;
+            Some(match self.deadline {
+                Some(deadline) => store.lock_before(id, self.stop, deadline)?,
+                None => store.lock(id, self.stop)?,
+            })
+        } else {
+            None
+        };
         let operations = self.operations()?;
         let room = self.assignment_owner_with(id, consumer, operations.as_ref())?;
+        if let Some(guard) = &writer {
+            guard.check().map_err(|e| Error::new(e.to_string()))?;
+        }
         let provider = self.services.canonical_provider(provider)?;
         let (title, _) =
             lead_titles(&provider).ok_or_else(|| Error::new("unsupported Lead provider"))?;
@@ -725,6 +739,7 @@ impl Room<'_> {
                 .main_lead_receipt(&room, consumer, &provider, operations.as_ref())?
                 .is_some();
         drop(operations);
+        drop(writer);
         if !open {
             let mut retained = retained;
             if held {

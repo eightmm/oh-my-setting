@@ -12356,11 +12356,34 @@ fn main() {
             .unwrap();
         std::process::exit(status.code().unwrap_or(1));
     }
+    let select = |args: &[std::ffi::OsString]| match args {
+        [] => Some(cases.as_slice()),
+        [flag, name] if flag == "--case" => cases
+            .iter()
+            .find(|(case, _)| name == case)
+            .map(std::slice::from_ref),
+        _ => None,
+    };
+    // Check the selector in-process so a missing name cannot recursively launch the suite.
+    assert_eq!(select(&[]).unwrap().len(), cases.len());
+    assert!(matches!(
+        select(&["--case".into(), "lossless_values".into()]),
+        Some([("lossless_values", _)])
+    ));
+    assert!(select(&["--case".into(), "lossless".into()]).is_none());
+    assert!(select(&["--case".into()]).is_none());
+    assert!(select(&["--test-threads=2".into()]).is_none());
+    assert!(select(&["--case".into(), "lossless_values".into(), "extra".into()]).is_none());
+
+    let Some(selected) = select(&args[1..]) else {
+        eprintln!(
+            "native: expected no arguments or --case NAME with an exact scenario name, got {:?}",
+            &args[1..]
+        );
+        std::process::exit(2);
+    };
     let mut failed = 0;
-    for (name, test) in cases {
-        if args.get(1).is_some_and(|s| s != "--case") || args.get(2).is_some_and(|s| s != name) {
-            continue;
-        }
+    for &(name, test) in selected {
         let result = std::panic::catch_unwind(test);
         if result.is_err() {
             eprintln!("FAIL {name}");

@@ -2199,6 +2199,46 @@ mod tests {
 
     #[test]
     fn desktop_views_use_read_only_sources_and_keep_page_identity() {
+        const CHILD: &str = "OMS_TEST_DESKTOP_BOARD_HOME";
+        const TEST: &str =
+            "desktop_board::tests::desktop_views_use_read_only_sources_and_keep_page_identity";
+        const DONE: &str = "desktop board assertions complete";
+        let Some(home) = std::env::var_os(CHILD) else {
+            // Snapshot and route collection read local accounts even with fixture services.
+            let home = TempDir::new("desktop-home");
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD, &home.0)
+                .env("HOME", &home.0)
+                .env("XDG_CONFIG_HOME", home.0.join(".config"))
+                .env("XDG_STATE_HOME", home.0.join(".state"))
+                .env("XDG_CACHE_HOME", home.0.join(".cache"))
+                .env("OMS_HUD_CACHE_DIR", home.0.join("hud"))
+                .env_remove("CODEX_HOME")
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("PI_CODING_AGENT_DIR")
+                .env_remove("OMS_ANTIGRAVITY_SETTINGS")
+                .env_remove("OMS_MODEL")
+                .env_remove("OMS_PANEL_OWNER")
+                .env_remove("OMS_AGENT")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(DONE),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        assert_eq!(std::env::var_os("HOME").as_ref(), Some(&home));
+        assert_eq!(
+            std::env::var_os("XDG_CONFIG_HOME").unwrap(),
+            Path::new(&home).join(".config")
+        );
+        for key in ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR"] {
+            assert!(std::env::var_os(key).is_none(), "inherited {key}");
+        }
         let tmp = TempDir::new("desktop-board");
         assert!(
             Command::new("git")
@@ -2253,6 +2293,9 @@ mod tests {
             attention_summary(&msg.row_id.0, &msg.cls, ""),
             "작업방 질문"
         );
+        let routes = run("routes", "1");
+        assert_eq!(routes["status"], "ready");
+        assert!(!routes["rows"].as_array().unwrap().is_empty());
         for &view in VIEWS {
             let v = run(view, "1");
             assert_eq!(v["view"], view);
@@ -2330,6 +2373,7 @@ mod tests {
         ] {
             assert!(Options::parse(&commands::strings(&args)).is_err());
         }
+        println!("{DONE}");
     }
 
     #[test]
