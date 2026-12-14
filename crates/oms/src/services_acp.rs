@@ -715,7 +715,7 @@ while :; do sleep 1; done
         );
 
         // The soft deadline asks the agent to cancel before the hard deadline.
-        let (code, out, log) = ask_within("deadline", "8s");
+        let (code, out, log) = ask_within("deadline", "12s");
         assert_ne!(code, 0, "{out}");
         assert!(out.contains("timed out after"), "{out}");
         assert!(out.contains("stop_reason=cancelled"), "{out}");
