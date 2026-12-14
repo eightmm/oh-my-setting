@@ -15,7 +15,7 @@ authorized goal that needs it.
 | Missing prior decisions/blockers | Relevant `oms journal show --blockers` or `--today` | Historical observations; current attention comes from `inbox`. |
 | Effective goal, next action, or completion evidence | `oms runtime envelope show`, `next`, or `evidence show` | Typed projection; never mutation authority. |
 | Full underlying dashboard | `oms state --repo .` | Drill down for source detail. |
-| State consistency verdict | `oms state-verify --repo .` | Diagnosis only; never repairs state. |
+| State consistency verdict | `oms state verify --repo .` | Diagnosis only; never repairs state. |
 
 ## Diagnose and preserve
 
@@ -23,7 +23,7 @@ authorized goal that needs it.
 |---|---|---|
 | Installation summary | `oms status` | Link identity, tools, update state, and active tasks. |
 | Aggregate installation health | `oms doctor` | Managed files, tools, skills, manifests, and provider surfaces. |
-| Narrow domain health | `oms project-doctor`, `oms model-doctor`, or `oms skill-doctor` | Diagnose only that project, model-routing, or skill surface. |
+| Narrow domain health | `oms project doctor`, `oms models doctor`, or `oms skill-forge doctor` | Diagnose only that project, model-routing, or skill surface. |
 | Restorable tracked Git edits | `oms checkpoint` | Same-HEAD tracked snapshot; restore is dry-run unless applied. |
 | Private machine or cluster context | `oms snapshot` | Local agent facts, not a Git restore point. |
 

@@ -60,7 +60,6 @@ const VALUES: &[&str] = &[
     "spawn-main",
     "orchestrator",
     "focus-orchestrator",
-    "lead",
     "swap-main",
     "resume",
     "model",
@@ -77,13 +76,6 @@ const VALUES: &[&str] = &[
     "min-samples",
     "owner",
     "view",
-    "recommend",
-    "recommend-profile",
-    "assignment-json",
-    "risk",
-    "size",
-    "diff",
-    "failed",
     "task",
     "dispatch",
     "main",
@@ -238,7 +230,6 @@ impl Options {
     pub fn parse(args: &[OsString]) -> Result<Self> {
         let mut out = Self::default();
         let mut i = 0;
-        let mut repeated_value = false;
         if let Some(v) = args.first().and_then(|v| v.to_str())
             && matches!(v, "terminal" | "job")
         {
@@ -317,11 +308,7 @@ impl Options {
                     if key == "project" {
                         require(values.is_empty(), "--project accepts one alias")?;
                     }
-                    if key == "lead" {
-                        require(values.is_empty(), "choose one provider lead")?;
-                    }
                     if !REPEATED.contains(&key) {
-                        repeated_value |= !values.is_empty();
                         values.clear();
                     }
                     values.push(value.into());
@@ -335,42 +322,11 @@ impl Options {
             }
         }
         if !out.has("help") {
-            require(
-                !out.has("recommend-profile") || !repeated_value,
-                "--recommend-profile accepts each value option once",
-            )?;
             out.validate()?;
         }
         Ok(out)
     }
     fn validate(&self) -> Result<()> {
-        if self.has("recommend-profile") {
-            let allowed = [
-                "recommend-profile",
-                "repo",
-                "risk",
-                "size",
-                "diff",
-                "role",
-                "model",
-                "account",
-                "reasoning-effort",
-                "workload",
-                "assignment-json",
-            ];
-            return require(
-                self.command.is_none()
-                    && !self.count_rows
-                    && self.has("json")
-                    && self.flags.iter().all(|key| key == "json")
-                    && self
-                        .values
-                        .keys()
-                        .all(|key| allowed.contains(&key.as_str())),
-                "--recommend-profile requires --json and accepts only task evidence and pins",
-            );
-        }
-        self.needs(&["assignment-json"], &["recommend-profile"])?;
         if let Some(command) = self.command.as_deref() {
             let allowed = [
                 "repo",
@@ -466,8 +422,6 @@ impl Options {
                 &["completed", "accepted", "failed", "rejected"][..],
             ),
             ("chat-surface", &["auto", "terminal", "app"][..]),
-            ("risk", &["low", "medium", "high"][..]),
-            ("size", &["small", "medium", "large"][..]),
         ] {
             self.choice(key, choices)?;
         }
@@ -616,7 +570,6 @@ impl Options {
             "compare",
             "next-attention",
             "log",
-            "recommend",
             "salvage",
             "release-main",
             "settle-review",
@@ -704,13 +657,7 @@ impl Options {
         self.needs(&["follow"], &["log"])?;
         self.needs(
             &["reasoning-effort"],
-            &[
-                "dispatch",
-                "continue",
-                "recommend",
-                "orchestrator",
-                "launch",
-            ],
+            &["dispatch", "continue", "orchestrator", "launch"],
         )?;
         if self.has("register-project") {
             require(
@@ -773,14 +720,6 @@ impl Options {
             ],
             &["dispatch", "continue"],
         )?;
-        if self.has("lead") {
-            self.choice("lead", &["alternate"])?;
-            require(
-                (self.get("orchestrator") == Some("codex") && self.has("account"))
-                    || self.get("focus-orchestrator") == Some("codex"),
-                "--lead alternate requires --orchestrator codex --account ID or --focus-orchestrator codex",
-            )?;
-        }
         self.needs(
             &["account"],
             &["dispatch", "continue", "orchestrator", "launch"],
@@ -808,10 +747,7 @@ impl Options {
             }
         }
         self.needs(&["prompt", "label"], &["dispatch", "continue", "council"])?;
-        self.needs(
-            &["workload"],
-            &["dispatch", "continue", "council", "recommend"],
-        )?;
+        self.needs(&["workload"], &["dispatch", "continue", "council"])?;
         self.needs(&["verify"], &["dispatch", "continue", "accept", "finalize"])?;
         self.needs(
             &[
@@ -881,7 +817,6 @@ impl Options {
                 "swap-main",
                 "dispatch",
                 "continue",
-                "recommend",
                 "orchestrator",
             ],
         )?;
@@ -948,7 +883,6 @@ impl Options {
                     ![
                         "native-result",
                         "account",
-                        "lead",
                         "model",
                         "reasoning-effort",
                         "spread-accounts",
@@ -956,7 +890,7 @@ impl Options {
                     ]
                     .iter()
                     .any(|key| self.has(key)),
-                    "Claude/AGY --task-id uses managed plan-run with the frozen assignment; native result, account, lead, model and effort overrides are unsupported",
+                    "Claude/AGY --task-id uses managed plan-run with the frozen assignment; native result, account, model and effort overrides are unsupported",
                 )?;
                 require(
                     self.flags
@@ -980,7 +914,6 @@ impl Options {
                 require(
                     self.get("orchestrator") == Some("codex")
                         && (self.has("task") != self.has("native-result"))
-                        && !self.has("lead")
                         && !self.has("model")
                         && !self.has("reasoning-effort")
                         && !self.has("spread-accounts"),
@@ -1131,7 +1064,6 @@ impl Options {
             !self.has("from-task") || self.has("brief-file"),
             "--from-task requires --brief-file",
         )?;
-        self.needs(&["risk", "size", "diff", "failed"], &["recommend"])?;
         require(
             !self.has("next-attention")
                 || !(self.has("dry-run")
@@ -1237,14 +1169,12 @@ pub fn usage() -> String {
         "usage: oms panel [terminal ACTION | job ACTION] [OPTIONS]\n\nOMS terminal control panel with registered CLI peers.\n\nInteractive startup runs one native session. Set OMS_PANEL_MAIN to select a harness. Use --layout split for the tmux Board with Room custody, --reopen to reconnect, or --watch for the Board alone.\n\n",
     );
     text.push_str("Provider sessions: --orchestrator codex|claude|antigravity [--account ID] [--model MODEL] [--reasoning-effort EFFORT]\nModel and effort apply to new sessions only. The native CLI validates availability.\nThe selected session can work directly using its native permissions. Opening its provider reuses the session. A session cannot submit a task, account change or model override to itself.\nUnbound conversation: --orchestrator PROVIDER [--account ID] --unbound --task TEXT\nFocus a provider session: --focus-orchestrator PROVIDER\n\n");
-    text.push_str("Codex alternate: --orchestrator codex --lead alternate --account ID [--task TEXT] | --focus-orchestrator codex --lead alternate\n\n");
     text.push_str("Bind a canonical task: --orchestrator codex --task-id ID --task TEXT\nReuses the exact claim and durable intent; an unknown send is never resent automatically.\n\n");
     text.push_str("Retain a native report: --orchestrator codex --task-id ID --native-result FILE\nImports digest-bound findings or candidate evidence; does not confirm consumption, completion or acceptance.\n\n");
     text.push_str("Typed return paths/templates and next actions: --results [--task-id ID] --json\nA changed typed report requires --expected-previous-result-sha256 SHA; first capture and identical replay do not.\nReconcile an exact retained result: --native-reconcile ATTEMPT --result-sha256 SHA --decision request-revision|blocked|reviewed\nRetire a verified-unsent first intent: --native-reconcile ATTEMPT --intent-sha256 SHA --decision retire-unsent\nNative next round: --orchestrator codex --task-id ID --task TEXT --after-native-result SHA\nReviewed candidates use existing Plan review, patch-admit and patch-land; reports do not accept or finish tasks.\nClaude/AGY canonical task: --orchestrator claude|antigravity --task-id ID [--dry-run] [--json].\nExplicit Plan tasks use plan-run with the pinned assignment, scope and verifier. This sends no pane input and grants no landing or publication rights.\nRejects --task, account, model, effort and native-result overrides; reconcile existing claims separately.\nOptional reviewed context: --context-pack FILE --expected-context-pack-sha256 SHA. Prepare a selected session excerpt with oms_prepare_lead_plan_context; the pack pins exact ready task/provider and is reference data only.\nDo not pre-claim; this route claims the ready task itself. Inspect retained Plan evidence and checked Plan recovery after an unknown return. Use --continue for a previous --dispatch.\nIncomplete runner output/cleanup stays unknown (exit 75 if producer exit was zero). --dispatch --task-id only labels work.\n\n");
     text.push_str("Fresh Claude account spread: --orchestrator claude --spread-accounts\n\n");
     text.push_str("After a canonical Main swap: --native-adopt ATTEMPT --assignment-sha256 SHA [--result-sha256 SHA]\nResults supplies the exact adoption command. Omit result SHA only when no current result exists.\nAdoption preserves the frozen claim, attempt, account and round; it never resends input or grants acceptance.\nSettled tasks permit retirement-only adoption even after the checkout advances.\n\n");
     text.push_str("Native session: --launch codex|claude [--account ID] [--task TEXT] [--model MODEL] [--reasoning-effort EFFORT]\n\n");
-    text.push_str("Task profile: --recommend-profile KIND --json [--risk RISK --size SIZE | --diff BASE..TIP] [--role ROLE]\nKIND accepts recommendation kinds, configured categories, deterministic, or unresolved. Diff evidence compares two committed or staged tree objects. Optional pins: --model MODEL --account ID --reasoning-effort EFFORT --workload TIER --assignment-json JSON.\n\n");
     text.push_str("Desktop projects: --register-project [PATH] [--alias NAME] [--area NAME] | --unregister-project ALIAS | --projects [--json]\nProject panels: --install-panel claude|codex|antigravity --project ALIAS [--dry-run] [--json] | --uninstall-panel claude|codex|antigravity --project ALIAS [--dry-run] [--json]\n\n");
     text.push_str("Read: --teams [--json] | --results [--task-id ID] [--page N] [--json] [--export FILE]\nWatch: --watch [--view auto|summary|compact|detail|graph|tree] [--count N]\nOptional role preset: --dispatch ROLE --prompt TEXT | --brief-file FILE [--dry-run]\nContinue: --continue TASK --brief-file FILE [--dispatch ROLE]\nOptional comparison: --council --prompt TEXT [--lenses NAMES | --rounds N] [--dry-run]\nAccept: --accept TASK --repo PATH --message TEXT --verify COMMAND\nFinalize: --finalize --owner OWNER --task-id ID --summary-file FILE --outcome OUTCOME\nRecovery: --salvage TASK [--attempt ID]; --retry-delivery --task-id ID\n\nOptions:\n");
     for key in FLAGS {
@@ -1391,7 +1321,6 @@ mod tests {
                 &["--account", "work"],
                 &["--model", "vendor/model-x"],
                 &["--reasoning-effort", "high"],
-                &["--lead", "alternate", "--account", "work"],
                 &["--spread-accounts"],
                 &["--unbound"],
                 &["--host", "tmux"],
@@ -1597,57 +1526,6 @@ mod tests {
         ] {
             assert!(usage().contains(guide));
         }
-    }
-
-    #[test]
-    fn alternate_lead_is_only_for_explicit_codex_launch_task_and_focus() {
-        let parse = |args: &[&str]| Options::parse(&crate::commands::strings(args));
-        let launch = [
-            "--orchestrator",
-            "codex",
-            "--lead",
-            "alternate",
-            "--account",
-            "work",
-        ];
-        let focus = ["--focus-orchestrator", "codex", "--lead", "alternate"];
-        assert!(parse(&launch).is_ok());
-        assert!(parse(&[launch.as_slice(), &["--task", "do work"]].concat()).is_ok());
-        assert!(parse(&focus).is_ok());
-        for args in [
-            &["--lead", "alternate"][..],
-            &["--orchestrator", "codex", "--lead", "alternate"],
-            &[
-                "--orchestrator",
-                "claude",
-                "--lead",
-                "alternate",
-                "--account",
-                "work",
-            ],
-            &["--focus-orchestrator", "claude", "--lead", "alternate"],
-            &["--focus-orchestrator", "codex", "--lead", "primary"],
-            &[
-                "--launch",
-                "codex",
-                "--lead",
-                "alternate",
-                "--account",
-                "work",
-            ],
-            &["--dispatch", "builder", "--lead", "alternate"],
-        ] {
-            assert!(parse(args).is_err(), "accepted {args:?}");
-        }
-        for extra in [
-            &["--spread-accounts"][..],
-            &["--lead", "alternate"],
-            &["--resume", "00112233-4455-4677-8899-aabbccddeeff"],
-        ] {
-            assert!(parse(&[launch.as_slice(), extra].concat()).is_err());
-        }
-        assert!(parse(&[focus.as_slice(), &["--account", "work"]].concat()).is_err());
-        assert!(usage().contains("--focus-orchestrator codex --lead alternate"));
     }
 
     #[test]

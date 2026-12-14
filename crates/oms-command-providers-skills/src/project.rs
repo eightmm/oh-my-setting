@@ -84,16 +84,6 @@ pub(crate) fn style(root: &Path) -> Result<&'static str> {
     }
     Ok("general")
 }
-pub(crate) fn detect(args: &[OsString], ctx: &Context<'_>) -> Result<Output> {
-    let args = Args::parse(args, &[], &[])?;
-    args.count(1)?;
-    Ok(Output::text(format!(
-        "{}\n",
-        style(&ctx.path(args.positional.first().map(String::as_str).unwrap_or(".")))?
-    )))
-}
-
-/// Returns unmanaged text and the selected managed block, refusing broken framing.
 pub(crate) fn block(text: &str, begin: &str, end: &str) -> Result<(String, Option<String>)> {
     let mut outside = String::new();
     let mut inside = String::new();
@@ -566,12 +556,10 @@ pub(crate) fn apply(args: &[OsString], ctx: &Context<'_>) -> Result<Output> {
                 || ((n.starts_with("slurm") || n.starts_with("submit")) && n.ends_with(".sh"))
         })
     }) || files.iter().any(|p| {
-        p != &root.join("scripts/apply-project-template.sh")
-            && matches!(
-                p.extension().and_then(|e| e.to_str()),
-                Some("sh" | "sbatch")
-            )
-            && read(p, LIMIT).is_ok_and(|s| s.windows(7).any(|w| w == b"#SBATCH"))
+        matches!(
+            p.extension().and_then(|e| e.to_str()),
+            Some("sh" | "sbatch")
+        ) && read(p, LIMIT).is_ok_and(|s| s.windows(7).any(|w| w == b"#SBATCH"))
     });
     slurm |= base == "ml"
         && (["sbatch", "srun", "sinfo"].iter().any(|bin| installed(bin))
@@ -1110,7 +1098,7 @@ pub(crate) fn apply(args: &[OsString], ctx: &Context<'_>) -> Result<Output> {
         match privacy(&args, ctx) {
             Ok(result) => out.push_str(&String::from_utf8_lossy(&result.out)),
             Err(_) => out.push_str(
-                "warn: could not hide agent files from git; run: oms project-private status\n",
+                "warn: could not hide agent files from git; run: oms project private status\n",
             ),
         }
     }
@@ -1360,7 +1348,7 @@ pub(crate) fn privacy(args: &[OsString], ctx: &Context<'_>) -> Result<Output> {
                     ))
                     .collect::<String>(),
                 if exposed > 0 {
-                    "agent file(s) visible to git; run: oms project-private apply"
+                    "agent file(s) visible to git; run: oms project private apply"
                 } else {
                     "no agent files exposed"
                 }
@@ -1392,7 +1380,7 @@ pub(crate) fn privacy(args: &[OsString], ctx: &Context<'_>) -> Result<Output> {
         if !updated.is_empty() {
             updated.push_str("\n\n");
         }
-        updated.push_str(&format!("{BEGIN}\n# Local-only agent harness files (oms project-private). Not committed.\n{}\n{END}\n", entries.join("\n")));
+        updated.push_str(&format!("{BEGIN}\n# Local-only agent harness files (oms project private). Not committed.\n{}\n{END}\n", entries.join("\n")));
     } else if !updated.is_empty() {
         updated.push('\n');
     }
@@ -1585,7 +1573,7 @@ pub(crate) fn doctor(args: &[OsString], ctx: &Context<'_>) -> Result<Output> {
     )?;
     if private.code != 0 {
         warned = true;
-        messages.push("warn: agent files visible to git; run: oms project-private apply".into());
+        messages.push("warn: agent files visible to git; run: oms project private apply".into());
     }
     let docs = root.join("docs");
     if docs.is_dir() {
@@ -1817,7 +1805,7 @@ fn doctor_ml(
         messages.push("ok: core ml docs scaffold complete under docs/".into());
     } else {
         messages.push(format!(
-            "note: {missing_docs} optional ML doc(s) absent under docs/; create them with: apply-project-template.sh ml {} --full-docs",
+            "note: {missing_docs} optional ML doc(s) absent under docs/; create them with: oms project apply ml {} --full-docs",
             root.display()
         ));
     }
@@ -1840,7 +1828,7 @@ fn doctor_ml(
     } else {
         *warned = true;
         messages.push(format!(
-            "warn: scripts/check.sh missing or not executable; restore execute permission if present, or re-run: apply-project-template.sh ml {}",
+            "warn: scripts/check.sh missing or not executable; restore execute permission if present, or re-run: oms project apply ml {}",
             root.display()
         ));
     }
@@ -2125,37 +2113,6 @@ pub(crate) fn init(args: &[OsString], ctx: &Context<'_>) -> Result<Output> {
             private_state = "exposed";
         }
     }
-    let verify_cmd = if root.join("scripts/check.sh").is_file() {
-        "bash scripts/check.sh"
-    } else if root.join("pyproject.toml").is_file()
-        || root.join("pytest.ini").is_file()
-        || (root.join("tests").is_dir()
-            && walk(&root.join("tests"), 3, &[])
-                .unwrap_or_default()
-                .iter()
-                .any(|p| p.extension().is_some_and(|e| e == "py")))
-    {
-        "pytest"
-    } else if root.join("package.json").is_file()
-        && optional(&root.join("package.json"))
-            .unwrap_or_default()
-            .windows(6)
-            .any(|w| w == b"\"test\"")
-    {
-        "npm test"
-    } else if root.join("Makefile").is_file()
-        && String::from_utf8_lossy(&optional(&root.join("Makefile")).unwrap_or_default())
-            .lines()
-            .any(|l| l.starts_with("test:"))
-    {
-        "make test"
-    } else if root.join("Cargo.toml").is_file() {
-        "cargo test"
-    } else if root.join("go.mod").is_file() {
-        "go test ./..."
-    } else {
-        "<your test command>"
-    };
     let mut out = format!(
         "oms init: {} (style={selected}, memory={}, rules={rules_state}, spec={spec_state})\noms init: tick registry not registered\n",
         root.display(),
@@ -2164,60 +2121,13 @@ pub(crate) fn init(args: &[OsString], ctx: &Context<'_>) -> Result<Output> {
     if private_state == "just-hidden" {
         out.push_str("oms init: hid the agent files from git (.git/info/exclude)\n");
     }
-    out.push_str("\nNext actions:\n");
-    match rules_state {
-        "missing" => out.push_str(&format!(
-            "- No project rules yet: 'oms apply-project-template {selected} .' (auto|general|ml|slurm), then fill PROJECT.md.\n"
-        )),
-        "partial" => out.push_str(
-            "- Project rules are only in one of AGENTS.md/CLAUDE.md: re-run 'oms apply-project-template auto .' and check 'oms project-doctor .'.\n",
-        ),
-        _ => match spec_state {
-            "missing" if root.join("PROJECT.md").is_file() => {
-                out.push_str("- PROJECT.md has no State field: confirm the spec before broad work.\n");
-            }
-            "missing" => {
-                out.push_str("- Rules applied but PROJECT.md is missing: 'oms apply-project-template auto .' recreates it.\n");
-            }
-            "draft" => {
-                out.push_str("- PROJECT.md state is draft: confirm the spec (goal, commands, verification) before broad work.\n");
-            }
-            "invalid" => {
-                out.push_str("- PROJECT.md State is invalid and requires confirmation before broad work.\n");
-            }
-            _ => {
-                out.push_str("- Project rules and PROJECT.md are in place: 'oms project-doctor .' verifies drift.\n");
-            }
-        },
+    if rules_state == "partial" {
+        out.push_str("Check managed project files with 'oms project doctor'.\n");
     }
-    out.push_str("- Run 'oms state' to see task/plan/board/runs at a glance.\n");
-    if root
-        .join(".oms/task/current.md")
-        .metadata()
-        .is_ok_and(|m| m.len() > 0)
-    {
-        out.push_str("- An active task exists: 'oms agent-task context' to resume it.\n");
-    } else {
-        out.push_str(&format!(
-            "- No active task: 'oms agent-task init --goal \"...\" --verify \"{verify_cmd}\"'.\n"
-        ));
-    }
-    if root.join(".oms/plan/tasks.json").is_file() {
-        out.push_str("- A plan exists: 'oms agent-plan ready' for actionable tasks.\n");
-    } else {
-        out.push_str("- To split work across agents: 'oms agent-plan add ...' (in GitHub project mode add --issue N) then 'next --claim --provider NAME'.\n");
-    }
-    out.push_str("- Distill verified repo lessons (build quirks, test invocation, domain rules) into project skills: 'oms skill-forge add --name oms-NAME' — evidence-backed only, all three CLIs load them natively.\n");
-    if selected == "ml" {
-        out.push_str("- ML repo: 'oms data-manifest check --name <manifest>' then 'oms data-manifest leakage --name <manifest>' before training when registered splits exist;\n  wrap runs in 'oms run-ledger' / 'oms run capsule' and claim on 'oms experiment-board'.\n");
-    }
-    out.push_str("- Reusable worker personas: 'oms agent-role list' (create with 'agent-role --name NAME init').\n");
     if private_state == "exposed" {
-        out.push_str("- Agent files are still visible to git: 'oms project-private apply' keeps a public repo clean (--untrack for committed ones).\n");
+        out.push_str("- Agent files are still visible to git: 'oms project private apply' keeps a public repo clean (--untrack for committed ones).\n");
     } else if private_state == "n/a" {
         out.push_str("- Not a git repo yet: after 'git init', re-run 'oms init' so the agent files stay out of the history.\n");
     }
-    out.push_str(&format!("- Before claiming done: '{verify_cmd}'.\n"));
-    out.push_str("Feature readiness: council and panel workers need no PROJECT.md.\n  autopilot needs a confirmed PROJECT.md.\n  goal-drive needs an agent-plan with verify commands and a clean tree.\n");
     Ok(Output::text(out))
 }

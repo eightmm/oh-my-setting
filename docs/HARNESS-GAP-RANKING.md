@@ -1,5 +1,7 @@
 # OMS 부족 기능 순위: 다른 하네스·오케스트레이터·협업 도구 대비
 
+> 과거 조사 기록입니다. 현재 명령은 [명령 안내](COMPONENTS.md)를 참고하세요.
+
 작성: 2026-11-22. **COMPARISON / CANDIDATE RANKING ONLY**.
 2차 대조: 2026-11-23, main `afbf42b`.
 Source baseline: `76ff19f`(재검증 기준). 2026-11-22의 순위 1–7(현재 1·2·4·12·7·6·5위)은 설치된 `f3296931` 소스로 다시 확인했다(`7ace15b7` native Codex claim·intent, `7cce75b3` task 선기록 포함).
@@ -103,7 +105,7 @@ Source baseline: `76ff19f`(재검증 기준). 2026-11-22의 순위 1–7(현재 
 | 순위 | 공백 | 가진 도구 | OMS 현황 | 확인 | 관계 | 진행 | 다음 PR 단위 |
 |---|---|---|---|---|---|---|---|
 | 8 | native child 역할의 실효 권한 검증 | — | `agent-role` 정적 렌더링·`surface`(`native.rs`, `render.rs`, `tests/native.rs`), `doctor.rs` 설정 감사(`:463`·`:651`이 `"effective":"unknown"`을 고정), `18920ced`의 `provider-capabilities.json` `tool_guard` 한계 명시(Codex `hooks.json`에 `PreToolUse` 없음; fixture는 기록된 파일만 검증)가 있음. provider·계정별 native child 실효 권한 검증 fixture와 enforced/advisory 구분 보고는 아직 없음. | 소스(이슈) | 정합 | #277 | provider·계정별 read-only 실효 권한 fixture와 surface 구분 보고 |
-| 9 | 결정적 정체 감지와 attention 승격 | Gas Town Problems 뷰 | `fail-ledger --stalls`(`failures.rs` `error-repeat`), `open-failures` inbox attention(`state_projection.rs`), 호출자 없는 `advisory::detect_stalls`(`advisory.rs:59`), 패널 `attention.rs:241-253`의 worker가 모두 terminal인 `held` task 전용 `stale`이 있음. 활성 무출력·반복 실패 worker를 Main attention으로 결정적 승격하는 경로는 미연결. 원 순위 9/현재 순위 9의 검증된 소스 범위: Inbox와 Dashboard가 최근 실패 횟수를 정확히 표시한다. 일반 교번·순환 감지는 남아 있다. | 소스 | 조건부(AI 감독 계층·자동 kill은 [비범위](CONTROL-PLANE-EVOLUTION.md#7-착수하지-않을-작업), advisory 전용) |  | LLM 없이 무출력·반복 실패 판정 → advisory attention 승격 |
+| 9 | 결정적 정체 감지와 attention 승격 | Gas Town Problems 뷰 | `fail-ledger --stalls`(`failures.rs` `error-repeat`), `open-failures` inbox attention(`state_projection.rs`), 패널 `attention.rs:241-253`의 worker가 모두 terminal인 `held` task 전용 `stale`이 있음. 활성 무출력·반복 실패 worker를 Main attention으로 결정적 승격하는 경로는 미연결. 원 순위 9/현재 순위 9의 검증된 소스 범위: Inbox와 Dashboard가 최근 실패 횟수를 정확히 표시한다. 일반 교번·순환 감지는 남아 있다. | 소스 | 조건부(AI 감독 계층·자동 kill은 [비범위](CONTROL-PLANE-EVOLUTION.md#7-착수하지-않을-작업), advisory 전용) |  | LLM 없이 무출력·반복 실패 판정 → advisory attention 승격 |
 | 10 | Worker sandbox 기본 적용과 네트워크 정책 | Codex 커널 sandbox | `oms-supervisor` `sandbox.rs`에 Linux `bwrap --unshare-net`·macOS `sandbox-exec (deny network*)` 래퍼와 테스트(`sandbox.rs`, `providers.rs`)가 있음. 다만 `providers.rs:2089-2096`은 `OMS_WORKER_SANDBOX`가 `strict`·`auto`일 때만 worker를 감싸고 `auto`는 `codex`를 건너뛰므로, 변수를 설정하지 않으면 OMS 래퍼(bwrap·sandbox-exec)만 꺼진다. native Codex worker는 자체 `--sandbox workspace-write`(쓰기)·`read-only`(읽기) 플래그로 계속 실행된다(`providers.rs:1425-1432`). `:2127`은 `allow_network: true`를 고정함. | 소스 | 조건부(AH-06 별도 승인; 기본값·네트워크 정책 변경) | [AH-06](AGENT-HARNESS-WORK-PACKETS.md) | hook이 없는 transport부터 opt-in 네트워크 차단과 기본값 승인 |
 | 11 | macOS 지원 증거와 CI 재편입 경로 | — | CI는 Linux 전용이다(`cb33f48`, #339). macOS는 지원 host로 남아 있고 `tests/bsd-portability-smoke.sh`가 `scripts/check.sh`에 연결되어 있지만, macOS에서 돌린 결과를 남기는 경로와 job을 되살리는 조건은 정해져 있지 않다. macOS 간헐 실패 #327·#343은 열려 있다 | 소스 | 정합(CI를 다시 넓히는 것은 owner 결정) | #327, #343 | ① macOS host에서 돌린 local 검증 결과를 기록하는 절차 ② 재편입 조건과 job 복원 절차 |
 | 12 | land의 CI 대기 시간 중 남은 부분 | merge queue 계열의 병렬 CI | 전체 run이 성공해야 설치 증거가 됨. main `3a949a53`의 전체 run [45127563695](https://github.com/eightmm/oh-my-setting/actions/runs/45127563695)는 lint·focused·rust(ubuntu-24.04)·native(ubuntu-latest, copy)·gate가 모두 성공했고 macOS job은 없다. full run 4건(2026-11-22 기록): [45023841198](https://github.com/eightmm/oh-my-setting/actions/runs/45023841198) macOS 시작 run 생성 후 18분58초·Rust 15분40초, [45030929261](https://github.com/eightmm/oh-my-setting/actions/runs/45030929261) 14초·12분46초, [45034519648](https://github.com/eightmm/oh-my-setting/actions/runs/45034519648) 17초·20분56초, [45041082643](https://github.com/eightmm/oh-my-setting/actions/runs/45041082643) 19초·18분10초. Linux Rust는 네 run 모두 약 9분. 제때 시작한 세 run은 macOS job 소요 시간이 지배한다. 원 순위 4/현재 순위 12의 검증된 소스 범위: pre-push는 Git이 고른 실제 hook worktree에서 실행되고, 기존 hook의 정확한 legacy 형태를 이전하며, positive-ref 전체 검사와 전체 native code gate는 보존된다. 2026-11-23 2차 대조: CI는 Linux 전용이 되었다(`cb33f48`, #339; `.github/workflows/test.yml`에 macOS job 없음). 위 macOS 대기는 land 경로에서 사라졌고, 남은 대기는 위 실측에서 약 9분인 Linux Rust job이다. | 소스(workflow, land CI 판정, 실측 4건) | 정합(CI와 설치 증거 요구는 유지) |  | ① Linux Rust job의 느린 테스트 계측 ② 3위 `./verify`와 4위 배치 land로 이어감. focused 분할은 병목이 아님 |
@@ -186,7 +188,7 @@ Source baseline: `76ff19f`(재검증 기준). 2026-11-22의 순위 1–7(현재 
 | 4 | CI 우선 land 경로 | 순위 12(CI 대기 시간으로 재정의) |
 | 5 | Room 메시지 MCP 노출 | 순위 7 |
 | 6 | OMS 측 하드 예산 집행 | 순위 6 |
-| 7 | 작업 카테고리 → 모델 tier 별칭과 이유 출력 | 이미 있음: `--workload` tier와 routing 이유(#269). 한 단어 카테고리 별칭도 main에 있다: `oms panel --recommend typo`(`d85aaec3`, `config/task-routing-rules.json` `categories`; 설치 기준 `f3296931` 이후). 순위 항목이 아님 |
+| 7 | 작업 카테고리 → 모델 tier 별칭과 이유 출력 | 당시 추천 기능은 이후 삭제됨 |
 | 8 | Worker sandbox 기본 적용 | 순위 10 |
 | 9 | 결정적 정체 감지와 attention 승격 | 순위 9 |
 | 10 | 편집 단위 checkpoint와 되돌리기 | 순위 13(수동 `oms checkpoint`는 있음) |

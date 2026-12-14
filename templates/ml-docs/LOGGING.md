@@ -7,7 +7,7 @@ required or enabled by this template.
 - Metric definitions, units and evaluation split:
 - Configuration/provenance recorded with results:
 - Resume identity and distributed logging ownership:
-- Metrics file (optional, read by `oms job-digest --metrics FILE`): JSONL, one
+- Metrics file (optional, read by `oms run digest --metrics FILE`): JSONL, one
   object per line `{"step": 120, "name": "train/loss", "value": 0.31,
   "ts": 1767225600}`; `ts` is epoch seconds or ISO-8601. DVCLive
   `plots/metrics/*.tsv` is read as is. A file read, not a watcher:

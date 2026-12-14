@@ -1,4 +1,4 @@
-// oms-panel: a read-only pane over `oms dashboard --json` for Claude Code.
+// oms-panel: a read-only pane over `oms state dashboard --json` for Claude Code.
 //
 // The only process this mod ever starts is that one read-only query. It writes
 // no OMS state, sends nothing to Claude, and never runs a command that the
@@ -57,8 +57,8 @@ async function refresh($, expectedVersion = readVersion) {
     }
     if (expectedVersion !== readVersion) return
     const result = repo
-      ? await $.process.run(['oms', 'dashboard', '--repo', repo, '--json'], { cwd: repo, timeoutMs: RUN_TIMEOUT_MS })
-      : await $.process.run(['oms', 'dashboard', '--json'], { timeoutMs: RUN_TIMEOUT_MS })
+      ? await $.process.run(['oms', 'state', 'dashboard', '--repo', repo, '--json'], { cwd: repo, timeoutMs: RUN_TIMEOUT_MS })
+      : await $.process.run(['oms', 'state', 'dashboard', '--json'], { timeoutMs: RUN_TIMEOUT_MS })
     snapshot = parseDashboard(result)
   } catch {
     // The reason is not shown: it can quote paths or output from the failed start

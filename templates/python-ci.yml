@@ -25,7 +25,7 @@ jobs:
       - name: sync locked environment
         run: uv sync --locked
       # Same entrypoint as local verification. `tests` is the CPU suite
-      # apply-project-template.sh --python-ci required; point it at your own
+      # oms project apply --python-ci required; point it at your own
       # CPU test paths or node IDs if the layout differs. An empty or missing
       # selection fails rather than passing.
       - name: check fast

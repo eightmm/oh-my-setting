@@ -37,7 +37,7 @@ mod storage;
 mod validate;
 pub mod value;
 
-pub use core::{Join, LineageEntry, Room, Selection, Send};
+pub use core::{Join, Room, Selection, Send};
 pub use model::{
     ACK_AFTER, ASKER_AFTER, KINDS, MAIN_OWNERS, MAX_REMINDERS, OVERDUE_AFTER, PERSON_AFTER,
     REPEAT_AFTER, ROLES, SECOND_REMINDER_AFTER, age, member as participant, safe_room_path,

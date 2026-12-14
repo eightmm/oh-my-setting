@@ -2370,7 +2370,7 @@ fn desktop_reviewed_issue() {
         &c.call("tools/call", params(record_tool, &args, &host)),
         "This conversation is not bound to project demo. Open the OMS panel in that project's conversation to act on it.",
     );
-    assert_eq!(record(&source)["argv"][0], "dashboard");
+    assert_eq!(record(&source)["argv"][1], "dashboard");
     let catalog_bindings = json!({
         repo.to_str().unwrap(): {
             &hashed: {
@@ -2401,7 +2401,7 @@ fn desktop_reviewed_issue() {
             c.call("tools/call", params(record_tool, &wrong, &host))["result"]["isError"],
             true
         );
-        assert_eq!(record(&source)["argv"][0], "dashboard");
+        assert_eq!(record(&source)["argv"][1], "dashboard");
     }
     let mut forged = args.clone();
     forged["conversationDigest"] = json!("b".repeat(32));
@@ -2519,8 +2519,8 @@ fn desktop_reviewed_issue() {
         &c.call("tools/call", params(record_tool, &cross_alias, &host)),
         "This conversation is not bound to project other. Open the OMS panel in that project's conversation to act on it.",
     );
-    assert_eq!(record(&source)["argv"][0], "dashboard");
-    assert_eq!(record(&source)["argv"][2], json!(other));
+    assert_eq!(record(&source)["argv"][1], "dashboard");
+    assert_eq!(record(&source)["argv"][3], json!(other));
     bind(&repo);
     fixture_settings(&source, json!({"hold":true,"stdout":receipt.to_string()}));
     let frame = json!({"id":915,"jsonrpc":"2.0","method":"tools/call","params":params(status,&address,&host)});
@@ -2764,7 +2764,7 @@ fn desktop_lead_conversations() {
         c.tool("oms_open_panel", json!({"leadConversations":"yes"}))["result"]["isError"],
         true
     );
-    assert_eq!(record(&source)["argv"][0], "dashboard");
+    assert_eq!(record(&source)["argv"][1], "dashboard");
     std::fs::remove_file(source.join("last-call.json")).unwrap();
     assert_eq!(
         call(
@@ -5340,7 +5340,14 @@ fn conversation_panel() {
     assert_eq!(data["degraded"], true);
     assert_eq!(
         record(&source)["argv"],
-        json!(["dashboard", "--repo", repo, "--json", "--panel-snapshot"])
+        json!([
+            "state",
+            "dashboard",
+            "--repo",
+            repo,
+            "--json",
+            "--panel-snapshot"
+        ])
     );
     let opened = c.tool("oms_open_panel", json!({"leadConversations":true}));
     good(&opened);
@@ -5408,7 +5415,7 @@ fn conversation_panel() {
         json!({"panel":"OMS","project":null,"snapshotOmitted":"busy"})
     );
     assert_eq!(read(&mut c, uri)["text"], current["text"]);
-    assert_eq!(record(&source)["argv"][0], "dashboard");
+    assert_eq!(record(&source)["argv"][1], "dashboard");
     assert_eq!(record(&source)["pid"], snapshot_pid);
     std::fs::write(source.join("snapshot-release"), "").unwrap();
     let ready = c.read();
@@ -5442,7 +5449,7 @@ fn conversation_panel() {
         payload(&idle_open),
         json!({"panel":"OMS","project":null,"snapshot":"attached"})
     );
-    assert_eq!(record(&source)["argv"][0], "dashboard");
+    assert_eq!(record(&source)["argv"][1], "dashboard");
     assert_ne!(record(&source)["pid"], snapshot_pid);
     // An idle OPEN running on the runtime worker also counts as in-flight: a concurrent OPEN or
     // resources/read returns immediately on the input thread without spawning a second dashboard.
@@ -6084,6 +6091,7 @@ fn conversation_panel() {
         assert_eq!(
             record(&source)["argv"],
             json!([
+                "state",
                 "dashboard",
                 "--repo",
                 repo,
@@ -6102,7 +6110,14 @@ fn conversation_panel() {
             assert!(payload(&unbound)["dashboard"]["conversationMain"].is_null());
             assert_eq!(
                 record(&source)["argv"],
-                json!(["dashboard", "--repo", repo, "--json", "--panel-snapshot"])
+                json!([
+                    "state",
+                    "dashboard",
+                    "--repo",
+                    repo,
+                    "--json",
+                    "--panel-snapshot"
+                ])
             );
         }
     }
@@ -6243,7 +6258,7 @@ fn conversation_panel() {
         ),
         expected_demo_refusal,
     );
-    assert_eq!(record(&source)["argv"][0], "dashboard");
+    assert_eq!(record(&source)["argv"][1], "dashboard");
     {
         use sha2::{Digest, Sha256};
         let digest = format!("{:x}", Sha256::digest(thread.as_bytes()));
@@ -6546,9 +6561,9 @@ fn catalog_write_binding_boundaries() {
         let calls = logged_calls();
         assert_eq!(calls.len(), write_tools.len(), "{label}");
         assert!(
-            calls
-                .iter()
-                .all(|entry| entry["argv"][0] == "dashboard" && entry["argv"][2] == json!(repo_a)),
+            calls.iter().all(|entry| entry["argv"][0] == "state"
+                && entry["argv"][1] == "dashboard"
+                && entry["argv"][3] == json!(repo_a)),
             "{label}: {calls:?}"
         );
         assert_eq!(snapshot_tree(&repo_a), before_a);
@@ -6716,9 +6731,9 @@ fn catalog_write_binding_boundaries() {
     let cross_calls = logged_calls();
     assert_eq!(cross_calls.len(), write_tools.len() * 2);
     assert!(
-        cross_calls
-            .iter()
-            .all(|entry| entry["argv"][0] == "dashboard" && entry["argv"][2] == json!(repo_b)),
+        cross_calls.iter().all(|entry| entry["argv"][0] == "state"
+            && entry["argv"][1] == "dashboard"
+            && entry["argv"][3] == json!(repo_b)),
         "{cross_calls:?}"
     );
     assert_eq!(snapshot_tree(&repo_a), before_a);
@@ -8368,7 +8383,11 @@ fn request_cancellation() {
                 2,
                 "queued work must never invoke its command: {calls:?}"
             );
-            assert!(calls.iter().all(|call| call["argv"][0] == "dashboard"));
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| call["argv"][0] == "state" && call["argv"][1] == "dashboard")
+            );
             // Neither an unknown nor a completed cancellation poisons a later
             // request using that identifier; no tombstone is retained.
             send(
@@ -11459,8 +11478,10 @@ fn fake_oms() {
         println!("{}", json!({"schema":1,"providers":[row]}));
         return;
     }
+    let snapshot =
+        matches!(args.as_slice(), [root, view, ..] if root == "state" && view == "dashboard");
     if cfg["snapshotGate"] == true {
-        if args.first().is_some_and(|v| v == "dashboard") {
+        if snapshot {
             std::fs::write(source.join("snapshot-ready"), "").unwrap();
             until(|| source.join("snapshot-release").exists());
         } else if args.get(1).is_some_and(|v| v == "desktop-requests") {
@@ -11468,9 +11489,7 @@ fn fake_oms() {
             return;
         }
     }
-    if cfg["projectLead"] == true
-        && args.first().is_some_and(|v| v == "dashboard")
-        && !args.iter().any(|v| v == "--conversation-digest")
+    if cfg["projectLead"] == true && snapshot && !args.iter().any(|v| v == "--conversation-digest")
     {
         if let Some(code) = cfg["dashboardExit"].as_i64() {
             std::process::exit(code as i32);
@@ -11483,9 +11502,7 @@ fn fake_oms() {
         );
         return;
     }
-    if args.first().is_some_and(|v| v == "dashboard")
-        && args.iter().any(|v| v == "--conversation-digest")
-    {
+    if snapshot && args.iter().any(|v| v == "--conversation-digest") {
         if let Some(code) = cfg["dashboardExit"].as_i64() {
             std::process::exit(code as i32);
         }

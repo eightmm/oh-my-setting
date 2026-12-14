@@ -86,7 +86,7 @@ intake while the canonical writer serializes apply with existing shell callers.
 | --- | --- |
 | `admission` | `Policy`, isolated candidate/floor verification, scope, syntax, test-reduction and encoding checks, batch-prefix verification, regression observations, authenticated report/index/capture outcome |
 | `landing` | Approval identity validation, frozen publication, canonical `receipt_digest`, intent/apply/lineage/completion and non-applying recovery |
-| `delivery` | Exact-HEAD gate clone, request-stamped host receipts, push CAS, lock status, exact-SHA CI/full selection, shared checkout fast-forward and conflict preview |
+| `delivery` | Validated push base, exact-HEAD gate clone, request-stamped host receipts, push CAS, lock status, exact-SHA CI/full selection, shared checkout fast-forward and conflict preview |
 | `guard` | Dirty-byte snapshots, shared path matcher, committed changes since begin, stale-owner/TTL observations |
 | `checkpoint` | Staged/unstaged snapshots, integrity/reconstruction checks, mandatory restore backup, bounded PAX/USTAR untracked capture and exclusive missing-file restore |
 | `candidate` | Linked results, finite numeric values, per-link supersession, conflicts, condition markers and single-tool/direction ranking |
@@ -96,10 +96,8 @@ intake while the canonical writer serializes apply with existing shell callers.
 | `suggestions` | Rule-table advice from existing CI, PR and review facts; never executes suggested actions |
 | `report` | Strict `github_remote`/`github_slug`, allowlisted metadata, privacy refusal, bounded URL fallback, explicit issue/comment publication |
 | `notes` | Scanned notes skeleton, bounded `receipt_bytes`, exact-byte `handoff` with its explicit recorded range boundary published first |
-| `attribution` | `record_landing`, `record_commits`, `author_kinds`, blame-session and explicit local notes export; observations grant no authority |
+| `attribution` | `record_landing`, `record_commits`, blame-session and explicit local notes export; observations grant no authority |
 | `red` | `split_patch`, bounded per-file advisory `check`, `Request` and `render`; never changes admission authority |
-| `helpers` | Exact transient/panel-call classifiers, bounded sanitized worker guard details, local gate timing parser, recorded/range-base helpers |
-| `managed` | Managed copy `marker_path`, `path_hash`, `read_marker`, `intact_copy`, `inspect_copy` and `owned_source_under`; markers require current-byte proof |
 | `cli`, `git`, `storage` | Private parser, supervised fixed argv, raw tracked bytes/modes/index fingerprints, no-follow CAS/fsynced storage and canonical locks |
 
 JSON records reuse the operations value type and the shared Python-compatible
@@ -271,9 +269,7 @@ adversary coverage need the parent supervisor/verification lane. These are not c
 as passing behavior based on compilation.
 
 The [landing contract suite](tests/landing_contract.rs) covers the native
-routes behind [`patch-admit.sh`](../../scripts/patch-admit.sh),
-[`patch-land.sh`](../../scripts/patch-land.sh), and
-[`land.sh`](../../scripts/land.sh).
+routes behind `oms patch-admit`, `oms patch-land` and `oms land`.
 The original migration notes cited `draft-pr-smoke.sh`,
 `durable-writers-contract-smoke.sh`, `scripts-smoke.sh`,
 `dispatch_results.py` and `auto_review.py` as historical evidence.

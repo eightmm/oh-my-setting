@@ -538,7 +538,7 @@
         },
         "query": {
           "type": "string",
-          "description": "Name, path, or qualified-name fragment to match, such as plan-run or scripts/graph.sh."
+          "description": "Name, path, or qualified-name fragment to match, such as oms_native_route or scripts/lib/platform.sh."
         }
       },
       "required": [
@@ -642,7 +642,7 @@
         },
         "node": {
           "type": "string",
-          "description": "Project-graph node id from oms_project_graph_query, such as symbol:scripts/plan-run.sh::main."
+          "description": "Project-graph node id from oms_project_graph_query, such as symbol:scripts/lib/platform.sh::oms_native_route."
         }
       },
       "required": [

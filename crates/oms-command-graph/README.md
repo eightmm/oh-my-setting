@@ -25,8 +25,9 @@ parse is pending. Parser failures propagate rather than becoming empty graphs.
 and a thread-safe `oms-command-plan::Services`. Existing buffered entrypoints
 retain their signatures and refuse unavailable producer projections. Runtime-only
 hosts can use `run_with_runtime_services`; direct bundle consumers can call
-`project::context::compile_bundle_with_services` with explicit execution and
-state roots. The host still owns lifecycle, room, approval and evidence services.
+`project::context::compile_bundle_with_host` with explicit execution and
+state roots and an optional installation root. The host still owns lifecycle,
+room, approval and evidence services.
 
 `OMS_INSTALL_ROOT` identifies the trusted packaged installation. A directory
 is accepted as a root when it contains `config/graphs`, `scripts/oms` or the

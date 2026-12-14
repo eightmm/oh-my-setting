@@ -68,19 +68,9 @@ EOF
 set -euo pipefail
 [ "${OMS_NATIVE_NO_AUTO_STAGE:-0}" = 1 ] || exit 98
 [ "${4:-}" = -- ] && [ "${5:-}" = install ] && [ "${6:-}" = --plan ] && [ "${7:-}" = --plan ] || exit 98
-mode="$1"
+[ "$1" = --oms-dispatch ] || exit 98
 shift 7
-case "$mode" in
-  --oms-select) exit 0 ;;
-  --oms-dispatch)
-    if [ "$#" -gt 0 ]; then
-      printf 'fixture install plan %s\n' "$*"
-    else
-      printf 'fixture install plan\n'
-    fi
-    ;;
-  *) exit 98 ;;
-esac
+printf 'fixture install plan%s\n' "${*:+ $*}"
 EOF
   chmod +x "$plan_dir/built/oms"
   oms_smoke_stage_native "$checkout/target/oms-native/$revision" "$plan_dir/built"
@@ -220,8 +210,8 @@ EOF
     [ "$corrupt_rc" -eq 2 ] || fail "corrupted oms list did not fail with exit 2 (got $corrupt_rc)"
     for launcher in run doctor uninstall; do
       corrupt_rc=0
-      bash "$case_dir/checkout/scripts/$launcher.sh" --help >/dev/null 2>&1 || corrupt_rc=$?
-      [ "$corrupt_rc" -eq 2 ] || fail "direct $launcher accepted a corrupt payload ($mode, got $corrupt_rc)"
+      "$HOME/.local/bin/oms" "$launcher" --help >/dev/null 2>&1 || corrupt_rc=$?
+      [ "$corrupt_rc" -eq 2 ] || fail "installed oms $launcher accepted a corrupt payload ($mode, got $corrupt_rc)"
     done
 
     # Put a fast cargo shim on PATH only during repair so cargo builds instantly by copying build_dir.

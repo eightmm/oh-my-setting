@@ -1,8 +1,7 @@
 # Native slurm-submit domain
 
-This crate implements [`oms slurm-submit`](../../docs/COMPONENTS.md) in the root
-Rust workspace. The [shell compatibility entry point](../../scripts/slurm-submit.sh)
-routes to the same native command.
+This crate implements [`oms slurm submit`](../../docs/COMPONENTS.md) in the root
+Rust workspace.
 
 ## Public adapters and modes
 

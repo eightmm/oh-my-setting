@@ -91,9 +91,8 @@ The native pure projections and renderers are covered by
 `views_and_render`, `boundary`, `legacy_parity`, and `bounds_unicode_and_lineage`
 cover read views, frozen report/text cases, limits, Unicode and baseline lineage.
 The native [runtime router](../crates/oms-runtime/src/router.rs) supplies the
-fresh envelope and bounded prior-envelope reader. The retired Python test and
-`scripts/runtime.sh` are migration history, not current test entrypoints. This
-documentation audit did not run Rust fixtures or a native CLI round-trip.
+fresh envelope and bounded prior-envelope reader. This documentation audit
+did not run Rust fixtures or a native CLI round-trip.
 
 The first implementation provides agent-facing JSON/text views. Automatic tmux
 panel integration, navigation focus tests, human-only decision classification,

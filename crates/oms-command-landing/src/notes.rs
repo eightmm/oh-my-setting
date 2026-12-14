@@ -215,7 +215,7 @@ pub fn handoff(
         to.succeeds(&["merge-base", "--is-ancestor", &sha, &reference])?,
         "target remote-tracking ref does not contain the producer SHA",
     )?;
-    let base = crate::helpers::recorded_base(&row)?
+    let base = crate::delivery::recorded_base(&row)?
         .ok_or_else(|| crate::Error::new(2, "handoff requires an explicit recorded push range"))?;
     require(
         from.succeeds(&["merge-base", "--is-ancestor", base, &sha])?

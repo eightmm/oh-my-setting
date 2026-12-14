@@ -8849,9 +8849,50 @@ fn adaptive_review_bounds_calls_and_keeps_gate_requirements() {
             repo.write("README.md", "ordinary prose\n");
             repo.git(&["add", "README.md"]);
             let pass = "No defects found.\nCONFIDENCE: 0.9\nGATE: pass\n";
-            let (out, calls) = invoke(&repo, &["--gate", "--verify", "true"], pass);
+            repo.write(".oms/roles/reviewer.md", "project profile marker");
+            let global =
+                PathBuf::from(std::env::var_os("HOME").unwrap()).join(".oh-my-setting/local/roles");
+            fs::create_dir_all(&global).unwrap();
+            fs::write(global.join("reviewer.md"), "global profile marker").unwrap();
+            let (out, calls) = invoke(
+                &repo,
+                &["--role", "reviewer", "--providers", "claude"],
+                pass,
+            );
+            assert_eq!(out.0, 0, "{}", message(&out));
+            assert!(String::from_utf8_lossy(&calls[0].prompt).contains("project profile marker"));
+            let (out, calls) = invoke(
+                &repo,
+                &["--gate", "--role", "reviewer", "--verify", "true"],
+                pass,
+            );
             assert_eq!(out.0, 0, "{}", message(&out));
             assert_eq!(calls.len(), 1, "an explicit gate cannot skip its reviewer");
+            let body = String::from_utf8_lossy(&calls[0].prompt);
+            assert!(
+                body.contains("global profile marker") && !body.contains("project profile marker")
+            );
+            fs::remove_file(global.join("reviewer.md")).unwrap();
+            std::os::unix::fs::symlink(
+                repo.0.join(".oms/roles/reviewer.md"),
+                global.join("reviewer.md"),
+            )
+            .unwrap();
+            let (bad, calls) = invoke(
+                &repo,
+                &["--gate", "--role", "reviewer", "--verify", "true"],
+                pass,
+            );
+            assert_ne!(bad.0, 0);
+            assert!(calls.is_empty());
+            fs::remove_file(global.join("reviewer.md")).unwrap();
+            let (bad, calls) = invoke(
+                &repo,
+                &["--role", "../reviewer", "--gate", "--verify", "true"],
+                pass,
+            );
+            assert_ne!(bad.0, 0);
+            assert!(calls.is_empty());
             assert!(message(&out).contains("verify: pass"));
             let (out, calls) = invoke(&repo, &["--gate", "--verify", "false"], pass);
             assert_eq!(out.0, 1, "{}", message(&out));

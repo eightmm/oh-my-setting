@@ -333,7 +333,7 @@ fn describe(state: &State<'_>, rows: &[Json], short: &str) -> Vec<u8> {
         add(&j::display(f(row, "ts")));
         add(b" (attempt ");
         add(&j::display(f(row, "attempt")));
-        add(b")\ncheck it: oms run-reconcile list ; squeue -j ");
+        add(b")\ncheck it: oms run reconcile list ; squeue -j ");
         let id = if j::truth(job) {
             j::display(job)
         } else {

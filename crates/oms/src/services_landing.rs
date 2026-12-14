@@ -908,12 +908,7 @@ pub(crate) fn coverage(
     Ok(obj([("covers", listed)]))
 }
 
-pub(crate) fn failure_report(
-    public: &str,
-    cwd: &Path,
-    fingerprint: &str,
-    interrupted: &AtomicBool,
-) -> Result<V> {
+pub(crate) fn failure_report(cwd: &Path, fingerprint: &str, interrupted: &AtomicBool) -> Result<V> {
     if !hex(fingerprint, 16) {
         return Err(fail("malformed failure fingerprint"));
     }
@@ -942,7 +937,7 @@ pub(crate) fn failure_report(
             v.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
                 && v.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && public.lines().any(|t| t == *v)
+                && crate::registry::is_public(std::ffi::OsStr::new(v))
         })
         .map_or_else(|| "unavailable".to_owned(), |v| format!("oms {v}"));
     let (code, catalog, _) = oms_command_failure::run(&argv(&["catalog"]), cwd, interrupted);

@@ -3,7 +3,7 @@ use crate::App;
 pub(crate) fn text(app: App, command: &str) -> (&'static str, &'static str) {
     match (app, command) {
         (App::Events, "") => (
-            r###"usage: agent-events.sh [-h] [--repo REPO]
+            r###"usage: oms agent-events [-h] [--repo REPO]
                        {start,transition,recover-verify-heartbeat,heartbeat,usage,show,list,resume,follow,reconcile,validate,compact}
                        ...
 
@@ -31,13 +31,13 @@ options:
   -h, --help            show this help message and exit
   --repo REPO
 "###,
-            r###"usage: agent-events.sh [-h] [--repo REPO]
+            r###"usage: oms agent-events [-h] [--repo REPO]
                        {start,transition,recover-verify-heartbeat,heartbeat,usage,show,list,resume,follow,reconcile,validate,compact}
                        ...
 "###,
         ),
         (App::Events, "start") => (
-            r###"usage: agent-events.sh start [-h] [--provider PROVIDER] --tool TOOL
+            r###"usage: oms agent-events start [-h] [--provider PROVIDER] --tool TOOL
                              [--task-id TASK_ID] [--run-id RUN_ID]
                              [--parent-attempt-id PARENT_ATTEMPT_ID]
                              [--ref NAME=VALUE]
@@ -67,7 +67,7 @@ options:
   --then-actor THEN_ACTOR
   --then-actor-kind THEN_ACTOR_KIND
 "###,
-            r###"usage: agent-events.sh start [-h] [--provider PROVIDER] --tool TOOL
+            r###"usage: oms agent-events start [-h] [--provider PROVIDER] --tool TOOL
                              [--task-id TASK_ID] [--run-id RUN_ID]
                              [--parent-attempt-id PARENT_ATTEMPT_ID]
                              [--ref NAME=VALUE]
@@ -80,7 +80,7 @@ options:
 "###,
         ),
         (App::Events, "transition") => (
-            r###"usage: agent-events.sh transition [-h] --attempt ATTEMPT --state STATE
+            r###"usage: oms agent-events transition [-h] --attempt ATTEMPT --state STATE
                                   [--expected-state {abandoned,blocked,cancelled,done,failed,queued,review,starting,timed_out,verifying,waiting_approval,waiting_input,working}]
                                   [--expected-seq EXPECTED_SEQ]
                                   [--ref NAME=VALUE]
@@ -104,7 +104,7 @@ options:
   --idempotency-key IDEMPOTENCY_KEY
   --then STATE[:KEY]
 "###,
-            r###"usage: agent-events.sh transition [-h] --attempt ATTEMPT --state STATE
+            r###"usage: oms agent-events transition [-h] --attempt ATTEMPT --state STATE
                                   [--expected-state {abandoned,blocked,cancelled,done,failed,queued,review,starting,timed_out,verifying,waiting_approval,waiting_input,working}]
                                   [--expected-seq EXPECTED_SEQ]
                                   [--ref NAME=VALUE]
@@ -115,7 +115,7 @@ options:
 "###,
         ),
         (App::Events, "recover-verify-heartbeat") => (
-            r###"usage: agent-events.sh recover-verify-heartbeat [-h] --attempt ATTEMPT
+            r###"usage: oms agent-events recover-verify-heartbeat [-h] --attempt ATTEMPT
                                                 --expected-sequence
                                                 EXPECTED_SEQUENCE
 
@@ -124,13 +124,13 @@ options:
   --attempt ATTEMPT
   --expected-sequence EXPECTED_SEQUENCE
 "###,
-            r###"usage: agent-events.sh recover-verify-heartbeat [-h] --attempt ATTEMPT
+            r###"usage: oms agent-events recover-verify-heartbeat [-h] --attempt ATTEMPT
                                                 --expected-sequence
                                                 EXPECTED_SEQUENCE
 "###,
         ),
         (App::Events, "heartbeat") => (
-            r###"usage: agent-events.sh heartbeat [-h] --attempt ATTEMPT [--actor ACTOR]
+            r###"usage: oms agent-events heartbeat [-h] --attempt ATTEMPT [--actor ACTOR]
                                  [--idempotency-key IDEMPOTENCY_KEY]
 
 options:
@@ -139,12 +139,12 @@ options:
   --actor ACTOR
   --idempotency-key IDEMPOTENCY_KEY
 "###,
-            r###"usage: agent-events.sh heartbeat [-h] --attempt ATTEMPT [--actor ACTOR]
+            r###"usage: oms agent-events heartbeat [-h] --attempt ATTEMPT [--actor ACTOR]
                                  [--idempotency-key IDEMPOTENCY_KEY]
 "###,
         ),
         (App::Events, "usage") => (
-            r###"usage: agent-events.sh usage [-h] --attempt ATTEMPT [--tokens TOKENS]
+            r###"usage: oms agent-events usage [-h] --attempt ATTEMPT [--tokens TOKENS]
                              [--duration-ms DURATION_MS]
                              [--cost-microusd COST_MICROUSD]
                              [--ref NAME=VALUE] [--actor ACTOR]
@@ -161,7 +161,7 @@ options:
   --actor ACTOR
   --idempotency-key IDEMPOTENCY_KEY
 "###,
-            r###"usage: agent-events.sh usage [-h] --attempt ATTEMPT [--tokens TOKENS]
+            r###"usage: oms agent-events usage [-h] --attempt ATTEMPT [--tokens TOKENS]
                              [--duration-ms DURATION_MS]
                              [--cost-microusd COST_MICROUSD]
                              [--ref NAME=VALUE] [--actor ACTOR]
@@ -169,7 +169,7 @@ options:
 "###,
         ),
         (App::Events, "show") => (
-            r###"usage: agent-events.sh show [-h] --attempt ATTEMPT [--json] [--bundle]
+            r###"usage: oms agent-events show [-h] --attempt ATTEMPT [--json] [--bundle]
                             [--transcript PATH]
 
 options:
@@ -182,12 +182,12 @@ options:
   --transcript PATH  with --bundle: Claude Code JSONL transcript when none is
                      recorded for the attempt
 "###,
-            r###"usage: agent-events.sh show [-h] --attempt ATTEMPT [--json] [--bundle]
+            r###"usage: oms agent-events show [-h] --attempt ATTEMPT [--json] [--bundle]
                             [--transcript PATH]
 "###,
         ),
         (App::Events, "list") => (
-            r###"usage: agent-events.sh list [-h] [--active]
+            r###"usage: oms agent-events list [-h] [--active]
                             [--state {abandoned,blocked,cancelled,done,failed,queued,review,starting,timed_out,verifying,waiting_approval,waiting_input,working}]
                             [--limit LIMIT] [--json]
 
@@ -198,23 +198,23 @@ options:
   --limit LIMIT
   --json
 "###,
-            r###"usage: agent-events.sh list [-h] [--active]
+            r###"usage: oms agent-events list [-h] [--active]
                             [--state {abandoned,blocked,cancelled,done,failed,queued,review,starting,timed_out,verifying,waiting_approval,waiting_input,working}]
                             [--limit LIMIT] [--json]
 "###,
         ),
         (App::Events, "resume") => (
-            r###"usage: agent-events.sh resume [-h] --attempt ATTEMPT
+            r###"usage: oms agent-events resume [-h] --attempt ATTEMPT
 
 options:
   -h, --help         show this help message and exit
   --attempt ATTEMPT
 "###,
-            r###"usage: agent-events.sh resume [-h] --attempt ATTEMPT
+            r###"usage: oms agent-events resume [-h] --attempt ATTEMPT
 "###,
         ),
         (App::Events, "follow") => (
-            r###"usage: agent-events.sh follow [-h] [--after-event AFTER_EVENT] [--limit LIMIT]
+            r###"usage: oms agent-events follow [-h] [--after-event AFTER_EVENT] [--limit LIMIT]
                               [--timeout TIMEOUT] [--interval INTERVAL]
 
 options:
@@ -224,12 +224,12 @@ options:
   --timeout TIMEOUT
   --interval INTERVAL
 "###,
-            r###"usage: agent-events.sh follow [-h] [--after-event AFTER_EVENT] [--limit LIMIT]
+            r###"usage: oms agent-events follow [-h] [--after-event AFTER_EVENT] [--limit LIMIT]
                               [--timeout TIMEOUT] [--interval INTERVAL]
 "###,
         ),
         (App::Events, "reconcile") => (
-            r###"usage: agent-events.sh reconcile [-h] [--stale-seconds STALE_SECONDS]
+            r###"usage: oms agent-events reconcile [-h] [--stale-seconds STALE_SECONDS]
                                  [--apply] [--json]
 
 options:
@@ -238,32 +238,32 @@ options:
   --apply
   --json
 "###,
-            r###"usage: agent-events.sh reconcile [-h] [--stale-seconds STALE_SECONDS]
+            r###"usage: oms agent-events reconcile [-h] [--stale-seconds STALE_SECONDS]
                                  [--apply] [--json]
 "###,
         ),
         (App::Events, "validate") => (
-            r###"usage: agent-events.sh validate [-h]
+            r###"usage: oms agent-events validate [-h]
 
 options:
   -h, --help  show this help message and exit
 "###,
-            r###"usage: agent-events.sh validate [-h]
+            r###"usage: oms agent-events validate [-h]
 "###,
         ),
         (App::Events, "compact") => (
-            r###"usage: agent-events.sh compact [-h] [--days DAYS] [--apply]
+            r###"usage: oms agent-events compact [-h] [--days DAYS] [--apply]
 
 options:
   -h, --help   show this help message and exit
   --days DAYS
   --apply
 "###,
-            r###"usage: agent-events.sh compact [-h] [--days DAYS] [--apply]
+            r###"usage: oms agent-events compact [-h] [--days DAYS] [--apply]
 "###,
         ),
         (App::Approvals, "") => (
-            r###"usage: approval-inbox.sh [-h] [--repo REPO]
+            r###"usage: oms approval-inbox [-h] [--repo REPO]
                          {request,decide,begin-consume,finish-consume,expire,reconcile,show,list,validate,path}
                          ...
 
@@ -287,13 +287,13 @@ options:
   -h, --help            show this help message and exit
   --repo REPO
 "###,
-            r###"usage: approval-inbox.sh [-h] [--repo REPO]
+            r###"usage: oms approval-inbox [-h] [--repo REPO]
                          {request,decide,begin-consume,finish-consume,expire,reconcile,show,list,validate,path}
                          ...
 "###,
         ),
         (App::Approvals, "request") => (
-            r###"usage: approval-inbox.sh request [-h] [--attempt ATTEMPT] --action ACTION
+            r###"usage: oms approval-inbox request [-h] [--attempt ATTEMPT] --action ACTION
                                  --object-id OBJECT_ID --summary SUMMARY
                                  [--expires-in EXPIRES_IN]
                                  [--base-sha BASE_SHA] [--patch-sha PATCH_SHA]
@@ -315,7 +315,7 @@ options:
   --profile PROFILE
   --parameters-json PARAMETERS_JSON
 "###,
-            r###"usage: approval-inbox.sh request [-h] [--attempt ATTEMPT] --action ACTION
+            r###"usage: oms approval-inbox request [-h] [--attempt ATTEMPT] --action ACTION
                                  --object-id OBJECT_ID --summary SUMMARY
                                  [--expires-in EXPIRES_IN]
                                  [--base-sha BASE_SHA] [--patch-sha PATCH_SHA]
@@ -325,7 +325,7 @@ options:
 "###,
         ),
         (App::Approvals, "decide") => (
-            r###"usage: approval-inbox.sh decide [-h] --approval APPROVAL --decision
+            r###"usage: oms approval-inbox decide [-h] --approval APPROVAL --decision
                                 {approve,deny,reject} --expected-version
                                 EXPECTED_VERSION --actor ACTOR
                                 [--changes-json CHANGES_JSON]
@@ -338,14 +338,14 @@ options:
   --actor ACTOR
   --changes-json CHANGES_JSON
 "###,
-            r###"usage: approval-inbox.sh decide [-h] --approval APPROVAL --decision
+            r###"usage: oms approval-inbox decide [-h] --approval APPROVAL --decision
                                 {approve,deny,reject} --expected-version
                                 EXPECTED_VERSION --actor ACTOR
                                 [--changes-json CHANGES_JSON]
 "###,
         ),
         (App::Approvals, "begin-consume") => (
-            r###"usage: approval-inbox.sh begin-consume [-h] --approval APPROVAL --token GRANT
+            r###"usage: oms approval-inbox begin-consume [-h] --approval APPROVAL --token GRANT
                                        --expected-version EXPECTED_VERSION
                                        --consumer CONSUMER
 
@@ -356,13 +356,13 @@ options:
   --expected-version EXPECTED_VERSION
   --consumer CONSUMER
 "###,
-            r###"usage: approval-inbox.sh begin-consume [-h] --approval APPROVAL --token GRANT
+            r###"usage: oms approval-inbox begin-consume [-h] --approval APPROVAL --token GRANT
                                        --expected-version EXPECTED_VERSION
                                        --consumer CONSUMER
 "###,
         ),
         (App::Approvals, "finish-consume") => (
-            r###"usage: approval-inbox.sh finish-consume [-h] --approval APPROVAL
+            r###"usage: oms approval-inbox finish-consume [-h] --approval APPROVAL
                                         --expected-version EXPECTED_VERSION
                                         --result {consumed,failed} --consumer
                                         CONSUMER
@@ -374,25 +374,25 @@ options:
   --result {consumed,failed}
   --consumer CONSUMER
 "###,
-            r###"usage: approval-inbox.sh finish-consume [-h] --approval APPROVAL
+            r###"usage: oms approval-inbox finish-consume [-h] --approval APPROVAL
                                         --expected-version EXPECTED_VERSION
                                         --result {consumed,failed} --consumer
                                         CONSUMER
 "###,
         ),
         (App::Approvals, "expire") => (
-            r###"usage: approval-inbox.sh expire [-h] [--apply] [--json]
+            r###"usage: oms approval-inbox expire [-h] [--apply] [--json]
 
 options:
   -h, --help  show this help message and exit
   --apply     append terminal expiry rows (default: report only)
   --json
 "###,
-            r###"usage: approval-inbox.sh expire [-h] [--apply] [--json]
+            r###"usage: oms approval-inbox expire [-h] [--apply] [--json]
 "###,
         ),
         (App::Approvals, "reconcile") => (
-            r###"usage: approval-inbox.sh reconcile [-h]
+            r###"usage: oms approval-inbox reconcile [-h]
                                    [--older-than-seconds OLDER_THAN_SECONDS]
                                    [--apply] [--json]
 
@@ -404,24 +404,24 @@ options:
   --apply               append interrupted/unknown rows (default: report only)
   --json
 "###,
-            r###"usage: approval-inbox.sh reconcile [-h]
+            r###"usage: oms approval-inbox reconcile [-h]
                                    [--older-than-seconds OLDER_THAN_SECONDS]
                                    [--apply] [--json]
 "###,
         ),
         (App::Approvals, "show") => (
-            r###"usage: approval-inbox.sh show [-h] --approval APPROVAL [--json]
+            r###"usage: oms approval-inbox show [-h] --approval APPROVAL [--json]
 
 options:
   -h, --help           show this help message and exit
   --approval APPROVAL
   --json
 "###,
-            r###"usage: approval-inbox.sh show [-h] --approval APPROVAL [--json]
+            r###"usage: oms approval-inbox show [-h] --approval APPROVAL [--json]
 "###,
         ),
         (App::Approvals, "list") => (
-            r###"usage: approval-inbox.sh list [-h] [--pending]
+            r###"usage: oms approval-inbox list [-h] [--pending]
                               [--state {approved,consumed,consuming,denied,expired,failed,interrupted,requested}]
                               [--effective-state {approved,consumed,consuming,denied,expired,failed,interrupted,requested}]
                               [--json]
@@ -433,28 +433,28 @@ options:
   --effective-state {approved,consumed,consuming,denied,expired,failed,interrupted,requested}
   --json
 "###,
-            r###"usage: approval-inbox.sh list [-h] [--pending]
+            r###"usage: oms approval-inbox list [-h] [--pending]
                               [--state {approved,consumed,consuming,denied,expired,failed,interrupted,requested}]
                               [--effective-state {approved,consumed,consuming,denied,expired,failed,interrupted,requested}]
                               [--json]
 "###,
         ),
         (App::Approvals, "validate") => (
-            r###"usage: approval-inbox.sh validate [-h]
+            r###"usage: oms approval-inbox validate [-h]
 
 options:
   -h, --help  show this help message and exit
 "###,
-            r###"usage: approval-inbox.sh validate [-h]
+            r###"usage: oms approval-inbox validate [-h]
 "###,
         ),
         (App::Approvals, "path") => (
-            r###"usage: approval-inbox.sh path [-h]
+            r###"usage: oms approval-inbox path [-h]
 
 options:
   -h, --help  show this help message and exit
 "###,
-            r###"usage: approval-inbox.sh path [-h]
+            r###"usage: oms approval-inbox path [-h]
 "###,
         ),
         _ => text(app, ""),

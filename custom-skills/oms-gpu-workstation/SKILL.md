@@ -22,9 +22,9 @@ scheduler would impose is yours to apply.
 
 ## Serializing jobs
 
-- `oms tsp-queue` wraps the task-spooler GPU queue: submit long runs there so
+- `oms run queue` wraps the task-spooler GPU queue: submit long runs there so
   concurrent sessions serialize instead of OOM-ing each other.
-- Long or expensive runs also go through `oms run-ledger` so parallel agents
+- Long or expensive runs also go through `oms run ledger` so parallel agents
   see them and duplicates are caught before they burn hours.
 
 ## CUDA OOM diagnosis

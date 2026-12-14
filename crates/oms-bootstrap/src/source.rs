@@ -36,9 +36,6 @@ impl Discovery {
     pub fn source_root(&self) -> &Path {
         self.root.path()
     }
-    pub fn scripts(&self) -> PathBuf {
-        self.source_root().join("scripts")
-    }
     pub fn check(&self) -> Result<(), Error> {
         self.root.check()?;
         self.marker.check()?;

@@ -1464,19 +1464,11 @@ pub(crate) enum OutputMode<'a> {
     /// Reserved mixed writer: exact physical tuple before spawn and positive
     /// served-family evidence from the provider's own stream afterwards.
     Mixed(&'a MixedCall),
-    /// Bound read-only whole-change reviewer: exact physical argv, account
-    /// and operation before spawn, `requested_pinned` evidence afterwards.
-    /// No production caller binds a durable review intent to it yet.
-    #[cfg_attr(not(test), allow(dead_code))]
-    BoundReview(&'a crate::review::bound::BoundReviewCall),
 }
 
 impl OutputMode<'_> {
     fn native(self) -> bool {
-        matches!(
-            self,
-            Self::Native | Self::Consultation | Self::Candidate(_) | Self::BoundReview(_)
-        )
+        matches!(self, Self::Native | Self::Consultation | Self::Candidate(_))
     }
 }
 
@@ -2867,9 +2859,6 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
     context: &Context<'_>,
     prebound: Option<Bound>,
 ) -> Result<Completed> {
-    if let OutputMode::BoundReview(call) = output_mode {
-        call.reset();
-    }
     prompt.validate()?;
     crate::safety::outbound_prompt(prompt.bytes())?;
     let pi_consult =
@@ -2899,7 +2888,7 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
         crate::acp::check_prompt(prompt.bytes())?;
     }
     if route.model != "provider-default"
-        && !oms_command_agent_role::native_model::supports_exact_model_override(&route.provider)
+        && !oms_command_operations::native_model::supports_exact_model_override(&route.provider)
     {
         return fail("provider has no documented per-invocation model override");
     }
@@ -3051,16 +3040,6 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
             )?;
         } else if matches!(output_mode, OutputMode::Mixed(_)) {
             return fail("mixed writer output requires its reserved Plan launch binding");
-        }
-        if let OutputMode::BoundReview(call) = output_mode {
-            crate::review::bound::check_launch(
-                call,
-                route,
-                account.as_deref(),
-                write,
-                crate::usage::env(&extra_env, "OMS_OPERATION_ID").as_deref(),
-                &transport.argv,
-            )?;
         }
         let mut remove_environment = remove_environment.clone();
         remove_environment.extend(remove);
@@ -3349,15 +3328,6 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
             call.family_evidence.set(evidence);
             family_confirmed = evidence.is_some();
         }
-        if let OutputMode::BoundReview(call) = output_mode {
-            call.call_id.replace(usage_receipt.identity.call_id.clone());
-            // A contradicting served-model row holds; silence stays unknown.
-            family_confirmed = candidate_family_evidence(route, &result.stdout, true).is_some()
-                && crate::review::bound::reports_only_selector(
-                    &call.binding.selector,
-                    &result.stdout,
-                );
-        }
         // Capture provider stderr before appending decoded model text.
         let diagnostic = provider_diagnostic(&result);
         let (decoded, terminal) = if team_protocol.is_some() || acp {
@@ -3467,17 +3437,6 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
                 .flatten();
             slot.set(observation);
         }
-        if let OutputMode::BoundReview(call) = output_mode {
-            // Only after usage settled on an unchanged, observed account home.
-            call.family_evidence.set(
-                (terminal
-                    && result.code == 0
-                    && result.complete
-                    && family_confirmed
-                    && account_observed)
-                    .then_some("requested_pinned"),
-            );
-        }
         result.stdout = decoded.into_bytes();
         if !output_mode.native()
             && !result.stdout.is_empty()
@@ -3581,12 +3540,6 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
     output_mode: OutputMode<'_>,
     context: &Context<'_>,
 ) -> Result<Completed> {
-    if let OutputMode::BoundReview(call) = output_mode {
-        call.reset();
-        if !fallback.is_empty() {
-            return fail("bound reviewer refuses a fallback model; no request was sent");
-        }
-    }
     let distinct = distinct_fallback(route, fallback)?;
     if let Some(bound) = panel_bound_tuple() {
         return execute_bound_tuple(

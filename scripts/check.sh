@@ -528,7 +528,7 @@ if [ "$RUN_LINT" = 1 ]; then
   if [ "$MODE" = lint ]; then
     stage skill-manifest lint_skill_manifest
   else
-    stage skill-manifest bash scripts/install-skills.sh
+    stage skill-manifest bash scripts/oms install-skills
   fi
   stage doc-references bash tests/source-distribution-smoke.sh --docs-only
   stage rust-migration-check rust_migration_checks
@@ -562,7 +562,7 @@ fi
 
 if [ "$RUN_INVARIANTS" = 1 ] || [ "$RUN_QUICK" = 1 ]; then
   if [ "$RUN_LINT" != 1 ]; then
-    stage invariants-skill-manifest bash scripts/install-skills.sh
+    stage invariants-skill-manifest bash scripts/oms install-skills
     stage invariants-doc-references bash tests/source-distribution-smoke.sh --docs-only
     stage invariants-migration-check rust_migration_checks
   fi

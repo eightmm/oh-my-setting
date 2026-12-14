@@ -170,7 +170,7 @@ call budget과 `council.extra` strict schema를 유지한다. 명시 좌석이 �
 **테스트·합격 조건.** [Peer seat publication](../crates/oms-command-peer/tests/peer_contract.rs#L1138),
 [planning evidence](../crates/oms-command-autonomy/tests/autonomy_contract.rs#L1297),
 [Panel council catalog](../crates/oms-panel-core/tests/parity.rs#L584),
-[role configuration](../crates/oms-command-agent-role/tests/native.rs#L812)을 확장한다.
+[native model tests](../crates/oms-command-operations/tests/native_model.rs)을 확장한다.
 우선순위 matrix에서 explicit seats가 항상 이기고, 빈 env와 malformed config를 구분해야 한다.
 선택된 좌석·round·native output binding이 기존 검증을 통과해야 하며 failure 뒤에
 자동 seat 추가나 추가 provider 호출이 없어야 한다.

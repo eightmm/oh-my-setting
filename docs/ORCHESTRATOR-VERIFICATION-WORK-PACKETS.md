@@ -161,10 +161,9 @@ Linux jobs의 runner label은 `ubuntu-24.04`와 `ubuntu-latest`이므로 동일 
 `COMPONENTS.md`에 있던 retired timing report, CI query helper, GitHub slowest-stage summary 설명은
 현재 tree/workflow와 맞지 않아 제거했다. 해당 helper는 복원하지 않는다.
 
-이미 [Rust `helpers::gate_timings`](../crates/oms-command-landing/src/helpers.rs)가
-stage/test/TSV 형태를 읽고, [output-digest](../crates/oms-command-peer/README.md)와
+현재 호출자가 없는 stage/test/TSV parser는 제거했다.
+[output-digest](../crates/oms-command-peer/README.md)와
 [`oms-scrub`](../crates/oms-scrub/Cargo.toml)가 bounded output 및 scrubber 경계를 제공한다.
-이를 연결하며 새 telemetry DB·daemon은 만들지 않는다.
 필요한 producer부터 VW-03과 같은 owner가 연결한다. VW-01의 순수 docs/mode 경로에
 timing helper 실행을 위한 native build나 별도 evidence 수집을 다시 요구하지 않는다.
 

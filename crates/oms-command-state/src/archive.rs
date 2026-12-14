@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-pub(crate) const HELP: &str = "Usage: oms state compact [--repo PATH] [--keep-recent N] [--older-than-days N] [--dry-run] [--json]\n       oms state archive list [--repo PATH] [--kind K] [--limit N] [--json]\n       oms state archive show PATH [--repo PATH] [--json]\n       oms state archive search QUERY [--repo PATH] [--limit N] [--json]\n       oms state archive stats [--repo PATH] [--json]\nCold artifacts move into .oms/archive.sqlite3 only after commit; referenced files stay on disk.\n";
+const HELP: &str = "Usage: oms state compact [--repo PATH] [--keep-recent N] [--older-than-days N] [--dry-run] [--json]\n       oms state archive list [--repo PATH] [--kind K] [--limit N] [--json]\n       oms state archive show PATH [--repo PATH] [--json]\n       oms state archive search QUERY [--repo PATH] [--limit N] [--json]\n       oms state archive stats [--repo PATH] [--json]\nCold artifacts move into .oms/archive.sqlite3 only after commit; referenced files stay on disk.\n";
 
 const DB: &str = ".oms/archive.sqlite3";
 const SCAN_LIMIT: usize = 50000;

@@ -32,7 +32,6 @@ pub const NOTION_MAX_BLOCKS: usize = 900;
 pub const NOTION_CHILD_BATCH: usize = 100;
 pub const NOTION_TEXT_CHUNK: usize = 2000;
 pub const NOTION_TOGGLE_CHILD_LIMIT: usize = 95;
-pub const MAX_RETRY_WAIT_SECS: i64 = 86400;
 pub const INLINE_RETRY_AFTER_CAP: f64 = 2.0;
 
 #[derive(Clone, Debug)]
@@ -68,23 +67,6 @@ impl TransportError {
             | TransportError::ClientError { message: m, .. }
             | TransportError::Io(m)
             | TransportError::Deferred { message: m, .. } => m,
-        }
-    }
-
-    pub fn is_retryable(&self) -> bool {
-        matches!(
-            self,
-            TransportError::Timeout(_)
-                | TransportError::RateLimited { .. }
-                | TransportError::ServerError { .. }
-        )
-    }
-
-    pub fn retry_after(&self) -> Option<f64> {
-        match self {
-            TransportError::RateLimited { retry_after, .. }
-            | TransportError::Deferred { retry_after, .. } => Some(*retry_after),
-            _ => None,
         }
     }
 }

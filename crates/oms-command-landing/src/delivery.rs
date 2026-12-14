@@ -19,6 +19,22 @@ use std::{
 };
 pub(super) mod pr_observation;
 
+pub(super) fn recorded_base(receipt: &V) -> Result<Option<&str>> {
+    if !receipt.get("push").has("base") {
+        return Ok(None);
+    }
+    let base = receipt
+        .get("push")
+        .get("base")
+        .text()
+        .ok_or_else(|| Error::new(2, "invalid receipt push.base"))?;
+    require(
+        crate::hex(base, 40) || crate::hex(base, 64),
+        "invalid receipt push.base",
+    )?;
+    Ok(Some(base))
+}
+
 fn cksum(raw: &[u8]) -> (u32, usize) {
     let mut crc = 0u32;
     let add = |crc: &mut u32, b: u8| {
@@ -3589,7 +3605,7 @@ fn execute_pass(
         save(&receipt, &row, c.interrupted)?;
     }
     if row.get("push").get("moved") == &1usize.into()
-        && let Some(base) = crate::helpers::recorded_base(&row)?
+        && let Some(base) = recorded_base(&row)?
     {
         let _ = crate::attribution::record_commits(
             &c.state(repo)?,

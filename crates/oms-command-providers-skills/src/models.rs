@@ -1,6 +1,6 @@
 use crate::common::*;
 use crate::model_probe;
-use oms_command_agent_role::native_model::{fixed_effort_model, supports_exact_model_override};
+use oms_command_operations::native_model::{fixed_effort_model, supports_exact_model_override};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;

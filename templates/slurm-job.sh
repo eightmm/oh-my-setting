@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Preemption-aware Slurm batch script. Copy it, fill the TODO lines, then check
-# it without submitting anything:  oms slurm-lint job.sh
+# it without submitting anything:  oms slurm lint job.sh
 #
 # What Slurm does and what this script does are separate. Slurm decides whether
 # a preempted job goes back in the queue (--requeue below, or the cluster's

@@ -37,12 +37,28 @@ and `oms <command> --help` for flags. The
 [command-routing reference](../custom-skills/oms-agent-harness/references/command-routing.md)
 explains overlapping entrypoints.
 
+## Command migration
+
+Use `oms` as the executable. Update scripts that called individual launchers
+or used filenames ending in `.sh`. The previous top-level spellings are retired.
+Stored service identifiers and execution receipts stay readable.
+
+| Previous commands | Current commands in the same order |
+|---|---|
+| `apply-project-template`, `remove-project-template`, `project-private`, `project-doctor` | `oms project apply`, `remove`, `private`, `doctor` |
+| `run-ledger`, `run-reconcile`, `experiment-board`, `data-manifest`, `artifact-view`, `tsp-queue`, `job-digest` | `oms run ledger`, `reconcile`, `board`, `manifest`, `report`, `queue`, `digest` |
+| `slurm-lint`, `slurm-submit` | `oms slurm lint`, `submit` |
+| `dashboard`, `state-verify` | `oms state dashboard`, `verify` |
+| `model-doctor`, `skill-doctor` | `oms models doctor`, `oms skill-forge doctor` |
+| `agent-role` | Use native profiles or the scoped delegation presets. |
+| `deps` | Use the project package manager, e.g. `cargo tree`, `npm ls` or `pip show`. |
+
 ## Panel and collaboration
 
 | Component | Purpose | Invoke | Details |
 |---|---|---|---|
 | `panel` | Open the terminal control panel for live collaboration. | `oms panel` | [Terminal panel](TERMINAL-PANEL.md) |
-| `dashboard` | Read a terminal view of OMS collaboration state. | `oms dashboard` | [Panel and collaboration](TERMINAL-PANEL.md#shared-work-rooms-and-the-graph) |
+| `state dashboard` | Read a terminal view of OMS collaboration state. | `oms state dashboard` | [Panel and collaboration](TERMINAL-PANEL.md#shared-work-rooms-and-the-graph) |
 | `inbox` | Prioritize attention from shared state. | `oms inbox` | [State, memory, and handoff](#state-memory-and-handoff) |
 | `room` | Share task-scoped messages and room snapshots. | `oms room` | [Work rooms](TERMINAL-PANEL.md#shared-work-rooms-and-the-graph) |
 | `intake` | Receive external tracker webhooks into an OMS Room, send outbound-scanned replies with retry-safe receipts, and update a session's progress plan, summary and links. | `oms intake` | [External tracker intake](INTAKE.md) |
@@ -58,7 +74,6 @@ explains overlapping entrypoints.
 | `agent-supervisor` | Queue and supervise attempts without landing them. | `oms agent-supervisor` | [Delegating writes](#delegating-writes) |
 | `agent-events` | Record and project agent lifecycle events. | `oms agent-events` | [Delegating writes](#delegating-writes) |
 | `agent-plan` | Maintain a shared task graph. | `oms agent-plan` | [Plans and bounded autonomy](#plans-and-bounded-autonomy) |
-| `agent-role` | Manage reusable profiles for the three agent CLIs. | `oms agent-role` | [Models and reasoning effort](#models-and-reasoning-effort) |
 | `agent-task` | Maintain the active handoff packet. | `oms agent-task` | [State, memory, and handoff](#state-memory-and-handoff) |
 | `approval-inbox` | Request and consume fenced durable approvals. | `oms approval-inbox` | [Plans and bounded autonomy](#plans-and-bounded-autonomy) |
 
@@ -87,7 +102,7 @@ explains overlapping entrypoints.
 | Component | Purpose | Invoke | Details |
 |---|---|---|---|
 | `state` | View active, stale, pending and changed harness state. | `oms state` | [State, memory, and handoff](#state-memory-and-handoff) |
-| `state-verify` | Check consistency of repository harness state. | `oms state-verify` | [State, memory, and handoff](#state-memory-and-handoff) |
+| `state verify` | Check consistency of repository harness state. | `oms state verify` | [State, memory, and handoff](#state-memory-and-handoff) |
 | `agent-memory` | Maintain shared harness memory. | `oms agent-memory` | [State, memory, and handoff](#state-memory-and-handoff) |
 | `journal` | Read and manage the local-first Work Journal. | `oms journal` | [Work Journal](WORK-JOURNAL.md) |
 | `report` | Preview and file a privacy-checked upstream bug or feature request. | `oms report` | [State, memory, and handoff](#state-memory-and-handoff) |
@@ -105,17 +120,17 @@ explains overlapping entrypoints.
 |---|---|---|---|
 | `candidate` | Keep per-candidate results from several tools and runs, each linked to its run or receipt. | `oms candidate` | [ML and HPC](#ml-and-hpc) |
 | `cite` | Keep per-paper notes, check DOI or arXiv ids, export BibTeX. | `oms cite` | [ML and HPC](#ml-and-hpc) |
-| `data-manifest` | Fingerprint dataset splits and detect drift or leakage. | `oms data-manifest` | [ML and HPC](#ml-and-hpc) |
-| `experiment-board` | Coordinate shared research studies. | `oms experiment-board` | [ML and HPC](#ml-and-hpc) |
-| `artifact-view` | Build offline case comparisons, molecular previews and editable decision reports; import source-bound selections and annotations. | `oms artifact-view` | [Artifact views](ARTIFACT-VIEWS.md) |
+| `run manifest` | Fingerprint dataset splits and detect drift or leakage. | `oms run manifest` | [ML and HPC](#ml-and-hpc) |
+| `run board` | Coordinate shared research studies. | `oms run board` | [ML and HPC](#ml-and-hpc) |
+| `run report` | Build offline case comparisons, molecular previews and editable decision reports; import source-bound selections and annotations. | `oms run report` | [Artifact views](ARTIFACT-VIEWS.md) |
 | `external` | Record version, hash, license, env lock and egress of external science tools. | `oms external` | [ML and HPC](#ml-and-hpc) |
-| `job-digest` | Summarize training or Slurm logs and jobs. | `oms job-digest` | [ML and HPC](#ml-and-hpc) |
-| `run-ledger` | Record a command and its execution metadata. | `oms run-ledger` | [ML and HPC](#ml-and-hpc) |
-| `run-reconcile` | Reconcile long-running Slurm jobs with saved run records. | `oms run-reconcile` | [ML and HPC](#ml-and-hpc) |
-| `slurm-lint` | Static check of a Slurm job script against the cluster snapshot's QOS; prints a preemption-aware template. | `oms slurm-lint` | [ML and HPC](#ml-and-hpc) |
-| `slurm-submit` | Submit a Slurm job once per request key; a repeat is reported, not resubmitted. | `oms slurm-submit` | [ML and HPC](#ml-and-hpc) |
+| `run digest` | Summarize training or Slurm logs and jobs. | `oms run digest` | [ML and HPC](#ml-and-hpc) |
+| `run ledger` | Record a command and its execution metadata. | `oms run ledger` | [ML and HPC](#ml-and-hpc) |
+| `run reconcile` | Reconcile long-running Slurm jobs with saved run records. | `oms run reconcile` | [ML and HPC](#ml-and-hpc) |
+| `slurm lint` | Static check of a Slurm job script against the cluster snapshot's QOS; prints a preemption-aware template. | `oms slurm lint` | [ML and HPC](#ml-and-hpc) |
+| `slurm submit` | Submit a Slurm job once per request key; a repeat is reported, not resubmitted. | `oms slurm submit` | [ML and HPC](#ml-and-hpc) |
 | `run` | Tie experiment and execution records together. | `oms run` | [ML and HPC](#ml-and-hpc) |
-| `tsp-queue` | Queue local jobs through task-spooler. | `oms tsp-queue` | [ML and HPC](#ml-and-hpc) |
+| `run queue` | Queue local jobs through task-spooler. | `oms run queue` | [ML and HPC](#ml-and-hpc) |
 | `runtime` | Inspect typed projections and optional execution services. | `oms runtime` | [Runtime guide](OMS-RUNTIME.md) |
 | `harness` | Run Codex, Pi or Claude Code harnesses with a Codex login. | `oms harness` | [Codex harnesses](CODEX-HARNESSES.md) |
 
@@ -127,16 +142,15 @@ explains overlapping entrypoints.
 | `connect-services` | Connect GitHub/Notion, register another account home, or sign in to a provider. | `oms connect-services --account codex:ID [--home PATH] [--first\|--last] [--repair\|--remove\|--verify]` · `oms connect-services --login PROVIDER \| --login-menu` | [Provider accounts](TERMINAL-PANEL.md#provider-accounts) |
 | `status` | Show install, task and update status. | `oms status` | [Install and ownership](#install-and-ownership) |
 | `doctor` | Check managed links, tools, skills and manifest sync. | `oms doctor` | [Install and ownership](#install-and-ownership) |
-| `project-doctor` | Check project agent-facing files for agreement. | `oms project-doctor` | [Project onboarding](#project-onboarding) |
-| `deps` | Show the version of a third-party package a project pins and has installed. | `oms deps show NAME` | [Project onboarding](#project-onboarding) |
-| `skill-doctor` | Diagnose and rightsize installed skills. | `oms skill-doctor` | [Local skills and optional bundle operations](#local-skills-and-optional-bundle-operations) |
+| `project doctor` | Check project agent-facing files for agreement. | `oms project doctor` | [Project onboarding](#project-onboarding) |
+| `skill-forge doctor` | Diagnose and rightsize installed skills. | `oms skill-forge doctor` | [Local skills and optional bundle operations](#local-skills-and-optional-bundle-operations) |
 | `skill-forge` | Create, validate and manage project skills. | `oms skill-forge` | [Local skills and optional bundle operations](#local-skills-and-optional-bundle-operations) |
-| `model-doctor` | Probe provider binaries and cached capabilities. | `oms model-doctor` | [Models and reasoning effort](#models-and-reasoning-effort) |
+| `models doctor` | Probe provider binaries and cached capabilities. | `oms models doctor` | [Models and reasoning effort](#models-and-reasoning-effort) |
 | `provider-permissions` | Check or grant provider CLI permissions. | `oms provider-permissions` | [Provider integrations](#provider-integrations) |
 | `init` | Initialize a repository harness. | `oms init` | [Project onboarding](#project-onboarding) |
-| `apply-project-template` | Apply managed project policy and scaffold files. | `oms apply-project-template` | [Project onboarding](#project-onboarding) |
-| `remove-project-template` | Remove managed project policy blocks. | `oms remove-project-template` | [Project onboarding](#project-onboarding) |
-| `project-private` | Keep project harness files out of Git commits. | `oms project-private` | [Project onboarding](#project-onboarding) |
+| `project apply` | Apply managed project policy and scaffold files. | `oms project apply` | [Project onboarding](#project-onboarding) |
+| `project remove` | Remove managed project policy blocks. | `oms project remove` | [Project onboarding](#project-onboarding) |
+| `project private` | Keep project harness files out of Git commits. | `oms project private` | [Project onboarding](#project-onboarding) |
 | `intent` | Turn a broad goal into a reviewed project specification. | `oms intent` | [Project onboarding](#project-onboarding) |
 | `update` | Update an installation transactionally. | `oms update` | [Install and ownership](#install-and-ownership) |
 | `auto-update` | Check or apply source updates. | `oms auto-update` | [Install and ownership](#install-and-ownership) |
@@ -282,7 +296,7 @@ capabilities add tools without making them core dependencies. See
 and receipts, and [tool installation and updates](INSTALL.md#tool-installation-and-updates)
 for current releases, vendor refresh, explicit pins and payload verification.
 
-> **Pi:** Pi refresh runs only through `install-tools.sh --providers`.
+> **Pi:** Pi refresh runs only through `oms install-tools --providers`.
 > Full-tool installs and profile reapply leave Pi unchanged.
 
 Default-channel agy is vendor-managed after a checksum-verified bootstrap;
@@ -568,7 +582,7 @@ decomposes. The form is never required, and a note is not approval or
 verification evidence.
 
 `general`, `ml`, and `slurm` templates add a managed policy block and a small
-verification contract without overwriting user content. `oms project-private`
+verification contract without overwriting user content. `oms project private`
 keeps `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and `PROJECT.md` out of commits via
 `.git/info/exclude`; tracked files require an explicit untrack action.
 Before a first write worker, make its `--verify` work from a clean checkout; see
@@ -576,17 +590,17 @@ Before a first write worker, make its `--verify` work from a clean checkout; see
 
 ```bash
 oms init
-oms apply-project-template general .
-oms project-doctor .
-oms project-private --check
+oms project apply general .
+oms project doctor .
+oms project private --check
 ```
 
-In a git project, `project-doctor` also reads each tracked `.ipynb` (at most 50,
+In a git project, `oms project doctor` also reads each tracked `.ipynb` (at most 50,
 plain JSON, read-only) and warns when it stores 1 KiB or more of cell outputs or
 its `execution_count` values do not increase in file order. It never strips or
 rewrites a notebook.
 
-`oms project-doctor --contract .` is a separate read-only look at what the contract
+`oms project doctor --contract .` is a separate read-only look at what the contract
 points at: every `Required check files` entry, `Decisions` `References` path and relative
 Markdown link in `PROJECT.md` must exist, and a plan task's `covers` must name a criterion
 the spec still carries. A missing target is a `warn:` (a failure only with `--strict`).
@@ -594,7 +608,7 @@ Each acceptance criterion is then listed with its current evidence status and th
 tasks that cover it, as `note:` lines: an unproven criterion is unfinished work, not drift.
 Nothing is written and no model is called.
 
-`oms project-doctor --budget [--json] [--strict]` is a separate read-only report of the
+`oms project doctor --budget [--json] [--strict]` is a separate read-only report of the
 instruction files every session pays for: per provider, the always-loaded rule files for
 a session started in the project (user-level rules, then the chain from the Git top level
 down), each with bytes, words and lines. For Claude Code it follows `@path` imports up
@@ -608,7 +622,7 @@ provider); these are OMS budgets, not provider limits. Findings are warnings and
 only under `--strict`. Files are read as text: nothing runs, no model is called, and
 on-demand skills, hooks and path-scoped rules are not counted.
 
-`oms project-doctor --prompts [--json] [--strict] [SOURCE_DIR]` audits the prompt text OMS
+`oms project doctor --prompts [--json] [--strict] [SOURCE_DIR]` audits the prompt text OMS
 ships (`rules/`, `roles/`, `templates/*AGENTS.md`, `prompts/`, `output-styles/`, and
 `SKILL.md` plus `references/**/*.md` in custom and project-template skills; the
 installation by default). Skill trees are scanned up to six directory levels; other
@@ -647,7 +661,7 @@ neither can carry it):
 ```
 
 Every key but `schema` is optional and unknown keys are rejected.
-`oms project-doctor --team [DIR]` is a standalone, report-only check against
+`oms project doctor --team [DIR]` is a standalone, report-only check against
 this installation: version from `VERSION`, requested capabilities from the
 capability receipt (`full` satisfies any), and digests with the names that
 `oms status --fingerprint` prints. Each unmet item prints the command a person
@@ -655,23 +669,8 @@ could run (`oms update`, `oms install-profile --apply --add --profile NAME`);
 nothing is executed. Exit 0 when met or when no file exists, 1 when any item is
 unmet, 2 when the file cannot be read.
 
-Council and panel workers need no `PROJECT.md`; autopilot needs a confirmed
-`PROJECT.md`; goal-drive needs an agent-plan with verify commands and a clean tree. `oms
-init` suggests verification from existing repository files (check.sh, pytest, npm, make,
-Cargo, then Go), or `<your test command>` when no runner is recognized.
-
-`oms deps show NAME [--repo PATH] [--json]` answers "which version of this
-library does this project really use" without a hosted documentation
-service. It prints the version each root lockfile pins (`requirements*.txt`,
-`constraints*.txt`, `uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`,
-`environment*.yml`, `package-lock.json`, `Cargo.lock`), the range
-`pyproject.toml` declares, and for Python the installed version, location
-and the URLs the package's own `METADATA` declares, from `./.venv`,
-`./venv`, `VIRTUAL_ENV` or `CONDA_PREFIX`. It notes lockfiles that disagree
-and an installed version that is not a pinned one. Nothing is fetched,
-imported or run, and nothing is written: URLs are shown as declared, without
-credentials or query strings, and are not checked. Exit 0 found, 1 not
-found, 2 bad request.
+Use `oms init` to initialize local state. Manage Git exclusions separately with
+`oms project private`. Planning and delegation are optional.
 
 ## Local skills and optional bundle operations
 
@@ -691,7 +690,7 @@ Slurm and GPU skill content is checked even on a host without their commands.
 No model or host command runs. The printed count still means enabled sources
 available on this host; install, link and doctor retain that selection rule.
 
-`oms skill-doctor` ends with an advisory listing budget: per CLI, how many
+`oms skill-forge doctor` ends with an advisory listing budget: per CLI, how many
 skills are installed and how long their descriptions are in total, against
 `OMS_SKILL_LISTING_CHARS` (default 8000 characters, the fallback Codex
 documents for its initial skill list; an OMS budget, not a provider limit
@@ -717,11 +716,11 @@ Using both lists each skill twice (once as `oms-skills:NAME`). The plugin carrie
 skills only, no hooks, MCP tools or panel, and the skills call `oms`, so they still
 need an oh-my-setting install. The Slurm and GPU skills are offered on every
 machine, where linking installs them only when the tool is present.
-The native `oms skill-doctor` reads the marketplace manifest and fails when its
+The native `oms skill-forge doctor` reads the marketplace manifest and fails when its
 skill paths disagree with the enabled custom skills in `skills.manifest.json`.
 There is no Gemini extension manifest.
 
-`oms skill-doctor` ends with one `note: always-loaded OMS text is N bytes`
+`oms skill-forge doctor` ends with one `note: always-loaded OMS text is N bytes`
 line: the global rules plus one listing description per catalog skill, which
 is what a session carries before any task (a skill body loads only when the
 skill is used). It is a total with no budget to fail; provider-added text and
@@ -735,7 +734,7 @@ will be lost, while imported updates remain explicit.
 `oms skill-forge add` also appends one admission row to
 `.oms/skill-admissions.jsonl` (skill name, source as given, SKILL.md digest,
 file-set digest, admitting git user, time). `oms skill-forge admit NAME` records a
-reviewed edit again. `oms skill-doctor` warns `changed since admission` or
+reviewed edit again. `oms skill-forge doctor` warns `changed since admission` or
 `unrecorded` for local skills in the current repo; it never changes the exit
 code. Imported bundles keep their own digest pin in
 `.oms/skill-store/NAME/lock.json` and are not repeated in this ledger.
@@ -999,7 +998,7 @@ behind Aider is expressed as `aider:model=deepseek/deepseek-chat` (or the exact
 model name configured by that carrier).
 
 `oms models --providers auto` is a no-exec physical inventory; its `usable`
-field is unknown until `--refresh`. Refresh and `model-doctor --providers auto`
+field is unknown until `--refresh`. Refresh and `oms models doctor --providers auto`
 run bounded local version/help probes without inference, login, install, update,
 or configuration changes. A visible but broken shim remains in diagnostics as
 `broken`, while automatic routing admits only a probe-proven usable transport.
@@ -1090,7 +1089,7 @@ Routing is deliberately small:
 
 `--reasoning-effort` accepts `auto`, `low`, `medium`, `high`, `xhigh`, `max`, or
 `ultra`, then validates the value against the selected provider/model capability
-snapshot. `oms models` reads the cache; `oms models --refresh` and `oms model-doctor`
+snapshot. `oms models` reads the cache; `oms models --refresh` and `oms models doctor`
 perform explicit probes. `oms models` reports catalog age separately from snapshot age.
 The hourly tick checks installed provider catalogs at most once daily and refreshes
 listings older than seven days; a failed listing keeps the previous catalog and is
@@ -1117,12 +1116,9 @@ separates parent judgment from bounded execution and defines decision-point
 reviews. Generic role prompts do not select a model or grant delegation authority. Native
 subagents remain outside the shell router.
 
-[Role contracts](../config/role-contracts.json) record access presets. The [role files](../roles/) describe output formats. `oms agent-role render` leaves model and effort selection to the
-native harness. [Panel routing](../config/panel-routing.json) supplies separate
-presets. `oms agent-role surface [--json]` reports bundled access, tools and MCP settings.
-The peer delegate reads the bundled role contract when choosing its default
-access. The launcher and provider govern effective permissions.
-[Role rendering](../crates/oms-command-agent-role/src/render.rs) · [Delegation](../crates/oms-command-peer/src/delegate.rs) · [Role tests](../crates/oms-command-agent-role/tests/native.rs)
+[Delegation](../crates/oms-command-peer/src/delegate.rs) uses
+[role contracts](../config/role-contracts.json) for default access. The launcher
+and provider enforce permissions. Native sessions choose their own tools.
 
 ### Collaboration visibility
 
@@ -1132,7 +1128,7 @@ ownership, and `oms panel --reopen` for recovery. A Plan, role preset and Counci
 are optional. Delegated work retains its scope, approval and lease checks.
 
 Use compact status during ordinary work and drill down when coordination or a
-blocker needs explanation. `oms dashboard` composes existing state, lifecycle,
+blocker needs explanation. `oms state dashboard` composes existing state, lifecycle,
 artifact and inbox projections into a read-only terminal view. `--watch`
 refreshes the view and `--json` returns a bounded schema-1 projection. There is
 no second state store or model call to render it. The retired `ops-cockpit`
@@ -2099,11 +2095,6 @@ from the shared check, or a merge driver) prints "not checked" and runs nothing;
 and `--json` reports `status: unavailable` with a `reason`. Pending patch files are not
 included.
 
-Gate stage and test seconds are parsed by the native
-[`gate_timings` helper](../crates/oms-command-landing/src/helpers.rs). The standalone report
-that summarised gate logs and CI job logs went away with the Python sources and has no native
-command; read job durations from the workflow run instead.
-
 The change guard sends its sorted changed-path stream through the canonical
 scope engine once. The engine loads and validates the stored allow/deny rules,
 compiles each bounded Bash-compatible glob once, and emits one deny-first
@@ -2168,7 +2159,7 @@ lineage is untouched, while same/ambiguous lineage fails closed.
 Canonical plan mutations also veto that same-lineage residual. After unlink already
 completed, `init`/reviewed proposal apply may remove the validated intent before
 creating a new plan. `state` and runtime expose the latest receipt as display context;
-`state-verify` is the trust surface that rejects malformed/duplicate receipts, proof or
+`oms state verify` is the trust surface that rejects malformed/duplicate receipts, proof or
 task-state contradictions, residual intents, and active/retired lineage conflicts.
 
 ### Collaborative planning
@@ -2909,7 +2900,7 @@ ML/Slurm workflows use local-first experiment controls:
   the flattened view looks sensitive, the capsule keeps the digest alone and
   records why in `params_status`.
   `--data NAME` (repeatable) links the run to a manifest made by
-  `oms data-manifest create --name NAME`: the capsule records the manifest's
+  `oms run manifest create --name NAME`: the capsule records the manifest's
   fingerprint (its content without timestamp and note) and each split's row
   count, never data, plus the split `policy` the manifest declares (when it
   declares one; `oms run diff` shows it after the row counts), and an unknown name
@@ -2918,7 +2909,7 @@ ML/Slurm workflows use local-first experiment controls:
   fails and is silent when no manifest exists.
   `verify` warns when the manifest's recorded splits have since changed and
   `oms run diff` shows a `data:NAME` line; neither re-reads the split files, so
-  `oms data-manifest check --name NAME` remains the drift check. Manifests
+  `oms run manifest check --name NAME` remains the drift check. Manifests
   store no check or leakage verdict, so the capsule records none.
   `show ID --ro-crate` prints RO-Crate 1.3 JSON-LD (Process Run Crate 0.6)
   rooted at the bundle directory, writing nothing. Save it there as
@@ -2928,7 +2919,7 @@ ML/Slurm workflows use local-first experiment controls:
   prefixes are labelled `sha256-prefix`. The export excludes separate metadata
   for cwd, interpreter, host and agent label. Config and output paths, notes
   and command arguments may contain sensitive data. Review before sharing.
-- `oms run-ledger top` ranks under a metric contract when one exists. An optional,
+- `oms run ledger top` ranks under a metric contract when one exists. An optional,
   git-tracked `metric-contract.json` beside the ledger declares per metric its
   `direction` (`max` or `min`), `unit`, `split`, `aggregation`, `eval_command` and
   `eval_code` paths. Each finished row then records those fields and a digest that
@@ -2950,7 +2941,7 @@ ML/Slurm workflows use local-first experiment controls:
   command without its seed at that commit and diff (`--group LABEL` names it).
   `top --by-group` ranks groups by mean with n, stdev and a bootstrap 95% interval,
   and lists one-seed groups apart, since one seed supports no claim that it is better.
-- `oms run-ledger table [--metric KEY] [--format md|tsv|tex]` prints the same
+- `oms run ledger table [--metric KEY] [--format md|tsv|tex]` prints the same
   per-group aggregates as a paste-ready table: mean ± stdev, ci95 and n, ranked by
   the declared direction (`--min`/`--max` as in `top`). One-seed groups follow the
   ranked ones, marked `single seed` and never bolded; the best group is bold in `md`
@@ -2996,7 +2987,7 @@ ML/Slurm workflows use local-first experiment controls:
 - `oms runtime experiment` for comparable seed-, metric-, and invariant-bound
   studies; `oms runtime experiment launch` pre-registers a single command
   through the same run ledger (replacing `research-runner`).
-- `oms data-manifest` for fingerprints, split checks, and leakage evidence.
+- `oms run manifest` for fingerprints, split checks, and leakage evidence.
   `create --policy random|group|scaffold|cold|time` declares how the splits
   were made, and `leakage` then checks that policy's invariant on the columns
   the project precomputed: no `--key-column` value across splits for `group`
@@ -3030,15 +3021,15 @@ ML/Slurm workflows use local-first experiment controls:
   adds it with `oms skill-forge add --name oms-chem-validity --file PATH`. Each
   check is the project's own command, registered in the experiment contract's
   `invariant_pack`; OMS carries no chemistry dependency.
-- `oms experiment-board` for claims and collision avoidance. `finish --verdict
+- `oms run board` for claims and collision avoidance. `finish --verdict
   supported|not_supported|inconclusive|aborted` records how the hypothesis came
   out, and `--tags a,b` on `claim` or `finish` labels it. A later `claim` lists,
   on stderr, the finished experiments that share one of its tags or its id with
   their verdict and result, so a rejected idea is seen before it is run again.
   Matching is exact tag or id equality, never similarity, and the list informs
   without refusing the claim.
-- `oms run-reconcile`, `oms job-digest`, and `oms tsp-queue` for Slurm or local
-  GPU work. `oms run-reconcile apply` records a finished job once per
+- `oms run reconcile`, `oms run digest`, and `oms run queue` for Slurm or local
+  GPU work. `oms run reconcile apply` records a finished job once per
   submission (job id and submit time) and copies what `sacct` reports beside the
   state: cluster, submit/start/end, AllocTRES, node list, the number of requeues
   and, for an array, each task's ending plus a count per state. A job that ended
@@ -3048,28 +3039,28 @@ ML/Slurm workflows use local-first experiment controls:
   computed from those fields alone: allocated GPU-hours (allocated GPUs times
   elapsed, every array task and every preempted attempt counted), queue wait
   (start minus submit), and time and CPU efficiency when `sacct` gave the limit
-  and `TotalCPU`. `oms run-reconcile usage [--experiment ID] [--job ID] [--json]`
+  and `TotalCPU`. `oms run reconcile usage [--experiment ID] [--job ID] [--json]`
   sums the recorded rows without querying anything; `--experiment` keeps the
   jobs whose ledger note carries `experiment=ID`. A figure `sacct` did not
   support is left out and counted as unknown, and GPU utilisation and memory
   efficiency always read `unknown`: accounting records the allocation, not how
-  busy it was. `oms slurm-lint SCRIPT` reads a job
+  busy it was. `oms slurm lint SCRIPT` reads a job
   script's `#SBATCH` lines without running or submitting it and warns about a
   missing time limit, a log path shared between jobs or array tasks, an array
   with no concurrency limit, a time limit past the QOS `MaxWall`, and, when the
   snapshot says the job's QOS preempts by `REQUEUE`, a script that does not ask
   for `--requeue` or has no `--signal`/trap to checkpoint on. Without a snapshot
   or a known QOS those checks print `unknown`, never a pass; it exits 1 on any
-  warning. `oms slurm-lint --template` prints `templates/slurm-job.sh`, a
+  warning. `oms slurm lint --template` prints `templates/slurm-job.sh`, a
   starting script that forwards the warning signal, waits for the checkpoint and
   resumes from the newest one; Slurm, not the script, does the requeue.
-  `oms slurm-lint --preview SCRIPT` prints, before any submission, what the
+  `oms slurm lint --preview SCRIPT` prints, before any submission, what the
   `#SBATCH` lines ask for (GPUs, wall time, array size, GPU-hours as an upper
   bound, GPUs held at once) beside the per-job and group `gres/gpu` limits in the
   snapshot's QOS and association rows, with the snapshot's age. A quantity the
   script or snapshot does not state prints `unknown`. It is static only: Slurm's
   `--test-only` is not called, and the snapshot has no GPU-hour budget to compare
-  with. `oms job-digest <id> --wait --wait-timeout S --max-bytes N` keeps
+  with. `oms run digest <id> --wait --wait-timeout S --max-bytes N` keeps
   the scheduler polling inside one shell call instead of repeated model turns:
   a spent budget exits 124 with observation incomplete and the job untouched, the
   digest is capped to whole lines with the omission stated, and a repeating
@@ -3078,12 +3069,12 @@ ML/Slurm workflows use local-first experiment controls:
   present, both `squeue` and `sacct` use the remaining observation budget, with
   a one-second kill grace. Expired budgets skip accounting. Without GNU `timeout`
   (BSD/macOS), scheduler calls cannot be preempted; only sleeps are bounded.
-  `oms job-digest --metrics FILE [log]` adds a read-only metrics section from a
+  `oms run digest --metrics FILE [log]` adds a read-only metrics section from a
   JSONL file of `{step, name, value, ts}` records (convention in the
   `LOGGING.md` template) or DVCLive `plots/metrics/*.tsv`: last step, latest and
   best value, recent slope, non-finite values and time since the last record.
   The age describes the file, not whether the run is alive.
-- `oms slurm-submit [--key KEY] [--dry-run] [--force-resubmit --reason TEXT] -- sbatch ARGS... SCRIPT`
+- `oms slurm submit [--key KEY] [--dry-run] [--force-resubmit --reason TEXT] -- sbatch ARGS... SCRIPT`
   runs the submission a person or agent asked for once per request key. The default
   key is a sha256 over the script's content digest, the `sbatch` arguments in order,
   the repo-relative working directory and the current commit; `--key` supplies your
@@ -3092,14 +3083,14 @@ ML/Slurm workflows use local-first experiment controls:
   the raw arguments only when they pass the sensitive scan) before `sbatch` runs
   exactly once, then a `submitted` row with the job id or a `failed` row with the
   exit status. A repeat of a submitted key runs nothing, prints the earlier job id
-  and time and `oms run-reconcile list`, and exits 3. An intent with no result row
+  and time and `oms run reconcile list`, and exits 3. An intent with no result row
   (OMS died, or a concurrent submit is still running) prints `unknown: an earlier
   submission with this key may have gone through` and exits 3 too, pointing at
   `squeue`/`sacct` and the `--comment oms-key=<12 chars>` tag added to `sbatch`
   unless the caller already set a comment. A failed submission does not block a
   retry. `--force-resubmit --reason TEXT` overrides either refusal and records the
   reason. `--dry-run` prints the key and the command and writes nothing;
-  `oms slurm-lint` runs first as advice and never blocks. This is duplicate
+  `oms slurm lint` runs first as advice and never blocks. This is duplicate
   detection inside one repository's `.oms`, not exactly-once across machines or
   clones; it never submits on its own.
 - `oms cite add|list|verify|export --bibtex` keeps per-paper notes (id, title,
@@ -3234,7 +3225,7 @@ with no content scan, like the patches beside it.
 A guard that cannot run at all (its script or runtime is missing, it crashes or
 passes its timeout) lets the call through by default, because that is what
 Claude Code does with a failed hook. `OMS_GUARD_FAIL_CLOSED=1
-scripts/install-claude-hooks.sh` registers the guard row with Claude Code's
+oms install-claude-hooks` registers the guard row with Claude Code's
 `"onFailure": "block"` instead, so such a failure stops the Bash call. The
 field is written only after the installed `claude` proves it validates it
 (`claude doctor` is handed a deliberately invalid value, offline); otherwise
@@ -3354,7 +3345,7 @@ daemon sockets and a `DOCKER_HOST` `unix://` path, and notes docker group member
 `/etc/group`: a socket this user can write to is `restricted` (whoever reaches it can start a
 container that mounts the host, outside any sandbox) and adds a `warn:` while a provider sandbox
 setting is on. The `info: guard coverage` rows say which tool classes each provider's registered
-guards see, derived from the `HOOK_SURFACES` table of `install-claude-hooks.sh`, the Codex plugin
+guards see, derived from the Claude hook registrations, the Codex plugin
 `hooks.json` and the installed Antigravity `hooks.json`, so they follow a changed registration
 instead of this prose.
 
@@ -3673,8 +3664,8 @@ use the skill-manifest checks. Code and tests use the selected verification
 lanes, with conservative fallbacks when evidence is incomplete.
 
 Full coverage is retained for the paths in
-`scripts/lib/critical-paths.sh`: install/update/uninstall/link/repair lifecycle scripts
-and libraries, hook and guard scripts, permission/sandbox policy, the outbound scrubber,
+`scripts/lib/critical-paths.sh`, including the dispatcher, lifecycle, hook, graph and
+landing crates, shell scripts, permission policy, the outbound scrubber,
 durable-state writers, `rules/`, `config/`, executable templates, workflows, and
 `check.sh` and the selector itself; so do dirty trees and uncertain graphs.
 `OMS_AFFECTED_FULL=1` makes `--affected` treat every change as critical.
@@ -3682,7 +3673,7 @@ durable-state writers, `rules/`, `config/`, executable templates, workflows, and
 documentation references without its CI orchestration, installation or CLI-help probes.
 
 `--quick` is partial feedback, not a substitute for affected or release checks.
-`scripts/install-hooks.sh --quick` prints the read-only check for its precondition,
+`oms install-hooks --quick` prints the read-only check for its precondition,
 `oms ci-status protection`, and contacts no network. Add `--check-protection` to run
 that probe once before installing: only a proven answer (exit 0) installs the quick
 hook; absent (1) and unknown (2) refuse with the probe's line and leave the existing

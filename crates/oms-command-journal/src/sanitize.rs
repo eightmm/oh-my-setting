@@ -99,25 +99,6 @@ fn redact_text(text: &str) -> String {
         .into_owned()
 }
 
-pub fn redact_secrets(text: &str) -> String {
-    redact_text(text)
-}
-
-pub fn truncate_chars(text: &str, limit: usize) -> String {
-    if limit == 0 {
-        return String::new();
-    }
-    let count = text.chars().count();
-    if count <= limit {
-        return text.to_string();
-    }
-    if limit <= 3 {
-        return text.chars().take(limit).collect();
-    }
-    let prefix: String = text.chars().take(limit - 3).collect();
-    format!("{}...", prefix.trim_end())
-}
-
 pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
@@ -166,10 +147,6 @@ pub fn sanitize_multiline(raw: &str, limit: usize) -> String {
         })
         .collect();
     canonical_truncate(&lines.join("\n"), limit)
-}
-
-pub fn bounded_summary(raw: &str, limit: usize) -> String {
-    sanitize_multiline(raw, limit)
 }
 
 pub fn is_forbidden_raw_key(key: &str) -> bool {

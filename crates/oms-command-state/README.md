@@ -1,7 +1,6 @@
 # Native state commands
 
-This crate provides native routes for all fourteen state/run/lease command
-names. [Root dispatch](../oms/src/main.rs) calls `run_with_host` with native
+This crate handles state, run and lease commands. [Root dispatch](../oms/src/main.rs) calls `run_with_host` with native
 Runs services and [ControlServices](../oms/src/services_control.rs) for Plan,
 task and retention producers. Source wiring does not establish exact output
 parity, process recovery or NFS durability on a particular installation.
@@ -26,12 +25,11 @@ and an unknown count. No proposal text is copied into state, and `--fix-safe`
 never accepts memory proposals.
 
 Existing `owns`, `run`, `run_with_source` signatures remain unchanged.
-`run_with_services` accepts Runs services; `run_with_runtime` accepts a
-canonical schema-2 parent runtime envelope for state views. `usage` reads
-help without filesystem access. `run_queue_worker` is the dedicated internal
+`run_with_services` accepts Runs services; `run_with_runtime_host` accepts a
+canonical schema-2 parent runtime envelope for state views. `run_queue_worker` is the dedicated internal
 entry point for `src/bin/oms-state-queue-worker.rs`, not a recipe launcher.
 
-Public helper modules are `deps`, `helpers`, `inventory`, `job_metrics` and
+Public helper modules are `helpers`, `inventory`, `job_metrics` and
 `lease`. `inventory::{inventory, render}` returns the ambient-filtered tuple
 inventory and JSONL. `job_metrics::{gather, render}` reads JSONL/DVCLive TSV,
 retains ten recent points per series and reports observations, not liveness.
@@ -70,7 +68,7 @@ retained findings are not a current support matrix.
 | --- | --- |
 | `f-4c7f2dc7076d` | `spine.rs` returns a clean absent inventory without opening a missing `.oms`; JSON includes `adopted: false`. Malformed plan JSON/tasks shape becomes findings/exit 1. Landing event enums and `DRIFT` labels are checked. `state-verify` returns the unadopted report before collectors. |
 | `f-4ec7b93b5c16` | `storage.rs` anchors explicit absolute overrides without removing no-follow descriptor traversal. Separate capsule input readers permit hardlinks, and hashing streams through a 64 KiB buffer. Outputs cannot fail solely because they are external or hardlinked after execution. |
-| `f-c85c9fff1bf0` | `state_projection.rs` derives native source health instead of unconditional runtime failure; the parent may supply the authoritative envelope with `run_with_runtime`. An unhealthy native task/plan/project/evidence read remains unhealthy. Health never grants acceptance authority. |
+| `f-c85c9fff1bf0` | `state_projection.rs` derives native source health instead of unconditional runtime failure; the parent may supply the authoritative envelope with `run_with_runtime_host`. An unhealthy native task/plan/project/evidence read remains unhealthy. Health never grants acceptance authority. |
 | `f-966cb2794a7a` | State collectors now read artifacts, CI, experiment replay, guards, souls, threads and actual delegation markers. Each view has a human renderer; watch flushes snapshots. Command-specific parsers reject sibling flags. Safe repairs reclaim stale plan claims, refresh stale CI and resolve exact same-provider successful patch bytes. Verification includes levels, ignore marker, dangling pointers, task contradictions, journal publication and native retirement validation. |
 | `f-00ed1c4b3ba4` | Capsule manifests use `OMS_MANIFEST_DIR` or `.oms/manifests`, and unnamed manifests produce an advisory. |
 | `f-64d6b34e5e36` | Capsule listing has its schema-1 envelope. Whence scans full capsule records and returns 1 on no match. Reproduction includes cwd, dirty patch, environment locks, conda/modules/data and omits nonexistent commits. Configs flatten bounded JSON with status, missing configs warn, console streams into log/stderr, environment probes use the native executor, and capture notifies Journal services. |

@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub(crate) const HELP: &str = "Usage: oms tsp-queue enqueue [--label TEXT] [--slots N] [--ledger-note TEXT] [--allow-noqueue] -- COMMAND...\n       oms tsp-queue list\n       oms tsp-queue cancel ID|--all\n       oms tsp-queue wait [ID]\n       oms tsp-queue logs [--full] ID\nA harness child cannot enqueue or cancel host jobs.\n";
+const HELP: &str = "Usage: oms run queue enqueue [--label TEXT] [--slots N] [--ledger-note TEXT] [--allow-noqueue] -- COMMAND...\n       oms run queue list\n       oms run queue cancel ID|--all\n       oms run queue wait [ID]\n       oms run queue logs [--full] ID\nA harness child cannot enqueue or cancel host jobs.\n";
 
 fn state_dir() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("OMS_TSP_STATE_DIR").filter(|v| !v.is_empty()) {

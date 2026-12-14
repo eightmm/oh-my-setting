@@ -43,6 +43,23 @@ pub(crate) fn read(repo: &Path, path: &Path, missing: bool) -> Result<Vec<u8>> {
         )
         .map_err(|e| Error::new(2, format!("unsafe or unreadable state: {e:?}")))
 }
+pub(crate) fn read_optional(repo: &Path, rel: &str, max: usize) -> Result<Option<Vec<u8>>> {
+    match root(repo)?.read_no_follow(
+        Path::new(rel),
+        ByteReadOptions {
+            missing_ok: false,
+            max_bytes: max,
+        },
+    ) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(oms_safe_fs::ByteError::Missing) => Ok(None),
+        Err(_) => Err(Error::new(
+            2,
+            format!("{rel} is unsafe, unreadable or exceeds its bound"),
+        )),
+    }
+}
+
 pub(crate) fn read_external(path: &Path, missing: bool) -> Result<Vec<u8>> {
     require(path.is_absolute(), "state path must be absolute")?;
     let mut ancestor = path

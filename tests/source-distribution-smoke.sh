@@ -651,17 +651,14 @@ done
 
 # 5. Effort option contract & doc guardrails
 for command in agent-call peer-ask peer-review peer-delegate plan-run; do
-  help="$(bash "$ROOT/scripts/$command.sh" --help 2>&1)" || fail "$command --help failed"
+  help="$(bash "$ROOT/scripts/oms" "$command" --help 2>&1)" || fail "$command --help failed"
   grep -Fq 'xhigh' <<< "$help" || fail "$command help omits xhigh effort"
   grep -Fq 'max' <<< "$help" || fail "$command help omits max effort"
   grep -Fq 'ultra' <<< "$help" || fail "$command help omits ultra effort"
 done
 OMS_NATIVE_OUTCOME=absent bash "$ROOT/scripts/oms" output-digest --no-store -- \
-  bash "$ROOT/scripts/install-skills.sh" --help >/dev/null ||
+  bash -c '[ -z "${OMS_NATIVE_OUTCOME+x}" ]' >/dev/null ||
   fail "scripts/oms leaked OMS_NATIVE_OUTCOME into native child process"
-if grep -Fq 'oms run-capsule' "$ROOT/scripts/init.sh"; then
-  fail "oms init still recommends removed run-capsule front door"
-fi
 if grep -Fq -- '--effort' "$ROOT/custom-skills/oms-agent-harness/references/model-routing.md"; then
   fail "model routing skill advertises wrong public effort option"
 fi

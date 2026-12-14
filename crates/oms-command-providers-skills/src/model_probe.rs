@@ -2,7 +2,7 @@
 //! binary identity checks, catalog collection, cache locking, and report severity.
 //! Help evidence describes a CLI surface, not account entitlement or served effort.
 
-use oms_command_agent_role::native_model::{EFFORTS, agy_catalog_row, fixed_effort_model};
+use oms_command_operations::native_model::{EFFORTS, agy_catalog_row, fixed_effort_model};
 use regex::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},

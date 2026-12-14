@@ -8,25 +8,6 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use std::path::{Path, PathBuf};
 
-pub const KNOWN_SOURCE_TYPES: &[&str] = &[
-    "agent-task",
-    "panel-result",
-    "autopilot",
-    "goal-drive",
-    "handoff",
-    "intent",
-    "oms-run",
-    "patch-admit",
-    "patch-land",
-    "peer-review",
-    "session-handoff",
-    "run-ledger",
-    "run-capsule",
-    "run-reconcile",
-    "experiment-board",
-    "ci-status",
-];
-
 #[derive(Clone, Debug, Default)]
 pub struct ObserveOverrides {
     pub source_type: String,

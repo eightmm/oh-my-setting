@@ -57,7 +57,7 @@ CC-02의 full catalog consumer는 #276에 있으므로 별도 구현하지 않�
 
 ### 구현된 native 요청 검증과 남은 경계
 
-`oms-command-agent-role::native_model`의 작은 공통 validator를 role policy,
+`oms-command-operations::native_model`의 작은 공통 validator를 role policy,
 panel resolver, peer route/argv, native orchestrator argv가 함께 사용한다. 기존
 dependency 경로를 재사용하며 새 catalog, registry, DB나 외부 dependency는 없다.
 Role renderer의 Claude 버전 목록과 panel의 세 단계 제한을 제거하고 versioned
@@ -93,7 +93,7 @@ alias 정규화와 full catalog consumer는 기존 owner를 사용한다.
 
 ### 완료 조건
 
-1. 같은 모델·effort·실행 경로 요청은 panel, peer, agent-role에서 같은 근거로 판단한다.
+1. 같은 모델·effort·실행 경로 요청은 panel, peer, MCP에서 같은 근거로 판단한다.
 2. AGY fixed Orchestrator는 effort 생략을 지원하고, 명시한 effort를 조용히 무시하지 않는다.
    Adjustable Neon/Hydrogen `xhigh`, 미지원 `max`, unknown을 fake catalog/argv로 검증한다.
 3. 계정 A 또는 endpoint A의 capability를 다른 계정/endpoint의 증거로 재사용하지 않는다.

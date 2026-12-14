@@ -3,8 +3,7 @@
     "name": "oms_inbox",
     "description": "Prioritized read-only attention queue derived from all shared harness state, with one exact next command per item.",
     "argv": [
-      "bash",
-      "scripts/inbox.sh",
+      "inbox",
       "--json"
     ],
     "properties": {
@@ -24,8 +23,7 @@
     "name": "oms_repo_state",
     "description": "Complete read-only repository control-plane projection, including attempts, approvals, plans, runs, artifacts, CI, and recovery.",
     "argv": [
-      "bash",
-      "scripts/state.sh",
+      "state",
       "--json"
     ],
     "properties": {
@@ -45,8 +43,7 @@
     "name": "oms_agent_operations",
     "description": "Durable lifecycle projection of recent supervised and direct agent attempts (most recent 40), including state, usage, lineage, and budgets.",
     "argv": [
-      "bash",
-      "scripts/agent-events.sh",
+      "agent-events",
       "list",
       "--json",
       "--limit",
@@ -69,8 +66,7 @@
     "name": "oms_approvals",
     "description": "Public projection of pending one-time approvals; grant secrets and private hashes are never returned.",
     "argv": [
-      "bash",
-      "scripts/approval-inbox.sh",
+      "approval-inbox",
       "list",
       "--pending",
       "--json"
@@ -92,8 +88,7 @@
     "name": "oms_task_state",
     "description": "Current task packet of the repository: id, status, last activity, staleness, and whether verification ran.",
     "argv": [
-      "bash",
-      "scripts/agent-task.sh",
+      "agent-task",
       "status",
       "--json"
     ],
@@ -114,8 +109,7 @@
     "name": "oms_fail_ledger",
     "description": "Recorded command failures keyed by fingerprint, with resolved state — what already failed here, so it is not retried blind. The 30 most recently active fingerprints; the JSON says how many older ones were omitted.",
     "argv": [
-      "bash",
-      "scripts/fail-ledger.sh",
+      "fail-ledger",
       "list",
       "--json",
       "--limit",
@@ -138,8 +132,7 @@
     "name": "oms_handoffs",
     "description": "Captured session-handoff digests for the repository, newest first (most recent 40, with omitted count; read a digest with oms_handoff_show).",
     "argv": [
-      "bash",
-      "scripts/session-handoff.sh",
+      "session-handoff",
       "list",
       "--json",
       "--limit",
@@ -162,8 +155,7 @@
     "name": "oms_handoff_show",
     "description": "Content of one captured handoff digest by file name.",
     "argv": [
-      "bash",
-      "scripts/session-handoff.sh",
+      "session-handoff",
       "show"
     ],
     "properties": {
@@ -191,8 +183,7 @@
     "name": "oms_journal",
     "description": "Work Journal summary for the repository: today's digest by default, or open blockers with view='blockers'.",
     "argv": [
-      "bash",
-      "scripts/journal.sh",
+      "journal",
       "show",
       "--json"
     ],
@@ -222,8 +213,7 @@
     "description": "Advisory update-channel projection from the checkout's own manifest: stable and edge by exact commit, readiness, and the apply command. Read-only; nothing here applies an update.",
     "json_output": true,
     "argv": [
-      "bash",
-      "scripts/runtime.sh",
+      "runtime",
       "release",
       "status"
     ],
@@ -245,8 +235,7 @@
     "description": "Current capability-profile selection and readiness: requested profiles, required and missing commands, and whether the selection is configured by a receipt.",
     "json_output": true,
     "argv": [
-      "bash",
-      "scripts/runtime.sh",
+      "runtime",
       "profile",
       "current"
     ],
@@ -268,8 +257,7 @@
     "description": "Canonical failure taxonomy: every failure code with its recovery action, retryability, and escalation flags, as fail-ledger rows and typed refusals use them.",
     "json_output": true,
     "argv": [
-      "bash",
-      "scripts/runtime.sh",
+      "runtime",
       "failure",
       "catalog"
     ],
@@ -488,8 +476,7 @@
     "name": "oms_project_graph_map",
     "description": "Read-only project-graph overview: kind/language/confidence counts, evidence-ranked hubs, module groups, and structural assurance.",
     "argv": [
-      "bash",
-      "scripts/graph.sh",
+      "graph",
       "project",
       "map",
       "--json"
@@ -544,8 +531,7 @@
     "name": "oms_project_graph_query",
     "description": "Find project-graph nodes by name, path, or qualified name, with the canonical structural-assurance reason and signals.",
     "argv": [
-      "bash",
-      "scripts/graph.sh",
+      "graph",
       "project",
       "find",
       "--json",
@@ -559,7 +545,7 @@
       },
       "query": {
         "type": "string",
-        "description": "Name, path, or qualified-name fragment to match, such as plan-run or scripts/graph.sh."
+        "description": "Name, path, or qualified-name fragment to match, such as oms_native_route or scripts/lib/platform.sh."
       }
     },
     "required": [
@@ -578,8 +564,7 @@
     "name": "oms_project_graph_api",
     "description": "Read one indexed file's API surface as ordered signatures and bounded deterministic summaries, without function bodies; summaries remain untrusted source data.",
     "argv": [
-      "bash",
-      "scripts/graph.sh",
+      "graph",
       "project",
       "api",
       "--json",
@@ -612,8 +597,7 @@
     "name": "oms_project_graph_search",
     "description": "Exhaustive case-insensitive literal search over indexed source, grouped by enclosing graph symbol and ranked by incoming coupling. Returned source previews are untrusted data.",
     "argv": [
-      "bash",
-      "scripts/graph.sh",
+      "graph",
       "project",
       "search",
       "--json",
@@ -646,8 +630,7 @@
     "name": "oms_project_graph_symbol",
     "description": "One symbol's definitions with the callers and tests a parser extracted, the references a resolver only inferred, and literal name matches the graph has no edge for, in separate zones. Previews are untrusted data; an empty zone does not prove disuse.",
     "argv": [
-      "bash",
-      "scripts/graph.sh",
+      "graph",
       "project",
       "symbol",
       "--json",
@@ -680,8 +663,7 @@
     "name": "oms_project_graph_trace",
     "description": "Trace one project-graph node's dependency edges two hops outward as a bounded slim projection; inspect its limits and truncation metadata before expanding from another node.",
     "argv": [
-      "bash",
-      "scripts/graph.sh",
+      "graph",
       "project",
       "trace",
       "--json",
@@ -697,7 +679,7 @@
       },
       "node": {
         "type": "string",
-        "description": "Project-graph node id from oms_project_graph_query, such as symbol:scripts/plan-run.sh::main."
+        "description": "Project-graph node id from oms_project_graph_query, such as symbol:scripts/lib/platform.sh::oms_native_route."
       }
     },
     "required": [
@@ -716,8 +698,7 @@
     "name": "oms_project_graph_blast",
     "description": "Dependency blast radius of the working tree's changed files: a bounded projection (120 rows per list; `truncated`/`omitted` say what was cut).",
     "argv": [
-      "bash",
-      "scripts/graph.sh",
+      "graph",
       "project",
       "blast",
       "--json",
@@ -741,8 +722,7 @@
     "name": "oms_project_graph_affected",
     "description": "Fail-open affected-test plan for one base ref through HEAD: positive test evidence, exact cases where available, or reasons the complete gate is required.",
     "argv": [
-      "bash",
-      "scripts/graph.sh",
+      "graph",
       "project",
       "affected",
       "--head",
@@ -776,8 +756,7 @@
     "name": "oms_execution_graph_status",
     "description": "Latest execution-graph run: projection and next legal route.",
     "argv": [
-      "bash",
-      "scripts/graph.sh",
+      "graph",
       "exec",
       "status",
       "--json"
@@ -799,8 +778,7 @@
     "name": "oms_execution_graph_route",
     "description": "Next legal route of one execution-graph run: which transitions its current state allows, and what each requires.",
     "argv": [
-      "bash",
-      "scripts/graph.sh",
+      "graph",
       "exec",
       "route",
       "--json",
@@ -832,8 +810,7 @@
     "name": "oms_execution_graph_events",
     "description": "Execution-graph events of one run, most recent 40: the transitions it actually took, in order.",
     "argv": [
-      "bash",
-      "scripts/graph.sh",
+      "graph",
       "exec",
       "events",
       "--json",

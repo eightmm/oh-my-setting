@@ -1175,7 +1175,7 @@ fn launch_dry_run_uses_native_command_and_forwards_options() {
         String::from_utf8_lossy(&response.stderr)
     );
     let text = String::from_utf8(response.stdout).unwrap();
-    assert!(text.contains("command: oms run-ledger --note"), "{text}");
+    assert!(text.contains("command: oms run ledger --note"), "{text}");
     assert!(
         text.contains(
             "--file data --metrics metrics --no-gate --reason reason -- echo 'hello world'"
@@ -1492,7 +1492,7 @@ fn profile_planning_and_install_fail_closed() {
     let f = Fixture::new();
     let plan = f.run(&["profile", "install-plan", "core"], false);
     assert_eq!(plan.code, 0, "{}", String::from_utf8_lossy(&plan.stderr));
-    assert!(String::from_utf8_lossy(&plan.stdout).contains("scripts/install-profile.sh"));
+    assert!(String::from_utf8_lossy(&plan.stdout).contains("oms install-profile"));
     assert_eq!(
         f.run(&["profile", "install-plan", "missing"], false).code,
         2

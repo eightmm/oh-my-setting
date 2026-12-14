@@ -13,4 +13,4 @@
 - Record job ID, command, config, seed, commit, checkpoints, and logs.
 - Refresh private cluster data with `oms snapshot --cluster`; never commit or
   share it.
-- Use `oms job-digest` for long logs and `oms run-reconcile` for finished jobs.
+- Use `oms run digest` for long logs and `oms run reconcile` for finished jobs.

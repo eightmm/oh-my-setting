@@ -2894,7 +2894,7 @@ fn state_text(state: &Value) -> Result<String> {
     }
     let harness = state.get("harness");
     if harness.text("rules") == "missing" && harness.text("spec") == "missing" {
-        out.push_str("\n## Project harness: none (run: oms apply-project-template auto .)\n");
+        out.push_str("\n## Project harness: none (run: oms project apply auto .)\n");
     } else {
         out.push_str("\n## Project harness\n");
         out.push_str(&format!(
@@ -3288,7 +3288,7 @@ fn state_text(state: &Value) -> Result<String> {
         out.push_str(&format!(
             "\n## Change-guard: ACTIVE{}\n",
             if guard.get("stale").truth() {
-                " (STALE — abandoned? end it: change-guard.sh end)"
+                " (STALE — abandoned? end it: oms change-guard end)"
             } else {
                 ""
             }

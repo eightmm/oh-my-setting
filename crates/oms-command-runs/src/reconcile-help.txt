@@ -1,7 +1,7 @@
-Usage: oms run-reconcile scan [--ledger FILE] [--job ID]
-       oms run-reconcile apply [--ledger FILE] [--job ID] [--memory] [--agent NAME]
-       oms run-reconcile list [N]
-       oms run-reconcile usage [--experiment ID] [--job ID] [--ledger FILE] [--json]
+Usage: oms run reconcile scan [--ledger FILE] [--job ID]
+       oms run reconcile apply [--ledger FILE] [--job ID] [--memory] [--agent NAME]
+       oms run reconcile list [N]
+       oms run reconcile usage [--experiment ID] [--job ID] [--ledger FILE] [--json]
 
 scan prints tracked job ids and current Slurm state.
 apply records finished jobs once per job id and submission timestamp, with

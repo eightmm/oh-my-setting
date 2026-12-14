@@ -13,8 +13,7 @@ use crate::schema::{
     resolve_project_identity, validate_canonical_event, work_journal_dir,
 };
 use crate::tz::{
-    TimeZoneSpec, iso_week_range, naive_date_to_string, parse_date_ymd, parse_rfc3339_utc,
-    utc_rfc3339,
+    TimeZoneSpec, naive_date_to_string, parse_date_ymd, parse_rfc3339_utc, utc_rfc3339,
 };
 use chrono::{DateTime, Duration, Utc};
 use regex::Regex;
@@ -2407,13 +2406,4 @@ fn distill_candidates(events: &[Value]) -> Result<Vec<DistillCandidate>, String>
         .into_iter()
         .map(|(_, candidate)| candidate)
         .collect())
-}
-
-pub fn period_range_hint(kind: &str, period: &str) -> String {
-    if kind == "weekly"
-        && let Some((start, end)) = iso_week_range(period)
-    {
-        return format!("{start}..{end}");
-    }
-    period.to_string()
 }

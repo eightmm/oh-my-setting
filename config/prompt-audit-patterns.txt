@@ -1,4 +1,4 @@
-# Over-emphasis phrases that `oms project-doctor --prompts` flags in prompt text.
+# Over-emphasis phrases that `oms project doctor --prompts` flags in prompt text.
 # One regular expression per line (case-insensitive unless wrapped in (?-i:...));
 # blank lines and # lines are ignored.
 # These were written for older models; current models follow plain instructions and

@@ -38,7 +38,7 @@ pick() {  # pick ENV_ASSIGNMENTS... -> provider the dry run selected
   (
     cd "$TMP/repo" &&
       env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CODEX_SANDBOX "$@" \
-        bash "$ROOT/scripts/advise.sh" --prompt "routing probe" --dry-run
+        bash "$ROOT/scripts/oms" advise --prompt "routing probe" --dry-run
   ) | sed -n 's/^dry-run: \([a-z]*\) .*/\1/p'
 }
 
@@ -50,7 +50,7 @@ pick() {  # pick ENV_ASSIGNMENTS... -> provider the dry run selected
   fail "an explicit OMS_AGENT caller must be excluded"
 out="$(
   cd "$TMP/repo" &&
-    env CLAUDECODE=1 bash "$ROOT/scripts/advise.sh" \
+    env CLAUDECODE=1 bash "$ROOT/scripts/oms" advise \
       --prompt "routing probe" --to claude --dry-run
 )"
 printf '%s' "$out" | grep >/dev/null '^dry-run: claude ' ||
@@ -62,7 +62,7 @@ out="$(
   cd "$TMP/repo" &&
     env -u CLAUDE_CODE_ENTRYPOINT -u CODEX_SANDBOX CLAUDECODE=1 \
       OMS_TEST_PROBE_LOG="$TMP/consult-probes" \
-      bash "$ROOT/scripts/consult.sh" --prompt "routing probe" \
+      bash "$ROOT/scripts/oms" consult --prompt "routing probe" \
       --dry-run --quiet 2>&1
 )" || fail "consult dry-run failed: $out"
 if printf '%s' "$out" | grep >/dev/null -E '^dry-run: claude '; then
@@ -81,7 +81,7 @@ out="$(
   cd "$TMP/repo" &&
     env -u CLAUDE_CODE_ENTRYPOINT -u CODEX_SANDBOX CLAUDECODE=1 \
       OMS_CONSULT_PROVIDER=antigravity \
-      bash "$ROOT/scripts/consult.sh" --prompt "preferred routing probe" \
+      bash "$ROOT/scripts/oms" consult --prompt "preferred routing probe" \
       --new-thread --dry-run --quiet 2>&1
 )" || fail "preferred consult dry-run failed: $out"
 printf '%s\n' "$out" | sed -n '1p' | grep -E '^dry-run: antigravity ' > /dev/null ||
@@ -91,7 +91,7 @@ out="$(
   cd "$TMP/repo" &&
     env -u CLAUDE_CODE_ENTRYPOINT -u CODEX_SANDBOX CLAUDECODE=1 \
       OMS_CONSULT_PROVIDER=antigravity \
-      bash "$ROOT/scripts/consult.sh" --prompt "explicit routing probe" \
+      bash "$ROOT/scripts/oms" consult --prompt "explicit routing probe" \
       --to codex --new-thread --dry-run --quiet 2>&1
 )" || fail "explicit consult dry-run failed: $out"
 printf '%s\n' "$out" | sed -n '1p' | grep -E '^dry-run: codex ' > /dev/null ||

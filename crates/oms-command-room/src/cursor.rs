@@ -200,7 +200,7 @@ impl Room<'_> {
         if !after.is_empty()
             && let Some(old) = cursor_room(after)
             && old != id
-            && self.predecessors(&id, true)?.contains(&old)
+            && self.sealed_predecessors(&id)?.contains(&old)
         {
             let source = self.snapshot(&old)?;
             if let Ok(at) = offset(&source, after) {
@@ -389,18 +389,5 @@ impl Room<'_> {
                 delta = self.delta(&snapshot, at, budget, limit, first_over)?;
             }
         }
-    }
-    pub fn thread_receipt(&self, id: &str, after: &str, consumer: &str) -> Result<Value> {
-        crate::identifier(consumer, "consumer")?;
-        if after.is_empty() {
-            return Err(Error::new("ack requires the cursor actually consumed"));
-        }
-        let snapshot = self.snapshot(id)?;
-        offset(&snapshot, after)?;
-        Ok(obj([
-            ("receipt", "ack".into()),
-            ("consumer", consumer.into()),
-            ("after", after.into()),
-        ]))
     }
 }

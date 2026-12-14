@@ -3,7 +3,6 @@
 use crate::planning::invoke;
 use crate::storage::{Context, MAX_FILE};
 use crate::{Error, Result, Services, require, value};
-use oms_command_plan::storage::Store;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -216,7 +215,7 @@ pub fn render_checked(
                 } else {
                     section.push(format!("task goal: {goal}"), "task packet");
                 }
-                let (decisions, omitted) = crate::advisory::handoff_decisions(&packet, 6, 4096);
+                let (decisions, omitted) = handoff_decisions(&packet);
                 let section = data.get_mut("Decisions").unwrap();
                 section.has_records |= !decisions.is_empty();
                 section.producer_omitted = omitted as u64;
@@ -550,40 +549,32 @@ pub fn render_checked(
         }
     }
 }
-/// Append advisory consumption at most once per digest/session. A killed
-/// append can leave a partial row; native readers refuse further mutation.
-pub fn record_pickup(
-    state: &Path,
-    name: &str,
-    session: &str,
-    interrupted: &AtomicBool,
-) -> Result<bool> {
-    require(
-        regex::Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.md$")
-            .unwrap()
-            .is_match(name),
-        "invalid handoff filename",
-    )?;
-    crate::checkpoint(interrupted)?;
-    let store = Store::open(state)?;
-    store.read(format!(".oms/handoffs/{name}"), MAX_FILE)?;
-    let (session, _) = line(session, 120);
-    let session = if session.is_empty() {
-        "unknown".into()
-    } else {
-        session
-    };
-    let path = ".oms/handoffs/consumed.jsonl";
-    let settings = oms_lock::Settings::from_env().map_err(|e| Error::new(2, e.to_string()))?;
-    let _lock = oms_lock::Lock::for_file(&state.join(path), settings)
-        .and_then(|l| l.acquire(None))
-        .map_err(|e| Error::new(2, e.to_string()))?;
-    let rows = store.rows(path, true)?;
-    for row in rows {
-        if row.text("handoff") == name && row.text("session") == session {
-            return Ok(false);
+
+fn handoff_decisions(packet: &[u8]) -> (Vec<String>, usize) {
+    if oms_command_task::packet::metadata(packet, "status") == Some(b"closed".as_slice())
+        || packet.len() > 65536
+    {
+        return (vec![], 0);
+    }
+    let body = oms_command_task::packet::section(packet, "Decisions");
+    let pattern = regex::Regex::new(r"^- (\d{4}-\d{2}-\d{2})T\S*Z \[[^\]]*\] (.+)$").unwrap();
+    let mut rows = vec![];
+    for line in String::from_utf8_lossy(&body).lines() {
+        if let Some(found) = pattern.captures(line.trim()) {
+            rows.push(format!("- {} {}", &found[1], found[2].trim()));
         }
     }
-    store.append(path, &value::plan(&json!({"schema": 1, "kind": "handoff-consumed", "handoff": name, "session": session, "ts": value::now()}))?)?;
-    Ok(true)
+    let total = rows.len();
+    let mut used = 0;
+    let mut selected = vec![];
+    for row in rows.into_iter().rev() {
+        if selected.len() >= 6 || used + row.len() + 1 > 4096 {
+            break;
+        }
+        used += row.len() + 1;
+        selected.push(row);
+    }
+    selected.reverse();
+    let omitted = total - selected.len();
+    (selected, omitted)
 }

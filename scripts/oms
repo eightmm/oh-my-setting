@@ -117,21 +117,7 @@ fi
 . "$SCRIPTS_DIR/lib/platform.sh"
 oms_bash_enter
 
-native_outcome=absent
-unset OMS_NATIVE_OUTCOME
-if [ -e "$ROOT/target/oms-native" ] || [ -L "$ROOT/target/oms-native" ] ||
-   { [ -f "$ROOT/crates/oms/Cargo.toml" ] && [ -f "$ROOT/Cargo.toml" ] && [ "${OMS_NATIVE_NO_AUTO_STAGE:-0}" != 1 ] && command -v cargo >/dev/null 2>&1; }; then
-  native_args=("$@")
-  if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then native_args=(panel); fi
-  if [ "${#native_args[@]}" -gt 0 ] && [ -n "${native_args[0]}" ]; then
-    native_policy=strict
-    case "${native_args[0]}" in doctor|uninstall) native_policy=recover ;; esac
-    oms_native_route "$native_policy" "$ROOT" "${native_args[@]}" || exit
-    native_outcome="$OMS_NATIVE_OUTCOME"
-  fi
-fi
-export OMS_NATIVE_OUTCOME="$native_outcome"
-
+if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then set -- panel; fi
 usage() {
   cat <<'EOF_USAGE'
 Usage: oms <tool> [args...]
@@ -146,40 +132,13 @@ EOF_USAGE
 }
 
 case "${1:-}" in
-  "")
-    if [ -t 0 ] && [ -t 1 ]; then
-      exec "$BASH" "$SCRIPTS_DIR/panel.sh"
-    fi
-    usage
-    exit 0
-    ;;
-  -h|--help|help|list)
-    if [ "${1:-}" = -h ] || [ "${1:-}" = --help ]; then
-      usage
-      exit 0
-    fi
-    echo "error: native payload unavailable ($native_outcome); build with cargo or run oms doctor --repair" >&2
-    exit 2
-    ;;
+  "") usage; exit 0 ;;
+  *[!A-Za-z0-9._-]*) echo "error: invalid tool name: $1" >&2; exit 2 ;;
 esac
 
-TOOL="$1"
-shift
-case "$TOOL" in
-  *[!A-Za-z0-9._-]*)
-    echo "error: invalid tool name: $TOOL" >&2
-    exit 2
-    ;;
-esac
-TOOL="${TOOL%.sh}"
-TARGET="$SCRIPTS_DIR/$TOOL.sh"
-if [ ! -f "$TARGET" ]; then
-  echo "error: unknown tool: $TOOL (run: oms list --all)" >&2
-  exit 2
-fi
-if [ "$TOOL" = panel ] || [ "$TOOL" = harness ]; then
-  exec "$BASH" "$TARGET" "$@"
-fi
-RC=0
-"$BASH" "$TARGET" "$@" || RC=$?
-exit "$RC"
+native_policy=strict
+case "$1" in doctor|uninstall) native_policy=recover ;; esac
+oms_native_route "$native_policy" "$ROOT" "$@" || exit
+case "$1" in -h|--help) usage; exit 0 ;; esac
+echo "error: native payload unavailable ($OMS_NATIVE_OUTCOME); build with cargo or run oms doctor --repair" >&2
+exit 2

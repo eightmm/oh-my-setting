@@ -1,16 +1,10 @@
 # Native frontdoor preparation
 
-This standalone library supplies the read-only bootstrap for the parent's OMS
-binary. It has no public executable, competing command registry, runtime
-interpreter, runtime Git invocation, download, build, or lifecycle fallback.
-The workspace and lock are local to this crate; generated output is ignored
-under `/target/`. All dependencies already exist in the repository.
+The bootstrap library validates the selected native payload and prepares routes
+using the parent binary’s public registry and ownership selectors. It performs
+no writes, builds or downloads.
 
 ## Parent integration contract
-
-The parent owns `scripts/oms`, `crates/oms/src/main.rs`, its `registry.rs`,
-workspace membership, staging, lifecycle writers, inventory, and central docs.
-This patch alone does not make an installed invocation Python-free.
 
 1. Before starting native code, the shell trampoline authenticates the selected
    native executable against reviewed staging metadata. The trampoline cannot
@@ -34,7 +28,7 @@ This patch alone does not make an installed invocation Python-free.
 5. Match `Prepared::route()`. For navigation call `Prepared::navigation`; no
    args on a noninteractive stream becomes `--help`, while two TTYs select the
    existing panel. Exact root help/list spelling and argument errors belong to
-   the parent's registry. Public `.sh` aliases normalize before native selection.
+   the parent's registry. A `.sh` suffix has no special meaning.
 6. For an in-process migrated command, call `Prepared::native_args` immediately
    before its existing implementation. This rechecks the process-local proof
    and selected executable identity without hashing payload bytes again. The
@@ -52,12 +46,8 @@ This patch alone does not make an installed invocation Python-free.
    digest; native dispatch accepts it only when the running executable and staged
    file have the same inode. Same-user tampering remains out of scope. Do not call
    `load` again before dispatch.
-9. Only a selected legacy route may call `Prepared::into_legacy`. Its checked
-   script, raw local args, `PythonRequirement`, and `replace_process` preserve
-   the old dispatcher policy: doctor/uninstall and any `-h`/`--help` do not
-   require Python; panel/harness replace the process. The parent owns Bash 5
-   selection, Python activation and the status-2 usage hint. A completed native
-   action's status 75 is final, never a reason to retry through legacy code.
+9. Treat a completed native action's exit status as final, including status 75.
+   A missing payload or declined selector never selects a shell command.
 10. Write errors using `Error::diagnostic()` plus LF and exit with `Error::status`.
     `Display` is a lossy projection; diagnostics preserve non-UTF8 paths.
 11. Construct `ReferenceProducer::new(&payload)` for Reference scope services.
@@ -66,7 +56,7 @@ This patch alone does not make an installed invocation Python-free.
     and `native_checked_append`. `controller()` shares that same snapshot with
     other native consumers. Construction grants no publication authority.
 
-A missing cache or current-revision entry retains staged rollout fallback.
+Navigation can use the embedded registry even without a staged payload.
 Corruption, unsafe authority or stale content in a present selected entry is a
 terminal status 2. Failed COPY discovery retains the three-line status-1
 checkout/receipt/reinstall diagnostic. Unknown/invalid tool names are status 2.
@@ -178,22 +168,9 @@ Build-time Cargo writes its standalone lock and ignored target output, including
 build can leave a partial generated file and must be rebuilt before any owner
 stages an artifact. Never publish a partial build.
 
-## Evidence and deferred verification
+## Verification
 
-Decisive existing consumers are `scripts/oms` (source lookup, pre-exec checksum,
-private selector/dispatch, legacy preflight), `scripts/lib/platform.sh`,
-`scripts/lib/install-contract.sh` (receipt path/schema and cache ownership),
-`scripts/link.sh::link_target` (quoted COPY launcher), and
-`crates/oms/src/main.rs::validate_payload`. Existing references are
-`crates/oms/tests/native_entry_contract.rs` and the native COPY/cache repair
-sections of `tests/install-lifecycle-smoke.sh`; these are unchanged.
-
-The parent must integrate and test checkout, symlink, unrendered receipt COPY
-and rendered COPY entrypoints with Python and managed runtime absent; verify
-help/list/default TTY parity, final action 75, raw paths, stale source, all
-malformed/empty/zero/equal-limit boundaries, protected links/hardlinks/FIFOs,
-namespace replacement and pre-exec tampering. Independent security review,
-Linux floor/macOS runtime checks, admission, deployment and lifecycle conversion
-remain parent work. Compilation is not evidence that installed paths are
-Python-free. This implementation phase deliberately adds/runs no tests, probes,
-reversal rounds, CI, install or deployment.
+`crates/oms/tests/native_entry_contract.rs` covers dispatch, raw arguments,
+native selection and rejection of unverified payloads and stale shell files.
+`tests/install-lifecycle-smoke.sh` exercises symlink and copy installations,
+checksum failure, repair, update and uninstall in disposable homes.

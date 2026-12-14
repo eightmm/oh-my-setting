@@ -36,14 +36,13 @@ Room이 필요하면 `oms panel --layout split`을 사용한다.
 | [panel](../crates/oms-command-panel/src/native_panel.rs), [session](../crates/oms-context-session), Room | 실제 세션 재접속, 선택한 계정과 모델, 소유권 교체 시 증거 검사 | 자동 동료 창 생성, 기본 권한 확대, 과제 없는 세션에 가상 사용자 지시 전달 |
 | [hooks](../crates/oms-command-hooks/src), [설치](../crates/oms-command-lifecycle/src), [global rules](../rules/global-AGENTS.md), [skill](../custom-skills/oms-agent-harness/SKILL.md) | 명령 보호, 동시 Git 이동 방지, 문법과 실패 증거, handoff | Main 편집 금지, 의무 위임·역할·Plan 안내, Stop에서 계속 작업하도록 강제하는 결정 |
 | [peer](../crates/oms-command-peer/src/auto_consult.rs), [supervisor](../crates/oms-supervisor), [MCP](../crates/oms-mcp-server/src/peer.rs) | 기존 native 실행기, 계정 고정, 격리된 읽기, scrubber, 호출 영수증 | 사전 지정한 상대와 Plan이 있어야 추가 질문을 할 수 있던 제약 |
-| [agent-role](../crates/oms-command-agent-role), [plan](../crates/oms-command-plan), [autonomy](../crates/oms-command-autonomy) | 직접 요청한 역할 템플릿, 병렬 쓰기 범위와 승인, 이전 작업 재조정 | 일반 세션 시작과 단독 협업에 역할, Council, 작업 분해를 요구하지 않음 |
+| [역할](../roles), [plan](../crates/oms-command-plan), [autonomy](../crates/oms-command-autonomy) | 직접 요청한 역할 템플릿, 병렬 쓰기 범위와 승인, 이전 작업 재조정 | 일반 세션 시작과 단독 협업에 역할, Council, 작업 분해를 요구하지 않음 |
 | [panel-core](../crates/oms-panel-core/src/consultations.rs), [state](../crates/oms-command-state/src/state_projection.rs), [runtime](../crates/oms-runtime/src/experiment/collaboration.rs) | 양쪽 화면이 같은 호출 상태를 읽고, 실험은 같은 조건의 결과를 비교 | 추정한 자식 상태나 호출 횟수를 품질 근거로 사용하지 않음 |
 
 [provider-capabilities](../config/provider-capabilities.json)는 fixture 근거와
-미확인 기능을 구분한다. [panel-routing](../config/panel-routing.json),
-[role-contracts](../config/role-contracts.json)와
-[task-routing-rules](../config/task-routing-rules.json)는 기존 추천과 명시적인
-배정에서 읽는다. 일반 네이티브 실행은 CLI 설정을 상속한다. 계정을 지정한 실행, Pi 게이트웨이,
+미확인 기능을 구분한다. [panel-routing](../config/panel-routing.json)은 패널의 명시적 배정에,
+[role-contracts](../config/role-contracts.json)는 선택한 역할의 읽기 전용 여부를 확인할 때
+사용한다. 일반 네이티브 실행은 CLI 설정을 상속한다. 계정을 지정한 실행, Pi 게이트웨이,
 승인한 경로를 이어받는 교체 작업에서는 모델을 고정할 수 있다. 자동 자문은
 사용자가 허용한 모델을 사용한다.
 

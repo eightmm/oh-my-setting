@@ -837,52 +837,6 @@ pub fn controller_store(repo: &Path, create: bool) -> Result<Store> {
     Store::open(&root)
 }
 
-/// Signal only the observed generation. Linux pidfds close the PID reuse race;
-/// the POSIX fallback rechecks identity immediately before the kernel call.
-pub fn signal_process(owner: &Owner, signal: rustix::process::Signal) -> Result<bool> {
-    crate::parent_only()?;
-    let pid = rustix::process::Pid::from_raw(i32::try_from(owner.pid).map_err(Error::new)?)
-        .ok_or_else(|| Error::new("invalid process ID"))?;
-    require(
-        owner.uid == rustix::process::getuid().as_raw() && owner.pid != std::process::id(),
-        "refusing foreign or controller process",
-    )?;
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
-        match pidfd_open(pid, PidfdFlags::empty()) {
-            Ok(fd) => {
-                if process_gone(owner) {
-                    return Ok(false);
-                }
-                require(
-                    process(owner.pid)? == *owner,
-                    "process identity unconfirmed",
-                )?;
-                return match pidfd_send_signal(fd, signal) {
-                    Ok(()) => Ok(true),
-                    Err(rustix::io::Errno::SRCH) => Ok(false),
-                    Err(e) => Err(Error::new(e)),
-                };
-            }
-            Err(rustix::io::Errno::SRCH) => return Ok(false),
-            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL | rustix::io::Errno::PERM) => {}
-            Err(e) => return Err(Error::new(e)),
-        }
-    }
-    if process_gone(owner) {
-        return Ok(false);
-    }
-    require(
-        process(owner.pid)? == *owner,
-        "process identity unconfirmed",
-    )?;
-    match rustix::process::kill_process(pid, signal) {
-        Ok(()) => Ok(true),
-        Err(rustix::io::Errno::SRCH) => Ok(false),
-        Err(e) => Err(Error::new(e)),
-    }
-}
 /// Stop one explicitly bound terminal pane. Server/session and pane identity
 /// are rechecked before the one-shot host mutation; an ambiguous result refuses.
 pub fn stop_terminal(
@@ -961,33 +915,4 @@ pub fn stop_terminal(
         ..e
     })?;
     Ok(changed)
-}
-
-/// POSIX group signaling requires its live group leader's exact generation.
-/// Sending a signal proves neither descendant containment nor group completion.
-pub fn signal_process_group(owner: &Owner, signal: rustix::process::Signal) -> Result<bool> {
-    crate::parent_only()?;
-    let pid = rustix::process::Pid::from_raw(i32::try_from(owner.pid).map_err(Error::new)?)
-        .ok_or_else(|| Error::new("invalid group leader"))?;
-    require(
-        owner.uid == rustix::process::getuid().as_raw()
-            && pid != rustix::process::getpid()
-            && rustix::process::getpgid(None).map_err(Error::new)? != pid,
-        "refusing foreign or controller group",
-    )?;
-    if process_gone(owner) {
-        return Ok(false);
-    }
-    require(
-        process(owner.pid)? == *owner
-            && rustix::process::getpgid(Some(pid)).map_err(Error::new)? == pid,
-        "group leader generation changed",
-    )?;
-    match rustix::process::kill_process_group(pid, signal) {
-        Ok(()) => Ok(true),
-        Err(rustix::io::Errno::SRCH) => Ok(false),
-        #[cfg(target_os = "macos")]
-        Err(rustix::io::Errno::PERM) if process_gone(owner) => Ok(false),
-        Err(e) => Err(Error::new(e)),
-    }
 }

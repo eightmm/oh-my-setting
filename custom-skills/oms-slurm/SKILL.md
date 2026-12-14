@@ -33,20 +33,20 @@ Static cluster facts live in the private reference, not in repeated probes.
 - Never run long, GPU, or high-CPU work on login nodes — submit it.
 - Job scripts start in `$SLURM_SUBMIT_DIR`, fail fast (`set -euo pipefail`),
   and write job-specific logs.
-- When a retry or resume could submit twice, use `oms slurm-submit -- sbatch ... SCRIPT`:
+- When a retry or resume could submit twice, use `oms slurm submit -- sbatch ... SCRIPT`:
   a repeat of the same request exits 3 instead of resubmitting.
-- Long or expensive runs go through `oms run-ledger` (pre-flight gate, one
+- Long or expensive runs go through `oms run ledger` (pre-flight gate, one
   JSONL row per run) so parallel sessions see them.
 
 ## After a job
 
-- `oms job-digest <log>` distills a job log to agent-sized context instead of
+- `oms run digest <log>` distills a job log to agent-sized context instead of
   pasting raw logs.
-- `oms run-reconcile` reconciles finished Slurm jobs against the run ledger.
-- `oms slurm-lint SCRIPT` statically checks a job script's time, logs, array
+- `oms run reconcile` reconciles finished Slurm jobs against the run ledger.
+- `oms slurm lint SCRIPT` statically checks a job script's time, logs, array
   limit and preemption handling; `--template` prints a requeue-safe start.
 - Waiting on a job? Make one bounded call, not repeated `squeue` turns:
-  `oms job-digest <id> [log] --wait --wait-timeout 540 --max-bytes 16384`
+  `oms run digest <id> [log] --wait --wait-timeout 540 --max-bytes 16384`
   polls inside the shell. Keep the budget under the host's tool-call timeout,
   or run it as a host background task that notifies on exit. Exit 124 means
   observation expired, not confirmed queue state: the job is untouched, so do other authorized work or re-run

@@ -1,7 +1,7 @@
-Usage: oms run-ledger [options] -- <command...>
-       oms run-ledger list [--json] [N]
-       oms run-ledger top --metric KEY [--min|--max] [--by-group] [--mixed] [--all] [--file PATH] [N]
-       oms run-ledger table [--metric KEY] [--format md|tsv|tex] [--min|--max] [--mixed] [--all] [--file PATH]
+Usage: oms run ledger [options] -- <command...>
+       oms run ledger list [--json] [N]
+       oms run ledger top --metric KEY [--min|--max] [--by-group] [--mixed] [--all] [--file PATH] [N]
+       oms run ledger table [--metric KEY] [--format md|tsv|tex] [--min|--max] [--mixed] [--all] [--file PATH]
 
 Run a command and append to docs/EXPERIMENTS.jsonl; preserve its output and exit.
 --note TEXT, --file PATH, --metrics PATH, --seed N, --group LABEL

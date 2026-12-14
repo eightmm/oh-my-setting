@@ -81,14 +81,7 @@ that marker.
 
 ## Stable entrypoint
 
-The additive entrypoint is:
-
-```bash
-oms runtime ...
-```
-
-The [native runtime](../crates/oms-runtime) handles this command.
-`scripts/runtime.sh` is a compatibility launcher.
+`oms runtime` dispatches to the [native runtime](../crates/oms-runtime).
 
 ## Effective TaskEnvelope
 
@@ -486,14 +479,13 @@ Profiles:
 The agent-side installer reuses the existing verified tool installer:
 
 ```bash
-scripts/install-profile.sh --apply \
+oms install-profile --apply \
   --profile core --profile research \
   --primary-provider codex
 ```
 
-It selects functions from `install-tools.sh`; it does not add a second download
-or integrity implementation. A user-local capability receipt is written beside
-the normal install receipt. Missing optional adapters disable only their
+It shares the tool installer's download and integrity checks. A user-local
+capability receipt is written beside the normal install receipt. Missing optional adapters disable only their
 capability.
 
 ## Execution backends
@@ -925,7 +917,7 @@ one pre-registered host command. Pass `--contract PATH` or the seven fields
 returns the command's exit code. The registration lands in the ledger as a
 `"status": "started"` row before the command runs; the finished row reuses its
 id, so an interrupted launch stays visible. A launched `sbatch` records the job
-id it prints for `oms run-reconcile`, except a cluster-qualified id (`-M`),
+id it prints for `oms run reconcile`, except a cluster-qualified id (`-M`),
 which stays empty because reconcile queries the local cluster. `--metrics` and `--file` select ledger inputs;
 relative paths resolve from `--repo`. The existing run-ledger pre-flight gate
 defaults to `fast`; set `OMS_RUN_LEDGER_CHECK_MODE=ml-smoke` when the project's
@@ -1206,7 +1198,7 @@ A contract fixes:
   another host cannot be checked and keeps counting. This is OMS's own usage
   ledger, not a Slurm reservation: it does not hold nodes, and was not checked
   on a real Slurm cluster. `gpu_hours` is the sum of `gpu_hours` in the
-  `oms run-reconcile` usage rows of jobs the run ledger tags
+  `oms run reconcile` usage rows of jobs the run ledger tags
   `experiment=ID` (`experiment run`; `experiment launch` carries no id, so its
   jobs are not attributed), `null` when none is reconciled, and reported, not
   enforced. `final_evals` stays `used: null`: no evaluation on a final split

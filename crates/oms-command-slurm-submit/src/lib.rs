@@ -206,7 +206,7 @@ fn parse(args: &[OsString]) -> Result<Option<Parsed>, Vec<u8>> {
     };
     let Some(executable) = options.command.first() else {
         return Err(fail(
-            b"usage: slurm-submit.sh [options] -- sbatch ARGS... SCRIPT",
+            b"usage: oms slurm submit [options] -- sbatch ARGS... SCRIPT",
         ));
     };
     if executable.as_bytes().rsplit(|&b| b == b'/').next() != Some(b"sbatch".as_slice()) {
@@ -818,7 +818,7 @@ fn execute(
                 diagnostic.extend_from_slice(job_id.as_bytes());
                 diagnostic.extend_from_slice(b" key ");
                 diagnostic.extend_from_slice(key.value.as_bytes());
-                diagnostic.extend_from_slice(b" (check with: oms run-reconcile list)\n");
+                diagnostic.extend_from_slice(b" (check with: oms run reconcile list)\n");
             } else {
                 diagnostic.extend_from_slice(if recorded {
                     b"recorded: submitted, but no job id was found in sbatch's output (key "

@@ -6,7 +6,7 @@ room, sender, recipient, and `steer` or `next` mode. Delivery uses the existing
 `room.send` path with a stable message ID. It never injects terminal keys, opens a
 browser, intercepts a chat, or invokes a model CLI.
 
-The entrypoint is `scripts/input.sh`; reports are JSON. `--json` is accepted for
+The `oms input` command returns JSON. `--json` is accepted for
 consistency with other OMS verbs. Capture, add, edit, move, cancel, feedback
 import, applied delivery, and reconciliation are parent-only. Read-only
 queue inspection is also parent-only. A worker may retrieve one explicit

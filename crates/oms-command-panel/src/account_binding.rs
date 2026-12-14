@@ -745,35 +745,6 @@ pub(crate) fn resolve_main_selection(
     .map_err(|_| Error::new("requested Main account could not be verified"))
 }
 
-pub(crate) fn resolve_codex_alternate_selection(
-    host: &dyn AccountHost,
-    alias: &str,
-    model: &str,
-    tmux_env_lines: &[&str],
-) -> Result<AccountSelectionReceipt> {
-    require(
-        CODEX.iter().all(|key| {
-            !host.env_nonempty(key)
-                && !tmux_env_lines.iter().any(|line| {
-                    line.split_once('=')
-                        .is_some_and(|(name, value)| name == *key && !value.is_empty())
-                })
-        }),
-        "credential environment overrides the selected Codex account",
-    )?;
-    resolve_selection(
-        host,
-        SelectionTarget {
-            role: "orchestrator",
-            provider: "codex",
-            model,
-        },
-        Some(alias),
-        tmux_env_lines,
-        0,
-    )
-}
-
 fn binding_dir(canon_repo: &Path, state_home: &Path) -> Result<PathBuf> {
     require(
         state_home.is_absolute()
@@ -1002,28 +973,7 @@ pub fn save_binding(
     anchor: &BindingAnchor<'_>,
     receipt: &AccountSelectionReceipt,
 ) -> Result<()> {
-    save_binding_record(host, target_role, anchor, receipt, None, None)
-}
-
-fn require_empty_binding_slot(dir: &OwnedFd, filename: &str) -> Result<()> {
-    use rustix::fs::{AtFlags, statat};
-    use rustix::io::Errno;
-    match statat(dir, filename, AtFlags::SYMLINK_NOFOLLOW) {
-        Err(Errno::NOENT) => Ok(()),
-        Ok(_) => Err(Error::new(
-            "the Codex alternate lead slot already has a binding",
-        )),
-        Err(error) => Err(Error::new(error)),
-    }
-}
-
-pub(crate) fn save_alternate_binding(
-    host: &dyn AccountHost,
-    anchor: &BindingAnchor<'_>,
-    receipt: &AccountSelectionReceipt,
-    scope: &AlternateLeadScope,
-) -> Result<()> {
-    save_binding_record(host, "orchestrator", anchor, receipt, None, Some(scope))
+    save_binding_record(host, target_role, anchor, receipt, None)
 }
 
 /// The caller holds the Main launch lock and passes the PID from its unreaped Child.
@@ -1049,7 +999,7 @@ pub(crate) fn record_claude_main_child(
             pid,
             birth: owner.birth,
         };
-        let _ = save_binding_record(host, "main", anchor, receipt, Some(child), None);
+        let _ = save_binding_record(host, "main", anchor, receipt, Some(child));
     }
 }
 
@@ -1059,7 +1009,6 @@ fn save_binding_record(
     anchor: &BindingAnchor<'_>,
     receipt: &AccountSelectionReceipt,
     claude_main_child: Option<ClaudeMainChild>,
-    alternate_lead: Option<&AlternateLeadScope>,
 ) -> Result<()> {
     require(
         valid_account_id(target_role)
@@ -1092,16 +1041,8 @@ fn save_binding_record(
         .to_str()
         .ok_or_else(|| Error::new("repository path must be UTF-8"))?
         .to_owned();
-    let (dir, dir_fd) = binding_directory(
-        host,
-        &canon_repo,
-        claude_main_child.is_none() && alternate_lead.is_none(),
-    )?;
-    let filename = if alternate_lead.is_some() {
-        alternate_binding_filename(anchor)
-    } else {
-        binding_filename(target_role, anchor)
-    };
+    let (dir, dir_fd) = binding_directory(host, &canon_repo, claude_main_child.is_none())?;
+    let filename = binding_filename(target_role, anchor);
     let codex_home_identity = receipt
         .codex_home_identity
         .as_ref()
@@ -1118,12 +1059,6 @@ fn save_binding_record(
             let (_, current) = open_codex_home(home, host.uid())?;
             (selected == &current).then_some(current)
         });
-    if alternate_lead.is_some() {
-        require(
-            receipt.account_pinned && codex_home_identity.is_some(),
-            "the Codex alternate account binding could not be verified",
-        )?;
-    }
     let mut record = PersistedAccountBinding {
         schema: BINDING_SCHEMA,
         target_role: target_role.to_owned(),
@@ -1169,7 +1104,7 @@ fn save_binding_record(
             })
             .cloned(),
         claude_main_child: None,
-        alternate_lead: alternate_lead.cloned(),
+        alternate_lead: None,
     };
     let store = Store::open(&dir)?;
     let timeout = if claude_main_child.is_some() {
@@ -1178,9 +1113,6 @@ fn save_binding_record(
         Duration::from_secs(3)
     };
     let tx = store.lock_at(Path::new("lock"), timeout)?;
-    if alternate_lead.is_some() {
-        require_empty_binding_slot(&dir_fd, &filename)?;
-    }
     if claude_main_child.is_some() {
         let existing = read_private_file(&dir_fd, &filename, host.uid())?;
         let binding: PersistedAccountBinding =
@@ -1193,12 +1125,7 @@ fn save_binding_record(
         record.claude_main_child = claude_main_child;
     }
     let value = serde_json::to_value(&record).map_err(Error::new)?;
-    tx.write_json(
-        Path::new(&filename),
-        &value,
-        alternate_lead.is_some(),
-        MAX_BINDING_BYTES,
-    )?;
+    tx.write_json(Path::new(&filename), &value, false, MAX_BINDING_BYTES)?;
     enforce_file_mode_0600(&dir_fd, &filename, host.uid())?;
     Ok(())
 }

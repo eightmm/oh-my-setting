@@ -7,7 +7,7 @@ use crate::{
 use std::ffi::OsString;
 use std::path::Path;
 
-pub(crate) const HELP: &str = "Usage: oms run claims add --metric KEY --value N --run ID [--tolerance N] [--where TEXT] [--id ID]\n       oms run claims list\n       oms run claims check [ID] [--json] [--strict] [--no-verify]\n       oms run figure record --output FILE --script FILE [--run ID]... [--command TEXT] [--id ID]\n       oms run figure verify [ID] [--json]\nAppend-only local records; numeric matches are not reproduction evidence.\n";
+const HELP: &str = "Usage: oms run claims add --metric KEY --value N --run ID [--tolerance N] [--where TEXT] [--id ID]\n       oms run claims list\n       oms run claims check [ID] [--json] [--strict] [--no-verify]\n       oms run figure record --output FILE --script FILE [--run ID]... [--command TEXT] [--id ID]\n       oms run figure verify [ID] [--json]\nAppend-only local records; numeric matches are not reproduction evidence.\n";
 
 fn numeric(value: &Value) -> Option<f64> {
     match value {

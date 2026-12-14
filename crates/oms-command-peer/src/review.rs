@@ -9,7 +9,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) mod bound;
 mod candidate;
 pub(crate) mod discovery;
 
@@ -1322,7 +1321,7 @@ pub(crate) fn finish(
         crate::delegate::verification(args, repo, false)?
     };
     if let Some(command) = verify_command {
-        let checked = crate::delegate::verify(&command, repo, context)?;
+        let checked = crate::delegate::verify_env(&command, repo, &[], context)?;
         let mut exit = if checked.complete { checked.code } else { 125 };
         let after = scope(args, repo, context)?.0;
         if changed

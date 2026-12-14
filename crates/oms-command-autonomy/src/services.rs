@@ -4,7 +4,7 @@ use oms_command_plan::services::{
     Execution, LifecycleGuard, ProjectedLifecycle, ProjectedRoom, SupervisedCommand,
 };
 use oms_supervisor::capture::{CaptureOptions, LimitAction};
-use oms_supervisor::process::{Progress, Reactor, Request, Scope, StopReason, Streams};
+use oms_supervisor::process::{Progress, Reactor, Request, Scope, StopReason};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -814,26 +814,4 @@ pub fn supervise(
             }
         }
     }
-}
-
-/// Optional clean child adapter. The host supplies the native binary prefix
-/// (usually `current_exe`); argv is never interpreted by a shell.
-pub fn invoke_binary(
-    prefix: &[OsString],
-    command: &Invocation,
-    interrupted: &AtomicBool,
-) -> Result<CommandResult> {
-    crate::require(
-        !prefix.is_empty() && crate::value::id(&command.tool, 64),
-        "invalid native command prefix or verb",
-    )?;
-    let mut argv = prefix.to_vec();
-    argv.push(command.tool.clone().into());
-    argv.extend(command.args.clone());
-    let mut request = Request::new(argv);
-    request.streams = Streams::Separate;
-    request.cwd = Some(command.cwd.clone());
-    request.environment = command.environment.clone();
-    let (code, out, err, _) = supervise(request, command.wall, command.output_limit, interrupted)?;
-    Ok((code, out, err))
 }

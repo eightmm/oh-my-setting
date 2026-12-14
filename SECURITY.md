@@ -74,7 +74,7 @@ privately first. Please allow time for a fix before public disclosure.
   transcript and path fields. It shell-evaluates nothing, strips terminal
   control characters, bounds input/output, and performs no network request.
 - Delegated patches pass a sensitive-content scan before they can be admitted
-  (`scripts/patch-admit.sh`).
+  (`oms patch-admit`).
 - Git-tracked records (the run ledger, gate skip reasons, data manifests) are
   scanned before writing; a sensitive gate skip reason is refused outright.
 - Lifecycle events contain bounded identifiers and state, not prompts,

@@ -3,16 +3,16 @@
 This guide is for operators who need a quick read of recorded OMS collaboration.
 It covers the terminal dashboard, its JSON contract and the status available in project chats.
 
-`oms dashboard` is a read-only terminal view of what OMS knows about a
+`oms state dashboard` is a read-only terminal view of what OMS knows about a
 repository's collaboration: goal and scope, task/plan and attempt states, which
 provider and model ran each recorded operation, acceptance evidence, and the
 next decision from the inbox.
 
 ```bash
-oms dashboard --repo PATH                       # one snapshot
-oms dashboard --repo PATH --json                # schema-1 projection
-oms dashboard --repo PATH --watch               # refresh every 5 s until Ctrl-C
-oms dashboard --repo PATH --watch --interval 10 --count 3
+oms state dashboard --repo PATH                       # one snapshot
+oms state dashboard --repo PATH --json                # schema-1 projection
+oms state dashboard --repo PATH --watch               # refresh every 5 s until Ctrl-C
+oms state dashboard --repo PATH --watch --interval 10 --count 3
 ```
 
 `--interval` takes whole seconds (minimum 2, default 5). `--count` stops after
@@ -156,7 +156,7 @@ For a bundled MCP connection, select the standalone **OMS** marketplace entry
 below.
 
 Both connections use the repository projection from
-`oms dashboard --json --panel-snapshot`. It identifies the repository, branch
+`oms state dashboard --json --panel-snapshot`. It identifies the repository, branch
 and collection time, the recorded Main and bound Room when available, active
 and recent attempts, current task state, recent operation outcomes, review and
 acceptance counts, and inbox attention. Only attribute a row to a Main or Lead
@@ -515,6 +515,6 @@ User scope makes the command available across projects. In the current directory
 open attempts. **Work** shows the plan and its recorded workers, **Results**
 shows acceptance criteria and reviews, and **Activity** holds recent operations
 and diagnostics. Keys 1–4 switch views, R refreshes and Esc closes the pane.
-The mod reads the schema-1 `oms dashboard --json` projection and keeps
+The mod reads the schema-1 `oms state dashboard --json` projection and keeps
 suggested actions as text. See the [Claude Code plugin guide](../plugins/claude-code/README.md)
 for loading and validation.

@@ -8,7 +8,7 @@ use oms_command_telemetry::store as telemetry_store;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::Path;
-pub(crate) const HELP: &str = "Usage: oms gc [--repo PATH] [--days N] [--dry-run|--apply] [--delete-orphan-files]\nDefault is a read-only retention plan. Live, unknown or referenced evidence is retained.\n";
+const HELP: &str = "Usage: oms gc [--repo PATH] [--days N] [--dry-run|--apply] [--delete-orphan-files]\nDefault is a read-only retention plan. Live, unknown or referenced evidence is retained.\n";
 fn age(path: &Path, cutoff: i64) -> bool {
     std::fs::symlink_metadata(path)
         .ok()

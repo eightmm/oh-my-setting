@@ -21,13 +21,12 @@ An interactive session uses its native tools and permissions. Collaboration
 and managed workflows are optional.
 "#;
 
-pub(crate) const PUBLIC: &str = "advise\nagent-call\nagent-events\nagent-memory\nagent-plan\nagent-role\nagent-supervisor\nagent-task\napply-project-template\napproval-inbox\nartifact-index\nartifact-view\nauto-update\nautopilot\ncandidate\nchange-guard\ncheckpoint\nci-status\ncite\ncleanup\nconnect-services\nconsult\ndashboard\ndata-manifest\ndeps\ndoctor\ndraft-pr\nexperiment-board\nexternal\nfail-ledger\ngc\ngithub\ngoal-drive\ngraph\nharness\nhud\ninbox\ninit\ninput\ninstall-profile\nintake\nintent\njob-digest\njournal\nland\nlease\nmodel-doctor\nmodels\noutput-digest\npanel\npatch-admit\npatch-land\npeer-ask\npeer-delegate\npeer-review\nplan-from-spec\nplan-run\nproject-doctor\nproject-private\nprovider-permissions\nrecipe\nremove-project-template\nreport\nroom\nrun\nrun-ledger\nrun-reconcile\nruntime\nscratch-worktree\nsession\nsession-handoff\nskill-doctor\nskill-forge\nslurm-lint\nslurm-submit\nsnapshot\nstate\nstate-verify\nstatus\nsync-shared\nthread\ntick\ntsp-queue\nuninstall\nupdate";
 const FRONTDOOR: &str = "# Daily work\npanel\ninbox\nagent-plan\njournal\n# Collaboration and delivery\nconsult\npeer-delegate\npeer-review\nland\n# Setup and maintenance\ninit\nstatus\ndoctor\nupdate\nuninstall";
 
 const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "advise",
-        "Cross-CLI advisor pass at a decision point: compose an adversarial advisor prompt (decision context + unresolved fail-ledger rows + optional session digest) and send it to one other local agent CLI via oms agent-call.",
+        "Ask for a second opinion with recent failure evidence and optional session context.",
     ),
     (
         "agent-call",
@@ -43,48 +42,30 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "agent-plan",
-        "Execution tasks, dependencies, claims and review state for multi-agent work.",
-    ),
-    (
-        "agent-role",
-        "Named, reusable role profiles shared by the three agent CLIs.",
+        "Manage optional task dependencies, claims and review state.",
     ),
     (
         "agent-supervisor",
         "Queue and supervise bounded attempts without landing, committing, or pushing.",
     ),
-    (
-        "agent-task",
-        "Maintain the current resume note; agent-plan owns execution tasks and claims.",
-    ),
-    (
-        "apply-project-template",
-        "Apply oh-my-setting project rule blocks and scaffold PROJECT.md.",
-    ),
+    ("agent-task", "Keep the current resume note."),
     (
         "approval-inbox",
         "Request, decide, and consume durable approvals with compare-and-set fencing.",
     ),
     ("artifact-index", "Inspect the harness artifact index."),
-    (
-        "artifact-view",
-        "Build an offline experiment comparison and decision report from recorded results.",
-    ),
     ("auto-update", "Check for or apply oh-my-setting updates."),
-    (
-        "autopilot",
-        "Optional bounded execution of an explicitly approved goal over existing plan/drive/landing contracts.",
-    ),
+    ("autopilot", "Run a bounded, explicitly approved goal."),
     (
         "candidate",
         "Keep results from different tools and runs attached to one candidate id in .oms/candidates.jsonl.",
     ),
     ("change-guard", "Advisory guard for live agent edits."),
-    ("checkpoint", "Reversible snapshots of tracked Git state."),
     (
-        "ci-status",
-        "Print the CI conclusion for a branch's HEAD (default: current branch) so a red run can't go unnoticed after a push — the \"nobody looked\" failure mode.",
+        "checkpoint",
+        "Save reversible snapshots of tracked Git state.",
     ),
+    ("ci-status", "Check CI evidence for a branch or commit."),
     (
         "cite",
         "Per-repo literature notes and identifier checks: add/list/verify/export over .oms/literature.jsonl.",
@@ -94,18 +75,9 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "connect-services",
         "Connect account-backed services used by the harness without ever reading or persisting their credentials.",
     ),
-    ("consult", "One verb for consulting other agents mid-task."),
     (
-        "dashboard",
-        "Read-only terminal dashboard of OMS-managed collaboration state.",
-    ),
-    (
-        "data-manifest",
-        "Fingerprint dataset splits so agents can detect silent data drift and, above all, train/eval leakage.",
-    ),
-    (
-        "deps",
-        "Show which version of a third-party package this project pins and has installed, with the documentation URLs the package itself declares.",
+        "consult",
+        "Ask a peer, continue a conversation or collect an asynchronous result.",
     ),
     (
         "doctor",
@@ -116,12 +88,8 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "Publish one verified clean HEAD as a create-only GitHub branch and Draft PR.",
     ),
     (
-        "experiment-board",
-        "A coordination layer ABOVE single tasks: a shared study board so three agents do not duplicate experiments.",
-    ),
-    (
         "external",
-        "Receipts for external science skills, MCP servers, models and datasets in .oms/external.jsonl: version, sha256, declared license, environment lock and whether use can send data out.",
+        "Record provenance and disclosure settings for external tools and data.",
     ),
     ("fail-ledger", "Cross-session, cross-agent failure memory."),
     (
@@ -134,11 +102,11 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "goal-drive",
-        "Bounded goal driver: acceptance -> isolated task batch -> ordered exact commits over an EXISTING human-approved plan until the plan's acceptance command passes, the cycle cap is hit, tasks run out, or anything looks unsafe.",
+        "Run an approved plan within its acceptance checks and budget.",
     ),
     (
         "graph",
-        "Project graph and execution graph over the existing OMS control plane: deterministic code structure queries, context packs, GraphSpec validation, pure route evaluation, and event-backed runs that call plan-run and patch-land instead of re-implementing them (docs/GRAPH-ENGINEERING.md).",
+        "Query code structure or validate and run an explicit workflow.",
     ),
     (
         "harness",
@@ -152,17 +120,14 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "inbox",
         "Prioritized attention view derived entirely from `oms state`.",
     ),
-    (
-        "init",
-        "First move for an agent landing in a repo with no .oms/ state.",
-    ),
+    ("init", "Initialize project state."),
     (
         "input",
         "Capture attachments and prepare inputs for explicit room delivery.",
     ),
     (
         "install-profile",
-        "Inspect or install only the tools required by selected OMS capability profiles, reusing the digest-verified transactional installers.",
+        "Inspect or provision tools required by a capability profile.",
     ),
     (
         "intake",
@@ -171,10 +136,6 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "intent",
         "Vague goal -> reviewed intent spec -> PROJECT.md.",
-    ),
-    (
-        "job-digest",
-        "Compress a training/Slurm log (or a Slurm job id) into a short markdown digest sized for agent context: error patterns, last traceback, tail.",
     ),
     (
         "journal",
@@ -189,12 +150,8 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "Advisory file leases: parallel sessions in one repository declare, with a time limit, which paths they intend to edit, so others see it before they collide.",
     ),
     (
-        "model-doctor",
-        "Diagnose provider binaries and cached capabilities without selecting models.",
-    ),
-    (
         "models",
-        "Print cached provider capabilities so callers can choose an explicit model.",
+        "Inspect cached models or diagnose provider availability.",
     ),
     (
         "output-digest",
@@ -202,7 +159,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "panel",
-        "Open the terminal control panel for Codex and Claude Code, using existing OMS state and peer workflows.",
+        "Open a native session or connect to a shared Board.",
     ),
     ("patch-admit", "Admission gate for delegated patches."),
     (
@@ -227,12 +184,8 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "Execute exactly one pre-authorized agent-plan task.",
     ),
     (
-        "project-doctor",
-        "Verify that all agent-facing files in a project give every agent the same view.",
-    ),
-    (
-        "project-private",
-        "Keeps a project's agent-facing harness files out of git without touching the repo's own .gitignore.",
+        "project",
+        "Apply or remove managed templates, check project files or manage local Git exclusions.",
     ),
     (
         "provider-permissions",
@@ -243,10 +196,6 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "Explicit local recipes, workspace actions, extension packs and requests.",
     ),
     (
-        "remove-project-template",
-        "Remove oh-my-setting managed project rule blocks.",
-    ),
-    (
         "report",
         "Preview a privacy-checked OMS bug report or feature request before publication.",
     ),
@@ -254,14 +203,9 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "room",
         "Shared work rooms and addressed messages on the existing OMS thread log.",
     ),
-    ("run", "The thin spine that ties runs together."),
     (
-        "run-ledger",
-        "Run a command and append one JSONL row to the project's experiment ledger: timestamp, command, git SHA, dirty state, Slurm job id, exit code, duration.",
-    ),
-    (
-        "run-reconcile",
-        "Long Slurm jobs outlive the episodic agent session that launched them.",
+        "run",
+        "Track runs, ledgers, queues, study boards, manifests, reports and job diagnostics.",
     ),
     (
         "runtime",
@@ -269,7 +213,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "scratch-worktree",
-        "Scratch worktrees a parent session can add, list, remove or prune while workers run.",
+        "Create, inspect or retire isolated Git worktrees.",
     ),
     (
         "session",
@@ -277,34 +221,22 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "session-handoff",
-        "Read one agent CLI's session transcript and distill it into a compact, portable handoff digest that another agent can load as context.",
-    ),
-    (
-        "skill-doctor",
-        "Diagnose duplicate or missing skill entries across all three agents' skill roots and Codex's shared ~/.agents overlay, and rightsize the skills themselves: a SKILL.md that keeps growing stops being a router into detail and becomes context an agent pays for on every load, whether or not the task needs it.",
+        "Prepare a portable handoff from a local session transcript.",
     ),
     (
         "skill-forge",
-        "Project-scoped skills, forged from evidence.",
+        "Manage project skills and diagnose installed skills.",
     ),
     (
-        "slurm-lint",
-        "Static check of one Slurm job script against the cluster snapshot's QOS.",
+        "slurm",
+        "Lint a job script or submit it once per request key.",
     ),
-    ("slurm-submit", "Submit a Slurm job once per request key."),
+    ("snapshot", "Refresh private machine context."),
     (
-        "snapshot",
-        "Write the private local context agents read before touching this machine.",
+        "state",
+        "Inspect project state, verify consistency or open the dashboard.",
     ),
-    ("state", "Read-only view over the repo-local .oms state."),
-    (
-        "state-verify",
-        "Read-only consistency verdict over a repository's .oms harness state.",
-    ),
-    (
-        "status",
-        "Installation summary: link identity, tools, active task and update state; use inbox for project attention.",
-    ),
+    ("status", "Inspect installation, task and update state."),
     (
         "sync-shared",
         "Fetch and fast-forward the shared checkout only between canonical snapshots.",
@@ -315,10 +247,6 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("tick", "Unattended maintenance tick for registered repos."),
     (
-        "tsp-queue",
-        "Single-machine job queue wrapper for tsp (task-spooler).",
-    ),
-    (
         "uninstall",
         "Remove oh-my-setting managed links/copies (and restore backups when available).",
     ),
@@ -328,9 +256,54 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
 ];
 
+// The first column is the CLI spelling. The second is the existing service
+// identifier used by receipts and in-process callers.
+const GROUPED: &[(&str, &str)] = &[
+    ("models doctor", "model-doctor"),
+    ("project apply", "apply-project-template"),
+    ("project doctor", "project-doctor"),
+    ("project private", "project-private"),
+    ("project remove", "remove-project-template"),
+    ("run board", "experiment-board"),
+    ("run digest", "job-digest"),
+    ("run ledger", "run-ledger"),
+    ("run manifest", "data-manifest"),
+    ("run queue", "tsp-queue"),
+    ("run reconcile", "run-reconcile"),
+    ("run report", "artifact-view"),
+    ("skill-forge doctor", "skill-doctor"),
+    ("slurm lint", "slurm-lint"),
+    ("slurm submit", "slurm-submit"),
+    ("state dashboard", "dashboard"),
+    ("state verify", "state-verify"),
+];
+
 pub(super) fn is_public(tool: &std::ffi::OsStr) -> bool {
-    tool.to_str()
-        .is_some_and(|name| PUBLIC.lines().any(|entry| entry == name))
+    DESCRIPTIONS.iter().any(|(name, _)| tool == *name)
+}
+
+pub(super) fn spelling(service: &str) -> &str {
+    GROUPED
+        .iter()
+        .find(|(_, id)| *id == service)
+        .map_or(service, |(name, _)| name)
+}
+
+pub(super) fn resolve(args: &[OsString]) -> Option<(&str, &[OsString])> {
+    let (raw, tail) = args.split_first()?;
+    let tool = raw.to_str()?;
+    if spelling(tool) != tool {
+        return None;
+    }
+    if let Some((action, rest)) = tail.split_first()
+        && let Some((_, id)) = GROUPED.iter().find(|(name, _)| {
+            name.split_once(' ')
+                .is_some_and(|(prefix, child)| tool == prefix && action == child)
+        })
+    {
+        return Some((id, rest));
+    }
+    Some((tool, tail))
 }
 
 pub(super) fn owns(args: &[OsString]) -> bool {
@@ -338,7 +311,8 @@ pub(super) fn owns(args: &[OsString]) -> bool {
         matches!(
             arg.as_bytes(),
             b"help" | b"list" | b"-h" | b"--help" | b"--version"
-        )
+        ) || (matches!(arg.as_bytes(), b"project" | b"slurm")
+            && args.get(1).is_none_or(|v| v == "-h" || v == "--help"))
     })
 }
 
@@ -361,6 +335,18 @@ pub(super) fn run(args: &[OsString], _source: &Path) -> (i32, Vec<u8>, Vec<u8>) 
                 b"error: oms --version takes no arguments\n".to_vec(),
             );
         }
+        Some(b"project" | b"slurm") => {
+            let root = args[0].to_string_lossy();
+            for (name, _) in GROUPED {
+                if name
+                    .split_once(' ')
+                    .is_some_and(|(prefix, _)| prefix == root)
+                {
+                    out.extend_from_slice(format!("oms {name} --help\n").as_bytes());
+                }
+            }
+            return (0, out, err);
+        }
         Some(b"help") => {
             out.extend_from_slice(USAGE);
             out.push(b'\n');
@@ -368,7 +354,12 @@ pub(super) fn run(args: &[OsString], _source: &Path) -> (i32, Vec<u8>, Vec<u8>) 
         }
         Some(b"list") => match args.get(1).map(|arg| arg.as_bytes()) {
             None | Some(b"") => FRONTDOOR,
-            Some(b"--all") => PUBLIC,
+            Some(b"--all") => {
+                for (name, description) in DESCRIPTIONS {
+                    out.extend_from_slice(format!("{name:<26} {description}\n").as_bytes());
+                }
+                return (0, out, err);
+            }
             _ => return (2, out, b"error: oms list accepts --all\n".to_vec()),
         },
         _ => {
@@ -402,8 +393,29 @@ mod tests {
 
     #[test]
     fn embedded_registry_covers_public_and_frontdoor_without_scripts() {
-        let names: Vec<_> = PUBLIC.lines().collect();
-        assert_eq!(names.len(), 85);
+        let names: Vec<_> = DESCRIPTIONS.iter().map(|row| row.0).collect();
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+        for (command, id) in GROUPED {
+            let argv: Vec<OsString> = command.split_whitespace().map(Into::into).collect();
+            assert!(is_public(&argv[0]));
+            assert!(super::super::owns_invocation(&argv), "{command}");
+            assert_eq!(resolve(&argv).unwrap().0, *id);
+            assert!(!super::super::owns_invocation(&[id.into()]));
+        }
+        for retired in [
+            "run-claims",
+            "run-checkpoints",
+            "run-capsule",
+            "oms-mcp-server",
+            "agent-role",
+            "deps",
+            "import-agent-result",
+            "agent-ml-context",
+            "detect-project-style",
+            "generate-slurm-reference",
+        ] {
+            assert!(!super::super::owns_invocation(&[retired.into()]));
+        }
         for tool in FRONTDOOR.lines().filter(|line| !line.starts_with("# ")) {
             assert!(names.contains(&tool));
         }
@@ -412,7 +424,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(err.is_empty());
         let rendered = std::str::from_utf8(&all).unwrap();
-        assert_eq!(rendered.lines().count(), 85);
+        assert_eq!(rendered.lines().count(), names.len());
         for (line, name) in rendered.lines().zip(&names) {
             assert!(line.starts_with(&format!("{name:<26} ")));
             assert!(line.len() > 27);
@@ -428,7 +440,7 @@ mod tests {
         for advanced in [
             "autopilot",
             "harness",
-            "dashboard",
+            "state",
             "hud",
             "runtime",
             "tick",

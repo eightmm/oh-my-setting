@@ -11,7 +11,7 @@ committed citations, and provenance.
 
 - `owns` classifies every invocation, including invalid arguments.
 - `run_with_source` implements the public command with captured stdout, stderr,
-  and exit status. Its source is `scripts/agent-memory.sh`.
+  and exit status.
 - `run_database` replaces direct `agent-memory-db.py` calls, including `sync`,
   `validate`, raw `context --view full|pins|summary`, and ranked recall with
   `--scoped drop`, `--target-path`, and optional `--handoffs`.

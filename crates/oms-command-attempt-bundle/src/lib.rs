@@ -11,7 +11,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const USAGE: &str = "usage: agent-events.sh show [-h] --attempt ATTEMPT [--json] [--bundle]\n                            [--transcript PATH]\n";
+const USAGE: &str = "usage: oms agent-events show [-h] --attempt ATTEMPT [--json] [--bundle]\n                            [--transcript PATH]\n";
 #[derive(Default)]
 struct Args {
     owned: bool,
@@ -242,7 +242,7 @@ pub fn run(
         return (
             2,
             vec![],
-            format!("{USAGE}agent-events.sh show: error: {error}\n").into_bytes(),
+            format!("{USAGE}oms agent-events show: error: {error}\n").into_bytes(),
         );
     }
     match execute(parsed, default_repo, interrupted) {

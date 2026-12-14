@@ -19,11 +19,11 @@
 provider를 별도 40자 regex로, model을 별도 81자 regex로 검사한다.
 [Peer `model_name`](../crates/oms-command-peer/src/providers.rs#L127)은 256자 상한과 다른
 문자 규칙을 사용한다. 같은 값을 실행 경로에 따라 다르게 거절할 수 있다.
-반면 [native model 계약](../crates/oms-command-agent-role/src/native_model.rs#L1)의
+반면 [native model 계약](../crates/oms-command-operations/src/native_model.rs#L1)의
 effort 정규화·지원 판단은 role/Panel/Peer가 이미 공유한다.
 
 **선정 owner/API.** Provider 이름·alias·discovery는 #334 owner를 소비한다.
-Model/effort의 순수 token 검증은 기존 `oms-command-agent-role::native_model`에
+Model/effort의 순수 token 검증은 기존 `oms-command-operations::native_model`에
 작은 함수로 모으고, 결과에 transport 지원과 catalog 관측을 섞지 않는다.
 Graph가 Peer를 직접 의존하게 만들면 기존 Peer → Graph 의존과 순환하므로 금지한다.
 
@@ -44,7 +44,7 @@ Plan/Peer owner에 남는다. CLI별 길이 제한이 꼭 필요하면 adapter �
 **테스트·합격 조건.** [Graph host adapter](../crates/oms-command-graph/tests/host_adapter.rs#L211)의
 `dry_run_emits_native_plan_run_invocation_without_scripts`,
 [Peer contract](../crates/oms-command-peer/tests/peer_contract.rs#L1382)의 native transport fixture,
-[role native tests](../crates/oms-command-agent-role/tests/native.rs)를 확장한다.
+[native model tests](../crates/oms-command-operations/tests/native_model.rs)를 확장한다.
 Alias/custom provider, 선행 `-`, 공백·제어문자, model 길이 경계, unknown effort가
 같은 corpus에서 설명 가능한 결과를 내야 한다. 잘못된 입력은 claim/provider 호출 전에
 거절하며 dry-run argv는 frozen Plan 경로를 보존한다.

@@ -1,5 +1,5 @@
-Usage: slurm-submit.sh [--key KEY] [--dry-run] [--force-resubmit --reason TEXT] -- sbatch ARGS... SCRIPT
-       slurm-submit.sh reconcile (--key KEY | --job-id ID) [--adopt-job] [--repo PATH] [--json]
+Usage: oms slurm submit [--key KEY] [--dry-run] [--force-resubmit --reason TEXT] -- sbatch ARGS... SCRIPT
+       oms slurm submit reconcile (--key KEY | --job-id ID) [--adopt-job] [--repo PATH] [--json]
 
 Run `sbatch ARGS... SCRIPT` once per request key and record it in
 .oms/slurm-submits.jsonl (append-only, under the repo file lock).
@@ -15,7 +15,7 @@ runs; then `submitted` (job id) or `failed` (exit code). A failed submission
 does not block a retry.
 
 A repeat of a submitted key prints the earlier job id and time and how to
-check it (oms run-reconcile list), runs nothing, and exits 3. An intent with
+check it (oms run reconcile list), runs nothing, and exits 3. An intent with
 no result (OMS died, or a concurrent submit is running) prints `unknown: an
 earlier submission with this key may have gone through` and exits 3. Both can
 be overridden with --force-resubmit --reason TEXT (recorded).
@@ -25,7 +25,7 @@ gets `--comment oms-key=<12 chars>` so an unknown attempt can be found with
 squeue/sacct.
 
 --dry-run prints the key and what would run; nothing is run or written.
-oms slurm-lint runs first as advice; its warnings never block.
+oms slurm lint runs first as advice; its warnings never block.
 
 Duplicate detection inside this repository's .oms only: not exactly-once
 across machines or clones.

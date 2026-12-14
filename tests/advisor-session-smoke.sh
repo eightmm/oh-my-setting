@@ -50,7 +50,7 @@ advise_session() {  # advise_session ARGS... -> prompt artifact path on stdout
   (
     cd "$REPO" &&
       env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT CODEX_SANDBOX=1 OMS_AGENT=codex \
-        bash "$ROOT/scripts/advise.sh" --prompt "ship the migration?" \
+        bash "$ROOT/scripts/oms" advise --prompt "ship the migration?" \
         --to claude --dry-run "$@"
   ) | sed -n 's/^dry-run: claude -> //p'
 }
@@ -117,7 +117,7 @@ if out="$(
   cd "$REPO" &&
     env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT CODEX_SANDBOX=1 OMS_AGENT=codex \
       OMS_CODEX_HOME="$sens_home" \
-      bash "$ROOT/scripts/advise.sh" --prompt "ship it?" \
+      bash "$ROOT/scripts/oms" advise --prompt "ship it?" \
       --to claude --dry-run --session 2>&1
 )"; then
   fail "sensitive session digest must fail the advise call by default"
@@ -132,7 +132,7 @@ if out="$(
   cd "$REPO" &&
     env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT CODEX_SANDBOX=1 OMS_AGENT=codex \
       OMS_CODEX_HOME="$sens_home" \
-      bash "$ROOT/scripts/advise.sh" --prompt "ship it?" \
+      bash "$ROOT/scripts/oms" advise --prompt "ship it?" \
       --to claude --dry-run --session --allow-sensitive 2>&1
 )"; then
   fail "--allow-sensitive must not bypass the outbound scrub"
@@ -144,7 +144,7 @@ printf '%s' "$out" | grep >/dev/null 'blocked' ||
 if (
   cd "$REPO" &&
     env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT CODEX_SANDBOX=1 OMS_AGENT=codex \
-      bash "$ROOT/scripts/advise.sh" --prompt "ship it?" \
+      bash "$ROOT/scripts/oms" advise --prompt "ship it?" \
       --to claude --dry-run --allow-sensitive >/dev/null 2>&1
 ); then
   fail "--allow-sensitive without --session must fail"
@@ -155,7 +155,7 @@ fi
 if out="$(
   cd "$REPO" &&
     env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CODEX_SANDBOX -u CODEX_THREAD_ID -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CLI -u AGY_SESSION -u OMS_AGENT \
-      bash "$ROOT/scripts/advise.sh" --prompt "ship it?" \
+      bash "$ROOT/scripts/oms" advise --prompt "ship it?" \
       --to claude --dry-run --session 2>&1
 )"; then
   fail "--session with an unknown caller must fail"

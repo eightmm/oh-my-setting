@@ -622,7 +622,7 @@ pub(super) fn attention(
         "unknown-slurm-submissions",
         slurm,
         format!("{slurm} Slurm submission intent(s) have no recorded result"),
-        format!("oms slurm-submit reconcile --repo {anchor} --key KEY"),
+        format!("oms slurm submit reconcile --repo {anchor} --key KEY"),
     );
     let stale = n("plan_contracts", "stale_task_count");
     add(
@@ -667,7 +667,7 @@ pub(super) fn verify(state: &Value, findings: &mut Vec<Value>) {
                 ),
                 (
                     "remedy",
-                    string("fix the listed records and re-run oms state-verify"),
+                    string("fix the listed records and re-run oms state verify"),
                 ),
             ]));
         }
@@ -743,7 +743,7 @@ pub(super) fn lines(state: &Value) -> Vec<String> {
                 String::new()
             } else {
                 format!(
-                    "  DEGRADED invalid={} (run: oms state-verify)",
+                    "  DEGRADED invalid={} (run: oms state verify)",
                     n(section, "invalid")
                 )
             }

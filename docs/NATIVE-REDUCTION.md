@@ -17,11 +17,14 @@ Git 작업 트리에서 대화형 `oms`, `oms panel`, `oms panel --repo PATH`는
 | REMOVE | `oms-command-hooks/src/surfaces.rs`는 host_adapter 테스트 두 개만 참조 | 별도 설치 시뮬레이션과 해당 테스트를 삭제하고 [실제 설치기](../crates/oms-command-lifecycle/src/integrations.rs)로 소유권 검증 이동. 내부 판정 함수의 재수출도 제거 | [native_configuration_and_services](../crates/oms-command-lifecycle/tests/native_lifecycle.rs)에서 사용자 명령과 유사 경로, 메타데이터, 순서, 재설치와 제거 확인 |
 | DEPRECATE | 과거 직접 편집 차단 hook의 설치 흔적 | 기존 설치기가 OMS 소유로 판정한 이전 기본값만 업데이트·제거 시 정리 | 사용자가 수정한 명령·matcher·timeout 보존. [스킬 회수 테스트](../crates/oms-command-lifecycle/src/transaction.rs)는 소유권과 롤백 검증 |
 | REMOVE | [스킬 manifest](../skills.manifest.json)의 `reason` 8개는 파일 지문 외 의미상 소비자 없음 | 설치 조건과 힌트에 쓰는 필드는 유지하고 설명은 각 SKILL.md에 둠 | 정상 업데이트에서 소스 지문 변경. 기존 사용자 스킬 보존 규칙 유지 |
-| REMOVE | [역할 계약](../config/role-contracts.json)의 `returns` 20개 | `agent-role surface`가 읽는 `read_only`, `writes`와 위임의 읽기 전용 판정 유지. 응답 형식은 역할 문서에 존재 | 선택적 역할 조회와 실행 유지. 외부 JSON 소비자는 해당 필드 생략을 허용해야 함 |
+| REMOVE | 별도 `agent-role` 명령과 [역할 계약](../config/role-contracts.json)의 `writes`, `returns` | 하위 명령의 목록·정렬·설정 생성과 표 출력을 제거. [peer](../crates/oms-command-peer/src/peer.rs)에서 두 호출자의 프로필 검색을 공유하고 위임 시 `read_only` 판정 유지 | 기존 역할 파일은 수정하지 않음. `peer_contract`에서 프로젝트·사용자 우선순위와 검토 경계 확인. [모델 검사](../crates/oms-command-operations/src/native_model.rs)는 그대로 이전 |
+| REMOVE | `panel --recommend`, `--recommend-profile`과 전용 규칙표 | 독립 CLI에서만 읽던 고정 티어 조언 삭제. 배정은 계속 명시적 모델·계정·effort와 패널 정책 사용 | 과거 배정 기록 유지. [panel_parity](../crates/oms-command-panel/tests/panel_parity.rs)에서 기존 배정 검증 |
+| REMOVE | `panel --lead alternate`의 두 번째 Codex 창 생성·포커스·전송 | 계정 선택은 명시적 세션의 `--account` 사용. 추가 창은 native tmux 사용 | 기존 창과 바인딩을 삭제하지 않음. [orchestrator](../crates/oms-command-panel/src/orchestrator.rs)에서 기존 창과 계정 충돌 검사 유지. 제거된 CLI가 필요한 경우 이전 설치 버전에서 사용 |
+| REMOVE | panel-core의 `activity`, `since`, 직접 신호 전송과 파일 내보내기 보조 함수, 패널의 미사용 분할·watch 진입점 | 워크스페이스에서 호출자가 없거나 테스트만 사용. [Board](../crates/oms-panel-core/src/board.rs), [활동 조회](../crates/oms-command-panel/src/provider_activity.rs), [터미널 중지](../crates/oms-panel-core/src/terminals.rs), [결과 내보내기](../crates/oms-panel-core/src/export.rs)는 기존 실행 경로 유지 | CLI, 작업 제어, 기존 기록 유지. panel과 panel-core 테스트로 검증. 외부 Rust 소비자는 미확인 |
 | CONSOLIDATE | panel 계정 검증과 [routing](../crates/oms-panel-core/src/routing.rs)의 Codex 모델 캐시 해석 | 중복 파서를 제거하고 `Accounts::codex_serves_model`의 크기 제한 검증 공유 | 요청한 모델과 실제 제공된 모델, 모르는 quota를 구분. 계정 바인딩 테스트 적용 |
 | CONSOLIDATE | panel, peer 실행·재개, 로그인, 모델 탐색, broker, harness, 신뢰 확인, 사용량·상태 표시의 중복 목록 | [provider_env](../crates/oms-scrub/src/provider_env.rs)에 알려진 변수 이름 15개와 분류를 모음 | 아래 경계에 따라 제거·거절·유지 동작을 구분. 실제 값은 분류기에 저장하지 않음 |
 
-**KEEP** 선택적 Plan·Team·workflow와 역할 추천에는 실행 경로가 있다. `panel-routing.json`과 `task-routing-rules.json`은 명시적 사용자가 있다. `OMS_SKILL_HINTS=1`일 때 [라우터](../crates/oms-command-hooks/src/routing.rs)가 `triggers`를 읽는다. 기본값은 꺼져 있다. 부트스트랩의 동적 디스패치와 이전 설치판을 식별하는 실행 파일 검증이 있어 셸 진입점과 공개 명령은 유지한다.
+**KEEP** 선택적 Plan·Team·workflow와 `panel-routing.json`에는 명시적인 실행 경로가 있다.
 
 **SIMPLIFY** 기본 실행과 Board는 별도 소유권 저장소 없이 기존 호출 기록을 공유한다. 환경변수 이름과 모델 캐시 검증은 한 곳에서 변경할 수 있다. 추가 crate, 의존성, 데몬과 스키마 변경은 없다.
 
@@ -33,9 +36,9 @@ Git 작업 트리에서 대화형 `oms`, `oms panel`, `oms panel --repo PATH`는
 - Codex·Claude 로그인과 상태 확인은 외부 키를 제거한다. 구독 확인은 설정한 Codex endpoint를 보존한다. gateway는 기존 override를 정리한 뒤 자체 로컬 설정을 적용한다.
 - 유료 API 전환 스위치와 구독 인증의 의미를 분리한다. 계정 지정, 모델, effort와 사용량 증거는 각각 독립적이다. 새 공급자용 환경변수를 지원할 때 분류와 자식 프로세스 테스트를 함께 갱신한다.
 
-## 근거와 복구
+## 이전 릴리스의 검증 기록과 복구
 
-N01·N02·N04의 변경 hunk 기준으로 Rust 운영 코드 409줄 추가, 700줄 삭제, 테스트 159줄 추가, 125줄 삭제다. 물리 행 수이며 통합 테스트와 인라인 테스트를 구분했다. 같은 파일의 RPC 코덱과 협업 라우팅 후속 변경은 제외했다.
+`617c183c4` 이후의 역할·패널 정리는 아래 집계에서 제외했다. N01·N02·N04의 변경 hunk 기준으로 Rust 운영 코드 409줄 추가, 700줄 삭제, 테스트 159줄 추가, 125줄 삭제다. 물리 행 수이며 통합 테스트와 인라인 테스트를 구분했다. 같은 파일의 RPC 코덱과 협업 라우팅 후속 변경은 제외했다.
 
 로컬 회귀 검사에서 panel 라이브러리 422개, provider_env 1개, 계정 로그인 4개, 외부 키 및 계정 격리 peer 3개, 설치·회수 2개, 스킬 3개, 모델 탐색 1개, 역할 17개가 통과했다. 역할 테스트의 보조 실행용 1개는 ignored다. 가짜 CLI와 격리된 설치 경로를 사용했다. 이 범위의 실제 공급자 벤치마크와 호스팅 CI는 NOT_RUN이다.
 

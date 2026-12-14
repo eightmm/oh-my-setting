@@ -186,19 +186,9 @@ fn bash_shellcheck_disables_must_name_codes_outside_strings() {
 }
 
 #[test]
-fn native_command_launchers_preserve_route_and_refusal_boundaries() {
-    let strict = include_str!("../../../scripts/run.sh");
-    let recover = include_str!("../../../scripts/doctor.sh");
-    let uninstall = include_str!("../../../scripts/uninstall.sh");
+fn only_reviewed_native_hooks_may_have_shell_launchers() {
     let hook = include_str!("../../../scripts/command-guard-hook.sh");
-    for (path, source) in [
-        ("scripts/run.sh", strict),
-        ("scripts/doctor.sh", recover),
-        ("scripts/uninstall.sh", uninstall),
-        ("scripts/command-guard-hook.sh", hook),
-    ] {
-        assert!(source_violations(path, source).is_empty(), "{path}");
-    }
+    assert!(source_violations("scripts/command-guard-hook.sh", hook).is_empty());
     let rejects = |path: &str, source: &str| {
         let found = source_violations(path, source);
         assert!(
@@ -209,30 +199,16 @@ fn native_command_launchers_preserve_route_and_refusal_boundaries() {
         );
     };
     for changed in [
-        format!("{strict}printf 'extra runtime logic\\n'\n"),
-        strict.replace(
-            "set -euo pipefail\n",
-            "set -euo pipefail\nnode -e 'process.exit(0)'\n",
-        ),
-        strict.replace("\"run\" \"$@\"", "\"room\" \"$@\""),
-        strict.replace("\"$@\"", "\"$1\""),
-        strict.replace("\"strict\"", "\"recover\""),
-        strict.replace("exit 2", "exit 0"),
-        strict.replace("oms_native_launch", "oms_native_route"),
-        strict.replace("pwd -P", "pwd"),
-        strict.replace("#!/usr/bin/env bash", "#!/usr/bin/env node"),
-        "#!/usr/bin/env bash\n# Native OMS entrypoint for run.\nnode runtime.js\n".into(),
+        format!("{hook}printf 'extra runtime logic\\n'\n"),
+        hook.replace("command-guard-hook", "harness-hook"),
+        hook.replace("\"$@\"", "\"$1\""),
+        hook.replace("route hook", "route strict"),
+        hook.replace("exit 0", "exit 2"),
+        hook.replace("pwd -P", "pwd"),
+        hook.replace("#!/usr/bin/env bash", "#!/usr/bin/env node"),
     ] {
-        rejects("scripts/run.sh", &changed);
+        rejects("scripts/command-guard-hook.sh", &changed);
     }
-    rejects(
-        "scripts/doctor.sh",
-        &recover.replace("\"recover\"", "\"strict\""),
-    );
-    rejects(
-        "scripts/command-guard-hook.sh",
-        &hook.replace("exit 0", "exit 2"),
-    );
     rejects("scripts/run.sh", &hook.replace("command-guard-hook", "run"));
     for path in [
         "scripts/new.sh",
@@ -248,11 +224,6 @@ fn native_command_launchers_preserve_route_and_refusal_boundaries() {
     ] {
         rejects(path, "#!/usr/bin/env node\nprocess.exit(0);\n");
     }
-    // A new native-only launcher does not need a second public command registry.
-    let new = strict
-        .replace("for run", "for new-command")
-        .replace("\"run\"", "\"new-command\"");
-    assert!(source_violations("scripts/new-command.sh", &new).is_empty());
     for path in [
         "scripts/oms",
         "scripts/check.sh",
@@ -356,7 +327,10 @@ fn source_check_scans_untracked_sources_and_the_root_verify_script() {
     write("scripts/README", "Script documentation.\n");
     write("scripts/settings.json", "{}\n");
     fs::write(root.join("scripts/icon.bin"), [0xff]).unwrap();
-    write("scripts/run.sh", include_str!("../../../scripts/run.sh"));
+    write(
+        "scripts/command-guard-hook.sh",
+        include_str!("../../../scripts/command-guard-hook.sh"),
+    );
     for path in ["scripts/no-shebang", "scripts/no-shebang.custom"] {
         write(path, "printf 'new runtime'\n");
         fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o700)).unwrap();

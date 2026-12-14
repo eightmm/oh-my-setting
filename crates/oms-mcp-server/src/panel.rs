@@ -4811,6 +4811,7 @@ fn execute_panel_snapshot(
     timeout: Duration,
 ) -> PanelResult<Value> {
     let mut argv = vec![
+        "state".into(),
         "dashboard".into(),
         "--repo".into(),
         repo.as_os_str().into(),

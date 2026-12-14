@@ -321,8 +321,8 @@ declaration is `invalid_effect`), and runs the registry's exact argv.
 | `project_context` | read, cacheable | `task` (`${goal}` substituted), `max_files` | `graph --repo R project context --task T --max-files N --json` |
 | `commit_bound` | write | `binding` (must have a writer) | `graph --repo R exec commit --binding B --run RUN` |
 
-The registry names exactly two scripts (`agent-plan.sh`, `graph.sh`) and no
-lifecycle verb; a test pins that. `command` nodes stay legal for
+The registry uses two native commands, `oms agent-plan` and `oms graph`.
+It excludes lifecycle commands. `command` nodes stay legal for
 operator-authored specs — a planner that generates GraphSpecs should be held
 to capabilities only. The bundled specs use capabilities only.
 

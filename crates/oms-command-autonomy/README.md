@@ -40,13 +40,8 @@ that producer's approval, lifecycle, room, publication and acceptance interfaces
 | `observe_journal` | Forward durable goal/autopilot observations to the existing native Work Journal producer; observation failures do not replace canonical outcomes. |
 | inherited plan services | Supply native approval records, producer locks/projections, acceptance execution, controller identity, and publication products where those plan operations require them. |
 
-`services::invoke_binary` supports a host-supplied native binary prefix, usually
-the current `oms` executable. It passes argv without a shell, propagates
-interruptions, and enforces byte/deadline bounds. Its private whole-tree reactor
-requires exclusive Linux child ownership. A multithreaded host, an existing
-supervisor owner, or a macOS host must inject its supported native execution
-service rather than silently degrading containment. `LocalServices::new` borrows
-the caller's interruption flag.
+The CLI injects the native command executor. `LocalServices::new` borrows
+the caller's interruption flag for locally supervised work.
 
 The invocation producer supplies canonical state, goal run/cycle and autopilot
 owner labels as child environment entries. Role timeouts also reach provider
@@ -71,14 +66,12 @@ trusted host integrations; no CLI argument selects an alternate backend.
 | `adaptive` | Checked next actions, retained review sources, meaningful criterion/result progress across restarts, explicit external-result consumption and authorized milestone observation. No alternate Plan or acceptance authority. |
 | `campaign` | Digest-bound campaign manifests, locked lifetime reservations/settlements, bounded candidate artifacts, isolated verification, consolidation and double-verified handoff evidence. Execution is serial within the declared concurrency ceilings. |
 | `campaign_usage` | Optional soft token/cost admission against canonical provider receipts, historical settlement and retained unknown liabilities. |
-| `advisory`, `handoff`, `conflicts` | Lifecycle overlays, stall/repair projections, baseline and allocation arithmetic, mechanical handoffs, pickup markers and read-only pairwise conflict previews. These observations grant no authority. |
+| `handoff`, `conflicts` | Bounded handoff sections, task decisions and read-only pairwise conflict previews. |
 | `install` | Preview calls to the owning native installation producers; unavailable previews print `not-previewed`. No install or provider-registration command is run. |
 
 Completion, approval, cancellation, proposal SHA/CAS enforcement, acceptance
 receipts and retirement remain owned by `oms-command-plan::Plan::execute`.
-The crate reexports native completion/decision/retirement APIs, task packet and
-consumer APIs, task verification observations/fingerprints, and work-inspection
-projections instead of creating alternate authorities for those records.
+Consumers import the Plan, task and work-inspection APIs directly.
 
 Exact-tree commits from `goal-drive` and `autopilot` require repository-local
 identity configured with `git config --local user.name ...` and
@@ -317,7 +310,7 @@ any apply, followed by the plan producer's locked digest/CAS check.
 | `.oms/plan/adaptive/*.json` and existing progress rows | Immutable evidence binds checked Parent decisions, corrective/milestone intents and consumed external results. Exact reservation prefixes replay without refund; unknown dispatched calls do not resend. Explicit stop remains absorbing for automatic wake. |
 | Campaign manifest, `events.jsonl`, artifacts and handoff | Manifest bytes bind the directory digest. A controller lock and ledger lock serialize mutations. Reservations remain spent after a kill; unsettled reservations become abandoned under the next controller, never refunded. Candidate/handoff publication is immutable. Solved/stopped ledgers do not restart. |
 | Temporary indices, merge object directories and candidate checkouts | Private indices/merge objects are removed on ordinary exit. Hard-kill leftovers grant no ref/index authority. Managed candidate checkout creation/removal belongs to the injected native scratch producer and its ownership records. |
-| `.oms/handoffs/consumed.jsonl` | Advisory pickup records use the shared durable writer under a file lock. Distinct sessions are counted by projection. No pickup hides a handoff or grants resume authority. |
+| `.oms/handoffs/consumed.jsonl` | The [resume hook](../oms-command-hooks/src/lifecycle.rs) writes pickup records. [Session handoff](../oms-command-peer/src/session.rs) reads them. A pickup confers no resume authority. |
 | Work Journal | The existing producer owns its files, deduplication and locks. Observation failure does not undo a completed canonical operation. |
 | `.oms/feedback/repairs.jsonl`, `repair-evidence/*.json` | A durable one-attempt claim and bounded untrusted packet precede Repair and dispatch. Event, plan/task, lease, route, head and failure signature bind the claim. Restart never refunds claims or resends an unknown acknowledgement. |
 

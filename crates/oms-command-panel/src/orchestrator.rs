@@ -86,10 +86,8 @@ pub const MAIN_WINDOW: &str = "Main session";
 const STARTUP_PROMPT: &str = include_str!("provider-coordination.txt");
 const REQUESTED_PROVIDER_MODEL: &str = "@oms_provider_requested_model";
 const ALTERNATE_LEAD_TAG: &str = "codex-alternate";
-const ALTERNATE_TASK_INPUT_FORMAT: &str = "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{window_panes}\t.\t#{window_active}\t#{pane_in_mode}\t#{cursor_x}\t#{cursor_y}\t#{pane_current_command}\t.";
 const CODEX_VISIBLE_PASTE_CHARS: usize = 1000;
 const PROVIDER_SPAWN_FORMAT: &str = "#{pane_id}\t#{pane_pid}";
-const ALTERNATE_SPAWN_FORMAT: &str = "#{pane_id}\t#{pane_pid}\t#{window_id}\t#{session_id}";
 const ALTERNATE_PANE_FORMAT: &str =
     "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{window_panes}\t.";
 
@@ -567,28 +565,6 @@ impl PaneIdentity {
     }
 }
 
-struct AlternateCaller {
-    repo: PathBuf,
-    room: String,
-    attempt: String,
-    participant: String,
-    owner: String,
-    campaign: bool,
-}
-
-impl AlternateCaller {
-    fn from_env() -> Self {
-        Self {
-            repo: std::env::var_os("OMS_ROOM_REPO").unwrap_or_default().into(),
-            room: std::env::var("OMS_ROOM_ID").unwrap_or_default(),
-            attempt: std::env::var("OMS_PANEL_MAIN_ATTEMPT").unwrap_or_default(),
-            participant: std::env::var("OMS_ROOM_PARTICIPANT").unwrap_or_default(),
-            owner: std::env::var("OMS_PANEL_OWNER").unwrap_or_default(),
-            campaign: std::env::var_os("OMS_CAMPAIGN_MANIFEST_SHA256").is_some(),
-        }
-    }
-}
-
 struct BoundCodexPane {
     pane: PaneIdentity,
     receipt: PersistedAccountBinding,
@@ -596,12 +572,6 @@ struct BoundCodexPane {
 }
 
 impl BoundCodexPane {
-    fn same_custody(&self, current: &Self) -> bool {
-        self.pane == current.pane
-            && self.receipt == current.receipt
-            && self.home.same_directory(&current.home)
-    }
-
     fn require_distinct(&self, account: Option<&str>, home: &CodexChatHome) -> Result<()> {
         require(
             self.receipt.account_id.as_deref() != account
@@ -3517,62 +3487,6 @@ impl<'a> Panel<'a> {
         Ok(())
     }
 
-    fn alternate_main(
-        &self,
-        caller: &AlternateCaller,
-        host: &dyn AccountHost,
-    ) -> Result<PaneIdentity> {
-        require(
-            self.caller == self.main.id
-                && !caller.campaign
-                && caller.room == self.room
-                && caller.owner == self.owner
-                && caller.attempt == self.attempt
-                && caller.participant == self.participant
-                && caller.repo.is_absolute()
-                && caller.repo.canonicalize().map_err(Error::new)?
-                    == self.repo.canonicalize().map_err(Error::new)?,
-            "the Codex alternate lead requires the room's current Main owner",
-        )?;
-        PaneIdentity::sample_with_host(&self.main, host, true)
-    }
-
-    fn alternate_slot(&self) -> Result<Option<&Pane>> {
-        let alternate = self.alternate.as_ref().map_err(Clone::clone)?.as_ref();
-        require(
-            self.live_codex_panes == 1 + usize::from(alternate.is_some()),
-            "the Codex alternate lead requires one unambiguous primary lead",
-        )?;
-        Ok(alternate)
-    }
-
-    fn alternate_primary(
-        &self,
-        main: &PaneIdentity,
-        host: &dyn AccountHost,
-    ) -> Result<BoundCodexPane> {
-        let unavailable = || Error::new("the primary Codex lead has no verified account home");
-        let primary = self.leads.get("codex").ok_or_else(unavailable)?;
-        require(
-            self.codex_chat_mark == CodexChatMark::Bound && primary.pid != main.pid,
-            "the primary Codex lead has no verified account home",
-        )?;
-        let pane = PaneIdentity::sample_with_host(primary, host, true)?;
-        let anchor = self.binding_anchor("codex", primary, &pane.birth);
-        let receipt = account_binding::load_verified_binding(host, "orchestrator", &anchor)
-            .ok_or_else(unavailable)?;
-        let home = account_binding::bound_codex_home(host, &receipt).ok_or_else(unavailable)?;
-        require(
-            PaneIdentity::sample_with_host(primary, host, true)? == pane,
-            "the primary Codex pane changed during account verification",
-        )?;
-        Ok(BoundCodexPane {
-            pane,
-            receipt,
-            home,
-        })
-    }
-
     fn alternate_scope(main: &PaneIdentity, pane: &PaneIdentity) -> AlternateLeadScope {
         AlternateLeadScope {
             main_pane: main.id.clone(),
@@ -3613,24 +3527,6 @@ impl<'a> Panel<'a> {
         Some(alternate)
     }
 
-    fn prove_alternate_binding(
-        &self,
-        main: &PaneIdentity,
-        primary: &BoundCodexPane,
-        host: &dyn AccountHost,
-    ) -> Result<BoundCodexPane> {
-        let pane = self
-            .alternate_slot()?
-            .ok_or_else(|| Error::new("the Codex alternate lead is not connected"))?;
-        let selected = self.alternate_binding(main, pane, host)?;
-        require(
-            selected.pane.pid != primary.pane.pid,
-            "the Codex alternate lead has a conflicting process identity",
-        )?;
-        primary.require_distinct(selected.receipt.account_id.as_deref(), &selected.home)?;
-        Ok(selected)
-    }
-
     fn alternate_binding(
         &self,
         main: &PaneIdentity,
@@ -3657,253 +3553,6 @@ impl<'a> Panel<'a> {
             receipt,
             home,
         })
-    }
-
-    fn verify_current_alternate_main(
-        &self,
-        original: &Self,
-        main: &PaneIdentity,
-        caller: &AlternateCaller,
-        host: &dyn AccountHost,
-    ) -> Result<()> {
-        require(
-            self.session_proof == original.session_proof
-                && self.alternate_main(caller, host)? == *main,
-            "the tmux session or room Main changed while verifying the Codex alternate lead",
-        )
-    }
-
-    fn focus_codex_alternate(
-        &self,
-        caller: &AlternateCaller,
-        host: &dyn AccountHost,
-        tx: &Transaction<'_>,
-    ) -> Result<Value> {
-        let main = self.alternate_main(caller, host)?;
-        let primary = self.alternate_primary(&main, host)?;
-        let selected = self.prove_alternate_binding(&main, &primary, host)?;
-        self.require_exact_main_membership(self.repo)?;
-        let fresh = self.reload()?;
-        fresh.verify_current_alternate_main(self, &main, caller, host)?;
-        let current_primary = fresh.alternate_primary(&main, host)?;
-        let current = fresh.prove_alternate_binding(&main, &current_primary, host)?;
-        require(
-            primary.same_custody(&current_primary) && selected.same_custody(&current),
-            "the Codex lead bindings changed before focus",
-        )?;
-        fresh.require_local_alternate_slot(&current.pane)?;
-        tx.check()?;
-        let window = format!("{}:{}", fresh.session, current.pane.window);
-        fresh.tmux(&[
-            "select-pane",
-            "-t",
-            &format!("{window}.{}", current.pane.id),
-            ";",
-            "select-window",
-            "-t",
-            &window,
-        ])?;
-        Ok(alternate_result("focused", current.receipt.account_id))
-    }
-
-    fn launch_codex_alternate(
-        &self,
-        caller: &AlternateCaller,
-        alias: &str,
-        launch: LeadLaunch<'_>,
-        host: &dyn AccountHost,
-        tx: &Transaction<'_>,
-    ) -> Result<Value> {
-        let model = launch.model("codex")?;
-        let main = self.alternate_main(caller, host)?;
-        require(
-            self.alternate_slot()?.is_none(),
-            "the Codex alternate lead slot is already occupied",
-        )?;
-        let primary = self.alternate_primary(&main, host)?;
-        let record = self.require_codex_assignment_main(self.repo, &AttemptCache::default())?;
-        let permissions = lead_permissions(&record)?;
-        let command = orchestrator_command("codex", model, launch.effort, permissions)?;
-        let env = self.tmux_env_lines()?;
-        let env_refs: Vec<&str> = env.iter().map(String::as_str).collect();
-        let receipt =
-            account_binding::resolve_codex_alternate_selection(host, alias, model, &env_refs)?;
-        let selected_home = || {
-            account_binding::selected_codex_home(host, &receipt)
-                .ok_or_else(|| Error::new("the Codex alternate account home could not be verified"))
-        };
-        let home = selected_home()?;
-        primary.require_distinct(receipt.account_id.as_deref(), &home)?;
-
-        self.require_exact_main_membership(self.repo)?;
-        let mut pane_windows = Vec::new();
-        let fresh = self.reload_with_pane_census(Some(&mut pane_windows))?;
-        fresh.verify_current_alternate_main(self, &main, caller, host)?;
-        require(
-            fresh.alternate_slot()?.is_none(),
-            "the Codex alternate lead slot is already occupied",
-        )?;
-        let fresh_primary = fresh.alternate_primary(&main, host)?;
-        let fresh_home = selected_home()?;
-        require(
-            primary.same_custody(&fresh_primary) && home.same_directory(&fresh_home),
-            "the Codex account homes changed before launch",
-        )?;
-        tx.check()?;
-        let unverified = || Error {
-            publication_uncertain: true,
-            ..Error::new(
-                "the new Codex alternate pane could not be verified. A pane may have been created",
-            )
-        };
-        let created = fresh
-            .spawn_provider_window(
-                "Codex Alternate",
-                ALTERNATE_SPAWN_FORMAT,
-                command,
-                &env,
-                &receipt,
-            )
-            .map_err(|_| unverified())?;
-        let fields: Vec<_> = created.split('\t').collect();
-        let [id, pid_field, window, session] = fields.as_slice() else {
-            return Err(unverified());
-        };
-        if !pid_field.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(unverified());
-        }
-        let pid: u32 = pid_field.parse().map_err(|_| unverified())?;
-        if !commands::valid_target(id, '%')
-            || !commands::valid_target(window, '@')
-            || *session != fresh.session
-            || pid == 0
-            || pid == main.pid
-            || pid == fresh_primary.pane.pid
-            || pane_windows.iter().any(|(existing_window, existing_pane)| {
-                existing_pane == id || existing_window == window
-            })
-        {
-            return Err(unverified());
-        }
-        let new = Pane {
-            window: (*window).into(),
-            id: (*id).into(),
-            pid,
-            active: false,
-        };
-        let owner = PaneIdentity::sample_with_host(&new, host, true).map_err(|_| unverified())?;
-        let result = (|| -> Result<()> {
-            let post = fresh.reload()?;
-            post.verify_current_alternate_main(&fresh, &main, caller, host)?;
-            require(
-                post.alternate_slot()?.is_none(),
-                "the Codex alternate lead slot changed during launch",
-            )?;
-            post.verify_new_alternate(&owner, host, self.stop)?;
-            tx.check()?;
-            // The window is classed as a provider by Main lifecycle scans. The pane-local
-            // sentinel is disjoint from Main attempt IDs and is never a normal lead tag.
-            let target = format!("{}:{}.{}", post.session, new.window, new.id);
-            post.tmux(&[
-                "set-option",
-                "-p",
-                "-t",
-                &target,
-                "@oms_provider_parent",
-                ALTERNATE_LEAD_TAG,
-                ";",
-                "set-option",
-                "-w",
-                "-t",
-                &target,
-                "@oms_provider_session",
-                "codex",
-            ])?;
-            post.require_exact_main_membership(self.repo)?;
-            let installed = post.reload()?;
-            installed.verify_current_alternate_main(&fresh, &main, caller, host)?;
-            let pane = installed
-                .alternate_slot()?
-                .filter(|pane| {
-                    pane.id == new.id && pane.pid == new.pid && pane.window == new.window
-                })
-                .ok_or_else(|| {
-                    Error::new("the new Codex alternate pane scope could not be verified")
-                })?;
-            let identity = PaneIdentity::sample_with_host(pane, host, true)?;
-            let current_primary = installed.alternate_primary(&main, host)?;
-            require(
-                identity.birth == owner.birth
-                    && primary.same_custody(&current_primary)
-                    && home.same_directory(&selected_home()?),
-                "the Codex lead identities changed during launch",
-            )?;
-            installed.require_local_alternate_slot(&identity)?;
-            tx.check()?;
-            account_binding::save_alternate_binding(
-                host,
-                &installed.binding_anchor("codex", pane, &identity.birth),
-                &receipt,
-                &Self::alternate_scope(&main, &identity),
-            )
-        })();
-        if let Err(error) = result {
-            let cleanup = AtomicBool::new(false);
-            let cleaned = (|| -> Result<()> {
-                require(
-                    terminals::provider_session_proof(
-                        self.services,
-                        self.repo,
-                        &fresh.session,
-                        &cleanup,
-                    )? == fresh.session_proof,
-                    "the tmux session changed before rollback",
-                )?;
-                fresh.verify_new_alternate(&owner, host, &cleanup)?;
-                fresh.kill_new_provider(
-                    &format!("{}:{}.{}", fresh.session, new.window, new.id),
-                    &cleanup,
-                )
-            })();
-            return Err(match cleaned {
-                Ok(()) => error,
-                Err(cleanup) => Error {
-                    publication_uncertain: true,
-                    ..Error::new(format!(
-                        "{error}. The new Codex alternate pane could not be safely rolled back and may still exist. {cleanup}"
-                    ))
-                },
-            });
-        }
-        Ok(alternate_result("started", receipt.account_id))
-    }
-
-    fn verify_new_alternate(
-        &self,
-        expected: &PaneIdentity,
-        host: &dyn AccountHost,
-        stop: &AtomicBool,
-    ) -> Result<()> {
-        let signature = terminals::tmux(
-            self.services,
-            self.repo,
-            &commands::strings(&[
-                "display-message",
-                "-p",
-                "-t",
-                &expected.id,
-                ALTERNATE_PANE_FORMAT,
-            ]),
-            stop,
-        )?;
-        let owner = host.process_owner(expected.pid)?;
-        require(
-            signature == alternate_pane_signature(&self.session, expected)
-                && owner.uid == host.uid()
-                && owner.pid == expected.pid
-                && owner.birth == expected.birth,
-            "the new Codex alternate pane generation changed",
-        )
     }
 
     fn codex_assignment_custody(&self, host: &dyn AccountHost) -> Result<CodexAssignment> {
@@ -4092,99 +3741,6 @@ impl<'a> Panel<'a> {
             self.has_live_main_membership(&room),
             "Main membership in this room could not be verified",
         )
-    }
-
-    fn assign_codex_alternate(
-        &self,
-        caller: &AlternateCaller,
-        alias: &str,
-        task: &str,
-        host: &dyn AccountHost,
-        tx: &Transaction<'_>,
-    ) -> Result<Value> {
-        validate_task(task)?;
-        let main = self.alternate_main(caller, host)?;
-        let repo = self.repo.canonicalize().map_err(Error::new)?;
-        let attempts = AttemptCache::default();
-        attempts.attempts(&repo, self.services, self.stop)?;
-        // Refuse a changed ledger, including an unrelated append, during this explicit send.
-        let stable_main = || {
-            let current = attempts.current_attempt(&repo, &self.attempt, self.stop);
-            self.require_live_codex_assignment_main(current.as_ref())?;
-            tx.check()
-        };
-        stable_main()?;
-        let primary = self.alternate_primary(&main, host)?;
-        let selected = self.prove_alternate_binding(&main, &primary, host)?;
-        require(
-            selected.receipt.account_id.as_deref() == Some(alias),
-            "requested account does not match the pinned Codex alternate lead",
-        )?;
-
-        let pane = &selected.pane;
-        static TURN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let seed = format!(
-            "{}:{}:{}:{}:{}:{}",
-            self.attempt,
-            pane.id,
-            pane.birth,
-            std::process::id(),
-            TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed),
-            oms_panel_core::now(),
-        );
-        let turn = oms_panel_core::digest(seed.as_bytes());
-        let turn = &turn[..20];
-        let locator = assignment_locator(&repo, self.room)?;
-        let prompt = peer_prompt(turn, STARTUP_PROMPT.trim(), &locator, task);
-        // A single large Codex paste is replaced by an opaque placeholder in the composer.
-        require(
-            prompt.chars().count() <= CODEX_VISIBLE_PASTE_CHARS,
-            "Codex alternate assignment is too long to verify in the composer",
-        )?;
-
-        let mut tmux = |args: &[&str]| self.tmux(args);
-        let signature = alternate_pane_signature(&self.session, pane);
-        let target = format!("{}:{}.{}", self.session, pane.window, pane.id);
-        let mut fence = || {
-            let fresh = self.reload()?;
-            fresh.verify_current_alternate_main(self, &main, caller, host)?;
-            let current_primary = fresh.alternate_primary(&main, host)?;
-            let current = fresh.prove_alternate_binding(&main, &current_primary, host)?;
-            require(
-                primary.same_custody(&current_primary) && selected.same_custody(&current),
-                "the Codex lead bindings changed during assignment",
-            )?;
-            stable_main()
-        };
-        fence()?;
-        self.require_exact_main_membership(&repo)?;
-        let first = CodexComposer::capture(&mut tmux, &target, &signature)?;
-        require(first.ready(), ALTERNATE_INPUT_UNAVAILABLE)?;
-        stable_main()?;
-        // Check the exact Room after the last composer read at each mutation fence.
-        let verify_main = || {
-            self.require_exact_main_membership(&repo)?;
-            stable_main()
-        };
-        let exact_turn = AlternateTurn {
-            turn,
-            signature: &signature,
-            command: &first.command,
-            verify_main: &verify_main,
-        };
-        paste_and_submit(
-            "codex",
-            &target,
-            &prompt,
-            Proof::AlternateCodexTurn(&exact_turn),
-            &mut tmux,
-            &mut fence,
-            Pace {
-                now: &mut Instant::now,
-                sleep: &mut std::thread::sleep,
-            },
-        )?;
-        Ok(alternate_result("submitted", selected.receipt.account_id))
     }
 
     #[cfg(test)]
@@ -4624,9 +4180,6 @@ const PROMPT_MARKERS: [char; 3] = ['>', '❯', '›'];
 const UNCONFIRMED: &str =
     "task submission is unconfirmed; check the provider pane and do not resend blindly";
 
-const ALTERNATE_INPUT_UNAVAILABLE: &str =
-    "the Codex alternate composer is unavailable, busy, selected, or holds a draft";
-
 #[derive(PartialEq, Eq)]
 pub(crate) struct CodexComposer {
     command: String,
@@ -4647,68 +4200,6 @@ impl CodexComposer {
             !command.is_empty() && command.len() <= 128 && !command.chars().any(char::is_control),
             "Main composer command is unverified",
         )?;
-        Ok(Self {
-            command: (*command).into(),
-            cursor_x: x.parse().map_err(|_| unavailable())?,
-            cursor_y: y.parse().map_err(|_| unavailable())?,
-            screen: screen.into(),
-        })
-    }
-
-    fn capture(
-        tmux: &mut dyn FnMut(&[&str]) -> Result<String>,
-        pane: &str,
-        signature: &str,
-    ) -> Result<Self> {
-        let unavailable = || Error::new(ALTERNATE_INPUT_UNAVAILABLE);
-        // The delimiter after the pane-local option prevents screen text from supplying a
-        // missing option. The direct sample checks the exact pane and single-pane window.
-        let frame = tmux(&[
-            "display-message",
-            "-p",
-            "-t",
-            pane,
-            ALTERNATE_TASK_INPUT_FORMAT,
-            ";",
-            "show-options",
-            "-pqv",
-            "-t",
-            pane,
-            "@oms_provider_parent",
-            ";",
-            "display-message",
-            "-p",
-            "-t",
-            pane,
-            ".",
-            ";",
-            "capture-pane",
-            "-p",
-            "-e",
-            "-J",
-            "-S",
-            "0",
-            "-t",
-            pane,
-        ])?;
-        let (identity, screen) = frame.split_once('\n').ok_or_else(unavailable)?;
-        let fields: Vec<&str> = identity
-            .strip_prefix(signature)
-            .and_then(|tail| tail.strip_prefix('\t'))
-            .ok_or_else(unavailable)?
-            .split('\t')
-            .collect();
-        let ["0", "0", x, y, command, "."] = fields.as_slice() else {
-            return Err(unavailable());
-        };
-        require(
-            !command.is_empty() && command.len() <= 128 && !command.chars().any(char::is_control),
-            ALTERNATE_INPUT_UNAVAILABLE,
-        )?;
-        let screen = screen
-            .strip_prefix(ALTERNATE_LEAD_TAG)
-            .and_then(|rest| rest.strip_prefix("\n.\n"))
-            .ok_or_else(unavailable)?;
         Ok(Self {
             command: (*command).into(),
             cursor_x: x.parse().map_err(|_| unavailable())?,
@@ -4813,31 +4304,6 @@ impl CodexComposer {
             cursor_line = line;
         }
         remaining.is_empty() && cursor_x as usize == crate::render::width(cursor_line) + 2
-    }
-
-    fn acknowledged(&self, turn: &str) -> bool {
-        if !self.empty() {
-            return false;
-        }
-        let Some((above, _)) = self.input() else {
-            return false;
-        };
-        let plain = CHAT_SGR.replace_all(above, "");
-        let rows: Vec<&str> = plain.lines().collect();
-        let Some(user) = rows.iter().rposition(|row| row.starts_with("› ")) else {
-            return false;
-        };
-        let mut words = rows[user..]
-            .iter()
-            .take_while(|row| !row.trim().is_empty())
-            .flat_map(|row| row.split_whitespace());
-        let id = format!("{turn}.");
-        let mut previous = words.next();
-        words.any(|word| {
-            let matched = previous == Some("Turn") && word == id;
-            previous = Some(word);
-            matched
-        })
     }
 }
 
@@ -4965,28 +4431,6 @@ fn ordinary_status_only_area(screen: &str, cursor_y: usize, height: usize) -> Op
     Some(input)
 }
 
-struct AlternateTurn<'a> {
-    turn: &'a str,
-    signature: &'a str,
-    command: &'a str,
-    verify_main: &'a dyn Fn() -> Result<()>,
-}
-
-impl AlternateTurn<'_> {
-    fn capture(
-        &self,
-        tmux: &mut dyn FnMut(&[&str]) -> Result<String>,
-        pane: &str,
-    ) -> Result<CodexComposer> {
-        let capture = CodexComposer::capture(tmux, pane, self.signature)?;
-        require(
-            capture.command == self.command,
-            "the Codex alternate pane command changed",
-        )?;
-        Ok(capture)
-    }
-}
-
 /// What proves that a submitted prompt reached the provider.
 #[derive(Clone, Copy)]
 enum Proof<'a> {
@@ -4999,8 +4443,6 @@ enum Proof<'a> {
         agy_user_turn: &'a dyn Fn() -> bool,
         agy_enter: Option<(&'a lead_delivery::AgyTicket<'a>, &'a lead_delivery::Scope)>,
     },
-    /// The explicitly pinned alternate requires an exact draft and whole-token terminal receipt.
-    AlternateCodexTurn(&'a AlternateTurn<'a>),
     /// A command whose caller verifies its own effect, so Enter is the last step.
     Dispatched,
 }
@@ -5065,18 +4507,7 @@ fn paste_and_submit(
     } else {
         false
     };
-    let mut before_paste = || -> Result<()> {
-        fence()?;
-        if let Proof::AlternateCodexTurn(expected) = proof {
-            require(
-                expected.capture(tmux, pane)?.ready(),
-                ALTERNATE_INPUT_UNAVAILABLE,
-            )?;
-            (expected.verify_main)()?;
-        }
-        Ok(())
-    };
-    if let Err(error) = before_paste() {
+    if let Err(error) = fence() {
         let _ = tmux(&["delete-buffer", "-b", &buffer]);
         return Err(Error::new(format!("pane changed before pasting: {error}")));
     }
@@ -5090,35 +4521,7 @@ fn paste_and_submit(
         return Err(error);
     }
     let mut lead_draft = None;
-    if let Proof::AlternateCodexTurn(expected) = proof {
-        let mut previous = None;
-        let settled = pace.poll(PASTE_DEADLINE, || {
-            let draft = expected
-                .capture(tmux, pane)
-                .ok()
-                .filter(|c| c.exact_draft(prompt));
-            let settled = draft.is_some() && draft == previous;
-            previous = draft;
-            settled
-        });
-        let mut verified = || {
-            require(
-                settled,
-                "the complete intended Codex draft could not be verified",
-            )?;
-            fence()?;
-            require(
-                Some(expected.capture(tmux, pane)?) == previous,
-                "the Codex alternate capture changed",
-            )?;
-            (expected.verify_main)()
-        };
-        verified().map_err(|error| {
-            uncertain(format!(
-                "Enter was withheld after pasting. The draft may remain unsubmitted: {error}"
-            ))
-        })?;
-    } else if provider == "codex" && matches!(proof, Proof::Turn(_)) {
+    if provider == "codex" && matches!(proof, Proof::Turn(_)) {
         let mut previous = None;
         let settled = pace.poll(PASTE_DEADLINE, || {
             let draft = ordinary_codex_draft(tmux, pane, prompt);
@@ -5275,11 +4678,6 @@ fn paste_and_submit(
             let turn = format!("Turn {turn_id}");
             pace.poll(SUBMIT_DEADLINE, || codex_submitted(pane, &turn, tmux))
         }
-        Proof::AlternateCodexTurn(expected) => pace.poll(SUBMIT_DEADLINE, || {
-            expected
-                .capture(tmux, pane)
-                .is_ok_and(|c| c.acknowledged(expected.turn))
-        }),
     };
     require(confirmed, UNCONFIRMED).map_err(|_| uncertain(UNCONFIRMED.into()))?;
     Ok(Delivery::TurnObserved.into())
@@ -5771,17 +5169,6 @@ fn alternate_pane_signature(session: &str, pane: &PaneIdentity) -> String {
         "{session}\t{}\t{}\t{}\t0\t1\t.",
         pane.window, pane.id, pane.pid
     )
-}
-
-fn alternate_result(status: &str, account: Option<String>) -> Value {
-    json!({
-        "status": status,
-        "provider": "codex",
-        "lead": "alternate",
-        "account": account,
-        "account_pinned": true,
-        "account_verification": "verified",
-    })
 }
 
 fn pane(f: &[&str]) -> Result<Pane> {
@@ -6431,7 +5818,7 @@ fn run_with_host(
     // Top-level native reconcile/adopt reach here as "codex" without --orchestrator;
     // they settle retained assignments and must not be read as a Main Lead request.
     let native = options.has("native-reconcile") || options.has("native-adopt");
-    if !options.has("lead") && !native && panel.own_session_attempt(provider)?.is_some() {
+    if !native && panel.own_session_attempt(provider)?.is_some() {
         let value = panel.reuse_own_session(provider, options, host, &tx)?;
         return Ok((0, json(&value)?, vec![]));
     }
@@ -6442,29 +5829,11 @@ fn run_with_host(
     };
     // Typed task binding is specific to ordinary Codex Leads. Claude and AGY
     // Plan work uses the managed runner.
-    let typed = provider == "codex" && !options.has("lead") && !options.has("focus-orchestrator");
+    let typed = provider == "codex" && !options.has("focus-orchestrator");
     if typed {
         native_result::guard_unbound(&panel, options)?;
     }
-    let mut value = if options.has("lead") {
-        let caller = AlternateCaller::from_env();
-        require(
-            options
-                .get("owner")
-                .is_none_or(|owner| owner == panel.owner),
-            "the Codex alternate lead requires the room's current Main owner",
-        )?;
-        if options.has("focus-orchestrator") {
-            panel.focus_codex_alternate(&caller, host, &tx)?
-        } else {
-            let alias = options.required("account")?;
-            if let Some(task) = options.get("task") {
-                panel.assign_codex_alternate(&caller, &alias, task, host, &tx)?
-            } else {
-                panel.launch_codex_alternate(&caller, &alias, launch, host, &tx)?
-            }
-        }
-    } else if options.has("focus-orchestrator") {
+    let mut value = if options.has("focus-orchestrator") {
         panel.focus(provider)?;
         let binding = panel
             .leads
@@ -9136,10 +8505,6 @@ pub(crate) mod tests {
             claude_quota_marks: RefCell<BTreeMap<String, String>>,
             alternate_parents: RefCell<BTreeMap<String, String>>,
             alternate_locally_marked: Cell<bool>,
-            alternate_spawn_reply: RefCell<Option<CommandOutput>>,
-            alternate_task_mode: Cell<bool>,
-            alternate_task_command: Cell<&'static str>,
-            alternate_task_cursor: Cell<(usize, usize)>,
             dead_panes: RefCell<BTreeSet<String>>,
             server_pid: u32,
             socket_path: String,
@@ -9201,10 +8566,6 @@ pub(crate) mod tests {
                     claude_quota_marks: RefCell::new(BTreeMap::new()),
                     alternate_parents: RefCell::new(BTreeMap::new()),
                     alternate_locally_marked: Cell::new(true),
-                    alternate_spawn_reply: RefCell::new(None),
-                    alternate_task_mode: Cell::new(false),
-                    alternate_task_command: Cell::new("codex"),
-                    alternate_task_cursor: Cell::new((2, 0)),
                     dead_panes: RefCell::new(BTreeSet::new()),
                     server_pid: pid,
                     socket_path: "fixture-socket".into(),
@@ -9647,12 +9008,7 @@ pub(crate) mod tests {
                         let pane_id = format!("%{pane_idx}");
                         let window = format!("@{win_idx}");
                         let pid = self.spawn_pid.get();
-                        let provider = if args.iter().any(|a| a == "Codex Alternate") {
-                            self.alternate_parents
-                                .borrow_mut()
-                                .insert(pane_id.clone(), String::new());
-                            ""
-                        } else if args.iter().any(|a| a == "claude") {
+                        let provider = if args.iter().any(|a| a == "claude") {
                             "claude"
                         } else if args.iter().any(|a| a == "agy") {
                             "antigravity"
@@ -9666,103 +9022,7 @@ pub(crate) mod tests {
                             active: false,
                             provider: provider.into(),
                         });
-                        if provider.is_empty() {
-                            if let Some(reply) = self.alternate_spawn_reply.borrow_mut().take() {
-                                return Ok(reply);
-                            }
-                            format!("{pane_id}\t{pid}\t@{win_idx}\t$1")
-                        } else {
-                            format!("{pane_id}\t{pid}")
-                        }
-                    }
-                    [
-                        "tmux",
-                        "set-option",
-                        "-p",
-                        "-t",
-                        pane,
-                        "@oms_provider_parent",
-                        ALTERNATE_LEAD_TAG,
-                        ";",
-                        "set-option",
-                        "-w",
-                        "-t",
-                        target,
-                        "@oms_provider_session",
-                        "codex",
-                    ] => {
-                        assert_eq!(pane, target);
-                        let pane = pane.rsplit_once('.').map_or(*pane, |(_, pane)| pane);
-                        if self.fail_parent_tag.get() {
-                            return Ok(CommandOutput { code: 1, ..out("") });
-                        }
-                        *self.alternate_parents.borrow_mut().get_mut(pane).unwrap() =
-                            ALTERNATE_LEAD_TAG.into();
-                        self.leads
-                            .borrow_mut()
-                            .iter_mut()
-                            .find(|l| l.pane_id == pane)
-                            .unwrap()
-                            .provider = "codex".into();
-                        String::new()
-                    }
-                    [
-                        "tmux",
-                        "display-message",
-                        "-p",
-                        "-t",
-                        pane,
-                        ALTERNATE_TASK_INPUT_FORMAT,
-                        ";",
-                        "show-options",
-                        "-pqv",
-                        "-t",
-                        option_pane,
-                        "@oms_provider_parent",
-                        ";",
-                        "display-message",
-                        "-p",
-                        "-t",
-                        frame_pane,
-                        ".",
-                        ";",
-                        "capture-pane",
-                        "-p",
-                        "-e",
-                        "-J",
-                        "-S",
-                        "0",
-                        "-t",
-                        capture_pane,
-                    ] => {
-                        assert_eq!([pane, pane, pane], [option_pane, frame_pane, capture_pane]);
-                        let (window, pane) = pane.split_once('.').expect("qualified pane");
-                        let leads = self.leads.borrow();
-                        let Some(lead) = leads.iter().find(|lead| {
-                            lead.pane_id == pane && window == format!("$1:{}", lead.window)
-                        }) else {
-                            return Ok(out(""));
-                        };
-                        let count = leads
-                            .iter()
-                            .filter(|entry| entry.window == lead.window)
-                            .count();
-                        let dead = u8::from(self.dead_panes.borrow().contains(pane));
-                        let parents = self.alternate_parents.borrow();
-                        let marker = parents
-                            .get(pane)
-                            .filter(|_| self.alternate_locally_marked.get());
-                        let marker = marker.map(|tag| format!("{tag}\n")).unwrap_or_default();
-                        let active = u8::from(lead.active);
-                        let mode = u8::from(self.alternate_task_mode.get());
-                        let (x, y) = self.alternate_task_cursor.get();
-                        let command = self.alternate_task_command.get();
-                        let screens = self.screens.borrow();
-                        let screen = screens.get(pane).map_or("", String::as_str);
-                        format!(
-                            "$1\t{}\t{pane}\t{}\t{dead}\t{count}\t.\t{active}\t{mode}\t{x}\t{y}\t{command}\t.\n{marker}.\n{screen}",
-                            lead.window, lead.pid,
-                        )
+                        format!("{pane_id}\t{pid}")
                     }
                     [
                         "tmux",
@@ -9927,14 +9187,6 @@ pub(crate) mod tests {
                             self.screens
                                 .borrow_mut()
                                 .insert(pane.into(), super::lead_box(&physical.join("\n")));
-                        } else if self.alternate_parents.borrow().contains_key(pane) {
-                            let text = self.recent_screens.borrow()["_pending_paste"].clone();
-                            let text = text
-                                .strip_suffix(r"\;")
-                                .map_or(Cow::Borrowed(text.as_str()), |p| format!("{p};").into());
-                            let (draft, cursor) = alternate_draft(&text);
-                            self.screens.borrow_mut().insert(pane.into(), draft);
-                            self.alternate_task_cursor.set(cursor);
                         } else if self
                             .leads
                             .borrow()
@@ -9951,7 +9203,7 @@ pub(crate) mod tests {
                                     let draft = format!("{}› {text}\n\n{status}", "\n".repeat(87));
                                     (draft, (crate::render::width(&text) + 2, 87))
                                 }
-                                _ => alternate_draft(&text),
+                                _ => codex_draft(&text),
                             };
                             self.cursor_x.set(cursor.0 as u32);
                             self.screens.borrow_mut().insert(pane.into(), draft);
@@ -9974,11 +9226,6 @@ pub(crate) mod tests {
                             .unwrap_or_default();
                         let screen = if self.agy_geometry.get().is_some() {
                             super::lead_box("> ")
-                        } else if self.alternate_parents.borrow().contains_key(pane) {
-                            let (message, (_, last)) = alternate_draft(&pasted);
-                            let message: Vec<_> = message.lines().take(last + 1).collect();
-                            self.alternate_task_cursor.set((2, last + 2));
-                            format!("{}\n\n{CODEX_EMPTY}{CODEX_STATUS}", message.join("\n"))
                         } else {
                             format!("{CODEX_EMPTY}{CODEX_STATUS}")
                         };
@@ -10042,9 +9289,7 @@ pub(crate) mod tests {
                     }
                     _ => panic!("unexpected tmux call: {args:?}"),
                 };
-                let operation = if refs.get(5) == Some(&ALTERNATE_TASK_INPUT_FORMAT) {
-                    Some("alternate-task-capture")
-                } else if refs.get(5) == Some(&lead_delivery::TICKET_CWD) {
+                let operation = if refs.get(5) == Some(&lead_delivery::TICKET_CWD) {
                     Some("agy-task-cwd")
                 } else if self.agy_geometry.get().is_some()
                     && refs.get(5) == Some(&lead_delivery::FRAME)
@@ -11990,7 +11235,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn alternate_draft(text: &str) -> (String, (usize, usize)) {
+        fn codex_draft(text: &str) -> (String, (usize, usize)) {
             use std::fmt::Write as _;
             let mut draft = String::new();
             let mut rest = text;
@@ -12012,67 +11257,10 @@ pub(crate) mod tests {
             (draft, (crate::render::width(rest) + 2, row))
         }
 
-        fn alternate_fixture() -> (TempDir, SpyPanel, FakeHost, AlternateCaller, PathBuf) {
-            let tmp = TempDir::new("orch-alternate");
-            let (spy, host, caller, home) = alternate_fixture_at(&tmp.0);
-            (tmp, spy, host, caller, home)
-        }
-
-        fn alternate_fixture_at(root: &Path) -> (SpyPanel, FakeHost, AlternateCaller, PathBuf) {
-            let spy = SpyPanel::new(private_dir(&root.join("repo")));
-            let mut host = FakeHost::new(private_dir(&root.join("state")));
-            let first = private_dir(&root.join("first-home"));
-            let second = private_dir(&root.join("second-home"));
-            host.accounts = Some(make_accounts(vec![(
-                "codex",
-                vec![("first", first), ("second", second.clone())],
-            )]));
-            for (pid, birth) in [
-                (spy.main_pid, "main"),
-                (2001, "primary"),
-                (2002, "alternate"),
-                (2003, "replacement"),
-            ] {
-                host.owners.insert(pid, owner_entry(pid, birth, host.uid));
-            }
-            spy.allow_board_queries.set(true);
-            spy.event_projection.replace(Some(json!([{
-                "attempt_id": MAIN, "tool": "panel-main", "provider": "codex", "terminal": false,
-                "state": "working", "refs": {
-                    "panel_role": "main", "panel_room_id": ROOM, "panel_native_scheduling": "unmanaged"
-                }
-            }])));
-            let caller = AlternateCaller {
-                repo: spy.repo.clone(),
-                room: ROOM.into(),
-                attempt: MAIN.into(),
-                participant: MAIN.into(),
-                owner: "codex".into(),
-                campaign: false,
-            };
-            spy.load()
-                .execute_with_host("codex", Some("first"), None, &host)
-                .unwrap();
-            spy.spawn_pid.set(2002);
-            spy.calls.borrow_mut().clear();
-            (spy, host, caller, second)
-        }
-
-        fn reset_alternate_assignment(spy: &SpyPanel) {
-            spy.calls.borrow_mut().clear();
-            spy.room_queries.borrow_mut().clear();
-            spy.event_lists.set(0);
-            spy.assignment_events.set(0);
-            spy.screens
-                .borrow_mut()
-                .insert("%5".into(), format!("{CODEX_EMPTY}{CODEX_STATUS}"));
-            spy.alternate_task_cursor.set((2, 0));
-        }
-
         #[test]
-        fn codex_alternate_draft_and_receipt_require_visible_exact_text() {
+        fn codex_draft_requires_visible_exact_text() {
             let prompt = format!("Assign {}", "x".repeat(90));
-            let (screen, (x, y)) = alternate_draft(&prompt);
+            let (screen, (x, y)) = codex_draft(&prompt);
             let mut composer = CodexComposer {
                 command: "codex".into(),
                 screen,
@@ -12088,713 +11276,6 @@ pub(crate) mod tests {
             composer.screen = format!("› \x1b[7mAssign\x1b[0m{CODEX_STATUS}");
             composer.cursor_x = 8;
             assert!(!composer.exact_draft("Assign"));
-
-            composer.cursor_x = 2;
-            composer.cursor_y = 3;
-            for (id, accepted) in [(format!("{TURN_ID}0"), false), (TURN_ID.to_owned(), true)] {
-                composer.screen =
-                    format!("› New assignment Turn\n  {id}.\n\n{CODEX_EMPTY}{CODEX_STATUS}");
-                assert_eq!(composer.acknowledged(TURN_ID), accepted);
-            }
-        }
-
-        #[test]
-        fn codex_alternate_assignment_routes_one_literal_task() {
-            const CASE: &str = "OMS_ALTERNATE_TASK_ENTRY_TEST";
-            const TEST: &str = "orchestrator::tests::account_tests::codex_alternate_assignment_routes_one_literal_task";
-            const TASK: &str = r#"Report on {"read":"factual"} with café and literal $(text);"#;
-            if std::env::var_os(CASE).is_none() {
-                let tmp = TempDir::new("orch-alternate-entry");
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", TEST, "--nocapture"])
-                    .env_clear()
-                    .env("HOME", &tmp.0)
-                    .env(CASE, "1")
-                    .env("OMS_ALTERNATE_TASK_ENTRY_ROOT", &tmp.0)
-                    .env("OMS_ROOM_REPO", tmp.0.join("repo"))
-                    .env("TMUX_PANE", "%1")
-                    .env("OMS_ROOM_ID", ROOM)
-                    .env("OMS_PANEL_MAIN_ATTEMPT", MAIN)
-                    .env("OMS_ROOM_PARTICIPANT", MAIN)
-                    .env("OMS_PANEL_OWNER", "codex")
-                    .output()
-                    .unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                assert!(
-                    output.status.success() && stdout.contains("1 passed"),
-                    "stdout:\n{stdout}\nstderr:\n{stderr}"
-                );
-                return;
-            }
-            // This invocation passes the real CLI entry point an exact synthetic Main context.
-            let root = PathBuf::from(std::env::var_os("OMS_ALTERNATE_TASK_ENTRY_ROOT").unwrap());
-            let (spy, host, caller, home) = alternate_fixture_at(&root);
-            write_synthetic_ledger(&spy.repo, 4096);
-            spy.real_events.set(true);
-            let store = Store::open(&spy.repo).unwrap();
-            let tx = store
-                .transaction("panel-provider-sessions", Duration::from_secs(3))
-                .unwrap();
-            spy.load()
-                .launch_codex_alternate(&caller, "second", LeadLaunch::default(), &host, &tx)
-                .unwrap();
-            drop(tx);
-
-            let options = Options::parse(&commands::strings(&[
-                "--orchestrator",
-                "codex",
-                "--lead",
-                "alternate",
-                "--account",
-                "second",
-                "--task",
-                TASK,
-            ]))
-            .unwrap();
-            let mut turns = BTreeSet::new();
-            for _ in 0..2 {
-                reset_alternate_assignment(&spy);
-                let (_, output, _) =
-                    run_with_host(&spy.repo, "codex", &options, &spy, &spy.stop, &host).unwrap();
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&output).unwrap(),
-                    alternate_result("submitted", Some("second".into()))
-                );
-                let writes = spy.mutating_calls();
-                assert_eq!(writes.len(), 3, "{writes:?}");
-                let prompt = &writes[0][5];
-                assert!(prompt.starts_with(crate::native_children::TASK_PREFIX));
-                assert!(prompt.contains("work directly"));
-                assert!(!prompt.contains("Delegate substantive work"));
-                assert!(prompt.contains(&assignment_locator(&spy.repo, ROOM).unwrap()));
-                assert!(prompt.ends_with(literal_tmux_arg(&format!("Task: {TASK}")).as_ref()));
-                assert!(prompt.chars().count() <= CODEX_VISIBLE_PASTE_CHARS);
-                assert!(!prompt.contains(home.to_str().unwrap()));
-                let (_, turn) = prompt.split_once(" Turn ").unwrap();
-                let (turn, _) = turn.split_once(". ").unwrap();
-                assert_eq!(turn.len(), 20);
-                assert_eq!(crate::native_children::request_turn(prompt), Some(turn));
-                assert!(turns.insert(turn.to_owned()));
-                assert_eq!(
-                    writes[1],
-                    [
-                        "tmux",
-                        "paste-buffer",
-                        "-p",
-                        "-d",
-                        "-b",
-                        &writes[0][3],
-                        "-t",
-                        "$1:@5.%5"
-                    ]
-                );
-                assert_eq!(writes[2], ["tmux", "send-keys", "-t", "$1:@5.%5", "Enter"]);
-                assert!(spy.calls_named("select-window").is_empty());
-                assert!(spy.calls_named("select-pane").is_empty());
-                assert_eq!(*spy.room_queries.borrow(), [true; 3]);
-                assert_eq!(spy.event_lists.get(), 1);
-                assert_eq!(spy.assignment_events.get(), 1);
-            }
-            // An explicit --unbound conversation reports its absent task credit
-            // on any Lead, although the alternate is outside typed binding.
-            reset_alternate_assignment(&spy);
-            let unbound = Options::parse(&commands::strings(&[
-                "--orchestrator",
-                "codex",
-                "--lead",
-                "alternate",
-                "--account",
-                "second",
-                "--unbound",
-                "--task",
-                TASK,
-            ]))
-            .unwrap();
-            let (_, output, _) =
-                run_with_host(&spy.repo, "codex", &unbound, &spy, &spy.stop, &host).unwrap();
-            let mut expected = alternate_result("submitted", Some("second".into()));
-            expected["task_binding"] = "unbound".into();
-            expected["task_completion"] = "unconfirmed".into();
-            expected["acceptance"] = "unsupported".into();
-            assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), expected);
-        }
-
-        #[test]
-        fn codex_alternate_assignment_withholds_enter_on_changed_proof() {
-            let (_tmp, spy, host, caller, home) = alternate_fixture();
-            let ledger = write_synthetic_ledger(&spy.repo, 0);
-            let events = spy.repo.join(".oms/lifecycle/events.jsonl");
-            spy.real_events.set(true);
-            let store = Store::open(&spy.repo).unwrap();
-            let tx = store
-                .transaction("panel-provider-sessions", Duration::from_secs(3))
-                .unwrap();
-            let assign = |caller: &AlternateCaller, alias: &str, task: &str| {
-                spy.load()
-                    .assign_codex_alternate(caller, alias, task, &host, &tx)
-            };
-            let early_refusal = |caller, alias, task: &str| {
-                assert!(assign(caller, alias, task).is_err());
-                assert!(spy.mutating_calls().is_empty());
-            };
-            let task = "synthetic literal task";
-            early_refusal(&caller, "second", task);
-            spy.load()
-                .launch_codex_alternate(&caller, "second", LeadLaunch::default(), &host, &tx)
-                .unwrap();
-            reset_alternate_assignment(&spy);
-            early_refusal(&caller, "first", task);
-            early_refusal(&caller, "second", &"x".repeat(CODEX_VISIBLE_PASTE_CHARS));
-            spy.room_successor.set(Some("room-successor"));
-            early_refusal(&caller, "second", task);
-            spy.room_successor.set(None);
-            spy.leads.borrow_mut().push(FakeLead {
-                window: "@6".into(),
-                pane_id: "%6".into(),
-                pid: 2003,
-                active: false,
-                provider: "codex".into(),
-            });
-            spy.alternate_parents
-                .borrow_mut()
-                .insert("%6".into(), ALTERNATE_LEAD_TAG.into());
-            early_refusal(&caller, "second", task);
-            spy.leads.borrow_mut().pop();
-            spy.alternate_parents.borrow_mut().remove("%6");
-            spy.alternate_task_mode.set(true);
-            early_refusal(&caller, "second", task);
-            spy.alternate_task_mode.set(false);
-            spy.leads.borrow_mut()[1].active = true;
-            early_refusal(&caller, "second", task);
-            spy.leads.borrow_mut()[1].active = false;
-            spy.screens
-                .borrow_mut()
-                .insert("%5".into(), format!("{CODEX_DRAFT}{CODEX_STATUS}"));
-            early_refusal(&caller, "second", task);
-            spy.screens.borrow_mut().insert(
-                "%5".into(),
-                format!("› \x1b[2mAn existing dim draft\x1b[0m{CODEX_STATUS}"),
-            );
-            early_refusal(&caller, "second", task);
-            spy.screens.borrow_mut().insert(
-                "%5".into(),
-                format!("• Working (13m 53s • esc to interrupt)\n\n{CODEX_EMPTY}{CODEX_STATUS}"),
-            );
-            spy.alternate_task_cursor.set((2, 2));
-            early_refusal(&caller, "second", task);
-
-            let changed_after_paste = |change: Box<dyn FnOnce(&SpyPanel)>| {
-                reset_alternate_assignment(&spy);
-                spy.task_transition.replace(Some((
-                    "paste-buffer",
-                    Box::new(move |spy| {
-                        spy.task_transition.replace(Some(("list-panes", change)));
-                    }),
-                )));
-                assert!(
-                    assign(&caller, "second", task)
-                        .unwrap_err()
-                        .publication_uncertain
-                );
-                assert_eq!(spy.calls_named("paste-buffer").len(), 1);
-                assert!(spy.calls_named("send-keys").is_empty());
-                assert_eq!(spy.event_lists.get(), 1);
-            };
-            changed_after_paste(Box::new(|spy| {
-                spy.room_successor.set(Some("room-successor"));
-            }));
-            assert_eq!(*spy.room_queries.borrow(), [true; 3]);
-            spy.room_successor.set(None);
-            changed_after_paste(Box::new(|spy| {
-                spy.task_transition.replace(Some((
-                    "alternate-task-capture",
-                    Box::new(|spy| spy.room_closed.set(true)),
-                )));
-            }));
-            assert_eq!(*spy.room_queries.borrow(), [true; 3]);
-            spy.room_closed.set(false);
-            changed_after_paste(Box::new(|spy| {
-                let mut screens = spy.screens.borrow_mut();
-                let screen = screens.get_mut("%5").unwrap();
-                *screen = screen.replace("weekly 48%", "weekly 49%");
-            }));
-            changed_after_paste(Box::new(|spy| {
-                let mut screens = spy.screens.borrow_mut();
-                let screen = screens.get_mut("%5").unwrap();
-                *screen = format!("Earlier output arrived while pasting\n{screen}");
-                let (x, y) = spy.alternate_task_cursor.get();
-                spy.alternate_task_cursor.set((x, y + 1));
-            }));
-            changed_after_paste(Box::new(|spy| {
-                append_lifecycle_row(&spy.repo, &json!({"unrelated": "ledger append"}));
-            }));
-            std::fs::write(&events, &ledger).unwrap();
-            changed_after_paste(Box::new(|spy| {
-                spy.leads.borrow_mut()[1].pid = 2003;
-            }));
-            spy.leads.borrow_mut()[1].pid = 2002;
-            changed_after_paste(Box::new(|spy| spy.alternate_task_command.set("sh")));
-            spy.alternate_task_command.set("codex");
-            changed_after_paste(Box::new(|spy| spy.alternate_locally_marked.set(false)));
-            spy.alternate_locally_marked.set(true);
-            let old = home.with_extension("retired");
-            let (away, replaced) = (old.clone(), home.clone());
-            changed_after_paste(Box::new(move |_| {
-                std::fs::rename(&replaced, &away).unwrap();
-                private_dir(&replaced);
-            }));
-            std::fs::remove_dir(&home).unwrap();
-            std::fs::rename(old, home).unwrap();
-        }
-
-        #[test]
-        fn codex_alternate_launch_focus_and_default_pane_are_distinct() {
-            let (_tmp, spy, host, caller, home) = alternate_fixture();
-            let store = Store::open(&spy.repo).unwrap();
-            let tx = store
-                .transaction("panel-provider-sessions", Duration::from_secs(3))
-                .unwrap();
-            let set_mode = |mode| {
-                spy.event_projection.borrow_mut().as_mut().unwrap()[0]["refs"]
-                    [MAIN_PERMISSIONS_REF] = json!(mode);
-            };
-            set_mode("unknown");
-            let error = spy
-                .load()
-                .launch_codex_alternate(&caller, "second", LeadLaunch::default(), &host, &tx)
-                .unwrap_err();
-            assert_eq!(
-                error.message,
-                "OMS_PANEL_MAIN_PERMISSIONS must be full or native"
-            );
-            assert!(spy.mutating_calls().is_empty());
-            set_mode("native");
-            let output = spy
-                .load()
-                .launch_codex_alternate(
-                    &caller,
-                    "second",
-                    LeadLaunch {
-                        model: Some("vendor/model-x"),
-                        effort: Some("high"),
-                        ..Default::default()
-                    },
-                    &host,
-                    &tx,
-                )
-                .unwrap();
-            assert_eq!(output, alternate_result("started", Some("second".into())));
-            let spawn = spy.calls_named("new-window");
-            let spawn = &spawn[0];
-            assert!(
-                spawn
-                    .windows(2)
-                    .any(|args| args == ["-F", ALTERNATE_SPAWN_FORMAT])
-            );
-            assert!(spawn.windows(2).any(|args| args == ["-t", "$1:"]));
-            for scrub in [
-                "CODEX_HOME",
-                "OPENAI_BASE_URL",
-                "OMS_AGENT",
-                "TMUX",
-                "TMUX_PANE",
-            ] {
-                assert!(spawn.windows(2).any(|args| args == ["-u", scrub]));
-            }
-            assert!(spawn.contains(&format!("CODEX_HOME={}", home.display())));
-            assert_eq!(
-                spawn[spawn.len() - 5..],
-                [
-                    "codex",
-                    "--model",
-                    "vendor/model-x",
-                    "-c",
-                    "model_reasoning_effort=\"high\"",
-                ]
-            );
-            assert!(spawn.contains(&"OMS_HARNESS_CHILD=1".to_owned()));
-            assert!(spawn.contains(&"OMS_HARNESS_DELEGATE_DEPTH=1".to_owned()));
-            assert!(spy.calls_named("rename-window").is_empty());
-            assert_eq!(
-                spy.calls_named("set-option"),
-                [[
-                    "tmux",
-                    "set-option",
-                    "-p",
-                    "-t",
-                    "$1:@5.%5",
-                    "@oms_provider_parent",
-                    ALTERNATE_LEAD_TAG,
-                    ";",
-                    "set-option",
-                    "-w",
-                    "-t",
-                    "$1:@5.%5",
-                    "@oms_provider_session",
-                    "codex",
-                ]]
-            );
-            assert_eq!(spy.load().connected(), json!(["codex"]));
-
-            let bind_dir = host
-                .state_home
-                .join("oh-my-setting/panel-control")
-                .join(account_binding::path_digest(&spy.repo))
-                .join("account-bindings");
-            let receipt = std::fs::read_dir(bind_dir)
-                .unwrap()
-                .map(|f| f.unwrap().path())
-                .find(|p| {
-                    p.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with("orchestrator-alternate-")
-                })
-                .unwrap();
-            assert_eq!(
-                std::fs::metadata(&receipt).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            let body = std::fs::read_to_string(receipt).unwrap();
-            assert!(!body.contains(home.to_str().unwrap()));
-            let binding: Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(binding["alternate_lead"]["window"], "@5");
-            assert_eq!(binding["alternate_lead"]["main_pane"], "%1");
-            assert_eq!(binding["alternate_lead"]["main_birth"], "main");
-            assert_eq!(binding["room"], ROOM);
-            assert_eq!(binding["main_attempt"], MAIN);
-            assert_eq!(binding["session"]["session"], "$1");
-            assert_eq!(binding["pane_id"], "%5");
-            assert_eq!(binding["pid"], 2002);
-            assert_eq!(binding["birth"], "alternate");
-
-            spy.event_projection.replace(None);
-            spy.event_lists.set(0);
-            spy.room_queries.borrow_mut().clear();
-            spy.calls.borrow_mut().clear();
-            assert_eq!(
-                spy.load()
-                    .focus_codex_alternate(&caller, &host, &tx)
-                    .unwrap(),
-                alternate_result("focused", Some("second".into()))
-            );
-            assert_eq!(*spy.room_queries.borrow(), [true]);
-            assert_eq!(spy.event_lists.get(), 0);
-            assert_eq!(
-                spy.calls
-                    .borrow()
-                    .iter()
-                    .map(|call| call[1].as_str())
-                    .collect::<Vec<_>>(),
-                [
-                    "list-panes",
-                    "display-message",
-                    "list-panes",
-                    "display-message",
-                    "display-message",
-                    "select-pane"
-                ]
-            );
-            assert_eq!(
-                spy.calls_named("select-pane"),
-                [[
-                    "tmux",
-                    "select-pane",
-                    "-t",
-                    "$1:@5.%5",
-                    ";",
-                    "select-window",
-                    "-t",
-                    "$1:@5"
-                ]]
-            );
-            spy.calls.borrow_mut().clear();
-            spy.load().focus("codex").unwrap();
-            assert_eq!(
-                spy.calls_named("select-window"),
-                [["tmux", "select-window", "-t", "$1:@4"]]
-            );
-            assert_eq!(
-                spy.calls_named("select-pane"),
-                [["tmux", "select-pane", "-t", "%4"]]
-            );
-
-            spy.leads.borrow_mut().retain(|lead| lead.pane_id != "%4");
-            spy.calls.borrow_mut().clear();
-            for account in [Some("second"), None] {
-                assert!(
-                    spy.load()
-                        .execute_with_host("codex", account, None, &host)
-                        .is_err()
-                );
-            }
-            assert!(spy.calls_named("new-window").is_empty());
-            spy.spawn_pid.set(2003);
-            let primary = spy
-                .load()
-                .execute_with_host("codex", Some("first"), None, &host)
-                .unwrap();
-            assert_eq!(primary["status"], "started");
-            assert!(primary.get("lead").is_none());
-            assert_eq!(spy.load().leads["codex"].id, "%6");
-
-            spy.leads.borrow_mut().retain(|lead| lead.pane_id != "%6");
-            spy.leads.borrow_mut()[0].active = true;
-            spy.calls.borrow_mut().clear();
-            for provider in ["", "invalid"] {
-                spy.leads.borrow_mut()[0].provider = provider.into();
-                let error = spy
-                    .load()
-                    .execute_with_host("codex", Some("first"), None, &host)
-                    .unwrap_err();
-                assert_eq!(
-                    error.message,
-                    "provider already has a live pane in this panel"
-                );
-            }
-            assert!(spy.calls_named("new-window").is_empty());
-
-            spy.dead_panes.borrow_mut().insert("%5".into());
-            let primary = spy
-                .load()
-                .execute_with_host("codex", Some("second"), None, &host)
-                .unwrap();
-            assert_eq!(primary["status"], "started");
-            assert_eq!(primary["account"], "second");
-            assert_eq!(spy.load().leads["codex"].id, "%7");
-        }
-
-        #[test]
-        fn codex_alternate_refuses_conflicting_scope_accounts_and_generations() {
-            let (tmp, spy, mut host, mut caller, home) = alternate_fixture();
-            let store = Store::open(&spy.repo).unwrap();
-            let tx = store
-                .transaction("panel-provider-sessions", Duration::from_secs(3))
-                .unwrap();
-            let refuse_launch = |caller: &AlternateCaller, host: &FakeHost, alias| {
-                spy.calls.borrow_mut().clear();
-                assert!(
-                    spy.load()
-                        .launch_codex_alternate(caller, alias, LeadLaunch::default(), host, &tx)
-                        .is_err()
-                );
-                assert!(spy.mutating_calls().is_empty());
-            };
-            refuse_launch(&caller, &host, "first");
-            refuse_launch(&caller, &host, "unknown");
-            caller.campaign = true;
-            refuse_launch(&caller, &host, "second");
-            caller.campaign = false;
-            caller.owner = "claude".into();
-            refuse_launch(&caller, &host, "second");
-            caller.owner = "codex".into();
-            spy.codex_chat_marks.borrow_mut().remove("%4");
-            refuse_launch(&caller, &host, "second");
-            spy.codex_chat_marks
-                .borrow_mut()
-                .insert("%4".into(), "1".into());
-            host.env_set.insert("OPENAI_BASE_URL".into());
-            refuse_launch(&caller, &host, "second");
-            host.env_set.clear();
-            spy.room_successor.set(Some("new-room"));
-            refuse_launch(&caller, &host, "second");
-            spy.room_successor.set(None);
-
-            spy.load()
-                .launch_codex_alternate(&caller, "second", LeadLaunch::default(), &host, &tx)
-                .unwrap();
-            refuse_launch(&caller, &host, "second");
-            let refuse_focus = |host: &FakeHost| {
-                spy.calls.borrow_mut().clear();
-                assert!(
-                    spy.load()
-                        .focus_codex_alternate(&caller, host, &tx)
-                        .is_err()
-                );
-                assert!(spy.mutating_calls().is_empty());
-                assert!(spy.calls_named("select-pane").is_empty());
-                assert!(spy.calls_named("select-window").is_empty());
-            };
-            spy.alternate_locally_marked.set(false);
-            refuse_focus(&host);
-            spy.alternate_locally_marked.set(true);
-            spy.room_closed.set(true);
-            refuse_focus(&host);
-            spy.room_closed.set(false);
-            for pid in [spy.main_pid, 2001, 2002] {
-                host.reused_pid.set(Some(pid));
-                refuse_focus(&host);
-            }
-            host.reused_pid.set(None);
-            let moved_home = tmp.0.join("moved-home");
-            std::fs::rename(&home, &moved_home).unwrap();
-            private_dir(&home);
-            refuse_focus(&host);
-            std::fs::remove_dir(&home).unwrap();
-            std::fs::rename(&moved_home, &home).unwrap();
-            spy.leads.borrow_mut()[1].window = "@8".into();
-            refuse_focus(&host);
-            spy.leads.borrow_mut()[1].window = "@5".into();
-            spy.leads.borrow_mut()[1].provider = "claude".into();
-            refuse_focus(&host);
-            spy.leads.borrow_mut()[1].provider = "codex".into();
-            spy.leads.borrow_mut().push(FakeLead {
-                window: "@9".into(),
-                pane_id: "%9".into(),
-                pid: 2003,
-                active: false,
-                provider: "codex".into(),
-            });
-            spy.alternate_parents
-                .borrow_mut()
-                .insert("%9".into(), ALTERNATE_LEAD_TAG.into());
-            refuse_focus(&host);
-            spy.leads.borrow_mut().pop();
-            spy.alternate_parents.borrow_mut().remove("%5");
-            spy.leads.borrow_mut()[1].provider.clear();
-            refuse_focus(&host);
-        }
-
-        #[test]
-        fn codex_alternate_launch_rolls_back_only_the_new_pane_generation() {
-            let (_tmp, spy, host, caller, _) = alternate_fixture();
-            let store = Store::open(&spy.repo).unwrap();
-            let tx = store
-                .transaction("panel-provider-sessions", Duration::from_secs(3))
-                .unwrap();
-            spy.fail_parent_tag.set(true);
-            assert!(
-                spy.load()
-                    .launch_codex_alternate(&caller, "second", LeadLaunch::default(), &host, &tx)
-                    .is_err()
-            );
-            assert_eq!(
-                spy.calls_named("kill-pane"),
-                [["tmux", "kill-pane", "-t", "$1:@5.%5"]]
-            );
-            assert_eq!(spy.load().leads["codex"].id, "%4");
-
-            spy.calls.borrow_mut().clear();
-            spy.fail_parent_tag.set(false);
-            spy.task_transition.replace(Some((
-                "new-window",
-                Box::new(|spy| {
-                    spy.leads.borrow_mut().last_mut().unwrap().window = "@99".into();
-                }),
-            )));
-            let error = spy
-                .load()
-                .launch_codex_alternate(&caller, "second", LeadLaunch::default(), &host, &tx)
-                .unwrap_err();
-            assert!(error.message.contains("could not be safely rolled back"));
-            assert!(error.message.contains("may still exist"));
-            assert!(error.publication_uncertain);
-            assert!(spy.calls_named("set-option").is_empty());
-            assert!(spy.calls_named("kill-pane").is_empty());
-        }
-
-        #[test]
-        fn codex_alternate_reopens_with_a_retained_dead_pane() {
-            let (_tmp, spy, host, caller, _) = alternate_fixture();
-            let store = Store::open(&spy.repo).unwrap();
-            let tx = store
-                .transaction("panel-provider-sessions", Duration::from_secs(3))
-                .unwrap();
-            spy.load()
-                .launch_codex_alternate(&caller, "second", LeadLaunch::default(), &host, &tx)
-                .unwrap();
-
-            spy.leads.borrow_mut()[1].active = true;
-            spy.dead_panes.borrow_mut().insert("%5".into());
-            spy.calls.borrow_mut().clear();
-            let error = spy
-                .load()
-                .focus_codex_alternate(&caller, &host, &tx)
-                .unwrap_err();
-            assert!(error.message.contains("not connected"), "{error}");
-            assert!(spy.calls_named("select-pane").is_empty());
-
-            spy.spawn_pid.set(2003);
-            spy.load()
-                .launch_codex_alternate(&caller, "second", LeadLaunch::default(), &host, &tx)
-                .unwrap();
-            spy.load()
-                .focus_codex_alternate(&caller, &host, &tx)
-                .unwrap();
-            assert_eq!(&spy.calls_named("select-pane")[0][3], "$1:@6.%6");
-
-            spy.leads.borrow_mut()[1].window = "@6".into();
-            spy.calls.borrow_mut().clear();
-            assert!(
-                spy.load()
-                    .focus_codex_alternate(&caller, &host, &tx)
-                    .is_err()
-            );
-            assert!(spy.calls_named("select-pane").is_empty());
-            assert!(spy.calls_named("kill-pane").is_empty());
-        }
-
-        #[test]
-        fn codex_alternate_unverified_spawn_preserves_potential_new_pane() {
-            let (_tmp, spy, host, caller, _) = alternate_fixture();
-            let store = Store::open(&spy.repo).unwrap();
-            let tx = store
-                .transaction("panel-provider-sessions", Duration::from_secs(3))
-                .unwrap();
-            spy.leads.borrow_mut().push(FakeLead {
-                window: "@9".into(),
-                pane_id: "%9".into(),
-                pid: 2003,
-                active: false,
-                provider: String::new(),
-            });
-            spy.dead_panes.borrow_mut().insert("%9".into());
-            for reply in [
-                out("malformed"),
-                out("%5\tnot-a-pid\t@5\t$1"),
-                out("%5\t+2002\t@5\t$1"),
-                out("%5\t2001\t@5\t$1"),
-                out("%5\t2004\t@5\t$1"),
-                out("%5\t2002\t@5\t$2"),
-                out("%9\t2002\t@5\t$1"),
-                out("%5\t2002\t@9\t$1"),
-                CommandOutput {
-                    output_complete: false,
-                    ..out("")
-                },
-            ] {
-                spy.alternate_spawn_reply.replace(Some(reply));
-                spy.calls.borrow_mut().clear();
-                let error = spy
-                    .load()
-                    .launch_codex_alternate(&caller, "second", LeadLaunch::default(), &host, &tx)
-                    .unwrap_err();
-                assert!(
-                    error.message.contains("pane may have been created"),
-                    "{error}"
-                );
-                assert!(error.publication_uncertain);
-                assert_eq!(spy.calls_named("new-window").len(), 1);
-                assert!(spy.calls_named("kill-pane").is_empty());
-                assert!(spy.calls_named("set-option").is_empty());
-                let mut leads = spy.leads.borrow_mut();
-                assert_eq!(leads.len(), 3);
-                assert_eq!(leads.pop().unwrap().provider, "");
-                spy.next_pane.set(5);
-                spy.next_window.set(5);
-            }
-
-            spy.leads.borrow_mut()[1].pane_id = "invalid".into();
-            spy.calls.borrow_mut().clear();
-            let panel = spy.load();
-            assert_eq!(panel.connected(), json!(["codex"]));
-            let error = panel
-                .launch_codex_alternate(&caller, "second", LeadLaunch::default(), &host, &tx)
-                .unwrap_err();
-            assert!(error.message.contains("pane census"), "{error}");
-            assert!(!error.publication_uncertain);
-            assert!(spy.calls_named("new-window").is_empty());
         }
 
         #[test]
@@ -12880,6 +11361,26 @@ pub(crate) mod tests {
                 );
                 assert!(spy.mutating_calls().is_empty(), "{provider}/{acct}");
             }
+
+            // A retained alternate pane without a binding is never a free primary slot.
+            spy.leads.borrow_mut().push(FakeLead {
+                window: "@5".into(),
+                pane_id: "%5".into(),
+                pid: 2001,
+                active: false,
+                provider: "codex".into(),
+            });
+            spy.alternate_parents
+                .borrow_mut()
+                .insert("%5".into(), ALTERNATE_LEAD_TAG.into());
+            let error = spy
+                .load()
+                .execute_with_host("codex", Some("acct-a"), None, &host)
+                .unwrap_err();
+            assert!(error.message.contains("already has a live pane"), "{error}");
+            assert!(spy.mutating_calls().is_empty());
+            spy.alternate_parents.borrow_mut().clear();
+            spy.leads.borrow_mut().clear();
 
             // Explicitly pinned models still require account-specific catalog evidence.
             assert!(
@@ -13495,7 +11996,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn codex_primary_task_uses_alternate_prompt_under_cap_and_preserves_guards() {
+        fn codex_primary_task_uses_short_prompt_under_cap_and_preserves_guards() {
             let (_tmp, spy, host, codex_a) = primary_codex_fixture("orch-primary-codex-short");
             let task = "inspect crate";
             let submitted = spy
@@ -14261,7 +12762,7 @@ pub(crate) mod tests {
             assert_eq!(spy.calls_named("paste-buffer").len(), 1);
             assert!(spy.calls_named("send-keys").is_empty());
 
-            // Alternate Codex composer rejects collapsed placeholder and paste_and_submit withholds Enter.
+            // Main swap must also reject a collapsed Codex draft.
             let composer = super::super::CodexComposer {
                 command: "codex".into(),
                 cursor_x: 31,
@@ -14270,36 +12771,6 @@ pub(crate) mod tests {
             };
             assert!(!composer.ready());
             assert!(!composer.exact_draft("short task"));
-
-            let (_alt_tmp, alt_spy, alt_host, caller, _home) = alternate_fixture();
-            write_synthetic_ledger(&alt_spy.repo, 0);
-            alt_spy.real_events.set(true);
-            let store = Store::open(&alt_spy.repo).unwrap();
-            let tx = store
-                .transaction("panel-provider-sessions", Duration::from_secs(3))
-                .unwrap();
-            alt_spy
-                .load()
-                .launch_codex_alternate(&caller, "second", LeadLaunch::default(), &alt_host, &tx)
-                .unwrap();
-            reset_alternate_assignment(&alt_spy);
-            alt_spy.task_transition.replace(Some((
-                "paste-buffer",
-                Box::new(move |spy| {
-                    spy.screens
-                        .borrow_mut()
-                        .insert("%5".into(), collapsed_screen);
-                    spy.alternate_task_cursor.set((31, 0));
-                }),
-            )));
-            let err = alt_spy
-                .load()
-                .assign_codex_alternate(&caller, "second", "short task", &alt_host, &tx)
-                .unwrap_err();
-            assert!(err.publication_uncertain);
-            assert!(err.message.contains("Enter was withheld after pasting"));
-            assert_eq!(alt_spy.calls_named("paste-buffer").len(), 1);
-            assert!(alt_spy.calls_named("send-keys").is_empty());
         }
 
         #[test]

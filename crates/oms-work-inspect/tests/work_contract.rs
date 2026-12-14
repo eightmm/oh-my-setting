@@ -26,6 +26,18 @@ fn status_fixture(done: u64, cancelled: u64, unfinished: u64) -> Value {
 #[test]
 fn task_status_snapshot_contract() {
     use oms_work_inspect::task_status_snapshot;
+    let constraint = "forbidden_paths: secrets/";
+    for prefix in [
+        "- ",
+        "- 2026-12-14T00:00:00Z [user] ",
+        "- 2026-12-14T00:00:00Z [agent[1]] ",
+        "2026-12-14T00:00:00Z [user] ",
+    ] {
+        assert_eq!(
+            oms_work_inspect::task_constraint(&format!("{prefix}{constraint}")),
+            constraint
+        );
+    }
     let valid = json!({"schema": 1, "present": true, "status": "future-status",
         "verification": "future-verification", "stale": false, "extension": [42, "한글"]});
     let raw = bytes(&valid);

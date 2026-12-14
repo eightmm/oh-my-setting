@@ -1,11 +1,13 @@
 //! Advisory edits guard. Scope matching is the shared bounded Bash-compatible
 //! matcher, and commits since `begin` remain part of the changed path set.
 use crate::{Context, Error, Output, Result, cli::Options, digest, git::Git, require, storage};
+use oms_command_task::packet;
 use oms_contract_markdown::scope;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+
 fn normalize(p: &str) -> Result<String> {
     scope::normalize(p).map_err(|e| Error::new(2, e.to_string()))
 }
@@ -74,10 +76,20 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             let mut denied = o.all("deny");
             if o.has("from-task") {
                 let state_repo = c.state(&repo)?;
-                let raw = storage::read(&state_repo, Path::new(".oms/agent-task.md"), true)?;
-                let section = oms_command_task::packet::section(&raw, "Constraints");
-                let parsed =
-                    oms_contract_markdown::parse_scope(String::from_utf8_lossy(&section).lines());
+                let raw = match storage::read_optional(
+                    &state_repo,
+                    oms_work_inspect::CURRENT_TASK_PATH,
+                    storage::MAX,
+                )? {
+                    Some(packet) => packet,
+                    None => storage::read(&state_repo, Path::new(".oms/agent-task.md"), true)?,
+                };
+                let section = packet::section(&raw, "Constraints");
+                let parsed = oms_contract_markdown::parse_scope(
+                    String::from_utf8_lossy(&section)
+                        .lines()
+                        .map(oms_work_inspect::task_constraint),
+                );
                 allowed.extend(parsed.allowed);
                 denied.extend(parsed.forbidden);
             }
@@ -133,7 +145,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
             if !raw.is_empty() {
                 if let Ok(pid) = first("pid").parse::<i64>() {
                     if !oms_command_operations::lock::pid_alive(pid) {
-                        tag = format!(" STALE (owner pid {pid} dead; run: change-guard.sh end)");
+                        tag = format!(" STALE (owner pid {pid} dead; run: oms change-guard end)");
                     }
                 } else if let Ok(started) = first("started").parse::<u64>() {
                     let ttl = std::env::var("OMS_GUARD_TTL")
@@ -143,7 +155,7 @@ pub(crate) fn execute(c: &Context<'_>, o: &Options) -> Result<Output> {
                     let age = crate::timestamp().saturating_sub(started);
                     if age > ttl {
                         tag = format!(
-                            " STALE (began {}h ago > ttl {ttl}s; run: change-guard.sh end)",
+                            " STALE (began {}h ago > ttl {ttl}s; run: oms change-guard end)",
                             age / 3600
                         );
                     }

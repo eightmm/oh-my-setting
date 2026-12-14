@@ -12,7 +12,7 @@
 #   for a critical path; prints nothing and returns 1 otherwise.
 oms_critical_path_reason() {
   case "$1" in
-    .github/workflows/*|scripts/check.sh|scripts/graph.sh|\
+    .github/workflows/*|scripts/check.sh|crates/oms-command-graph/*|\
     scripts/lib/critical-paths.sh)
       printf 'selector-boundary:%s\n' "$1"
       return 0
@@ -22,11 +22,7 @@ oms_critical_path_reason() {
       return 0
       ;;
     custom-skills/*.md|templates/*.md) return 1 ;;
-    install.sh|scripts/install*|scripts/uninstall*|scripts/update*|scripts/link.sh|scripts/unlink.sh|\
-    scripts/repair*|scripts/doctor.sh|\
-    scripts/land.sh|scripts/patch-admit.sh|scripts/pre-push-check.sh|\
-    scripts/lib/platform.sh|scripts/lib/*lock*|\
-    scripts/*hook*|scripts/*guard*|scripts/*permission*|scripts/*sandbox*|\
+    install.sh|scripts/*|\
     Cargo.toml|Cargo.lock|rust-toolchain.toml|crates/oms/*|crates/oms-bootstrap/*|\
     crates/oms-command-hooks/*|crates/oms-command-lifecycle/*|\
     crates/oms-command-landing/*|crates/oms-scrub/*|\

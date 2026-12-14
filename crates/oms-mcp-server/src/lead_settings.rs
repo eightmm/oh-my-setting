@@ -3,7 +3,7 @@
 use super::{Conversation, INVALID};
 use crate::panel::PanelResult;
 use crate::{Server, peer::valid_lead_route, storage::hash, value::Value};
-use oms_command_agent_role::native_model::{EFFORTS, agy_selector, fixed_effort_model};
+use oms_command_operations::native_model::{EFFORTS, agy_selector, fixed_effort_model};
 use std::collections::BTreeMap;
 use std::path::Path;
 

@@ -97,7 +97,7 @@ fn lead_session(id: &str) -> bool {
 }
 
 pub(crate) fn valid_lead_route(provider: &str, model: &str, effort: Option<&str>) -> bool {
-    use oms_command_agent_role::native_model;
+    use oms_command_operations::native_model;
     let native = match provider {
         "codex" | "claude" => provider,
         "agy" | "antigravity" => "antigravity",

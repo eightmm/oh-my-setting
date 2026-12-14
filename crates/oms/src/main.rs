@@ -883,12 +883,14 @@ fn write_stdout(bytes: &[u8]) {
     }
 }
 fn wants_usage_hint(tool: &str) -> bool {
-    registry::is_public(OsStr::new(tool)) && !matches!(tool, "panel" | "harness")
+    (registry::is_public(OsStr::new(tool)) || registry::spelling(tool) != tool)
+        && !matches!(tool, "panel" | "harness")
 }
 
 fn command_exit(tool: &str, (code, output, mut error): (i32, Vec<u8>, Vec<u8>)) -> ! {
     use std::io::Write;
     if code == 2 && wants_usage_hint(tool) {
+        let tool = registry::spelling(tool);
         let hint = format!("hint: run `oms {tool} --help` for usage\n");
         if !error.ends_with(hint.as_bytes()) {
             error.extend_from_slice(hint.as_bytes());
@@ -898,8 +900,6 @@ fn command_exit(tool: &str, (code, output, mut error): (i32, Vec<u8>, Vec<u8>)) 
     {
         std::process::exit(1);
     }
-    // Ownership was decided before execution. In particular, an action's 75
-    // is a final status, never permission to retry it through the legacy path.
     std::process::exit(code);
 }
 fn caller_cwd(tool: &str) -> PathBuf {
@@ -922,7 +922,12 @@ fn streaming_command_exit(
 ) -> ! {
     if code == 2
         && wants_usage_hint(tool)
-        && writeln!(stderr, "hint: run `oms {tool} --help` for usage").is_err()
+        && writeln!(
+            stderr,
+            "hint: run `oms {} --help` for usage",
+            registry::spelling(tool)
+        )
+        .is_err()
     {
         std::process::exit(1);
     }
@@ -1514,33 +1519,15 @@ impl oms_bootstrap::CommandAdapter for NativeAdapter {
     }
 }
 
-fn normalize_tool(arg: &OsStr) -> Option<&str> {
-    let s = arg.to_str()?;
-    if s == "slurm-lint.sh" {
-        Some("slurm-lint")
-    } else if s == "oms-mcp-server" {
-        Some("mcp-server")
-    } else if let Some(stem) = s.strip_suffix(".sh")
-        && oms_command_hooks::HOOKS.contains(&stem)
-    {
-        Some(stem)
-    } else {
-        Some(s)
-    }
+fn owns_invocation(argv: &[OsString]) -> bool {
+    registry::owns(argv)
+        || registry::resolve(argv).is_some_and(|(tool, args)| owns_service(tool, args))
 }
 
-fn owns_invocation(argv: &[OsString]) -> bool {
-    if registry::owns(argv) {
-        return true;
-    }
-    let Some(tool) = argv.first().and_then(|v| normalize_tool(v)) else {
-        return false;
-    };
-    let local = &argv[1..];
+fn owns_service(tool: &str, local: &[OsString]) -> bool {
     match tool {
         "runtime" | "mcp-server" | "agent-supervisor" | "hud" => true,
         "artifact-index" => oms_command_telemetry::owns(local),
-        "agent-role" => oms_command_agent_role::owns(local),
         "input" => oms_command_input::owns(local),
         "agent-events" => {
             oms_command_operations::owns_events(local) || oms_command_attempt_bundle::owns(local)
@@ -1642,12 +1629,6 @@ fn prepare_frontdoor(argv: &[OsString]) -> (Vec<OsString>, PathBuf) {
                 .unwrap_or_else(|err| frontdoor_error(err))
                 .to_vec();
             (native_args, source)
-        }
-        oms_bootstrap::Route::Legacy { .. } => {
-            let _ = prepared
-                .into_legacy()
-                .unwrap_or_else(|err| frontdoor_error(err));
-            std::process::exit(75);
         }
     }
 }
@@ -2018,7 +1999,6 @@ fn dispatch_owned(
             ),
             Err(e) => err_output(e),
         },
-        "agent-role" => oms_command_agent_role::run_with_source(local, &cwd, source, interrupted),
         "agent-memory" => oms_command_memory::run_with_source(local, &cwd, source, interrupted),
         "slurm-lint" => oms_command_slurm_lint::run_with_source(local, &cwd, source, interrupted),
         "journal" => {
@@ -2299,13 +2279,8 @@ fn main() {
         }
         std::process::exit(code);
     }
-    if let Some(tool) = argv
-        .first()
-        .and_then(|v| normalize_tool(v))
-        .filter(|t| *t != "runtime")
-        .map(str::to_owned)
-    {
-        if !owns_invocation(&argv) {
+    if let Some((tool, local)) = registry::resolve(&argv).filter(|(name, _)| *name != "runtime") {
+        if !owns_service(tool, local) {
             if select {
                 std::process::exit(75);
             }
@@ -2317,8 +2292,8 @@ fn main() {
                 return;
             }
             dispatch_owned(
-                &tool,
-                &argv[1..],
+                tool,
+                local,
                 source_root.as_deref(),
                 &interrupted,
                 #[cfg(target_os = "linux")]

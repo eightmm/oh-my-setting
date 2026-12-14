@@ -571,6 +571,47 @@ pub(crate) fn dry(args: &Args, tool: &str) -> bool {
     };
     args.has("dry-run") || std::env::var_os(variable).is_some_and(|v| v == "1")
 }
+/// Gate overrides must resolve outside the canonical checkout under review.
+pub(crate) fn role_profile(
+    repo: &Path,
+    name: &str,
+    context: &Context<'_>,
+    gate: bool,
+) -> Result<Vec<u8>> {
+    crate::check(context.interrupted)?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return fail("invalid role profile name");
+    }
+    let global = std::env::var_os("OH_MY_SETTING_ROLES_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|v| repo.join(v))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|v| PathBuf::from(v).join(".oh-my-setting/local/roles"))
+        });
+    let filename = format!("{name}.md");
+    let project = repo.join(".oms/roles").join(&filename);
+    if !gate && project.is_file() {
+        return storage::file(&project.canonicalize()?);
+    }
+    if let Some(path) = global
+        .map(|dir| dir.join(&filename))
+        .filter(|p| p.is_file())
+    {
+        let resolved = path.canonicalize()?;
+        if gate && (path.starts_with(repo) || resolved.starts_with(repo)) {
+            return fail("gate role override must be outside the reviewed checkout");
+        }
+        return storage::file(&resolved);
+    }
+    storage::read(context.source, &Path::new("roles").join(filename), false)
+}
+
 pub(crate) fn prompt(
     tool: &str,
     args: &Args,
@@ -618,21 +659,12 @@ pub(crate) fn prompt(
     }
     let role = args.value("strategy", args.get("role"));
     if !role.is_empty() && !args.has("no-strategy") {
-        let (code, bytes, _) = oms_command_agent_role::run_with_source(
-            &[
-                "show".into(),
-                "--name".into(),
-                role.into(),
-                "--repo".into(),
-                repo.as_os_str().into(),
-            ],
+        let bytes = role_profile(
             repo,
-            context.source,
-            context.interrupted,
-        );
-        if code != 0 {
-            return fail("role profile could not be resolved");
-        }
+            role,
+            context,
+            args.has("gate") || args.has("security-audit"),
+        )?;
         body.push_layer("contract", &String::from_utf8_lossy(&bytes));
         body.push('\n');
     }

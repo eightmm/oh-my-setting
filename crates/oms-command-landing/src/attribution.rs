@@ -170,9 +170,6 @@ pub(crate) fn blame(c: &Context<'_>, o: &Options) -> Result<Output> {
         Ok(Output::text(out))
     }
 }
-pub fn author_kinds(rows: &[V]) -> BTreeSet<String> {
-    rows.iter().map(|r| string(r, "author_kind")).collect()
-}
 
 pub fn record_commits(
     state: &Path,

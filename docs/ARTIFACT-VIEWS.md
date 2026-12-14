@@ -1,14 +1,14 @@
 # Offline artifact views
 
-`oms artifact-view` turns recorded experiment results into one self-contained
+`oms run report` turns recorded experiment results into one self-contained
 HTML file. Open it locally to filter cases, compare numeric parameters and
 metrics, inspect retained outputs, record judgments, and write a research
 decision. It does not start a web server or request remote resources.
 
 ```bash
-oms artifact-view --repo . build --input results.json
-oms artifact-view --repo . capsules capsule-a capsule-b --title 'Docking comparison'
-oms artifact-view --repo . list
+oms run report --repo . build --input results.json
+oms run report --repo . capsules capsule-a capsule-b --title 'Docking comparison'
+oms run report --repo . list
 ```
 
 The JSON response identifies the HTML path, its SHA-256, the source digest, and
@@ -85,7 +85,7 @@ To enable molecular rendering, pass a local copy of
 [3Dmol.js](https://3dmol.org/doc/index.html):
 
 ```bash
-oms artifact-view --repo . build --input results.json \
+oms run report --repo . build --input results.json \
   --molecule-js vendor/3Dmol-min.js --output reports/poses.html
 ```
 
@@ -124,8 +124,8 @@ exporting a batch does not remove any annotation. Import each downloaded file
 explicitly to make those browser choices durable OMS records:
 
 ```bash
-oms artifact-view --repo . import-events view-feedback.json
-oms artifact-view --repo . events --view view-SOURCE_DIGEST_PREFIX
+oms run report --repo . import-events view-feedback.json
+oms run report --repo . events --view view-SOURCE_DIGEST_PREFIX
 ```
 
 Imports must identify a view registered in this repository and its exact source
@@ -148,7 +148,7 @@ artifact bytes to 12 MiB, and the final HTML to 24 MiB.
 
 ## Remote result snapshots
 
-`oms artifact-view remote` is currently unavailable in the native command.
+`oms run report remote` is currently unavailable in the native command.
 It refuses before any SSH call because the bounded remote reader that refuses
 symlinks has not been connected. The former SSH/Python implementation is retired;
 the separate runtime SSH collector does not enable this subcommand. See the

@@ -111,8 +111,7 @@ fn strip_repo_eq_prefix(arg: &OsStr) -> Option<OsString> {
     }
 }
 
-/// Normalize leading `--repo PATH <cmd> ...` or `--repo=PATH <cmd> ...` into `<cmd> --repo PATH ...`,
-/// matching `scripts/journal.sh:7-24`.
+/// Normalize leading `--repo PATH <cmd> ...` or `--repo=PATH <cmd> ...` into `<cmd> --repo PATH ...`.
 pub fn normalize_leading_repo(raw_args: &[OsString]) -> Result<Vec<OsString>, String> {
     if raw_args.len() >= 2 && raw_args[0] == OsStr::new("--repo") {
         let repo_val = raw_args[1].clone();

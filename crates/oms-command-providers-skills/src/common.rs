@@ -410,10 +410,6 @@ pub(crate) fn lock(path: &Path) -> Result<oms_lock::Guard> {
         message: "cannot acquire transaction lock".into(),
     })
 }
-pub(crate) fn write(path: &Path, bytes: &[u8], preserve: bool) -> Result<()> {
-    let _guard = lock(path)?;
-    write_locked(path, bytes, preserve, None)
-}
 pub(crate) fn write_locked(
     path: &Path,
     bytes: &[u8],

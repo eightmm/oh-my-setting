@@ -138,11 +138,10 @@ you hold the question; none starts, retries, kills, or merges anything.
 | How deep should the review be? | `oms peer-review advise [--base REF]` | `none`, `single`, `gate+security` or `council`, with reasons. |
 | Is something looping? | `oms fail-ledger list --stalls` | Repeated or alternating failures and no-evidence goal-drive runs, or `stalls: none`. |
 | Where did tokens go? | `oms artifact-index telemetry --by role` | Per role: calls, reported tokens, cache share, admitted patches, tokens on unadmitted ones. |
-| How big are injected prompts? | `oms project-doctor --prompts` | Words and bytes per shipped prompt file, whether it loads every session, repeated sentences. |
+| How big are injected prompts? | `oms project doctor --prompts` | Words and bytes per shipped prompt file, whether it loads every session, repeated sentences. |
 | Is the prompt prefix cache-stable? | `bash scripts/check.sh invariants` (source checkout) | Fails with `file:line` on a timestamp, temp path or unordered listing in injected text. |
-| What do always-loaded rules cost here? | `oms project-doctor --budget` | Bytes, words, lines of loaded instruction files per provider. |
-| What does a role preset select? | `oms agent-role surface --json` | `read_only` and `writes` describe access defaults. Role descriptions in `roles/` specify the expected response. |
-| Is the contract's evidence there? | `oms project-doctor --contract .` | Missing referenced files and each criterion's evidence status. |
+| What do always-loaded rules cost here? | `oms project doctor --budget` | Bytes, words, lines of loaded instruction files per provider. |
+| Is the contract's evidence there? | `oms project doctor --contract .` | Missing referenced files and each criterion's evidence status. |
 | How exposed are the provider CLIs? | `oms doctor --security` | ok/warn/info rows for bypass modes, blanket allows, sandbox switches. |
 | Could this host sandbox? | `oms doctor --sandbox` | Per-mechanism availability (bwrap, namespaces, AppArmor, Landlock). |
 | What does each provider support? | `oms doctor --providers` | Provider by function matrix, marked fixture or live. |

@@ -52,9 +52,9 @@ test('parseDashboard accepts a clean or degraded snapshot and refuses everything
   expect(parseDashboard(ok(DEGRADED, 1).value).status).toBe('ready')
 
   const usage = parseDashboard({ exitCode: 2, stdout: '', stderr: 'usage: private detail' })
-  expect(usage).toEqual({ status: 'error', message: 'oms dashboard exited with status 2' })
+  expect(usage).toEqual({ status: 'error', message: 'oms state dashboard exited with status 2' })
   expect(parseDashboard(undefined).status).toBe('error')
-  expect(parseDashboard({ exitCode: 0, stdout: 'not json', stderr: '' }).message).toBe('oms dashboard did not print JSON')
+  expect(parseDashboard({ exitCode: 0, stdout: 'not json', stderr: '' }).message).toBe('oms state dashboard did not print JSON')
   expect(parseDashboard(ok({ ...DASHBOARD, schema: 2 }).value).message).toMatch(/^unsupported contract \(schema 2, kind oms-dashboard\)/)
   expect(parseDashboard(ok({ ...DASHBOARD, kind: 'oms-panel' }).value).status).toBe('error')
   expect(parseDashboard(ok([]).value).status).toBe('error')
@@ -152,7 +152,7 @@ test('/oms-panel opens the pane and runs only the read-only dashboard query', as
 
   await clock.settle()
   expect(runs.length).toBe(1)
-  expect(runs[0].argv).toEqual(['oms', 'dashboard', '--repo', '/work', '--json'])
+  expect(runs[0].argv).toEqual(['oms', 'state', 'dashboard', '--repo', '/work', '--json'])
   expect(runs[0].init).toMatchObject({ cwd: '/work', timeoutMs: 20000 })
 
   // The same tree is valid in the terminal and in the Desktop app
@@ -185,7 +185,7 @@ test('/oms-panel opens the pane and runs only the read-only dashboard query', as
   await ui.unmount()
 
   // The suggested commands were drawn as text. Nothing but the query ever ran.
-  for (const run of runs) expect(run.argv.slice(0, 2)).toEqual(['oms', 'dashboard'])
+  for (const run of runs) expect(run.argv.slice(0, 3)).toEqual(['oms', 'state', 'dashboard'])
 })
 
 test('a degraded snapshot names the failed sources', async ($, on) => {
@@ -243,7 +243,7 @@ test('a pane drawn before any read says so and reads on r', async ($, on) => {
   const { runs } = harness(on, () => ok(DASHBOARD))
   // As after a reload of the module: the pane is still open, the snapshot is gone
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: 'no snapshot yet: press r to read oms dashboard' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'no snapshot yet: press r to read oms state dashboard' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'read-only · auto paused' })).toBeDefined()
   expect(runs.length).toBe(0)
   await ui.press({ key: 'refresh' })
@@ -311,7 +311,7 @@ test('closing the pane cancels deferred reads and rejects callbacks already queu
   await h.draw()
   await h.buttons.get('refresh')!()
   expect(h.runs.length).toBe(2)
-  expect(h.runs[0]).toEqual(['oms', 'dashboard', '--repo', '/work', '--json'])
+  expect(h.runs[0]).toEqual(['oms', 'state', 'dashboard', '--repo', '/work', '--json'])
   await h.close()
 })
 

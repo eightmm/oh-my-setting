@@ -16,33 +16,25 @@ it becomes eligible for provider context only after acceptance.
 
 `owns`, `usage`, `run_with_services`, and `run_with_io` cover `path`, `init`,
 `show`, `context`, `status`, `update`, `append`, `verify`, `rotate`, and `close`.
-`src/usage.txt` retains every option in `scripts/agent-task.sh`'s usage,
+The [command help](src/usage.txt) describes the available options,
 including status JSON, stdin append, source-session hashes, same-repository
 `--issue` binding, all loop fields, goal-replacement consent and verification
 skip reasons. `run` is a read-only convenience: mutation requires the real
 injected services.
 
-The implementation follows `scripts/agent-task.sh` and
-`scripts/lib/agent-task-common.sh`; durable writers use the exact level-two
-section grammar while preserving unknown packet bytes and section ordering.
+The native writer preserves unknown packet bytes and section ordering.
 `packet` exposes the pure metadata, section, append, pruning, receipt, stale
 and verification-contract operations for native callers.
 
-The internal adapters have these existing consumers:
-
-| Native API | Historical porting anchor / consumer contract |
+| Native API | Consumer |
 | --- | --- |
-| `projection::task_packet` | `oms_runtime.projection._task_packet`, runtime envelope and context |
-| `lifecycle::lifecycle` | `goal_lifecycle.py`, task status, goal-drive lifecycle overlay |
-| `assignment::{validate,resolve,fields,validate_collaboration,validate_collaboration_plan}` | task-assignment.py; model-routing, agent-plan, goal-drive, autopilot, plan-from-spec |
-| `consumers::loop_warnings` | peer-common's peer context and budget reminders |
-| `consumers::record_outcome` | agent-call and peer-delegate outcome notes |
-| `consumers::{parent_guard,reference_root}` | internal task writers and file-only reference ownership |
-| `observe::{scan_text,scan,version,fingerprint,lock_digest,note_lines,verify_output}` | verify_observe.py output recognizers, native lock/environment fingerprints and receipt extraction |
+| `projection::progress_tail`, `lifecycle::lifecycle` | Bounded progress history for task status |
+| `assignment::{validate,resolve,validate_collaboration}` | Plan proposal validation, reviewed assignment resolution and panel recommendations |
+| `parent_guard` | The autonomy command checks the same mutation boundary as the task CLI |
+| `observe::{scan_text,version,fingerprint,lock_digest,note_lines}` | Verification output, tool versions and lockfile fingerprints |
 
-Projection inputs must be fresh bounded canonical reads and physical paths.
-`oms-contract-markdown` supplies projection parsing and scope extraction;
-`oms-work-inspect` validates the canonical status snapshot. Original JSON
+The [runtime](../oms-runtime/src/projection.rs) reads its task envelope from
+the task packet and the canonical status snapshot. Original JSON
 number spellings, unknown object fields and WTF-8 strings are retained by the
 JSON adapters. Assignment validation rejects controls and transport aliases;
 an explicit assignment overrides all route defaults, including empty models;
@@ -75,9 +67,6 @@ guards retain the shell environment contract. Verify-observer service wiring
 and version collection, failure-ledger and skill-contract producers remain
 parent connections. Output recognition, arbitrary-size counts, native uname,
 lock hashing (8 MiB per file, 64 files) and note assembly are implemented here.
-`consumers::loop_warnings` takes an optional current add/delete count from the
-parent's native Git inspector; absence omits only that reminder. It never
-executes configured Git clean filters to compute a reminder.
 
 `run_with_io` streams merged command stdout/stderr to its output writer, in
 the explicitly selected repository directory, even when the default task
@@ -121,39 +110,13 @@ zero current-bullet cap disables pruning, and zero context bytes emits no body.
 
 ## Compatibility detail and integration boundary
 
-On a positively proven unborn Git repository the fingerprint uses single-line
-`unborn`. The old helper accidentally captures `HEAD` on stdout before its
-fallback, yielding a newline-bearing `HEAD`/`unborn` value that cannot form a
-usable metadata receipt. Other unresolved Git/ref errors remain errors rather
-than fabricated missing state. The owner approved this bounded correction in
-room message `msg-d7d24efb90ad4bb4991d8aea097c1fb2`. Canonical anchors are
-`scripts/lib/oms-common.sh:810`, `scripts/agent-task.sh:716`, and
-`scripts/lib/agent-task-common.sh:861`; native production is
-`src/git.rs::state_fingerprint` and consumption is `Task::verification`.
-An existing malformed receipt remains stale; only a new actual user-command
-verification can replace it. No schema or implicit migration was added.
-Unsafe or unavailable plan evidence yields an explicit unknown lifecycle,
-rather than silently treating an unreadable record as absent.
+On an unborn Git repository, [state_fingerprint](src/git.rs) produces the
+single line `unborn`. Other unresolved Git references return errors. A
+malformed receipt remains stale until the task passes a new verification.
+Unsafe or unavailable Plan evidence yields an unknown lifecycle.
 
-Current native wiring is in [root dispatch](../oms/src/main.rs) and
-[task services](../oms/src/services_control.rs). The latter supplies reference
-ownership, journal observation and opt-in memory proposals. Other embeddings
-must supply the same service contracts. The legacy source names and disposable
-checks below record the original component migration, not outstanding root
-registration work or fresh verification of an installed host.
-
-Implementation evidence retained from disposable fixtures: Rust 1.99.1
-`cargo build --lib --locked --offline` and `cargo fmt -- --check` passed;
-all ten modes, CLI validation, concurrent append, dedupe capacity/conflict,
-rotation CAS, failure/skip/freshness, signal forwarding/termination, unsafe
-paths and collision archives were exercised. Normalized init/update bytes
-matched the shell helpers, including legacy unknown metadata/sections.
-Twenty-one output-recognizer cases and lock digests at empty, zero-byte,
-8 MiB and 64-file boundaries matched the canonical observer. The committed
-HEAD fingerprint matched the source exactly in a read-only comparison;
-the unborn fixture matched its tracked/untracked components while removing
-only the approved `HEAD` newline prefix. Reverse-applying the non-test patch
-made the scoped probe build fail for the absent crate, and restoration built
-successfully. The outbound diff scan was clean. Canonical suites, the
-owner-run `cargo check`, macOS/WSL2 execution, CI and installation were skipped
-under the worker brief; no acceptance claim follows from these probes.
+The [root dispatch](../oms/src/main.rs) uses [task services](../oms/src/services_control.rs)
+for reference ownership, journal observation and opt-in memory proposals.
+Other hosts must supply the same service contracts. The
+[task contract tests](tests/task_contract.rs) cover the packet lifecycle,
+verification failures, issue binding and stale status.

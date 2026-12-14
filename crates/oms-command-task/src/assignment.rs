@@ -165,19 +165,7 @@ pub fn resolve(task: &Json, defaults: &Json) -> Result<Json> {
     }
     Ok(Json::Object(output))
 }
-pub fn fields(route: &Json) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    for (i, key) in FIELDS.iter().enumerate() {
-        if i > 0 {
-            out.push(0x1f);
-        }
-        out.extend_from_slice(
-            text(field(route, key)).ok_or_else(|| fail("invalid assignment route"))?,
-        );
-    }
-    out.push(b'\n');
-    Ok(out)
-}
+
 pub fn validate_collaboration(task: &Json, worker: &str) -> Result<()> {
     validate(&object([("provider", string(worker))]))?;
     let route = resolve(task, &object([] as [(&str, Json); 0]))?;
@@ -195,14 +183,5 @@ pub fn validate_collaboration(task: &Json, worker: &str) -> Result<()> {
     }
     // This is a serialized allocation contract, not a model capability table.
     // The existing registry and physical launch validate the selected route.
-    Ok(())
-}
-pub fn validate_collaboration_plan(plan: &Json, worker: &str) -> Result<()> {
-    let Json::Object(tasks) = field(plan, "tasks") else {
-        return Err(fail("plan tasks must be an object"));
-    };
-    for (_, task) in tasks {
-        validate_collaboration(task, worker)?;
-    }
     Ok(())
 }
