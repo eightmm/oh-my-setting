@@ -1,6 +1,7 @@
 //! App delivery reports transport submission separately from persisted output
 //! and never claims that a desktop notification was displayed.
 use crate::{Output, common::*};
+use oms_context::rpc::{self, Frame};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -248,28 +249,29 @@ impl Client {
     fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
         self.send(
             1,
-            &serde_json::to_vec(&json!({"jsonrpc":"2.0","method":method,"params":params}))
+            &serde_json::to_vec(&rpc::notification(method, Some(params)))
                 .map_err(|_| "invalid RPC")?,
         )
     }
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next += 1;
-        let request = json!({"jsonrpc":"2.0","id":self.next,"method":method,"params":params});
+        let request = rpc::request(self.next, method, params);
         self.send(1, &serde_json::to_vec(&request).map_err(|_| "invalid RPC")?)?;
         for _ in 0..256 {
             let reply = self.message()?;
-            if reply.get("method").is_some() {
-                if self.events.len() >= 128 {
-                    return Err("too many notification events".into());
+            match rpc::classify(&reply, true)? {
+                Frame::Call(..) => {
+                    if self.events.len() >= 128 {
+                        return Err("too many notification events".into());
+                    }
+                    self.events.push_back(reply);
                 }
-                self.events.push_back(reply);
-                continue;
-            }
-            if reply["id"].as_u64() == Some(self.next) {
-                if let Some(error) = reply.get("error") {
-                    return Err(format!("rpc_rejection:{error}"));
+                Frame::Reply(id, result) if id.as_u64() == Some(self.next) => {
+                    return result
+                        .cloned()
+                        .map_err(|error| format!("rpc_rejection:{error}"));
                 }
-                return Ok(reply.get("result").cloned().unwrap_or_else(|| json!({})));
+                _ => continue,
             }
         }
         Err("too many RPC responses".into())

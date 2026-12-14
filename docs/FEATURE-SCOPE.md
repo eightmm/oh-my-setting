@@ -69,7 +69,8 @@ for these hints.
 The [launcher](../crates/oms-command-panel/src/native_panel.rs) starts only the
 selected Codex, Claude or AGY session, or Pi through the Codex gateway. Pi
 requires both CLIs and the OMS launcher. The selected native session uses its
-CLI permissions by default. The [terminal Board](TERMINAL-PANEL.md) and MCP App
+CLI permissions by default. A bare interactive launch creates no Room or Plan.
+Use `oms panel --layout split` to request a Room and tmux Board. The [terminal Board](TERMINAL-PANEL.md) and MCP App
 use the same [collaboration projection](../crates/oms-panel-core/src/consultations.rs).
 It shows recorded requests, actual caller and target when known and recent
 opportunity events. It excludes answer text. A shared provider or an open pane

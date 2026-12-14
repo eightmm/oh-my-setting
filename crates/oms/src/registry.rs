@@ -4,7 +4,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 const USAGE: &[u8] = br#"Usage: oms <tool> [args...]
-       oms                         # terminal control panel (interactive TTY)
+       oms                         # select a native session (interactive TTY)
+       oms panel --layout split    # tmux Board and Room
        oms list [--all]
        oms help
        oms --version
@@ -16,8 +17,8 @@ intent variants behind those entries. docs/COMPONENTS.md
 describes the existing subsystems and docs/OMS-RUNTIME.md explains the typed
 runtime projection.
 
-The terminal panel is the human entrypoint. The other tools are the agent's
-hands; give your coding agent the goal instead of composing harness commands.
+An interactive session uses its native tools and permissions. Collaboration
+and managed workflows are optional.
 "#;
 
 pub(crate) const PUBLIC: &str = "advise\nagent-call\nagent-events\nagent-memory\nagent-plan\nagent-role\nagent-supervisor\nagent-task\napply-project-template\napproval-inbox\nartifact-index\nartifact-view\nauto-update\nautopilot\ncandidate\nchange-guard\ncheckpoint\nci-status\ncite\ncleanup\nconnect-services\nconsult\ndashboard\ndata-manifest\ndeps\ndoctor\ndraft-pr\nexperiment-board\nexternal\nfail-ledger\ngc\ngithub\ngoal-drive\ngraph\nharness\nhud\ninbox\ninit\ninput\ninstall-profile\nintake\nintent\njob-digest\njournal\nland\nlease\nmodel-doctor\nmodels\noutput-digest\npanel\npatch-admit\npatch-land\npeer-ask\npeer-delegate\npeer-review\nplan-from-spec\nplan-run\nproject-doctor\nproject-private\nprovider-permissions\nrecipe\nremove-project-template\nreport\nroom\nrun\nrun-ledger\nrun-reconcile\nruntime\nscratch-worktree\nsession\nsession-handoff\nskill-doctor\nskill-forge\nslurm-lint\nslurm-submit\nsnapshot\nstate\nstate-verify\nstatus\nsync-shared\nthread\ntick\ntsp-queue\nuninstall\nupdate";
@@ -26,7 +27,7 @@ const FRONTDOOR: &str = "# Daily work\npanel\ninbox\nagent-plan\njournal\n# Coll
 const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "advise",
-        "Cross-CLI advisor pass at a decision point: compose an adversarial advisor prompt (decision context + unresolved fail-ledger rows + optional session digest) and send it to one other local agent CLI via agent-call.sh.",
+        "Cross-CLI advisor pass at a decision point: compose an adversarial advisor prompt (decision context + unresolved fail-ledger rows + optional session digest) and send it to one other local agent CLI via oms agent-call.",
     ),
     (
         "agent-call",

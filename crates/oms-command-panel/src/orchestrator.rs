@@ -3434,6 +3434,9 @@ impl<'a> Panel<'a> {
         if receipt.claude_auto_observation.is_some() {
             strip.insert(crate::claude_lead_usage::OBSERVATION_SWITCH);
         }
+        for key in oms_scrub::provider_env::foreign(&receipt.provider) {
+            strip.insert(key);
+        }
         for key in receipt.scrub_env {
             strip.insert(key);
         }

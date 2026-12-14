@@ -141,7 +141,7 @@ you hold the question; none starts, retries, kills, or merges anything.
 | How big are injected prompts? | `oms project-doctor --prompts` | Words and bytes per shipped prompt file, whether it loads every session, repeated sentences. |
 | Is the prompt prefix cache-stable? | `bash scripts/check.sh invariants` (source checkout) | Fails with `file:line` on a timestamp, temp path or unordered listing in injected text. |
 | What do always-loaded rules cost here? | `oms project-doctor --budget` | Bytes, words, lines of loaded instruction files per provider. |
-| Which role has which authority? | `config/role-contracts.json` | Per role: `read_only`, `writes` scope, required `returns` lines. Linted, not enforced at runtime. |
+| What does a role preset select? | `oms agent-role surface --json` | `read_only` and `writes` describe access defaults. Role descriptions in `roles/` specify the expected response. |
 | Is the contract's evidence there? | `oms project-doctor --contract .` | Missing referenced files and each criterion's evidence status. |
 | How exposed are the provider CLIs? | `oms doctor --security` | ok/warn/info rows for bypass modes, blanket allows, sandbox switches. |
 | Could this host sandbox? | `oms doctor --sandbox` | Per-mechanism availability (bwrap, namespaces, AppArmor, Landlock). |

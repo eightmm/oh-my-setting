@@ -807,18 +807,6 @@ mod local_observation {
         .union(OFlags::DIRECTORY)
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
-    const OVERRIDES: &[&str] = &[
-        concat!("ANTHROPIC_API_", "KEY"),
-        concat!("ANTHROPIC_AUTH_", "TOKEN"),
-        concat!("CLAUDE_CODE_OAUTH_", "TOKEN"),
-        "ANTHROPIC_BASE_URL",
-        "ANTHROPIC_CUSTOM_HEADERS",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-    ];
-
     pub(super) fn record(input: &Value, raw: &[u8], oms_source: &Path) -> Option<()> {
         let pinned = std::env::var_os(SWITCH);
         let auto = std::env::var_os(AUTO_SWITCH);
@@ -834,7 +822,7 @@ mod local_observation {
             _ => return None,
         };
         if !hex64(marker)
-            || OVERRIDES
+            || oms_scrub::provider_env::CLAUDE
                 .iter()
                 .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
         {
@@ -1093,7 +1081,9 @@ mod local_observation {
                         entry.starts_with(b"OMS_PANEL_CLAUDE_OBSERVATION=")
                             || entry.iter().position(|b| *b == b'=').is_some_and(|pos| {
                                 pos + 1 < entry.len()
-                                    && OVERRIDES.iter().any(|key| key.as_bytes() == &entry[..pos])
+                                    && oms_scrub::provider_env::CLAUDE
+                                        .iter()
+                                        .any(|key| key.as_bytes() == &entry[..pos])
                             })
                     })
                     && NativeIdentity.owner_identity(owner.pid).ok()?.eq(owner),

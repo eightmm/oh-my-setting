@@ -86,6 +86,9 @@ impl Context<'_> {
     }
     pub fn command(&self, bin: &str, args: &[&str], seconds: u64) -> Result<Output> {
         let mut command = Command::new(bin);
+        for key in oms_scrub::provider_env::foreign(bin) {
+            command.env_remove(key);
+        }
         command
             .args(args)
             .current_dir(self.cwd)

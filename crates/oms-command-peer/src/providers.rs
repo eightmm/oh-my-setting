@@ -713,11 +713,6 @@ fn isolated(provider: &str) -> Option<&'static Isolated> {
     ISOLATED.iter().find(|i| i.name == provider)
 }
 const UNPROVED: &str = "provider account isolation is unproved";
-const CLAUDE_CREDENTIAL_ENV: [&str; 3] = [
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-];
 
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
@@ -894,9 +889,10 @@ struct Bound {
     home: Option<PathBuf>,
 }
 fn bind(spec: &Isolated, home: &Path, id: &str, location: PathBuf) -> Result<Bound> {
+    let alternate = canonical(&location) != canonical(&home.join(spec.home_sub));
     if spec.name == "claude"
-        && canonical(&location) != canonical(&home.join(spec.home_sub))
-        && CLAUDE_CREDENTIAL_ENV
+        && alternate
+        && oms_scrub::provider_env::CLAUDE_AUTH_NAMES
             .iter()
             .any(|name| nonempty_env(name).is_some())
     {
@@ -905,10 +901,17 @@ fn bind(spec: &Isolated, home: &Path, id: &str, location: PathBuf) -> Result<Bou
     Ok(Bound {
         environment: vec![(spec.env.into(), location.as_os_str().to_owned())],
         // A session directory override would leave transcripts outside the account.
-        remove: if spec.name == "pi" {
-            vec!["PI_CODING_AGENT_SESSION_DIR".into()]
-        } else {
-            Vec::new()
+        remove: match spec.name {
+            "pi" => vec!["PI_CODING_AGENT_SESSION_DIR".into()],
+            "codex" if alternate => oms_scrub::provider_env::CODEX
+                .iter()
+                .map(OsString::from)
+                .collect(),
+            "claude" if alternate => oms_scrub::provider_env::CLAUDE
+                .iter()
+                .map(OsString::from)
+                .collect(),
+            _ => Vec::new(),
         },
         id: Some(id.into()),
         home: Some(location),
@@ -1096,7 +1099,7 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
                 return bind(spec, &home, &entry.id, entry.home.clone());
             }
             if spec.name == "claude"
-                && CLAUDE_CREDENTIAL_ENV
+                && oms_scrub::provider_env::CLAUDE_AUTH_NAMES
                     .iter()
                     .any(|name| nonempty_env(name).is_some())
             {
@@ -1174,7 +1177,7 @@ fn account_environment(route: &Route, excluded: &BTreeSet<String>, repo: &Path) 
     let overridden = |entry_home: &Path| {
         !pinned
             && spec.name == "claude"
-            && CLAUDE_CREDENTIAL_ENV
+            && oms_scrub::provider_env::CLAUDE_AUTH_NAMES
                 .iter()
                 .any(|name| nonempty_env(name).is_some())
             && canonical(entry_home) != canonical(&home.join(spec.home_sub))
@@ -2987,6 +2990,8 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
         }
         let mut remove_environment = remove_environment.clone();
         remove_environment.extend(remove);
+        remove_environment
+            .extend(oms_scrub::provider_env::foreign(&route.provider).map(OsString::from));
         environment.extend([
             ("OMS_HARNESS_CHILD".into(), "1".into()),
             ("OMS_HARNESS_DELEGATE_DEPTH".into(), "1".into()),

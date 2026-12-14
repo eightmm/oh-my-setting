@@ -17,7 +17,7 @@
 
 | 작업 | OMS 명령과 동작 | 안내 문서 |
 |---|---|---|
-| **패널에서 프로젝트 운영하기** | 터미널에서 `oms`를 실행하면 Codex, Claude Code, Antigravity(Agy), Codex 게이트웨이를 쓰는 Pi 중 선택한 세션만 시작합니다. Main은 사용자가 대화하는 세션입니다. Board에서 세션에 다시 연결하고 기록된 호출, 쿼터, 사용량을 봅니다. Codex 데스크톱과 ChatGPT Work에서는 `@OMS`로 제어하고 다른 앱에서는 읽기 전용 화면을 봅니다. | [터미널 패널](docs/TERMINAL-PANEL.md) · [호스트별 지원](#하나의-패널-모든-호스트) |
+| **프로젝트 세션 시작하기** | 터미널에서 `oms`를 실행하면 Codex, Claude Code, Antigravity(Agy), Codex 게이트웨이를 쓰는 Pi 중 선택한 세션만 시작합니다. Main은 사용자가 대화하는 세션입니다. 선택 사항인 Board에서 기록된 호출, 쿼터, 사용량을 봅니다. Codex 데스크톱과 ChatGPT Work에서는 `@OMS`로 제어하고 다른 앱에서는 읽기 전용 화면을 봅니다. | [터미널 패널](docs/TERMINAL-PANEL.md) · [호스트별 지원](#하나의-패널-모든-호스트) |
 | **직접 작업하거나 병렬로 진행하기** | CLI가 직접 계획하고 편집하며 기본 도구와 서브에이전트를 사용합니다. 별도 worktree에서 한정된 범위를 수정하려면 `oms peer-delegate`를 사용합니다. `oms panel --routes`로 역할별 프리셋도 확인할 수 있습니다. | [네이티브 협업](docs/NATIVE-COLLABORATION.md) · [계정](docs/TERMINAL-PANEL.md#provider-accounts) |
 | **독립 자문과 리뷰 받기** | 승인된 체크아웃에서는 `oms consult --auto --async`로 질문합니다. 명시적인 요청에는 대화를 이어가는 `oms consult`, 답변을 비교하는 `oms peer-ask --debate 1`, diff를 검토하는 `oms peer-review`를 쓸 수 있습니다. 받은 의견은 코드와 대조합니다. | [에이전트 협업](docs/COMPONENTS.md#asking-other-agents) |
 | **프로젝트 의도를 기록하고 영향 범위 찾기** | `oms init`으로 프로젝트 정책을 구성하고, 합의한 범위·결정·검증 조건을 `PROJECT.md`에 기록합니다. `oms graph project`로 심볼·의존 관계·영향 경로를 찾고, `oms runtime context`로 필요한 작업 맥락을 제한된 분량으로 구성합니다. | [프로젝트 맥락](docs/PROJECT-CONTEXT.md) · [그래프 안내](docs/GRAPH-ENGINEERING.md#project-graph) |
@@ -84,10 +84,10 @@ oh-my-setting의 목표는 어느 에이전트에서 일하든 따라오는 하�
 
 ### 터미널에서
 
-tmux를 쓸 수 있는 터미널에서 `oms`를 실행하고 설치된 CLI를 고릅니다. 실행
-중인 Main이 확인되면 Enter로 **Continue current Main**을 선택합니다.
-`oms panel --reopen`은 선택 메뉴 없이 Board를 복원하고, `OMS_PANEL_MAIN`으로
-하네스를 미리 지정합니다. [시작과 복구](docs/TERMINAL-PANEL.md#default-main-selection)
+터미널에서 `oms`를 실행하고 CLI를 하나 고릅니다. `OMS_PANEL_MAIN`으로 미리 선택할 수도 있습니다.
+Room이나 Plan을 만들지 않고 바로 편집하고 네이티브 하위 에이전트를 쓸 수 있습니다.
+Room 소유권과 tmux Board가 필요하면 `oms panel --layout split`을 사용합니다.
+`oms panel --reopen`은 기존 Board를 복원합니다. [시작과 복구](docs/TERMINAL-PANEL.md#default-main-selection)
 
 검증된 관리 Codex Main에서는 Board의 `s`로 AGY 등 대상을 고르고 `Y`로
 확정합니다. 프로세스 확인이 가능한 Linux에서는 Claude도 Board 안내에 따라

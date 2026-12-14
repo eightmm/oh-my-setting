@@ -181,6 +181,10 @@ impl Options {
                 .all(|key| matches!(key.as_str(), "repo" | "room" | "host" | "layout" | "view"))
     }
 
+    pub(crate) fn selects_native_session(&self) -> bool {
+        self.selects_main() && self.flags.is_empty() && self.values.keys().all(|key| key == "repo")
+    }
+
     pub fn has(&self, key: &str) -> bool {
         self.flags.contains(key) || self.values.contains_key(key)
     }
@@ -1230,7 +1234,7 @@ pub(crate) fn valid_account_id(value: &str) -> bool {
 
 pub fn usage() -> String {
     let mut text = String::from(
-        "usage: oms panel [terminal ACTION | job ACTION] [OPTIONS]\n\nOMS terminal control panel with registered CLI peers.\n\nInteractive startup reuses the active session or offers installed harnesses on tmux. Set OMS_PANEL_MAIN to select a new session, or use --watch for the board alone.\n\n",
+        "usage: oms panel [terminal ACTION | job ACTION] [OPTIONS]\n\nOMS terminal control panel with registered CLI peers.\n\nInteractive startup runs one native session. Set OMS_PANEL_MAIN to select a harness. Use --layout split for the tmux Board with Room custody, --reopen to reconnect, or --watch for the Board alone.\n\n",
     );
     text.push_str("Provider sessions: --orchestrator codex|claude|antigravity [--account ID] [--model MODEL] [--reasoning-effort EFFORT]\nModel and effort apply to new sessions only. The native CLI validates availability.\nThe selected session can work directly using its native permissions. Opening its provider reuses the session. A session cannot submit a task, account change or model override to itself.\nUnbound conversation: --orchestrator PROVIDER [--account ID] --unbound --task TEXT\nFocus a provider session: --focus-orchestrator PROVIDER\n\n");
     text.push_str("Codex alternate: --orchestrator codex --lead alternate --account ID [--task TEXT] | --focus-orchestrator codex --lead alternate\n\n");
@@ -1350,13 +1354,16 @@ mod tests {
             Options::parse(&crate::commands::strings(args))
                 .unwrap_or_else(|error| panic!("{args:?}: {error}"))
         };
+        for args in [&[][..], &["--repo", "."]] {
+            assert!(parse(args).selects_native_session(), "{args:?}");
+        }
         for args in [
-            &[][..],
-            &["--repo", "."],
+            &["--layout", "split"][..],
             &["--room", "room-one"],
             &["--repo", ".", "--room", "room-one", "--layout", "inline"],
         ] {
             assert!(parse(args).selects_main(), "{args:?}");
+            assert!(!parse(args).selects_native_session(), "{args:?}");
         }
         for args in [
             &["--watch", "--owner", "codex"][..],

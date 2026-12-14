@@ -315,10 +315,8 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
                             let mut broker = crate::broker::Broker::start()?;
                             let mut models = vec![];
                             let mut scales = String::new();
-                            let mut cursor = Value::Null;
-                            for _ in 0..20 {
-                                let page = broker
-                                    .call("model/list", json!({"cursor":cursor,"limit":100}))?;
+                            for page in broker.model_pages() {
+                                let page = page?;
                                 for row in page["data"].as_array().into_iter().flatten() {
                                     if row["hidden"] == true {
                                         continue;
@@ -342,10 +340,6 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
                                             ));
                                         }
                                     }
-                                }
-                                cursor = page["nextCursor"].clone();
-                                if cursor.is_null() || cursor == "" {
-                                    break;
                                 }
                             }
                             write_locked(&efforts_file, scales.as_bytes(), false, None)?;

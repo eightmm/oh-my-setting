@@ -31,7 +31,6 @@ mod tools;
 mod transaction;
 mod update;
 
-pub use integrations::retired_guard_defaults;
 pub use services::{
     IncomingDiagnostic, IncomingPhase, IncomingSourceLease, IncomingTool, Services,
     UnavailableServices,

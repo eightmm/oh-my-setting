@@ -110,76 +110,7 @@ pub fn document(raw: &[u8]) -> Option<Value> {
         .filter(Value::is_object)
 }
 pub fn strict_document(raw: &[u8]) -> Result<Value, String> {
-    use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
-    struct Strict;
-    impl<'de> DeserializeSeed<'de> for Strict {
-        type Value = Value;
-        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-            struct Checked;
-            impl<'de> Visitor<'de> for Checked {
-                type Value = Value;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("strict JSON")
-                }
-                fn visit_bool<E: Error>(self, v: bool) -> Result<Value, E> {
-                    Ok(json!(v))
-                }
-                fn visit_i64<E: Error>(self, v: i64) -> Result<Value, E> {
-                    Ok(json!(v))
-                }
-                fn visit_u64<E: Error>(self, v: u64) -> Result<Value, E> {
-                    Ok(json!(v))
-                }
-                fn visit_f64<E: Error>(self, v: f64) -> Result<Value, E> {
-                    serde_json::Number::from_f64(v)
-                        .map(Value::Number)
-                        .ok_or_else(|| E::custom("non-finite number"))
-                }
-                fn visit_str<E: Error>(self, v: &str) -> Result<Value, E> {
-                    Ok(json!(v))
-                }
-                fn visit_string<E: Error>(self, v: String) -> Result<Value, E> {
-                    Ok(json!(v))
-                }
-                fn visit_none<E: Error>(self) -> Result<Value, E> {
-                    Ok(Value::Null)
-                }
-                fn visit_unit<E: Error>(self) -> Result<Value, E> {
-                    Ok(Value::Null)
-                }
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-                    let mut values = Vec::new();
-                    while let Some(v) = seq.next_element_seed(Strict)? {
-                        values.push(v);
-                    }
-                    Ok(Value::Array(values))
-                }
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-                    let mut values = serde_json::Map::new();
-                    while let Some(k) = map.next_key::<String>()? {
-                        if values.contains_key(&k) {
-                            return Err(A::Error::custom("duplicate JSON key"));
-                        }
-                        values.insert(k, map.next_value_seed(Strict)?);
-                    }
-                    Ok(Value::Object(values))
-                }
-            }
-            d.deserialize_any(Checked)
-        }
-    }
-    if raw.len() > INPUT_MAX {
-        return Err("JSON exceeds byte limit".into());
-    }
-    let mut d = serde_json::Deserializer::from_slice(raw);
-    let v = Strict
-        .deserialize(&mut d)
-        .map_err(|_| "invalid or duplicate-key JSON")?;
-    d.end().map_err(|_| "trailing JSON input")?;
-    if !v.is_object() {
-        return Err("JSON must contain an object".into());
-    }
-    Ok(v)
+    oms_context::rpc::object(raw, INPUT_MAX)
 }
 pub fn input_error(name: &str) -> Output {
     if matches!(name, "command-guard-hook" | "git-move-guard-hook") {

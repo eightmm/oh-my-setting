@@ -3,7 +3,6 @@ use oms_safe_fs::{ByteReadOptions, MutationOptions, Root};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs,
     io::{Read, Seek, SeekFrom, Write},
@@ -54,22 +53,7 @@ pub(crate) fn json(v: &Value) -> Result<Output> {
     Ok((0, bytes(v)?, Vec::new()))
 }
 pub(crate) fn parse(raw: &[u8]) -> Result<Value> {
-    fn unique(v: &oms_context::Json) -> bool {
-        use oms_context::Json as J;
-        match v {
-            J::Object(rows) => {
-                let mut seen = BTreeSet::new();
-                rows.iter().all(|(k, v)| seen.insert(k) && unique(v))
-            }
-            J::Array(rows) => rows.iter().all(unique),
-            _ => true,
-        }
-    }
-    let v =
-        oms_context::parse_json(raw).map_err(|_| Error(2, "invalid or oversized JSON".into()))?;
-    if !unique(&v) {
-        return fail("duplicate JSON member");
-    }
+    oms_context::parse_json(raw).map_err(|_| Error(2, "invalid or oversized JSON".into()))?;
     serde_json::from_slice(raw).map_err(|_| Error(2, "invalid JSON value".into()))
 }
 pub(crate) fn bytes(v: &Value) -> Result<Vec<u8>> {
