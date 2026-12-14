@@ -571,8 +571,7 @@ pub(crate) fn dry(args: &Args, tool: &str) -> bool {
     };
     args.has("dry-run") || std::env::var_os(variable).is_some_and(|v| v == "1")
 }
-/// Both peer call paths have already resolved the project root. A gate cannot
-/// take its reviewer instructions from the checkout it is evaluating.
+/// Gate overrides must resolve outside the canonical checkout under review.
 pub(crate) fn role_profile(
     repo: &Path,
     name: &str,
@@ -596,17 +595,21 @@ pub(crate) fn role_profile(
                 .map(|v| PathBuf::from(v).join(".oh-my-setting/local/roles"))
         });
     let filename = format!("{name}.md");
-    let path = [
-        (!gate).then(|| repo.join(".oms/roles")),
-        global,
-        Some(context.source.join("roles")),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|dir| dir.join(&filename))
-    .find(|p| p.is_file())
-    .ok_or_else(|| Error::new(2, "role profile could not be resolved"))?;
-    std::fs::read(path).map_err(|_| Error::new(2, "role profile could not be resolved"))
+    let project = repo.join(".oms/roles").join(&filename);
+    if !gate && project.is_file() {
+        return storage::file(&project.canonicalize()?);
+    }
+    if let Some(path) = global
+        .map(|dir| dir.join(&filename))
+        .filter(|p| p.is_file())
+    {
+        let resolved = path.canonicalize()?;
+        if gate && (path.starts_with(repo) || resolved.starts_with(repo)) {
+            return fail("gate role override must be outside the reviewed checkout");
+        }
+        return storage::file(&resolved);
+    }
+    storage::read(context.source, &Path::new("roles").join(filename), false)
 }
 
 pub(crate) fn prompt(

@@ -127,6 +127,7 @@ background wait or notification, not repeated polls.
 
 Panel `advisor` and `reviewer` dispatches use the same profile lookup.
 `peer-review --gate` searches user profiles then installed defaults,
-excluding worker-mutable project reviewer profiles. The standalone advisor defaults to
+and refuses user overrides that point into the reviewed checkout.
+The standalone advisor defaults to
 `decision-advisor`; select `--strategy advisor` when the panel strategy is
 desired.

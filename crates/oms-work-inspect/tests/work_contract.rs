@@ -30,6 +30,7 @@ fn task_status_snapshot_contract() {
     for prefix in [
         "- ",
         "- 2026-12-14T00:00:00Z [user] ",
+        "- 2026-12-14T00:00:00Z [agent[1]] ",
         "2026-12-14T00:00:00Z [user] ",
     ] {
         assert_eq!(

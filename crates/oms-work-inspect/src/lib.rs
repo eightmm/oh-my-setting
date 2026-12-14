@@ -112,8 +112,7 @@ pub fn task_constraint(line: &str) -> &str {
     if let Some((stamp, note)) = line.split_once(" [")
         && stamp.len() == 20
         && chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M:%SZ").is_ok()
-        && let Some((label, text)) = note.split_once("] ")
-        && !label.contains(']')
+        && let Some((_, text)) = note.split_once("] ")
     {
         return text;
     }

@@ -8873,6 +8873,19 @@ fn adaptive_review_bounds_calls_and_keeps_gate_requirements() {
                 body.contains("global profile marker") && !body.contains("project profile marker")
             );
             fs::remove_file(global.join("reviewer.md")).unwrap();
+            std::os::unix::fs::symlink(
+                repo.0.join(".oms/roles/reviewer.md"),
+                global.join("reviewer.md"),
+            )
+            .unwrap();
+            let (bad, calls) = invoke(
+                &repo,
+                &["--gate", "--role", "reviewer", "--verify", "true"],
+                pass,
+            );
+            assert_ne!(bad.0, 0);
+            assert!(calls.is_empty());
+            fs::remove_file(global.join("reviewer.md")).unwrap();
             let (bad, calls) = invoke(
                 &repo,
                 &["--role", "../reviewer", "--gate", "--verify", "true"],
