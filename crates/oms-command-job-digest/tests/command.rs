@@ -69,6 +69,36 @@ fn scheduler_observer() {
         assert!(err.contains("no longer queued"));
         assert!(out.contains("## Slurm accounting"));
         assert!(out.contains("COMPLETED"));
+        assert!(out.contains("- generated: "));
+        // Reconcile may need to compare the same captured observation after a crash.
+        for id in ["123", "123_1", "123+1"] {
+            let captured = || {
+                let bytes = format!("{id}|COMPLETED|0:0|01:00:00|X|2026-01-15T01:00:00|\n");
+                let snapshot = oms_command_job_digest::AccountingSnapshot {
+                    job_id: id,
+                    available: true,
+                    exit_code: 0,
+                    stdout: bytes.as_bytes(),
+                    stderr: b"",
+                };
+                let (code, digest, _) = oms_command_job_digest::run_with_accounting(
+                    &[id.into()],
+                    &repo,
+                    snapshot,
+                    &AtomicBool::new(false),
+                );
+                assert_eq!(code, 0);
+                let text = String::from_utf8(digest).unwrap();
+                assert!(text.contains(bytes.trim_end()));
+                assert!(!text.contains("Accounting unavailable"));
+                assert!(!text.contains("- generated: ") && !text.contains("- git: "));
+                text
+            };
+            let first = captured();
+            fs::write(repo.join(id), "unrelated local file").unwrap();
+            assert_eq!(captured(), first);
+            fs::remove_file(repo.join(id)).unwrap();
+        }
         return;
     }
     let repo = std::env::temp_dir().join(format!("oms-job-scheduler-{}", std::process::id()));
