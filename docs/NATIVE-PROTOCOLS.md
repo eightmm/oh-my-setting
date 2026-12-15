@@ -111,6 +111,10 @@ DNS 조회, 연결, bind와 listen은 비활성화했다. 전체 시험 기한�
   initialize, ping, tools-list, resources-list 4건을 임시 loopback 중계로 stdio 서버에 전달해 통과했다.
   `@modelcontextprotocol/core` 2.4.0으로 4개 프로필의 2026-07-28 탐색·목록·리소스 응답 22건을 검증했다.
   세션과 패널 변경을 반영한 통합 바이너리에서 다시 확인했다. 두 UI 프로필에서 v52를 조회했고 임시 중계는 종료했다.
+- [Tasks 2026-07-28 JSON Schema](https://github.com/modelcontextprotocol/ext-tasks/blob/main/schema/2026-07-28/schema.json)
+  (Git blob `1d0ec255bbcc5744264be53bba0e09e7eb8a5615`)와 Draft 2020-12 검증기로
+  stdio 생성 결과 2건과 조회 5쌍, 갱신·취소 각 1쌍을 확인했다. 총 16건에는 실행 중, 취소, 정상 종료,
+  종료 기록 유실, 도구 오류가 포함된다. 모의 실행이며 전체 Tasks 적합성 시험은 별개다.
 - [ACP v1.38.0 스키마](https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v1.38.0)로
   설정·기존 모드·기한 경과 3개 교환의 메시지 38개를 검증했다.
 - [A2A 공식 TCK](https://github.com/a2aproject/a2a-tck/tree/5e6f37c2d38eb3d7684686243c34d365c83df49b)에서

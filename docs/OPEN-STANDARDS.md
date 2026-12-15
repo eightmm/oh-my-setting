@@ -271,7 +271,7 @@ OMS가 관측한 호출 관계만 표시한다. AG-UI event stream과 JSON Patch
 ## 8. 미검증 항목과 남은 불확실성
 
 - 공식 MCP 서버 검사와 A2A TCK는 [일부 시나리오와 검증기](NATIVE-PROTOCOLS.md)를 사용했다.
-  전체 적합성 시험, 공식 Tasks 검사 및 Open Responses compliance는 **NOT_RUN**이다.
+  Tasks 공식 JSON Schema도 부분 검증했다. 전체 적합성 시험과 Open Responses compliance는 **NOT_RUN**이다.
 - 실제 host에서의 MCP Apps 렌더링, 기존 프로세스를 유지한 채 호스트 세션만 바꾸는 경우의 귀속,
   ACP의 실계정 모델 고정·사용량·세션 재개는 미확인이다.
 - 감독되지 않는 기존 프로세스는 `tasks/cancel`을 접수해도 계속 실행될 수 있다. `tasks/get`에서 종료를 확인한다.
