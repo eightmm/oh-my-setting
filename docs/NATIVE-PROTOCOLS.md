@@ -28,6 +28,9 @@ OMS의 ACP 실행 경로는 `OMS_PROVIDER_ACP=agy`로 선택한 읽기 전용 �
 실행 중 허용 모드를 벗어나거나 설정 갱신에서 기존 `mode`가 사라지면 [취소 절차](https://agentclientprotocol.com/protocol/v1/prompt-turn)를 시작한다.
 모드 보고가 전혀 없으면 `unadvertised`로 남는다. 읽기 작업에서도 일회용 worktree 격리가 필요하다.
 
+`configOptions: null`은 이전 모드 형식으로 처리한다. [세션 종료](https://agentclientprotocol.com/protocol/v1/session-setup)는
+`sessionCapabilities.close`를 확인한 경우에만 요청한다. 같은 요청의 `-32002`도 이미 닫힌 세션으로 처리한다.
+`usage_update`의 마지막 `used`와 `size`는 문맥 점유량이며 청구량으로 환산하지 않는다.
 계정별 모델 선택, 실제 제공 모델, 호출별 사용량, 재개 신원은 이 실행기에서 검증하지 못했다.
 모델 고정 grant는 ACP를 예약 전에 제외한다. 쓰기·effort·재개를 지원한다고 광고하지 않는다.
 기존 native 실행으로 돌아가려면 해당 환경변수를 해제한다. 검증되지 않은 재호출은 하지 않는다.
@@ -38,7 +41,12 @@ OMS의 ACP 실행 경로는 `OMS_PROVIDER_ACP=agy`로 선택한 읽기 전용 �
 [Tasks 확장](https://modelcontextprotocol.io/extensions/tasks/overview)의
 [SEP-2663](https://github.com/modelcontextprotocol/ext-tasks/blob/main/seps/2663-tasks-extension.md)을 기준으로 한다.
 서버의 `OMS_MCP_TASKS_EXTENSION=1`과 각 요청의 `io.modelcontextprotocol/tasks` capability가 모두 필요하다.
-기존 `ask`, `consult`, `advise`의 operation ID 계약을 유지한다.
+`ask`, `consult`, `advise`는 기존 operation ID에 쓰는 난수를 128비트로 늘렸다.
+서버에서 확장을 켠 같은 checkout의 새 요청은 호스트 세션 주소의 해시를 기존 영수증에 보관한다.
+잘못된 주소는 실행 전에 거절하고, 주소가 없으면 일반 도구 결과만 반환한다. 기존 8자리 난수 ID는 과거 checkout 범위를 유지한다.
+기본 `ask`·`consult` 대화는 세션에 묶이면 operation ID를 쓰고 공용 `CURRENT`를 읽거나 바꾸지 않는다.
+같은 대화를 재사용하려면 ID를 명시한다. 직접 지정한 공유 대화에는 여전히 다른 참여자가 접근할 수 있다.
+목록은 최대 4,096개 항목에서 20개까지 표시한다. `scanIncomplete`가 참이면 `total`은 확인한 범위의 하한이다.
 [Tasks 2026-07-28](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks)에 맞춰
 두 경로가 생성·조회 응답의 시간, 수명, 권장 조회 간격과 도구 결과 형식을 공유한다.
 도구 오류는 `completed`와 `isError`, 실행 증거가 없는 경우는 `failed`와 JSON-RPC 오류로 구분한다.
@@ -66,7 +74,7 @@ OMS의 ACP 실행 경로는 `OMS_PROVIDER_ACP=agy`로 선택한 읽기 전용 �
 | failed, timed_out | completed, 도구 오류 `isError=true` |
 | unknown, unsettled | failed, 실행 근거를 확인하지 못한 내부 오류 `-32603`. 재시작 없음 |
 
-## N11 · A2A 1.0 상호운용 시험
+## N11 · A2A 1.0.1 상호운용 시험
 
 승인된 외부 실행 대상이 없어 [시험](../crates/oms-command-peer/tests/a2a.rs)과
 [오프라인 fixture](../crates/oms-command-peer/tests/hello-world-v1.json)만 제공한다.
@@ -77,7 +85,7 @@ DNS 조회, 연결, bind와 listen은 비활성화했다. 전체 시험 기한�
 
 [A2A 명세 §8–9](https://a2a-protocol.org/latest/specification/)에 따라
 `/.well-known/agent-card.json` 조회 후 `A2A-Version: 1.0`으로 `SendMessage`, `GetTask`, `CancelTask`를 호출했다.
-`Hi there`에 대한 텍스트 artifact를 확인했다. 완료 뒤 취소는 `-32002`로 거절됐다.
+`returnImmediately: true`로 제출한 작업의 `SUBMITTED` 응답에서 ID를 얻고 같은 작업의 `COMPLETED`와 텍스트 artifact를 확인했다. 완료 뒤 취소는 `-32002`로 거절됐다.
 이 예제는 진행 중 취소도 구현하지 않는다. 원본과 식별자·설명을 정규화하고 선택 필드를 줄인 fixture를
 [공식 SDK descriptor](https://github.com/a2aproject/a2a-python/blob/a8e12763ce8648797b93b217226457c49218fd97/src/a2a/types/a2a_pb2.py)의
 [메서드별 protobuf 타입](https://github.com/a2aproject/A2A/blob/36bf3f4f95186af959b7af350ae262d1b58ceb0c/specification/a2a.proto)으로 검증했다.
@@ -86,7 +94,7 @@ DNS 조회, 연결, bind와 listen은 비활성화했다. 전체 시험 기한�
 [Peer 실행 시험](../crates/oms-command-peer/tests/peer_contract.rs)의 모의 CLI가 실제 checkout grant의
 예약된 요청 ID로 표본을 읽는다. 같은 요청의 결과를 다시 읽어도 예약과 실행은 한 번이다.
 메시지 직접 응답, 진행·대기·취소·실패, 잘못된 응답 ID, 기한 경과는 합성 사례다.
-공식 예제의 과거 실행과 이번 Rust 재생 시험을 구분한다. 기존 CLI grant로는 외부 서버에 연결할 수 없다.
+취소 응답 유실 시 `GetTask`로만 복구하고 제출을 반복하지 않는 경우도 모의 시험이다. 기존 CLI grant로는 외부 서버에 연결할 수 없다.
 
 실제 transport를 연결하려면 기존 grant·공유 범위·예산과 실행 영수증에 대상 주소, 계정, operation, 외부 task와 context를 묶어야 한다.
 카드 설명은 권한이 없다. fixture는 고정 HTTPS 주소와 평문 한 부분만 허용하고 loopback, 다른 주소, redirect,
@@ -99,6 +107,13 @@ DNS 조회, 연결, bind와 listen은 비활성화했다. 전체 시험 기한�
   MCP protocol golden, discovery, handoff, raw path, 응답 위장, 취소와 detached peer의 CLI·MCP 재조회가 포함된다.
 - A2A 표본 재생은 `cargo test --locked -p oms-command-peer --test a2a`,
   승인과 재조회는 `cargo test --locked -p oms-command-peer --test peer_contract project_auto_consult_replays_one_read_only_native_call`로 확인한다.
-- **NOT_RUN** · [MCP 공식 server conformance](https://github.com/modelcontextprotocol/conformance)는 HTTP URL이 필요한데 OMS는 stdio로 동작한다.
-  A2A TCK, 외부 네트워크 실험, 실제 provider·host, 장시간 효과 측정은 이 검증에 포함되지 않았다.
+- [MCP 공식 도구](https://github.com/modelcontextprotocol/conformance) 0.1.16의 2025-11-25 서버 검사 중
+  initialize, ping, tools-list, resources-list 4건을 임시 loopback 중계로 stdio 서버에 전달해 통과했다.
+  `@modelcontextprotocol/core` 2.4.0으로 4개 프로필의 2026-07-28 탐색·목록·리소스 응답 22건을 검증했다.
+  세션과 패널 변경을 반영한 통합 바이너리에서 다시 확인했다. 두 UI 프로필에서 v52를 조회했고 임시 중계는 종료했다.
+- [ACP v1.38.0 스키마](https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v1.38.0)로
+  설정·기존 모드·기한 경과 3개 교환의 메시지 38개를 검증했다.
+- [A2A 공식 TCK](https://github.com/a2aproject/a2a-tck/tree/5e6f37c2d38eb3d7684686243c34d365c83df49b)에서
+  카드, 요청 세 건, 결과 두 건, 취소 오류 검사를 골라 공식 예제와 정규화한 표본 양쪽에서 통과했다.
+- **NOT_RUN** · 전체 MCP·Tasks 및 A2A 적합성 시험, 외부 전송, 실제 provider·host와 장시간 효과 측정.
 - 제품과 회귀 시험에는 새 의존성이 없다. 공식 예제 확인에만 별도 임시 환경을 썼다. 각 adapter를 되돌려도 기존 실행 영수증, grant와 승인 기록은 보존한다.
