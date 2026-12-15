@@ -2920,6 +2920,30 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
     assert!(evaluate(json!([seal(&late)])).is_err());
     late["metrics"]["peer_calls"][0]["second"] = json!(null);
     assert!(evaluate(json!([seal(&late)])).is_ok());
+    // Completion bounds an unknown start without attributing a time window.
+    for (state, used) in [("applied", true), ("called", false)] {
+        let mut row = mock("D", 0);
+        row["metrics"]["opportunities"][1]["state"] = json!(state);
+        row["metrics"]["peer_calls"][0]["second"] = json!(null);
+        row["metrics"]["peer_calls"][0]["result_used"] = json!(used);
+        for (finished, accepted) in [(7201, false), (7202, true), (7203, true)] {
+            row["metrics"]["peer_calls"][0]["finished_second"] = json!(finished);
+            let result = evaluate(json!([seal(&row)]));
+            assert_eq!(result.is_ok(), accepted, "{state} at {finished}");
+            if let Ok(report) = result {
+                let metrics = report.get("arms").get("D").get("metrics");
+                for name in [
+                    "concurrent_external_calls",
+                    "post_compaction_peer_calls",
+                    "after_2h_external_calls",
+                ] {
+                    assert!(metrics.get(name).get("n").is_int(0));
+                }
+            }
+        }
+        row["metrics"]["peer_calls"][0]["second"] = json!(7201);
+        assert!(evaluate(json!([seal(&row)])).is_err());
+    }
     let mut overlap = mock("D", 0);
     overlap["metrics"]["providers"]["mock-peer"]["calls"] = json!(4);
     overlap["metrics"]["elapsed_seconds"] = json!(7400);

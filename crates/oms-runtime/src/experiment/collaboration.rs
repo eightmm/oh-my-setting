@@ -242,12 +242,12 @@ fn peer_metrics(
                 Some(finish)
             }
         };
-        // An unknown start could follow any opportunity in this run. Never
-        // assign it to a measured time window.
+        // A known finish bounds an unknown start without assigning a time window.
+        let latest = second.or(finish).unwrap_or(end);
         if matches!(call.get("result_used"), Value::Bool(false)) {
-            unused.push(second.unwrap_or(end));
+            unused.push(latest);
         } else {
-            usable.push(second.unwrap_or(end));
+            usable.push(latest);
         }
         if let Some(t) = second {
             for (window, hit) in windows.iter_mut().zip(include(t)) {
