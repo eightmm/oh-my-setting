@@ -46,10 +46,6 @@ pub(super) fn guard_unbound(panel: &Panel<'_>, options: &Options) -> Result<()> 
     )
 }
 
-fn operation_value(value: &Value) -> Result<V> {
-    V::parse(&serde_json::to_vec(value).map_err(Error::new)?).map_err(Error::new)
-}
-
 /// A reusable Lead has one unresolved canonical assignment. Its report or an
 /// owner acknowledgement cannot release that reservation; the Plan must finish.
 pub(super) fn guard_lead(

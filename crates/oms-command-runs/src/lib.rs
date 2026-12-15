@@ -198,6 +198,13 @@ impl<'a> Context<'a> {
         }
     }
 }
+fn arg(args: &[OsString], i: &mut usize, name: &str) -> Result<OsString> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| Error::usage(format!("{name} requires a value")))
+}
+
 pub fn owns(command: &str) -> bool {
     matches!(command, "run-ledger" | "run-reconcile")
 }

@@ -1,6 +1,6 @@
 use crate::{
     AccountingFormat, AccountingSnapshot, Context, DigestRequest, Error, MemoryNote, Result,
-    Service, Services,
+    Service, Services, arg,
 };
 use crate::{ledger, process, store, usage, value::*};
 use chrono::{DateTime, Utc};
@@ -447,12 +447,6 @@ struct Options {
     memory: bool,
     agent: OsString,
 }
-fn take(args: &[OsString], i: &mut usize, name: &str) -> Result<OsString> {
-    *i += 1;
-    args.get(*i)
-        .cloned()
-        .ok_or_else(|| Error::usage(format!("{name} requires a value")))
-}
 fn options(args: &[OsString], repo: &Path, ctx: &Context<'_>) -> Result<Options> {
     let mut o = Options {
         ledger: repo.join("docs/EXPERIMENTS.jsonl"),
@@ -478,10 +472,10 @@ fn options(args: &[OsString], repo: &Path, ctx: &Context<'_>) -> Result<Options>
         let a = args[i].to_string_lossy();
         match a.as_ref() {
             "--ledger" => {
-                o.ledger = store::absolute(&ctx.cwd, Path::new(&take(args, &mut i, "--ledger")?))
+                o.ledger = store::absolute(&ctx.cwd, Path::new(&arg(args, &mut i, "--ledger")?))
             }
             "--job" => {
-                let id = take(args, &mut i, "--job")?
+                let id = arg(args, &mut i, "--job")?
                     .to_str()
                     .ok_or_else(|| Error::usage("invalid job id"))?
                     .to_owned();
@@ -493,7 +487,7 @@ fn options(args: &[OsString], repo: &Path, ctx: &Context<'_>) -> Result<Options>
                 }
             }
             "--memory" => o.memory = true,
-            "--agent" => o.agent = take(args, &mut i, "--agent")?,
+            "--agent" => o.agent = arg(args, &mut i, "--agent")?,
             _ => return Err(Error::usage(format!("unknown argument: {a}"))),
         }
         i += 1;
@@ -616,13 +610,13 @@ fn usage_cmd(
         let a = args[i].to_string_lossy();
         match a.as_ref() {
             "--experiment" => {
-                experiment = take(args, &mut i, "--experiment")?
+                experiment = arg(args, &mut i, "--experiment")?
                     .to_string_lossy()
                     .into_owned()
             }
-            "--job" => job = take(args, &mut i, "--job")?.to_string_lossy().into_owned(),
+            "--job" => job = arg(args, &mut i, "--job")?.to_string_lossy().into_owned(),
             "--ledger" => {
-                ledger = store::absolute(&ctx.cwd, Path::new(&take(args, &mut i, "--ledger")?))
+                ledger = store::absolute(&ctx.cwd, Path::new(&arg(args, &mut i, "--ledger")?))
             }
             "--json" => json = true,
             _ => return Err(Error::usage(format!("unknown argument: {a}"))),

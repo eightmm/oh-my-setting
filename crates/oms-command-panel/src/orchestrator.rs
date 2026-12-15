@@ -17,6 +17,7 @@ use account_binding::{
     AccountHost, AccountSelectionReceipt, AccountVerification, AlternateLeadScope, BindingAnchor,
     CodexChatHome, PersistedAccountBinding, SelectionTarget, SystemAccountHost,
 };
+use oms_command_operations::value::V;
 use oms_command_peer::native_model;
 use oms_panel_core::native::reference::process::Owner;
 use oms_panel_core::services::ExecutionRequest;
@@ -29,6 +30,10 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+fn operation_value(value: &Value) -> Result<V> {
+    V::parse(&serde_json::to_vec(value).map_err(Error::new)?).map_err(Error::new)
+}
 
 enum LeadAccount<'a> {
     Default(Option<&'a str>),
