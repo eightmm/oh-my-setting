@@ -1029,10 +1029,17 @@ fn run_with_source_writer(
                         navigation::Action::None => {}
                     }
                     card_replaces_main_dock(&nav, &mut chat);
-                    if direct_detail
-                        && !was_detail
-                        && nav.detail
-                        && row_authority
+                    let opened = direct_detail && !was_detail && nav.detail && row_authority;
+                    if opened
+                        && let Some(call) = calls.get(nav.selected)
+                        && call["refs"]["consultation_kind"] == "automatic"
+                        && let Some(attempt) = call["attempt"].as_str()
+                        && let Some(note) =
+                            oms_command_peer::consultation_revision(repo, attempt, interrupted)
+                    {
+                        nav.notice = Some(note);
+                    }
+                    if opened
                         && let Some(req) = board.as_ref().and_then(|board| {
                             detail_usage_request(
                                 board.scope.as_ref(),

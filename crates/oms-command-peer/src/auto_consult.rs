@@ -15,8 +15,8 @@ use std::{
 };
 
 pub(crate) mod background;
-pub use background::collaboration;
 use background::{Delivery, Limits};
+pub use background::{collaboration, consultation_revision};
 const ACTIONS: &[&str] = &[
     "auto",
     "auto-status",
@@ -113,6 +113,14 @@ fn digest(value: &impl Serialize) -> Result<String> {
 }
 
 impl Call {
+    fn checked_commit(&self) -> Option<&str> {
+        self.delivery
+            .as_ref()?
+            .commit
+            .as_deref()
+            .filter(|sha| oms_command_plan::json::hex(sha, 40))
+    }
+
     fn origin_result(&self) -> Option<&Settlement> {
         self.delivery
             .as_ref()
@@ -882,7 +890,7 @@ pub(crate) fn run(
     ] {
         let allowed = key == "repo"
             || task && matches!(key, "request-id" | "mcp-task")
-            || args.has("auto-status") && key == "session"
+            || args.has("auto-status") && matches!(key, "request-id" | "session")
             || (args.has("result") || args.has("cancel"))
                 && matches!(key, "request-id" | "session")
             || args.has("resume-request") && matches!(key, "request-id" | "grant-id")
@@ -937,7 +945,11 @@ pub(crate) fn run(
         return background::set_defaults(&state, &args, context);
     }
     if args.has("auto-status") {
-        return Ok(status(&background::inspect(&state)?, &store, &repo, &args));
+        let snapshot = background::inspect(&state)?;
+        if args.has("request-id") {
+            return background::detail(&snapshot, &args, context, &repo);
+        }
+        return Ok(status(&snapshot, &store, &repo, &args));
     }
     if args.has("disable-auto") {
         return state.update(context.interrupted, |grant| {
@@ -1744,10 +1756,7 @@ fn automatic(
     let commit = if grant.limits.committed_only && managed.is_none() {
         let base = match root {
             Some(call) => call
-                .delivery
-                .as_ref()
-                .and_then(|d| d.commit.as_deref())
-                .filter(|sha| oms_command_plan::json::hex(sha, 40))
+                .checked_commit()
                 .ok_or_else(|| Error::new(2, "missing checked revision"))?,
             None => "HEAD",
         };
@@ -1773,16 +1782,27 @@ fn automatic(
         .iter()
         .filter(|c| c.fingerprint == fingerprint)
         .any(|c| {
-            let earlier = c.delivery.as_ref().and_then(|d| d.commit.as_deref());
+            let earlier = c.checked_commit();
             c.kind.is_some()
                 || c.root_attempt_id.is_some()
-                || !review
-                    .zip(earlier)
-                    .is_some_and(|(new, old)| oms_command_plan::json::hex(old, 40) && old != new)
+                || !review.zip(earlier).is_some_and(|(new, old)| old != new)
         })
     {
         return fail("this consultation already has a request id");
     }
+    // The original receipt is immutable. Supply its base to the new peer
+    // without changing the replay fingerprint for pre-upgrade follow-ups.
+    let annotated;
+    let question = if let Some(base) = prior
+        .and_then(|(call, _)| call.checked_commit())
+        .filter(|_| commit.is_some())
+    {
+        annotated = format!("{question}\nPrevious answer based on commit {base}.");
+        safety::outbound_prompt(annotated.as_bytes())?;
+        &annotated
+    } else {
+        question
+    };
     let binding = crate::dispatch_context::DispatchContext::consultation_binding();
     // A managed call's physical operation id is minted here, recorded with the
     // reservation and passed to the launcher, so usage joins the owner rows.

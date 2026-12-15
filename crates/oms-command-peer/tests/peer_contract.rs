@@ -15781,6 +15781,30 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         *fixture.pin.lock().unwrap() = Some((a.clone(), "A", 1));
         checked(finish("q1"));
         check_pin();
+        let detail = |id| {
+            serde_json::from_str::<serde_json::Value>(&checked(run(&[
+                "--auto-status",
+                "--request-id",
+                id,
+            ])))
+            .unwrap()
+        };
+        assert!(!status().to_string().contains(&a));
+        let old = detail("q1");
+        assert_eq!(old["revision"]["basis"], a);
+        assert_eq!(old["revision"]["head"], b);
+        assert_eq!(old["revision"]["comparison"], "changed");
+        assert_eq!(detail(q2)["revision"]["comparison"], "same_commit");
+        assert!(!old.to_string().contains("A answer"));
+        let denied = run(&[
+            "--auto-status",
+            "--session",
+            "stranger",
+            "--request-id",
+            "q1",
+        ]);
+        assert_ne!(denied.0, 0);
+        assert!(denied.1.is_empty());
         assert_eq!(status()["collaboration"]["unread"], 2);
         assert!(checked(submit_at("q1")).contains("done"));
         assert_ne!(finish("q1").0, 0);
@@ -15798,6 +15822,12 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         rewrite_grant(&|calls| {
             assert_eq!(calls[0]["delivery"]["commit"], a);
             assert_eq!(calls[1]["delivery"]["commit"], b);
+            for (row, expected) in calls.iter().zip(["review changes", "same commit"]) {
+                let attempt = row["result"]["attempt_id"].as_str().unwrap();
+                let notice =
+                    oms_command_peer::consultation_revision(&repo.0, attempt, &STOP).unwrap();
+                assert!(notice.contains(expected), "{notice}");
+            }
             calls[0]["delivery"]
                 .as_object_mut()
                 .unwrap()
@@ -15805,6 +15835,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         });
         mark(&repo.0, "C");
         assert_ne!(submit_at("legacy").0, 0);
+        assert_eq!(detail("q1")["revision"]["comparison"], "unknown");
         assert_eq!(checked(read("q1")).trim(), "A answer");
         assert_eq!(status()["charged"], 2);
         checked(run(&["--disable-auto"]));

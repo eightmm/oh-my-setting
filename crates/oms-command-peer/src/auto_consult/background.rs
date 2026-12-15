@@ -364,6 +364,112 @@ fn receipt_value(grant: &str, call: &Call) -> Value {
     json!({"request_id":call.request_id,"target":call.target,"status":status(call),"delivery":delivery(call),
         "grant_id":grant, "created_at":created, "updated_at":updated, "task_eligible":task_eligible(call)})
 }
+// Only explicit detail reads compare HEAD. Never put the revision in the
+// checkout graph, hook payload or a transport receipt.
+fn revision(
+    grant: &Grant,
+    call: &Call,
+    args: &Args,
+    context: &Context<'_>,
+    repo: &Path,
+) -> Result<Value> {
+    recipient(call, args)?;
+    if !grant.enabled || session(args)? == storage::hash(b"") {
+        return fail("an enabled grant and originating session are required");
+    }
+    if !call.task_id.is_empty()
+        && !plan_binding(repo, &call.task_id)
+            .is_ok_and(|(plan, revision)| plan == call.plan_id && revision == call.task_sha256)
+    {
+        return fail("consultation belongs to an earlier task revision");
+    }
+    let basis = call
+        .checked_commit()
+        .filter(|_| grant.limits.committed_only);
+    let head = basis.and_then(|_| {
+        let bytes =
+            crate::process::git(context, repo, &["rev-parse", "--verify", "HEAD^{commit}"]).ok()?;
+        let sha = std::str::from_utf8(&bytes).ok()?.trim();
+        oms_command_plan::json::hex(sha, 40).then(|| sha.to_owned())
+    });
+    let comparison = match basis.zip(head.as_deref()) {
+        Some((a, b)) if a == b => "same_commit",
+        Some(_) => "changed",
+        None => "unknown",
+    };
+    let previous = call
+        .delivery
+        .as_ref()
+        .and_then(|d| d.parent.as_ref())
+        .and_then(|id| {
+            grant.calls.iter().find(|c| {
+                c.request_id == *id
+                    && recipient(c, args).is_ok()
+                    && c.plan_id == call.plan_id
+                    && c.task_id == call.task_id
+                    && c.task_sha256 == call.task_sha256
+            })
+        })
+        .and_then(Call::checked_commit)
+        .filter(|_| grant.limits.committed_only);
+    Ok(json!({"basis":basis, "head":head,"comparison":comparison,"previous_basis":previous}))
+}
+
+pub(super) fn detail(
+    grant: &Grant,
+    args: &Args,
+    context: &Context<'_>,
+    repo: &Path,
+) -> Result<Output> {
+    let id = args.required("request-id")?;
+    let call = grant
+        .calls
+        .iter()
+        .find(|c| c.request_id == id && c.root_attempt_id.is_none() && recipient(c, args).is_ok())
+        .ok_or_else(|| Error::new(2, "no consultation for this session"))?;
+    let mut receipt = receipt_value(&grant.id, call);
+    receipt["revision"] = revision(grant, call, args, context, repo)?;
+    Ok(out(format!("{receipt}\n")))
+}
+
+/// An explicit panel detail may name an attempt, never a session or request
+/// supplied by the displayed row. Resolve ownership from the private grant.
+pub fn consultation_revision(
+    repo: &Path,
+    attempt: &str,
+    interrupted: &AtomicBool,
+) -> Option<String> {
+    if attempt.is_empty() {
+        return None;
+    }
+    let grant = State::for_repo(repo).ok()?.read().ok()?;
+    let call = grant.calls.iter().find(|c| {
+        c.root_attempt_id.is_none()
+            && [c.origin_result(), c.result.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|r| r.attempt_id == attempt)
+    })?;
+    let context = Context {
+        cwd: repo,
+        source: repo,
+        interrupted,
+        executor: &crate::process::Native,
+        heartbeat: None,
+    };
+    let info = revision(&grant, call, &Args::default(), &context, repo).ok()?;
+    let basis = info["basis"].as_str().unwrap_or_default();
+    Some(match info["comparison"].as_str()? {
+        "same_commit" => format!("Peer base {} · same commit as HEAD", &basis[..12]),
+        "changed" => format!(
+            "Peer base {} · HEAD {} · review changes",
+            &basis[..12],
+            &info["head"].as_str()?[..12]
+        ),
+        _ => "Peer base · comparison unavailable".into(),
+    })
+}
+
 pub(super) fn receipt(grant: &str, call: &Call) -> Output {
     out(format!("{}\n", receipt_value(grant, call)))
 }
