@@ -10926,6 +10926,10 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
         -32602
     );
     wait(&|| starts() == 1);
+    let base = f.git(&["rev-parse", "HEAD"]);
+    f.git(&["commit", "--allow-empty", "-qm", "advance owner checkout"]);
+    let newer = f.git(&["rev-parse", "HEAD"]);
+    assert_ne!(base, newer);
     assert_eq!(status()["pending"], 1);
     reason(&[], "concurrency_limit_reached");
     reason(&[], "result_pending");
@@ -11006,10 +11010,17 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
         assert_eq!(code, 0, "{err}");
         serde_json::from_str::<serde_json::Value>(&out).unwrap()
     };
+    let detail = |id: &str| read_task(&["consult", "--auto-status", "--request-id", id]);
+    let original = detail("first");
+    assert_eq!(original["revision"]["basis"], base);
+    assert_eq!(original["revision"]["head"], newer);
+    assert_eq!(original["revision"]["comparison"], "changed");
     let observed = read_task(&task);
+    assert!(observed.get("revision").is_none());
     assert_eq!(observed["status"], "done");
     assert!(observed["created_at"].is_string() && observed["updated_at"].is_string());
     assert!(observed["text"].is_null());
+    assert_eq!(status()["collaboration"]["unread"], 1);
     let peer = a2a("s1", task_request("get", wire_id));
     assert_eq!(peer["result"]["status"]["state"], "TASK_STATE_COMPLETED");
     assert_eq!(
@@ -11059,6 +11070,10 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     assert!(
         prompt.contains("Compare the two parsers.") && prompt.contains("Check the alternative.")
     );
+    let follow_up = detail("second");
+    assert_eq!(follow_up["revision"]["previous_basis"], base);
+    assert_eq!(follow_up["revision"]["basis"], newer);
+    assert!(prompt.contains(&base));
     let stopping = a2a("s1", task_request("cancel", &second_id));
     assert_eq!(stopping["result"]["contextId"], *wire_id);
     assert!(matches!(
@@ -11159,6 +11174,9 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
         "s1",
     ];
     assert!(f.oms(&receive).2.contains("earlier task revision"));
+    let mut stale = receive;
+    stale[1] = "--auto-status";
+    assert!(f.oms(&stale).2.contains("earlier task revision"));
     let mut dismiss = receive;
     dismiss[1] = "--cancel";
     f.ok(&dismiss);

@@ -1386,8 +1386,12 @@ impl Server<'_> {
             if let Some(repo) = args.get("repo") {
                 one["repo"] = repo.clone();
             }
-            let (body, failed) = match self.peer_result_snapshot(&one, None) {
-                Ok(body) => (body, false),
+            // Resolve the selected body under the same checkout that passed
+            // the all-IDs authorization pass, even on the first (ready) read.
+            timer.checkout = Some(repo);
+            let (body, failed) = match self.read_peer_result(&one, None, timer) {
+                Ok(Some(body)) => (body, false),
+                Ok(None) => return Ok(None),
                 Err(crate::ToolError::Text(body)) => (body, true),
                 Err(error) => return Err(error),
             };
