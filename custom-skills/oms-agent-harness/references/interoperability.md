@@ -6,13 +6,13 @@ new task, approval, landing, provider-write, or publication authority.
 Live collaboration reuses the existing peer tools: `oms_peer_start` with
 `kind=message|ack` records only a thread turn; `oms_peer_result` with `thread`
 and optional `after` returns a bounded incremental page without starting a
-provider. Operation reads default to immediate; optional `wait_seconds` (0-50)
-waits inside the server for done/stalled, not log activity. Keep it below the
-host timeout; this serial stdio server serves its next request after the wait.
-Expiry returns running without cancelling, resubmitting, or starting a model.
-See state-memory.md for
-delivery versus acknowledgment and hook boundaries. Core discovery stays at
-12 tools; no subscription or push capability is advertised.
+provider. Operation reads default to immediate. Optional `wait_seconds` (0–50)
+waits for done/stalled while stdio can process other requests. Keep it below
+the host timeout. Expiry leaves the peer running. For multi-operation reads,
+pass `remaining_ids` as the next `ids` to collect other completed results too.
+`pending_ids` lists only running operations. See state-memory.md for delivery,
+acknowledgment and hook boundaries. Core discovery advertises 12 tools and
+no subscription or push capability.
 
 `oms_peer_start` accepts optional booleans `include_memory` and `include_task`
 for `consult`, `advise`, and `ask`. Omitted values preserve CLI defaults:
@@ -76,8 +76,8 @@ for selected evidence rather than paging through the entire answer.
 parallel calls (default: opening answers only). `thread_arguments` reads turns
 as they complete. `kind=message` notes enter the next configured round's shared
 snapshot; they never start a round or interrupt a model. Councils suggest zero
-operation wait to keep the connection available. Reuse cursors at useful task
-boundaries; no automatic client wakeup is implied.
+operation wait so individual turns can be read before the whole round ends.
+Reuse cursors at useful task boundaries. Clients receive no automatic wakeup.
 
 ## MCP protocol revisions
 

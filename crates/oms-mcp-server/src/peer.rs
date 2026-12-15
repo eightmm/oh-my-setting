@@ -633,6 +633,39 @@ fn consultation_task(receipt: &Value, id: &str, deliver: bool) -> Option<Value> 
     Some(task)
 }
 
+/// One result read retains its first deadline across worker turns. Only a
+/// validated, still-running peer may defer the reply.
+#[derive(Default)]
+pub(super) struct PeerWait {
+    pub next: Option<Instant>,
+    pub deadline: Option<Instant>,
+    checkout: Option<PathBuf>,
+}
+
+impl PeerWait {
+    fn repo(&self, server: &Server<'_>, args: &Value) -> Result<PathBuf, crate::ToolError> {
+        let path = server.repo(args)?;
+        if self
+            .checkout
+            .as_ref()
+            .is_some_and(|initial| initial != &path)
+        {
+            return Err("error: repository changed while waiting for peer results".into());
+        }
+        Ok(path)
+    }
+
+    fn defer_at(&mut self, now: Instant, seconds: i64) -> bool {
+        let end = *self
+            .deadline
+            .get_or_insert_with(|| now + Duration::from_secs(seconds as u64));
+        self.next = (now < end).then(|| end.min(now + Duration::from_millis(100)));
+        self.next.is_some()
+    }
+}
+
+type ReadStep = Result<Option<crate::Text>, crate::ToolError>;
+
 impl Server<'_> {
     fn peer_repo(&self, args: &Value) -> Result<(PathBuf, OsString), crate::ToolError> {
         let raw = text(args, "repo", 4096)?;
@@ -1180,7 +1213,7 @@ impl Server<'_> {
         std::thread::spawn(move || {
             let _ = owner.wait();
         });
-        let mut out = json!({"operation":op,"kind":kind,"started":true,"started_at":started,"targets":targets,"artifact_dir":dir_path.join("answers"),"run_dir":dir_path,"log":dir_path.join("run.log"),"result_arguments":{"repo":repo,"operation":op,"wait_seconds":if kind == "ask" {0} else {50}},"next": if kind == "ask" {"Council replies are published as completed turns. Read oms_peer_result with thread_arguments and reuse its cursor at useful task boundaries, not in a tight poll loop. Keep operation reads immediate while exchanging messages: a long wait blocks this serial connection. Post a note via kind=message for the next configured round; all seats receive the same round-start snapshot. Notes never start a round, interrupt a call, or grant new authority. Reads never start more model calls."} else {"The peer is running detached. Do authorized independent work or call oms_peer_result with result_arguments. Reduce wait_seconds if needed to stay below the host timeout. Avoid repeated immediate reads; expiry never restarts the peer."}});
+        let mut out = json!({"operation":op,"kind":kind,"started":true,"started_at":started,"targets":targets,"artifact_dir":dir_path.join("answers"),"run_dir":dir_path,"log":dir_path.join("run.log"),"result_arguments":{"repo":repo,"operation":op,"wait_seconds":if kind == "ask" {0} else {50}},"next": if kind == "ask" {"Council replies are published as completed turns. Read oms_peer_result with thread_arguments and reuse its cursor at useful task boundaries, not in a tight poll loop. Immediate reads let you check individual turns before the whole council finishes. Post a note via kind=message for the next configured round; all seats receive the same round-start snapshot. Notes never start a round, interrupt a call, or grant new authority. Reads never start more model calls."} else {"The peer is running detached. Do authorized independent work or call oms_peer_result with result_arguments. Reduce wait_seconds if needed to stay below the host timeout. Avoid repeated immediate reads; expiry never restarts the peer."}});
         if context.as_object().is_some_and(|m| !m.is_empty()) {
             out["context_options"] = context;
         }
@@ -1276,12 +1309,33 @@ impl Server<'_> {
         Ok(pretty(&payload))
     }
     pub(crate) fn peer_result(&self, args: &Value) -> ToolResult {
-        if args.get("ids").is_some() {
-            return self.peer_result_many(args);
-        }
         self.peer_result_snapshot(args, None)
     }
-    fn peer_result_many(&self, args: &Value) -> ToolResult {
+
+    fn peer_result_snapshot(
+        &self,
+        args: &Value,
+        mut captured: Option<CapturedSnapshot<'_>>,
+    ) -> ToolResult {
+        let mut wait = PeerWait::default();
+        loop {
+            if let Some(reply) = self.read_peer_result(args, captured.take(), &mut wait)? {
+                return Ok(reply);
+            }
+            std::thread::sleep(
+                wait.next
+                    .take()
+                    .expect("deferred read")
+                    .saturating_duration_since(Instant::now()),
+            );
+        }
+    }
+
+    pub(super) fn poll_peer_result(&self, args: &Value, wait: &mut PeerWait) -> Option<ToolResult> {
+        self.read_peer_result(args, None, wait).transpose()
+    }
+
+    fn peer_result_many(&self, args: &Value, timer: &mut PeerWait) -> ReadStep {
         if [
             "operation",
             "id",
@@ -1307,7 +1361,7 @@ impl Server<'_> {
             .as_array()
             .filter(|ids| (1..=16).contains(&ids.len()))
             .ok_or("error: ids must contain 1 to 16 operation ids")?;
-        let repo = self.repo(args)?;
+        let repo = timer.repo(self, args)?;
         let mut runs = Vec::with_capacity(ids.len());
         for id in ids {
             let op = id
@@ -1326,54 +1380,55 @@ impl Server<'_> {
             runs.push((op, dir));
         }
         let mut remaining_ids: Vec<_> = runs.iter().map(|(id, _)| *id).collect();
-        let deadline = Instant::now() + Duration::from_secs(wait as u64);
-        loop {
-            let states: Vec<_> = runs.iter().map(|(_, dir)| status(dir).0).collect();
-            if let Some(index) = states.iter().position(|state| *state != "running") {
-                let mut one = json!({"operation":runs[index].0});
-                if let Some(repo) = args.get("repo") {
-                    one["repo"] = repo.clone();
-                }
-                let (body, failed) = match self.peer_result_snapshot(&one, None) {
-                    Ok(body) => (body, false),
-                    Err(crate::ToolError::Text(body)) => (body, true),
-                    Err(error) => return Err(error),
-                };
-                let result = crate::value::from_slice(body.as_bytes())
-                    .map_err(|_| crate::ToolError::Text(body.clone()))?;
-                let pending: Vec<_> = runs
-                    .iter()
-                    .zip(&states)
-                    .filter_map(|((id, _), state)| (*state == "running").then_some(*id))
-                    .collect();
-                remaining_ids.remove(index);
-                let response = pretty(&json!({
-                    "id":runs[index].0, "result":result,
-                    "pending_ids":pending, "remaining_ids":remaining_ids
-                }));
-                return if failed {
-                    Err(response.into())
-                } else {
-                    Ok(response)
-                };
+        let states: Vec<_> = runs.iter().map(|(_, dir)| status(dir).0).collect();
+        if let Some(index) = states.iter().position(|state| *state != "running") {
+            let mut one = json!({"operation":runs[index].0});
+            if let Some(repo) = args.get("repo") {
+                one["repo"] = repo.clone();
             }
-            if self.interrupted.load(Ordering::Relaxed) {
-                return Err("error: interrupted".into());
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(pretty(&json!({
-                    "pending_ids":remaining_ids,"remaining_ids":remaining_ids,"result":null
-                })));
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+            let (body, failed) = match self.peer_result_snapshot(&one, None) {
+                Ok(body) => (body, false),
+                Err(crate::ToolError::Text(body)) => (body, true),
+                Err(error) => return Err(error),
+            };
+            let result = crate::value::from_slice(body.as_bytes())
+                .map_err(|_| crate::ToolError::Text(body.clone()))?;
+            let pending: Vec<_> = runs
+                .iter()
+                .zip(&states)
+                .filter_map(|((id, _), state)| (*state == "running").then_some(*id))
+                .collect();
+            remaining_ids.remove(index);
+            let response = pretty(&json!({
+                "id":runs[index].0, "result":result,
+                "pending_ids":pending, "remaining_ids":remaining_ids
+            }));
+            return if failed {
+                Err(response.into())
+            } else {
+                Ok(Some(response))
+            };
         }
+        if self.interrupted.load(Ordering::Relaxed) {
+            return Err("error: interrupted".into());
+        }
+        if wait > 0 && timer.defer_at(Instant::now(), wait) {
+            timer.checkout = Some(repo);
+            return Ok(None);
+        }
+        Ok(Some(pretty(&json!({
+            "pending_ids":remaining_ids,"remaining_ids":remaining_ids,"result":null
+        }))))
     }
-    fn peer_result_snapshot(
+    fn read_peer_result(
         &self,
         args: &Value,
         captured: Option<CapturedSnapshot<'_>>,
-    ) -> ToolResult {
+        timer: &mut PeerWait,
+    ) -> ReadStep {
+        if args.get("ids").is_some() {
+            return self.peer_result_many(args, timer);
+        }
         let wait = integer(args, "wait_seconds", 0, 0, 50)
             .map_err(|_| "error: wait_seconds must be an integer from 0 to 50")?;
         let page = args.get("answer_ref").is_some();
@@ -1425,7 +1480,7 @@ impl Server<'_> {
             if wait > 0 {
                 return Err("error: wait_seconds requires an operation, not a thread".into());
             }
-            return self.thread_exchange(args, "updates");
+            return self.thread_exchange(args, "updates").map(Some);
         }
         let after = args
             .get("after")
@@ -1434,7 +1489,7 @@ impl Server<'_> {
         if !after.is_empty() && !matches("result:[0-9a-f]{64}", after) {
             return Err("error: after must be a cursor from an operation result".into());
         }
-        let repo = self.repo(args)?;
+        let repo = timer.repo(self, args)?;
         let op = text(args, "operation", 128)?;
         if !operation(op) {
             return Err("error: operation must be an id returned by oms_peer_start".into());
@@ -1443,8 +1498,7 @@ impl Server<'_> {
             .map_err(|_| format!("error: unknown operation: {op}"))?
             .path;
         let mut payload = json!({"operation":op,"log":dir.join("run.log")});
-        let deadline = Instant::now() + Duration::from_secs(wait as u64);
-        let (mut state, mut code) = captured
+        let (state, code) = captured
             .as_ref()
             .map_or_else(|| status(&dir), |c| (c.state, c.code));
         let meta = captured
@@ -1458,18 +1512,16 @@ impl Server<'_> {
             if state != "done" || !owned {
                 return Err("error: answer ranges require a completed operation with operation-owned artifacts".into());
             }
-            return answer_page(&repo, op, args, code.unwrap_or(1));
+            return answer_page(&repo, op, args, code.unwrap_or(1)).map(Some);
         }
-        while state == "running" && wait > 0 {
+        if state == "running" && wait > 0 {
             if self.interrupted.load(Ordering::Relaxed) {
                 return Err("error: interrupted".into());
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
+            if timer.defer_at(Instant::now(), wait) {
+                timer.checkout = Some(repo);
+                return Ok(None);
             }
-            std::thread::sleep(remaining.min(Duration::from_millis(100)));
-            (state, code) = status(&dir);
         }
         let answers = owned.then(|| dir.join("answers"));
         let mut uncaptured_scan = None;
@@ -1506,7 +1558,7 @@ impl Server<'_> {
             });
             let out = result_response(payload, after)?;
             return if state == "running" {
-                Ok(out)
+                Ok(Some(out))
             } else {
                 Err(out.into())
             };
@@ -1612,7 +1664,7 @@ impl Server<'_> {
             payload["answer_errors"] = json!(errors);
         }
         let out = result_response(payload, after)?;
-        if bad { Err(out.into()) } else { Ok(out) }
+        if bad { Err(out.into()) } else { Ok(Some(out)) }
     }
     fn grant_task(&self, method: &str, id: &str) -> Result<Value, (i32, String)> {
         let denied = || {
@@ -2422,6 +2474,23 @@ mod tests {
     use super::*;
     use oms_command_operations::peer_operations::status_with;
     use rustix::process::Pid;
+
+    #[test]
+    fn result_read_keeps_its_first_deadline_across_worker_turns() {
+        let start = Instant::now();
+        let mut wait = PeerWait::default();
+        let end = start + Duration::from_secs(50);
+        for second in 0..50 {
+            let now = start + Duration::from_secs(second);
+            assert!(wait.defer_at(now, 50));
+            assert_eq!(wait.next, Some(now + Duration::from_millis(100)));
+            assert_eq!(wait.deadline, Some(end));
+        }
+        assert!(wait.defer_at(end - Duration::from_millis(1), 50));
+        assert_eq!(wait.next, Some(end));
+        assert!(!wait.defer_at(end, 50));
+        assert!(wait.next.is_none());
+    }
 
     #[test]
     fn checkout_grant_operations_are_fixed_and_keep_arguments_as_data() {

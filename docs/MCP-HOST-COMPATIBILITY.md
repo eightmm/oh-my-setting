@@ -264,13 +264,18 @@ Streamable HTTP와 그 OAuth server 경로의 구현·적합성은 이 점검에
 Queue가 가득 차면 실행하지 않고 기존 `-32000` busy 오류를 반환한다. 활성 ID를 중복 사용한 요청은
 실행 전에 `-32600`으로 거부하며 완료·거절한 요청은 registry에서 제거한다.
 
-취소된 대기 요청은 dequeue할 때 실행을 생략하며 즉시 queue에서 물리적으로 제거하지는 않는다.
-이미 실행 중인 native 동작은 안전하게 끝낸다.
-**중간 실행 지점에서 협력적으로 멈추는 기능은 아직 없다.** 취소를 Main·Lead 중지,
-프로젝트 취소나 MCP Tasks의 `tasks/cancel`로 변환하지 않는다. 공개 동기 embedding API인
-`handle`/`serve`/`serve_with_services`에 비동기 취소가 추가된 것도 아니다.
-따라서 후속 응답 억제와 queued 실행 방지는 구현됐지만 모든 작업의 즉시 중단이나
-전체 MCP 적합성 인증을 주장하지 않는다.
+Core와 Full의 `oms_peer_result`에서 `ids`로 여러 건을 조회하면 입력순으로 종료된 한 건을
+돌려준다. 다음 호출에는 `remaining_ids`를 사용한다. 이 목록에는 아직 반환하지 않은 완료 건과
+실행 중인 건이 모두 들어간다. `pending_ids`에는 실행 중인 건만 들어간다. 두 목록 모두
+첫 등장 순서를 유지하고 중복 ID를 제거한다. 다른 세션의 작업이 섞이면 전체 조회를 거절한다.
+
+단일·다중 결과를 기다리는 동안 같은 worker가 `tasks/cancel` 등 다른 요청을 처리한다.
+대기 중인 조회는 기존 수용 한도에 포함되고 최초 마감 시각을 유지한다. EOF나 연결 인계 시에는
+마지막 상태를 반환한다. `notifications/cancelled`는 해당 RPC의 대기와 응답만 중단한다.
+큐에서 대기하던 요청은 꺼낼 때 취소 여부를 확인한다. 실제 작업의 취소는 소유권과 상태를
+검사하는 `tasks/cancel`을 사용하고 `tasks/get`으로 접수와 종료를 구분한다.
+이미 시작한 다른 native 동작은 안전하게 끝낸다. 공개 동기 API인
+`handle`/`serve`/`serve_with_services`는 기존 대기 방식을 유지한다.
 
 [MCP Apps 규격][mcp-apps-stable]의 `ui/notifications/size-changed`는 Home/Graph와
 Conversation에 구현했다. 실제 host browser 설치·렌더링, 보조공학 사용, 시각적 대비와

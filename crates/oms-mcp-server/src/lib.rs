@@ -393,6 +393,9 @@ impl<'a> Server<'a> {
         self.handle_value(&message.to_value())
     }
     fn handle_value(&mut self, message: &Value) -> Option<Value> {
+        self.dispatch(message, None)
+    }
+    fn dispatch(&mut self, message: &Value, wait: Option<&mut peer::PeerWait>) -> Option<Value> {
         if let Err(response) = protocol::validate(message, self.protocol, PROTOCOLS) {
             return Some(response);
         }
@@ -549,7 +552,10 @@ impl<'a> Server<'a> {
                 } else {
                     let output = match name {
                         "oms_peer_start" => self.start_peer(args),
-                        "oms_peer_result" => self.peer_result(args),
+                        "oms_peer_result" => match wait {
+                            Some(wait) => self.poll_peer_result(args, wait)?,
+                            None => self.peer_result(args),
+                        },
                         "oms_peer_operations" => self.peer_operations(args),
                         "oms_memory_recall" => self.memory_recall(tool, args),
                         "oms_state_compact" => self.state_compact(tool, args),
@@ -802,17 +808,46 @@ impl Server<'_> {
             write_response(out.0, response)
         };
         std::thread::scope(|scope| {
-            let (queue, pending) =
-                std::sync::mpsc::sync_channel::<(&'static str, cancellation::Frame)>(8);
-            let worker = scope.spawn(|| -> io::Result<()> {
-                for (version, frame) in pending {
+            const QUEUED: usize = 8;
+            type Work = (&'static str, cancellation::Frame);
+            let (queue, pending) = std::sync::mpsc::sync_channel::<Work>(QUEUED);
+            let worker = scope.spawn(move || -> io::Result<()> {
+                use std::sync::mpsc::RecvTimeoutError;
+                use std::time::Instant;
+                let mut sleeping: Vec<(Instant, Work)> = Vec::new();
+                let mut draining = false;
+                loop {
+                    let (version, mut frame) = if let Some((index, (next, _))) =
+                        sleeping.iter().enumerate().min_by_key(|(_, (at, _))| *at)
+                    {
+                        let delay = next.saturating_duration_since(Instant::now());
+                        if draining || delay.is_zero() {
+                            sleeping.remove(index).1
+                        } else {
+                            match pending.recv_timeout(delay) {
+                                Ok(work) => work,
+                                Err(RecvTimeoutError::Timeout) => sleeping.remove(index).1,
+                                Err(RecvTimeoutError::Disconnected) => {
+                                    draining = true;
+                                    sleeping.remove(index).1
+                                }
+                            }
+                        }
+                    } else {
+                        let Ok(work) = pending.recv() else { break };
+                        work
+                    };
                     if runtime.interrupted.load(Ordering::Relaxed) {
                         finish(&frame, None, true)?;
                         break;
                     }
                     runtime.protocol = version;
-                    let response = frame.run(&mut runtime);
-                    finish(&frame, response, true)?;
+                    let response = frame.run(&mut runtime, draining);
+                    if let Some(wake) = frame.wake() {
+                        sleeping.push((wake, (version, frame)));
+                    } else {
+                        finish(&frame, response, true)?;
+                    }
                 }
                 Ok(())
             });
@@ -858,19 +893,23 @@ impl Server<'_> {
                     .map_err(|_| io::Error::other("MCP writer unavailable"))?
                     .1
                     .register(request);
-                let frame = match frame {
+                let mut frame = match frame {
                     Ok(frame) => frame,
                     Err(response) => return write(Some(response)),
                 };
                 if !is_runtime && !(is_open && in_flight.load(Ordering::Acquire) == 0) {
-                    return finish(&frame, frame.run(&mut self), false);
+                    let response = frame.run(&mut self, true);
+                    return finish(&frame, response, false);
                 }
-                in_flight.fetch_add(1, Ordering::AcqRel);
+                // A sleeping read still owns its original admission slot.
+                if in_flight.fetch_add(1, Ordering::AcqRel) > QUEUED {
+                    return finish(&frame, frame.busy(self.protocol, PROTOCOLS), true);
+                }
                 match queue.try_send((self.protocol, frame)) {
                     Ok(()) => Ok(()),
-                    Err(std::sync::mpsc::TrySendError::Full((_, frame))) => {
+                    Err(std::sync::mpsc::TrySendError::Full((_, mut frame))) => {
                         let response = if is_open {
-                            frame.run(&mut self)
+                            frame.run(&mut self, true)
                         } else {
                             frame.busy(self.protocol, PROTOCOLS)
                         };

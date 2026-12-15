@@ -1815,12 +1815,13 @@ interruption is implied. MCP reuses `oms_peer_start` message/ack modes and
 #### Bounded operation waits
 
 Operation reads optionally wait up to 50 seconds (`wait_seconds`) for completion
-inside the existing server; log activity does not wake that wait. Default reads
-remain immediate and expiry never cancels or restarts the peer. The host timeout
-must exceed the wait; this serial stdio server cannot handle another request
-until it returns.
+inside the existing server. Default reads remain immediate. Keep the wait below
+the host timeout. The stdio worker can process other requests between checks.
+Expiry and RPC cancellation leave the underlying peer running.
 Pass `ids` (1–16 operation IDs from the same checkout) to `oms_peer_result` to
-receive the first terminal result and the IDs still pending, or all pending IDs on timeout.
+receive the first terminal result in input order, or a null result on timeout.
+Pass `remaining_ids` on the next read to collect all other results.
+`pending_ids` lists only running operations.
 Start responses include `result_arguments` for that bounded read of the same
 operation. Install/update distributes the shared waiting guidance through the
 existing global-rule and skill links; it does not add polling hooks or overwrite
