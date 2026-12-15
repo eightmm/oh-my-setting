@@ -17,7 +17,7 @@ mod route;
 mod snapshot;
 mod source;
 
-pub use payload::{CheckedExec, SourceFile, SourceInventory, ValidatedPayload};
+pub use payload::{SourceFile, SourceInventory, ValidatedPayload};
 pub use producer::ReferenceProducer;
 pub use route::{
     CommandAdapter, CommandOutput, Frontdoor, Navigation, Prepared, PrivateInvocation, Route,

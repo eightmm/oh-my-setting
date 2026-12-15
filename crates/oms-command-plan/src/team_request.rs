@@ -249,36 +249,8 @@ fn bounded_text(text: &str, maximum: usize) -> Result<()> {
     )
 }
 impl Plan<'_> {
-    /// Parent-only report metadata, not sender authentication or launch authority.
-    /// The native consumer must authenticate its actual owned channel first.
-    pub fn record_team_report_before(
-        &self,
-        admission: AdmissionRequest,
-        expected_binding: &str,
-        request: &Value,
-        source: &RequestEnrollment<'_>,
-        deadline: Instant,
-    ) -> Result<Value> {
-        require(
-            request.text("action") == "report_blocker",
-            "report writer accepts only report_blocker",
-        )?;
-        self.record_team_request_before(admission, expected_binding, request, source, deadline)
-    }
     /// Records an authenticated consumer's bounded proposal/report as data.
     /// Proposed tasks do not enter the task graph or authorize their execution.
-    pub fn record_team_request_before(
-        &self,
-        admission: AdmissionRequest,
-        expected_binding: &str,
-        request: &Value,
-        source: &RequestEnrollment<'_>,
-        deadline: Instant,
-    ) -> Result<Value> {
-        validate_request(request)?;
-        let guard = self.team_admission_before(admission.clone(), deadline)?;
-        self.record_team_request_with_guard(&guard, &admission, expected_binding, request, source)
-    }
     pub fn record_team_request_bounded(
         &self,
         admission: AdmissionRequest,
@@ -290,16 +262,6 @@ impl Plan<'_> {
     ) -> Result<Value> {
         validate_request(request)?;
         let guard = self.team_admission_bounded(admission.clone(), deadline, bounds)?;
-        self.record_team_request_with_guard(&guard, &admission, expected_binding, request, source)
-    }
-    fn record_team_request_with_guard(
-        &self,
-        guard: &crate::team::AdmissionGuard<'_, '_>,
-        admission: &AdmissionRequest,
-        expected_binding: &str,
-        request: &Value,
-        source: &RequestEnrollment<'_>,
-    ) -> Result<Value> {
         let deadline = guard.deadline();
         require(
             guard.binding().get("member").text("role") == "lead" && !admission.write,

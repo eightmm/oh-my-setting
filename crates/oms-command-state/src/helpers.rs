@@ -302,16 +302,6 @@ pub fn cache_age(last_seen: Option<i64>, now: i64) -> Option<i64> {
     last_seen.map(|t| now.saturating_sub(t).max(0))
 }
 
-pub fn cache_note(subject: &str, age: Option<i64>, change: &str) -> Option<String> {
-    let window = std::env::var("OMS_CACHE_WARM_SECONDS")
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .filter(|v| (0..=86400).contains(v))
-        .unwrap_or(300);
-    let age = age?;
-    (window > 0 && age <= window).then(|| format!("note: {subject} was active {age}s ago (warm window {window}s); changing {change} rebuilds the provider prompt-cache prefix. Proceeding."))
-}
-
 pub fn project(root: &Path) -> Value {
     let mut row = object([
         ("schema", number(1)),

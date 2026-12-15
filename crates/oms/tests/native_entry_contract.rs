@@ -1365,6 +1365,10 @@ fn selection_is_inert_and_unowned_dispatch_reports_error() {
     let before = files(&data);
     for (argv, dispatch_err) in [
         (
+            vec!["slurm-submit".into(), "--help".into()],
+            b"error: unknown tool: slurm-submit (use: oms slurm submit)\n".as_slice(),
+        ),
+        (
             vec!["slurm-lint.sh".into(), "--help".into()],
             b"error: unknown tool: slurm-lint.sh (run: oms list --all)\n".as_slice(),
         ),

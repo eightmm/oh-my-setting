@@ -30,6 +30,26 @@ Git 작업 트리에서 대화형 `oms`, `oms panel`, `oms panel --repo PATH`는
 
 **UNVERIFIED** [프로필](../config/capability-profiles.json)의 `container`, `remote`는 도구 및 설정 확인용이다. 범용 native 실행 백엔드는 지원하지 않는다. 외부 Rust·JSON 소비자 및 목록 밖의 공급자별 환경변수는 이번 저장소 감사 범위를 벗어난다.
 
+## #963 이후의 실행 경로 감사
+
+설치용 실행기는 인자가 없으면 검증된 dispatch에 넘길 명령이 없어 종료 코드 2로 실패했다.
+이제 저장소의 실행기와 같이 대화형 터미널에서는 `panel`, 그 밖에는 도움말로 연결한다.
+Claude 마켓플레이스에서 삭제된 `oms-panel-orchestrator` 항목을 제거했다.
+작업 제어는 기존 감독 프로세스와의 호환을 위해 저장소 잠금 뒤에 작업별 잠금을 취한다.
+
+`a14a51f1a`에서 workspace 참조, CLI 등록, 설치·업데이트, 테스트와 저장 형식을 확인했다. [명령 이관표](COMPONENTS.md#command-migration)의 그룹 명령은 기존 레지스트리를 진단에도 사용한다. 예전 이름을 실행하면 종료 코드 2와 새 표기를 반환한다. `agent-role`과 `deps`는 대체 명령이 없어 등록하지 않는다. 기존 서비스 ID와 실행 기록은 유지한다.
+
+| 판단 | 호출자와 근거 | 유지 경로와 검증 |
+| --- | --- | --- |
+| REMOVE | #899·#901의 `GoalProjection`은 [campaign_usage](../crates/oms-command-autonomy/src/campaign_usage.rs) 내부 테스트만 호출했다. CLI·런타임에 연결되지 않은 목표별 결합 코드와 전용 테스트를 삭제했다. | 실제 캠페인은 `campaign.rs` → `summary` → `budget::project`에서 물리 호출·사용량·예약을 계속 집계한다. [예산 회귀 테스트](../crates/oms-command-autonomy/tests/campaign_usage.rs)를 유지한다. |
+| CONSOLIDATE | [관리 작업](../crates/oms-panel-core/src/jobs.rs)의 별도 다중 작업 실행기는 parity 테스트에서만 직접 실행했다. 미사용 로그·정지 증명 래퍼와 정적 단축키 문자열도 제거했다. | 기존 감독 프로세스가 레시피 해시, 경로, UID, 세대와 소유권을 검사한다. [재시작 테스트](../crates/oms-panel-core/tests/parity.rs)는 실제 승인 파이프를 거친다. 제어 요청과 로그·보관은 같은 레코드 잠금을 쓴다. |
+| REMOVE | tick의 독립 텍스트 출력기·파서와 일정 확인 사본은 실제 명령에서 호출되지 않았다. 상태 모듈의 캐시 경고도 호출자가 없었다. | [tick](../crates/oms-command-lifecycle/src/tick.rs)은 기존 JSON 영수증과 실행당 한 번만 재개하는 콜백을 사용한다. 일정·일일 제한·손상된 영수증의 거절 테스트는 유지한다. |
+| SIMPLIFY | Plan의 사용되지 않는 투영 래퍼와 Team 요청 래퍼 두 개를 삭제했다. | runtime이 직접 쓰는 `oms-work-inspect`와 `services_team_requests`의 기한·한도가 있는 승인 경로를 유지한다. Plan의 직접 의존성 하나만 제거했다. |
+| REMOVE | [bootstrap](../crates/oms-bootstrap/src/route.rs)의 별도 exec API는 부모 실행기와 설치 스크립트에서 사용하지 않았다. | `native_args`와 검증된 비공개 dispatch를 유지한다. [설치 테스트](../tests/install-lifecycle-smoke.sh)는 새 명령, 이전 명령 거절, 이전 OMS 스킬 정리와 같은 이름의 사용자 파일 보존을 확인한다. |
+| KEEP | 기본 실행은 `commands::run_mode` → `native_panel::default_main`을 쓴다. `watch`에서 여전히 `orchestrator::Panel`을 읽는다. Graph·Memory·Plan·Autopilot·Recipe에 명시적 CLI 경로가 있다. | 선택적 Board와 기존 세션의 소유권·복구를 유지한다. 앱과 플러그인은 현재 `oms state dashboard` 및 MCP를 사용한다. |
+
+**UNVERIFIED** 외부 Rust 소스가 삭제한 내부 API를 직접 가져오는지는 확인할 수 없다. 외부 프로젝트는 변경하지 않는다. 회귀가 발견되면 해당 변경을 되돌린 빌드를 같은 설치 절차로 배포한다. 원래 실행 기록이나 lease를 초기화할 필요가 없다.
+
 ## 자격 증명 경계
 
 - 네이티브 자식에게 다른 공급자의 알려진 override를 넘기지 않는다. 별도 계정에 바인딩한 Codex·Claude 실행은 해당 계정과 충돌하는 override도 제거한다. Claude의 기존 자격 증명 충돌 거절은 유지한다.

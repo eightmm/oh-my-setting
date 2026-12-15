@@ -1514,6 +1514,10 @@ impl oms_bootstrap::CommandAdapter for NativeAdapter {
         owns_invocation(args)
     }
 
+    fn spelling<'a>(&self, name: &'a str) -> &'a str {
+        registry::spelling(name)
+    }
+
     fn navigation(&self, args: &[OsString], source: &Path) -> oms_bootstrap::CommandOutput {
         registry::run(args, source)
     }
@@ -1567,14 +1571,8 @@ fn frontdoor_error(err: oms_bootstrap::Error) -> ! {
 }
 
 fn unowned_dispatch_exit(argv: &[OsString]) -> ! {
-    use std::io::Write;
     let tool = argv.first().map_or(OsStr::new(""), OsString::as_os_str);
-    let mut msg = oms_bootstrap::unknown_tool(tool).diagnostic().to_vec();
-    msg.push(b'\n');
-    let mut stderr = std::io::stderr().lock();
-    let _ = stderr.write_all(&msg);
-    let _ = stderr.flush();
-    std::process::exit(2);
+    frontdoor_error(oms_bootstrap::unknown_tool(tool, &NativeAdapter))
 }
 
 fn prepare_frontdoor(argv: &[OsString]) -> (Vec<OsString>, PathBuf) {

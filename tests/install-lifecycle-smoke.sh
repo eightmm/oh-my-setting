@@ -111,7 +111,10 @@ for mode in symlink copy; do
   for tool in node uv gh ntn codex; do
     cat > "$case_dir/bin/$tool" <<'EOF'
 #!/usr/bin/env bash
-case "${1:-}" in --version|-V) echo "v99.0.0" ;; esac
+case "${1:-}" in
+  --version|-V) echo "v99.0.0" ;;
+  *) if [ -t 0 ] && [ -t 1 ]; then echo "native fixture ${0##*/}"; fi ;;
+esac
 exit 0
 EOF
     chmod +x "$case_dir/bin/$tool"
@@ -199,6 +202,22 @@ EOF
   (
     cd "$case_dir/checkout"
     "$HOME/.local/bin/oms" list >/dev/null || fail "installed oms list failed ($mode)"
+    out="$("$HOME/.local/bin/oms" </dev/null)" || fail "installed noninteractive oms failed ($mode)"
+    [[ "$out" = 'Usage: oms '* ]] || fail "missing noninteractive help ($mode)"
+    if [[ "$(uname -s)" = Linux ]] && command -v script >/dev/null && command -v timeout >/dev/null; then
+      git init -qb main "$case_dir/native-project"
+      out="$(cd "$case_dir/native-project" &&
+        OMS_PANEL_MAIN=codex SHELL=/bin/sh timeout 15 script -qec oms /dev/null </dev/null)" ||
+        fail "installed TTY launch failed ($mode): $out"
+      [[ "${out//$'\r'/}" = "native fixture codex" ]] || fail "expected one native session ($mode): $out"
+    fi
+    out="$("$HOME/.local/bin/oms" state dashboard --help)" ||
+      fail "installed grouped dashboard command failed ($mode)"
+    grep -Fq 'oms state dashboard' <<< "$out" || fail "dashboard help retained an old invocation ($mode)"
+    code=0
+    out="$("$HOME/.local/bin/oms" dashboard --help 2>&1)" || code=$?
+    [[ "$code" = 2 && "$out" = *'oms state dashboard'* ]] ||
+      fail "retired dashboard spelling needs a migration diagnostic and no dispatch ($mode)"
     "$HOME/.local/bin/oms" doctor --no-model-doctor >/dev/null ||
       fail "installed oms doctor failed ($mode)"
 
@@ -250,6 +269,14 @@ EOF
 
     "$HOME/.local/bin/oms" update --check >/dev/null || fail "oms update --check failed ($mode)"
     if [ "$mode" = copy ]; then
+      # A previous symlink installation can leave a dangling link after checkout.
+      # A same-name skill in another host can be entirely user-owned.
+      retired=oms-panel-orchestrator
+      stale="$HOME/.codex/skills/$retired"
+      local_skill="$HOME/.claude/skills/$retired"
+      ln -s "$case_dir/checkout/custom-skills/$retired" "$stale"
+      mkdir "$local_skill"
+      printf 'user-owned skill\n' > "$local_skill/SKILL.md"
       notify_config="$HOME/.codex/config.toml"
       mkdir -p "${notify_config%/*}"
       jq -Rr --arg checkout "$case_dir/checkout" \
@@ -262,6 +289,13 @@ EOF
         fail "update with legacy Codex notifier failed ($mode)"
       jq -e --arg rev "$rev2" '.commit == $rev' "$receipt" >/dev/null ||
         fail "notifier migration did not reach the incoming revision ($mode)"
+      [[ ! -L "$stale" && ! -e "$stale" ]] ||
+        fail "update retained the previous orchestration skill ($mode)"
+      grep -Fxq 'user-owned skill' "$local_skill/SKILL.md" ||
+        fail "update touched a user-owned skill ($mode)"
+      out="$("$HOME/.local/bin/oms" run ledger --help)" ||
+        fail "updated grouped ledger command failed ($mode)"
+      grep -Fq 'oms run ledger' <<< "$out" || fail "ledger help retained an old invocation ($mode)"
       native_notify="$(jq -cn --arg launcher "$HOME/.local/bin/oms" '[$launcher,"codex-turn-notify"]')"
       grep -Fqx "notify = $native_notify" "$notify_config" ||
         fail "update did not migrate the owned legacy Codex notifier ($mode)"
@@ -270,6 +304,8 @@ EOF
         fail "rollback after notifier migration failed ($mode)"
       jq -e --arg rev "$rev1" '.commit == $rev' "$receipt" >/dev/null ||
         fail "notifier rollback did not restore the previous revision ($mode)"
+      [[ ! -L "$stale" && ! -e "$stale" ]] ||
+        fail "rollback reactivated the old orchestration skill ($mode)"
       cmp -s "$case_dir/migrated-codex.toml" "$notify_config" ||
         fail "rollback changed the migrated Codex settings ($mode)"
       OMS_TERMINAL_NOTIFY=0 "$HOME/.local/bin/oms" codex-turn-notify '{}' ||

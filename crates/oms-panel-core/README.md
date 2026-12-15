@@ -18,7 +18,7 @@ It adds no external dependencies and does not enable
 | `salvage` | `SalvageRequest`, `Capture`; `managed`, `capture`, `salvage`, `payload`, `encoding_warnings`, `record_provenance`, `empty_provenance`, `continuation_patch` |
 | `terminals` | `PrivateStore`, `SessionProof`; `open_terminal`, `read_terminal`, `stop_terminal`, `terminal_gone`, `forget_terminal`, `session_proof`, `controller_store`, process identity and bounded preview helpers |
 | `workspaces` | `list_workspaces`, `workspace_proof`, `open_workspace`, `focus`, `workspace_gone`, `forget_workspace` |
-| `jobs` | `Jobs::{open,run_job,restart_job,poll,interrupt_job,stop_job,list_jobs}`, `job_logs`, `archivable`, `forget_job` |
+| `jobs` | `spawn_job`, `spawn_restart_job`, `request_job_control`, `list_public_jobs`, `read_job_logs`, `archivable`, `forget_job` |
 | `history` | `capacity`, `transfer`, `archive`, `restore`, `forget_record` |
 | `routing` | `Policy`, `Candidate`, `Route`, `RouteSnapshot`, `ProviderEvidence`, `RoutingInputs`, `Accounts`; allocation, catalog/model-family and quota helpers |
 | `state` | `Snapshot`; acquisition, save/load, main selection and work-report projections |
@@ -41,13 +41,12 @@ in this crate.
   confirmed reaped exit. Unexpected files and stale generations preserve data.
 * Restart requires an active, confirmed exited generation, matching recipe
   digest/repository/uid, canonical directory, valid explicit argv, and a log
-  within `LOG_LIMIT`. Under allocator and record locks it publishes the next
-  starting generation, clears the log and spawns. Spawn/setup failure restores
-  both old log bytes and the old record. Successful starts clear prior exit,
-  completion and pending-control fields and advance the generation once.
-  Only the spawning reactor can signal its jobs. `Jobs::open` requires exclusive
-  dedicated Linux subreaper ownership; a threaded host must supply its native
-  job integration instead of constructing a competing reactor.
+  within `LOG_LIMIT`. The record lock protects generation changes and control
+  requests. The prior record and log survive a supervisor spawn failure.
+  The new generation and empty log must be published before opening the gate.
+  The dedicated Linux supervisor rechecks its birth identity and recipe before
+  launch. Only its spawning reactor can signal the job. A failure after gate
+  release never implies permission to retry.
 * Candidate selection follows explicit `panel_continues` chains. Fresh failed
   retries are superseded only by a later successful/admitted round with the
   same task, purpose, eligible parent lineage and verbatim covering scope.
