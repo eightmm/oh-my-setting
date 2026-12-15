@@ -2028,14 +2028,35 @@ fn dispatch_owned(
         },
         _ if oms_command_lifecycle::owns(tool, local) => {
             match services_collab::CollabServices::new(interrupted, source) {
-                Ok(collab) => oms_command_lifecycle::run_with_services(
-                    tool,
-                    local,
-                    &cwd,
-                    source,
-                    interrupted,
-                    &collab,
-                ),
+                Ok(collab) => {
+                    let mut output = oms_command_lifecycle::run_with_services(
+                        tool,
+                        local,
+                        &cwd,
+                        source,
+                        interrupted,
+                        &collab,
+                    );
+                    // Only an explicit repair can reload the host's shared config. Keep
+                    // unattended updates, previews and ordinary hook execution passive.
+                    if tool == "doctor"
+                        && output.0 == 0
+                        && local.iter().any(|s| s == "--repair")
+                        && local.iter().all(|s| {
+                            matches!(
+                                s.to_str(),
+                                Some("--repair" | "--json" | "--no-model-doctor")
+                            )
+                        })
+                        && std::env::var_os("CODEX_THREAD_ID").is_some()
+                        && let Err(reason) = oms_command_hooks::refresh_codex_hooks(&cwd)
+                    {
+                        output.2.extend_from_slice(
+                            format!("Codex hook refresh: {reason}\n").as_bytes(),
+                        );
+                    }
+                    output
+                }
                 Err(e) => err_output(e),
             }
         }

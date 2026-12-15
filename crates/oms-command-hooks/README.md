@@ -10,6 +10,13 @@ commands. All three return or classify malformed owned invocations. Execution
 returns `(exit, stdout, stderr)`; unknown command names return 75. The library
 does not change process-global cwd, environment, signal handlers or toolchains.
 
+In a running Codex thread, `oms codex-hook-bridge --refresh-loaded` checks the
+host's current approvals against the loaded OMS declarations. Successful basic
+`oms doctor --repair` also attempts this check. Only stale matching declarations
+with trusted on-disk hooks trigger a shared host configuration reload with no
+edits. The bridge checks trust again and never grants approval. Use the window's
+`/hooks` review for new content or a standalone TUI without a control socket.
+
 | Surface | Input and output contract |
 | --- | --- |
 | `command-guard-hook` | JSON command event; refusal on stderr with exit 2; malformed input allows with a diagnostic. `--audit [N]` accepts decimal counts, clamps 0 to 1 and large counts to 1000, and prints the audit view; `--audit --hours H` (1–720) instead counts retained rows in the last H UTC hours by verdict category only (refused, bypassed, noted, other; no rule, command or timestamp text is printed), reports rows with unusable timestamps, and says the window is possibly incomplete or unknown when the 1000-row cap is reached and the oldest dated row is not strictly before the window start. Invoke it as `bash scripts/command-guard-hook.sh --audit --hours H`. |

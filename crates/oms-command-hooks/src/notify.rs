@@ -107,7 +107,23 @@ fn connect(path: &Path, deadline: Instant) -> Result<UnixStream, String> {
         .map_err(|_| "socket setup failed")?;
     Ok(stream)
 }
-struct Client {
+pub(crate) fn hook_client() -> Result<Client, String> {
+    let socket = env_path("CODEX_HOME")
+        .unwrap_or_else(|| home().join(".codex"))
+        .join("app-server-control/app-server-control.sock");
+    let meta = fs::metadata(&socket).map_err(|_| "socket unavailable")?;
+    if !meta.file_type().is_socket() || meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err("foreign control socket".into());
+    }
+    let mut client = Client::new(&socket, Instant::now() + Duration::from_secs(5))?;
+    client.call(
+        "initialize",
+        json!({"clientInfo":{"name":"oms_hook_trust","version":"1"}}),
+    )?;
+    client.notify("initialized", json!({}))?;
+    Ok(client)
+}
+pub(crate) struct Client {
     sock: UnixStream,
     deadline: Instant,
     next: u64,
@@ -253,7 +269,7 @@ impl Client {
                 .map_err(|_| "invalid RPC")?,
         )
     }
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    pub(crate) fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next += 1;
         let request = rpc::request(self.next, method, params);
         self.send(1, &serde_json::to_vec(&request).map_err(|_| "invalid RPC")?)?;
