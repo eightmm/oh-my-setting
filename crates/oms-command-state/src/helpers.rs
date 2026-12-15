@@ -118,31 +118,6 @@ pub fn trace(row: &mut Value, previous: Option<&Value>) -> Result<()> {
     row.set("span_id", string(&random_id("")?[..16]))
 }
 
-pub fn duration(raw: &str) -> Result<Duration> {
-    let (raw, factor) = match raw.as_bytes().last() {
-        Some(b's') => (&raw[..raw.len() - 1], 1.0),
-        Some(b'm') => (&raw[..raw.len() - 1], 60.0),
-        Some(b'h') => (&raw[..raw.len() - 1], 3600.0),
-        Some(b'd') => (&raw[..raw.len() - 1], 86400.0),
-        _ => (raw, 1.0),
-    };
-    require(
-        !raw.is_empty()
-            && raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            && raw.bytes().filter(|b| *b == b'.').count() <= 1,
-        "invalid duration",
-    )?;
-    let seconds = raw
-        .parse::<f64>()
-        .map_err(|_| error(2, "invalid duration"))?
-        * factor;
-    require(
-        seconds.is_finite() && seconds > 0.0,
-        "duration must be positive and finite",
-    )?;
-    Duration::try_from_secs_f64(seconds).map_err(|_| error(2, "duration out of range"))
-}
-
 /// The caller supplies the native helper; limits never modify the embedding process.
 #[allow(clippy::too_many_arguments)]
 pub fn bounded(
@@ -257,37 +232,6 @@ pub(crate) fn shallow_files(
         .filter(|(_, kind)| kind.is_file())
         .map(|(path, _)| path)
         .collect())
-}
-
-pub fn notebook(raw: &[u8]) -> Result<Value> {
-    require(raw.len() <= storage::MAX_STREAM, "notebook exceeds 32 MiB")?;
-    let value = json::parse(raw)?;
-    let mut with_outputs = 0;
-    let mut output_bytes = 0;
-    let mut previous = None;
-    let mut index = 0;
-    let mut inversions = Vec::new();
-    for cell in value.get("cells").array()? {
-        if cell.text("cell_type") != "code" {
-            continue;
-        }
-        index += 1;
-        if cell.get("outputs").array().is_ok_and(|a| !a.is_empty()) {
-            with_outputs += 1;
-            output_bytes += json::default_bytes(cell.get("outputs"), false)?.len();
-        }
-        if let Ok(count) = cell.get("execution_count").int() {
-            if previous.is_some_and(|n| count <= n) {
-                inversions.push(number(index));
-            }
-            previous = Some(count);
-        }
-    }
-    Ok(object([
-        ("with_outputs", number(with_outputs)),
-        ("output_bytes", number(output_bytes)),
-        ("inversions", Value::Array(inversions)),
-    ]))
 }
 
 pub fn cache_age(last_seen: Option<i64>, now: i64) -> Option<i64> {

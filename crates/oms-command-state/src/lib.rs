@@ -10,8 +10,6 @@ mod fleet;
 mod gc;
 mod gpu;
 pub mod helpers;
-pub mod inventory;
-pub mod job_metrics;
 pub mod lease;
 mod queue;
 mod recipe;

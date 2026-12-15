@@ -142,35 +142,13 @@ Raw state와 exit evidence는 남기며 normalized terminal이라는 이유만�
 
 ## 18. Job metric summary의 중복·미사용 public API
 
-**현재와 중복.** [State `job_metrics::gather`](../crates/oms-command-state/src/job_metrics.rs#L84)와
-[Job digest `Series`](../crates/oms-command-job-digest/src/lib.rs#L443),
-[`metrics`](../crates/oms-command-job-digest/src/lib.rs#L1306)가 summary를 각각 계산한다.
-State module은 [public export](../crates/oms-command-state/src/lib.rs#L15)이지만 기준 revision의
-in-tree production caller는 확인되지 않는다. Active command owner는 job-digest다.
-State의 [step 정수 cast](../crates/oms-command-state/src/job_metrics.rs#L141)와 job-digest의
-float step 계약은 다르므로 이름만 보고 같은 함수로 대체할 수 없다.
-
-**Owner/API·경계.** Active metric producer는 `oms-command-job-digest`로 정한다.
-먼저 외부 public API 호환성을 확인한다. 필요하면 bounded metric summary 값만 노출하고
-State public 함수는 호환 adapter 또는 명시적으로 deprecate하는 순서로 처리한다.
-항목 17의 평균/통계 helper 공유는 이미 별도 작업이며 이 수집·표시 계약과 다르다.
-
-**구현 slice.**
-
-1. State public API의 export·문서·소비자를 조사하고 제거 가능 여부를 기록한다.
-   In-tree caller 부재만으로 public 함수를 즉시 삭제하지 않는다.
-2. Float/integer step, nonfinite, slope, JSONL/TSV, recent-window cap을 job-digest의 기존
-   corpus로 고정한다. State 호환 adapter가 필요한 경우 차이를 명시한다.
-3. 합의된 adapter/폐기 경로를 적용하고 중복 `Series`/parser를 제거한다. 새 metrics command는 만들지 않는다.
-
-**테스트·합격 조건.** [Job digest edge tests](../crates/oms-command-job-digest/tests/edge.rs#L40)의
-`float_steps_keep_python_integer_range`, `nonfinite_steps_abort_metrics_gathering`,
-`slope_overflow_and_signed_nonfinite_follow_python`,
-[command tests](../crates/oms-command-job-digest/tests/command.rs#L17)를 확장한다.
-큰 step의 saturation/truncation, signed nonfinite, 정렬·rounding·파일 cap을 보존한다.
-Metric staleness를 process liveness로 해석하지 않고 API 제거/호환 여부가 검토 가능해야 한다.
-
-**의존성.** 항목 17의 canonical statistics owner를 사용하되 metric 형식 변경은 별도 검토한다.
+**정리 완료.** 저장소의 Rust 호출부와 CLI 등록, 플러그인, 설치 경로를 조사했다.
+`oms-command-state`에서만 공개하던 `job_metrics::{gather, render}`는 소비자가 없어
+제거했다. 워크스페이스 밖에서 직접 가져오던 Rust 코드에는 소스 호환성 변경이다.
+기존 `oms run digest --metrics PATH`는 [job-digest](../crates/oms-command-job-digest/src/lib.rs)가
+JSONL과 DVCLive TSV를 읽는다. 삭제한 요약기의 정수 변환은 이 명령의 step 처리와 달랐다.
+[경계값](../crates/oms-command-job-digest/tests/edge.rs)과
+[명령 회귀](../crates/oms-command-job-digest/tests/command.rs)가 실행 중인 경로를 검증한다.
 
 ## 19. Archive·retention·GC의 reference 보호 목록
 

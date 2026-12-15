@@ -52,7 +52,7 @@
 | 15 | AGY hook / session handoff 관측 | 명세 | `oms-context-source`의 AGY history acquisition; hook / peer rendering adapter | [#532](https://github.com/eightmm/oh-my-setting/pull/532) | session identity·transcript 출처·재사용/소비 증거를 보존; handoff를 실행·수락 권한으로 승격하지 않음 |
 | 16 | Slurm 관측 정규화 | 명세 | 기존 `oms-command-runs::reconcile`의 순수 scheduler-state 정규화; submit adapter | [#532](https://github.com/eightmm/oh-my-setting/pull/532) | raw scheduler 상태·exit·불확실성 정규화; **submit 성공과 run 성공의 정책은 별도 유지** |
 | 17 | Runtime / Runs의 동일한 수치 통계 구현 | 구현 Draft | `oms-command-runs::statistics::{mean, stdev}` | [#528](https://github.com/eightmm/oh-my-setting/pull/528) | 두 visibility 선언 외 6,361 bytes 동일 확인; 기존 Runs와 runtime experiment 테스트로 연결 검증 |
-| 18 | 사용처 없는 state job_metrics와 job-digest의 중복 | 명세 | `oms-command-job-digest` producer | [#532](https://github.com/eightmm/oh-my-setting/pull/532) | `state::job_metrics`의 공개 API·실제 caller 재확인 후 제거/재사용 결정; 데이터 읽기·표시 fixture 보존 |
+| 18 | State 지표 요약 중복 제거 | 명세 | `oms-command-job-digest` | [#532](https://github.com/eightmm/oh-my-setting/pull/532) | [후속 정리](CONSOLIDATION-CONTEXT-EVIDENCE.md)에서 호출자가 없는 Rust 모듈을 제거하고 `oms run digest --metrics`와 기존 fixture 유지 |
 | 19 | retention의 reference inventory | 명세 | telemetry retention 및 기존 domain reference reader | [#532](https://github.com/eightmm/oh-my-setting/pull/532) | 참조 종류·missing/unknown·snapshot freshness를 공통 관측; 삭제·보존 권한과 lock은 각 domain 유지 |
 | 20 | 테스트용 공개 hook 표면과 실제 설치 wiring의 구분 | 명세 | `oms-command-hooks::surfaces`의 순수 ownership/convergence; lifecycle installer writer | [#532](https://github.com/eightmm/oh-my-setting/pull/532) | API/test 노출과 실제 installed invocation을 각각 추적; 등록·설치·실행 증거를 대조 |
 
