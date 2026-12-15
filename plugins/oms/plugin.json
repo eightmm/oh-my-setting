@@ -2,13 +2,13 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "oms",
   "version": "0.8.6",
-  "description": "Give an OMS Main a project goal, follow its leads and decide pending approvals from chat.",
+  "description": "Start a native session, follow peer requests and review pending approvals from chat.",
   "extensions": {
     "com.openai": {
       "requires_local_executor": true,
       "interface": {
         "displayName": "OMS",
-        "shortDescription": "Coordinate a project with an OMS Main and its leads."
+        "shortDescription": "Manage native sessions and optional peer collaboration."
       },
       "onboardingSkill": "./skills/oms-connect/SKILL.md"
     }

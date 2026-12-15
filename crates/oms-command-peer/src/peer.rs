@@ -155,15 +155,20 @@ pub(crate) fn run(tool: &str, argv: &[OsString], context: &Context<'_>) -> Resul
     if tool == "consult" && crate::auto_consult::requested(argv) {
         return crate::auto_consult::run(argv, context, None, None);
     }
-    let args = if tool == "peer-ask" {
+    let args = if matches!(tool, "peer-ask" | "consult" | "advise") {
         parse_with_flags(argv, &[FLAGS, &["no-current"]].concat())?
     } else {
         parse(argv)?
     };
     if args.has("no-current")
-        && (!storage::identifier(args.get("thread")) || args.has("new-thread"))
+        && (!storage::identifier(args.get("thread"))
+            || args.has("new-thread")
+            || tool != "peer-ask"
+                && !oms_command_operations::peer_operations::is_session_operation(
+                    args.get("thread"),
+                ))
     {
-        return fail("--no-current requires peer-ask --thread ID on an existing thread");
+        return fail("--no-current requires an existing peer-ask or MCP operation thread");
     }
     if args.has("team-requests") && tool != "peer-ask" {
         return fail("Team requests are supported only by read-only peer-ask");

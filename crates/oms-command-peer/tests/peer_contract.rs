@@ -6273,6 +6273,42 @@ fn provider_private_prompt_cleanup_and_read_boundaries() {
             );
             assert_eq!(follow_up.0, 0, "{}", message(&follow_up));
 
+            let thread = "consult-20261215T000001Z-0123456789abcdef0123456789abcdef";
+            let pointer = consult_repo.0.join(".oms/threads/CURRENT");
+            let current = fs::read(&pointer).unwrap();
+            success(run(
+                &consult_repo,
+                source,
+                "thread",
+                &["new", "--live", "--no-current", "--id", thread],
+            ));
+            let private = ProviderProbe::default();
+            success(oms_command_peer::run_with_executor(
+                "consult",
+                &args(&[
+                    "--to",
+                    "claude",
+                    "--thread",
+                    thread,
+                    "--no-current",
+                    "--no-memory",
+                    "--no-task",
+                    "--no-ml-context",
+                    "separate question",
+                ]),
+                &consult_repo.0,
+                source,
+                &STOP,
+                &private,
+            ));
+            assert_eq!(fs::read(&pointer).unwrap(), current);
+            let calls = private.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(
+                !String::from_utf8_lossy(&calls[0].prompt).contains("follow-up clean question")
+            );
+            drop(calls);
+
             struct CouncilAnswerProbe {
                 probe: ProviderProbe,
                 home_line: String,

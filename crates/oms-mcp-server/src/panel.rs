@@ -18,7 +18,7 @@ mod lead_plan_context;
 mod lead_turns;
 pub(crate) use lead_turns::LeadTurnCache;
 
-const URI: &str = "ui://oms/conversation-panel/v51.html";
+const URI: &str = "ui://oms/conversation-panel/v52.html";
 const HOME_URI: &str = "ui://oms/home/v2.html";
 
 fn supported_resource(uri: &Value, current: &str) -> bool {
@@ -368,6 +368,31 @@ fn project_lead_tool(name: &str) -> bool {
         name,
         LEAD_STATUS | SEND_LEAD | STOP_LEAD | READ_STREAM | SETTINGS | UPDATE_SETTINGS
     )
+}
+
+fn settings_summary(
+    key: &str,
+    room: Option<&str>,
+    provider: &str,
+    request: &str,
+    mut detail: Value,
+) -> Value {
+    let mut summary = json!({"projectKey":key,"room":room,"provider":provider,"leadRequestId":request,"revision":detail["revision"]});
+    for field in ["projectKey", "room", "provider", "leadRequestId"] {
+        detail[field] = summary[field].clone();
+    }
+    summary["leadSettings"] = detail;
+    summary
+}
+
+fn set_latest(row: &mut Value, latest: Result<Value, lead_turns::TurnLookupError>) {
+    match latest {
+        Ok(latest) => row["latestTurn"] = latest,
+        Err(err) => {
+            row["latestTurn"] = Value::Null;
+            row["turnState"] = err.marker();
+        }
+    }
 }
 
 fn panel_title_for_repo(repo: &Path) -> String {
@@ -1766,10 +1791,7 @@ impl Server<'_> {
                 if name == GRAPH {
                     return self.graph_reply(id, params, result);
                 }
-                if matches!(
-                    name,
-                    LEAD_STATUS | SEND_LEAD | STOP_LEAD | READ_STREAM | SETTINGS | UPDATE_SETTINGS
-                ) {
+                if project_lead_tool(name) {
                     let field = if matches!(name, SETTINGS | UPDATE_SETTINGS) {
                         "leadSettings"
                     } else {
@@ -1786,9 +1808,10 @@ impl Server<'_> {
                                 )
                                 .is_err()
                                 {
-                                    return reply(id,response(Err("OMS withheld the Lead conversation during its outbound scan.".into())));
+                                    result = response(Err("OMS withheld the Lead conversation during its outbound scan.".into()));
+                                } else {
+                                    result["_meta"][field] = private;
                                 }
-                                result["_meta"][field] = private;
                             }
                             result
                         }
@@ -1843,16 +1866,14 @@ impl Server<'_> {
                             if crate::output::outbound(data.to_string().as_bytes(), &Value::Null)
                                 .is_err()
                             {
-                                return reply(
-                                    id,
-                                    response(Err(
-                                        "OMS withheld this conversation during its outbound scan."
-                                            .into(),
-                                    )),
-                                );
+                                response(Err(
+                                    "OMS withheld this conversation during its outbound scan."
+                                        .into(),
+                                ))
+                            } else {
+                                result["_meta"]["chat"] = data;
+                                result
                             }
-                            result["_meta"]["chat"] = data;
-                            result
                         }
                         Err(e) => response(Err(e)),
                     }
@@ -2224,16 +2245,7 @@ impl Server<'_> {
                 .ok_or("A lowercase UUID requestId is required.")?;
             Ok(format!("oms-app-{key}"))
         };
-        if matches!(
-            name,
-            OPEN_LEADS
-                | LEAD_STATUS
-                | SEND_LEAD
-                | STOP_LEAD
-                | READ_STREAM
-                | SETTINGS
-                | UPDATE_SETTINGS
-        ) {
+        if name == OPEN_LEADS || project_lead_tool(name) {
             return self.lead_conversations(&repo, name, args, meta);
         }
         if matches!(name, RECORD_ISSUE | ISSUE_STATUS) {
@@ -3478,13 +3490,9 @@ impl Server<'_> {
                         Ok(())
                     };
                     if settings {
-                        let mut detail =
+                        let detail =
                             conversation.settings(self, name == UPDATE_SETTINGS, args, &current)?;
-                        let mut summary = json!({"projectKey":key,"room":room,"provider":provider,"leadRequestId":request,"revision":detail["revision"]});
-                        for key in ["projectKey", "room", "provider", "leadRequestId"] {
-                            detail[key] = summary[key].clone();
-                        }
-                        summary["leadSettings"] = detail;
+                        let summary = settings_summary(&key, Some(room), provider, request, detail);
                         bound()?;
                         return Ok(summary);
                     }
@@ -3505,25 +3513,15 @@ impl Server<'_> {
                         session = conversation.session_summary(self).ok();
                     }
                     // A stream page carries its own turn status; skip the second lookup.
-                    match (!stream).then(|| conversation.latest(self, true, bound)) {
-                        None => {}
-                        Some(Ok(latest)) => row["latestTurn"] = latest,
-                        Some(Err(err)) => {
-                            row["latestTurn"] = Value::Null;
-                            row["turnState"] = err.marker();
-                        }
+                    if !stream {
+                        set_latest(&mut row, conversation.latest(self, true, bound));
                     }
                 } else {
-                    match lead_turns::Conversation::open(repo, kickoff, &binding, &prior, provider)
-                        .map_err(|_| lead_turns::TurnLookupError::InvalidRecord)
-                        .and_then(|conversation| conversation.latest(self, false, bound))
-                    {
-                        Ok(latest) => row["latestTurn"] = latest,
-                        Err(err) => {
-                            row["latestTurn"] = Value::Null;
-                            row["turnState"] = err.marker();
-                        }
-                    }
+                    let latest =
+                        lead_turns::Conversation::open(repo, kickoff, &binding, &prior, provider)
+                            .map_err(|_| lead_turns::TurnLookupError::InvalidRecord)
+                            .and_then(|conversation| conversation.latest(self, false, bound));
+                    set_latest(&mut row, latest);
                 }
             }
             if view {
@@ -3845,19 +3843,9 @@ impl Server<'_> {
                 if matches!(name, SEND_LEAD | UPDATE_SETTINGS) {
                     self.ensure_project_lead_anchor(repo, &anchor_op, &binding, canonical)?;
                 } else if settings {
-                    let mut detail =
+                    let detail =
                         lead_turns::default_settings(self, repo, provider, &binding, &anchor_op);
-                    let mut summary = json!({
-                        "projectKey": key,
-                        "room": Value::Null,
-                        "provider": provider,
-                        "leadRequestId": request,
-                        "revision": detail["revision"],
-                    });
-                    for field in ["projectKey", "room", "provider", "leadRequestId"] {
-                        detail[field] = summary[field].clone();
-                    }
-                    summary["leadSettings"] = detail;
+                    let summary = settings_summary(&key, None, provider, &request, detail);
                     bound()?;
                     return Ok(summary);
                 } else if matches!(name, STOP_LEAD | READ_STREAM) || full_answer {
@@ -3939,19 +3927,9 @@ impl Server<'_> {
                     Ok(())
                 };
                 if settings {
-                    let mut detail =
+                    let detail =
                         conversation.settings(self, name == UPDATE_SETTINGS, args, &current)?;
-                    let mut summary = json!({
-                        "projectKey": key,
-                        "room": Value::Null,
-                        "provider": provider,
-                        "leadRequestId": request,
-                        "revision": detail["revision"],
-                    });
-                    for field in ["projectKey", "room", "provider", "leadRequestId"] {
-                        detail[field] = summary[field].clone();
-                    }
-                    summary["leadSettings"] = detail;
+                    let summary = settings_summary(&key, None, provider, &request, detail);
                     bound()?;
                     return Ok(summary);
                 }
@@ -3980,13 +3958,8 @@ impl Server<'_> {
                     turn = conversation.exchange(self, name, args, &mut transcript, current)?;
                     session = conversation.session_summary(self).ok();
                 }
-                match (!stream).then(|| conversation.latest(self, true, bound)) {
-                    None => {}
-                    Some(Ok(latest)) => row["latestTurn"] = latest,
-                    Some(Err(err)) => {
-                        row["latestTurn"] = Value::Null;
-                        row["turnState"] = err.marker();
-                    }
+                if !stream {
+                    set_latest(&mut row, conversation.latest(self, true, bound));
                 }
                 if private.is_none() {
                     let mut conv = json!({
@@ -4002,16 +3975,11 @@ impl Server<'_> {
                     private = Some(conv);
                 }
             } else {
-                match lead_turns::Conversation::open(repo, &anchor_op, &binding, &lead, provider)
-                    .map_err(|_| lead_turns::TurnLookupError::InvalidRecord)
-                    .and_then(|conversation| conversation.latest(self, false, bound))
-                {
-                    Ok(latest) => row["latestTurn"] = latest,
-                    Err(err) => {
-                        row["latestTurn"] = Value::Null;
-                        row["turnState"] = err.marker();
-                    }
-                }
+                let latest =
+                    lead_turns::Conversation::open(repo, &anchor_op, &binding, &lead, provider)
+                        .map_err(|_| lead_turns::TurnLookupError::InvalidRecord)
+                        .and_then(|conversation| conversation.latest(self, false, bound));
+                set_latest(&mut row, latest);
             }
             rows.push(row);
         }

@@ -227,36 +227,33 @@ for (const status of ['reserved', 'recorded', 'not_found']) {
   });
 }
 
-test('Main launch uses all selected Lead preferences only when the user submits', async () => {
+test('session launch sends the full unmodified goal to the selected provider', async () => {
   const p = await panel(['one']);
   const mark = p.calls.length;
   p.get('launch').elements.main.value='claude';
-  for (const provider of ['codex','claude','agy']) {
-    p.get('lead-' + provider).checked = true;
-    await p.event('lead-' + provider,'change');
-  }
+  await p.event('launch','change');
   assert.equal(p.calls.length,mark);
   p.host.failStart=false;
-  p.get('brief').value='Check the release.';
+  const goal='검'.repeat(2000);
+  p.get('brief').value=goal;
   await p.event('launch','submit');
   const request=p.calls.find(c=>c.name==='oms_start_main').args;
   assert.equal(request.main,'claude');
-  assert.equal(request.goal,'Requested provider Leads: Codex, AGY. Check the release.');
+  assert.equal(request.goal,goal);
 });
 
-for (const edit of ['none','whitespace','brief','leads','main']) {
-  test('recorded status reconciles the original launch with Lead preferences after ' + edit + ' edit', async () => {
+for (const edit of ['none','whitespace','brief','main']) {
+  test('recorded status reconciles the original launch after ' + edit + ' edit', async () => {
     const p = await panel(['one']);
-    const brief = p.get('brief'), lead = p.get('lead-claude');
-    brief.value = 'Review the change'; lead.checked = true;
+    const brief = p.get('brief');
+    brief.value = 'Review the change';
     await p.event('launch', 'submit');
     const starts = () => p.calls.filter(c => c.name === 'oms_start_main');
     assert.equal(starts().length,1);
-    assert.equal(starts()[0].args.goal,'Requested provider Leads: Claude. Review the change');
+    assert.equal(starts()[0].args.goal,'Review the change');
     assert.equal(brief.value,'Review the change', 'unconfirmed write preserves its input');
     if (edit === 'whitespace') brief.value = '  Review the change  ';
     if (edit === 'brief') brief.value = 'A different draft';
-    if (edit === 'leads') lead.checked = false;
     if (edit === 'main') p.get('launch').elements.main.value = 'pi';
     const draft = brief.value;
     p.host.status = 'recorded';
@@ -1882,15 +1879,15 @@ test('the launcher counts and normalizes the brief, and the container width sele
   assert.equal(count.textContent,'0 / 2,000');
   brief.value='x'.repeat(2000);await p.event('brief','input');
   assert.equal(count.textContent,'2,000 / 2,000');assert.equal(count.getAttribute('data-tone'),'muted');
-  assert.equal(p.get('start').textContent,'Start Codex in the Main role');
-  p.get('lead-claude').checked=true;await p.event('launch','change');
+  assert.equal(p.get('start').textContent,'Start Codex session');
+  brief.value+='x';await p.event('brief','input');
   assert.equal(count.getAttribute('data-tone'),'warn');
-  assert.equal(count.textContent,'2,034 / 2,000');
+  assert.equal(count.textContent,'2,001 / 2,000');
   brief.value='';
   const paste=Object.assign(new Event('paste',{cancelable:true}),{clipboardData:{getData:()=>'Fix auth\r\n\r\n\tand tests\n'}});
   brief.dispatchEvent(paste);
   assert.equal(paste.defaultPrevented,true);assert.equal(brief.value,'Fix auth and tests');
-  assert.equal(count.textContent,'52 / 2,000');
+  assert.equal(count.textContent,'18 / 2,000');
   // The three-line brief stays one line of goal text: Enter submits, Shift/Alt+Enter never add a newline, IME composition is left alone.
   let submits=0;p.get('launch').addEventListener('submit',()=>submits++);
   const key=extra=>{const e=Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter',...extra});brief.dispatchEvent(e);return e.defaultPrevented;};
@@ -2706,9 +2703,9 @@ test('new-goal Main cards show recorded weekly left from the shared usage read a
   // Weekly only, 20% left warns and 21% does not; a missing or null window stays unknown.
   assert.deepEqual(['codex','claude','antigravity','pi'].map(line),[['주간 20% 남음 · 2분 전','warn'],['주간 21% 남음 · 오래됨 · 45분 전','plain'],unknown,unknown]);
   await f.fire(1500);assert.equal(count(p,'oms_panel_usage'),1,'the usage strip reuses the launcher read');
-  assert.equal(p.get('start').textContent,'Main 역할로 Codex 시작');
+  assert.equal(p.get('start').textContent,'Codex 세션 시작');
   p.get('launch').elements.main.value='agy';await p.event('launch','change');
-  assert.equal(p.get('start').textContent,'Main 역할로 AGY 시작');
+  assert.equal(p.get('start').textContent,'AGY 세션 시작');
 });
 
 test('v43 new-goal board picker reads on open only, shows non-excluded picks and feeds a pick to issue review',async()=>{

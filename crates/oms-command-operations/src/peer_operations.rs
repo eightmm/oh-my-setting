@@ -42,10 +42,51 @@ pub fn whitespace(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
+/// Local host delivery address. Absence allows a separate explicit CLI label.
+/// A malformed higher-priority identifier must not select a different session.
+pub fn host_session() -> Result<(&'static str, String), &'static str> {
+    let pi = std::env::var("OMS_AGENT").as_deref() == Ok("pi")
+        || std::env::var("OMS_AGENT").as_deref() == Ok("codex")
+            && std::env::var_os("OMS_CODEX_HARNESS_URL").is_some_and(|url| !url.is_empty());
+    for key in [
+        "OMS_PANEL_MAIN_ATTEMPT",
+        "OMS_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "AGY_SESSION",
+    ] {
+        let panel = key == "OMS_PANEL_MAIN_ATTEMPT";
+        if panel && !pi {
+            continue;
+        }
+        let Some(raw) = std::env::var_os(key).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let id = raw.into_string().map_err(|_| "invalid session id")?;
+        let id = if panel { format!("oms-pi-{id}") } else { id };
+        if id.len() > 512 || id.chars().any(char::is_control) {
+            return Err("invalid session id");
+        }
+        return Ok((key, id));
+    }
+    Ok(("", String::new()))
+}
+
 pub fn is_mcp_operation_id(s: &str) -> bool {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| regex::Regex::new(r"\A[a-z]+-[0-9TZ]+-[0-9a-f]+\z").expect("fixed regex"))
         .is_match(s)
+}
+
+/// Ordinary MCP operations use a 128-bit nonce. Historical operations and
+/// receipt-bound panel assignments have separate custody.
+pub fn is_session_operation(s: &str) -> bool {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"\A(?:ask|consult|advise)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}\z")
+            .expect("fixed regex")
+    })
+    .is_match(s)
 }
 
 pub fn is_peer_operation_id(s: &str) -> bool {

@@ -157,25 +157,8 @@ fn address(id: &str) -> String {
 }
 
 fn session_id(args: &Args) -> Result<String> {
-    let pi = std::env::var("OMS_AGENT").as_deref() == Ok("pi")
-        || std::env::var("OMS_AGENT").as_deref() == Ok("codex")
-            && std::env::var_os("OMS_CODEX_HARNESS_URL").is_some_and(|url| !url.is_empty());
-    let host = if pi
-        && let Ok(id) = std::env::var("OMS_PANEL_MAIN_ATTEMPT")
-        && !id.is_empty()
-    {
-        format!("oms-pi-{id}")
-    } else {
-        [
-            "OMS_SESSION_ID",
-            "CODEX_THREAD_ID",
-            "CLAUDE_CODE_SESSION_ID",
-            "AGY_SESSION",
-        ]
-        .iter()
-        .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
-        .unwrap_or_default()
-    };
+    let (_, host) = oms_command_operations::peer_operations::host_session()
+        .map_err(|message| Error::new(2, message))?;
     let id = if args.has("session") {
         let label = args.required("session")?;
         if !host.is_empty() && host != label {
