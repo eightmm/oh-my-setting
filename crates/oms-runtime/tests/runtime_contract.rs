@@ -2875,6 +2875,27 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
     assert!(evaluate(json!([seal(&late)])).is_err());
     late["metrics"]["peer_calls"][0]["second"] = json!(null);
     assert!(evaluate(json!([seal(&late)])).is_ok());
+    let mut overlap = mock("D", 0);
+    overlap["metrics"]["providers"]["mock-peer"]["calls"] = json!(4);
+    overlap["metrics"]["elapsed_seconds"] = json!(7400);
+    overlap["metrics"]["peer_calls"] = json!([
+        {"provider":"mock-peer","second":7210,"finished_second":7220,"quality":"unnecessary","resolved_blockers":0},
+        {"provider":"mock-peer","second":7202,"finished_second":7300,"quality":"useful","resolved_blockers":1},
+        {"provider":"mock-peer","second":7230,"finished_second":7240,"quality":"useful","resolved_blockers":0},
+        {"provider":"mock-peer","second":7300,"finished_second":7400,"quality":"unknown","resolved_blockers":0}
+    ]);
+    let report = evaluate(json!([seal(&overlap)])).unwrap();
+    let summary = report.get("arms").get("D").get("metrics");
+    assert_eq!(
+        oms_runtime::value::finite(summary.get("concurrent_external_calls").get("mean")),
+        Some(3.0)
+    );
+    assert_eq!(
+        oms_runtime::value::finite(summary.get("concurrent_useful_rate").get("mean")),
+        Some(2. / 3.)
+    );
+    overlap["metrics"]["peer_calls"][1]["finished_second"] = json!(7000);
+    assert!(evaluate(json!([seal(&overlap)])).is_err());
     let mut legacy = mock("D", 0);
     legacy["metrics"]
         .as_object_mut()
