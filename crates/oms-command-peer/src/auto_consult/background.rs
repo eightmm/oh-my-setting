@@ -2,6 +2,7 @@
 //! from queued to claimed can return the brief to a supervised provider process.
 use super::*;
 use serde_json::{Value, json};
+use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -9,6 +10,8 @@ pub(super) struct Limits {
     // Admission closes at this Unix second. Existing results remain readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_soft_limit: Option<NonZeroUsize>,
     pub timeout_seconds: usize,
     pub max_concurrent: usize,
     pub max_depth: usize,
@@ -22,6 +25,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             expires_at: None,
+            session_soft_limit: None,
             timeout_seconds: 90,
             max_concurrent: 1,
             max_depth: 2,
@@ -59,6 +63,12 @@ impl Limits {
             },
             committed_only: args.has("committed-only"),
             allow_api: args.has("allow-api"),
+            session_soft_limit: NonZeroUsize::new(args.limit(
+                "session-soft-limit",
+                self.session_soft_limit.map_or(0, NonZeroUsize::get),
+                0,
+                MAX_CALLS,
+            )?),
             timeout_seconds: args.limit("timeout-seconds", self.timeout_seconds, 1, 3600)?,
             max_concurrent: args.limit("max-concurrent", self.max_concurrent, 1, 4)?,
             max_depth: args.limit("max-depth", self.max_depth, 1, 3)?,
@@ -240,23 +250,15 @@ pub(super) fn root<'a>(grant: &'a Grant, attempt: &str) -> Option<&'a Delivery> 
         .find(|d| d.initial.as_ref().is_some_and(|r| r.attempt_id == attempt))
 }
 
-pub(super) fn pending(grant: &Grant) -> usize {
-    pending_for(grant, None)
-}
-
-fn pending_for(grant: &Grant, session: Option<&str>) -> usize {
-    grant
-        .calls
-        .iter()
-        .filter(|c| {
-            c.result.is_none()
-                && session.is_none_or(|s| c.delivery.as_ref().is_some_and(|d| d.session == s))
-                && !c
-                    .root_attempt_id
-                    .as_deref()
-                    .is_some_and(|id| root(grant, id).is_some())
-        })
-        .count()
+// Nested turns use the root's slot, but every turn spends a separate call.
+pub(super) fn pending_roots(grant: &Grant) -> impl Iterator<Item = &Call> {
+    grant.calls.iter().filter(|c| {
+        c.result.is_none()
+            && !c
+                .root_attempt_id
+                .as_deref()
+                .is_some_and(|id| root(grant, id).is_some())
+    })
 }
 
 pub(super) fn queued(call: &Call) -> bool {
@@ -332,11 +334,9 @@ pub(super) fn revoke(state: &State, grant: &mut Grant) {
 fn status(call: &Call) -> &'static str {
     let delivery = call.delivery.as_ref();
     match &call.result {
-        Some(r) if r.succeeded() => "done",
-        Some(r) if r.code == 130 => "cancelled",
-        Some(r) if r.code == 124 => "timed_out",
         Some(r) if r.code == 75 => "unknown",
-        Some(_) => "failed",
+        Some(r) if r.code == 0 && !r.succeeded() => "failed",
+        Some(r) => crate::peer_exit(i64::from(r.code)),
         None if interrupted(call) => "unknown",
         None if delivery.is_some_and(|d| d.cancelled) => "cancelling",
         None if delivery.is_some_and(|d| d.queued.is_some()) => "queued",
@@ -357,6 +357,12 @@ fn task_eligible(call: &Call) -> bool {
         })
 }
 
+fn delivery(call: &Call) -> Option<&'static str> {
+    let d = call.delivery.as_ref()?;
+    (d.background && call.result.is_some())
+        .then(|| crate::delivery_state(d.acknowledged, d.dismissed))
+}
+
 fn receipt_value(grant: &str, call: &Call) -> Value {
     let time = |seconds: u64| {
         chrono::DateTime::from_timestamp(seconds.try_into().ok()?, 0)
@@ -372,7 +378,7 @@ fn receipt_value(grant: &str, call: &Call) -> Value {
         .as_ref()
         .filter(|r| r.settled_at > 0)
         .and_then(|r| time(r.settled_at));
-    json!({"request_id":call.request_id,"target":call.target,"status":status(call),
+    json!({"request_id":call.request_id,"target":call.target,"status":status(call),"delivery":delivery(call),
         "grant_id":grant, "created_at":created, "updated_at":updated, "task_eligible":task_eligible(call)})
 }
 pub(super) fn receipt(grant: &str, call: &Call) -> Output {
@@ -388,13 +394,20 @@ pub(super) fn project(grant: &Grant, session: &str) -> Value {
     let hash = address(session);
     let held = grant.held_returns().len();
     let remaining = if grant.enabled && !grant.limits.expired() {
-        grant.max_calls.saturating_sub(grant.calls.len() + held)
+        grant.remaining(held)
     } else {
         0
     };
-    let calls = grant.calls.iter().filter(|c| {
-        session.is_empty() || c.delivery.as_ref().is_some_and(|d| d.session == hash)
-    }).map(|c| {
+    let addressed = |c: &Call| c.delivery.as_ref().is_some_and(|d| d.session == hash);
+    let mut pending = 0;
+    let mut session_pending = 0;
+    let mut blocked = false;
+    for c in pending_roots(grant) {
+        pending += 1;
+        session_pending += usize::from(!session.is_empty() && addressed(c));
+        blocked |= !active(c) || interrupted(c);
+    }
+    let calls = grant.calls.iter().filter(|c| session.is_empty() || addressed(c)).map(|c| {
         let d = c.delivery.as_ref();
         if grant.enabled && c.result.is_some()
             && let Some(d) = d.filter(|d| d.background && !d.acknowledged) {
@@ -406,11 +419,28 @@ pub(super) fn project(grant: &Grant, session: &str) -> Value {
             }
         }
         json!({"request_id":c.request_id,"caller":d.map(|d|&d.caller),"target":c.target,
-          "parent":d.and_then(|d|d.parent.as_ref()),"status":status(c),"background":d.is_some_and(|d|d.background),"acknowledged":d.is_some_and(|d|d.acknowledged),"dismissed":d.is_some_and(|d|d.dismissed)})
+          "parent":d.and_then(|d|d.parent.as_ref()),"status":status(c),"delivery":delivery(c),"background":d.is_some_and(|d|d.background),"acknowledged":d.is_some_and(|d|d.acknowledged),"dismissed":d.is_some_and(|d|d.dismissed)})
     }).collect::<Vec<_>>();
+    let free = grant.limits.max_concurrent.saturating_sub(pending);
+    let session_charged = (!session.is_empty()).then_some(calls.len());
+    let soft = grant.limits.session_soft_limit.map(NonZeroUsize::get);
+    // This ceiling only governs suggestions. Admission always rechecks the
+    // checkout grant under lock, including reservations for nested returns.
+    let advisory = if awareness && !blocked {
+        soft.zip(session_charged)
+            .map_or(remaining, |(n, charged)| {
+                n.saturating_sub(charged).min(remaining)
+            })
+            .min(free)
+    } else {
+        0
+    };
     json!({"enabled":grant.enabled,"available":remaining,"remaining":remaining,"heldReturns":held,"unread":unread,
+        "maxCalls":grant.max_calls, "charged":grant.calls.len(), "sessionCharged":session_charged,
+        "maxConcurrent":grant.limits.max_concurrent,"freeSlots":free, "advisoryCapacity":advisory,
+        "sessionSoftLimit":soft,
         "noticeScope":storage::hash(grant.id.as_bytes()), "awareness":awareness,
-        "pending":pending(grant),"sessionPending":if session.is_empty(){0}else{pending_for(grant,Some(&hash))},
+        "pending":pending,"sessionPending":session_pending,
         "calls":calls,"ready":ready,
         "cooldownSeconds":grant.limits.cooldown_seconds,"limits":grant.limits})
 }
@@ -429,6 +459,7 @@ pub(super) fn report(repo: &Path, grant: &Grant, args: Option<&Args>) -> Value {
         view["calls"] = json!([]);
         view["unread"] = Value::Null;
         view["sessionPending"] = Value::Null;
+        view["advisoryCapacity"] = json!(0);
         view["inboxScope"] = json!("unavailable");
     } else {
         view["inboxScope"] = json!(if sid.is_empty() {
@@ -453,10 +484,14 @@ pub(super) fn report(repo: &Path, grant: &Grant, args: Option<&Args>) -> Value {
                 "budget_reserved_for_returns"
             });
         }
-        if view["pending"]
+        if view["sessionCharged"]
             .as_u64()
-            .is_some_and(|n| n >= grant.limits.max_concurrent as u64)
+            .zip(view["sessionSoftLimit"].as_u64())
+            .is_some_and(|(n, limit)| n >= limit)
         {
+            reasons.push("session_soft_limit_reached");
+        }
+        if view["freeSlots"] == 0 {
             reasons.push("concurrency_limit_reached");
         }
         if grant.calls.iter().any(interrupted) {
@@ -527,18 +562,34 @@ pub(super) fn report(repo: &Path, grant: &Grant, args: Option<&Args>) -> Value {
             match memory.as_deref() {
                 Some([]) => reasons.push("no_opportunity_observed"),
                 Some(bytes) if let Ok(state) = serde_json::from_slice::<Value>(bytes) => {
-                    if state["last_opportunity"] == "" {
+                    if state["scope"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && view["noticeScope"] != s)
+                    {
                         reasons.push("no_opportunity_observed");
-                    }
-                    if state["deferred_boundary"] == true && !state["deferred"].is_null() {
-                        reasons.push("unsupported_host_event");
-                    }
-                    if let Some(last) = state["last_nudge"].as_u64() {
-                        let remaining = (grant.limits.cooldown_seconds as u64)
-                            .saturating_sub(crate::seconds().saturating_sub(last));
-                        view["cooldownRemainingSeconds"] = json!(remaining);
-                        if remaining > 0 {
-                            reasons.push("cooldown_active");
+                    } else {
+                        if state["last_opportunity"] == "" {
+                            reasons.push("no_opportunity_observed");
+                        }
+                        if state["deferred_boundary"] == true && !state["deferred"].is_null()
+                            || state["opportunities"].as_array().is_some_and(|rows| {
+                                rows.iter().any(|row| {
+                                    row["boundary"] == true
+                                        && row["at"].as_u64().is_some_and(|t| {
+                                            crate::seconds().saturating_sub(t) < 7200
+                                        })
+                                })
+                            })
+                        {
+                            reasons.push("unsupported_host_event");
+                        }
+                        if let Some(last) = state["last_nudge"].as_u64() {
+                            let remaining = (grant.limits.cooldown_seconds as u64)
+                                .saturating_sub(crate::seconds().saturating_sub(last));
+                            view["cooldownRemainingSeconds"] = json!(remaining);
+                            if remaining > 0 {
+                                reasons.push("cooldown_active");
+                            }
                         }
                     }
                 }
@@ -588,7 +639,11 @@ fn relay_ids(bytes: &[u8]) -> Vec<String> {
 
 fn delegated(repo: &Path, session: &str) -> Vec<String> {
     use oms_command_operations::peer_operations as ops;
-    let path = relay_path(&address(session));
+    let owner = address(session);
+    let path = relay_path(&owner);
+    if !repo.join(&path).is_file() {
+        return vec![];
+    }
     let Some(bytes) = storage::root(repo).ok().and_then(|r| {
         r.read_no_follow_retrying(
             &path,
@@ -605,8 +660,17 @@ fn delegated(repo: &Path, session: &str) -> Vec<String> {
         .into_iter()
         .filter(|id| {
             let op = crate::delegate::background::operation(id);
-            let dir = repo.join(ops::RUN_ROOT).join(op);
+            let dir = repo.join(ops::RUN_ROOT).join(&op);
             ops::status(&dir).0 == "done"
+                && ops::delegate_delivery(&dir).is_none()
+                && ops::read_run(&dir, "meta.json", ops::META_LIMIT)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .is_some_and(|meta| {
+                        meta["session"] == owner
+                            && meta["operation"] == op
+                            && meta["kind"] == "delegate"
+                    })
         })
         .collect()
 }
@@ -614,10 +678,18 @@ fn delegated(repo: &Path, session: &str) -> Vec<String> {
 /// Read-only session projection for lifecycle hooks and both panel transports.
 /// Empty session IDs never receive notices. No prompt or result bytes escape.
 pub fn collaboration(repo: &Path, session: &str) -> Value {
-    let mut projection = match State::for_repo(repo).and_then(|s| s.read()) {
-        Ok(grant) if session.is_empty() => report(repo, &grant, None),
-        Ok(grant) => project(&grant, session),
-        Err(_) => Value::Null,
+    // These existence hints only skip advisory work. Never grant access
+    // or read a receipt without the normal private root and no-follow checks.
+    let mut projection = if !session.is_empty()
+        && !std::env::var_os("HOME").is_some_and(|h| Path::new(&h).join(GRANT_DIR).is_dir())
+    {
+        Value::Null
+    } else {
+        match State::for_repo(repo).and_then(|s| s.read()) {
+            Ok(grant) if session.is_empty() => report(repo, &grant, None),
+            Ok(grant) => project(&grant, session),
+            Err(_) => Value::Null,
+        }
     };
     if !session.is_empty() {
         let ids = delegated(repo, session);
@@ -1128,6 +1200,64 @@ mod tests {
             .unwrap(),
             grant.targets[2]
         );
+    }
+
+    #[test]
+    fn full_grant_preserves_charges_without_reading_retired_history() {
+        let home = super::super::tests::scratch();
+        let repo = home.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let state = State::in_home(&home, &repo).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut opts = Args::default();
+        opts.set_value("session-soft-limit", "65");
+        assert!(Limits::default().overrides(&opts).is_err());
+        opts.set_value("session-soft-limit", "1");
+        let limits = Limits::default().overrides(&opts).unwrap();
+        opts.set_value("session-soft-limit", "0");
+        assert!(
+            limits
+                .overrides(&opts)
+                .unwrap()
+                .session_soft_limit
+                .is_none()
+        );
+
+        state.update(&stop, |g| {
+            g.enabled = true;
+            g.max_calls = MAX_CALLS;
+            for i in 0..MAX_CALLS {
+                g.admit(None)?;
+                let answer = json!({"attempt_id":format!("a{i}"), "code": if i==0 {130} else {0}, "settled_at":1, "text":"\u{1}".repeat(ANSWER_BYTES)});
+                g.calls.push(serde_json::from_value(json!({
+                    "request_id":format!("q{i}"), "fingerprint":"f","target":"claude",
+                    "task_id":"", "plan_id":"", "task_sha256":"", "result":answer,
+                    "delivery":{"caller":"codex","session":address("a"),"background":true,
+                    "initial":answer,"cancelled":false,"acknowledged":false}
+                })).unwrap());
+            }
+            Ok(())
+        }).unwrap();
+        let mut g = state.read().unwrap();
+        assert!(g.admit(None).is_err());
+        let view = project(&g, "a");
+        assert_eq!(view["sessionCharged"], MAX_CALLS);
+        assert_eq!(view["unread"], MAX_CALLS - 1);
+        assert_eq!(view["advisoryCapacity"], 0);
+        g.enabled = false;
+        state.retain_charges(&g).unwrap();
+        state.retain_charges(&g).unwrap();
+        let path = home.join(GRANT_DIR).join("history");
+        let files = std::fs::read_dir(path)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 1);
+        std::fs::write(&files[0], "damaged").unwrap();
+        assert!(state.retain_charges(&g).is_err());
+        assert_eq!(state.read().unwrap().calls.len(), MAX_CALLS);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

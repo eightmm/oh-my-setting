@@ -1031,10 +1031,6 @@ fn council_publication_error(
     })
 }
 
-pub fn stopped_worker_proof(repo: &Path, worker: &Value, attempts: &[Value]) -> Result<Value> {
-    crate::control::stopped(repo, worker, attempts)
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct SettleReviewRequest {
     pub owner: Option<String>,

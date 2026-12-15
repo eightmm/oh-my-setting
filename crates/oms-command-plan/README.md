@@ -40,7 +40,7 @@ The internal consumers have one authority entry point:
 | `oms goal-drive`, `oms autopilot` | `Plan::status_snapshot`, `Plan::execute` with `Next`, `RecoverOwner`, `Reclaim`, and `Accept`; schema-1 status retains verified/closed distinction |
 | [Native panel control](../oms/src/services_control.rs) and [landing](../oms/src/services_landing.rs) | `EvidenceSnapshot`, `Claim`, `Start`, `Review`, `Land`, `Finish`; `json::projection` / `json::receipt_digest` implement the shared landing fence |
 | Room carry / reviewed research | `AcceptResearch`, `ApproveMainResearch`, `AcceptMainResearch`, `Satisfy`; receipt validation rechecks immutable stream prefixes and native ownership |
-| Native runtime/work projections | `Plan::work_status_snapshot(&[&str])` calls the existing `oms-work-inspect` status validator; it cannot grant a mutation |
+| Native runtime/work projections | `Plan::status_snapshot()` is read-only. Runtime uses `oms_work_inspect::plan_status_snapshot` to validate membership. |
 | State verification / landing recovery | `retirement::validate_ledger`, `validate_receipt`, `validate_active_lineage`, `completion::validate_done` return validated domain evidence |
 
 The native parent wires these domains directly. There is no legacy command

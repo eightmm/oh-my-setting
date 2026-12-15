@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#[path = "support/a2a.rs"]
+mod reference;
 use std::{
     ffi::OsString,
     fs,
@@ -1551,7 +1553,7 @@ fn project_auto_consult_replays_one_read_only_native_call() {
                 .find(|path| path.extension().is_some_and(|ext| ext == "json"))
                 .unwrap();
             let grant: serde_json::Value =
-                serde_json::from_slice(&fs::read(grant_path).unwrap()).unwrap();
+                serde_json::from_slice(&fs::read(&grant_path).unwrap()).unwrap();
             assert_eq!(grant["calls"][0]["operation_id"], "op");
             assert_eq!(grant["calls"][0]["lease_id"], "lease");
             assert_eq!(grant["calls"][0]["lease_epoch"], 3);
@@ -1664,6 +1666,69 @@ fn project_auto_consult_replays_one_read_only_native_call() {
             assert_eq!(view["enabled"], false);
             assert_ne!(run(&request).0, 0);
             assert_eq!(probe.calls.lock().unwrap().len(), 2);
+
+            // The fake CLI can return only the recorded greeting, after the real
+            // checkout grant charged this operation. No grant enables a network route.
+            struct Reference<'a>(&'a Path, AtomicU64);
+            impl Executor for Reference<'_> {
+                fn execute(
+                    &self,
+                    request: Invocation,
+                    stop: &AtomicBool,
+                ) -> oms_command_peer::Result<Completed> {
+                    use reference::{Client, Reply::Completed};
+                    if request.argv[0] == "git" {
+                        return Native.execute(request, stop);
+                    }
+                    assert_eq!(self.1.fetch_add(1, Ordering::Relaxed), 0);
+                    assert_eq!(
+                        option_value(&request.argv, "--permission-mode").unwrap(),
+                        "plan"
+                    );
+                    let grant: serde_json::Value =
+                        serde_json::from_slice(&fs::read(self.0).unwrap()).unwrap();
+                    let charged = &grant["calls"][0];
+                    assert_eq!(charged["operation_id"], "op");
+                    let id = charged["request_id"].as_str().unwrap();
+                    let mut wire = reference::fixture();
+                    wire["card"]["supportedInterfaces"][0]["url"] = reference::PIN.into();
+                    let now = std::time::Instant::now();
+                    let mut peer =
+                        Client::discover(id, now + request.timeout, 200, &wire["card"]).unwrap();
+                    assert_eq!(
+                        peer.exchange(now, id, "SendMessage", &wire["send"]),
+                        Some(Completed(None))
+                    );
+                    let Some(Completed(Some(text))) =
+                        peer.exchange(now, id, "GetTask", &wire["get"])
+                    else {
+                        panic!("missing reference artifact")
+                    };
+                    ProviderProbe {
+                        answer: Some(native_provider_answer("claude".as_ref(), text.as_bytes())),
+                        ..Default::default()
+                    }
+                    .execute(request, stop)
+                }
+            }
+            provision();
+            let reference = Reference(&grant_path, AtomicU64::new(0));
+            let ask = |id: &str| {
+                oms_command_peer::run_with_executor(
+                    "consult",
+                    &args(&["--auto", "--request-id", id, "--prompt", "Hi there"]),
+                    &repo.0,
+                    source,
+                    &STOP,
+                    &reference,
+                )
+            };
+            let greeting = success(ask("request-1"));
+            assert!(String::from_utf8_lossy(&greeting).contains("Hello, World!"));
+            assert_eq!(success(ask("request-1")), greeting);
+            assert_ne!(ask("second").0, 0);
+            assert_eq!(status()["charged"], 1);
+            assert_eq!(reference.1.load(Ordering::Relaxed), 1);
         },
     );
 }
@@ -3234,7 +3299,11 @@ fn provider_native_transports_match_shell_contract() {
                         &repo,
                         provider,
                         model,
-                        "high",
+                        if pattern.contains("high") {
+                            "high"
+                        } else {
+                            "auto"
+                        },
                         "inspect λ\nnext line".as_bytes(),
                         &probe,
                     );
@@ -14870,6 +14939,20 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                 "claude:model=claude-sonnet-5-5",
             ]);
             if std::env::var("TEST_GRANT_DEPTH").as_deref() == Ok("3") {
+                let defaults = run_with_source(
+                    "consult",
+                    &args(&[
+                        "--set-defaults",
+                        "--session-soft-limit",
+                        "1",
+                        "--max-concurrent",
+                        "2",
+                    ]),
+                    Path::new(&repo),
+                    source,
+                    &STOP,
+                );
+                assert_eq!(defaults.0, 0, "{}", String::from_utf8_lossy(&defaults.2));
                 options.extend(args(&[
                     "--max-depth",
                     "3",
@@ -15462,11 +15545,22 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         assert!(checked(submit("auto")).contains("queued"));
         let active = oms_command_peer::collaboration(&repo.0, "fixture-session");
         assert_eq!(active["sessionPending"], 1);
-        assert_eq!(
-            oms_command_peer::collaboration(&repo.0, "unrelated")["sessionPending"],
-            0
-        );
+        assert_eq!(active["sessionCharged"], 1);
+        assert_eq!(active["freeSlots"], 1);
+        assert_eq!(active["advisoryCapacity"], 0);
+        let other = oms_command_peer::collaboration(&repo.0, "unrelated");
+        assert_eq!(other["sessionPending"], 0);
+        assert_eq!(other["sessionCharged"], 0);
+        assert_eq!(other["advisoryCapacity"], 1);
+        assert_eq!(other["available"], active["available"]);
         let current = status();
+        assert!(
+            current["collaboration"]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "session_soft_limit_reached")
+        );
         let done = checked(run(&[
             "--resume-request",
             "--grant-id",
@@ -15480,6 +15574,9 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         assert_eq!(status()["heldReturns"], 0);
         let view = oms_command_peer::collaboration(&repo.0, "fixture-session");
         assert_eq!(view["ready"], serde_json::json!(["async-flow"]));
+        assert_eq!(view["sessionCharged"], 5);
+        assert_eq!(view["available"], 4);
+        assert_eq!(view["advisoryCapacity"], 0);
         for pair in view["calls"].as_array().unwrap().windows(2) {
             assert_eq!(pair[1]["parent"], pair[0]["request_id"]);
         }

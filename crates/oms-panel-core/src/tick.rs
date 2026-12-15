@@ -558,51 +558,6 @@ fn record_wake(
     Ok(())
 }
 
-/// One line for `oms tick status`: how much of today's wake allowance the tick spent.
-pub fn wake_summary(wakes: &[Value], day: &str) -> String {
-    let today: Vec<_> = wakes.iter().filter(|r| r["day"] == day).collect();
-    let spent: Vec<_> = today.iter().filter(|r| r["outcome"] != "skipped").collect();
-    let resumed = spent.iter().filter(|r| r["outcome"] == "resumed").count();
-    let mut parts = vec![];
-    if spent.len() > resumed {
-        parts.push(format!("{} main prompt(s)", spent.len() - resumed));
-    }
-    if resumed > 0 {
-        parts.push(format!("{resumed} autopilot resume(s)"));
-    }
-    let skipped = today.len() - spent.len();
-    format!(
-        "wakes today (UTC): {} of {WAKE_DAILY_LIMIT} spent{}{}; tokens, cost and wall time: not recorded",
-        spent.len(),
-        if parts.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", parts.join(", "))
-        },
-        if skipped > 0 {
-            format!("; {skipped} skipped")
-        } else {
-            String::new()
-        },
-    )
-}
-/// `oms tick status` helper: the summary line, or nothing when no wake was ever recorded.
-pub fn wake_summary_cli(receipt: &Path, now: i64) -> Output {
-    match read_tick_receipt(receipt) {
-        Err(error) => (
-            0,
-            format!("wakes today (UTC): unknown ({error})\n").into_bytes(),
-            vec![],
-        ),
-        Ok((_, wakes)) if wakes.is_empty() => (0, vec![], vec![]),
-        Ok((_, wakes)) => (
-            0,
-            format!("{}\n", wake_summary(&wakes, &utc(now)[..10])).into_bytes(),
-            vec![],
-        ),
-    }
-}
-
 // ---------------------------------------------------------------- schedule log
 
 #[derive(Clone, Debug)]
@@ -806,17 +761,6 @@ fn read_schedules(repo: &Path, limit: usize) -> std::result::Result<BTreeMap<Str
         }
     }
     Ok(states)
-}
-/// Whether the tick must consult the schedule path: a live (uncancelled,
-/// unexpired) schedule, or a log that cannot be trusted and so must refuse.
-pub fn schedules_pending(repo: &Path, now: Option<i64>) -> bool {
-    let now = now.unwrap_or_else(|| crate::timestamp() as i64);
-    match read_schedules(repo, SCHEDULE_MAX) {
-        Err(_) => true,
-        Ok(states) => states
-            .values()
-            .any(|s| !s.cancelled && s.until.is_none_or(|u| now < u)),
-    }
 }
 /// One fsynced line; a kill mid-write leaves an unterminated line that every
 /// later read refuses (fail closed).
@@ -2743,72 +2687,11 @@ fn interrupted(stop: &AtomicBool) -> Option<Output> {
     stop.load(Ordering::Acquire)
         .then(|| (130, vec![], b"error: tick operation interrupted\n".to_vec()))
 }
-fn line(text: String) -> Output {
-    (0, format!("{text}\n").into_bytes(), vec![])
-}
-
-/// `oms tick wake REPO [--dry-run] [--scheduled] [--once MARKER]`: one status line.
-/// `--scheduled` is the tick without `OMS_TICK_WAKE`: only a due schedule resumes.
-pub fn wake_cli(
-    argv: &[OsString],
-    host: &dyn AutopilotHost,
-    services: &dyn Services,
-    stop: &AtomicBool,
-) -> Output {
-    let usage = || {
-        (
-            2,
-            vec![],
-            b"usage: wake REPO [--dry-run] [--scheduled] [--once MARKER]\n".to_vec(),
-        )
-    };
-    let Some((repo, mut rest)) = argv.split_first() else {
-        return usage();
-    };
-    let (mut dry, mut scheduled, mut once) = (false, false, None);
-    while let Some((flag, tail)) = rest.split_first() {
-        match flag.to_str() {
-            Some("--dry-run") => (dry, rest) = (true, tail),
-            Some("--scheduled") => (scheduled, rest) = (true, tail),
-            Some("--once") => match tail.split_first() {
-                Some((marker, tail)) => (once, rest) = (Some(PathBuf::from(marker)), tail),
-                None => return usage(),
-            },
-            _ => return usage(),
-        }
-    }
-    if let Some(out) = interrupted(stop) {
-        return out;
-    }
-    let env = env(
-        Path::new(repo),
-        crate::timestamp() as i64,
-        host,
-        services,
-        stop,
-    );
-    line(if scheduled {
-        env.resume(dry, once.as_deref(), true)
-    } else {
-        env.wake_main(dry, once.as_deref())
-    })
-}
-
 /// The sweep's wake callback: stdout is the canonical wake receipt
 /// `{"wake":0|1,"status":LINE,"wakes":[...]}` where `wakes` is the daily ledger exactly as
 /// `.oms/tick/last.json` now holds it, so the caller can prove no current-day entry vanished.
 /// `wakes` is omitted only when that ledger is untrusted (the status then says `refused:`).
-pub fn wake_idle_main_json(
-    scheduled_only: bool,
-    repo: &Path,
-    host: &dyn AutopilotHost,
-    services: &dyn Services,
-    stop: &AtomicBool,
-) -> Output {
-    wake_idle_main_json_once(scheduled_only, repo, host, services, stop, None)
-}
-/// [`wake_idle_main_json`] with the sweep's per-run marker: the first resume of the run creates
-/// `once`, so one tick run starts at most one headless autopilot across every repo it sweeps.
+/// The first resume creates `once` to limit the sweep to one headless autopilot.
 pub fn wake_idle_main_json_once(
     scheduled_only: bool,
     repo: &Path,
@@ -3870,10 +3753,6 @@ mod tests {
             (1, format!("error: {OWNER} has no schedule\n").as_str())
         );
         assert_eq!(rig.schedule(t, &["--list"]).1, "no schedules\n");
-        assert!(
-            !schedules_pending(&rig.dir.0, Some(at(t))),
-            "a log of cancelled schedules is no schedule"
-        );
         // Cancel retires it so a new one binds, with an expiry this time.
         let again = rig.schedule(
             t,
@@ -3891,11 +3770,6 @@ mod tests {
             format!(
                 "scheduled {OWNER} every 1h; next due 2026-11-09T22:00:00Z; until 2026-11-10T00:00:00Z\n"
             )
-        );
-        assert!(
-            schedules_pending(&rig.dir.0, Some(at(t)))
-                && !schedules_pending(&rig.dir.0, Some(at("2026-11-10T00:00:00Z"))),
-            "pending ends at the expiry"
         );
     }
     #[test]
@@ -4163,7 +4037,6 @@ mod tests {
                 1,
                 "case {n}"
             );
-            assert!(schedules_pending(&rig.dir.0, Some(at(t))), "case {n}");
             assert_eq!(
                 rig.log(),
                 *bad,
@@ -6299,73 +6172,5 @@ mod tests {
         // Copy mode and an unreadable pane refuse without capturing.
         let rig = Rig::new("driving");
         assert_eq!(rig.env(T).input_line_empty(PANE), (true, String::new()));
-    }
-
-    // ---- status line
-
-    #[test]
-    fn the_summary_line_counts_spent_resumed_and_skipped_wakes() {
-        let rows = vec![
-            wake_row("2026-11-10", "m", "a", "woke"),
-            wake_row("2026-11-10", "autopilot", "b", "resumed"),
-            wake_row("2026-11-10", "autopilot", "c", "skipped"),
-            wake_row("2026-11-09", "m", "d", "woke"),
-        ];
-        assert_eq!(
-            wake_summary(&rows, "2026-11-10"),
-            "wakes today (UTC): 2 of 6 spent (1 main prompt(s), 1 autopilot resume(s)); 1 skipped; tokens, cost and wall time: not recorded"
-        );
-        assert_eq!(
-            wake_summary(&rows, "2026-11-12"),
-            "wakes today (UTC): 0 of 6 spent; tokens, cost and wall time: not recorded"
-        );
-        let dir = Dir::new();
-        let path = dir.tick("last.json");
-        assert_eq!(
-            wake_summary_cli(&path, at(T)),
-            (0, vec![], vec![]),
-            "no receipt: nothing to say"
-        );
-        dir.put(".oms/tick/last.json", &json!({"wakes": rows}).to_string());
-        assert!(
-            String::from_utf8(wake_summary_cli(&path, at(T)).1)
-                .unwrap()
-                .starts_with("wakes today (UTC): 2 of 6 spent")
-        );
-        dir.put(".oms/tick/last.json", "{");
-        assert_eq!(
-            String::from_utf8(wake_summary_cli(&path, at(T)).1).unwrap(),
-            "wakes today (UTC): unknown (tick receipt is empty or not JSON)\n"
-        );
-        dir.put(".oms/tick/last.json", "{\"wakes\":[]}");
-        assert_eq!(wake_summary_cli(&path, at(T)).1, Vec::<u8>::new());
-    }
-    #[test]
-    fn wake_cli_parses_its_flags_and_reports_one_line() {
-        let rig = Rig::new("driving");
-        let run = |argv: &[&str]| {
-            let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
-            wake_cli(&argv, &rig.host, &rig.fake, &rig.stop)
-        };
-        let repo = rig.dir.0.to_str().unwrap();
-        for bad in [&[][..], &[repo, "--once"], &[repo, "--bogus"]] {
-            assert_eq!(run(bad).0, 2, "{bad:?}");
-        }
-        let dry = run(&[repo, "--dry-run", "--scheduled"]);
-        assert!(
-            dry.0 == 0
-                && String::from_utf8(dry.1)
-                    .unwrap()
-                    .starts_with("skipped: no schedule binds contract "),
-            "a scheduled tick resumes nothing a schedule does not make due"
-        );
-        let live = run(&[repo, "--dry-run"]);
-        assert!(
-            String::from_utf8(live.1)
-                .unwrap()
-                .starts_with("would resume autopilot")
-        );
-        rig.stop.store(true, Ordering::Release);
-        assert_eq!(run(&[repo]).0, 130);
     }
 }

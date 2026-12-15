@@ -3,11 +3,9 @@ use crate::snapshot::Snapshot;
 use crate::{Discovery, Error, git, hex, member};
 use oms_context::Json;
 use oms_reference::controller::Controller;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 mod built {
     include!(concat!(env!("OUT_DIR"), "/source_inventory.rs"));
@@ -273,14 +271,6 @@ impl ValidatedPayload {
         controller.check().map_err(Error::integrity)?;
         Ok(controller.clone())
     }
-    /// Consumes the proof and retains it until the final pre-exec checks.
-    pub fn into_exec(self, source: Discovery, args: Vec<OsString>) -> CheckedExec {
-        CheckedExec {
-            payload: self,
-            source,
-            args,
-        }
-    }
 }
 fn digest<'a>(artifacts: &'a Json, name: &[u8]) -> Result<Option<&'a [u8]>, Error> {
     match member(artifacts, name) {
@@ -289,50 +279,6 @@ fn digest<'a>(artifacts: &'a Json, name: &[u8]) -> Result<Option<&'a [u8]>, Erro
         _ => Err(Error::integrity("invalid native digest")),
     }
 }
-
-pub struct CheckedExec {
-    payload: ValidatedPayload,
-    source: Discovery,
-    args: Vec<OsString>,
-}
-impl CheckedExec {
-    /// The child still validates its private invocation. Never translate a
-    /// completed action's status 75 into permission to retry via a shell.
-    pub fn execute(self) -> Result<std::convert::Infallible, Error> {
-        self.payload.recheck(&self.source)?;
-        let mut command = Command::new(self.payload.executable());
-        command
-            .arg("--oms-dispatch")
-            .arg(self.source.source_root())
-            .arg(self.payload.revision())
-            .arg("--")
-            .args(&self.args);
-        for name in GIT_ENV {
-            command.env_remove(name);
-        }
-        for (name, _) in std::env::vars_os() {
-            if name.as_bytes().starts_with(b"GIT_CONFIG_") {
-                command.env_remove(name);
-            }
-        }
-        let error = command.exec();
-        Err(Error::integrity(format!(
-            "cannot execute authenticated native payload: {error}"
-        )))
-    }
-}
-const GIT_ENV: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_COMMON_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_PREFIX",
-    "GIT_NAMESPACE",
-    "GIT_CONFIG",
-    "GIT_CONFIG_COUNT",
-];
 
 #[cfg(test)]
 mod tests {

@@ -223,7 +223,10 @@ pub(crate) fn actor(kind: &str, name: &str) -> Result<V> {
 mod tests;
 
 pub const TERMINAL_STATES: &[&str] = &["done", "failed", "cancelled", "timed_out", "abandoned"];
-pub const NONTERMINAL_STATES: &[&str] = &[
+// Older snapshots also report "running". Keep it outside the supervisor
+// transition table while sharing the complete list with read-only consumers.
+pub const LIVE_STATES: &[&str] = &[
+    "running",
     "queued",
     "starting",
     "working",
@@ -233,6 +236,19 @@ pub const NONTERMINAL_STATES: &[&str] = &[
     "review",
     "blocked",
 ];
+pub const NONTERMINAL_STATES: &[&str] = LIVE_STATES.split_at(1).1;
+
+pub fn known_attempt(state: &str) -> bool {
+    LIVE_STATES.contains(&state) || TERMINAL_STATES.contains(&state)
+}
+
+pub fn executing_attempt(state: &str) -> bool {
+    matches!(
+        state,
+        "starting" | "working" | "verifying" | "waiting_input" | "waiting_approval"
+    )
+}
+
 /// States in which a peer run is actively executing, as opposed to waiting or finished.
 pub const ACTIVE_STATES: &[&str] = &["queued", "starting", "working", "running", "verifying"];
 

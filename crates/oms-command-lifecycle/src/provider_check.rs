@@ -88,6 +88,51 @@ fn rust_code(text: &str) -> String {
     String::from_utf8(code).expect("source masking preserves UTF-8")
 }
 
+/// Display and verification resolve the same evidence, with explicit cells
+/// overriding profile defaults. This table never selects or admits a call.
+fn cells(table: &Value, spec: &Value) -> Result<serde_json::Map<String, Value>> {
+    let mut cells = match spec.get("profile") {
+        None => serde_json::Map::new(),
+        Some(profile) => table["profiles"]
+            .get(profile.as_str().unwrap_or(""))
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| r::Error(2, "unknown provider capability profile".into()))?,
+    };
+    if let Some(overrides) = spec["overrides"].as_object() {
+        cells.extend(overrides.clone());
+    }
+    let explicit = spec
+        .as_object()
+        .ok_or_else(|| r::Error(2, "invalid provider definition".into()))?;
+    cells.extend(explicit.clone());
+    for cell in cells.values_mut() {
+        if let Some(name) = cell["$ref"].as_str() {
+            *cell = table["refs"]
+                .get(name)
+                .ok_or_else(|| r::Error(2, "unknown provider capability reference".into()))?
+                .clone();
+        }
+    }
+    Ok(cells)
+}
+
+pub(crate) fn display(mut table: Value) -> Result<Value> {
+    let mut providers = table["providers"].take();
+    for (provider, spec) in providers
+        .as_object_mut()
+        .ok_or_else(|| r::Error(2, "invalid provider definitions".into()))?
+    {
+        let mut row = cells(&table, spec)?;
+        if let Some(binary) = oms_context::provider::builtin_binary(provider) {
+            row.insert("harness".into(), json!(binary));
+        }
+        *spec = Value::Object(row);
+    }
+    table["providers"] = providers;
+    Ok(table)
+}
+
 pub(crate) fn check(table: &Value, paths: &Paths) -> Result<Value> {
     let functions = table["functions"]
         .as_array()
@@ -97,35 +142,14 @@ pub(crate) fn check(table: &Value, paths: &Paths) -> Result<Value> {
         .ok_or_else(|| r::Error(2, "provider definitions must be an object".into()))?;
     let mut problems = Vec::<String>::new();
     let mut cache = BTreeMap::<String, Option<String>>::new();
+    let mut verified = std::collections::BTreeSet::new();
     for (provider, spec) in providers {
-        let mut cells = match spec.get("profile") {
-            None => serde_json::Map::new(),
-            Some(profile) => table["profiles"]
-                .get(profile.as_str().unwrap_or(""))
-                .and_then(Value::as_object)
-                .cloned()
-                .ok_or_else(|| r::Error(2, "unknown provider capability profile".into()))?,
-        };
-        if let Some(overrides) = spec["overrides"].as_object() {
-            for (key, cell) in overrides {
-                let cell = if let Some(name) = cell["$ref"].as_str() {
-                    table["refs"].get(name).ok_or_else(|| {
-                        r::Error(2, "unknown provider capability reference".into())
-                    })?
-                } else {
-                    cell
-                };
-                cells.insert(key.clone(), cell.clone());
-            }
-        }
+        let cells = cells(table, spec)?;
         for function in functions {
             let name = function["id"]
                 .as_str()
                 .ok_or_else(|| r::Error(2, "invalid provider function".into()))?;
-            let cell = spec
-                .get(name)
-                .or_else(|| cells.get(name))
-                .unwrap_or(&Value::Null);
+            let cell = cells.get(name).unwrap_or(&Value::Null);
             let label = format!("{provider}/{name}");
             if !matches!(
                 cell["status"].as_str(),
@@ -166,6 +190,10 @@ pub(crate) fn check(table: &Value, paths: &Paths) -> Result<Value> {
                         problems.push(format!("{label}: unsafe {kind} reference"));
                         continue;
                     }
+                    let key = (kind, file.to_owned(), word.to_owned());
+                    if verified.contains(&key) {
+                        continue;
+                    }
                     let text = cache.entry(file.into()).or_insert_with(|| {
                         let full = paths.source.join(path);
                         if !r::physical(&full).is_ok_and(|p| p.starts_with(&paths.source)) {
@@ -199,6 +227,8 @@ pub(crate) fn check(table: &Value, paths: &Paths) -> Result<Value> {
                         problems.push(format!(
                             "{label}: {kind} reference not found: {file}::{word}"
                         ));
+                    } else {
+                        verified.insert(key);
                     }
                 }
             }
@@ -206,32 +236,6 @@ pub(crate) fn check(table: &Value, paths: &Paths) -> Result<Value> {
     }
     Ok(json!({"schema":1,"checked":providers.len(),"problems":problems,"ok":problems.is_empty()}))
 }
-
-const MODEL_PROVIDERS: [(&str, &str); 23] = [
-    ("codex", "codex"),
-    ("claude", "claude"),
-    ("antigravity", "agy"),
-    ("cursor", "cursor-agent"),
-    ("grok", "grok"),
-    ("gemini", "gemini"),
-    ("qwen", "qwen"),
-    ("opencode", "opencode"),
-    ("deepseek", "dsh"),
-    ("vibe", "vibe"),
-    ("pi", "pi"),
-    ("copilot", "copilot"),
-    ("droid", "droid"),
-    ("aider", "aider"),
-    ("kimi", "kimi"),
-    ("muse", "muse"),
-    ("kiro", "kiro-cli"),
-    ("continue", "cn"),
-    ("goose", "goose"),
-    ("cline", "cline"),
-    ("kilo", "kilo"),
-    ("openhands", "openhands"),
-    ("auggie", "auggie"),
-];
 
 struct PreparedProvider {
     provider: &'static str,
@@ -305,7 +309,7 @@ pub(crate) fn models(
                 .join("oh-my-setting/capabilities")
         });
     let mut prepared = Vec::new();
-    for (provider, binary) in MODEL_PROVIDERS {
+    for &(provider, binary) in oms_context::provider::BUILTINS {
         let binary = if provider == "opencode"
             && r::find("opencode", &paths.cwd).is_none()
             && r::find("opencode2", &paths.cwd).is_some()

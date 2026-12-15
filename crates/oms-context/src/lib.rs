@@ -516,6 +516,7 @@ fn parse_full(
 
 pub mod attribution;
 mod manifest;
+pub mod provider;
 pub mod rpc;
 mod session_json;
 pub mod trace;

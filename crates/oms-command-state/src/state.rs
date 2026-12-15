@@ -315,9 +315,7 @@ fn collect_snapshot(
         counts.set(name, number(counts.get(name).int().unwrap_or(0) + 1))?;
         active += usize::from(!row.get("terminal").truth());
         executing += usize::from(
-            !row.get("terminal").truth()
-                && (["starting", "working", "verifying"].contains(&name)
-                    || name.starts_with("waiting_")),
+            !row.get("terminal").truth() && oms_command_operations::executing_attempt(name),
         );
         if ["waiting_input", "waiting_approval", "blocked"].contains(&name) {
             attention.push(row.clone());

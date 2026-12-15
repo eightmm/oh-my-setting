@@ -3751,7 +3751,7 @@ test('peer history refreshes only the bound snapshot without Plan items',async()
       conversationMain:{...main,room},collaboration:{
         statusLine:"Peer · 0 left · 1 unread · budget exhausted",
         sessions:[{harness:'codex',model,state:'working'}],
-        calls:[{caller:'claude',target:'codex',status:'done',parent:'abcdef1234567890'}],
+        calls:[{caller:'claude',target:'codex',status:'done',delivery:'dismissed',parent:'abcdef1234567890'}],
         edges:[{caller:'codex',provider:'antigravity',state:'running'}],
         opportunities:[{kind:'verification',status:'delivered'}]
       }}})
@@ -3762,7 +3762,7 @@ test('peer history refreshes only the bound snapshot without Plan items',async()
   model='my-model';p.get('inspect-kind').value='peers';await p.event('inspect-kind','change');await settle();
   const content=p.get('inspect-content');
   assert.match(content.textContent,/Peer · 0 left · 1 unread · budget exhausted/);
-  assert.match(content.textContent,/Codex · my-model.*Claude → Codex.*abcdef.*Codex → AGY.*verification/);
+  assert.match(content.textContent,/Codex · my-model.*Claude → Codex.*dismissed.*abcdef.*Codex → AGY.*verification/);
   assert.doesNotMatch(p.get('inspect-status').textContent,/Status unknown/);
   model='newer';await p.event('inspect-refresh','click');await settle();
   assert.match(content.textContent,/Codex · newer/);assert.doesNotMatch(content.textContent,/my-model/);

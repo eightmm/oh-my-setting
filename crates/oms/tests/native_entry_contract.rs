@@ -1365,6 +1365,10 @@ fn selection_is_inert_and_unowned_dispatch_reports_error() {
     let before = files(&data);
     for (argv, dispatch_err) in [
         (
+            vec!["slurm-submit".into(), "--help".into()],
+            b"error: unknown tool: slurm-submit (use: oms slurm submit)\n".as_slice(),
+        ),
+        (
             vec!["slurm-lint.sh".into(), "--help".into()],
             b"error: unknown tool: slurm-lint.sh (run: oms list --all)\n".as_slice(),
         ),
@@ -10923,6 +10927,7 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
         wire_cancel("s1", wire_id)["result"]["resultType"],
         "complete"
     );
+    assert_eq!(status()["collaboration"]["calls"][0]["delivery"], "unread");
     assert_eq!(status()["collaboration"]["calls"][0]["dismissed"], false);
     assert_eq!(status()["collaboration"]["calls"][0]["acknowledged"], false);
     reason(&[], "result_ready_unread");
@@ -10950,6 +10955,10 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
         "Compare the two parsers."
     );
     assert_eq!(status()["collaboration"]["calls"][0]["acknowledged"], true);
+    assert_eq!(
+        status()["collaboration"]["calls"][0]["delivery"],
+        "received"
+    );
     assert_eq!(status()["collaboration"]["unread"], 0);
     assert_eq!(
         rpc(serde_json::json!({"kind":"auto_result","request_id":"first","session":"s1"})),
@@ -11068,6 +11077,10 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     let mut dismiss = receive;
     dismiss[1] = "--cancel";
     f.ok(&dismiss);
+    assert_eq!(
+        status()["collaboration"]["calls"][3]["delivery"],
+        "dismissed"
+    );
     assert_eq!(status()["collaboration"]["calls"][3]["dismissed"], true);
     assert_eq!(status()["collaboration"]["calls"][3]["acknowledged"], false);
     assert_ne!(f.oms(&receive).0, 0);
@@ -11092,6 +11105,32 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     wait(&|| status()["pending"] == 0);
     assert_eq!(status()["collaboration"]["calls"][0]["status"], "timed_out");
     assert_eq!(status()["charged"], 1);
+
+    f.ok(&["consult", "--disable-auto"]);
+    operator(
+        &[
+            &grant[..],
+            &["--max-concurrent", "2", "--timeout-seconds", "60"],
+        ]
+        .concat(),
+    );
+    let previous = starts();
+    f.ok(&ask("design", "Check the retry design."));
+    wait(&|| starts() == previous + 1);
+    assert_eq!(scoped("s1", &[])["collaboration"]["advisoryCapacity"], 1);
+    f.ok(&ask("independent", "Check a separate parser failure."));
+    wait(&|| starts() == previous + 2);
+    assert_eq!(scoped("s1", &[])["collaboration"]["advisoryCapacity"], 0);
+    assert_ne!(f.oms(&ask("full", "Inspect the third component.")).0, 0);
+    std::fs::write(&release, "").unwrap();
+    wait(&|| status()["pending"] == 0);
+    assert_eq!(status()["collaboration"]["unread"], 2);
+    for id in ["design", "independent"] {
+        f.ok(&["consult", "--result", "--request-id", id, "--session", "s1"]);
+    }
+    assert_eq!(status()["charged"], 2);
+    assert_eq!(status()["collaboration"]["unread"], 0);
+    assert_eq!(starts(), previous + 2);
 }
 
 #[test]
@@ -11232,11 +11271,39 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
         assert!(Instant::now() < deadline, "{}", json(&request));
         std::thread::sleep(Duration::from_millis(100));
     }
+    // A copied relay cannot transfer the address or grant access to a result.
+    let relay = |session: &[u8]| {
+        f.repo.join(format!(
+            ".oms/hooks/relay/delegate-{:x}.json",
+            Sha256::digest(session)
+        ))
+    };
+    std::fs::copy(relay(b"writing-session"), relay(b"different-session")).unwrap();
     assert!(inbox("different-session").is_null());
+    let dismiss = || json(&["peer-delegate", "--cancel", "--request-id", "writer"]);
+    assert_eq!(dismiss()["delivery"], "dismissed");
+    assert!(inbox("writing-session").is_null());
+    assert_eq!(json(&request)["delivery"], "dismissed");
     let done = wait("writer", &|row| row["status"] == "done");
     assert!(inbox("writing-session").is_null());
     assert_eq!(done["verification"], "passed");
+    assert_eq!(done["delivery"], "received");
+    assert_eq!(dismiss()["delivery"], "received");
+    assert_eq!(json(&request)["delivery"], "received");
     assert_eq!(done["admit"], "pending");
+    let projected = oms_command_operations::peer_operations::list_peer_operations(
+        &f.repo,
+        20,
+        std::time::SystemTime::now(),
+    );
+    assert_eq!(
+        projected
+            .iter()
+            .find(|r| r.operation == first["operation"])
+            .unwrap()
+            .delivery,
+        Some("received")
+    );
     let patch = |row: &serde_json::Value| {
         std::fs::read_to_string(f.repo.join(row["patch"].as_str().unwrap())).unwrap()
     };

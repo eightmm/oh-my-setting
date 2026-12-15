@@ -856,7 +856,6 @@ dependencies = [
  "oms-safe-fs",
  "oms-scrub",
  "oms-supervisor",
- "oms-work-inspect",
  "regex",
  "rustix",
  "sha2",

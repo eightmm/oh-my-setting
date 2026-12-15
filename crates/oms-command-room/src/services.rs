@@ -169,60 +169,12 @@ impl Services for LocalServices {
         Ok(local)
     }
     fn canonical_provider(&self, provider: &str) -> Result<String> {
-        let provider = match provider {
-            "agy" => "antigravity",
-            "cursor-agent" => "cursor",
-            "grok-build" => "grok",
-            "gemini-cli" => "gemini",
-            "qwen-code" => "qwen",
-            "opencode2" => "opencode",
-            "dsh" | "deepseek-harness" => "deepseek",
-            "mistral-vibe" => "vibe",
-            "github-copilot" => "copilot",
-            "factory-droid" => "droid",
-            "kiro-cli" => "kiro",
-            "cn" => "continue",
-            v => v,
-        };
-        if [
-            "codex",
-            "claude",
-            "antigravity",
-            "cursor",
-            "grok",
-            "gemini",
-            "qwen",
-            "opencode",
-            "deepseek",
-            "vibe",
-            "pi",
-            "copilot",
-            "droid",
-            "aider",
-            "muse",
-            "kimi",
-            "kiro",
-            "continue",
-            "goose",
-            "cline",
-            "kilo",
-            "openhands",
-            "auggie",
-        ]
-        .contains(&provider)
-        {
+        let provider = oms_context::provider::canonical_provider(provider);
+        if oms_context::provider::builtin_binary(provider).is_some() {
             return Ok(provider.to_owned());
         }
-        // Custom adapters require an explicitly registered executable; no CLI is run.
-        if provider.is_empty()
-            || provider.len() > 64
-            || provider.contains("..")
-            || !provider.as_bytes()[0].is_ascii_lowercase()
-                && !provider.as_bytes()[0].is_ascii_digit()
-            || !provider
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-        {
+        // Custom adapters require an explicitly registered executable. No CLI is run.
+        if !oms_context::provider::provider_id(provider) {
             return Err(Error::new("join needs a registered provider or adapter"));
         }
         let filename = format!("oms-agent-adapter-{provider}");

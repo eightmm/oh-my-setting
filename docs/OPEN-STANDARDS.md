@@ -179,6 +179,7 @@ schema 밖). 기본 mode에서 파일 읽기는 permission을 묻지 않았다. 
 ### 4.2 A2A와 attempt ledger, receipt, thread·Room, intake
 
 [공식 예제 기반 시험](../crates/oms-command-peer/tests/a2a.rs)은 operation과 외부 task·context 조합을 확인한다.
+[모의 실행기](../crates/oms-command-peer/tests/peer_contract.rs)는 grant로 예약한 ID와 오프라인 표본을 묶어 한 번 실행한다.
 네트워크 실행은 없다. 외부 소비자가 생기면 기존 grant, 공유 범위와 예약 증거를 유지하며
 [주소·인증·artifact 제약](NATIVE-PROTOCOLS.md)을 별도로 검증해야 한다.
 
@@ -187,7 +188,14 @@ schema 밖). 기본 mode에서 파일 읽기는 permission을 묻지 않았다. 
 [doctor](../crates/oms-command-lifecycle/src/mcp_probe.rs)와 [실행기](../crates/oms-command-peer/src/acp.rs)는
 [초기화 codec](../crates/oms-context/src/rpc.rs)을 공유한다.
 프로세스와 종료 처리는 [기존 supervisor 연결](../crates/oms/src/services_acp.rs)이 소유한다.
+[세션 설정](https://agentclientprotocol.com/protocol/v1/session-config-options)은 agy의 `mode`를
+`default`로 제한한다. 모드 변경 확인 전에는 프롬프트를 보내지 않는다.
 모델 고정 grant는 실행 전에 ACP를 제외한다. ACP의 초기화 성공으로 모델이나 계정 일치를 추정하지 않는다.
+
+`oms doctor --providers`는 [공통 이름과 실행 파일](../crates/oms-context/src/provider.rs)에
+[기능별 근거](../config/provider-capabilities.json)를 연결한다. 계정 격리, 모델·effort 지정, 읽기,
+범위가 지정된 쓰기, 비동기 자문, 진행 신호와 결과 알림을 별도로 표시한다.
+CLI 인자에 반영할 수 없는 명시적 effort는 실행 전에 거절한다. 표는 실행 권한을 부여하지 않는다.
 
 ### 4.4 AG-UI와 panel snapshot, lifecycle ledger, lead stream
 
@@ -267,7 +275,9 @@ OMS가 관측한 호출 관계만 표시한다. AG-UI event stream과 JSON Patch
 - 실제 host에서의 MCP Apps 렌더링, 기존 프로세스를 유지한 채 호스트 세션만 바꾸는 경우의 귀속,
   ACP의 실계정 모델 고정·사용량·세션 재개는 미확인이다.
 - 감독되지 않는 기존 프로세스는 `tasks/cancel`을 접수해도 계속 실행될 수 있다. `tasks/get`에서 종료를 확인한다.
-- RO-Crate의 [과거 검증 기록](https://github.com/eightmm/oh-my-setting/blob/a050de9cf7afdd7ba202f8a545ff22fe0bd07ac7/docs/OPEN-STANDARDS.md)은
-  rocrate-validator 0.14.0의 `#source` 분류 문제를 포함한다. 이번 출력의 적합성 판정으로 쓸 수 없다.
+- Git 기준 커밋은 버전이 있는 `CreativeWork`로 표현한다. [실행 프로그램 정보](RUN-INPUT-IDENTITY.md)를
+  기록한 로컬 Bash 캡슐의 실제 출력으로 rocrate-validator 0.14.0의 오프라인 필수 검사
+  (RO-Crate 1.3 63개, Process Run Crate 0.6 67개)를 통과했다. URL과 버전이 없는 실행은
+  검증기의 소프트웨어 메타데이터 요건을 충족하지 못할 수 있다. 원격 파일 가용성은 검사하지 않았다.
 - 외부 릴리스 시점, native provider의 기능과 사용료는 바뀔 수 있다.
   실제 계정 인증, 장시간 자율 협업 효과와 지연은 이 표나 모의 시험으로 확정할 수 없다.

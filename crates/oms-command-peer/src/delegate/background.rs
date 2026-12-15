@@ -104,10 +104,7 @@ fn inspect(repo: &Path, op: &str, id: &str, args: &Args, ctx: &Context<'_>) -> R
         )?;
     }
     let status = match (state, exit) {
-        ("done", Some(0)) => "done",
-        ("done", Some(130)) => "cancelled",
-        ("done", Some(124)) => "timed_out",
-        ("done", _) => "failed",
+        ("done", Some(code)) => crate::peer_exit(code),
         ("running", _) if operations::read_run(&dir, "pid", operations::STATUS_LIMIT).is_err() => {
             "unknown"
         }
@@ -155,8 +152,30 @@ fn inspect(repo: &Path, op: &str, id: &str, args: &Args, ctx: &Context<'_>) -> R
             response["diagnostic"] = json!(String::from_utf8_lossy(&bytes));
         }
     }
-    if state == "done" && (args.has("result") || args.has("cancel")) {
-        crate::auto_consult::background::delegate_notice(repo, id, false, ctx);
+    if state == "done" {
+        let mut delivery = operations::delegate_delivery(&dir);
+        if args.has("result") || args.has("cancel") {
+            // Replays never demote a retrieved result to a dismissed notice.
+            if delivery.is_none() || (args.has("result") && delivery != Some("received")) {
+                delivery = Some(storage::transaction(
+                    repo,
+                    &relative.join("delivery"),
+                    ctx.interrupted,
+                    |old| {
+                        if !matches!(old, b"" | b"received" | b"dismissed") {
+                            return fail("invalid delegation delivery receipt");
+                        }
+                        let label = crate::delivery_state(
+                            old == b"received" || args.has("result"),
+                            args.has("cancel"),
+                        );
+                        Ok((label.as_bytes().to_vec(), label))
+                    },
+                )?);
+            }
+            crate::auto_consult::background::delegate_notice(repo, id, false, ctx);
+        }
+        response["delivery"] = json!(delivery);
     }
     Ok(out(format!("{response}\n")))
 }

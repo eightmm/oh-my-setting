@@ -78,23 +78,34 @@ test_run_tools_survive_a_bsd_userland() {
     export OMS_RUNS_DIR="$project/.oms/runs"
     export OMS_RUN_INDEX="$project/.oms/runs/spine.jsonl"
     id="$("$ROOT/scripts/oms" run new)"
+    unset OMS_RUN_ID
+    capsule="$("$ROOT/scripts/oms" run capsule run --config f --output ckpt.pt --ledger "$project/log.jsonl" \
+      --program-url https://www.gnu.org/software/bash/ --program-version "$BASH_VERSION" \
+      -- "$BASH" -c 'cp f ckpt.pt && echo trained && date "+later %s" > .oms/runs/CURRENT')"
+    grep -Fq "$id" "$project/log.jsonl" || fail "capsule companion followed CURRENT after capture"
+    grep -Fq "$id" "$OMS_RUNS_DIR/$capsule/capsule.json" || fail "capsule lost the launch run"
     export OMS_RUN_ID="$id"
-
-    capsule="$("$ROOT/scripts/oms" run capsule run --config f --output ckpt.pt --no-ledger \
-      -- bash -c 'cp f ckpt.pt && echo trained')"
+    "$ROOT/scripts/oms" run show "$id" | grep -F run-capsule > /dev/null ||
+      { echo "FAIL: run spine lost the capsule step" >&2; exit 1; }
     "$ROOT/scripts/oms" run capsule whence ckpt.pt >/dev/null
     local graph marker
     graph="$("$ROOT/scripts/oms" run capsule show "$capsule" --ro-crate)"
     for marker in '"alternateName": "ckpt.pt"' '"alternateName": "f"' "$(git rev-parse HEAD)" \
-        'wfrun/process/0.6' 'CompletedActionStatus' '"name": "exit status"'; do
+        'https://www.gnu.org/software/bash/' "$BASH_VERSION" 'wfrun/process/0.6' 'CompletedActionStatus' '"name": "exit status"'; do
       [[ "$graph" == *"$marker"* ]] || fail "capsule RO-Crate missing $marker"
     done
+    "$ROOT/scripts/oms" run capsule verify "$capsule" >/dev/null || fail "fresh capture failed verification"
+    echo changed >> "$OMS_RUNS_DIR/$capsule/output.log"
+    if "$ROOT/scripts/oms" run capsule verify "$capsule" >/dev/null; then
+      fail "capsule missed changed log evidence"
+    fi
+    graph="$("$ROOT/scripts/oms" run capsule show "$capsule" --ro-crate)"
+    [[ "$graph" != *CompletedActionStatus* && "$graph" != *wfrun/process* && "$graph" != *output.log* ]] ||
+      fail "stale log projected as a complete run"
     capsule="$("$ROOT/scripts/oms" run capsule run --output missing --no-ledger -- true)"
     graph="$("$ROOT/scripts/oms" run capsule show "$capsule" --ro-crate)"
     [[ "$graph" != *CompletedActionStatus* && "$graph" != *wfrun/process* ]] ||
       fail "missing result projected as a complete run"
-    "$ROOT/scripts/oms" run show "$id" | grep -F run-capsule > /dev/null ||
-      { echo "FAIL: run spine lost the capsule step" >&2; exit 1; }
 
     printf 'a\nb\nc\n' > train.txt
     printf 'd\na\n' > val.txt

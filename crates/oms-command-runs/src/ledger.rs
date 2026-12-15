@@ -154,7 +154,9 @@ fn now() -> String {
 }
 fn effective_run(ctx: &Context<'_>, repo: &Path) -> Result<String> {
     let explicit = ctx.setting("OMS_RUN_ID");
-    if !explicit.is_empty() {
+    // A completed capsule already resolved the pointer before execution.
+    // A missing run at launch stays missing even if CURRENT has changed.
+    if !explicit.is_empty() || ctx.variable("OMS_RUN_LEDGER_CAPTURED").is_some() {
         return Ok(explicit.replace('\r', ""));
     }
     let bytes = store::safe_read_in(&repo.join(".oms/runs/CURRENT"), 65536, true, repo)?;

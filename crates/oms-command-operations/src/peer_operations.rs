@@ -23,6 +23,7 @@ pub struct PeerOperationRecord {
     pub kind: String,
     pub status: &'static str,
     pub cancelled: bool,
+    pub delivery: Option<&'static str>,
     pub exit: Option<i64>,
     pub started_at: String,
     pub updated_at: String,
@@ -71,32 +72,27 @@ fn format_compact_stamp(s: &str) -> String {
     }
 }
 
-pub fn started(id: &str) -> (&str, String) {
-    let tail: Vec<&str> = id.rsplitn(3, '-').collect();
-    if tail.len() == 3 {
-        let stamp = format_compact_stamp(tail[1]);
-        if !stamp.is_empty() {
-            return (tail[2], stamp);
-        }
+fn name_parts(id: &str) -> (&str, &str) {
+    if let Some((kind, stamp)) = id
+        .rsplit_once('-')
+        .and_then(|(stem, _)| stem.rsplit_once('-'))
+        && stamp.is_ascii()
+        && stamp.len() == 16
+        && stamp.as_bytes()[8] == b'T'
+    {
+        return (kind, stamp);
     }
     let mut parts = id.split('-');
-    let kind = parts.next().unwrap_or("");
-    let raw = parts.next().unwrap_or("");
-    (kind, format_compact_stamp(raw))
+    (parts.next().unwrap_or(""), parts.next().unwrap_or(""))
 }
 
-fn sort_stamp(id: &str) -> &str {
-    let tail: Vec<&str> = id.rsplitn(3, '-').collect();
-    if tail.len() == 3 && tail[1].is_ascii() && tail[1].len() == 16 && tail[1].as_bytes()[8] == b'T'
-    {
-        tail[1]
-    } else {
-        id.split('-').nth(1).unwrap_or("")
-    }
+pub fn started(id: &str) -> (&str, String) {
+    let (kind, stamp) = name_parts(id);
+    (kind, format_compact_stamp(stamp))
 }
 
 pub fn sort_operation_names(entries: &mut [String]) {
-    entries.sort_by(|a, b| sort_stamp(b).cmp(sort_stamp(a)).then_with(|| b.cmp(a)));
+    entries.sort_by(|a, b| name_parts(b).1.cmp(name_parts(a).1).then_with(|| b.cmp(a)));
 }
 
 fn read_repo_file_owned(
@@ -299,6 +295,16 @@ fn safe_token(raw: &str, max_len: usize) -> Option<String> {
     .then(|| trimmed.to_owned())
 }
 
+// Acknowledgement is informational. A missing legacy receipt says nothing
+// about whether the result was read and conveys no patch authority.
+pub fn delegate_delivery(dir: &Path) -> Option<&'static str> {
+    match read_run(dir, "delivery", STATUS_LIMIT).ok()?.as_slice() {
+        b"received" => Some("received"),
+        b"dismissed" => Some("dismissed"),
+        _ => None,
+    }
+}
+
 fn valid_cancel_observed_owned(dir: &Path, op: &str, owner: u32) -> bool {
     read_run_owned(dir, "cancel-observed.json", STATUS_LIMIT, owner)
         .ok()
@@ -359,7 +365,7 @@ pub fn list_peer_operations(
     }
     sort_operation_names(&mut names);
     let mut records = Vec::new();
-    let mut finished = 0usize;
+    let mut kept = [0usize; 3];
     for name in names {
         let Ok(sub_fd) = rfs::openat(&run_root_fd, name.as_str(), dir_flags, Mode::empty()) else {
             continue;
@@ -372,15 +378,17 @@ pub fn list_peer_operations(
             continue;
         }
         let dir = repo.join(RUN_ROOT).join(&name);
-        // Status is probed before the record is built: once `cap` newer finished records are
-        // kept, older finished ones are skipped, but a live run anywhere in the scan survives.
-        let (op_status, exit) = status_for_owner(&dir, uid);
-        if op_status == "done" {
-            if finished >= cap {
-                continue;
-            }
-            finished += 1;
+        // An owned status file already makes this a finished row, including
+        // malformed exits. Never read or interpret an omitted result.
+        if kept[2] >= cap && regular_entry_modified(&sub_file, "status", uid).is_some() {
+            continue;
         }
+        let (op_status, exit) = status_for_owner(&dir, uid);
+        let rank = crate::activity_rank(op_status) as usize;
+        if kept[..=rank].iter().sum::<usize>() >= cap {
+            continue;
+        }
+        kept[rank] += 1;
         let meta = read_run(&dir, "meta.json", META_LIMIT)
             .ok()
             .and_then(|bytes| V::parse_with_depth(&bytes, 32).ok())
@@ -449,6 +457,11 @@ pub fn list_peer_operations(
             .or_else(|| meta.get("attempt").text())
             .and_then(|s| safe_token(s, 160));
         records.push(PeerOperationRecord {
+            delivery: if op_status == "done" && name.starts_with("delegate-write-0-") {
+                delegate_delivery(&dir)
+            } else {
+                None
+            },
             operation: name,
             kind,
             status: op_status,
@@ -465,6 +478,9 @@ pub fn list_peer_operations(
             caller,
             attempt_id,
         });
+        if kept[0] == cap {
+            break;
+        }
     }
     // Running records outrank stalled ones, and both outrank newer finished ones, so a live
     // run is never cut by the cap.
@@ -543,7 +559,7 @@ mod tests {
 
         // Over 256 older completed directories must not crowd out a newer running operation
         // before timestamp sorting.
-        for idx in 0..270u32 {
+        for idx in 0..1024u32 {
             let old_dir = repo
                 .0
                 .join(RUN_ROOT)

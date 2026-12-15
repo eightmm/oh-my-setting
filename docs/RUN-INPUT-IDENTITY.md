@@ -5,7 +5,28 @@ contract captured **before** the command. This joins the capsule data/config
 metadata with the ledger's metric-contract and seed grouping. It does not run
 another experiment or replace ExperimentContract.
 
-## Captured, not inferred
+## Run association and verification
+
+The capsule resolves the run ID once before launch. A switch or expiry of
+`CURRENT` during execution cannot move either the capsule or its companion
+ledger entry to a different run. A command launched without a run remains
+unattached. The capsule and its run spine capture event share a trace ID,
+with the capsule span as the parent. Raw trace headers stay outside the record.
+
+New captures hash the merged `output.log` stream as it is written.
+`oms run capsule verify ID` checks that digest in addition to the Git state.
+If the log is missing, changed or replaced by a symlink, the
+[Process Run Crate](https://w3id.org/ro/wfrun/process/0.6) export omits it
+and withholds a successful outcome. Prior captures without a recorded digest
+remain readable. A matching log establishes file integrity only.
+
+A commit describes the project baseline, independently of the software
+that ran. When known, include its public URL and version at capture time,
+for example `oms run capsule run --program-url https://www.gnu.org/software/bash/ --program-version "$BASH_VERSION" -- "$BASH" -c 'echo ready'`.
+The export copies these declarations without probing the program or fetching
+the URL. Older records without them can fail strict software metadata checks.
+
+## Recorded inputs
 
 The capsule adds `input_identity` and `metric_contract` under schema 1. Its
 companion ledger row adds the same `input_identity`, `capsule_id`, and
@@ -31,7 +52,7 @@ boundary.
 
 ## Ranking and replication
 
-`run-ledger top` retains its metric-contract filtering and additionally refuses
+`oms run ledger top` retains its metric-contract filtering and additionally refuses
 to rank distinct recorded data identities, or known versus unrecorded data,
 unless `--mixed` is explicit. The refusal is exit 4 (`not comparable`). Invalid
 identity rows are counted and excluded when not mixed. Old ledgers with no

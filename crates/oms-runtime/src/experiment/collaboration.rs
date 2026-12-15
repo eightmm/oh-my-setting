@@ -45,6 +45,8 @@ const METRICS: &[&str] = &[
     "recovered",
     "recovery_rate",
     "external_calls",
+    "concurrent_external_calls",
+    "concurrent_useful_rate",
     "opportunities",
     "opportunity_call_rate",
     "opportunity_applied_rate",
@@ -184,6 +186,7 @@ fn peer_metrics(
             Some(name)
         }
     };
+    let mut intervals = Vec::new();
     let mut providers_known = true;
     let mut timing_known = true;
     let mut starts_known = true;
@@ -228,6 +231,17 @@ fn peer_metrics(
             v => Some(count(v)?),
         };
         require(second.is_none_or(|t| t <= end), "peer call outside session")?;
+        let finish = match call.get("finished_second") {
+            Value::Null => None,
+            v => {
+                let finish = count(v)?;
+                require(
+                    finish <= end && second.is_none_or(|t| t <= finish),
+                    "invalid peer completion time",
+                )?;
+                Some(finish)
+            }
+        };
         // An unknown start could follow any opportunity in this run. Never
         // assign it to a measured time window.
         if matches!(call.get("result_used"), Value::Bool(false)) {
@@ -258,6 +272,9 @@ fn peer_metrics(
         };
         if primary != provider {
             all.external += 1;
+            if let Some((start, finish)) = second.zip(finish).filter(|(a, b)| a < b) {
+                intervals.push((start, finish, call.text("quality")));
+            }
             if let Some(t) = second {
                 for (window, hit) in windows.iter_mut().zip(include(t)) {
                     window.external += usize::from(hit);
@@ -271,6 +288,27 @@ fn peer_metrics(
     out.set("resolved_blockers", number(resolved))?;
     if providers_known {
         out.set("external_calls", number(all.external))?;
+        // Count each overlapping call once, even when it spans several
+        // shorter calls. Coarse or incomplete timestamps are not evidence.
+        if intervals.len() == all.external {
+            intervals.sort_unstable();
+            let mut through = 0;
+            let mut overlap = 0;
+            let mut useful = 0;
+            let mut assessed = true;
+            for (i, &(start, finish, quality)) in intervals.iter().enumerate() {
+                if start < through || intervals.get(i + 1).is_some_and(|next| next.0 < finish) {
+                    overlap += 1;
+                    useful += usize::from(quality == "useful");
+                    assessed &= quality != "unknown";
+                }
+                through = through.max(finish);
+            }
+            out.set("concurrent_external_calls", number(overlap))?;
+            if assessed {
+                out.set("concurrent_useful_rate", rate(useful, overlap))?;
+            }
+        }
     }
     if usage_known {
         out.set("result_utilization_rate", rate(used, calls.len()))?;

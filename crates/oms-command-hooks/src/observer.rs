@@ -4,19 +4,37 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
 
+// Advisory memory only. Keys are hashes of observed operations, never prompts.
+#[derive(Deserialize, Serialize)]
+struct Opportunity {
+    kind: String,
+    key: String,
+    at: u64,
+    boundary: bool,
+    busy: Option<String>,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct State {
+    #[serde(default)]
+    scope: String,
     recent: Vec<String>,
     edited: bool,
     failed_command: String,
     failures: u32,
     #[serde(default)]
     other_failures: Vec<(String, u32)>,
-    // Only a bounded event name and command hash cross a busy turn boundary.
     #[serde(default)]
+    opportunities: Vec<Opportunity>,
+    #[serde(default)]
+    nudged: Vec<(String, String)>,
+    #[serde(default)]
+    areas: Vec<String>,
+    // Import the pre-queue advisory at the first boundary after upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     deferred: Option<(String, String)>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     deferred_boundary: bool,
     last_opportunity: String,
     last_nudge: Option<u64>,
@@ -38,7 +56,7 @@ fn check(command: &str) -> bool {
 
 // The plan engine prints the transition only after saving it. Ignore other
 // checkouts, shell chains and arbitrary output containing the word "blocked".
-fn task_receipt(command: &str, response: &Value) -> Option<&'static str> {
+fn task_receipt(command: &str, response: &Value) -> Option<(&'static str, String)> {
     let args = command.strip_prefix("oms agent-plan ")?;
     if args.len() > 4096 || args.contains(['|', ';', '&', '\n', '$', '`', '<', '>']) {
         return None;
@@ -65,13 +83,16 @@ fn task_receipt(command: &str, response: &Value) -> Option<&'static str> {
                 && fields.contains_key("--reason")
                 && receipt == format!("plan: {} -> blocked", id?) =>
         {
-            Some("task_blocked")
+            Some(("task_blocked", hash(format!("task:{0}", id?))))
         }
         "review"
             if allowed(&["--id", "--lease-id", "--artifact", "--patch"])
                 && receipt == format!("plan: {} -> review", id?) =>
         {
-            Some("task_review")
+            Some(("task_review", hash(format!("task:{0}", id?))))
+        }
+        "reopen" if allowed(&["--id"]) && receipt == format!("plan: {} -> ready", id?) => {
+            Some(("reopened", hash(format!("task:{0}", id?))))
         }
         "add"
             if allowed(&[
@@ -86,14 +107,69 @@ fn task_receipt(command: &str, response: &Value) -> Option<&'static str> {
             (valid(recorded)
                 && fields.get("--id").is_none_or(|v| *v == recorded)
                 && receipt == format!("plan: added {recorded} ({})", fields.get("--title")?))
-            .then_some("task_discovered")
+            .then(|| ("task_discovered", hash(format!("task:{recorded}"))))
         }
         _ => None,
     }
 }
 
+// A new signal can run alongside the roots already observed at discovery.
+// When a root was added later it may already cover this issue. Wait for it.
+fn active_roots(view: &Value) -> Option<String> {
+    let pending = view["sessionPending"].as_u64()?;
+    if pending == 0 {
+        return None;
+    }
+    let roots = view["calls"]
+        .as_array()?
+        .iter()
+        .filter(|row| matches!(text(row, "status"), "queued" | "running" | "cancelling"))
+        .filter_map(|row| row["request_id"].as_str())
+        .collect::<Vec<_>>();
+    (roots.len() as u64 == pending)
+        .then(|| hash(format!("{}:{roots:?}", text(view, "noticeScope"))))
+}
+
 impl State {
-    fn tool(&mut self, v: &Value) -> Option<&'static str> {
+    fn resolve(&mut self, key: &str) {
+        self.opportunities.retain(|o| o.key != key);
+        self.nudged.retain(|(k, _)| k != key);
+    }
+
+    fn prepare(&mut self, view: &Value, now: u64) {
+        let scope = text(view, "noticeScope");
+        if !scope.is_empty() && self.scope != scope {
+            if !self.scope.is_empty() {
+                let announced = std::mem::take(&mut self.announced);
+                *self = Self {
+                    announced,
+                    ..Self::default()
+                };
+            }
+            self.scope = scope.into();
+        }
+        for id in &mut self.announced {
+            if id.is_ascii() {
+                id.truncate(32);
+            }
+        }
+        // Old task hints hashed the command and cannot be matched to a reopen by ID.
+        if let Some((kind, key)) = self.deferred.take()
+            && !kind.starts_with("task_")
+        {
+            self.opportunities.push(Opportunity {
+                kind,
+                key,
+                at: now,
+                busy: None,
+                boundary: std::mem::take(&mut self.deferred_boundary),
+            });
+        }
+        self.opportunities
+            .retain(|o| now.saturating_sub(o.at) < 7200);
+    }
+
+    fn tool(&mut self, v: &Value) -> Option<(&'static str, String)> {
         let response = &v["tool_response"];
         let id = text(v, "tool_use_id");
         if id.is_empty()
@@ -144,13 +220,10 @@ impl State {
                 hash(command)
             };
             if failed {
-                if self
-                    .deferred
-                    .as_ref()
-                    .is_some_and(|(kind, cmd)| kind == "verification" && cmd == &digest)
-                {
-                    self.deferred = None;
-                }
+                self.opportunities
+                    .retain(|o| o.kind != "verification" || o.key != digest);
+                self.nudged
+                    .retain(|(k, kind)| kind != "verification" || k != &digest);
                 // Search and comparison utilities use exit 1 for ordinary results.
                 if exit == Some(1)
                     && matches!(
@@ -177,13 +250,10 @@ impl State {
                 self.failures = self.failures.saturating_add(1);
             } else if exit == Some(0) || response["success"] == true || v["success"] == true {
                 task = task_receipt(command, response);
-                if self
-                    .deferred
-                    .as_ref()
-                    .is_some_and(|(_, cmd)| cmd == &digest)
-                {
-                    self.deferred = None;
-                }
+                self.opportunities
+                    .retain(|o| o.key != digest || o.kind == "verification");
+                self.nudged
+                    .retain(|(k, kind)| k != &digest || kind == "verification");
                 self.other_failures.retain(|(cmd, _)| cmd != &digest);
                 if self.failed_command == digest {
                     self.failed_command.clear();
@@ -196,7 +266,32 @@ impl State {
             }
         } else if !failed && matches!(tool, "Edit" | "Write" | "MultiEdit" | "apply_patch") {
             self.edited = true;
-            self.deferred = None;
+            self.opportunities.retain(|o| o.kind != "verification");
+            // Count only reported paths within one working directory, without
+            // opening them or retaining file names. A check ends this edit run.
+            let path = Path::new(text(&v["tool_input"], "file_path"));
+            let relative = if path.is_absolute() {
+                path.strip_prefix(text(v, "cwd")).ok()
+            } else {
+                Some(path)
+            };
+            if self.areas.len() < 3
+                && let Some(path) = relative
+                && path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                && path.components().count() > 1
+                && let Some(area) = path.iter().next().and_then(|v| v.to_str())
+            {
+                let digest = hash(format!("{}:{area}", text(v, "cwd")));
+                if !self.areas.contains(&digest) {
+                    self.areas.push(digest);
+                    if self.areas.len() == 3 {
+                        self.areas.sort();
+                        task = Some(("scope_expanded", hash(self.areas.concat())));
+                    }
+                }
+            }
         } else {
             return None;
         }
@@ -205,34 +300,64 @@ impl State {
         let verifying = tool == "Bash" && self.edited && check(command);
         if verifying {
             self.edited = false;
+            self.areas.clear();
+            self.opportunities.retain(|o| o.kind != "scope_expanded");
         }
-        if task.is_some() {
-            task
-        } else if failed && self.failures == 3 {
-            Some("repeated_failure")
+        if let Some((kind, key)) = task {
+            if kind == "reopened" {
+                self.resolve(&key);
+                return None;
+            }
+            if kind.starts_with("task_") {
+                self.opportunities
+                    .retain(|o| o.key != key || o.kind == kind);
+            }
+            return Some((kind, key));
+        }
+        if failed && self.failures == 3 {
+            Some(("repeated_failure", self.failed_command.clone()))
         } else if verifying {
-            Some(if failed {
-                "verification_failed"
-            } else {
-                "verification"
-            })
+            Some((
+                if failed {
+                    "verification_failed"
+                } else {
+                    "verification"
+                },
+                hash(command),
+            ))
         } else {
             None
         }
     }
 
-    fn record(&mut self, v: &Value, evidence_only: bool) -> bool {
-        let Some(kind) = self.tool(v) else {
+    fn record(&mut self, v: &Value, boundary: bool, view: &Value, now: u64) -> bool {
+        let Some((kind, key)) = self.tool(v) else {
             return false;
         };
-        self.last_opportunity = kind.into();
-        let digest = if kind == "repeated_failure" {
-            self.failed_command.clone()
-        } else {
-            hash(text(&v["tool_input"], "command").trim())
+        let same_problem = |other: &str| {
+            other == kind
+                || (matches!(other, "repeated_failure" | "verification_failed"))
+                    && matches!(kind, "repeated_failure" | "verification_failed")
         };
-        self.deferred = Some((kind.into(), digest));
-        self.deferred_boundary = evidence_only;
+        if self
+            .nudged
+            .iter()
+            .any(|(k, previous)| k == &key && same_problem(previous))
+            || self.opportunities.iter().any(|o| o.key == key)
+        {
+            return false;
+        }
+        self.last_opportunity = kind.into();
+        if self.opportunities.len() >= 4 {
+            self.opportunities.remove(0);
+        }
+        self.opportunities.push(Opportunity {
+            kind: kind.into(),
+            key,
+            at: now,
+            boundary,
+            busy: active_roots(view),
+        });
         true
     }
 
@@ -242,12 +367,18 @@ impl State {
         projection: &Value,
         now: u64,
     ) -> Option<(&'static str, String)> {
+        self.prepare(projection, now);
         // Process evidence before choosing which single notice to deliver.
         let active = projection["enabled"] == true
             && projection["available"].as_u64().is_some_and(|n| n > 0);
-        let observed = active
-            && matches!(event(v), "PostToolUseFailure" | "PostToolUse")
-            && self.record(v, false);
+        let tool = matches!(event(v), "PostToolUseFailure" | "PostToolUse");
+        if tool
+            && (active
+                || (projection["enabled"] == true
+                    && projection["heldReturns"].as_u64().is_some_and(|n| n > 0)))
+        {
+            self.record(v, false, projection, now);
+        }
         let pending = projection["sessionPending"].as_u64().unwrap_or_default();
         let ready: Vec<_> = [("ready", "consult"), ("delegated", "peer-delegate")]
             .into_iter()
@@ -260,7 +391,7 @@ impl State {
                     .filter(|id| {
                         identifier(id, 160) && !id.starts_with(['-', '.']) && !id.contains(':')
                     })
-                    .take(16)
+                    .take(if verb == "consult" { 64 } else { 16 })
                     .map(move |id| {
                         (
                             verb,
@@ -270,7 +401,8 @@ impl State {
                                 hash(format!("{}:{id}", text(projection, "noticeScope")))
                             } else {
                                 hash(format!("delegate:{id}"))
-                            },
+                            }[..32]
+                                .to_owned(),
                         )
                     })
             })
@@ -309,23 +441,26 @@ impl State {
                 ),
             ));
         }
+        let slots = projection["advisoryCapacity"]
+            .as_u64()
+            .unwrap_or(u64::from(pending == 0));
         if restoring && pending > 0 {
             self.last_restore = Some(now);
             return Some((
                 "peer_pending",
                 format!(
-                    "[oms] {pending} peer request(s) pending in this session. Status available via oms consult --auto-status."
+                    "[oms] {pending} peer request(s) pending in this session. {slots} additional slot(s) within policy. Check oms consult --auto-status."
                 ),
             ));
         }
         if !active
-            || pending != 0
+            || slots == 0
             || projection["pending"]
                 .as_u64()
                 .zip(projection["limits"]["max_concurrent"].as_u64())
                 .is_some_and(|(total, limit)| total >= limit)
             || !ready.is_empty()
-            || !(observed
+            || !(tool
                 || restoring
                 || matches!(event(v), "UserPromptSubmit" | "PreInvocation" | "PiContext"))
         {
@@ -338,9 +473,19 @@ impl State {
         {
             return None;
         }
-        let (deferred, _) = self.deferred.take()?;
-        self.deferred_boundary = false;
-        let (kind, reason) = match deferred.as_str() {
+        let busy = active_roots(projection);
+        let index = self.opportunities.iter().position(|o| {
+            pending == 0
+                || (busy.is_some()
+                    && o.busy == busy
+                    && !matches!(o.kind.as_str(), "verification" | "scope_expanded"))
+        })?;
+        let opportunity = self.opportunities.remove(index);
+        let (kind, reason) = match opportunity.kind.as_str() {
+            "scope_expanded" => (
+                "scope_expanded",
+                "Edits now span three directories. A peer could check their interactions.",
+            ),
             "repeated_failure" => (
                 "repeated_failure",
                 "The same operation failed three times. An independent diagnosis may help.",
@@ -367,6 +512,8 @@ impl State {
             ),
             _ => return None,
         };
+        self.nudged.truncate(7);
+        self.nudged.insert(0, (opportunity.key, kind.into()));
         self.last_nudge = Some(now);
         self.last_opportunity = kind.into();
         Some((
@@ -426,10 +573,26 @@ fn process(v: &Value, repo: &Path, ctx: &Context<'_>, deliver: bool) -> String {
         && projection["sessionPending"].as_u64().is_some_and(|n| n > 0);
     let path = state_path(repo, v, ".collaboration");
     let observe = projection["enabled"] == true
-        && projection["available"].as_u64().is_some_and(|n| n > 0)
+        && (projection["available"].as_u64().is_some_and(|n| n > 0)
+            || projection["heldReturns"].as_u64().is_some_and(|n| n > 0) && path.is_file())
         && (matches!(event(v), "PostToolUse" | "PostToolUseFailure") || path.is_file());
-    if !inbox && !restoring && !observe {
-        return String::new();
+    if !inbox && !restoring {
+        if !observe {
+            return String::new();
+        }
+        // A successful command cannot resolve evidence that does not exist.
+        if !path.exists()
+            && event(v) == "PostToolUse"
+            && text(v, "tool_name") == "Bash"
+            && v["tool_response"]["exit_code"] == 0
+            && v["tool_response"]["success"] != false
+            && v["success"] != false
+            && !text(&v["tool_input"], "command")
+                .trim()
+                .starts_with("oms agent-plan ")
+        {
+            return String::new();
+        }
     }
     let updated = mutate(&path, 8192, false, |raw| {
         let mut state = if raw.is_empty() {
@@ -437,10 +600,12 @@ fn process(v: &Value, repo: &Path, ctx: &Context<'_>, deliver: bool) -> String {
         } else {
             serde_json::from_slice(raw).map_err(|_| "invalid collaboration hint state")?
         };
+        let now = ctx.snapshot.seconds() as u64;
         let result = if deliver {
-            state.observe(v, &projection, ctx.snapshot.seconds() as u64)
+            state.observe(v, &projection, now)
         } else {
-            state.record(v, true);
+            state.prepare(&projection, now);
+            state.record(v, true, &projection, now);
             None
         };
         Ok((
@@ -573,9 +738,9 @@ mod tests {
     fn evidence_only_callbacks_wait_for_a_supported_boundary_across_compaction() {
         let mut state = State::default();
         for id in 1..=3 {
-            assert_eq!(state.record(&failure(id), true), id == 3);
+            assert_eq!(state.record(&failure(id), true, &policy(), 1), id == 3);
         }
-        assert!(state.deferred_boundary && state.last_nudge.is_none());
+        assert!(state.opportunities[0].boundary && state.last_nudge.is_none());
         let saved = serde_json::to_vec(&state).unwrap();
         for event in ["PiContext", "PreInvocation", "UserPromptSubmit"] {
             let mut recovered: State = serde_json::from_slice(&saved).unwrap();
@@ -584,9 +749,145 @@ mod tests {
                 recovered.observe(&boundary, &policy(), 7).unwrap().0,
                 "repeated_failure"
             );
-            assert!(!recovered.deferred_boundary);
+            assert!(recovered.opportunities.is_empty());
             assert!(recovered.observe(&boundary, &policy(), 7000).is_none());
         }
+    }
+
+    #[test]
+    fn independent_failures_respect_grant_slots_inbox_and_changed_roots() {
+        let mut state = State::default();
+        let mut busy = policy();
+        busy["pending"] = json!(1);
+        busy["sessionPending"] = json!(1);
+        busy["limits"] = json!({"max_concurrent":2});
+        busy["advisoryCapacity"] = json!(1);
+        busy["calls"] = json!([{"status":"running","request_id":"design"}]);
+        for id in 1..=6 {
+            let notice = state.observe(&failure(id), &busy, id as u64);
+            assert_eq!(notice.is_some(), id == 3);
+        }
+        busy["ready"] = json!(["finished"]);
+        for id in 7..=12 {
+            let mut v = failure(id);
+            v["tool_input"]["command"] = if id < 10 {
+                json!("cargo test other")
+            } else {
+                json!("cargo check")
+            };
+            let notice = state.observe(&v, &busy, 10);
+            assert_eq!(notice.map(|r| r.0), (id == 7).then_some("peer_result"));
+        }
+        let prompt = json!({"hook_event_name":"UserPromptSubmit"});
+        assert!(state.observe(&prompt, &busy, 605).is_none());
+        busy["ready"] = json!([]);
+        assert!(state.observe(&prompt, &busy, 602).is_none());
+        for patch in [
+            json!({"available":0}),
+            json!({"advisoryCapacity":0}),
+            json!({"pending":2}),
+            json!({"calls":[{"status":"running","request_id":"new"}]}),
+        ] {
+            let mut v = busy.clone();
+            v.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            assert!(state.observe(&prompt, &v, 606).is_none());
+        }
+        let mut state: State =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(
+            state.observe(&prompt, &busy, 609).unwrap().0,
+            "repeated_failure"
+        );
+        assert_eq!(
+            state.observe(&prompt, &policy(), 1210).unwrap().0,
+            "repeated_failure"
+        );
+        assert!(state.observe(&prompt, &policy(), 1900).is_none());
+    }
+
+    #[test]
+    fn advisory_state_is_bounded_and_never_replays_resolved_or_expired_evidence() {
+        let mut state = State::default();
+        let mut view = policy();
+        let prompt = json!({"hook_event_name":"UserPromptSubmit"});
+        view["ready"] = json!((0..64).map(|n| n.to_string()).collect::<Vec<_>>());
+        view["delegated"] = view["ready"].clone();
+        for i in 0..3000 {
+            let mut v = failure(i);
+            v["tool_input"]["command"] = json!(format!("cargo test private{}", i / 3));
+            assert_eq!(state.observe(&v, &view, i as u64).is_some(), i < 80);
+        }
+        assert_eq!(state.opportunities.len(), 4);
+        assert!(serde_json::to_vec(&state).unwrap().len() < 8192);
+        assert!(state.observe(&prompt, &policy(), 11000).is_none());
+        let receipt = |cmd: &str, after: &str| {
+            json!({"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":after,
+            "tool_input":{"command":format!("oms agent-plan {cmd}")},"tool_response":{"exit_code":0,"stdout":format!("plan: t -> {after}")}})
+        };
+        state.observe(
+            &receipt("block --id t --reason explain", "blocked"),
+            &view,
+            11001,
+        );
+        assert_eq!(state.opportunities.len(), 1);
+        state.deferred = Some(("task_blocked".into(), hash("oms agent-plan block --id t")));
+        state.observe(&receipt("reopen --id t", "ready"), &view, 11002);
+        assert!(state.observe(&prompt, &policy(), 11003).is_none());
+        state.deferred = Some(("verification".into(), hash("cargo test")));
+        assert_eq!(
+            state.observe(&prompt, &policy(), 11004).unwrap().0,
+            "verification"
+        );
+        assert!(state.deferred.is_none());
+    }
+
+    #[test]
+    fn a_passing_check_cannot_hide_a_later_failure_after_inbox_delivery() {
+        let mut state = State::default();
+        let edit = json!({"hook_event_name":"PostToolUse","tool_use_id":"e","tool_name":"Edit"});
+        state.observe(&edit, &policy(), 1);
+        let mut check = failure(0);
+        check["hook_event_name"] = json!("PostToolUse");
+        check["tool_response"] = json!({"exit_code":0});
+        assert_eq!(
+            state.observe(&check, &policy(), 10).unwrap().0,
+            "verification"
+        );
+        for i in 1..=2 {
+            assert!(state.observe(&failure(i), &policy(), 700).is_none());
+        }
+        let mut unread = policy();
+        unread["ready"] = json!(["old"]);
+        assert_eq!(
+            state.observe(&failure(3), &unread, 701).unwrap().0,
+            "peer_result"
+        );
+        check["tool_use_id"] = json!("read");
+        check["tool_input"]["command"] = json!("oms consult --result --request-id old");
+        assert_eq!(
+            state.observe(&check, &policy(), 702).unwrap().0,
+            "repeated_failure"
+        );
+        assert!(state.observe(&check, &policy(), 1500).is_none());
+    }
+
+    #[test]
+    fn native_edits_need_distinct_observed_directories_and_no_plan() {
+        let mut state = State::default();
+        for (id, path) in ["one/a", "../x/a", "/outside/x", "one/b", "two/b", "three/c"]
+            .iter()
+            .enumerate()
+        {
+            let v = json!({"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":"/repo",
+                "tool_use_id":id.to_string(),"tool_input":{"file_path":path}});
+            assert_eq!(
+                state.observe(&v, &policy(), 10).map(|r| r.0),
+                (id == 5).then_some("scope_expanded")
+            );
+        }
+        assert!(!serde_json::to_string(&state).unwrap().contains("three"));
     }
 
     #[test]
@@ -604,6 +905,8 @@ mod tests {
         let mut success = failure(4);
         success["hook_event_name"] = json!("PostToolUse");
         success["tool_response"] = json!({"exit_code":0});
+        busy["available"] = json!(0);
+        busy["heldReturns"] = json!(1);
         assert!(state.observe(&success, &busy, 3).is_none());
         let prompt = json!({"hook_event_name":"UserPromptSubmit"});
         assert!(state.observe(&prompt, &policy(), 4).is_none());

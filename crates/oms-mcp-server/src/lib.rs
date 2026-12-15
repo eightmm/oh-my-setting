@@ -589,10 +589,9 @@ impl<'a> Server<'a> {
                         && let Ok(payload) = value::parse(text.as_bytes(), usize::MAX)
                         && let Ok(dir) = self.task_dir(&payload["operation"])
                     {
-                        let Ok(mut task) = self.task_snapshot(&dir) else {
+                        let Ok(task) = self.task_snapshot(&dir, false) else {
                             return Some(error(id, -32602, FIELD_ERROR));
                         };
-                        task["resultType"] = json!("task");
                         return Some(reply(id, task));
                     }
                 }

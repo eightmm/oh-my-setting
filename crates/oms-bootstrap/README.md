@@ -27,30 +27,24 @@ no writes, builds or downloads.
    native payload for navigation or migrated commands without starting a process.
 5. Match `Prepared::route()`. For navigation call `Prepared::navigation`; no
    args on a noninteractive stream becomes `--help`, while two TTYs select the
-   existing panel. Exact root help/list spelling and argument errors belong to
+   native session. Exact root help/list spelling and argument errors belong to
    the parent's registry. A `.sh` suffix has no special meaning.
 6. For an in-process migrated command, call `Prepared::native_args` immediately
    before its existing implementation. This rechecks the process-local proof
    and selected executable identity without hashing payload bytes again. The
    parent should retain the preparation object until the action starts.
-7. A separate authenticated launcher may instead consume
-   `Prepared::into_native_exec().execute()`. It checks again immediately before
-   exec and constructs only `--oms-dispatch ROOT REVISION -- ARGS...`, preserving
-   raw argument bytes and caller cwd. It removes foreign Git location/config
-   selectors from the child environment. The child must validate its private
-   invocation; this alternative necessarily crosses another process boundary.
-8. For existing private select/dispatch entrypoints use
+7. For existing private select/dispatch entrypoints use
    `ValidatedPayload::private(root, revision, inventory)` once, then retain the
    returned `Discovery` and `ValidatedPayload`. It checks current revision,
    content and executable identity. The installed front door may assert its verified
    digest; native dispatch accepts it only when the running executable and staged
    file have the same inode. Same-user tampering remains out of scope. Do not call
    `load` again before dispatch.
-9. Treat a completed native action's exit status as final, including status 75.
+8. Treat a completed native action's exit status as final, including status 75.
    A missing payload or declined selector never selects a shell command.
-10. Write errors using `Error::diagnostic()` plus LF and exit with `Error::status`.
+9. Write errors using `Error::diagnostic()` plus LF and exit with `Error::status`.
     `Display` is a lossy projection; diagnostics preserve non-UTF8 paths.
-11. Construct `ReferenceProducer::new(&payload)` for Reference scope services.
+10. Construct `ReferenceProducer::new(&payload)` for Reference scope services.
     Its checked `protocol()` shares the payload's retained `Controller` and
     selects `Protocol::production_with_controller`, including `NativeIdentity`
     and `native_checked_append`. `controller()` shares that same snapshot with
@@ -157,9 +151,7 @@ changes before action; no proof is serialized, cached or imported from env.
 
 Discovery, selection, receipt reading and validation write no files, refs,
 records or environment. Concurrent calls therefore have independent open
-handles; a kill leaves no runtime residue. `CheckedExec` changes only its child
-Git environment and replaces the caller process; it creates no receipt or
-fallback record. `ReferenceProducer` construction and accessors write nothing;
+handles; a kill leaves no runtime residue. `ReferenceProducer` construction and accessors write nothing;
 independent calls share no persistent cache. Calls to its protocol use Reference's
 canonical operations lock, validators and scope publication rules; interrupted
 operations can leave incomplete scope/attempt state, never inferred success.

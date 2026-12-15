@@ -1174,12 +1174,6 @@ impl Plan<'_> {
         )?;
         Ok(status)
     }
-
-    pub fn work_status_snapshot(&self, ids: &[&str]) -> Result<oms_context::Json> {
-        let value = self.status_snapshot()?;
-        oms_work_inspect::plan_status_snapshot(&json::canonical(&value)?, ids)
-            .map_err(|e| error(e.to_string()))
-    }
 }
 fn expiry_note(age: i128, ttl: i128, provider: &str) -> String {
     let provider = if provider.is_empty() { "?" } else { provider };

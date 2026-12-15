@@ -1105,13 +1105,9 @@ fn valid_work_items_receipt(data: &Value) -> bool {
                                         }) && (call["requester"].is_null()
                                             || call["requester"].as_str().is_some_and(id))
                                             && call["provider"].as_str().is_some_and(id)
-                                            && call["state"].as_str().is_some_and(|state| {
-                                                state == "running"
-                                                    || oms_command_operations::NONTERMINAL_STATES
-                                                        .contains(&state)
-                                                    || oms_command_operations::TERMINAL_STATES
-                                                        .contains(&state)
-                                            })
+                                            && call["state"]
+                                                .as_str()
+                                                .is_some_and(oms_command_operations::known_attempt)
                                     })
                             })
                         })
@@ -4974,7 +4970,7 @@ fn open_card_cache_dir(cache_dir: &Path, create: bool) -> Option<std::os::fd::Ow
 /// Running attempt states, matching the `executing` count in `oms state`.
 fn live_attempt(row: &Value) -> bool {
     let state = row["state"].as_str().unwrap_or("");
-    matches!(state, "starting" | "working" | "verifying") || state.starts_with("waiting_")
+    row["terminal"] != true && oms_command_operations::executing_attempt(state)
 }
 
 fn clean_card_line(raw: &str, max_bytes: usize) -> String {

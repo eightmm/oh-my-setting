@@ -15,21 +15,6 @@ const FIELDS: &[&str] = &[
     "reasoning_effort",
     "workload",
 ];
-const ALIASES: &[&str] = &[
-    "agy",
-    "cursor-agent",
-    "grok-build",
-    "gemini-cli",
-    "qwen-code",
-    "opencode2",
-    "dsh",
-    "deepseek-harness",
-    "mistral-vibe",
-    "github-copilot",
-    "factory-droid",
-    "kiro-cli",
-    "cn",
-];
 fn fail(message: impl Into<String>) -> Error {
     Error::new(2, message.into())
 }
@@ -77,15 +62,7 @@ pub fn validate(value: &Json) -> Result<Json> {
         }
     }
     let provider = get(value, "provider", "");
-    if provider.is_empty()
-        || provider.len() > 64
-        || !provider.as_bytes()[0].is_ascii_lowercase() && !provider.as_bytes()[0].is_ascii_digit()
-        || !provider
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-        || provider.contains("..")
-        || ALIASES.contains(&provider)
-    {
+    if !oms_context::provider::canonical_id(provider) {
         return Err(fail(
             "assignment provider must be a canonical transport identifier",
         ));

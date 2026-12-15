@@ -974,82 +974,125 @@ fn forget_generations() {
         true
     );
 }
-fn wait(jobs: &mut jobs::Jobs, ident: &str) -> Value {
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        let row = jobs.poll(ident).unwrap();
-        if row["state"] == "exited" {
-            return row;
-        }
-        assert!(Instant::now() < until, "job completion deadline");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
 fn restart_generations() {
-    let repo = repo("restart");
     if !cfg!(target_os = "linux") {
-        assert!(jobs::Jobs::open(&repo).is_err());
         return;
     }
-    let mut jobs = jobs::Jobs::open(&repo).unwrap();
-    let started = jobs
-        .run_job(
-            vec!["/bin/sh".into(), "-c".into(), "printf fresh".into()],
+    let repo = repo("restart");
+    let supervisor = std::env::current_exe().unwrap();
+    let service = Fake::default();
+    let stop = AtomicBool::new(false);
+    let launch = |argv| {
+        jobs::spawn_job(
             &repo,
+            "$1",
+            argv,
             "fixture",
+            None,
+            &service,
+            &stop,
+            &supervisor,
         )
-        .unwrap();
+        .unwrap()
+    };
+    let started = launch(vec!["/bin/sh".into(), "-c".into(), "printf fresh".into()]);
     let ident = started["id"].as_str().unwrap();
-    assert!(jobs.restart_job(ident, 1).is_err());
-    wait(&mut jobs, ident);
     let store = private(&repo, "jobs");
-    let old = store.record(ident).unwrap();
-    assert!(jobs.restart_job(ident, 0).is_err());
-    assert!(jobs.restart_job(ident, 2).is_err());
+    let wait = |ident: &str| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let record = store.record(ident).unwrap();
+            if record["state"] == "exited" {
+                assert_eq!(record["completion"], "reaped-all-children");
+                return record;
+            }
+            assert!(Instant::now() < until, "job completion deadline");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let old = wait(ident);
+    assert_eq!(old["exit"], 0);
+    let restart = |generation, exe: &Path| {
+        jobs::spawn_restart_job(&repo, "$1", ident, generation, &service, &stop, exe)
+    };
+    assert!(restart(0, &supervisor).is_err());
+    assert!(restart(2, &supervisor).is_err());
+    let mut stale = old.clone();
+    stale["state"] = "running".into();
+    row(&store, ident, &stale);
+    assert!(restart(1, &supervisor).is_err());
+    stale = old.clone();
+    stale["generation"] = u64::MAX.into();
+    row(&store, ident, &stale);
+    assert!(restart(u64::MAX, &supervisor).is_err());
+    row(&store, ident, &old);
     let recipe = store.root.join(ident).join("recipe");
     let original = std::fs::read(&recipe).unwrap();
+    for (key, value) in [
+        ("argv", json!(["/bin/sh", 1])),
+        ("repo", json!("other")),
+        ("uid", json!(null)),
+        ("cwd", json!(".")),
+    ] {
+        let mut changed: Value = serde_json::from_slice(&original).unwrap();
+        changed[key] = value;
+        let changed = serde_json::to_vec(&changed).unwrap();
+        write(&store, ident, "recipe", &changed);
+        assert!(
+            restart(1, &supervisor)
+                .unwrap_err()
+                .message
+                .contains("digest")
+        );
+        let mut adjusted = old.clone();
+        adjusted["recipe_sha256"] = oms_panel_core::digest(&changed).into();
+        row(&store, ident, &adjusted);
+        assert!(restart(1, &supervisor).is_err());
+        assert_eq!(store.record(ident).unwrap(), adjusted);
+        row(&store, ident, &old);
+    }
+    write(&store, ident, "recipe", &original);
     for bytes in [
         Vec::new(),
         vec![b'x'; jobs::LOG_LIMIT],
         vec![b'x'; jobs::LOG_LIMIT + 1],
     ] {
         write(&store, ident, "output", &bytes);
-        if bytes.len() > jobs::LOG_LIMIT {
-            assert!(jobs.restart_job(ident, 1).is_err());
-            continue;
-        }
-        let mut changed: Value = serde_json::from_slice(&original).unwrap();
-        changed["argv"] = json!([repo.join("missing-executable")]);
-        let changed = serde_json::to_vec(&changed).unwrap();
-        write(&store, ident, "recipe", &changed);
-        let mut adjusted = old.clone();
-        adjusted["recipe_sha256"] = oms_panel_core::digest(&changed).into();
-        row(&store, ident, &adjusted);
-        let error = jobs.restart_job(ident, 1).unwrap_err();
-        assert!(error.message.contains("launch failed"), "{error}");
+        let missing = repo.join("missing-supervisor");
+        let executable = if bytes.len() > jobs::LOG_LIMIT {
+            &supervisor
+        } else {
+            &missing
+        };
+        assert!(restart(1, executable).is_err());
         assert_eq!(
             std::fs::read(store.root.join(ident).join("output")).unwrap(),
             bytes
         );
-        assert_eq!(store.record(ident).unwrap(), adjusted);
-        write(&store, ident, "recipe", &original);
-        row(&store, ident, &old);
+        assert_eq!(store.record(ident).unwrap(), old);
     }
     write(&store, ident, "output", b"old log");
-    let new = jobs.restart_job(ident, 1).unwrap();
-    assert_eq!(new["generation"], 2);
-    assert!(
-        std::fs::read(store.root.join(ident).join("output"))
-            .unwrap()
-            .is_empty()
-    );
-    wait(&mut jobs, ident);
+    assert_eq!(restart(1, &supervisor).unwrap()["generation"], 2);
+    let rerun = wait(ident);
+    assert_eq!(rerun["exit"], 0);
+    assert_eq!(rerun["recipe_sha256"], old["recipe_sha256"]);
     assert_eq!(
         std::fs::read(store.root.join(ident).join("output")).unwrap(),
         b"fresh"
     );
-    assert!(jobs.restart_job(ident, 1).is_err());
+    assert!(restart(1, &supervisor).is_err());
     jobs::forget_job(&repo, ident, 2).unwrap();
+
+    let sleeper = launch(vec!["/bin/sleep".into(), "15".into()]);
+    let id = sleeper["id"].as_str().unwrap();
+    assert!(jobs::request_job_control(&repo, id, 2, "stop").is_err());
+    let pending = jobs::request_job_control(&repo, id, 1, "stop").unwrap();
+    assert_eq!(pending["state"], "running");
+    assert_eq!(pending["capabilities"]["stop"], false);
+    assert!(jobs::request_job_control(&repo, id, 1, "stop").is_err());
+    let stopped = wait(id);
+    assert_ne!(stopped["exit"], 0);
+    jobs::forget_job(&repo, id, 1).unwrap();
 }
 
 fn main_attempt() -> Value {
@@ -3145,6 +3188,12 @@ fn zz_fallback_child() {
 }
 
 fn main() {
+    let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).is_some_and(|arg| arg == "panel") {
+        assert_eq!(&args[2..5], &["job", "_supervise", "--repo"]);
+        jobs::supervise_job(Path::new(&args[5]), &args[7], args[9].parse().unwrap()).unwrap();
+        return;
+    }
     if std::env::var_os("OMS_PANEL_CORE_FIXTURE").is_none() {
         let root = std::env::temp_dir().join(format!(
             "oms-panel-contracts-{}-{}",

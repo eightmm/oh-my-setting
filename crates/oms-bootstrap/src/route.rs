@@ -12,6 +12,10 @@ pub type CommandOutput = (i32, Vec<u8>, Vec<u8>);
 pub trait CommandAdapter {
     fn is_public(&self, name: &OsStr) -> bool;
     fn owns_native(&self, args: &[OsString]) -> bool;
+    /// Diagnostics only. A retired service ID can never authorize dispatch.
+    fn spelling<'a>(&self, name: &'a str) -> &'a str {
+        name
+    }
     fn navigation(&self, args: &[OsString], source: &Path) -> CommandOutput;
 }
 
@@ -83,17 +87,6 @@ impl Prepared {
         }
         Ok(adapter.navigation(args, self.source.source_root()))
     }
-    /// For a separate trusted launcher, selection happens before exec. The
-    /// payload action's exit status is final and never controls fallback.
-    pub fn into_native_exec(self) -> Result<crate::CheckedExec, Error> {
-        let Route::Native { args } = self.route else {
-            return Err(Error::integrity("frontdoor route is not native"));
-        };
-        let payload = self.payload.ok_or_else(|| {
-            Error::integrity("native payload unavailable; run oms doctor --repair")
-        })?;
-        Ok(payload.into_exec(self.source, args))
-    }
 }
 
 pub struct Frontdoor;
@@ -137,7 +130,7 @@ fn select(
             if adapter.owns_native(&panel) {
                 Ok(Route::Native { args: panel })
             } else {
-                Err(unknown_tool(&panel[0]))
+                Err(unknown_tool(&panel[0], adapter))
             }
         } else {
             Ok(Route::Navigation {
@@ -168,16 +161,24 @@ fn select(
         return Err(Error::bytes(2, output));
     }
     if !adapter.is_public(&args[0]) || !adapter.owns_native(args) {
-        return Err(unknown_tool(&args[0]));
+        return Err(unknown_tool(&args[0], adapter));
     }
     Ok(Route::Native {
         args: args.to_vec(),
     })
 }
-pub fn unknown_tool(tool: &OsStr) -> Error {
+pub fn unknown_tool(tool: &OsStr, adapter: &impl CommandAdapter) -> Error {
     let mut output = b"error: unknown tool: ".to_vec();
     output.extend_from_slice(tool.as_bytes());
-    output.extend_from_slice(b" (run: oms list --all)");
+    if let Some(spelling) = tool
+        .to_str()
+        .map(|name| adapter.spelling(name))
+        .filter(|spelling| tool != *spelling)
+    {
+        output.extend_from_slice(format!(" (use: oms {spelling})").as_bytes());
+    } else {
+        output.extend_from_slice(b" (run: oms list --all)");
+    }
     Error::bytes(2, output)
 }
 fn platform() -> Result<(), Error> {

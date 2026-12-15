@@ -4,13 +4,14 @@ use crate::{
     Context, Options, Output, Result, Value, epoch, error, helpers, json, json_output, require,
     spine, storage, success, timestamp,
 };
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-const HELP: &str = "Usage: oms run capsule run [--note TEXT] [--config PATH]... [--output PATH]... [--seed N]... [--data NAME]... [--metrics PATH] [--no-ledger] [--ledger PATH] -- COMMAND...\n       oms run capsule list [N] [--json]\n       oms run capsule show ID [--ro-crate]\n       oms run capsule reproduce|verify ID\n       oms run capsule whence FILE\nCapsules are local provenance, never reproduction evidence. Commands execute once.\n--ro-crate prints RO-Crate 1.3 metadata (Process Run Crate 0.6 when the executable and outcome are known and successful outputs have recorded hashes). Save it as ro-crate-metadata.json in the bundle directory (.oms/runs/ID/ by default).\n";
+const HELP: &str = "Usage: oms run capsule run [--note TEXT] [--program-url HTTPS_URL --program-version VERSION] [--config PATH]... [--output PATH]... [--seed N]... [--data NAME]... [--metrics PATH] [--no-ledger] [--ledger PATH] -- COMMAND...\n       oms run capsule list [N] [--json]\n       oms run capsule show ID [--ro-crate]\n       oms run capsule reproduce|verify ID\n       oms run capsule whence FILE\nCapsules are local provenance, never reproduction evidence. Commands execute once.\n--ro-crate prints RO-Crate 1.3 metadata (Process Run Crate 0.6 when the executable and outcome are known and successful outputs have recorded hashes). Save it as ro-crate-metadata.json in the bundle directory (.oms/runs/ID/ by default).\n";
 
 pub(crate) fn directory(ctx: &Context<'_>) -> std::path::PathBuf {
     std::env::var_os("OMS_RUNS_DIR")
@@ -120,19 +121,37 @@ fn git(ctx: &Context<'_>) -> Result<(Value, Vec<u8>)> {
     ))
 }
 
+// Older receipts did not hash the merged log. Only captured evidence
+// can establish drift. Never trust a filename supplied by the receipt.
+fn log_matches(bundle: &Path, capsule: &Value) -> bool {
+    let Some(digest) = capsule.opt("log_sha256") else {
+        return true;
+    };
+    let expected = digest.str().unwrap_or_default();
+    let log = bundle.join("output.log");
+    json::hex(expected, 64)
+        && log.symlink_metadata().is_ok_and(|meta| {
+            meta.is_file()
+                && storage::hash_input(&log, meta.len()).is_ok_and(|hash| hash == expected)
+        })
+}
+
 pub(crate) fn verifies(ctx: &Context<'_>, capsule: &Value) -> Result<bool> {
     let (current, _) = git(ctx)?;
     Ok(["commit_full", "diff_sha256"]
         .iter()
-        .all(|k| capsule.get("git").get(k) == current.get(k)))
+        .all(|k| capsule.get("git").get(k) == current.get(k))
+        && log_matches(&directory(ctx).join(capsule.text("id")), capsule))
 }
 
 struct Capture {
     file: std::fs::File,
+    digest: Sha256,
 }
 impl Write for Capture {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.file.write_all(bytes)?;
+        self.digest.update(bytes);
         std::io::stderr().write_all(bytes)?;
         Ok(bytes.len())
     }
@@ -300,6 +319,30 @@ fn outputs(ctx: &Context<'_>, paths: &[String]) -> Result<Value> {
     Ok(Value::Array(rows))
 }
 
+// Only project the supplied identity. Never probe the executable or fetch its URL.
+fn program_metadata(url: &str, version: &str) -> bool {
+    let Some(site) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = site.split('/').next().unwrap_or_default();
+    host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && url.len() <= 1024
+        && site
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~/".contains(&b))
+        && !version.trim().is_empty()
+        && version.len() <= 128
+        && !version.chars().any(char::is_control)
+}
+
 pub(crate) fn run(
     args: &[OsString],
     ctx: &Context<'_>,
@@ -317,7 +360,15 @@ pub(crate) fn run(
     let opts = Options::parse(
         &args[1..end],
         &[
-            "note", "config", "output", "seed", "data", "metrics", "ledger",
+            "note",
+            "config",
+            "output",
+            "seed",
+            "data",
+            "metrics",
+            "ledger",
+            "program-url",
+            "program-version",
         ],
         &["no-ledger", "json", "ro-crate"],
     )?;
@@ -328,6 +379,17 @@ pub(crate) fn run(
         !opts.flag("ro-crate") || action == "show",
         "--ro-crate applies only to show",
     )?;
+    let url = opts.get("program-url");
+    let version = opts.get("program-version");
+    if !opts.all("program-url").is_empty() || !opts.all("program-version").is_empty() {
+        require(
+            action == "run"
+                && opts.all("program-url").len() == 1
+                && opts.all("program-version").len() == 1
+                && program_metadata(url, version),
+            "run accepts one --program-url (public HTTPS URL) with --program-version",
+        )?;
+    }
     if action == "run" {
         require(opts.pos.is_empty(), "run takes options before --")?;
         let command = split
@@ -409,8 +471,11 @@ pub(crate) fn run(
                 return Err(error(2, "metrics is a symlink; command not started"));
             }
         }
+        // A long run may outlive CURRENT or another session can switch it.
+        let run_id = spine::current(ctx).ok();
         let mut console = Capture {
             file: storage::log_file(&bundle.join("output.log"))?,
+            digest: Sha256::new(),
         };
         let status = execute_merged(command, &ctx.cwd, ctx.interrupted, None, &mut console)?;
         let duration = epoch() - started;
@@ -455,6 +520,10 @@ pub(crate) fn run(
             ),
             ("log_file", string("output.log")),
             (
+                "log_sha256",
+                string(format!("{:x}", console.digest.finalize())),
+            ),
+            (
                 "result",
                 object([
                     ("exit", number(status)),
@@ -468,8 +537,15 @@ pub(crate) fn run(
                 capture_value.get("metric_contract").clone(),
             ),
         ]);
+        if !url.is_empty() {
+            capsule.set("program_url", string(url))?;
+            capsule.set("program_version", string(version))?;
+        }
         if data.truth() {
             capsule.set("data", data)?;
+        }
+        if let Some(run) = &run_id {
+            capsule.set("run_id", string(run))?;
         }
         helpers::trace(&mut capsule, None)?;
         storage::replace_locked(
@@ -492,6 +568,10 @@ pub(crate) fn run(
         if !opts.flag("no-ledger") {
             let mut native = oms_command_runs::Context::new(&ctx.cwd, ctx.interrupted)
                 .map_err(|e| error(e.code, e))?;
+            native.env.insert(
+                "OMS_RUN_ID".into(),
+                run_id.as_deref().unwrap_or_default().into(),
+            );
             native.env.insert(
                 "OMS_RUN_LEDGER_STATUS_OVERRIDE".into(),
                 status.to_string().into(),
@@ -530,15 +610,15 @@ pub(crate) fn run(
                 );
             }
         }
-        if let Ok(run_id) = spine::current(ctx) {
+        if let Some(run_id) = run_id {
             spine::link(
                 ctx,
                 &run_id,
-                "run-capsule",
-                "capture",
+                ("run-capsule", "capture"),
                 &bundle.join("capsule.json").to_string_lossy(),
                 &format!("exit {status}"),
                 &helpers::agent(),
+                Some(&capsule),
             )?;
         }
         if services.available(oms_command_runs::Service::Journal)
@@ -600,9 +680,13 @@ pub(crate) fn run(
             match action {
                 "show" if opts.flag("ro-crate") => {
                     let bundle = directory(ctx).join(&opts.pos[0]);
+                    let log_valid = log_matches(&bundle, &capsule);
                     let files = BUNDLE_FILES
                         .iter()
                         .filter_map(|&(name, ..)| {
+                            if name == "output.log" && !log_valid {
+                                return None;
+                            }
                             let meta = bundle.join(name).symlink_metadata().ok()?;
                             meta.is_file().then_some((name, meta.len()))
                         })
@@ -627,6 +711,15 @@ pub(crate) fn run(
                             helpers::display(old.get(field)),
                             helpers::display(current.get(field))
                         ));
+                    }
+                    if capsule.opt("log_sha256").is_some() {
+                        let ok = log_matches(&directory(ctx).join(&opts.pos[0]), &capsule);
+                        drift |= !ok;
+                        out.push_str(if ok {
+                            "ok   output.log SHA-256\n"
+                        } else {
+                            "DRIFT output.log SHA-256\n"
+                        });
                     }
                     for (key, code) in [
                         ("python", "import platform;print(platform.python_version())"),
@@ -1103,6 +1196,7 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
         }
         let recorded = match name {
             "capsule.json" => sha256,
+            "output.log" => cap.text("log_sha256"),
             "uncommitted.diff" => cap.get("git").text("diff_sha256"),
             "env.conda.yml" => cap.get("env").get("conda").text("export_sha256"),
             "env.freeze.txt" => cap.get("env").text("freeze_sha256"),
@@ -1146,7 +1240,8 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
         .filter(|p| *p == "output.log")
         .cloned()
         .collect();
-    let mut complete = cap.get("outputs").array().is_ok();
+    let mut complete = cap.get("outputs").array().is_ok()
+        && (cap.opt("log_sha256").is_none() || !outputs.is_empty());
     for (i, row) in cap.get("outputs").array().unwrap_or(&[]).iter().enumerate() {
         complete &=
             matches!(row.get("hashed"), Value::Bool(true)) && json::hex(row.text("sha256"), 64);
@@ -1213,11 +1308,18 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
         && let Some(program) = command.first().filter(|s| !s.trim().is_empty())
     {
         action.set("instrument", reference("#program"))?;
-        entities.push(object([
+        let mut instrument = object([
             ("@id", string("#program")),
             ("@type", string("SoftwareApplication")),
             ("name", string(program)),
-        ]));
+        ]);
+        let url = cap.text("program_url");
+        let version = cap.text("program_version");
+        if program_metadata(url, version) {
+            instrument.set("url", string(url))?;
+            instrument.set("version", string(version))?;
+        }
+        entities.push(instrument);
         let argv = command.into_iter().map(quote).collect::<Vec<_>>();
         action.set("description", string(argv.join(" ")))?;
     }
@@ -1252,7 +1354,7 @@ fn ro_crate(cap: &Value, sha256: &str, files: &[(&str, u64)]) -> Result<Value> {
         )?;
         entities.push(object([
             ("@id", string("#source")),
-            ("@type", string("SoftwareSourceCode")),
+            ("@type", string("CreativeWork")),
             ("name", string("Project source at the recorded Git commit")),
             ("version", string(commit)),
         ]));
@@ -1464,7 +1566,7 @@ mod tests {
         assert_eq!(program.text("name"), "python");
         assert!(program.opt("version").is_none() && program.opt("softwareVersion").is_none());
         let source = at("#source");
-        assert_eq!(source.text("@type"), "SoftwareSourceCode");
+        assert_eq!(source.text("@type"), "CreativeWork");
         assert_eq!(source.text("version"), "b".repeat(40));
         assert!(action.opt("agent").is_none() && entity(&out, "#agent").is_none());
         assert_eq!(
@@ -1652,6 +1754,27 @@ mod tests {
                 refused.message, "--ro-crate applies only to show",
                 "{args:?}"
             );
+        }
+
+        for args in [
+            &["run", "--program-version", "1"][..],
+            &[
+                "run",
+                "--program-url",
+                "https://u@site.test",
+                "--program-version",
+                "1",
+            ],
+            &[
+                "show",
+                "x3",
+                "--program-url",
+                "https://site.test",
+                "--program-version",
+                "1",
+            ],
+        ] {
+            assert!(call(args).unwrap_err().message.contains("--program-url"));
         }
 
         let bundle = root.join(".oms/runs/x3");

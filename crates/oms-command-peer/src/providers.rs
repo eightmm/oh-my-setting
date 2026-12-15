@@ -8,6 +8,7 @@ use crate::{
     process::{Completed, Invocation},
     storage, text,
 };
+use oms_context::provider::{builtin_binary, canonical_provider, provider_id};
 use sha2::{Digest, Sha256};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -117,23 +118,6 @@ pub fn normalize(raw: &str) -> Result<String> {
     }
     Ok(value.into())
 }
-fn canonical_provider(raw: &str) -> &str {
-    match raw {
-        "agy" => "antigravity",
-        "cursor-agent" => "cursor",
-        "grok-build" => "grok",
-        "gemini-cli" => "gemini",
-        "qwen-code" => "qwen",
-        "opencode2" => "opencode",
-        "dsh" | "deepseek-harness" => "deepseek",
-        "mistral-vibe" => "vibe",
-        "github-copilot" => "copilot",
-        "factory-droid" => "droid",
-        "kiro-cli" => "kiro",
-        "cn" => "continue",
-        _ => raw,
-    }
-}
 pub fn model_name(value: &str) -> Result<()> {
     if value.len() > 256
         || value.starts_with('-')
@@ -167,28 +151,6 @@ pub fn family(provider: &str, model: &str) -> String {
         _ => provider,
     }
     .into()
-}
-fn provider_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && !value.contains("..")
-        && value.as_bytes()[0].is_ascii_alphanumeric()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-}
-fn builtin_binary(provider: &str) -> Option<&str> {
-    Some(match provider {
-        "antigravity" => "agy",
-        "cursor" => "cursor-agent",
-        "deepseek" => "dsh",
-        "kiro" => "kiro-cli",
-        "continue" => "cn",
-        "codex" | "claude" | "grok" | "gemini" | "qwen" | "opencode" | "vibe" | "pi"
-        | "copilot" | "droid" | "aider" | "muse" | "kimi" | "goose" | "cline" | "kilo"
-        | "openhands" | "auggie" => provider,
-        _ => return None,
-    })
 }
 fn executable(path: &Path) -> bool {
     std::fs::metadata(path)
@@ -2098,6 +2060,9 @@ pub(crate) fn acp_route(route: &Route, write: bool, output_mode: OutputMode<'_>)
     if write {
         return fail("ACP transport is read-only");
     }
+    if route.account_pinned || !route.account.is_empty() {
+        return fail("ACP transport cannot bind a provider account");
+    }
     // The mapping from an OMS model/effort selector to an agent's ACP
     // `configOptions` value is unverified; the receipt must not name a model
     // the session did not select.
@@ -2572,6 +2537,11 @@ fn transport(
             cmd.model(route);
             cmd.effort(route, "--effort");
         }
+    }
+    if cmd.selected_effort.is_none()
+        && !crate::native_model::normalized_effort(&route.effort).is_empty()
+    {
+        return fail("provider has no per-invocation reasoning effort override");
     }
     Ok(cmd)
 }
@@ -4932,6 +4902,18 @@ mod bridge_route_tests {
                                 "read-only",
                             ),
                             (
+                                Route {
+                                    account: "bound".into(),
+                                    account_pinned: true,
+                                    ..route("antigravity", "provider-default", "")
+                                },
+                                b"q",
+                                false,
+                                &[],
+                                OutputMode::Legacy,
+                                "cannot bind a provider account",
+                            ),
+                            (
                                 route("antigravity", "gemini-4-carbon", ""),
                                 b"q",
                                 false,
@@ -5806,7 +5788,7 @@ mod bridge_route_tests {
                 for (provider, pattern, flag) in cases {
                     for exact in [false, true] {
                         let native_model = ["deepseek", "vibe", "openhands"].contains(&provider);
-                        let route = Route {
+                        let mut route = Route {
                             provider: provider.into(),
                             model: if exact && !native_model {
                                 "fixture-model"
@@ -5821,6 +5803,18 @@ mod bridge_route_tests {
                             public_research: false,
                         };
                         let capture = Capture::default();
+                        if exact && flag.is_empty() {
+                            let error =
+                                direct(&route, b"complete fixture", true, repo, cwd, &capture)
+                                    .unwrap_err();
+                            assert!(
+                                error.message.contains("reasoning effort override"),
+                                "{provider}"
+                            );
+                            assert!(capture.0.lock().unwrap().is_empty());
+                            assert!(capture.1.lock().unwrap().is_empty());
+                            route.effort.clear();
+                        }
                         assert_eq!(
                             direct(&route, b"complete fixture", true, repo, cwd, &capture)
                                 .unwrap()

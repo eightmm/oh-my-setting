@@ -3,23 +3,11 @@ use crate::dispatch::{WriteSlots, write_slots_for_main};
 use crate::services::{NativeCommand, query};
 use crate::value::{array, text};
 use crate::{Error, Result, Services, Store, Value, require};
+pub use oms_command_operations::{LIVE_STATES, TERMINAL_STATES};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-// Older session snapshots also use running, outside the supervisor transition table.
-pub const LIVE_STATES: &[&str] = &[
-    "queued",
-    "starting",
-    "working",
-    "running",
-    "waiting_input",
-    "waiting_approval",
-    "verifying",
-    "review",
-    "blocked",
-];
-pub use oms_command_operations::TERMINAL_STATES;
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub report: Value,

@@ -18,6 +18,7 @@
 | `same_provider`, `requester_unavailable`, `billing_not_authorized` | 동일 제공자, 요청자 식별 실패, API 비용 미승인을 구분한다. |
 | `authentication_failure`, `quota_unavailable` | 최근 실패한 프로세스가 표준 오류로 인증 실패 또는 한도 소진을 명시했다. 현재 로그인이나 잔여량은 조회하지 않는다. |
 | `recent_authentication_signal`, `capacity_cooldown` | 실패한 작업 출력에 인증 관련 표현이 있거나 용량 관련 신호로 대기 중이다. 모델이 인용한 문구도 포함될 수 있다. 이 신호만으로 계정 상태를 확정하지 않는다. |
+| `session_soft_limit_reached` | 세션별 권고 한도에 도달했다. 이미 승인한 범위 안에서 직접 요청과 결과 수신은 가능하다. |
 | `awareness_disabled`, `cooldown_active` | 선택적 제안이 꺼졌거나 최근 안내 후 대기 중이다. 직접 요청과 결과 수신은 가능하다. |
 | `unsupported_host_event` | 현재 콜백은 관찰만 가능했다. 다음 지원 경계까지 제안을 보류한다. |
 | `no_opportunity_observed`, `awareness_unknown` | 지정 세션에 기회가 기록되지 않았거나 상태를 읽을 수 없다. 모델이 호출하지 않은 동기는 추정하지 않는다. |
@@ -27,6 +28,15 @@
 `remaining`과 기존 `available`은 신규 요청의 남은 자리다. 승인된 목표별 예산은
 체크아웃 한도 안에서만 쓸 수 있다. 새 목표, 세션 교체, 압축, 실패, 취소,
 실행기 유실은 한도를 늘리지 않는다. `--set-defaults`로는 승인을 만들 수 없다.
+
+운영자가 `--max-calls 1..64`로 정한 총한도에서 `charged`와 중첩 복귀용
+`heldReturns`를 뺀 값이 `remaining`이다. `freeSlots`는 동시 실행 여유다.
+`--session-soft-limit 0..64`는 사용자 기본값과 체크아웃 승인에서 설정하며 0이면
+별도 제한이 없다. `advisoryCapacity`는 적용 가능한 권고 한도, 가용 예산, 동시 실행 여유 중
+최솟값이다. 관찰 비활성화나 미확정 실행 등으로 0이 될 수 있다. 이 값은 실행 권한을 부여하지 않는다.
+교체한 유료·실패·취소를 포함한 사용 기록은 기존 비공개 승인 디렉터리의 `history/`에 남는다.
+이전 버전으로 돌아갈 때에는 미결 실행을 정리하고 기록을 보존한 뒤 구버전에서 읽을 수 있는
+한도와 옵션으로 재설정한다. 새 필드가 있거나 2 MiB를 넘는 승인은 구버전에서 거부될 수 있다.
 
 운영자가 `--allow-auto`에 선택적으로 지정하는 `--expires-at`은 시간대를 포함한
 RFC 3339 시각이다. 초 단위로 저장하며, 만료 시 `enabled`가 참이어도 새 요청의

@@ -68,11 +68,11 @@ pub(crate) fn current(ctx: &Context<'_>) -> Result<String> {
 pub(crate) fn link(
     ctx: &Context<'_>,
     id: &str,
-    tool: &str,
-    event: &str,
+    (tool, event): (&str, &str),
     path: &str,
     detail: &str,
     agent: &str,
+    parent: Option<&Value>,
 ) -> Result<()> {
     require(
         !id.trim().is_empty() && !tool.is_empty() && !event.is_empty(),
@@ -93,7 +93,7 @@ pub(crate) fn link(
     if !agent.is_empty() && agent != "agent" {
         row.set("agent", string(agent))?;
     }
-    helpers::trace(&mut row, None)?;
+    helpers::trace(&mut row, parent)?;
     storage::append(&ctx.state_repo, &index(ctx), &row)
 }
 
@@ -131,11 +131,11 @@ pub(crate) fn run(
             link(
                 ctx,
                 &id,
-                "oms-run",
-                "new",
+                ("oms-run", "new"),
                 "",
                 opts.get("note"),
                 &helpers::agent(),
+                None,
             )?;
             storage::replace_locked(
                 &ctx.state_repo,
@@ -163,11 +163,11 @@ pub(crate) fn run(
             link(
                 ctx,
                 &id,
-                opts.get("tool"),
-                opts.get("event"),
+                (opts.get("tool"), opts.get("event")),
                 opts.get("path"),
                 opts.get("detail"),
                 &agent,
+                None,
             )?;
             Ok(success(""))
         }
@@ -187,11 +187,11 @@ pub(crate) fn run(
             link(
                 ctx,
                 &id,
-                "oms-run",
-                "close",
+                ("oms-run", "close"),
                 "",
                 opts.get("note"),
                 &helpers::agent(),
+                None,
             )?;
             let raw = storage::read(&ctx.state_repo, Path::new(POINTER), 4096, true)?;
             if std::str::from_utf8(&raw)

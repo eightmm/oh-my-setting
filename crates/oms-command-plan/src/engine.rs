@@ -5157,28 +5157,7 @@ pub(crate) fn assignment(v: &Value) -> Result<()> {
     }
     let p = v.get("provider").str()?;
     require(
-        !p.is_empty()
-            && p.len() <= 64
-            && p.as_bytes()[0].is_ascii_alphanumeric()
-            && p.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-            && !p.contains("..")
-            && ![
-                "agy",
-                "cursor-agent",
-                "grok-build",
-                "gemini-cli",
-                "qwen-code",
-                "opencode2",
-                "dsh",
-                "deepseek-harness",
-                "mistral-vibe",
-                "github-copilot",
-                "factory-droid",
-                "kiro-cli",
-                "cn",
-            ]
-            .contains(&p),
+        oms_context::provider::canonical_id(p),
         "assignment provider must be a canonical transport identifier",
     )?;
     for name in ["model", "fallback_model"] {

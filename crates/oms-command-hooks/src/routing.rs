@@ -402,6 +402,11 @@ fn state_hint(_v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
         .format("%Y-%m-%d")
         .to_string();
     let path = repo.join(format!(".oms/hooks/state-hint.{day}"));
+    // The daily hint marker conveys no authority. Only the first writer
+    // needs the lock. Missing and empty markers are rechecked under it.
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return String::new();
+    }
     let fresh = mutate(&path, 4096, false, |raw| {
         if raw.is_empty() {
             Ok((b"1\n".to_vec(), true))
@@ -487,6 +492,9 @@ fn peers(v: &Value, repo: &Path, ctx: &Context<'_>) -> String {
         event_row(ctx, repo, v, json!({"action":"presence","status":"prompt"}));
     }
     latest.retain(|sid, (t, end)| sid != &me && !*end && now_secs - *t <= 900.);
+    if latest.is_empty() {
+        return String::new();
+    }
     let path = state_path(repo, v, ".peers");
     let old = load(&path);
     let announced = old["announced"].as_array().cloned().unwrap_or_default();

@@ -4,6 +4,7 @@ use crate::{
     state::{LIVE_STATES, TERMINAL_STATES},
 };
 use oms_command_plan::json::hex;
+use oms_context::provider::provider_id as provider;
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -24,16 +25,6 @@ pub fn automatic(attempt: &Value) -> bool {
             .is_some_and(identifier)
 }
 
-fn provider(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id.as_bytes()[0].is_ascii_alphanumeric()
-        && !id.contains("..")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-}
-
 pub fn requester(attempt: &Value) -> Option<&str> {
     attempt["refs"]["consultation_requester"]
         .as_str()
@@ -52,7 +43,7 @@ fn edges(attempts: &Value, calls: &Value) -> Value {
             row["attempt_id"].as_str().filter(|v| identifier(v)),
             row["state"]
                 .as_str()
-                .filter(|v| LIVE_STATES.contains(v) || TERMINAL_STATES.contains(v)),
+                .filter(|v| oms_command_operations::known_attempt(v)),
             row["provider"].as_str().filter(|v| provider(v)),
         ) else {
             continue;
@@ -123,6 +114,7 @@ fn opportunities(bytes: &[u8], truncated: bool) -> Value {
                         | "task_blocked"
                         | "task_review"
                         | "task_discovered"
+                        | "scope_expanded"
                         | "peer_result"
                         | "peer_pending"
                 )
@@ -238,6 +230,7 @@ fn display(summary: &Value, attempts: &Value, events: Value) -> Value {
             json!({
                 "request_id":link(&v["request_id"]), "parent":link(&v["parent"]),
                 "caller":caller, "target":target, "status":v["status"],
+                "delivery":v["delivery"].as_str().filter(|s|matches!(*s,"received"|"unread"|"dismissed")) ,
                 "acknowledged":if v["background"]==true && v["dismissed"]!=true {v["acknowledged"].as_bool()}else{None}
             })
         })
@@ -245,6 +238,23 @@ fn display(summary: &Value, attempts: &Value, events: Value) -> Value {
     let mut info = Vec::new();
     if let Some(n) = summary["remaining"].as_u64() {
         info.push(format!("{n} left"));
+    }
+    if let Some(n) = summary["heldReturns"].as_u64().filter(|n| *n > 0) {
+        info.push(format!("{n} held for returns"));
+    }
+    if let Some((used, max)) = summary["charged"]
+        .as_u64()
+        .zip(summary["maxCalls"].as_u64())
+        .filter(|(_, max)| *max > 0)
+    {
+        info.push(format!("{used}/{max} charged"));
+    }
+    if let Some((free, max)) = summary["freeSlots"]
+        .as_u64()
+        .zip(summary["maxConcurrent"].as_u64())
+        .filter(|_| summary["enabled"] == true)
+    {
+        info.push(format!("{free}/{max} slots free"));
     }
     if let Some(n) = summary["unread"].as_u64().filter(|n| *n > 0) {
         info.push(format!("{n} unread"));
@@ -262,6 +272,9 @@ fn display(summary: &Value, attempts: &Value, events: Value) -> Value {
     json!({
         "enabled":summary["enabled"], "available":summary["available"], "pending":summary["pending"],
         "reasons":summary["reasons"], "remaining":summary["remaining"], "unread":summary["unread"], "statusLine":status,
+        "maxCalls":summary["maxCalls"], "charged":summary["charged"], "heldReturns":summary["heldReturns"],
+        "freeSlots":summary["freeSlots"], "maxConcurrent":summary["maxConcurrent"],
+        "advisoryCapacity":summary["advisoryCapacity"], "sessionSoftLimit":summary["sessionSoftLimit"],
         "cooldownSeconds":summary["cooldownSeconds"], "sessions":sessions(attempts),
         "calls":calls, "callsOmitted":raw.len().saturating_sub(calls.len()),
         "edges":edges(attempts,&summary["calls"]), "opportunities":events
@@ -294,7 +307,7 @@ impl<'a> History<'a> {
                 || !attempt["provider"].as_str().is_some_and(provider)
                 || !attempt["state"]
                     .as_str()
-                    .is_some_and(|s| LIVE_STATES.contains(&s) || TERMINAL_STATES.contains(&s))
+                    .is_some_and(oms_command_operations::known_attempt)
             {
                 continue;
             }
@@ -387,8 +400,9 @@ mod tests {
                 .len(),
             1
         );
-        let grant = json!({"remaining":0,"unread":1,"reasons":["budget_exhausted"],"calls":[
-            {"request_id":"private-3","target":"claude","status":"done","background":true,"acknowledged":false,"dismissed":true},
+        let grant = json!({"enabled":true,"remaining":0,"heldReturns":1,"maxCalls":4,"charged":3,
+            "freeSlots":1,"maxConcurrent":2,"unread":1,"reasons":["budget_reserved_for_returns"],"calls":[
+            {"request_id":"private-3","target":"claude","status":"done","background":true,"acknowledged":false,"dismissed":true,"delivery":"dismissed"},
             {"request_id":"private-1","target":"claude:account=private","status":"done","answer":"private","acknowledged":false},
             {"request_id":"private-2","parent":"private-1","caller":"codex","target":"claude","status":"done","background":true,"acknowledged":false}
         ]});
@@ -396,13 +410,14 @@ mod tests {
         assert!(!view.to_string().contains("private"));
         assert_eq!(
             view["statusLine"],
-            "Peer · 0 left · 1 unread · budget exhausted"
+            "Peer · 0 left · 1 held for returns · 3/4 charged · 1/2 slots free · 1 unread · budget reserved for returns"
         );
         assert_eq!(view["calls"][0]["parent"], view["calls"][1]["request_id"]);
         assert_eq!(view["calls"][1]["target"], "claude");
         assert_eq!(view["calls"][0]["acknowledged"], false);
         assert!(view["calls"][1]["acknowledged"].is_null());
         assert!(view["calls"][2]["acknowledged"].is_null());
+        assert_eq!(view["calls"][2]["delivery"], "dismissed");
         let event = br#"{"schema":1,"action":"collaboration_opportunity","ts":"2026-12-14T01:02:03Z","kind":"verification","status":"delivered","raw":"private"}"#;
         let mut log = event.to_vec();
         log.push(b'\n');
