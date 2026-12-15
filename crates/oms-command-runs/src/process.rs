@@ -178,6 +178,7 @@ pub struct Output {
     pub stderr: Vec<u8>,
     pub hash: String,
     pub submitted: String,
+    pub submitted_cluster: String,
 }
 struct Lifetime(Child);
 impl Drop for Lifetime {
@@ -309,6 +310,7 @@ fn execute_mode(
             stderr: vec![],
             hash: crate::value::hash(b""),
             submitted: String::new(),
+            submitted_cluster: String::new(),
         });
     }
     command
@@ -320,12 +322,14 @@ fn execute_mode(
     }
     command.envs(&ctx.env).envs(&policy.env);
     let merged = merged || policy.merged;
+    // Keep stderr in the capsule log, but only stdout can prove a submission.
+    let sbatch = !query && Path::new(&argv[0]).file_name() == Some(OsStr::new("sbatch"));
     let mut streams = if policy.inherit_stdio {
         command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
         [None, None]
     } else {
         let (or, ow) = nix::unistd::pipe().map_err(|_| Error::io("pipe"))?;
-        let (er, ew) = if merged {
+        let (er, ew) = if merged && !sbatch {
             (None, ow.try_clone().map_err(|_| Error::io("pipe clone"))?)
         } else {
             let (r, w) = nix::unistd::pipe().map_err(|_| Error::io("pipe"))?;
@@ -352,6 +356,7 @@ fn execute_mode(
                 stderr: e.to_string().into_bytes(),
                 hash: crate::value::hash(b""),
                 submitted: String::new(),
+                submitted_cluster: String::new(),
             });
         }
     };
@@ -368,9 +373,7 @@ fn execute_mode(
     let mut bytes = vec![];
     let mut diagnostics = vec![];
     let mut sha = Sha256::new();
-    let mut line = vec![];
-    let mut line_large = false;
-    let mut submitted = String::new();
+    let mut response = Vec::new();
     let mut stop = None;
     let mut cancelled = false;
     let mut stop_at = None;
@@ -435,20 +438,8 @@ fn execute_mode(
                             let take = (capture - bytes.len()).min(n);
                             bytes.extend_from_slice(&data[..take]);
                         }
-                        if !query {
-                            for &b in data {
-                                if b == b'\n' {
-                                    if !line_large {
-                                        parse_submission(&line, &mut submitted);
-                                    }
-                                    line.clear();
-                                    line_large = false;
-                                } else if line.len() < 65536 {
-                                    line.push(b);
-                                } else {
-                                    line_large = true;
-                                }
-                            }
+                        if sbatch && response.len() < 1024 {
+                            response.extend_from_slice(&data[..n.min(1024 - response.len())]);
                         }
                     } else if query || policy.rlimit_as.is_some() {
                         if query && diagnostics.len().saturating_add(n) > 65536 && !cancelled {
@@ -459,7 +450,7 @@ fn execute_mode(
                         diagnostics.extend_from_slice(&data[..take]);
                     }
                     if !query && !write_error {
-                        let write = if index == 0 {
+                        let write = if index == 0 || merged {
                             out.write_all(data)
                         } else {
                             err.write_all(data)
@@ -495,9 +486,6 @@ fn execute_mode(
             idle_rounds = idle_rounds.saturating_add(1);
         }
     }
-    if !line_large {
-        parse_submission(&line, &mut submitted);
-    }
     if stop == Some(2) {
         return Err(Error::usage(
             "scheduler or metadata output exceeds its byte limit",
@@ -517,19 +505,39 @@ fn execute_mode(
     if cancelled {
         acknowledge_cancel(cancel_dir.as_deref().unwrap())?;
     }
+    let (submitted, submitted_cluster) = if sbatch && code == 0 && response.len() < 1024 {
+        parse_submission(&response, argv.iter().any(|a| a == "--parsable")).unwrap_or_default()
+    } else {
+        Default::default()
+    };
     Ok(Output {
         code,
         bytes,
         stderr: diagnostics,
         hash: format!("{:x}", sha.finalize()),
         submitted,
+        submitted_cluster,
     })
 }
-fn parse_submission(line: &[u8], out: &mut String) {
-    let line = line.strip_prefix(b"Submitted batch job ").unwrap_or(line);
-    if !line.is_empty() && line.iter().all(u8::is_ascii_digit) {
-        *out = String::from_utf8(line.to_vec()).unwrap();
-    }
+fn parse_submission(response: &[u8], parsable: bool) -> Option<(String, String)> {
+    let line = std::str::from_utf8(response).ok()?.trim();
+    let (id, cluster) = if parsable && let Some((id, cluster)) = line.split_once(';') {
+        if cluster.is_empty()
+            || !cluster
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return None;
+        }
+        (id, cluster)
+    } else {
+        (
+            line.strip_prefix("Submitted batch job ").unwrap_or(line),
+            "",
+        )
+    };
+    (id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u64>().is_ok_and(|n| n > 0))
+        .then(|| (id.to_owned(), cluster.to_owned()))
 }
 pub fn query(ctx: &Context<'_>, argv: &[OsString], limit: usize) -> Result<Output> {
     execute(

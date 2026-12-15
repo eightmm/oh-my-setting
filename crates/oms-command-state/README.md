@@ -112,6 +112,15 @@ refusals below describe the earlier phase, not current command behavior.
   comparisons still require behavioral admission. The terminal renderers and
   metrics renderer have not been byte-compared with those corpora.
 
+Capsules compare declared outputs and metrics against a shared pre-run
+hash budget of 8 MiB. `change` on outputs and `metrics_change` in the result
+can be `created`, `changed`, `unchanged` or `unknown`. Comparisons describe
+observed contents only. They cannot establish which process wrote a file.
+The post-run metrics read respects `OMS_METRICS_MAX_BYTES` up to 8 MiB.
+If retaining the metrics would exceed the capsule size limit,
+`metrics_status` records `capsule_size_limit` and the companion still
+evaluates the same snapshot against its tracked-ledger policy.
+
 ## Concurrent calls and interruption inventory
 
 | Written state | Second call / kill between publications |

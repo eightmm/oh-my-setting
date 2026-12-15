@@ -159,38 +159,120 @@ pub fn consumed(records: &[Json]) -> Json {
     }
     out
 }
-pub fn experiment_jobs(ledger: &Path, experiment: &str) -> Result<BTreeSet<String>> {
+/// The scheduler may reuse a numeric ID, including within one cluster.
+/// Array and heterogeneous job suffixes are part of the ID.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Submission {
+    id: String,
+    cluster: String,
+    submit: String,
+}
+
+fn field(row: &Json, key: &str) -> String {
+    match s(row, key).trim() {
+        "None" | "Unknown" | "N/A" | "None assigned" => String::new(),
+        v => v.into(),
+    }
+}
+
+impl Submission {
+    pub(crate) fn recorded(row: &Json) -> Self {
+        Self {
+            id: field(row, "job_id"),
+            cluster: field(row, "cluster"),
+            submit: field(row, "submit"),
+        }
+    }
+
+    pub(crate) fn digest(&self) -> Result<String> {
+        Ok(digest(&Json::Array(vec![
+            string(&self.cluster),
+            string(&self.id),
+            string(&self.submit),
+        ]))?)
+    }
+
+    fn matches(&self, candidate: &Self) -> bool {
+        self.id == candidate.id
+            && (self.cluster.is_empty() || self.cluster == candidate.cluster)
+            && (self.submit.is_empty() || self.submit == candidate.submit)
+    }
+}
+
+pub struct ExperimentJobs(BTreeSet<Submission>);
+
+pub fn experiment_jobs(ledger: &Path, experiment: &str) -> Result<ExperimentJobs> {
     experiment_jobs_in(ledger, experiment, &std::env::current_dir()?)
 }
 pub(crate) fn experiment_jobs_in(
     ledger: &Path,
     experiment: &str,
     root: &Path,
-) -> Result<BTreeSet<String>> {
+) -> Result<ExperimentJobs> {
     let mut jobs = BTreeSet::new();
     let wanted = format!("experiment={experiment}");
     store::rows_in(ledger, true, root, |row| {
-        if !get(&row, "slurm_job_id").is_some_and(truth) {
-            return Ok(());
-        }
-        if s(&row, "note").split_whitespace().any(|w| w == wanted) {
-            let job = s(&row, "slurm_job_id");
-            if !job.trim().is_empty() && job != "None" {
-                jobs.insert(job.trim().into());
-            }
+        let id = field(&row, "slurm_job_id");
+        if !id.is_empty() && s(&row, "note").split_whitespace().any(|w| w == wanted) {
+            let hint = |name: &str, fallback: &str| {
+                if get(&row, name).is_some() {
+                    field(&row, name)
+                } else {
+                    field(&row, fallback)
+                }
+            };
+            jobs.insert(Submission {
+                id,
+                cluster: hint("slurm_cluster", "cluster"),
+                submit: hint("slurm_submit", "submit"),
+            });
         }
         Ok(())
     })?;
-    Ok(jobs)
+    Ok(ExperimentJobs(jobs))
 }
-pub fn summary(reconcile: &Path, jobs: Option<&BTreeSet<String>>) -> Result<Json> {
-    summary_in(reconcile, jobs, &std::env::current_dir()?)
+pub fn summary(reconcile: &Path, jobs: Option<&ExperimentJobs>) -> Result<Json> {
+    summary_in(reconcile, jobs, "", &std::env::current_dir()?)
 }
 pub(crate) fn summary_in(
     reconcile: &Path,
-    jobs: Option<&BTreeSet<String>>,
+    jobs: Option<&ExperimentJobs>,
+    job: &str,
     root: &Path,
 ) -> Result<Json> {
+    let mut unresolved = BTreeSet::new();
+    let mut selected = BTreeSet::new();
+    if let Some(jobs) = jobs {
+        // Keep only identities during disambiguation, never whole accounting rows.
+        let mut candidates: BTreeMap<String, BTreeSet<Submission>> = jobs
+            .0
+            .iter()
+            .filter(|hint| job.is_empty() || hint.id == job)
+            .map(|hint| (hint.id.clone(), BTreeSet::new()))
+            .collect();
+        store::rows_in(reconcile, true, root, |row| {
+            let entry = Submission::recorded(&row);
+            if let Some(group) = candidates.get_mut(&entry.id) {
+                group.insert(entry);
+            }
+            Ok(())
+        })?;
+        for hint in &jobs.0 {
+            let Some(group) = candidates.get(&hint.id) else {
+                continue;
+            };
+            let mut matches = group.iter().filter(|entry| hint.matches(entry));
+            if let Some(first) = matches.next() {
+                if let Some(other) = matches.next() {
+                    unresolved.insert(first.clone());
+                    unresolved.insert(other.clone());
+                    unresolved.extend(matches.cloned());
+                } else {
+                    selected.insert(first.clone());
+                }
+            }
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut states: BTreeMap<String, usize> = BTreeMap::new();
@@ -199,11 +281,12 @@ pub(crate) fn summary_in(
         if !get(&row, "job_id").is_some_and(truth) {
             return Ok(());
         }
-        let id = s(&row, "job_id");
-        if id.is_empty() || id == "None" || jobs.is_some_and(|j| !j.contains(&id)) {
-            return Ok(());
-        }
-        if !seen.insert((id, s(&row, "submit"))) {
+        let key = Submission::recorded(&row);
+        if key.id.is_empty()
+            || (!job.is_empty() && job != key.id)
+            || (jobs.is_some() && !selected.contains(&key))
+            || !seen.insert(key)
+        {
             return Ok(());
         }
         count += 1;
@@ -227,6 +310,10 @@ pub(crate) fn summary_in(
         ("schema", num(1)),
         ("kind", string("oms-run-usage")),
         ("jobs", num(count)),
+        (
+            "unattributed_jobs",
+            num(unresolved.difference(&selected).count()),
+        ),
         (
             "states",
             Json::Object(
@@ -292,6 +379,12 @@ pub fn render(report: &Json, scope: &str) -> String {
             String::new()
         }
     )];
+    if get(report, "unattributed_jobs").is_some_and(truth) {
+        lines.push(format!(
+            "experiment attribution unknown for {} job(s), excluded",
+            s(report, "unattributed_jobs")
+        ));
+    }
     let missing = |key: &str| {
         let n = get(report, key).and_then(number).unwrap_or(0.0) as usize;
         if n < jobs {

@@ -466,7 +466,7 @@ pub struct CompletedCapsule<'a> {
     pub capture: &'a Json,
     pub started_at: &'a str,
     pub duration_s: u64,
-    pub code: i32,
+    pub execution: &'a process::Output,
     pub metrics: Option<Result<Vec<u8>>>,
 }
 
@@ -522,7 +522,7 @@ fn record(
         65536
     };
     let override_status = if let Some(c) = &capsule {
-        Some(c.code.to_string())
+        Some(c.execution.code.to_string())
     } else if let Some(v) = ctx
         .variable("OMS_RUN_LEDGER_STATUS_OVERRIDE")
         .filter(|v| !v.is_empty())
@@ -588,7 +588,9 @@ fn record(
         }
         Ok(())
     })?;
-    if let Some(row) = duplicate {
+    if let Some(row) = duplicate
+        && capsule.is_none()
+    {
         let result = if get(&row, "exit").is_none_or(|v| matches!(v, Json::Null)) {
             "started (unfinished)".into()
         } else {
@@ -684,16 +686,26 @@ fn record(
         store::append(ctx, &ledger, &row)?;
         remove(&mut row, "status");
     }
-    let (code, duration, submitted) = if let Some(c) = &capsule {
+    let (code, duration, submitted, cluster) = if let Some(c) = &capsule {
         put(&mut row, "started_at", string(c.started_at));
-        (c.code, c.duration_s, String::new())
+        (
+            c.execution.code,
+            c.duration_s,
+            c.execution.submitted.clone(),
+            c.execution.submitted_cluster.clone(),
+        )
     } else if let Some(status) = &override_status {
         let code = status.parse::<i64>().map(|n| (n % 256) as i32).unwrap_or(2);
-        (code, 0, String::new())
+        (code, 0, String::new(), String::new())
     } else {
         let started = Instant::now();
         let result = process::execute(ctx, &o.command, false, 0, ctx.command_timeout, out, err)?;
-        (result.code, started.elapsed().as_secs(), result.submitted)
+        (
+            result.code,
+            started.elapsed().as_secs(),
+            result.submitted,
+            result.submitted_cluster,
+        )
     };
     put(
         &mut row,
@@ -703,8 +715,23 @@ fn record(
             .unwrap_or_else(|| num(code)),
     );
     put(&mut row, "duration_s", num(duration));
+    let allocation = ctx.setting("SLURM_JOB_ID");
+    if !allocation.is_empty() {
+        put(&mut row, "slurm_allocation_job_id", string(&allocation));
+    }
     if submission {
-        put(&mut row, "slurm_job_id", string(submitted));
+        put(&mut row, "slurm_job_id", string(&submitted));
+        if !submitted.is_empty() {
+            put(&mut row, "slurm_submitted_job_id", string(submitted));
+        }
+    }
+    let cluster = if submission {
+        cluster
+    } else {
+        ctx.setting("SLURM_CLUSTER_NAME")
+    };
+    if !cluster.is_empty() {
+        put(&mut row, "slurm_cluster", string(cluster));
     }
     let snapshot = match &mut capsule {
         Some(c) => c.metrics.take(),

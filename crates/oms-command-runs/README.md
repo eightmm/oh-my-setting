@@ -24,6 +24,10 @@ diff identity (including unborn HEAD), duplicate warnings, project preflight,
 unsafe skips with scrubbed reasons, seed/group inference, finite scalar metrics,
 started research rows and final rows. Capsule companions preserve pre-command
 contract and input identity through the existing captured-metadata envelope.
+The companion receives the original run, start time, monotonic duration, exit
+and one bounded metrics snapshot in-process. Its `ts` is the recording time.
+`started_at` points to the start of the command. The tracked ledger applies its
+own scalar and sensitivity checks and records omission reasons in `metrics_status`.
 Read-only list/top/table preserve append-order reruns, contract/data filters,
 explicit mixed ranking, distinct replicate scopes, min/max order, final-split
 advisories and md/tsv/tex output. Tables also enforce the documented data filter;
@@ -83,11 +87,24 @@ No process-global limit, environment or unrelated group is changed.
 Reconciliation supports scan/apply/list/usage, ledger/job selection, memory and
 agent options. It handles legacy and full allocation rows, newest array/hetjob
 records, reset-on-zero restart counts, requeues, terminal classification,
-submission-time receipt identity, exact unavailable-digest placeholders and
+cluster and submission-time identity, exact unavailable-digest placeholders and
 allocation usage. A failed queue query cannot establish that a preempted or
 node-failed job is finished. Query deadlines return 124 without a terminal
 receipt. The native transport executes only fixed read-only sacct/squeue argv;
 it never submits, requeues or cancels a scheduler job.
+
+For `sbatch`, `slurm_allocation_job_id` identifies the enclosing allocation.
+A successful, unambiguous stdout response supplies `slurm_submitted_job_id`
+and the existing ledger `slurm_job_id`. An explicit `--parsable` response can
+also supply `slurm_cluster`. Missing or conflicting evidence leaves the new
+job unknown. The capsule keeps its original allocation in `slurm_job_id`.
+
+Experiment filters use the recorded scheduler ID and any available
+`slurm_cluster` and `slurm_submit` evidence (also read as `cluster` and
+`submit`). A unique match contributes usage. Multiple plausible matches are
+excluded and counted as `unattributed_jobs`. No local timestamp is substituted
+for a scheduler submit time. Explicit array and heterogeneous suffixes stay
+part of the ID. Array-wide observations retain the existing parent grouping.
 
 The public help contracts are in [ledger-help.txt](src/ledger-help.txt) and
 [reconcile-help.txt](src/reconcile-help.txt). Typed metrics and usage adapters
@@ -111,7 +128,8 @@ is no Python/Bash fallback and no local substitute writer.
 
 The accounting snapshot explicitly identifies
 `AccountingFormat::SacctAllocationParsable2`, its exact ordered columns,
-availability, process status and unmodified stdout/stderr. The request is
+availability, process status, original stderr and the unmodified stdout lines
+for that submission. The request is
 `sacct -X -D -j ID --format=JobID,State,ExitCode,Elapsed,Cluster,Submit,Start,End,AllocTRES,NodeList,Timelimit,AllocCPUS,TotalCPU,JobName,Restarts -n -P`.
 These bytes are not job-digest's usual formatted accounting table. The parent
 must deliberately render/preserve this shape when passing its native
@@ -182,8 +200,8 @@ unchanged-body return is not a new fsync or recovery proof after an earlier erro
 | Written artifact | Second call / interruption residue |
 | --- | --- |
 | Ledger JSONL | Cooperating calls serialize on the existing lock and append to the same inode. A kill before write leaves old bytes plus possible newly created parents/an empty private leaf. During write, a separator-only or partial record can remain; after write but before sync, visible bytes have uncertain durability. Old evidence is never rolled back. A research started row remains evidence of an unfinished attempt until a complete final row is established. |
-| Reconcile JSONL | The receipt lock still covers duplicate admission, digest and receipt append. Concurrent applies admit one visible `(job id, submit)` receipt; missing submit retains the legacy id-only rule. A kill between digest replacement and receipt append leaves an orphan digest. A partial receipt is retained, not treated as completion; a complete visible receipt after a failed sync still requires durability reconciliation before claiming recovery. |
-| Reconcile digest `ID.md` | Its own lock plus safe atomic publication preserves a complete old or new digest. Reused job ids retain the canonical filename and may replace the digest referenced by an older receipt. |
+| Reconcile JSONL | The receipt lock covers duplicate admission, immutable digest publication and receipt append. Concurrent applies admit one visible receipt per cluster, full job ID and original submit time. A partial receipt remains incomplete. A failed sync requires durability reconciliation. |
+| Reconcile digest | `submission_sha256` names the digest file and `digest_sha256` covers the body. A retry after interruption can reuse identical bytes. Conflicting bytes stop the append. Legacy `ID.md` paths and receipts stay intact. |
 | Replacement temporary bodies and missing parents | Atomic replacement retains safe-fs cleanup of its own temporary file; SIGKILL may leave an exclusive temporary name. Append creates no temporary ledger copy. Either path can leave newly created private parents, and append can leave an empty new leaf on pre-write refusal. No automatic broad cleanup or blind publication retry occurs. |
 | Lock metadata | Owned by oms-lock; flock releases on process death, mkdir generations retain its documented stale/recovery behavior. No new lock schema or owner cleanup is introduced. |
 
