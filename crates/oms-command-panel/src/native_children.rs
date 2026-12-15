@@ -58,6 +58,9 @@ const CODEX_DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+pub(crate) const LEAD_ROW_BUDGET: usize = 4096;
+pub(crate) const SPAWN_BUDGET: usize = 64;
+pub(crate) const TOOL_BATCH_LIMIT: usize = 64;
 const AGY_URIS_PER_RECORD: usize = 8;
 const AGY_URIS_PER_FRAME: usize = 32;
 const AGY_META_LIMIT: usize = 4 * 1024;
@@ -2417,7 +2420,7 @@ fn agy_recent_turn(
     let complete = bytes.get(start..)?.strip_suffix(b"\n")?;
     let mut rows = Vec::new();
     for line in complete.split(|&b| b == b'\n') {
-        if rows.len() >= crate::agy_child_records::LEAD_ROW_BUDGET {
+        if rows.len() >= LEAD_ROW_BUDGET {
             return None;
         }
         let row = oms_panel_core::decode(line, MAX_LINE).ok()?;
@@ -2807,7 +2810,7 @@ fn agy_roster_rows(
         .into_iter()
         .rev()
         // The Board can show the bounded roster. Usage samples only its first three.
-        .take(crate::agy_child_records::SPAWN_BUDGET)
+        .take(SPAWN_BUDGET)
         .map(
             |AgyProjectedChild {
                  id,
@@ -2962,9 +2965,7 @@ fn agy_recovered_batch<'a>(
     let planner = &rows[index];
     let step = planner["step_index"].as_u64()?;
     let calls = planner["tool_calls"].as_array()?;
-    if planner["status"] != "DONE"
-        || !(1..=crate::agy_child_records::TOOL_BATCH_LIMIT).contains(&calls.len())
-    {
+    if planner["status"] != "DONE" || !(1..=TOOL_BATCH_LIMIT).contains(&calls.len()) {
         return None;
     }
     let end = index + 1 + calls.len();

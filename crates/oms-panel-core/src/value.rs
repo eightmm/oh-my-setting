@@ -1,73 +1,10 @@
 use crate::{Error, Result, Value, require};
-use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use sha2::{Digest, Sha256};
-use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 
-struct Unique(Value);
-impl<'de> Deserialize<'de> for Unique {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Unique;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("finite JSON with unique fields")
-            }
-            fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Unique, E> {
-                serde_json::Number::from_f64(v)
-                    .map(Value::Number)
-                    .map(Unique)
-                    .ok_or_else(|| E::custom("nonfinite JSON"))
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_unit<E: de::Error>(self) -> std::result::Result<Unique, E> {
-                Ok(Unique(Value::Null))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut input: A,
-            ) -> std::result::Result<Unique, A::Error> {
-                let mut values = Vec::new();
-                while let Some(Unique(v)) = input.next_element()? {
-                    values.push(v);
-                }
-                Ok(Unique(Value::Array(values)))
-            }
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut input: A,
-            ) -> std::result::Result<Unique, A::Error> {
-                let mut values = serde_json::Map::new();
-                while let Some((k, Unique(v))) = input.next_entry::<String, Unique>()? {
-                    if values.insert(k, v).is_some() {
-                        return Err(de::Error::custom("duplicate JSON field"));
-                    }
-                }
-                Ok(Unique(Value::Object(values)))
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
 pub fn decode(bytes: &[u8], maximum: usize) -> Result<Value> {
     require(bytes.len() <= maximum, "panel JSON exceeds byte limit")?;
-    serde_json::from_slice::<Unique>(bytes)
-        .map(|v| v.0)
-        .map_err(|_| Error::new("invalid panel JSON"))
+    oms_context::rpc::value(bytes, maximum).map_err(|_| Error::new("invalid panel JSON"))
 }
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -105,22 +42,10 @@ pub fn outbound(bytes: &[u8]) -> Result<()> {
     outbound_named(bytes, "content")
 }
 pub(crate) fn outbound_named(bytes: &[u8], name: &'static str) -> Result<()> {
-    let values: Vec<_> = std::env::vars_os().collect();
-    require(
-        values.len() <= oms_scrub::MAX_ENV_ENTRIES
-            && values
-                .iter()
-                .map(|(k, v)| k.as_bytes().len() + v.as_bytes().len())
-                .sum::<usize>()
-                <= oms_scrub::MAX_ENV_BYTES,
-        "panel environment exceeds outbound scan limits",
-    )?;
-    let env: Vec<_> = values
-        .iter()
-        .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
-        .collect();
-    let hits =
-        oms_scrub::scan(bytes, &env).map_err(|_| Error::new("panel outbound scan failed"))?;
+    let hits = with_environment("panel environment exceeds outbound scan limits", |env| {
+        oms_scrub::scan(bytes, env)
+    })?
+    .map_err(|_| Error::new("panel outbound scan failed"))?;
     if hits.is_empty() {
         return Ok(());
     }
@@ -134,7 +59,7 @@ pub(crate) fn outbound_named(bytes: &[u8], name: &'static str) -> Result<()> {
         "panel outbound content refused by scrubber: {findings}; remove or rephrase the named lines; the scrubber text itself is never echoed"
     )))
 }
-pub fn redact(bytes: &[u8]) -> Result<String> {
+fn with_environment<T>(msg: &str, action: impl FnOnce(&[(&[u8], &[u8])]) -> T) -> Result<T> {
     let values: Vec<_> = std::env::vars_os().collect();
     require(
         values.len() <= oms_scrub::MAX_ENV_ENTRIES
@@ -143,14 +68,20 @@ pub fn redact(bytes: &[u8]) -> Result<String> {
                 .map(|(k, v)| k.as_bytes().len() + v.as_bytes().len())
                 .sum::<usize>()
                 <= oms_scrub::MAX_ENV_BYTES,
-        "panel environment exceeds redaction limits",
+        msg,
     )?;
     let env: Vec<_> = values
         .iter()
         .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
         .collect();
-    let redacted =
-        oms_scrub::redact(bytes, &env).map_err(|_| Error::new("panel redaction failed"))?;
+    Ok(action(&env))
+}
+
+pub fn redact(bytes: &[u8]) -> Result<String> {
+    let redacted = with_environment("panel environment exceeds redaction limits", |env| {
+        oms_scrub::redact(bytes, env)
+    })?
+    .map_err(|_| Error::new("panel redaction failed"))?;
     Ok(String::from_utf8_lossy(&redacted.bytes).into_owned())
 }
 pub(crate) fn text(v: &Value, key: &str) -> String {

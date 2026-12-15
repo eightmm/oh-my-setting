@@ -1,8 +1,8 @@
 //! Single-frame JSON-RPC helpers. Each transport owns framing, identity and deadlines.
 use serde_json::{Value, json};
 
-/// Strict JSON object with unique members at every depth.
-pub fn object(raw: &[u8], limit: usize) -> Result<Value, String> {
+/// Decode one bounded JSON value with unique object members at every depth.
+pub fn value(raw: &[u8], limit: usize) -> Result<Value, String> {
     use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
     struct Strict;
     impl<'de> DeserializeSeed<'de> for Strict {
@@ -15,13 +15,13 @@ pub fn object(raw: &[u8], limit: usize) -> Result<Value, String> {
                     f.write_str("strict JSON")
                 }
                 fn visit_bool<E: Error>(self, v: bool) -> Result<Value, E> {
-                    Ok(json!(v))
+                    Ok(v.into())
                 }
                 fn visit_i64<E: Error>(self, v: i64) -> Result<Value, E> {
-                    Ok(json!(v))
+                    Ok(v.into())
                 }
                 fn visit_u64<E: Error>(self, v: u64) -> Result<Value, E> {
-                    Ok(json!(v))
+                    Ok(v.into())
                 }
                 fn visit_f64<E: Error>(self, v: f64) -> Result<Value, E> {
                     serde_json::Number::from_f64(v)
@@ -29,10 +29,10 @@ pub fn object(raw: &[u8], limit: usize) -> Result<Value, String> {
                         .ok_or_else(|| E::custom("non-finite number"))
                 }
                 fn visit_str<E: Error>(self, v: &str) -> Result<Value, E> {
-                    Ok(json!(v))
+                    Ok(v.into())
                 }
                 fn visit_string<E: Error>(self, v: String) -> Result<Value, E> {
-                    Ok(json!(v))
+                    Ok(v.into())
                 }
                 fn visit_none<E: Error>(self) -> Result<Value, E> {
                     Ok(Value::Null)
@@ -69,6 +69,12 @@ pub fn object(raw: &[u8], limit: usize) -> Result<Value, String> {
         .deserialize(&mut d)
         .map_err(|_| "invalid or duplicate-key JSON")?;
     d.end().map_err(|_| "trailing JSON input")?;
+    Ok(v)
+}
+
+/// Strict JSON object with unique members at every depth.
+pub fn object(raw: &[u8], limit: usize) -> Result<Value, String> {
+    let v = value(raw, limit)?;
     if !v.is_object() {
         return Err("JSON must contain an object".into());
     }
@@ -172,6 +178,15 @@ mod tests {
         let raw = init.to_string();
         assert!(object(raw.as_bytes(), raw.len() - 1).is_err());
         assert!(object(br#"{"id":1,"id":2}"#, 16).is_err());
+        let list = br#"[{"a":null},true,0.125,-3,"row"]"#;
+        assert_eq!(
+            value(list, list.len()).unwrap(),
+            json!([{"a":null},true,0.125,-3,"row"])
+        );
+        assert!(object(list, list.len()).is_err());
+        assert!(value(br#"[{"a":1,"\u0061":2}]"#, 64).is_err());
+        assert!(value(b"null null", 64).is_err());
+        assert!(value(b"1e999", 64).is_err());
         let bare = json!({"id":1,"result":{}});
         assert!(classify(&bare, false).is_err());
         assert!(matches!(classify(&bare, true), Ok(Frame::Reply(_, Ok(_)))));

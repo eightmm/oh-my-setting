@@ -2,6 +2,7 @@
 use crate::{
     Error, Output, Result, Services,
     cli::Options,
+    commands::policy as load_policy,
     json,
     orchestrator::account_binding::{
         self, AccountHost, AccountSelectionReceipt, BindingAnchor, SystemAccountHost,
@@ -733,28 +734,7 @@ fn spawn_main(
         owner.as_deref() == Some(repo.to_string_lossy().as_ref()),
         "no OMS panel is open for this checkout; open one with oms panel",
     )?;
-    start_lock.check()?;
-    let ident = panel_room(repo, &session, options, &start_lock, services, stop)?;
-    start_lock.check()?;
-    {
-        let sess_lock = store.transaction("panel-main-session", Duration::from_millis(100))?;
-        release_dead_mains(repo, &start_lock, &sess_lock, services, stop)?;
-        require(
-            live_mains(repo, &session, Some(&ident), None, services, stop)? < MAX_LIVE_MAINS,
-            "another main is live or unverified; finish it before starting another",
-        )?;
-        check_legacy_main(
-            repo,
-            &session,
-            None,
-            Some((&start_lock, &sess_lock)),
-            services,
-            stop,
-        )?;
-        sess_lock.check()?;
-    }
-
-    start_lock.check()?;
+    let ident = admit_main_window(repo, &session, options, &store, &start_lock, services, stop)?;
     let pane = add_main_window(
         repo, &prefix, &session, &main, &relay, "graph", false, &ident, services, stop,
     )?;
@@ -1107,27 +1087,8 @@ fn split_panel<'a>(
     }
 
     if owner.is_some() {
-        start_lock.check()?;
-        let ident = panel_room(repo, &session, options, &start_lock, services, stop)?;
-        start_lock.check()?;
-        {
-            let sess_lock = store.transaction("panel-main-session", Duration::from_millis(100))?;
-            release_dead_mains(repo, &start_lock, &sess_lock, services, stop)?;
-            require(
-                live_mains(repo, &session, Some(&ident), None, services, stop)? < MAX_LIVE_MAINS,
-                "another main is live or unverified; finish it before starting another",
-            )?;
-            check_legacy_main(
-                repo,
-                &session,
-                None,
-                Some((&start_lock, &sess_lock)),
-                services,
-                stop,
-            )?;
-            sess_lock.check()?;
-        }
-        start_lock.check()?;
+        let ident =
+            admit_main_window(repo, &session, options, &store, &start_lock, services, stop)?;
         let pane = add_main_window(
             repo,
             prefix,
@@ -5594,15 +5555,6 @@ fn resolve_main(
     }
 }
 
-fn load_policy(source: &Path) -> Result<routing::Policy> {
-    let path = source.join("config/panel-routing.json");
-    if path.exists() {
-        routing::Policy::load(&path)
-    } else {
-        routing::Policy::bundled()
-    }
-}
-
 fn resolve_or_legacy_session(
     repo: &Path,
     services: &dyn Services,
@@ -5765,6 +5717,40 @@ fn check_reattach_room(
         room["id"] == requested && room["closed"] == false,
         "selected Main room is unavailable or closed; existing sessions preserved",
     )
+}
+
+fn admit_main_window(
+    repo: &Path,
+    session: &str,
+    options: &Options,
+    store: &Store,
+    start_lock: &oms_panel_core::Transaction<'_>,
+    services: &dyn Services,
+    stop: &AtomicBool,
+) -> Result<String> {
+    start_lock.check()?;
+    let ident = panel_room(repo, session, options, start_lock, services, stop)?;
+    start_lock.check()?;
+    {
+        let sess_lock = store.transaction("panel-main-session", Duration::from_millis(100))?;
+        release_dead_mains(repo, start_lock, &sess_lock, services, stop)?;
+        require(
+            live_mains(repo, session, Some(&ident), None, services, stop)? < MAX_LIVE_MAINS,
+            "another main is live or unverified; finish it before starting another",
+        )?;
+        check_legacy_main(
+            repo,
+            session,
+            None,
+            Some((start_lock, &sess_lock)),
+            services,
+            stop,
+        )?;
+        sess_lock.check()?;
+    }
+
+    start_lock.check()?;
+    Ok(ident)
 }
 
 fn panel_room(

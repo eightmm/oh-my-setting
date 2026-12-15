@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod agy_child_chat;
+#[cfg(any(target_os = "linux", test))]
 mod agy_child_records;
 mod agy_lead_custody;
 pub mod attention;
@@ -32,6 +33,7 @@ pub mod wakeup;
 pub mod watch;
 
 pub use oms_panel_core::{Error, Result, Services};
+use oms_panel_core::{identifier, parent_only, require};
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::Path;
@@ -89,32 +91,6 @@ pub fn run_with_services(
     }
 }
 
-pub(crate) fn require(value: bool, message: &str) -> Result<()> {
-    if value {
-        Ok(())
-    } else {
-        Err(Error::new(message))
-    }
-}
-pub(crate) fn parent_only() -> Result<()> {
-    require(
-        std::env::var_os("OMS_HARNESS_CHILD").is_none_or(|v| v != "1")
-            && std::env::var_os("OMS_HARNESS_DELEGATE_DEPTH")
-                .is_none_or(|v| v == "0" || v.is_empty()),
-        "panel mutations require the owning parent",
-    )
-}
-pub(crate) fn identifier(value: &str) -> Result<()> {
-    require(
-        !value.is_empty()
-            && value.len() <= 160
-            && value.as_bytes()[0].is_ascii_alphanumeric()
-            && value
-                .bytes()
-                .all(|v| v.is_ascii_alphanumeric() || b"._-".contains(&v)),
-        "invalid panel identifier",
-    )
-}
 pub(crate) fn failure(error: Error) -> Output {
     let uncertain = if error.publication_uncertain {
         "; outcome may already be visible; reconcile before retrying"

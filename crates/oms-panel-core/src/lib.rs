@@ -85,14 +85,14 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
-pub(crate) fn require(condition: bool, message: &str) -> Result<()> {
+pub fn require(condition: bool, message: &str) -> Result<()> {
     if condition {
         Ok(())
     } else {
         Err(Error::new(message))
     }
 }
-pub(crate) fn identifier(value: &str) -> Result<()> {
+pub fn identifier(value: &str) -> Result<()> {
     require(
         !value.is_empty()
             && value.len() <= 160
@@ -109,7 +109,7 @@ pub(crate) fn hex(value: &str, length: usize) -> bool {
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
-pub(crate) fn parent_only() -> Result<()> {
+pub fn parent_only() -> Result<()> {
     require(
         std::env::var_os("OMS_HARNESS_CHILD").is_none_or(|v| v != "1")
             && std::env::var_os("OMS_HARNESS_DELEGATE_DEPTH")

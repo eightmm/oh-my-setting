@@ -6,8 +6,6 @@
 //! `FLOCK ADVISORY WRITE` lock under `presence/<uuid>.lock` with a post-scan
 //! re-walk confirming no mid-flight swaps or drifts.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 /// Proven custody of a single live `agy` lead process and its presence lock.
 /// No `Debug` derive: `app_root` and `conversation_id` are private facts.
 #[derive(Clone, PartialEq, Eq)]
@@ -20,6 +18,7 @@ pub(crate) struct AgyLeadCustody {
     pub(crate) lock: (rustix::fs::Dev, u64),
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 const fn unsupported_host_custody() -> Option<AgyLeadCustody> {
     None
 }
@@ -34,12 +33,12 @@ pub(crate) fn agy_lead_custody(
 }
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use linux::agy_lead_custody;
+pub(crate) use linux::{Dir, Trail, agy_lead_custody, same_names, strict};
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::AgyLeadCustody;
+    pub(super) use crate::agy_child_records::is_uuid as is_uuid_lower_hex;
     use crate::claude_lead_usage::linux::{DIR, FILE, open_dir, start_time, unchanged};
     use oms_panel_core::{Value, decode, terminals};
     use rustix::fs::{
@@ -241,27 +240,31 @@ mod linux {
         ))
     }
 
-    fn strict(stat: &Stat, uid: u32) -> bool {
+    pub(crate) fn strict(stat: &Stat, uid: u32) -> bool {
         stat.st_uid == uid && stat.st_mode & 0o022 == 0
     }
 
     /// Every name the reads resolved, with its file flag and `(dev, ino)` for post-scan re-walk.
     #[derive(Default)]
-    pub(super) struct Trail(Vec<(Vec<String>, bool, (fs::Dev, u64))>);
+    pub(crate) struct Trail(pub(crate) Vec<(Vec<String>, bool, (fs::Dev, u64))>);
 
-    struct Dir {
-        fd: OwnedFd,
+    pub(crate) struct Dir {
+        pub(crate) fd: OwnedFd,
         names: Vec<String>,
-        trail: Rc<RefCell<Trail>>,
+        pub(crate) trail: Rc<RefCell<Trail>>,
     }
 
     impl Dir {
-        fn root(path: &Path, uid: u32, stage: &'static str) -> Stage<Self> {
+        pub(crate) fn root(path: &Path, uid: u32, stage: &'static str) -> Stage<Self> {
             let fd = open_dir(path).ok_or(stage)?;
             Self::admit(fd, Vec::new(), Rc::default(), uid, stage)
         }
 
-        fn dir(&self, name: &str, uid: u32, stage: &'static str) -> Stage<Self> {
+        pub(crate) fn dir(&self, name: &str, uid: u32, stage: &'static str) -> Stage<Self> {
+            gate(
+                !name.is_empty() && name != "." && name != ".." && !name.contains('/'),
+                stage,
+            )?;
             let fd = fs::openat(&self.fd, name, DIR, Mode::empty()).map_err(|_| stage)?;
             let mut names = self.names.clone();
             names.push(name.to_owned());
@@ -287,7 +290,7 @@ mod linux {
             Ok(Self { fd, names, trail })
         }
 
-        fn file(
+        pub(crate) fn file(
             &self,
             name: &str,
             limit: u64,
@@ -295,6 +298,10 @@ mod linux {
             record: bool,
             stage: &'static str,
         ) -> Stage<(File, Stat)> {
+            gate(
+                !name.is_empty() && name != "." && name != ".." && !name.contains('/'),
+                stage,
+            )?;
             let fd = fs::openat(&self.fd, name, FILE, Mode::empty()).map_err(|_| stage)?;
             let stat = fs::fstat(&fd).map_err(|_| stage)?;
             gate(
@@ -316,7 +323,7 @@ mod linux {
         }
     }
 
-    fn same_names(home: &Path, uid: u32, trail: &Trail) -> Stage<()> {
+    pub(crate) fn same_names(home: &Path, uid: u32, trail: &Trail) -> Stage<()> {
         let root = open_dir(home).ok_or("path-changed")?;
         for (names, is_file, ident) in &trail.0 {
             let mut fd = None;
@@ -687,17 +694,6 @@ mod linux {
         }
 
         candidate.ok_or("no-presence")
-    }
-
-    pub(super) fn is_uuid_lower_hex(s: &str) -> bool {
-        let bytes = s.as_bytes();
-        if bytes.len() != 36 {
-            return false;
-        }
-        bytes.iter().enumerate().all(|(idx, &b)| match idx {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
-        })
     }
 
     pub(super) fn verify_unique_write_flock(
