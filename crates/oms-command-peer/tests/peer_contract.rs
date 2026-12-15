@@ -15151,7 +15151,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                         *marker
                     );
                     assert_eq!(&git_at(&req.cwd, &["rev-parse", "HEAD"]), sha);
-                    if git_at(&self.repo, &["rev-parse", "HEAD"]) == *sha {
+                    if *marker != "B" && git_at(&self.repo, &["rev-parse", "HEAD"]) == *sha {
                         mark(&self.repo, "B");
                     }
                     *remaining -= 1;
@@ -15721,6 +15721,92 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         check_pin();
         assert_eq!(status()["charged"], 5);
         assert_eq!(status()["heldReturns"], 0);
+        checked(run(&["--disable-auto"]));
+        // Two requests for the same question at different revisions. Resume
+        // the newer one first, then collect both from the original session.
+        provision("3");
+        let grant_id = status()["grant"].as_str().unwrap().to_owned();
+        let submit_at = |id: &str| {
+            run(&[
+                "--auto",
+                "--async",
+                "--request-id",
+                id,
+                "--prompt",
+                "Which parser failed?",
+            ])
+        };
+        let finish = |id: &str| {
+            run(&[
+                "--resume-request",
+                "--request-id",
+                id,
+                "--grant-id",
+                &grant_id,
+            ])
+        };
+        let read = |id: &str| run(&["--result", "--request-id", id]);
+        let count = || fixture.probe.calls.lock().unwrap().len();
+        let before = count();
+        let a = mark(&repo.0, "A");
+        checked(submit_at("q1"));
+        assert_ne!(submit_at("q2").0, 0);
+        let b = pin("B", 1);
+        assert!(checked(submit_at("q1")).contains("queued"));
+        assert_eq!(status()["charged"], 1);
+        let results = std::thread::scope(|scope| {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            ["q2", "q3"]
+                .map(|id| {
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        (id, submit_at(id))
+                    })
+                })
+                .map(|thread| thread.join().unwrap())
+        });
+        let winners: Vec<_> = results.iter().filter(|(_, o)| o.0 == 0).collect();
+        assert_eq!(winners.len(), 1, "{results:?}");
+        let q2 = winners[0].0;
+        assert_eq!(status()["charged"], 2);
+        assert_eq!(status()["pending"], 2);
+        fixture
+            .answers
+            .lock()
+            .unwrap()
+            .extend([("claude", "B answer", 0), ("claude", "A answer", 0)]);
+        checked(finish(q2));
+        check_pin();
+        *fixture.pin.lock().unwrap() = Some((a.clone(), "A", 1));
+        checked(finish("q1"));
+        check_pin();
+        assert_eq!(status()["collaboration"]["unread"], 2);
+        assert!(checked(submit_at("q1")).contains("done"));
+        assert_ne!(finish("q1").0, 0);
+        assert_ne!(
+            run(&["--result", "--session", "stranger", "--request-id", "q1"]).0,
+            0
+        );
+        assert_eq!(checked(read("q1")).trim(), "A answer");
+        assert_eq!(checked(read(q2)).trim(), "B answer");
+        assert_eq!(checked(read(q2)).trim(), "B answer");
+        assert_eq!(status()["collaboration"]["unread"], 0);
+        assert_ne!(submit_at("q4").0, 0);
+        assert_eq!(count() - before, 2);
+        assert_eq!(status()["charged"], 2);
+        rewrite_grant(&|calls| {
+            assert_eq!(calls[0]["delivery"]["commit"], a);
+            assert_eq!(calls[1]["delivery"]["commit"], b);
+            calls[0]["delivery"]
+                .as_object_mut()
+                .unwrap()
+                .remove("commit");
+        });
+        mark(&repo.0, "C");
+        assert_ne!(submit_at("legacy").0, 0);
+        assert_eq!(checked(read("q1")).trim(), "A answer");
+        assert_eq!(status()["charged"], 2);
         checked(run(&["--disable-auto"]));
         provision("pi");
         fixture.answers.lock().unwrap().push_back(("pi", ANSWER, 0));

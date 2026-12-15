@@ -1713,9 +1713,6 @@ fn automatic(
             .map(render)
             .ok_or_else(|| Error::new(2, "consultation already reserved; the outcome is unknown"));
     }
-    if grant.calls.iter().any(|c| c.fingerprint == fingerprint) {
-        return fail("this consultation already has a request id");
-    }
     background::preflight(grant.limits, &target)?;
     // A recorded request replays above; a new helper or return call needs fresh origins.
     let root = if let Some(o) = origin {
@@ -1768,6 +1765,24 @@ fn automatic(
     } else {
         None
     };
+    // Retries above replay their original receipt even after HEAD moves.
+    // Only a new top-level review with two known revisions can repeat the question.
+    let review = commit.as_deref().filter(|_| origin.is_none());
+    if grant
+        .calls
+        .iter()
+        .filter(|c| c.fingerprint == fingerprint)
+        .any(|c| {
+            let earlier = c.delivery.as_ref().and_then(|d| d.commit.as_deref());
+            c.kind.is_some()
+                || c.root_attempt_id.is_some()
+                || !review
+                    .zip(earlier)
+                    .is_some_and(|(new, old)| oms_command_plan::json::hex(old, 40) && old != new)
+        })
+    {
+        return fail("this consultation already has a request id");
+    }
     let binding = crate::dispatch_context::DispatchContext::consultation_binding();
     // A managed call's physical operation id is minted here, recorded with the
     // reservation and passed to the launcher, so usage joins the owner rows.
