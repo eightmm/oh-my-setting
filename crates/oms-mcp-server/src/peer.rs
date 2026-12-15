@@ -532,6 +532,21 @@ pub(crate) fn grant_submission(args: &Value, raw: &[u8]) -> Option<Value> {
     consultation_task(&receipt, &id, false)
 }
 
+fn task_envelope(
+    id: &str,
+    created: impl crate::value::ToValue,
+    updated: impl crate::value::ToValue,
+    deliver: bool,
+) -> Value {
+    json!({"taskId":id, "createdAt":created, "lastUpdatedAt":updated,
+        "ttlMs":null, "pollIntervalMs":5000,
+        "resultType":if deliver {"complete"} else {"task"}})
+}
+
+fn task_result(text: impl crate::value::ToValue, bad: bool) -> Value {
+    json!({"resultType":"complete","content":[{"type":"text","text":text}],"isError":bad})
+}
+
 fn consultation_task(receipt: &Value, id: &str, deliver: bool) -> Option<Value> {
     if receipt["task_eligible"] != true
         || grant_id(
@@ -544,9 +559,8 @@ fn consultation_task(receipt: &Value, id: &str, deliver: bool) -> Option<Value> 
     let created = receipt["created_at"].as_str()?;
     let updated = receipt["updated_at"].as_str().unwrap_or(created);
     let state = receipt["status"].as_str()?;
-    let mut task = json!({"taskId":id, "createdAt":created, "lastUpdatedAt":updated,
-        "ttlMs":null, "pollIntervalMs":5000, "statusMessage":state,
-        "resultType":if deliver {"complete"} else {"task"}});
+    let mut task = task_envelope(id, created, updated, deliver);
+    task["statusMessage"] = json!(state);
     match state {
         "queued" | "running" | "cancelling" => task["status"] = json!("working"),
         "cancelled" => task["status"] = json!("cancelled"),
@@ -560,8 +574,7 @@ fn consultation_task(receipt: &Value, id: &str, deliver: bool) -> Option<Value> 
                 } else {
                     state
                 };
-                task["result"] = json!({"resultType":"complete", "isError":state != "done",
-                    "content":[{"type":"text","text":text}]});
+                task["result"] = task_result(text, state != "done");
             }
         }
         "unknown" | "unsettled" => {
@@ -1546,7 +1559,7 @@ impl Server<'_> {
             .map(|d| d.path)
             .map_err(|_| format!("unknown or unsafe taskId: {id}"))
     }
-    pub(crate) fn task_snapshot(&self, dir: &Path) -> Result<Value, String> {
+    pub(crate) fn task_snapshot(&self, dir: &Path, deliver: bool) -> Result<Value, String> {
         let meta = storage::meta(dir);
         let id = dir
             .file_name()
@@ -1565,7 +1578,7 @@ impl Server<'_> {
                 }
             });
         let updated = crate::value::Text::from(updated_stamp(dir, created.as_str().unwrap_or("")));
-        let mut value = json!({"resultType":"complete","taskId":id,"createdAt":created,"lastUpdatedAt":updated,"ttlMs":null,"pollIntervalMs":5000});
+        let mut value = task_envelope(id, created, updated, deliver);
         let (state, code) = status(dir);
         let observed = storage::valid_receipt(dir, "cancel-observed");
         let answers = (meta["answer_storage"] == "operation").then(|| dir.join("answers"));
@@ -1636,7 +1649,7 @@ impl Server<'_> {
                     code.unwrap_or(1)
                 ),
             });
-            value["result"] = json!({"resultType":"complete","content":[{"type":"text","text":text}],"isError":bad});
+            value["result"] = task_result(text, bad);
         }
         Ok(value)
     }
@@ -1654,7 +1667,7 @@ impl Server<'_> {
         }
         let dir = self.task_dir(&params["taskId"]).map_err(|e| (-32602, e))?;
         if method == "tasks/get" {
-            return self.task_snapshot(&dir).map_err(|e| (-32602, e));
+            return self.task_snapshot(&dir, true).map_err(|e| (-32602, e));
         }
         let ack = json!({"resultType":"complete"});
         if method == "tasks/update" {
@@ -2351,7 +2364,15 @@ mod tests {
             }
         }
         receipt["status"] = json!("done");
+        let submitted = consultation_task(&receipt, &id, false).unwrap();
+        assert_eq!(submitted["resultType"], "task");
+        assert_eq!(submitted["ttlMs"], Value::Null);
+        assert!(submitted.get("result").is_none());
         assert!(consultation_task(&receipt, &id, true).is_none());
+        receipt["text"] = json!("answer");
+        let completed = consultation_task(&receipt, &id, true).unwrap();
+        assert_eq!(completed["taskId"], submitted["taskId"]);
+        assert_eq!(completed["result"], task_result("answer", false));
         receipt["task_eligible"] = json!(false);
         assert!(consultation_task(&receipt, &id, false).is_none());
     }

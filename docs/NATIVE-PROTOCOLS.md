@@ -39,6 +39,10 @@ OMS의 ACP 실행 경로는 `OMS_PROVIDER_ACP=agy`로 선택한 읽기 전용 �
 [SEP-2663](https://github.com/modelcontextprotocol/ext-tasks/blob/main/seps/2663-tasks-extension.md)을 기준으로 한다.
 서버의 `OMS_MCP_TASKS_EXTENSION=1`과 각 요청의 `io.modelcontextprotocol/tasks` capability가 모두 필요하다.
 기존 `ask`, `consult`, `advise`의 operation ID 계약을 유지한다.
+[Tasks 2026-07-28](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks)에 맞춰
+두 경로가 생성·조회 응답의 시간, 수명, 권장 조회 간격과 도구 결과 형식을 공유한다.
+도구 오류는 `completed`와 `isError`, 실행 증거가 없는 경우는 `failed`와 JSON-RPC 오류로 구분한다.
+작업 진행 push와 구독은 광고하지 않는다.
 
 - 같은 checkout에서 `oms_peer_start`의 `kind=auto`가 예약한 최상위 비동기 호출에
   [MCP 서버](../crates/oms-mcp-server/src/peer.rs)가 `grant_id:request_id`를 반환한다.

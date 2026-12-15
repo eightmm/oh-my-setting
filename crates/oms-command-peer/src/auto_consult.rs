@@ -285,9 +285,12 @@ impl Settlement {
     }
 }
 
+const MAX_CALLS: usize = 64;
+const GRANT_DIR: &str = ".local/state/oh-my-setting/auto-consult";
 const GRANT_BYTES: oms_safe_fs::ByteReadOptions = oms_safe_fs::ByteReadOptions {
     missing_ok: true,
-    max_bytes: 2 * 1024 * 1024,
+    // Allow a retained initial answer plus a final one, including JSON escaping.
+    max_bytes: MAX_CALLS * 256 * 1024,
 };
 
 struct State {
@@ -318,8 +321,7 @@ impl State {
         let mut identity = repo.as_os_str().as_bytes().to_vec();
         identity.extend_from_slice(&git.dev().to_be_bytes());
         identity.extend_from_slice(&git.ino().to_be_bytes());
-        let path = Path::new(".local/state/oh-my-setting/auto-consult")
-            .join(format!("{}.json", storage::hash(&identity)));
+        let path = Path::new(GRANT_DIR).join(format!("{}.json", storage::hash(&identity)));
         if home.join(&path).starts_with(repo) {
             return fail("project cannot contain its consultation authority");
         }
@@ -342,12 +344,39 @@ impl State {
         Self::decode(&raw)
     }
 
+    // Operator replacement is the only path that can retire charged receipts.
+    // History is private evidence, never consulted for admission or replay.
+    fn retain_charges(&self, grant: &Grant) -> Result<()> {
+        if grant.calls.is_empty() {
+            return Ok(());
+        }
+        let bytes =
+            serde_json::to_vec(grant).map_err(|_| Error::new(2, "cannot encode history"))?;
+        let path = Path::new(GRANT_DIR)
+            .join("history")
+            .join(format!("{}.json", storage::hash(&bytes)));
+        if self
+            .root
+            .read_no_follow_retrying(&path, GRANT_BYTES)
+            .is_ok_and(|old| old == bytes)
+        {
+            return Ok(());
+        }
+        self.root
+            .create_private(&path, &bytes, GRANT_BYTES.max_bytes)
+            .map_err(|_| Error::new(2, "cannot preserve prior consultation charges"))
+    }
+
     fn decode(raw: &[u8]) -> Result<Grant> {
         if raw.is_empty() {
             return Ok(Grant::default());
         }
-        serde_json::from_slice(raw)
-            .map_err(|_| Error::new(2, "invalid automatic consultation grant"))
+        let grant: Grant = serde_json::from_slice(raw)
+            .map_err(|_| Error::new(2, "invalid automatic consultation grant"))?;
+        if grant.max_calls > MAX_CALLS || grant.calls.len() > MAX_CALLS {
+            return fail("consultation grant exceeds the supported charge limit");
+        }
+        Ok(grant)
     }
 
     fn update<T>(&self, stop: &AtomicBool, f: impl FnOnce(&mut Grant) -> Result<T>) -> Result<T> {
@@ -552,13 +581,13 @@ impl Grant {
 
     fn held_returns(&self) -> BTreeSet<&str> {
         let mut held = BTreeSet::new();
-        for root in self
+        let nested: BTreeSet<_> = self
             .calls
             .iter()
-            .filter(|c| c.root_attempt_id.is_none())
-            .filter_map(Call::origin_result)
-        {
-            let mut path = self.path(&root.attempt_id);
+            .filter_map(|c| c.root_attempt_id.as_deref())
+            .collect();
+        for root in nested {
+            let mut path = self.path(root);
             path.pop();
             held.extend(
                 path.into_iter()
@@ -569,12 +598,16 @@ impl Grant {
         held
     }
 
+    fn remaining(&self, held: usize) -> usize {
+        self.max_calls.saturating_sub(self.calls.len() + held)
+    }
+
     fn admit(&self, origin: Option<WorkerConsultOrigin<'_>>) -> Result<()> {
         if self.limits.expired() {
             return fail("automatic consultation grant expired");
         }
         let held = self.held_returns();
-        let available = self.max_calls.saturating_sub(self.calls.len() + held.len());
+        let available = self.remaining(held.len());
         let Some(o) = origin else {
             return if available == 0 {
                 fail("automatic consultation budget exhausted")
@@ -800,6 +833,7 @@ pub(crate) fn run(
             "timeout-seconds",
             "max-concurrent",
             "max-depth",
+            "session-soft-limit",
             "cooldown-seconds",
         ],
         &[
@@ -841,6 +875,7 @@ pub(crate) fn run(
         "timeout-seconds",
         "max-concurrent",
         "max-depth",
+        "session-soft-limit",
         "cooldown-seconds",
         "expires-at",
         "async",
@@ -854,7 +889,11 @@ pub(crate) fn run(
             || (args.has("allow-auto") || args.has("set-defaults"))
                 && matches!(
                     key,
-                    "timeout-seconds" | "max-concurrent" | "max-depth" | "cooldown-seconds"
+                    "timeout-seconds"
+                        | "max-concurrent"
+                        | "max-depth"
+                        | "cooldown-seconds"
+                        | "session-soft-limit"
                 )
             || args.has("auto")
                 && !args.has("expect-grant")
@@ -919,7 +958,7 @@ pub(crate) fn run(
         let targets = grant_targets(&args)?;
         let limits = background::defaults(&state)?.overrides(&args)?;
         args.required("max-calls")?;
-        let max_calls = args.limit("max-calls", 1, 1, 16)?;
+        let max_calls = args.limit("max-calls", 1, 1, MAX_CALLS)?;
         let _idle = state.dispatch_lock(context.interrupted)?;
         return state.update(context.interrupted, |grant| {
             if !grant.enabled {
@@ -928,6 +967,7 @@ pub(crate) fn run(
                         "wait for the active consultation to settle before replacing the grant",
                     );
                 }
+                state.retain_charges(grant)?;
                 *grant = Grant {
                     id: crate::id("grant_")?,
                     enabled: true,
@@ -1770,22 +1810,15 @@ fn automatic(
             return fail("request cancelled before peer admission");
         }
         if (args.has("async") || parent.is_some())
-            && current
-                .calls
-                .iter()
-                .filter(|c| c.result.is_none())
-                .all(|c| {
-                    background::active(c)
-                        || c.root_attempt_id
-                            .as_deref()
-                            .is_some_and(|id| background::root(current, id).is_some())
-                })
+            && background::pending_roots(current).all(background::active)
         {
             background::observe_interrupted(state, current);
             if current.calls.iter().any(background::interrupted) {
                 return fail("an earlier consultation requires reconciliation");
             }
-            if args.has("async") && background::pending(current) >= current.limits.max_concurrent {
+            if args.has("async")
+                && background::pending_roots(current).count() >= current.limits.max_concurrent
+            {
                 return fail("concurrent consultation limit reached");
             }
         } else {
@@ -2313,6 +2346,7 @@ mod tests {
         };
         let mut grant = Grant {
             max_calls: 2,
+            enabled: true,
             calls: vec![call("worker", None)],
             ..Grant::default()
         };
@@ -2322,6 +2356,10 @@ mod tests {
         assert!(grant.admit(Some(root)).is_ok());
         grant.calls.push(call("peer", Some("worker")));
         let settlement = grant.calls[1].result.take();
+        let view = background::project(&grant, "new-session");
+        assert_eq!(view["heldReturns"], 1);
+        assert_eq!(view["available"], 0);
+        assert_eq!(view["advisoryCapacity"], 0);
         assert!(grant.admit(None).is_err());
         grant.calls[1].result = settlement;
         assert!(grant.admit(None).is_err());

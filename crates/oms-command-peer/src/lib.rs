@@ -13,6 +13,26 @@ macro_rules! cached_regex {
 pub mod acp;
 mod auto_consult;
 pub use auto_consult::collaboration;
+
+// Each transport must verify its own terminal evidence before mapping the exit.
+fn peer_exit(code: i64) -> &'static str {
+    match code {
+        0 => "done",
+        130 => "cancelled",
+        124 => "timed_out",
+        _ => "failed",
+    }
+}
+
+fn delivery_state(received: bool, dismissed: bool) -> &'static str {
+    if received {
+        "received"
+    } else if dismissed {
+        "dismissed"
+    } else {
+        "unread"
+    }
+}
 mod board;
 pub mod cli;
 mod compiled_context;

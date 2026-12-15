@@ -14939,6 +14939,20 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                 "claude:model=claude-sonnet-5-5",
             ]);
             if std::env::var("TEST_GRANT_DEPTH").as_deref() == Ok("3") {
+                let defaults = run_with_source(
+                    "consult",
+                    &args(&[
+                        "--set-defaults",
+                        "--session-soft-limit",
+                        "1",
+                        "--max-concurrent",
+                        "2",
+                    ]),
+                    Path::new(&repo),
+                    source,
+                    &STOP,
+                );
+                assert_eq!(defaults.0, 0, "{}", String::from_utf8_lossy(&defaults.2));
                 options.extend(args(&[
                     "--max-depth",
                     "3",
@@ -15531,11 +15545,22 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         assert!(checked(submit("auto")).contains("queued"));
         let active = oms_command_peer::collaboration(&repo.0, "fixture-session");
         assert_eq!(active["sessionPending"], 1);
-        assert_eq!(
-            oms_command_peer::collaboration(&repo.0, "unrelated")["sessionPending"],
-            0
-        );
+        assert_eq!(active["sessionCharged"], 1);
+        assert_eq!(active["freeSlots"], 1);
+        assert_eq!(active["advisoryCapacity"], 0);
+        let other = oms_command_peer::collaboration(&repo.0, "unrelated");
+        assert_eq!(other["sessionPending"], 0);
+        assert_eq!(other["sessionCharged"], 0);
+        assert_eq!(other["advisoryCapacity"], 1);
+        assert_eq!(other["available"], active["available"]);
         let current = status();
+        assert!(
+            current["collaboration"]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "session_soft_limit_reached")
+        );
         let done = checked(run(&[
             "--resume-request",
             "--grant-id",
@@ -15549,6 +15574,9 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         assert_eq!(status()["heldReturns"], 0);
         let view = oms_command_peer::collaboration(&repo.0, "fixture-session");
         assert_eq!(view["ready"], serde_json::json!(["async-flow"]));
+        assert_eq!(view["sessionCharged"], 5);
+        assert_eq!(view["available"], 4);
+        assert_eq!(view["advisoryCapacity"], 0);
         for pair in view["calls"].as_array().unwrap().windows(2) {
             assert_eq!(pair[1]["parent"], pair[0]["request_id"]);
         }

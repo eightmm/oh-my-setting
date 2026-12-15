@@ -30,7 +30,7 @@ Automatic consultation:
   4096 bytes. Targets include codex, claude and antigravity. Pi requires
   --allow-api and pi:model=BACKEND/MODEL. Codex, Claude and Pi use
   :account=default unless you pin a registered account explicitly.
-  --max-calls 1..16 limits reservations across sessions. Each reserves one
+  --max-calls 1..64 limits reservations across sessions. Each reserves one
   call before launch. An optional --expires-at RFC3339 deadline on --allow-auto
   closes new admissions, including queued and nested dispatches, without
   discarding existing results. Failures and cancellations stay charged. No Plan is
@@ -38,6 +38,11 @@ Automatic consultation:
   without enabling any project. Override on --allow-auto with the same limits:
     --timeout-seconds 1..3600 (90)    --max-concurrent 1..4 (1, async)
     --cooldown-seconds 60..86400 (600, advisory)    --max-depth 1..3 (2)
+    --session-soft-limit 0..64 (0 disables this limit)
+  The session limit pauses suggestions after that many charges including nested
+  turns. Explicit calls still use the shared checkout budget. Changing sessions
+  never restores that budget. Replacing a revoked grant preserves prior charges
+  in private auto-consult/history records, outside the active grant.
   Grant up to 16 exact routes, including multiple models or accounts from
   one provider. Use --to PROVIDER[:effort=E:model=M][:account=ID] to narrow
   the choice. A follow-up stays on the original model, effort and account.

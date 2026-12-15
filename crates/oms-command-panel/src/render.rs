@@ -3412,11 +3412,9 @@ fn frame_with_capacity(
                 "" => "?",
                 id => provider_label(id),
             };
-            let receipt = match (text(row, state), row["acknowledged"].as_bool()) {
-                ("done", Some(true)) => " · received",
-                ("done", Some(false)) => " · unread",
-                _ => "",
-            };
+            let receipt = row["delivery"]
+                .as_str()
+                .map_or_else(String::new, |label| format!(" · {label}"));
             let reply = if row["parent"].is_string() {
                 " · follow-up"
             } else {
@@ -9470,7 +9468,7 @@ mod tests {
         let mut report = json!({"collection":{"ok":true},"collaboration":{
            "statusLine":"Peer · 0 left · 1 unread · budget exhausted",
            "calls":[{"caller":"codex","target":"claude","status":"running","label":"private"},
-                {"caller":"codex","target":"claude","status":"done","parent":"link","acknowledged":true}],
+                {"caller":"codex","target":"claude","status":"done","parent":"link","acknowledged":true,"delivery":"received"}],
            "sessions":[{"id":"source","provider":"codex","harness":"codex","model":"sample","state":"working"}],
            "edges":[{"caller":"claude","provider":"antigravity","tool":"peer-review","state":"done"}],
            "opportunities":[{"kind":"verification","status":"delivered"}]

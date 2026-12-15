@@ -971,6 +971,19 @@ pub(crate) fn validate_staged_payload(
     )
 }
 
+fn artifact_digest(file: &mut std::fs::File) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(format!("{:x}", hash.finalize()));
+        }
+        hash.update(&buf[..n]);
+    }
+}
+
 fn validate_staged_payload_inner(
     root: &Path,
     commit: &OsStr,
@@ -1115,18 +1128,7 @@ fn validate_staged_payload_inner(
             continue;
         }
         let mut file = std::fs::File::open(path).map_err(|_| "cannot read native artifact")?;
-        let mut hash = Sha256::new();
-        let mut buf = [0; 32768];
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|_| "cannot read native artifact")?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buf[..n]);
-        }
-        let actual = format!("{:x}", hash.finalize());
+        let actual = artifact_digest(&mut file).map_err(|_| "cannot read native artifact")?;
         if actual.as_bytes() != expected {
             return Err("native artifact digest mismatch".into());
         }
@@ -1257,7 +1259,6 @@ pub(crate) fn verified_companion(name: &str) -> Result<Option<PathBuf>, String> 
     verify_companion(COMPANIONS.get(), name)
 }
 fn verify_companion(state: Option<&CompanionState>, name: &str) -> Result<Option<PathBuf>, String> {
-    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     let failure =
         || format!("native companion {name} failed verification; run oms doctor --repair");
@@ -1299,22 +1300,14 @@ fn verify_companion(state: Option<&CompanionState>, name: &str) -> Result<Option
         return Err(failure());
     }
     let identity = CompanionIdentity::from_metadata(&before);
-    let mut hash = Sha256::new();
-    let mut buf = [0; 32768];
-    loop {
-        let n = file.read(&mut buf).map_err(|_| failure())?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-    }
+    let actual = artifact_digest(&mut file).map_err(|_| failure())?;
     let after = file.metadata().map_err(|_| failure())?;
     // The caller executes the path, so it must still name the hashed inode.
     let current = std::fs::symlink_metadata(&path).map_err(|_| failure())?;
     if identity != CompanionIdentity::from_metadata(&after)
         || !current.file_type().is_file()
         || identity != CompanionIdentity::from_metadata(&current)
-        || format!("{:x}", hash.finalize()) != *expected
+        || actual != *expected
     {
         return Err(failure());
     }

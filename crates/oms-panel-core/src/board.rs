@@ -190,6 +190,7 @@ fn peer_operation_row(
         "origin": origin,
         "operation": rec.operation,
         "operation_status": rec.status,
+        "delivery": rec.delivery,
         "attempt_id": rec.attempt_id.clone().unwrap_or_default(),
         "tool": tool,
         "role": role,
