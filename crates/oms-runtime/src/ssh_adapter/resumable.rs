@@ -338,7 +338,7 @@ pub(super) fn run(
     }
     let directory = open_directory(parent)?;
     let (mut temporary, mut guard) = create_private_temp(parent)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = PrefixSha256::default();
     let mut total = 0u64;
     for index in 0..options.chunks() {
         check_request(&req)?;
@@ -347,7 +347,7 @@ pub(super) fn run(
         hasher.update(&bytes);
         total += bytes.len() as u64;
     }
-    let digest = hasher.finish();
+    let digest = hasher.digest();
     require(
         total == options.size && digest == expected,
         "collected full size or SHA256 mismatch; destination unchanged",

@@ -111,7 +111,7 @@ fn consume(
     event: &OutputEvent,
     file: &mut impl Write,
     total: &mut u64,
-    hasher: &mut Sha256,
+    hasher: &mut PrefixSha256,
     limit: u64,
 ) -> Result<()> {
     if event.stream == OutputStream::Stdout {
@@ -211,7 +211,7 @@ pub(super) fn collect(
         let job = reactor.start(request).map_err(error)?;
         reactor.close_input(job).map_err(error)?;
         let mut total = 0;
-        let mut hasher = Sha256::new();
+        let mut hasher = PrefixSha256::default();
         let mut failure = None;
         let mut stopping = None;
         loop {
@@ -307,7 +307,7 @@ pub(super) fn collect(
                             format!("remote collect failed (exit {exit}): {}", redacted.trim()),
                         ));
                     }
-                    return Ok((total, hasher.finish()));
+                    return Ok((total, hasher.digest()));
                 }
             }
         }
