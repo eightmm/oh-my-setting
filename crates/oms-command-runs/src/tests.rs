@@ -564,6 +564,9 @@ fn scheduler_aggregation_limits_and_usage() {
         Some(5)
     );
     assert_eq!(usage::tres_count("cpu=4", "gres/gpu"), Some(0));
+    for bad in ["cpu=4,gres/gpu=Unknown", "gres/gpu=-1", "gres/gpu:a=N/A"] {
+        assert_eq!(usage::tres_count(bad, "gres/gpu"), None);
+    }
     assert_eq!(usage::tres_count("", "gres/gpu"), None);
 }
 #[test]
@@ -659,6 +662,9 @@ fn reused_submission_numbers_keep_immutable_evidence_and_scoped_usage() {
     f.executable("sacct", "#!/bin/sh\ncat accounting\n");
     c.env
         .insert("OMS_SACCT_CMD".into(), f.0.join("sacct").into_os_string());
+    f.executable("squeue", "#!/bin/sh\nexit 0\n");
+    c.env
+        .insert("OMS_SQUEUE_CMD".into(), f.0.join("squeue").into_os_string());
     let file = ".oms/runs/reconcile.jsonl";
     f.write(".oms/runs/reconcile/123.md", b"legacy");
     f.write(
@@ -794,6 +800,76 @@ fn reused_submission_numbers_keep_immutable_evidence_and_scoped_usage() {
         s(&rows[5], "submission_sha256"),
         s(&rows[6], "submission_sha256")
     );
+    let members =
+        row("X", 5, 1).replace("123|", "123_1|") + &row("X", 5, 1).replace("123|", "123_2|");
+    f.write("accounting", members);
+    assert_eq!(apply(&mut svc).0, 0);
+    let all = || {
+        let r = f.invoke(
+            "run-reconcile",
+            &["usage", "--json"],
+            &c,
+            &mut Recorder::new(),
+        );
+        assert_eq!(r.0, 0);
+        get(&parse(&r.1).unwrap(), "gpu_hours").and_then(number)
+    };
+    // 2+5+3, two requeue attempts, then 1+1 for the same two array elements.
+    assert_eq!(all(), Some(14.));
+    let mut receipts = fs::read_to_string(f.0.join(file))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    receipts.reverse();
+    f.write(file, receipts.join("\n") + "\n");
+    assert_eq!(all(), Some(14.));
+    let r = f.invoke(
+        "run-reconcile",
+        &["usage", "--job", "123_1", "--json"],
+        &c,
+        &mut svc,
+    );
+    assert_eq!(
+        get(&parse(&r.1).unwrap(), "gpu_hours").and_then(number),
+        Some(1.)
+    );
+    f.write(
+        "accounting",
+        row("X", 4, 1).replace("|0\n", "|1\n") + &row("X", 3, 1).replace("COMPLETED", "PREEMPTED"),
+    );
+    assert_eq!(apply(&mut svc).0, 0);
+    assert_eq!(f.rows(file).len(), 8);
+    assert_eq!(all(), Some(14.));
+
+    let first = row("X", 6, 1).replace("COMPLETED", "PREEMPTED");
+    let second = row("X", 6, 1).replace("|0\n", "|1\n");
+    f.write("accounting", second.clone() + &first);
+    assert_eq!(apply(&mut svc).0, 0);
+    let rows = f.rows(file);
+    assert_eq!(rows.len(), 9);
+    assert_eq!(s(&rows[8], "state"), "COMPLETED");
+    assert_eq!(s(&rows[8], "attempts"), "2");
+    f.write(
+        "accounting",
+        (first + &second).replace("2026-01-06T03:00:00", "Unknown"),
+    );
+    let refused = apply(&mut svc);
+    assert_ne!(refused.0, 0);
+    assert!(String::from_utf8_lossy(&refused.2).contains("ambiguous scheduler attempt order"));
+    assert_eq!(f.rows(file).len(), 9);
+
+    // An omitted array detail is not proof of extra independent usage.
+    f.write(
+        file,
+        br#"{"job_id":"7","cluster":"X","submit":"s","tasks_omitted":1,"usage":{"gpu_hours":2}}
+{"job_id":"7_1","cluster":"X","submit":"s","usage":{"gpu_hours":1}}
+{"job_id":"7_1","cluster":"Y","submit":"s","usage":{"gpu_hours":3}}
+"#,
+    );
+    assert_eq!(all(), Some(5.));
+    let report = usage::summary(&f.0.join(file), None).unwrap();
+    assert_eq!(s(&report, "unattributed_jobs"), "1");
 }
 
 #[test]

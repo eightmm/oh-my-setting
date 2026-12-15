@@ -103,7 +103,7 @@ fn job_query(ctx: &Context<'_>, id: &str) -> Result<process::Output> {
 /// original submit time even when Slurm resets Submit after a requeue.
 fn submissions(id: &str, raw: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut groups = BTreeMap::<(&str, &str), Vec<u8>>::new();
-    let mut starts = BTreeMap::new();
+    let mut elements = BTreeMap::new();
     for line in raw.split_inclusive(|b| *b == b'\n') {
         let mut columns = line.split(|b| *b == b'|');
         let element = columns.next().unwrap_or_default();
@@ -130,14 +130,39 @@ fn submissions(id: &str, raw: &[u8]) -> Result<Vec<Vec<u8>>> {
         let restarts = columns
             .nth(8)
             .and_then(|b| std::str::from_utf8(b).ok()?.trim().parse::<u32>().ok());
-        let origin = starts.entry((cluster, element)).or_insert(submit);
-        if restarts.unwrap_or(0) == 0 {
-            *origin = submit;
+        elements
+            .entry((cluster, element))
+            .or_insert_with(Vec::new)
+            .push((usage::stamp(submit), restarts, submit, line));
+    }
+    for ((cluster, _), mut attempts) in elements {
+        attempts.sort_by_key(|(stamp, restarts, _, _)| (*stamp, *restarts));
+        attempts.dedup();
+        let mut origin = attempts[0].2;
+        // Neither wire order nor a missing timestamp proves a requeue.
+        for pair in attempts.windows(2) {
+            let ordered = match (pair[0], pair[1]) {
+                ((Some(t), Some(n), ..), (Some(next_t), Some(next_n), ..)) => {
+                    (next_n == 0 && t < next_t) || n.checked_add(1) == Some(next_n)
+                }
+                _ => false,
+            };
+            if !ordered {
+                return Err(Error::usage(
+                    "ambiguous scheduler attempt order; no completion recorded",
+                ));
+            }
         }
-        groups
-            .entry((cluster, *origin))
-            .or_default()
-            .extend_from_slice(line);
+        for (_, restarts, submit, line) in attempts {
+            if restarts == Some(0) {
+                origin = submit;
+            }
+            let output = groups.entry((cluster, origin)).or_default();
+            if !output.is_empty() && !output.ends_with(b"\n") {
+                output.push(b'\n');
+            }
+            output.extend_from_slice(line);
+        }
     }
     if groups.is_empty() {
         return Ok(vec![vec![]]);

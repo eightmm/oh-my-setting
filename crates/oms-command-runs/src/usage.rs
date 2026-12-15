@@ -57,16 +57,15 @@ pub fn tres_count(text: &str, key: &str) -> Option<i128> {
     let mut exact = None;
     let mut typed = 0i128;
     for part in text.split(',') {
-        let Some((name, v)) = part.split_once('=') else {
-            continue;
-        };
-        let Ok(n) = v.trim().parse::<i128>() else {
-            continue;
-        };
+        let (name, v) = part.split_once('=').unwrap_or((part, ""));
         let name = name.trim();
+        if name != key && !name.starts_with(&format!("{key}:")) {
+            continue;
+        }
+        let n = v.trim().parse::<i128>().ok().filter(|n| *n >= 0)?;
         if name == key {
             exact = Some(n);
-        } else if name.starts_with(&format!("{key}:")) {
+        } else {
             typed = typed.checked_add(n)?;
         }
     }
@@ -273,10 +272,16 @@ pub(crate) fn summary_in(
             }
         }
     }
-    let mut seen = BTreeSet::new();
-    let mut values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    let mut states: BTreeMap<String, usize> = BTreeMap::new();
-    let mut count = 0;
+    const FIELDS: [&str; 5] = [
+        "gpu_hours",
+        "queue_wait_seconds",
+        "elapsed_seconds",
+        "time_efficiency",
+        "cpu_efficiency",
+    ];
+    let mut samples = BTreeMap::new();
+    let mut covered = BTreeSet::new();
+    let mut truncated = BTreeSet::new();
     store::rows_in(reconcile, true, root, |row| {
         if !get(&row, "job_id").is_some_and(truth) {
             return Ok(());
@@ -285,35 +290,65 @@ pub(crate) fn summary_in(
         if key.id.is_empty()
             || (!job.is_empty() && job != key.id)
             || (jobs.is_some() && !selected.contains(&key))
-            || !seen.insert(key)
+            || samples.contains_key(&key)
         {
             return Ok(());
         }
-        count += 1;
-        *states.entry(s(&row, "state")).or_default() += 1;
-        if let Some(usage) = get(&row, "usage") {
-            for key in [
-                "gpu_hours",
-                "queue_wait_seconds",
-                "elapsed_seconds",
-                "time_efficiency",
-                "cpu_efficiency",
-            ] {
-                if let Some(n) = get(usage, key).and_then(number) {
-                    values.entry(key.into()).or_default().push(n);
+        // Only selected parent receipts suppress their own observed members.
+        // An explicit element filter must still be able to use the element row.
+        if let Some(Json::Array(tasks)) = get(&row, "tasks") {
+            for task in tasks {
+                let id = field(task, "id");
+                if id
+                    .strip_prefix(&key.id)
+                    .is_some_and(|suffix| suffix.starts_with(['_', '+']))
+                {
+                    covered.insert(Submission { id, ..key.clone() });
                 }
             }
         }
+        if get(&row, "tasks_omitted").is_some_and(truth) {
+            truncated.insert(key.clone());
+        }
+        let measures = FIELDS.map(|name| {
+            get(&row, "usage")
+                .and_then(|u| get(u, name))
+                .and_then(number)
+        });
+        samples.insert(key, (s(&row, "state"), measures));
         Ok(())
     })?;
+    let mut values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut states: BTreeMap<String, usize> = BTreeMap::new();
+    let mut count = 0;
+    let mut unattributed = unresolved.difference(&selected).count();
+    for (key, (state, measures)) in samples {
+        if covered.contains(&key) {
+            continue;
+        }
+        if let Some((parent, _)) = key.id.split_once(['_', '+'])
+            && truncated.contains(&Submission {
+                id: parent.into(),
+                ..key.clone()
+            })
+        {
+            // A truncated array receipt cannot prove independent additional usage.
+            unattributed += 1;
+            continue;
+        }
+        count += 1;
+        *states.entry(state).or_default() += 1;
+        for (name, value) in FIELDS.into_iter().zip(measures) {
+            if let Some(n) = value {
+                values.entry(name.into()).or_default().push(n);
+            }
+        }
+    }
     let mut out = object(vec![
         ("schema", num(1)),
         ("kind", string("oms-run-usage")),
         ("jobs", num(count)),
-        (
-            "unattributed_jobs",
-            num(unresolved.difference(&selected).count()),
-        ),
+        ("unattributed_jobs", num(unattributed)),
         (
             "states",
             Json::Object(

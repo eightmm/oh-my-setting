@@ -104,7 +104,10 @@ Experiment filters use the recorded scheduler ID and any available
 `submit`). A unique match contributes usage. Multiple plausible matches are
 excluded and counted as `unattributed_jobs`. No local timestamp is substituted
 for a scheduler submit time. Explicit array and heterogeneous suffixes stay
-part of the ID. Array-wide observations retain the existing parent grouping.
+part of the ID. A selected parent already includes its observed elements.
+An element filter can still read its own receipt. Overlap with a truncated
+parent task list remains unknown. Repeated attempts use submit timestamps
+and restart counts. Ambiguous order stops reconciliation for that job.
 
 The public help contracts are in [ledger-help.txt](src/ledger-help.txt) and
 [reconcile-help.txt](src/reconcile-help.txt). Typed metrics and usage adapters
