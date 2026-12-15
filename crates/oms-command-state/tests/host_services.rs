@@ -1764,6 +1764,32 @@ fn failure_ledger_list_warns_when_invalid_rows_are_skipped() {
     let report = json::parse(out.as_bytes()).unwrap();
     assert_eq!(report.get("invalid_rows").int().unwrap(), 1);
     assert_eq!(report.get("failures").array().unwrap().len(), 1);
+
+    // Fingerprints are listed in first-seen order, with the latest failure for each.
+    let mut rows = (0..1024)
+        .rev()
+        .map(|i| valid.replace("okfp", &i.to_string()))
+        .collect::<String>();
+    rows.push_str(&valid.replace("okfp", "1023").replace("run-it", "latest"));
+    seed_rows(&rows);
+    let (code, out, err) = list(true);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let report = json::parse(out.as_bytes()).unwrap();
+    let failures = report.get("failures").array().unwrap();
+    assert_eq!(failures.len(), 1024);
+    assert_eq!(failures[0].text("fingerprint"), "1023");
+    assert_eq!(failures[0].text("cmd"), "latest");
+    assert_eq!(failures[0].get("count").int().unwrap(), 2);
+    assert_eq!(failures[1023].text("fingerprint"), "0");
+    let (code, out, err) = view(
+        "fail-ledger",
+        repo.path(),
+        &["list", "--json", "--limit", "1"],
+    );
+    assert_eq!((code, err.as_str()), (0, ""));
+    let limited = json::parse(out.as_bytes()).unwrap();
+    assert_eq!(limited.get("omitted").int().unwrap(), 1023);
+    assert_eq!(limited.get("failures").array().unwrap(), &failures[..1]);
 }
 
 #[test]
