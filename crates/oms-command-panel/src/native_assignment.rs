@@ -184,10 +184,6 @@ fn assignment_prompt(
     Ok(fixed + brief)
 }
 
-fn operation_value(value: &Value) -> Result<V> {
-    V::parse(&serde_json::to_vec(value).map_err(Error::new)?).map_err(Error::new)
-}
-
 pub(super) fn task(panel: &Panel<'_>, id: &str) -> Result<Value> {
     let status = commands::query(
         panel.services,

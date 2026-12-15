@@ -1,4 +1,6 @@
-use crate::{Context, Error, ExecutionRecord, Observation, Result, RunLink, Service, Services};
+use crate::{
+    Context, Error, ExecutionRecord, Observation, Result, RunLink, Service, Services, arg,
+};
 use crate::{metrics, process, store, value::*};
 use chrono::{DateTime, Utc};
 use oms_context::Json;
@@ -133,12 +135,6 @@ fn natural(raw: &OsStr, zero: bool) -> Result<usize> {
         return Err(Error::usage("N must be a positive integer"));
     }
     Ok(n)
-}
-fn arg(args: &[OsString], i: &mut usize, name: &str) -> Result<OsString> {
-    *i += 1;
-    args.get(*i)
-        .cloned()
-        .ok_or_else(|| Error::usage(format!("{name} requires a value")))
 }
 fn label(value: &str) -> bool {
     !value.is_empty()

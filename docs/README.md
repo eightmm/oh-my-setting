@@ -10,6 +10,7 @@ Choose an OMS guide by task. Follow the linked sections for detailed contracts a
 | Prepare or distribute an update | [Native update distribution](UPDATE-DISTRIBUTION.md) | Exact prepared revisions, local bundles and recovery boundaries |
 | Find a command | [Components](COMPONENTS.md) | Command catalog, workflows and authority boundaries |
 | Choose the right feature scope | [Feature scope](FEATURE-SCOPE.md) | Current roles/authority, optional implementations, excluded expansion and adoption criteria |
+| Review runtime boundaries | [Runtime audit](RUNTIME-AUDIT.md) | Caller evidence, measured costs and proposed changes |
 | Define a project | [Project context](PROJECT-CONTEXT.md) | Purpose, decisions and work evidence |
 
 ## Using OMS
