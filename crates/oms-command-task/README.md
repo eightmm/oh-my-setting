@@ -14,7 +14,7 @@ it becomes eligible for provider context only after acceptance.
 
 ## Public command and internal consumers
 
-`owns`, `usage`, `run_with_services`, and `run_with_io` cover `path`, `init`,
+`usage`, `run_with_services`, and `run_with_io` cover `path`, `init`,
 `show`, `context`, `status`, `update`, `append`, `verify`, `rotate`, and `close`.
 The [command help](src/usage.txt) describes the available options,
 including status JSON, stdin append, source-session hashes, same-repository

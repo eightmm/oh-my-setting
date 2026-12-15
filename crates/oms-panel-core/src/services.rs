@@ -628,9 +628,7 @@ impl Services for SubcommandServices {
                 repo,
                 interrupted,
             )),
-            NativeCommand::Telemetry if oms_command_telemetry::owns(args) => {
-                Some(oms_command_telemetry::run(args, repo, interrupted))
-            }
+            NativeCommand::Telemetry => Some(oms_command_telemetry::run(args, repo, interrupted)),
             NativeCommand::Failure => Some(oms_command_failure::run(args, repo, interrupted)),
             NativeCommand::Task
                 if args

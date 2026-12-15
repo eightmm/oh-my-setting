@@ -41,7 +41,7 @@ pub use reply::{ReplyConfig, ReplyOutcome, execute_reply};
 pub use routes::{ANY_TEAM, ENV_ROUTES_FILE, Route};
 pub use serve::{
     DEFAULT_LISTEN_ADDR, MAX_BODY_BYTES, MAX_HEADER_BYTES, PreparedServer, ServeConfig,
-    ServerHandle, parse_loopback_listen,
+    parse_loopback_listen,
 };
 pub use session::{
     PLAN_STATUSES, PlanEntry, SessionConfig, SessionLink, SessionUpdate, execute_session,
@@ -59,10 +59,6 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-
-pub fn owns(_args: &[OsString]) -> bool {
-    true
-}
 
 pub fn run(
     args: &[OsString],

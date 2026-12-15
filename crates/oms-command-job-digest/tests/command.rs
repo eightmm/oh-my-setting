@@ -144,7 +144,6 @@ fn raw_log_and_python_constants() {
         out.windows(b"| loss | 1 | 1 | nan |".len())
             .any(|x| x == b"| loss | 1 | 1 | nan |")
     );
-    assert!(oms_command_job_digest::owns(&args));
     let mut capped_args = vec![OsString::from("--max-bytes"), OsString::from("512")];
     capped_args.extend(args);
     let (code, capped, _) = run(&capped_args, &repo, &AtomicBool::new(false));

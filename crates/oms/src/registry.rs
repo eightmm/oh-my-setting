@@ -395,11 +395,20 @@ mod tests {
     fn embedded_registry_covers_public_and_frontdoor_without_scripts() {
         let names: Vec<_> = DESCRIPTIONS.iter().map(|row| row.0).collect();
         assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+        for name in &names {
+            if !matches!(*name, "slurm" | "project") {
+                assert!(
+                    super::super::owns_invocation(&[name.into(), "--unknown".into()]),
+                    "{name}"
+                );
+            }
+        }
         for (command, id) in GROUPED {
             let argv: Vec<OsString> = command.split_whitespace().map(Into::into).collect();
             assert!(is_public(&argv[0]));
             assert!(super::super::owns_invocation(&argv), "{command}");
             assert_eq!(resolve(&argv).unwrap().0, *id);
+            assert!(super::super::owns_service(id, &["--unknown".into()]));
             assert!(!super::super::owns_invocation(&[id.into()]));
         }
         for retired in [

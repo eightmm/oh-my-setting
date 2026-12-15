@@ -1,4 +1,4 @@
-use oms_command_failure::{owns, run};
+use oms_command_failure::run;
 use std::{ffi::OsString, path::Path, sync::atomic::AtomicBool};
 fn call(args: &[&str]) -> (i32, Vec<u8>, Vec<u8>) {
     run(
@@ -188,13 +188,6 @@ fn argument_errors_preserve_raw_bytes_and_repr() {
             .unwrap()
             .ends_with("invalid choice: \"can't\" (choose from classify, catalog)\n")
     );
-}
-
-#[test]
-fn namespace_owns_invalid_invocations() {
-    assert!(owns(&[]));
-    assert!(owns(&[OsString::from("not-an-action")]));
-    assert!(owns(&[OsString::from("catalog"), OsString::from("--bad")]));
 }
 
 #[test]

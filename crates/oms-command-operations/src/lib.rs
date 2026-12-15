@@ -54,15 +54,6 @@ impl App {
     }
 }
 
-/// Both complete command families are owned, including parser errors and help.
-/// Classification performs no filesystem access.
-pub fn owns_events(_args: &[std::ffi::OsString]) -> bool {
-    true
-}
-pub fn owns_approvals(_args: &[std::ffi::OsString]) -> bool {
-    true
-}
-
 /// Buffered convenience adapter. Use run_streaming for follow's flushed rows.
 pub fn run(
     app: App,

@@ -41,10 +41,6 @@ use std::sync::atomic::AtomicBool;
 
 const CHILD_MUTATION_ERROR: &str = "error: a harness child cannot mutate parent-owned host or global state; return the request to the parent agent\n";
 
-pub fn owns(_args: &[OsString]) -> bool {
-    true
-}
-
 pub fn run(
     args: &[OsString],
     default_repo: &Path,

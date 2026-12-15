@@ -23,11 +23,6 @@ fn path_from_arg(value: &OsStr, cwd: &Path) -> PathBuf {
     }
 }
 
-/// The router has matched the public verb; every leaf argument form belongs to this command.
-pub fn owns(_args: &[OsString]) -> bool {
-    true
-}
-
 /// Runs static analysis with distinct caller and validated source roots. File content is read-only.
 pub fn run_with_source(
     args: &[OsString],

@@ -580,7 +580,6 @@ fn incomplete_actions_fail_before_reads_and_children_fail_closed() {
         vec!["feedback"],
     ] {
         let owned = args.iter().map(OsString::from).collect::<Vec<_>>();
-        assert!(oms_command_input::owns(&owned));
         let borrowed = owned.iter().map(OsString::as_os_str).collect::<Vec<_>>();
         let (code, out, err) = f.call(&borrowed, &[], true);
         assert_eq!(code, 2);
@@ -992,7 +991,6 @@ fn top_level_help_is_native_and_global_options_reach_each_leaf() {
         vec!["attach", "--repo=x", "--help"],
     ] {
         let args = args.iter().map(OsString::from).collect::<Vec<_>>();
-        assert!(oms_command_input::owns(&args));
         let borrowed = args.iter().map(OsString::as_os_str).collect::<Vec<_>>();
         let (code, out, _) = f.call(&borrowed, &[], true);
         assert_eq!((code, out.starts_with(b"usage: oms input")), (0, true));
@@ -2757,21 +2755,6 @@ fn git_redirect_environment_refuses_every_action_before_any_read() {
                 "{err}"
             );
         }
-    }
-}
-
-#[test]
-fn every_input_invocation_is_native() {
-    for args in [
-        vec![],
-        vec!["list"],
-        vec!["attach", "terminal"],
-        vec!["--help"],
-        vec!["no-such-action"],
-        vec!["--repo", "x", "show", "i"],
-    ] {
-        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
-        assert!(oms_command_input::owns(&args), "{args:?}");
     }
 }
 

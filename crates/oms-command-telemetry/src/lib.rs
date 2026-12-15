@@ -253,11 +253,6 @@ fn parse_row(line: &[u8], n: usize) -> Result<V, String> {
     Ok(row)
 }
 
-/// Own every artifact-index invocation, including help and invalid arguments.
-pub fn owns(_args: &[OsString]) -> bool {
-    true
-}
-
 /// Execute artifact-index against the explicit caller directory.
 /// Output is returned without changing the process working directory.
 pub fn run(

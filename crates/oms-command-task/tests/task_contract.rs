@@ -5,7 +5,7 @@ use oms_command_task::services::{
     FailureObservation, JournalObservation, MemoryOutcome, ReferenceOperation, ReferenceWrite,
     Services, VerifyObservation,
 };
-use oms_command_task::{Result, owns, packet, run, run_with_services, usage};
+use oms_command_task::{Result, packet, run, run_with_services, usage};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -240,9 +240,7 @@ fn call(repo: &Repo, svc: &mut Fake, items: &[&str]) -> (i32, String, String) {
 }
 
 #[test]
-fn owns_and_help_need_no_repository() {
-    assert!(owns(&args(&["status"])));
-    assert!(owns(&[]));
+fn help_needs_no_repository() {
     let text = String::from_utf8(usage().to_vec()).unwrap();
     assert!(text.contains("Usage: oms agent-task"));
     let repo = Repo::new();

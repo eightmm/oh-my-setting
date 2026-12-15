@@ -53,10 +53,6 @@ impl From<oms_command_plan::Error> for Error {
     }
 }
 
-pub fn owns(_: &[OsString]) -> bool {
-    true
-}
-
 /// Host adapters for packaged data paths and native OMS tool invocations.
 pub trait HostServices: Send + Sync {
     fn install_root(&self) -> Option<&Path> {

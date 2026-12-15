@@ -1,7 +1,7 @@
 # oms-command-room
 
-The native room adapter exposes `owns`, `run` and `run_with_services`, backed by
-`Room`. `owns` accepts malformed argv for this command family. Room creation is
+The native room adapter exposes `run` and `run_with_services`, backed by
+`Room`. Room creation is
 `new` at the CLI and `Room::create` in process. Membership, scope declarations,
 updates cursors and acknowledgments confer no approval or admission authority.
 

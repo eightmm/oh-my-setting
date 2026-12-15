@@ -1537,11 +1537,6 @@ fn metrics(
     Ok(out)
 }
 
-/// This handler owns every command-local argument sequence.
-pub fn owns(_args: &[OsString]) -> bool {
-    true
-}
-
 /// Run a job digest without changing the process working directory.
 pub fn run(
     args: &[OsString],

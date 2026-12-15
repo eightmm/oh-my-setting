@@ -7,30 +7,9 @@ fn args(items: &[&str]) -> Vec<OsString> {
 }
 
 #[test]
-fn owns_every_argument_vector() {
+fn list_and_empty_invocations() {
     let fixture = support::Temp::new();
     assert_eq!(fixture.call(&[]).0, 0);
-    assert!(oms_command_telemetry::owns(&args(&[
-        "--repo",
-        "telemetry",
-        "telemetry"
-    ])));
-    assert!(oms_command_telemetry::owns(&args(&["telemetry", "--by"])));
-    assert!(oms_command_telemetry::owns(&args(&[
-        "--repo",
-        "telemetry",
-        "list"
-    ])));
-    assert!(oms_command_telemetry::owns(&args(&["--file", "telemetry"])));
-    assert!(oms_command_telemetry::owns(&args(&[
-        "telemetry",
-        "--waste"
-    ])));
-    assert!(oms_command_telemetry::owns(&args(&[
-        "--file",
-        "--waste",
-        "telemetry"
-    ])));
     let result = oms_command_telemetry::run(
         &args(&["list", "--json"]),
         &fixture.0,
@@ -62,7 +41,6 @@ fn help_and_validation_order_do_not_read() {
         vec!["resolve", "telemetry"],
         vec!["--file", "telemetry"],
     ] {
-        assert!(oms_command_telemetry::owns(&args(&items)));
         let result = oms_command_telemetry::run(
             &args(&items),
             &root.0.join("missing"),

@@ -68,7 +68,6 @@ pub const PAGE_BYTES: usize = 16 * 1024;
 pub const COMPACT_RESPONSE_BYTES: usize = 64 * 1024;
 pub const BATCH_QUERY_BYTES: usize = 1024;
 pub const SEARCH_HITS: usize = 8;
-pub const CAPTURE_ROOT: &str = ".oms/artifacts/output-digest";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureError {

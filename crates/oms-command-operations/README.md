@@ -7,9 +7,7 @@ transcript path handling.
 ## Parent integration contract
 
 `App::{Events, Approvals}` selects the namespace. `App::from_namespace` accepts
-`events`/`agent-events` and `approvals`/`approval-inbox`. Both `owns_events` and
-`owns_approvals` own their complete verb, including invalid arguments and help;
-there is no fallback status for these complete routers.
+`events`/`agent-events` and `approvals`/`approval-inbox`. The dispatcher routes each complete verb here, including invalid arguments and help.
 
 `run(app, argv, default_repo, interrupted)` returns `(status, stdout, stderr)`.
 Arguments exclude the public verb and keep global `--repo REPO` before the

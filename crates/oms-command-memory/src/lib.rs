@@ -56,10 +56,6 @@ impl From<rusqlite::Error> for Error {
         )
     }
 }
-/// Classification performs no IO and includes malformed invocations.
-pub fn owns(_: &[OsString]) -> bool {
-    true
-}
 /// Executes without changing process-global cwd or environment. Stdin is read
 /// only for --stdin and the internal capture adapter.
 pub fn run_with_source(

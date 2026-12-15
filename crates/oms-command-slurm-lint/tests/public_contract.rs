@@ -1,4 +1,4 @@
-use oms_command_slurm_lint::{owns, run_with_source};
+use oms_command_slurm_lint::run_with_source;
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
@@ -49,8 +49,6 @@ fn canonical_static_warnings_and_resource_preview_never_execute_the_script() {
 #[test]
 fn arguments_template_roots_and_interrupt_have_exact_results() {
     let fixture = Scratch::case(b"#SBATCH --time=10\n", None);
-    assert!(owns(&[]));
-    assert!(owns(&args(&["--nonsense"])));
     let help = fixture.call(&["--help"]);
     assert_eq!(help.0, 0);
     assert!(help.1.starts_with(b"Usage: oms slurm lint"));

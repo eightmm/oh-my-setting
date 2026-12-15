@@ -17,11 +17,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const USAGE: &str = include_str!("usage.txt");
 
-/// Every leaf argument belongs to this verb after the parent router matches it.
-pub fn owns(_args: &[OsString]) -> bool {
-    true
-}
-
 /// Buffered compatibility adapter for existing oms-command-* routers. The
 /// public router should choose `run_with_source_streaming` to retain live output.
 pub fn run_with_source(

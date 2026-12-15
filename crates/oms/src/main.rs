@@ -1523,20 +1523,9 @@ fn owns_invocation(argv: &[OsString]) -> bool {
 
 fn owns_service(tool: &str, local: &[OsString]) -> bool {
     match tool {
-        "runtime" | "mcp-server" | "agent-supervisor" | "hud" => true,
-        "artifact-index" => oms_command_telemetry::owns(local),
-        "input" => oms_command_input::owns(local),
-        "agent-events" => oms_command_operations::owns_events(local),
-        "approval-inbox" => oms_command_operations::owns_approvals(local),
-        "agent-memory" => oms_command_memory::owns(local),
-        "job-digest" => oms_command_job_digest::owns(local),
-        "slurm-lint" => oms_command_slurm_lint::owns(local),
-        "slurm-submit" => oms_command_slurm_submit::owns(local),
-        "agent-task" => oms_command_task::owns(local),
-        "room" => oms_command_room::owns(local),
-        "intake" => oms_command_intake::owns(local),
-        "journal" => oms_command_journal::owns(local),
-        "graph" => oms_command_graph::owns(local),
+        "runtime" | "mcp-server" | "agent-supervisor" | "hud" | "artifact-index" | "input"
+        | "agent-events" | "approval-inbox" | "agent-memory" | "job-digest" | "slurm-lint"
+        | "slurm-submit" | "agent-task" | "room" | "intake" | "journal" | "graph" => true,
         _ => {
             oms_command_lifecycle::owns(tool, local)
                 || oms_command_hooks::owns_hook(tool, local)
