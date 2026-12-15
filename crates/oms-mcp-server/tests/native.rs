@@ -9607,6 +9607,8 @@ fn peer_result_many() {
     let ids = json!([first, second]);
     let timed_out = payload(&c.tool("oms_peer_result", json!({"ids":ids,"wait_seconds":1})));
     assert_eq!(timed_out["pending_ids"], ids);
+    assert_eq!(timed_out["remaining_ids"], ids);
+    assert!(timed_out.get("id").is_none());
     assert!(timed_out["result"].is_null());
     let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
@@ -9625,6 +9627,47 @@ fn peer_result_many() {
     assert!(start.elapsed() < Duration::from_secs(3));
     good(&result);
     assert_eq!(payload(&result)["pending_ids"], json!([]));
+    assert_eq!(payload(&result)["remaining_ids"], json!([second]));
+
+    let failed = "consult-20200101T000000Z-baddadda";
+    let running = "consult-20200101T000000Z-c0000000";
+    run_dir(&repo, failed, json!({}), Some("7\n"));
+    let active = run_dir(&repo, running, json!({}), None);
+    let page = payload(&c.tool(
+        "oms_peer_result",
+        json!({"ids":[first,failed,first,running,failed,running]}),
+    ));
+    assert_eq!(page["id"], first);
+    assert_eq!(page["pending_ids"], json!([running]));
+    assert_eq!(page["remaining_ids"], json!([failed, running]));
+    let result = c.tool("oms_peer_result", json!({"ids":page["remaining_ids"]}));
+    assert_eq!(result["result"]["isError"], true);
+    let page = payload(&result);
+    assert_eq!(page["id"], failed);
+    assert_eq!(page["result"]["exit"], 7);
+    assert_eq!(page["pending_ids"], json!([running]));
+    assert_eq!(page["remaining_ids"], json!([running]));
+    let page = payload(&c.tool("oms_peer_result", json!({"ids":page["remaining_ids"]})));
+    assert_eq!(
+        page,
+        json!({"pending_ids":[running],"remaining_ids":[running],"result":null})
+    );
+    std::fs::write(active.join("status"), "0\n").unwrap();
+    let page = payload(&c.tool("oms_peer_result", json!({"ids":page["remaining_ids"]})));
+    assert_eq!(page["id"], running);
+    assert_eq!(page["remaining_ids"], json!([]));
+    assert_eq!(page["pending_ids"], json!([]));
+    let other = "consult-20200101T000000Z-11111111111111111111111111111111";
+    run_dir(
+        &repo,
+        other,
+        json!({"operation":other,"task_session":"0".repeat(64)}),
+        Some("0\n"),
+    );
+    let denied = c.tool("oms_peer_result", json!({"ids":[first,other]}));
+    bad(&denied, "unknown operation");
+    assert!(!denied.to_string().contains(first));
+    assert!(!source.join("last-call.json").exists());
     let foreign_repo = t.0.join("foreign");
     std::fs::create_dir(&foreign_repo).unwrap();
     let foreign = "consult-20200101T000000Z-aaaaaaaa";

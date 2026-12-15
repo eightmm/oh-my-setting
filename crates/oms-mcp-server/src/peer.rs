@@ -1321,6 +1321,9 @@ impl Server<'_> {
                 .as_str()
                 .filter(|op| op.len() <= 128 && operation(op))
                 .ok_or("error: operation must be an id returned by oms_peer_start")?;
+            if runs.iter().any(|(seen, _)| *seen == op) {
+                continue;
+            }
             let dir = Directory::run(&repo, op, false)
                 .map_err(|_| format!("error: unknown operation: {op}"))?
                 .path;
@@ -1329,6 +1332,7 @@ impl Server<'_> {
             }
             runs.push((op, dir));
         }
+        let mut remaining_ids: Vec<_> = runs.iter().map(|(id, _)| *id).collect();
         let deadline = Instant::now() + Duration::from_secs(wait as u64);
         loop {
             let states: Vec<_> = runs.iter().map(|(_, dir)| status(dir).0).collect();
@@ -1349,8 +1353,11 @@ impl Server<'_> {
                     .zip(&states)
                     .filter_map(|((id, _), state)| (*state == "running").then_some(*id))
                     .collect();
-                let response =
-                    pretty(&json!({"id":runs[index].0,"result":result,"pending_ids":pending}));
+                remaining_ids.remove(index);
+                let response = pretty(&json!({
+                    "id":runs[index].0, "result":result,
+                    "pending_ids":pending, "remaining_ids":remaining_ids
+                }));
                 return if failed {
                     Err(response.into())
                 } else {
@@ -1362,7 +1369,9 @@ impl Server<'_> {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Ok(pretty(&json!({"pending_ids":ids,"result":null})));
+                return Ok(pretty(&json!({
+                    "pending_ids":remaining_ids,"remaining_ids":remaining_ids,"result":null
+                })));
             }
             std::thread::sleep(remaining.min(Duration::from_millis(100)));
         }
